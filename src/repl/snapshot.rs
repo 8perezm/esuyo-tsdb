@@ -182,10 +182,49 @@ pub fn create_snapshot(
         fs::remove_dir_all(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
+    let files = walk_files(&root)?;
+    // DELETE staging exclusion (design §14.2 interim rule, no A4
+    // open-tx manifest yet): `.del-<txid>.bm.tmp` staging and
+    // `.deleted.tmp` are never data; a published-candidate
+    // `.del-<txid>.bm` is data ONLY when a `.deleted` pointer in
+    // the same tree references it. Referenced bitmaps are never
+    // skipped — a pointer without its bitmap is the one forbidden
+    // state (§18). Unreferenced candidates belong to a DELETE
+    // whose commit is after this snapshot's seq; the follower
+    // replays it from the log after install (§14.4).
+    let mut referenced_bitmaps = std::collections::HashSet::new();
+    for f in &files {
+        if f.file_name()
+            .is_some_and(|n| n == crate::partition::DELETED_POINTER_FILE)
+        {
+            if let Ok(Some(ptr)) =
+                crate::partition::DeletedPointer::read_from(f.parent().unwrap_or(&root))
+            {
+                if ptr.bitmap_len > 0 {
+                    referenced_bitmaps.insert(
+                        f.with_file_name(crate::partition::deleted_bitmap_file_name(ptr.txid)),
+                    );
+                }
+            }
+        }
+    }
     let mut entries = Vec::new();
-    for file in walk_files(&root)? {
+    for file in files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
         if is_skipped_rel(&rel) {
+            continue;
+        }
+        let fname = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if fname.ends_with(".bm.tmp") || fname == ".deleted.tmp" {
+            continue;
+        }
+        if fname.starts_with(".del-")
+            && fname.ends_with(".bm")
+            && !referenced_bitmaps.contains(&file)
+        {
             continue;
         }
         let rel_s = rel_string(&root, &file);

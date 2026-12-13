@@ -778,7 +778,29 @@ impl DiskTable {
                 cached,
             )?
         } else if let Some(state) = seeded {
-            return Ok(state);
+            match &state {
+                None => return Ok(state),
+                Some(s) => {
+                    // A layout event that bypassed this handle's
+                    // invalidation (Table-level auto-seal flips
+                    // CURRENT without a catalog generation bump)
+                    // leaves the seeded state bound to the old
+                    // generation/layout: its bits would tombstone
+                    // the wrong rows in the new layout. Re-validate
+                    // the binding on every seeded hit and reload
+                    // from disk when it moved (the seal filters
+                    // tombstones, so the reload normally finds the
+                    // pointer gone/inert). Cost: one CURRENT read +
+                    // one `.layout`/`.parted` derivation, only on
+                    // partitions that carry tombstones.
+                    let live_gen = crate::partition::live_generation_name(partition_root);
+                    let layout = crate::partition::current_layout_desc(partition_root)?;
+                    if s.gen_name == live_gen && s.layout == layout {
+                        return Ok(state);
+                    }
+                    crate::partition::load_deleted_state(partition_root, physical_rows as u64)?
+                }
+            }
         } else {
             crate::partition::load_deleted_state(partition_root, physical_rows as u64)?
         };
@@ -1135,6 +1157,12 @@ pub struct TableHandle {
     /// it): INSERTs then wait only for that short commit window,
     /// never for streaming.
     commit_lock: parking_lot::ReentrantMutex<()>,
+    /// Serializes DELETE vs DELETE on this table (design §6.1/§12):
+    /// held for the whole standalone DELETE statement (scan +
+    /// commit). INSERT/COPY/SELECT never take it, so a long scan
+    /// never stalls appends — their rows simply land beyond the
+    /// DELETE's statement snapshot and survive (§2.2).
+    delete_lock: parking_lot::Mutex<()>,
     /// Set when this handle is superseded in the catalog (ALTER /
     /// RENAME swap, design §2.5): snapshot acquisition on a retired
     /// handle fails `SchemaChanged` instead of reading the old
@@ -1360,12 +1388,27 @@ impl TableHandle {
         }
     }
 
+    /// Hold (or release) the `append`-triggered auto-seal of `date`
+    /// for an in-flight standalone DELETE scan (design §12:
+    /// auto-seal *defers* partitions with an open DELETE instead
+    /// of discarding it like an explicit SEAL). Refcounted on the
+    /// `Table`, so it composes with `auto_seal_holds`. Disk only.
+    pub(crate) fn set_delete_hold(&self, date: Date, held: bool) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().set_delete_hold(date, held);
+        }
+    }
+
     /// Auto-seal the partitions older than `before` of a clustered
     /// disk table (best effort, as on the append path).
     pub(crate) fn auto_seal_older(&self, before: Date) {
         if let TableKind::Disk(disk) = &self.kind {
             disk.lock().maybe_auto_seal_older(before);
         }
+        // The Table-level seal rewrites below the catalog: a
+        // vacuum-filtering seal shrinks physical rows under the
+        // watermark — reconcile (see append_rows).
+        self.reconcile_auto_sealed_visible(before);
     }
 
     /// Check that `col` names an existing `SYMBOL` column: the same
@@ -1441,11 +1484,23 @@ impl TableHandle {
                 })
             }
             TableKind::Disk(disk) => {
+                // Vacuum-on-seal accounting (design §9.1): capture
+                // the tombstoned-below-visible count BEFORE the
+                // seal filters those rows out of the body, so the
+                // watermark can drop by exactly that many after.
+                let (visible_before, deleted_below) = {
+                    let snap = self.disk_snapshot(date)?;
+                    let below = snap
+                        .deleted
+                        .as_ref()
+                        .map_or(0, |s| s.deleted_below(snap.row_count));
+                    (snap.row_count, below)
+                };
                 // Serialize against whole-statement writers: the seal
                 // rewrites the partition under the writer, so no
-                // standalone append may interleave with it. The
-                // visible watermark is unchanged (sealing permutes
-                // rows, it never changes their count).
+                // standalone append may interleave with it. Sealing
+                // permutes rows; with tombstones it also filters
+                // them, which the watermark adjustment below owns.
                 let _commit = self.commit_guard();
                 // Phase 7f Bug #19: drop this partition's cached
                 // template BEFORE sealing. A scan-warmed cache
@@ -1467,6 +1522,9 @@ impl TableHandle {
                     table.seal_partition(date)?
                 };
                 disk.invalidate_date(date);
+                if deleted_below > 0 {
+                    self.set_visible_count(date, visible_before - deleted_below);
+                }
                 Ok(outcome)
             }
         }
@@ -1504,6 +1562,25 @@ impl TableHandle {
     /// `commit_lock` field docs).
     pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         self.commit_lock.lock()
+    }
+
+    /// The per-table DELETE lock (design §6.1), acquired
+    /// cancellably: a statement cancelled while queued behind
+    /// another DELETE errors before touching any state.
+    pub(crate) fn delete_guard(
+        &self,
+        cancel: Option<&super::cancel::CancelToken>,
+    ) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        loop {
+            if let Some(guard) = self
+                .delete_lock
+                .try_lock_for(std::time::Duration::from_millis(1))
+            {
+                super::cancel::check_token(cancel)?;
+                return Ok(guard);
+            }
+            super::cancel::check_token(cancel)?;
+        }
     }
 
     /// Exclusive publish-gate hold (ALTER/RENAME publish, design
@@ -1563,6 +1640,93 @@ impl TableHandle {
                 disk.publish_visible_inner(date, rows);
             }
         }
+    }
+
+    /// Set the visible watermark of `date` absolutely (gate-held).
+    /// Used only where physical rows legitimately shrink under
+    /// the watermark: vacuum-on-seal filtering tombstoned rows
+    /// out of the sealed body (design §9.1) drops physical rows,
+    /// so the watermark must drop by exactly the tombstoned count
+    /// below it — `visible > physical` would otherwise (and does,
+    /// loudly, in snapshot acquisition) read as corruption.
+    pub(crate) fn set_visible_count(&self, date: Date, rows: usize) {
+        if let TableKind::Disk(disk) = &self.kind {
+            let _gate = self.publish_gate.write();
+            disk.set_visible_inner(date, rows);
+        }
+    }
+
+    /// Reconcile watermarks after a `Table::append`-triggered
+    /// auto-seal of partitions older than `before`. Auto-seal
+    /// rewrites via `seal_partition_dir` below the catalog, so a
+    /// vacuum-filtering seal leaves `visible > physical` stale.
+    /// Auto-seal only targets held-free older partitions, whose
+    /// visible watermark equals physical at seal time (an
+    /// unpublished tail would be auto-seal-held), so resetting
+    /// to the post-seal physical count is exact. Seeded-absent
+    /// entries lazy-load physical and need nothing.
+    fn reconcile_auto_sealed_visible(&self, before: Date) {
+        if self.cluster_by.is_none() {
+            return;
+        }
+        let TableKind::Disk(disk) = &self.kind else {
+            return;
+        };
+        let Ok(dates) = disk.dates() else {
+            return;
+        };
+        for date in dates {
+            if date >= before {
+                continue;
+            }
+            let Some(visible) = crate::lock(&disk.visible).get(&date).copied() else {
+                continue;
+            };
+            let physical = {
+                let table = disk.lock();
+                match table.partition(date).and_then(|p| p.live_row_count()) {
+                    Ok(rc) => rc,
+                    Err(_) => continue,
+                }
+            };
+            if visible > physical {
+                self.set_visible_count(date, physical);
+            }
+        }
+    }
+
+    /// Publish a whole DELETE statement's tombstone states under
+    /// ONE publish-write hold (design §4.3/§6.2 step 5): a reader's
+    /// grouped snapshot acquisition runs either entirely before
+    /// the batch (pre-delete state pinned) or entirely after it,
+    /// so no reader ever observes a prefix of a DELETE (§2.3).
+    /// `visible` never moves — DELETE changes no physical counts.
+    pub(crate) fn publish_deleted_batch(&self, targets: &[(Date, Arc<DeletedState>)]) {
+        if let TableKind::Disk(disk) = &self.kind {
+            let _gate = self.publish_gate.write();
+            for (date, state) in targets {
+                crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
+            }
+        }
+    }
+
+    /// Whether any partition of this (disk) table carries a live
+    /// tombstone pointer with at least one deleted row. ALTER and
+    /// REPAIR rewriters refuse while this holds (design §22
+    /// carry-forward is rollback-sensitive; refusal is the tasks'
+    /// sanctioned interim — sealing vacuums the tombstones away).
+    pub(crate) fn has_live_tombstones(&self) -> Result<bool> {
+        if self.is_in_memory() {
+            return Ok(false);
+        }
+        let dates = self.list_dates()?;
+        for snap in self.disk_snapshots_grouped(&dates) {
+            let snap = snap?;
+            if snap.deleted.as_ref().is_some_and(|s| s.deleted_count > 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Flush and drop the cached partition writer for `date`
@@ -1733,6 +1897,7 @@ impl TableHandle {
             schema_version: 1,
             table_id: 0,
             commit_lock: parking_lot::ReentrantMutex::new(()),
+            delete_lock: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
         }))
@@ -1801,6 +1966,11 @@ impl TableHandle {
                     appended
                 };
                 self.publish_visible(date, visible_before + appended);
+                // The append may have triggered a Table-level
+                // auto-seal of older partitions (below the
+                // catalog): reconcile any watermark a
+                // vacuum-filtering seal left above physical.
+                self.reconcile_auto_sealed_visible(date);
                 Ok(appended)
             }
             TableKind::Mem(mem) => {
@@ -1893,6 +2063,12 @@ impl TableHandle {
                     table.flush_partition_buffers_and_symbols(date)?;
                     a
                 };
+                // `Table::append` may have auto-sealed older
+                // partitions below the catalog; a vacuum-filtering
+                // seal leaves `visible > physical` stale there.
+                // Unpublished statement tails have physical >=
+                // visible, so reconcile is a no-op for them.
+                self.reconcile_auto_sealed_visible(date);
                 Ok(appended)
             }
             TableKind::Mem(mem) => {
@@ -2037,12 +2213,27 @@ impl TableHandle {
         match &self.kind {
             TableKind::Mem(_) => Ok(()),
             TableKind::Disk(disk) => {
+                // Clustered close seals first (§13.3) — with
+                // tombstones that seal vacuum-filters (§9.1), so
+                // capture the below-visible tombstone count for
+                // the watermark adjustment, as in seal_partition_date.
+                let (visible_before, deleted_below) = {
+                    let snap = self.disk_snapshot(date)?;
+                    let below = snap
+                        .deleted
+                        .as_ref()
+                        .map_or(0, |s| s.deleted_below(snap.row_count));
+                    (snap.row_count, below)
+                };
                 let _commit = self.commit_guard();
                 {
                     let table = disk.lock();
                     table.close_partition(date)?;
                 }
                 disk.invalidate_date(date);
+                if deleted_below > 0 {
+                    self.set_visible_count(date, visible_before - deleted_below);
+                }
                 Ok(())
             }
         }
@@ -2694,6 +2885,7 @@ impl crate::Engine {
                     schema_version,
                     table_id,
                     commit_lock: parking_lot::ReentrantMutex::new(()),
+                    delete_lock: parking_lot::Mutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
                     publish_gate: PublishGate::new(),
                 }))
@@ -2851,6 +3043,7 @@ impl crate::Engine {
             schema_version,
             table_id,
             commit_lock: parking_lot::ReentrantMutex::new(()),
+            delete_lock: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
         }))

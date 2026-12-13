@@ -475,6 +475,13 @@ pub struct Table {
     /// `append`-triggered auto-seal consults this (explicit seals
     /// defer via the tx registry / commit lock separately).
     auto_seal_holds: Arc<Mutex<HashSet<Date>>>,
+    /// Refcounted auto-seal holds for in-flight standalone DELETE
+    /// scans (design §12): auto-seal defers a partition whose
+    /// DELETE is open (never discards a DELETE for a background
+    /// decision). Refcounted — unlike `auto_seal_holds`' plain
+    /// set — so releasing a DELETE's hold can never clear a COPY
+    /// transaction's hold on the same date.
+    delete_holds: Arc<Mutex<HashMap<Date, usize>>>,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
     /// Shared with the owning [`crate::Database`]: true when the
@@ -508,6 +515,7 @@ impl Table {
             symbols,
             writers: Arc::new(Mutex::new(WritersState::new())),
             auto_seal_holds: Arc::new(Mutex::new(HashSet::new())),
+            delete_holds: Arc::new(Mutex::new(HashMap::new())),
             cluster_by: None,
             read_only,
             table_id,
@@ -603,6 +611,22 @@ impl Table {
             holds.insert(date);
         } else {
             holds.remove(&date);
+        }
+    }
+
+    /// Hold (or release) the `append`-triggered auto-seal of
+    /// `date` for one in-flight standalone DELETE scan (see the
+    /// `delete_holds` field). Refcounted: balanced set/release
+    /// pairs per scan; releasing past zero is a no-op.
+    pub(crate) fn set_delete_hold(&self, date: Date, held: bool) {
+        let mut holds = crate::lock(&self.delete_holds);
+        if held {
+            *holds.entry(date).or_insert(0) += 1;
+        } else if let Some(count) = holds.get_mut(&date) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                holds.remove(&date);
+            }
         }
     }
 
@@ -1219,10 +1243,13 @@ impl Table {
         };
         // Held partitions (open in-place tx tails, in-flight
         // standalone statements) must not be permuted: abort /
-        // rollback truncation addresses rows positionally.
+        // rollback truncation addresses rows positionally. An
+        // open DELETE scan holds its partitions the same way
+        // (design §12: auto-seal defers, never discards).
         let holds = crate::lock(&self.auto_seal_holds).clone();
+        let delete_holds: HashSet<Date> = crate::lock(&self.delete_holds).keys().copied().collect();
         for date in dates {
-            if date >= before || holds.contains(&date) {
+            if date >= before || holds.contains(&date) || delete_holds.contains(&date) {
                 continue;
             }
             let root = self.partition_path(date);

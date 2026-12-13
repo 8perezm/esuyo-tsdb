@@ -2918,4 +2918,71 @@ mod tests {
             "tombstoned row leaked:\n{payload}"
         );
     }
+
+    #[test]
+    fn copy_in_after_delete_survives_and_abort_keeps_tombstones() {
+        // DELETE (task 5 executor) then COPY IN: copied rows land
+        // at/after the physical end — beyond every DELETE snapshot
+        // — so a copied row matching the deleted predicate is a
+        // survivor, never tombstoned (§11/§12 COPY row). An aborted
+        // COPY truncates only its own tail (start_row >= the
+        // committed end) and must not resurrect deleted rows.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE cp_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cp_t VALUES \
+                 ('2026-12-11 10:00:00', 'AAA', 1.0, 10), \
+                 ('2026-12-11 10:00:01', 'AAA', 2.0, 20), \
+                 ('2026-12-11 10:00:02', 'AAA', 3.0, 30)",
+            )
+            .expect("seed");
+        match engine.execute("DELETE FROM cp_t WHERE px = 2.0") {
+            Ok(crate::QueryResult::Command { rows_affected, .. }) => {
+                assert_eq!(rows_affected, 1)
+            }
+            other => panic!("delete: {other:?}"),
+        }
+        let scan = |e: &Engine| {
+            text_rows(e, "SELECT px FROM cp_t ORDER BY ts")
+                .iter()
+                .map(|r| r[0].as_deref().unwrap().parse::<f64>().unwrap() as i64)
+                .collect::<Vec<i64>>()
+        };
+        assert_eq!(scan(&engine), vec![1, 3]);
+
+        // Committed COPY: the px=2 row is a NEW row (post-snapshot
+        // position) and must survive the earlier tombstone.
+        let mut state = make_state(engine.clone(), "COPY cp_t FROM STDIN", 2);
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:03\tBBB\t2\t40\n2026-12-11 10:00:04\tBBB\t4\t50\n\\.\n",
+        );
+        assert_eq!(state.finish(&engine), 2);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(scan(&engine), vec![1, 3, 2, 4]);
+
+        // Aborted COPY (row after the EOF marker): whole COPY is
+        // discarded, deleted rows stay deleted.
+        let mut bad = make_state(engine.clone(), "COPY cp_t FROM STDIN", 2);
+        bad.feed(
+            &engine,
+            b"2026-12-11 10:00:05\tBBB\t2\t60\n\\.\n2026-12-11 10:00:06\tBBB\t9\t70\n",
+        );
+        assert_eq!(bad.finish(&engine), 0);
+        assert!(bad.error.is_some(), "after-EOF COPY must error");
+        assert_eq!(scan(&engine), vec![1, 3, 2, 4]);
+
+        drop(engine);
+        let engine = Engine::open(&root).expect("reopen");
+        assert_eq!(
+            scan(&engine),
+            vec![1, 3, 2, 4],
+            "committed COPY survivors and tombstones survive restart"
+        );
+    }
 }
