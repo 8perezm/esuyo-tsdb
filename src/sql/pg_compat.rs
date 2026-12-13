@@ -2434,6 +2434,25 @@ where
             }
             Ok(())
         }
+        sast::Statement::Delete(del) => {
+            // DELETE predicates carry $n params like SELECT WHERE
+            // (design §2.1): walk the selection (+ RETURNING items,
+            // mirroring INSERT) so placeholder counting/substitution
+            // sees them. Planner rejection of RETURNING is unchanged.
+            if let Some(sel_e) = &del.selection {
+                walk_expr_read(sel_e, f)?;
+            }
+            if let Some(ret) = &del.returning {
+                for item in ret {
+                    if let sast::SelectItem::ExprWithAlias { expr, .. } = item {
+                        walk_expr_read(expr, f)?;
+                    } else if let sast::SelectItem::UnnamedExpr(e) = item {
+                        walk_expr_read(e, f)?;
+                    }
+                }
+            }
+            Ok(())
+        }
         sast::Statement::Explain { statement, .. } => walk_stmt_read(statement, f),
         _ => Ok(()),
     }
@@ -4054,6 +4073,23 @@ where
         sast::Statement::Insert(ins) => {
             walk_insert_source_mut(ins, f)?;
             if let Some(ret) = &mut ins.returning {
+                for item in ret.iter_mut() {
+                    match item {
+                        sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,
+                        sast::SelectItem::UnnamedExpr(e) => walk_expr_mut(e, f)?,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        sast::Statement::Delete(del) => {
+            // Mirror of walk_stmt_read's DELETE arm: substitute
+            // $n params in the predicate (design §2.1).
+            if let Some(sel_e) = &mut del.selection {
+                walk_expr_mut(sel_e, f)?;
+            }
+            if let Some(ret) = &mut del.returning {
                 for item in ret.iter_mut() {
                     match item {
                         sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,

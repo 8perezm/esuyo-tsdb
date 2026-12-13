@@ -62,6 +62,22 @@ pub enum LogicalPlan {
     },
     /// `INSERT`.
     Insert(Box<InsertPlan>),
+    /// `DELETE FROM <table> [AS <alias>] [WHERE <condition>]`
+    /// (design §2.1/§5.1): one target table, predicate planned with
+    /// the same rules as a SELECT `WHERE` over that table.
+    /// `referenced_cols` indexes the target schema (column pruning
+    /// for the task-5 scan). Execution returns
+    /// [`Error::Unsupported`] until task 5 — planning must never
+    /// expose a half-correct DELETE (§24).
+    #[allow(dead_code)] // where_expr/referenced_cols read by the task-5 executor
+    Delete {
+        /// Target table name (normalized).
+        table: String,
+        /// `WHERE` expression, or `None` for whole-table delete.
+        where_expr: Option<Expr>,
+        /// Schema column indexes the predicate references.
+        referenced_cols: BTreeSet<usize>,
+    },
     /// `SELECT` (a single select, or a UNION of selects).
     Select(Box<QueryPlan>),
     /// `ALTER TABLE ...` (design §4, task B3 planning; execution is
@@ -1627,6 +1643,7 @@ pub fn plan_statement(
         sast::Statement::CreateTable(ct) => plan_create(ct, &base_ctx.ts),
         sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
+        sast::Statement::Delete(del) => plan_delete(engine, del, &base_ctx),
         sast::Statement::Drop {
             object_type,
             if_exists,
@@ -2825,6 +2842,227 @@ fn plan_insert(
         source,
         returning,
     })))
+}
+
+/// Whether a planned expression contains a subquery node
+/// (scalar / `IN` / `EXISTS`). Mirrors the iterative traversals in
+/// [`Expr::contains_aggregate`] (subquery interiors are not entered:
+/// the subquery itself is the hit). DELETE predicates reject
+/// subqueries at plan time (design §2.1).
+fn expr_contains_subquery(expr: &Expr) -> bool {
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => {
+                return true;
+            }
+            Expr::Literal(_)
+            | Expr::Column { .. }
+            | Expr::Aggregate { .. }
+            | Expr::Window { .. } => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::IsNull { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for x in list {
+                    stack.push(x);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, res) in whens {
+                    stack.push(cond);
+                    stack.push(res);
+                }
+                if let Some(x) = else_result {
+                    stack.push(x);
+                }
+            }
+            Expr::Cast { expr, .. } => stack.push(expr),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+        }
+    }
+    false
+}
+
+/// Plan `DELETE FROM <table> [AS <alias>] [WHERE ...]` (design
+/// §2.1, task 2). Exactly one plain-table target; the predicate is
+/// planned with the same `ExprPlanner` configuration as a SELECT
+/// `WHERE` (`allow_agg = false`, `allow_window = false`), plus an
+/// explicit subquery rejection. Every other DELETE surface
+/// (`RETURNING`, `USING`, MySQL `ORDER BY`/`LIMIT`, multi-table
+/// lists, joins, `OUTPUT`, hints, `ON CLUSTER`, `ONLY`/inheritance)
+/// is [`Error::Unsupported`] — rejected loudly, never approximated.
+fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Result<LogicalPlan> {
+    if !del.tables.is_empty() {
+        return unsupported("multi-table DELETE");
+    }
+    if del.using.is_some() {
+        return unsupported("DELETE ... USING");
+    }
+    if del.returning.is_some() {
+        return unsupported("DELETE ... RETURNING");
+    }
+    if del.output.is_some() {
+        return unsupported("DELETE ... OUTPUT");
+    }
+    if !del.order_by.is_empty() {
+        return unsupported("DELETE ... ORDER BY");
+    }
+    if del.limit.is_some() {
+        return unsupported("DELETE ... LIMIT");
+    }
+    if del.on_cluster.is_some() {
+        return unsupported("DELETE ... ON CLUSTER");
+    }
+    if !del.optimizer_hints.is_empty() {
+        return unsupported("DELETE optimizer hints");
+    }
+    if del.settings.is_some() {
+        return unsupported("DELETE ... SETTINGS");
+    }
+    let targets = match &del.from {
+        sast::FromTable::WithFromKeyword(tables) | sast::FromTable::WithoutKeyword(tables) => {
+            tables
+        }
+    };
+    if targets.len() != 1 {
+        return unsupported(format!(
+            "DELETE must name exactly one target table, got {}",
+            targets.len()
+        ));
+    }
+    let target = &targets[0];
+    if !target.joins.is_empty() {
+        return unsupported("DELETE with JOIN");
+    }
+    let (table, alias_name, col_aliases) = match &target.relation {
+        sast::TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } => {
+            if args.is_some() {
+                return unsupported("table-valued function as DELETE target");
+            }
+            if inheritance.is_some() {
+                return unsupported("DELETE FROM ONLY / inheritance markers");
+            }
+            if *with_ordinality
+                || !with_hints.is_empty()
+                || version.is_some()
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || sample.is_some()
+                || !index_directives.is_empty()
+            {
+                return unsupported("DELETE target table decorations (hints/partitions/sample)");
+            }
+            let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
+                Some(a) => (
+                    Some(norm_ident(&a.name)),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (None, Vec::new()),
+            };
+            (object_name_last(name)?, alias_name, col_aliases)
+        }
+        other => return unsupported(format!("DELETE target must be a plain table: {other}")),
+    };
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema().to_vec();
+    let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+    let underlying = if alias_name.is_some() {
+        Some(table.clone())
+    } else {
+        None
+    };
+    let mut columns = columns_from_schema(&schema, &qualifier, underlying);
+    apply_column_aliases(&mut columns, &col_aliases)?;
+
+    let mut aggregates: Vec<AggregateDef> = Vec::new();
+    let mut windows: Vec<WindowDef> = Vec::new();
+    let empty_aliases: HashMap<String, Expr> = HashMap::new();
+    let where_expr = match &del.selection {
+        Some(ast) => {
+            let mut planner = ExprPlanner {
+                depth: 0,
+                columns: &columns,
+                engine,
+                ctx,
+                aliases: &empty_aliases,
+                alias_mode: false,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: false,
+            };
+            let planned = planner.plan(ast, false)?;
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => {
+                    return type_error(format!("WHERE clause must be boolean, got {other}"));
+                }
+            }
+        }
+        None => None,
+    };
+    // Aggregates/windows are already rejected inside the planner
+    // (`allow_agg`/`allow_window` are false, exactly as SELECT
+    // WHERE); subqueries need the explicit check (§2.1).
+    if !aggregates.is_empty() || !windows.is_empty() {
+        return unsupported("aggregates/window functions in DELETE WHERE clause");
+    }
+    if where_expr.as_ref().is_some_and(expr_contains_subquery) {
+        return unsupported("subqueries in DELETE WHERE clause");
+    }
+    let mut referenced_cols = BTreeSet::new();
+    if let Some(e) = &where_expr {
+        e.collect_columns(&mut referenced_cols);
+    }
+    Ok(LogicalPlan::Delete {
+        table,
+        where_expr,
+        referenced_cols,
+    })
 }
 
 /// If `query`'s body (through any parenthesized layers) is `VALUES`,
@@ -6808,5 +7046,130 @@ mod tests {
         assert_eq!(p.ops, vec![AlterOp::AddColumn { id: 4 }]);
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
             .expect("insert still works");
+    }
+
+    // --- DELETE planning (design §2.1/§24 task 2) ---
+
+    fn delete_plan(e: &crate::Engine, sql: &str) -> (String, Option<Expr>, BTreeSet<usize>) {
+        match plan_sql(e, sql).expect("plan delete") {
+            LogicalPlan::Delete {
+                table,
+                where_expr,
+                referenced_cols,
+            } => (table, where_expr, referenced_cols),
+            other => panic!("expected Delete plan for {sql:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_plans_supported_forms() {
+        let e = std_engine();
+        // Bare form and MySQL-style without FROM keyword (§2.1).
+        for sql in ["DELETE FROM t", "DELETE t"] {
+            let (table, where_expr, referenced) = delete_plan(&e, sql);
+            assert_eq!(table, "t", "{sql}");
+            assert!(where_expr.is_none(), "{sql}");
+            assert!(referenced.is_empty(), "{sql}");
+        }
+        // Unqualified, table-qualified, alias-qualified references
+        // all resolve to schema column `n` (index 2).
+        for sql in [
+            "DELETE FROM t WHERE n > 1",
+            "DELETE FROM t WHERE t.n > 1",
+            "DELETE FROM t AS x WHERE x.n > 1",
+            "DELETE FROM t x WHERE x.n > 1",
+        ] {
+            let (table, where_expr, referenced) = delete_plan(&e, sql);
+            assert_eq!(table, "t", "{sql}");
+            assert!(where_expr.is_some(), "{sql}");
+            assert_eq!(referenced, BTreeSet::from([2]), "{sql}");
+        }
+        // Multi-column predicate collects every referenced column.
+        let (_, _, referenced) = delete_plan(&e, "DELETE FROM t WHERE n > 1 AND sym = 'AAPL'");
+        assert_eq!(referenced, BTreeSet::from([1, 2]));
+        // Unknown table / column are planner errors (§2.5).
+        assert!(matches!(
+            plan_err(&e, "DELETE FROM nope WHERE n > 1"),
+            Error::TableNotFound(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "DELETE FROM t WHERE nope > 1"),
+            Error::UnknownColumn(_)
+        ));
+        // Non-boolean WHERE is a type error, as in SELECT.
+        assert!(matches!(
+            plan_err(&e, "DELETE FROM t WHERE n"),
+            Error::TypeError(_)
+        ));
+    }
+
+    #[test]
+    fn delete_rejects_unsupported_clauses() {
+        let e = std_engine();
+        // Clauses the generic parser surfaces on the Delete node:
+        // each must be Unsupported at plan time (§2.1/D10), never a
+        // silent approximation.
+        for sql in [
+            "DELETE FROM t WHERE n > 1 RETURNING n",
+            "DELETE FROM t USING t AS u WHERE u.n > 1",
+            "DELETE FROM t, t WHERE n > 1",
+            "DELETE FROM ONLY t WHERE n > 1",
+            "DELETE FROM t AS x JOIN t AS y ON x.n = y.n WHERE x.n > 1",
+        ] {
+            match plan_err(&e, sql) {
+                Error::Unsupported(msg) => {
+                    assert!(!msg.is_empty(), "{sql}");
+                }
+                other => panic!("expected Unsupported for {sql:?}, got {other:?}"),
+            }
+        }
+        // MySQL-flavoured LIMIT / multi-table lists may be rejected
+        // by the parser before planning depending on dialect
+        // surface; either way they must error, never plan.
+        for sql in [
+            "DELETE FROM t WHERE n > 1 LIMIT 1",
+            "DELETE FROM t WHERE n > 1 ORDER BY n LIMIT 1",
+            "DELETE t FROM t WHERE n > 1",
+        ] {
+            assert!(plan_sql(&e, sql).is_err(), "must reject: {sql}");
+        }
+        // Aggregates, windows and subqueries in WHERE are rejected
+        // exactly as in a SELECT WHERE (§2.1).
+        assert!(plan_sql(&e, "DELETE FROM t WHERE count(*) > 1").is_err());
+        assert!(matches!(
+            plan_err(&e, "DELETE FROM t WHERE row_number() OVER () > 1"),
+            Error::Unsupported(_)
+        ));
+        match plan_err(&e, "DELETE FROM t WHERE n IN (SELECT n FROM t)") {
+            Error::Unsupported(msg) => assert!(msg.contains("subquer"), "{msg}"),
+            other => panic!("expected Unsupported subquery, got {other:?}"),
+        }
+        assert!(matches!(
+            plan_err(&e, "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t)"),
+            Error::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn delete_parameterised_predicate_plans_and_executor_stub() {
+        let e = std_engine();
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        // Parameter binding succeeds and the statement plans; the
+        // executor stub (task 5 pending) is the only rejection.
+        match e.execute_params_typed("DELETE FROM t WHERE n > $1", &[Value::Long(0)], &[]) {
+            Err(Error::Unsupported(msg)) => assert!(msg.contains("task 5"), "{msg}"),
+            other => panic!("expected Unsupported (executor stub), got {other:?}"),
+        }
+        // Plain execution hits the same stub and deletes nothing.
+        match e.execute("DELETE FROM t WHERE n > 0") {
+            Err(Error::Unsupported(msg)) => assert!(msg.contains("task 5"), "{msg}"),
+            other => panic!("expected Unsupported (executor stub), got {other:?}"),
+        }
+        // The row survived the stubbed deletes; engine still usable.
+        e.execute("INSERT INTO t VALUES ('2026-12-11 11:00:00', 'B', 2)")
+            .expect("insert still works");
+        e.execute("SELECT COUNT(*) FROM t")
+            .expect("select still works");
     }
 }

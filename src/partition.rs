@@ -202,6 +202,680 @@ pub(crate) fn write_closed_marker(partition_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Live generation name for the `.deleted` pointer binding (design
+/// §4.2): the basename `CURRENT` names, or `-` ([`LEGACY_GEN_NAME`])
+/// for legacy generation 0 (columns in the partition root). A
+/// same-node flip guard only — never a cross-node identity (§1.4).
+#[allow(dead_code)] // consumed by task 3 recovery seeding
+pub(crate) fn live_generation_name(partition_root: &Path) -> String {
+    if let Ok(text) = fs::read_to_string(partition_root.join(CURRENT_FILE)) {
+        let name = text.trim();
+        if is_generation_name(name) {
+            return name.to_string();
+        }
+    }
+    LEGACY_GEN_NAME.to_string()
+}
+
+/// Pointer file making a tombstone bitmap live (design §4.1). The
+/// only file that makes a bitmap visible; rewritten by temp-write +
+/// fsync + rename + dir fsync (`atomic_write_current` discipline).
+pub const DELETED_POINTER_FILE: &str = ".deleted";
+
+/// Layout-descriptor file (design §4.6). Written by the single
+/// generation-flip writer (task 5b wires seal/close/vacuum flips);
+/// absent on pre-upgrade partitions. Read/validated here as pure
+/// plumbing for tasks 3/5/5b.
+pub const LAYOUT_FILE: &str = ".layout";
+
+/// Generation name recorded for legacy generation-0 partitions
+/// (columns in the partition root) in `.deleted` pointers and
+/// [`DeletedState`] gen bindings (design §4.2).
+pub const LEGACY_GEN_NAME: &str = "-";
+
+/// Per-partition layout identity (design §4.6): physical row
+/// positions in a tombstone bitmap are meaningful only under one
+/// descriptor. `epoch` advances per layout event (flip writer only);
+/// `body_rows`/`parted_crc`/`dict_crc` pin seal timing and the
+/// sealed permutation. Descriptor equality is the replication fence
+/// check (§8.4.5); the generation name alone never fences cross-node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayoutDesc {
+    /// Per-partition layout-event counter.
+    pub epoch: u64,
+    /// `.parted` body size (0 = unsealed marker).
+    pub body_rows: u64,
+    /// CRC-32C over the `.parted` offsets table.
+    pub parted_crc: u32,
+    /// CRC-32C over the dictionary contents frozen at seal time
+    /// (0 for unsealed partitions).
+    pub dict_crc: u32,
+}
+
+fn deleted_corrupt(what: String) -> Error {
+    Error::CorruptColumnFile(format!("deleted bitmap: {what}"))
+}
+
+fn parse_hex_u32(field: &str, what: &str) -> Result<u32> {
+    if field.is_empty() || field.len() > 8 || !field.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(deleted_corrupt(format!(
+            "bad {what} field {field:?} (expected up to 8 hex digits)"
+        )));
+    }
+    u32::from_str_radix(field, 16)
+        .map_err(|_| deleted_corrupt(format!("bad {what} field {field:?}")))
+}
+
+fn parse_u64_field(field: &str, what: &str) -> Result<u64> {
+    field
+        .parse::<u64>()
+        .map_err(|_| deleted_corrupt(format!("bad {what} field {field:?}")))
+}
+
+impl LayoutDesc {
+    /// Canonical `.layout` line (design Appendix B).
+    pub fn to_line(self) -> String {
+        format!(
+            "v1 {} {} {:08x} {:08x}\n",
+            self.epoch, self.body_rows, self.parted_crc, self.dict_crc
+        )
+    }
+
+    /// Parse a `.layout` line. Malformed text is
+    /// [`Error::CorruptColumnFile`] (loud, never a guessed descriptor).
+    pub fn parse_line(text: &str) -> Result<Self> {
+        let mut it = text.split_whitespace();
+        let version = it.next().unwrap_or_default();
+        if version != "v1" {
+            return Err(deleted_corrupt(format!(
+                "bad .layout version {version:?} (expected v1)"
+            )));
+        }
+        let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
+        let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
+        let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
+        let dict_crc = parse_hex_u32(it.next().unwrap_or_default(), "dict_crc")?;
+        if it.next().is_some() {
+            return Err(deleted_corrupt(
+                ".layout line has trailing fields".to_string(),
+            ));
+        }
+        Ok(LayoutDesc {
+            epoch,
+            body_rows,
+            parted_crc,
+            dict_crc,
+        })
+    }
+
+    /// Read `<partition_root>/.layout`; `Ok(None)` when absent
+    /// (pre-upgrade partition — bootstrap derives it, §8.4.7).
+    #[allow(dead_code)] // wired by tasks 3/5b descriptor plumbing
+    pub fn read_from(partition_root: &Path) -> Result<Option<Self>> {
+        let path = partition_root.join(LAYOUT_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(Self::parse_line(&text)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    /// Atomically write `<partition_root>/.layout` (temp + fsync +
+    /// rename + dir fsync), beside the `CURRENT` flip it describes
+    /// (§4.6 single-writer rule; the flip paths call this in task 5b).
+    #[allow(dead_code)] // wired by task 5b's single flip writer
+    pub fn write_atomic(&self, partition_root: &Path) -> Result<()> {
+        use std::io::Write;
+        let tmp = partition_root.join(".layout.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(self.to_line().as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, partition_root.join(LAYOUT_FILE))?;
+        sync_dir_best_effort(partition_root);
+        Ok(())
+    }
+}
+
+/// Byte length of a tombstone bitmap covering `snapshot_end` rows:
+/// `ceil(snapshot_end / 8)` (design §4.2; whole mode is length 0).
+pub(crate) fn deleted_bitmap_len(snapshot_end: u64) -> u64 {
+    snapshot_end.div_ceil(8)
+}
+
+/// In-memory tombstone bitmap (design §4.2): physical row `i` is
+/// byte `i / 8`, bit `1 << (i % 8)` (LSB-first). Length is
+/// `ceil(snapshot_end / 8)`; bits at `>= snapshot_end` are always 0
+/// (validated on load, §18 step 4). Raw file bytes are exactly
+/// [`DeletedBitmap::as_bytes`] — length/CRC live in the `.deleted`
+/// pointer, so the file is mmap-able directly as bits.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code)] // executor (task 5) drives the scan; plumbing lands here
+pub struct DeletedBitmap {
+    bits: Vec<u8>,
+    snapshot_end: usize,
+}
+
+#[allow(dead_code)] // see above
+impl DeletedBitmap {
+    /// Zeroed bitmap for rows `[0, snapshot_end)`.
+    pub fn new(snapshot_end: usize) -> Self {
+        DeletedBitmap {
+            bits: vec![0; deleted_bitmap_len(snapshot_end as u64) as usize],
+            snapshot_end,
+        }
+    }
+
+    /// Validate raw bytes as a bitmap for `snapshot_end` rows:
+    /// exact length `ceil(snapshot_end / 8)` and zero padding bits
+    /// beyond `snapshot_end` in the last byte.
+    pub fn from_bytes(bytes: Vec<u8>, snapshot_end: usize) -> Result<Self> {
+        let want = deleted_bitmap_len(snapshot_end as u64) as usize;
+        if bytes.len() != want {
+            return Err(deleted_corrupt(format!(
+                "bitmap length {} != ceil(snapshot_end {snapshot_end} / 8) = {want}",
+                bytes.len()
+            )));
+        }
+        let rem = snapshot_end % 8;
+        if rem != 0 {
+            if let Some(last) = bytes.last() {
+                let bad = last & (0xFFu8 << rem);
+                if bad != 0 {
+                    return Err(deleted_corrupt(format!(
+                        "bitmap has bits set beyond snapshot_end {snapshot_end} \
+                         (last byte {last:#04x})"
+                    )));
+                }
+            }
+        }
+        Ok(DeletedBitmap {
+            bits: bytes,
+            snapshot_end,
+        })
+    }
+
+    /// Rows the scan universe covered when this bitmap was built.
+    pub fn snapshot_end(&self) -> usize {
+        self.snapshot_end
+    }
+
+    /// Raw bit-packed bytes (the on-disk `.del-<txid>.bm` content).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bits
+    }
+
+    /// Bitmap byte length (`ceil(snapshot_end / 8)`).
+    pub fn len(&self) -> usize {
+        self.bits.len()
+    }
+
+    /// Whether the bitmap covers zero rows (zero bytes).
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    /// Mark `row` deleted. Rows `>= snapshot_end` are outside the
+    /// scan universe and are ignored (never set — §4.2 invariant).
+    pub fn set(&mut self, row: usize) {
+        if row < self.snapshot_end {
+            self.bits[row >> 3] |= 1 << (row & 7);
+        }
+    }
+
+    /// Clear the tombstone for `row` (no-op beyond `snapshot_end`).
+    pub fn clear(&mut self, row: usize) {
+        if row < self.snapshot_end {
+            self.bits[row >> 3] &= !(1 << (row & 7));
+        }
+    }
+
+    /// Whether `row` is tombstoned (false beyond `snapshot_end`).
+    pub fn is_set(&self, row: usize) -> bool {
+        row < self.snapshot_end && (self.bits[row >> 3] >> (row & 7)) & 1 == 1
+    }
+
+    /// Set bits below `snapshot_end` — the `deleted_count` stored in
+    /// the pointer and validated on load (§18 step 4). Padding bits
+    /// are excluded by construction (and rejected by `from_bytes`).
+    pub fn popcount(&self) -> usize {
+        self.popcount_below(self.snapshot_end)
+    }
+
+    /// Set bits below `min(end, snapshot_end)` (design §4.4 live-count
+    /// arithmetic; whole-mode callers use [`DeletedState::deleted_below`]).
+    pub fn popcount_below(&self, end: usize) -> usize {
+        let end = end.min(self.snapshot_end);
+        let whole_bytes = end / 8;
+        let mut count: usize = self.bits[..whole_bytes]
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum();
+        let rem = end % 8;
+        if rem != 0 {
+            if let Some(b) = self.bits.get(whole_bytes) {
+                count += (b & ((1u8 << rem) - 1)).count_ones() as usize;
+            }
+        }
+        count
+    }
+
+    /// Successor merge (design §5.4): OR `other`'s bits into this
+    /// bitmap, extending with zero bytes to the larger
+    /// `snapshot_end` first — positions never shift within a layout,
+    /// so extension is always safe.
+    pub fn or_extend(&mut self, other: &DeletedBitmap) {
+        if other.snapshot_end > self.snapshot_end {
+            self.bits
+                .resize(deleted_bitmap_len(other.snapshot_end as u64) as usize, 0);
+            self.snapshot_end = other.snapshot_end;
+        }
+        for (dst, src) in self.bits.iter_mut().zip(other.bits.iter()) {
+            *dst |= src;
+        }
+    }
+}
+
+/// File name of a published-candidate bitmap (design §4.1).
+pub(crate) fn deleted_bitmap_file_name(txid: u64) -> String {
+    format!(".del-{txid}.bm")
+}
+
+/// File name of scan staging for `txid` (design §4.1; never visible,
+/// never referenced by a pointer).
+#[allow(dead_code)] // written by the task-5 executor scan
+pub(crate) fn deleted_bitmap_staging_name(txid: u64) -> String {
+    format!(".del-{txid}.bm.tmp")
+}
+
+/// Write a bitmap durably for the pointer flip (design §4.1 fsync
+/// discipline): staging `.del-<txid>.bm.tmp`, fsync, rename to
+/// `.del-<txid>.bm`, dir fsync — all *before* the commit marker the
+/// executor writes next (task 5). Returns the final path.
+#[allow(dead_code)] // driven by the task-5 executor publish
+pub(crate) fn write_deleted_bitmap(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    use std::io::Write;
+    let staging = partition_root.join(deleted_bitmap_staging_name(txid));
+    {
+        let mut f = File::create(&staging)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    let target = partition_root.join(deleted_bitmap_file_name(txid));
+    fs::rename(&staging, &target)?;
+    sync_dir_best_effort(partition_root);
+    Ok(target)
+}
+
+/// Read a whole bitmap file (task 3 recovery/seeding validates it
+/// against its pointer via [`validate_deleted_pointer`]).
+#[allow(dead_code)] // driven by task 3 recovery/seeding
+pub(crate) fn read_deleted_bitmap(path: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read(path)?)
+}
+
+/// The `.deleted` pointer (design §4.2, Appendix B): one
+/// newline-terminated, space-separated line naming the live bitmap,
+/// its layout binding, and its CRC/length/popcount cross-checks.
+/// `bitmap_len == 0` is whole-partition mode (§5.5): no bitmap file
+/// exists and every row below `snapshot_end` is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // recovery (task 3) / executor (task 5) drive these
+pub struct DeletedPointer {
+    /// DELETE transaction that produced this bitmap (orphan-GC identity).
+    pub txid: u64,
+    /// Local generation binding (`gen-000003`, or `-` for legacy gen 0).
+    pub gen_name: String,
+    /// Layout descriptor the bitmap's positions refer to (§4.6).
+    pub layout: LayoutDesc,
+    /// Scan universe bound: bits `>= snapshot_end` are always 0.
+    pub snapshot_end: u64,
+    /// Bits set below `snapshot_end` (or `snapshot_end` in whole mode).
+    pub deleted_count: u64,
+    /// Byte length of `.del-<txid>.bm` (0 = whole-partition mode).
+    pub bitmap_len: u64,
+    /// CRC-32C of the bitmap bytes (0 when `bitmap_len == 0`).
+    pub crc32c: u32,
+}
+
+#[allow(dead_code)] // see above
+impl DeletedPointer {
+    /// Pointer for a scanned bitmap: length, popcount and CRC are
+    /// derived from `bitmap` so the stored cross-checks cannot drift
+    /// from the bytes at write time.
+    pub fn from_bitmap(
+        txid: u64,
+        gen_name: String,
+        layout: LayoutDesc,
+        bitmap: &DeletedBitmap,
+    ) -> Self {
+        DeletedPointer {
+            txid,
+            gen_name,
+            layout,
+            snapshot_end: bitmap.snapshot_end() as u64,
+            deleted_count: bitmap.popcount() as u64,
+            bitmap_len: bitmap.len() as u64,
+            crc32c: crate::repl::log::crc32c(bitmap.as_bytes()),
+        }
+    }
+
+    /// Whole-partition pointer (§5.5): no bitmap file, every row
+    /// below `snapshot_end` deleted by definition.
+    pub fn for_whole_partition(
+        txid: u64,
+        gen_name: String,
+        layout: LayoutDesc,
+        snapshot_end: u64,
+    ) -> Self {
+        DeletedPointer {
+            txid,
+            gen_name,
+            layout,
+            snapshot_end,
+            deleted_count: snapshot_end,
+            bitmap_len: 0,
+            crc32c: 0,
+        }
+    }
+
+    /// Canonical pointer line (design Appendix B): CRCs as 8
+    /// lowercase hex digits.
+    pub fn to_line(&self) -> String {
+        format!(
+            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}\n",
+            self.txid,
+            self.gen_name,
+            self.layout.epoch,
+            self.layout.body_rows,
+            self.layout.parted_crc,
+            self.layout.dict_crc,
+            self.snapshot_end,
+            self.deleted_count,
+            self.bitmap_len,
+            self.crc32c
+        )
+    }
+
+    /// Parse a pointer line. Malformed text is
+    /// [`Error::CorruptColumnFile`] — a committed pointer that cannot
+    /// be parsed must fail the open loudly (§18 step 4), never be
+    /// silently dropped (that would resurrect acked deletions).
+    pub fn parse_line(text: &str) -> Result<Self> {
+        let mut it = text.split_whitespace();
+        let version = it.next().unwrap_or_default();
+        if version != "v1" {
+            return Err(deleted_corrupt(format!(
+                "bad .deleted version {version:?} (expected v1)"
+            )));
+        }
+        let txid = parse_u64_field(it.next().unwrap_or_default(), "txid")?;
+        let gen_name = it.next().unwrap_or_default().to_string();
+        if gen_name != LEGACY_GEN_NAME && !is_generation_name(&gen_name) {
+            return Err(deleted_corrupt(format!(
+                "bad gen_name {gen_name:?} (expected `-` or gen-<digits>)"
+            )));
+        }
+        let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
+        let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
+        let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
+        let dict_crc = parse_hex_u32(it.next().unwrap_or_default(), "dict_crc")?;
+        let snapshot_end = parse_u64_field(it.next().unwrap_or_default(), "snapshot_end")?;
+        let deleted_count = parse_u64_field(it.next().unwrap_or_default(), "deleted_count")?;
+        let bitmap_len = parse_u64_field(it.next().unwrap_or_default(), "bitmap_len")?;
+        let crc32c = parse_hex_u32(it.next().unwrap_or_default(), "crc32c")?;
+        if it.next().is_some() {
+            return Err(deleted_corrupt(
+                ".deleted line has trailing fields".to_string(),
+            ));
+        }
+        Ok(DeletedPointer {
+            txid,
+            gen_name,
+            layout: LayoutDesc {
+                epoch,
+                body_rows,
+                parted_crc,
+                dict_crc,
+            },
+            snapshot_end,
+            deleted_count,
+            bitmap_len,
+            crc32c,
+        })
+    }
+
+    /// Path of the bitmap file this pointer names.
+    pub fn bitmap_path(&self, partition_root: &Path) -> PathBuf {
+        partition_root.join(deleted_bitmap_file_name(self.txid))
+    }
+
+    /// Atomically publish this pointer (temp + fsync + rename + dir
+    /// fsync, the `atomic_write_current` discipline). The rename is
+    /// the local point at which the bitmap becomes live; recovery
+    /// roll-forward (§18 step 3) redoes it idempotently.
+    pub fn write_atomic(&self, partition_root: &Path) -> Result<()> {
+        use std::io::Write;
+        let tmp = partition_root.join(".deleted.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(self.to_line().as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, partition_root.join(DELETED_POINTER_FILE))?;
+        sync_dir_best_effort(partition_root);
+        Ok(())
+    }
+
+    /// Read `<partition_root>/.deleted`; `Ok(None)` when absent
+    /// (partition never deleted from — the common case).
+    pub fn read_from(partition_root: &Path) -> Result<Option<Self>> {
+        let path = partition_root.join(DELETED_POINTER_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(Self::parse_line(&text)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+}
+
+/// Outcome of validating a pointer against live partition state
+/// (design §18 step 4). Inert outcomes mean "no tombstones" (the
+/// intervening layout event superseded the pointer — GC it); any
+/// mismatch on a *live* pointer is a hard [`Error::CorruptColumnFile`]
+/// from [`validate_deleted_pointer`], never inert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // recovery (task 3) consumes this
+pub enum DeletedPointerState {
+    /// Pointer, descriptor, bitmap length/CRC/popcount all agree.
+    Live,
+    /// `gen_name` != live generation: a seal/vacuum flip superseded it.
+    InertGenMismatch,
+    /// Layout descriptor != `.layout`: layout event intervened.
+    InertLayoutMismatch,
+}
+
+/// Pure §18-step-4 validation of a committed pointer against the
+/// recovered partition: gen/layout binding first (mismatch = inert,
+/// not an error), then — for a live pointer — `snapshot_end <=
+/// physical_rows`, bitmap length (file/pointer/`ceil(snapshot_end/8)`
+/// agreement; whole mode: empty bitmap, `crc == 0`,
+/// `deleted_count == snapshot_end`), CRC-32C, popcount below
+/// `snapshot_end`, and zero padding bits. Any live-pointer mismatch
+/// is [`Error::CorruptColumnFile`]: silently dropping the pointer
+/// would resurrect acked deletions — the one unforgivable failure.
+#[allow(dead_code)] // recovery (task 3) consumes this
+pub fn validate_deleted_pointer(
+    pointer: &DeletedPointer,
+    bitmap: &[u8],
+    live_gen: &str,
+    layout: &LayoutDesc,
+    physical_rows: u64,
+) -> Result<DeletedPointerState> {
+    if pointer.gen_name != live_gen {
+        return Ok(DeletedPointerState::InertGenMismatch);
+    }
+    if pointer.layout != *layout {
+        return Ok(DeletedPointerState::InertLayoutMismatch);
+    }
+    let corrupt = |what: String| {
+        Err(deleted_corrupt(format!(
+            "tx {} in live generation {live_gen}: {what}",
+            pointer.txid
+        )))
+    };
+    if pointer.snapshot_end > physical_rows {
+        return corrupt(format!(
+            "snapshot_end {} exceeds recovered physical rows {physical_rows}",
+            pointer.snapshot_end
+        ));
+    }
+    let snapshot_end = pointer.snapshot_end as usize;
+    if pointer.bitmap_len == 0 {
+        // Whole-partition mode (§5.5): no file, count by definition.
+        if !bitmap.is_empty() {
+            return corrupt(format!(
+                "whole-mode pointer (bitmap_len 0) but bitmap has {} bytes",
+                bitmap.len()
+            ));
+        }
+        if pointer.crc32c != 0 {
+            return corrupt(format!(
+                "whole-mode pointer crc {:#010x} != 0",
+                pointer.crc32c
+            ));
+        }
+        if pointer.deleted_count != pointer.snapshot_end {
+            return corrupt(format!(
+                "whole-mode deleted_count {} != snapshot_end {}",
+                pointer.deleted_count, pointer.snapshot_end
+            ));
+        }
+        return Ok(DeletedPointerState::Live);
+    }
+    if bitmap.len() as u64 != pointer.bitmap_len {
+        return corrupt(format!(
+            "bitmap file length {} != pointer bitmap_len {}",
+            bitmap.len(),
+            pointer.bitmap_len
+        ));
+    }
+    let want_len = deleted_bitmap_len(pointer.snapshot_end);
+    if pointer.bitmap_len != want_len {
+        return corrupt(format!(
+            "bitmap_len {} != ceil(snapshot_end {} / 8) = {want_len}",
+            pointer.bitmap_len, pointer.snapshot_end
+        ));
+    }
+    let computed_crc = crate::repl::log::crc32c(bitmap);
+    if computed_crc != pointer.crc32c {
+        return corrupt(format!(
+            "bitmap CRC {computed_crc:#010x} != pointer {:#010x}",
+            pointer.crc32c
+        ));
+    }
+    // Length already pinned to ceil(snapshot_end/8); this validates
+    // the padding-bit invariant and yields the popcount cross-check.
+    let checked = DeletedBitmap::from_bytes(bitmap.to_vec(), snapshot_end).map_err(|e| {
+        deleted_corrupt(format!(
+            "tx {} in live generation {live_gen}: {e}",
+            pointer.txid
+        ))
+    })?;
+    let popcount = checked.popcount() as u64;
+    if popcount != pointer.deleted_count {
+        return corrupt(format!(
+            "bitmap popcount {popcount} != pointer deleted_count {}",
+            pointer.deleted_count
+        ));
+    }
+    Ok(DeletedPointerState::Live)
+}
+
+/// Live tombstone state for one partition (design §4.3): immutable
+/// behind `Arc`, so a query snapshot pins the exact state it started
+/// with. Empty `bitmap` = whole-partition mode (every row below
+/// `snapshot_end` deleted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // seeded by task 3, read by task 4 readers
+pub struct DeletedState {
+    /// DELETE transaction that produced this state.
+    pub txid: u64,
+    /// Local generation binding (`-` = legacy gen 0).
+    pub gen_name: String,
+    /// Layout descriptor the bitmap's positions refer to.
+    pub layout: LayoutDesc,
+    /// Scan universe bound captured at statement start (§2.2).
+    pub snapshot_end: usize,
+    /// Bits set below `snapshot_end` (or `snapshot_end` in whole mode).
+    pub deleted_count: usize,
+    /// Raw bitmap bytes; empty in whole-partition mode.
+    pub bitmap: Arc<[u8]>,
+}
+
+#[allow(dead_code)] // see above
+impl DeletedState {
+    /// Build from a *validated* pointer + bitmap bytes (validate via
+    /// [`validate_deleted_pointer`] first — §18 step 4).
+    pub fn from_validated(pointer: &DeletedPointer, bitmap: Vec<u8>) -> Self {
+        DeletedState {
+            txid: pointer.txid,
+            gen_name: pointer.gen_name.clone(),
+            layout: pointer.layout,
+            snapshot_end: pointer.snapshot_end as usize,
+            deleted_count: pointer.deleted_count as usize,
+            bitmap: Arc::from(bitmap.into_boxed_slice()),
+        }
+    }
+
+    /// Whether this is whole-partition mode (no bitmap file).
+    pub fn is_whole_mode(&self) -> bool {
+        self.bitmap.is_empty() && self.deleted_count == self.snapshot_end
+    }
+
+    /// Whether physical `row` is tombstoned.
+    pub fn is_deleted(&self, row: usize) -> bool {
+        if row >= self.snapshot_end {
+            return false;
+        }
+        if self.bitmap.is_empty() {
+            return true; // whole mode: everything below snapshot_end
+        }
+        (self.bitmap[row >> 3] >> (row & 7)) & 1 == 1
+    }
+
+    /// Tombstoned rows below `end` (design §4.4): whole mode counts
+    /// `min(end, snapshot_end)`; bitmap mode popcounts the prefix.
+    pub fn deleted_below(&self, end: usize) -> usize {
+        let upto = end.min(self.snapshot_end);
+        if self.bitmap.is_empty() {
+            return upto;
+        }
+        let whole_bytes = upto / 8;
+        let mut count: usize = self.bitmap[..whole_bytes]
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum();
+        let rem = upto % 8;
+        if rem != 0 {
+            if let Some(b) = self.bitmap.get(whole_bytes) {
+                count += (b & ((1u8 << rem) - 1)).count_ones() as usize;
+            }
+        }
+        count
+    }
+
+    /// Live rows visible to a snapshot ending at `end` (§4.4).
+    pub fn live_below(&self, end: usize) -> usize {
+        end.saturating_sub(self.deleted_below(end))
+    }
+}
+
 /// Live row count of a partition directory (min over column files in
 /// the live generation; missing directory/file counts as 0).
 pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -> usize {
@@ -1530,6 +2204,14 @@ pub struct Partition {
     /// Cached cluster column from `.attrs` (double option: outer =
     /// resolved).
     cluster_cache: Arc<Mutex<Option<Option<String>>>>,
+    /// Tombstone state pinned to this handle (design §4.3/§10.1).
+    /// `None` = no live `.deleted` pointer (the pre-DELETE default —
+    /// every existing constructor is unaffected). Plain per-handle
+    /// value (not shared-`Arc<Mutex>` like the mmap caches):
+    /// [`Partition::snapshot_clone`] copies it, so a query snapshot
+    /// keeps the pre-publish state for its whole duration even if
+    /// the template is later re-seeded (task 3) / published (task 5).
+    deleted_state: Option<Arc<DeletedState>>,
 }
 
 impl Partition {
@@ -1550,6 +2232,7 @@ impl Partition {
             row_count_hint: Mutex::new(None),
             parted_cache: Arc::new(Mutex::new(HashMap::new())),
             cluster_cache: Arc::new(Mutex::new(None)),
+            deleted_state: None,
         }
     }
 
@@ -1655,7 +2338,24 @@ impl Partition {
             row_count_hint: Mutex::new(Some(row_count)),
             parted_cache: Arc::clone(&self.parted_cache),
             cluster_cache: Arc::clone(&self.cluster_cache),
+            deleted_state: self.deleted_state.clone(),
         }
+    }
+
+    /// Tombstone state pinned to this handle (design §4.3): `None`
+    /// when the partition has no live `.deleted` pointer. Readers
+    /// (task 4) treat `None` exactly as before DELETE existed.
+    #[allow(dead_code)] // read by task 4 reader integration
+    pub fn deleted_state(&self) -> Option<&Arc<DeletedState>> {
+        self.deleted_state.as_ref()
+    }
+
+    /// Pin (or clear) this handle's tombstone state. Seeding at open
+    /// is task 3; publish is task 5. Snapshot clones keep their own
+    /// pin regardless of later calls on the template.
+    #[allow(dead_code)] // driven by tasks 3/5 seeding + publish
+    pub(crate) fn set_deleted_state(&mut self, state: Option<Arc<DeletedState>>) {
+        self.deleted_state = state;
     }
 
     /// Pin the row-count watermark returned by [`Partition::row_count`]
@@ -1701,6 +2401,9 @@ impl Partition {
         *crate::lock(&self.cluster_cache) = None;
         *crate::lock(&self.attrs_cache) = None;
         *crate::lock(&self.row_count_hint) = None;
+        // Recovered handles re-seed tombstones at open (task 3);
+        // never carry a pre-recovery pin across truncation.
+        self.deleted_state = None;
         Ok(report)
     }
 
@@ -1724,6 +2427,7 @@ impl Partition {
         crate::lock(&self.parted_cache).clear();
         *crate::lock(&self.cluster_cache) = None;
         *crate::lock(&self.row_count_hint) = None;
+        self.deleted_state = None;
         Ok(())
     }
 
@@ -2643,5 +3347,302 @@ mod tests {
             res.is_err(),
             "close must fail when the .closed dir sync fails"
         );
+    }
+
+    // --- DELETE tombstone plumbing (design §4, task 1) ---
+
+    fn test_layout() -> LayoutDesc {
+        LayoutDesc {
+            epoch: 3,
+            body_rows: 100,
+            parted_crc: 0xDEAD_BEEF,
+            dict_crc: 0x1234_5678,
+        }
+    }
+
+    #[test]
+    fn deleted_bitmap_roundtrip_boundary_sizes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for snapshot_end in [0usize, 1, 7, 8, 9, 262_144] {
+            let mut bm = DeletedBitmap::new(snapshot_end);
+            assert_eq!(bm.len(), snapshot_end.div_ceil(8), "len for {snapshot_end}");
+            if snapshot_end > 0 {
+                bm.set(0);
+                bm.set(snapshot_end - 1);
+                bm.set(snapshot_end / 2);
+            }
+            // Out-of-universe rows are never set (§4.2 invariant).
+            bm.set(snapshot_end);
+            bm.set(snapshot_end + 100);
+            let want: Vec<usize> = (0..snapshot_end).filter(|&r| bm.is_set(r)).collect();
+            assert_eq!(bm.popcount(), want.len(), "popcount for {snapshot_end}");
+            // Staging write -> .bm rename -> read back -> validate.
+            let path = write_deleted_bitmap(dir.path(), 42 + snapshot_end as u64, bm.as_bytes())
+                .expect("write bitmap");
+            assert!(path.exists());
+            let raw = read_deleted_bitmap(&path).expect("read bitmap");
+            let back = DeletedBitmap::from_bytes(raw, snapshot_end).expect("bitmap parses");
+            assert_eq!(back, bm, "round-trip at {snapshot_end} rows");
+            assert_eq!(back.popcount_below(snapshot_end), want.len());
+            if snapshot_end > 0 {
+                assert!(back.is_set(snapshot_end - 1));
+                assert!(!back.is_set(snapshot_end));
+            }
+        }
+    }
+
+    #[test]
+    fn deleted_bitmap_bit_order_is_lsb_first() {
+        let mut bm = DeletedBitmap::new(16);
+        bm.set(1);
+        bm.set(8);
+        bm.set(15);
+        assert_eq!(bm.as_bytes(), &[0b10, 0b1000_0001]);
+        bm.clear(8);
+        assert_eq!(bm.as_bytes(), &[0b10, 0b1000_0000]);
+        assert_eq!(bm.popcount(), 2);
+        assert_eq!(bm.popcount_below(8), 1);
+        assert_eq!(bm.popcount_below(9), 1);
+        assert_eq!(bm.popcount_below(16), 2);
+    }
+
+    #[test]
+    fn deleted_bitmap_successor_or_extends() {
+        // §5.4: extend with zeros to the larger snapshot_end, OR bits.
+        let mut old = DeletedBitmap::new(8);
+        old.set(1);
+        let mut new = DeletedBitmap::new(16);
+        new.set(9);
+        new.or_extend(&old);
+        assert_eq!(new.snapshot_end(), 16);
+        assert!(new.is_set(1) && new.is_set(9));
+        assert_eq!(new.popcount(), 2);
+        // Reverse order: old extended by the new universe.
+        let mut successor = old.clone();
+        successor.or_extend(&new);
+        assert_eq!(successor, new);
+    }
+
+    #[test]
+    fn deleted_pointer_roundtrip_whole_mode_and_legacy_gen() {
+        let mut bm = DeletedBitmap::new(9);
+        bm.set(0);
+        bm.set(8);
+        let ptr = DeletedPointer::from_bitmap(77, "-".to_string(), test_layout(), &bm);
+        assert_eq!(ptr.bitmap_len, 2);
+        assert_eq!(ptr.deleted_count, 2);
+        assert_eq!(ptr.crc32c, crate::repl::log::crc32c(bm.as_bytes()));
+        let line = ptr.to_line();
+        assert!(
+            line.starts_with("v1 77 - 3 100 deadbeef 12345678 9 2 2 "),
+            "{line}"
+        );
+        assert!(line.ends_with('\n'));
+        assert_eq!(DeletedPointer::parse_line(&line).expect("parse"), ptr);
+
+        // Whole mode: length 0, crc 0, deleted_count == snapshot_end.
+        let whole = DeletedPointer::for_whole_partition(78, "gen-000003".into(), test_layout(), 41);
+        let line = whole.to_line();
+        assert!(line.contains(" gen-000003 "), "{line}");
+        let parsed = DeletedPointer::parse_line(&line).expect("parse whole");
+        assert_eq!(parsed, whole);
+        assert_eq!(parsed.bitmap_len, 0);
+        assert_eq!(parsed.crc32c, 0);
+        assert_eq!(parsed.deleted_count, 41);
+    }
+
+    #[test]
+    fn deleted_pointer_file_write_read_and_live_gen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Legacy generation 0: no CURRENT -> "-".
+        assert_eq!(live_generation_name(dir.path()), "-");
+        let mut bm = DeletedBitmap::new(5);
+        bm.set(2);
+        let ptr = DeletedPointer::from_bitmap(9, "-".into(), test_layout(), &bm);
+        ptr.write_atomic(dir.path()).expect("write pointer");
+        assert_eq!(
+            DeletedPointer::read_from(dir.path()).expect("read pointer"),
+            Some(ptr.clone())
+        );
+        // Gen-named generation resolves from CURRENT.
+        fs::write(dir.path().join(CURRENT_FILE), "gen-000003\n").expect("CURRENT");
+        assert_eq!(live_generation_name(dir.path()), "gen-000003");
+        // Absent pointer reads as None (never-deleted partition).
+        let other = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            DeletedPointer::read_from(other.path()).expect("absent"),
+            None
+        );
+        assert_eq!(
+            LayoutDesc::read_from(other.path()).expect("absent layout"),
+            None
+        );
+        // .layout round-trip.
+        test_layout()
+            .write_atomic(dir.path())
+            .expect("write layout");
+        assert_eq!(
+            LayoutDesc::read_from(dir.path()).expect("read layout"),
+            Some(test_layout())
+        );
+        assert_eq!(
+            LayoutDesc::parse_line(&test_layout().to_line()).expect("parse layout"),
+            test_layout()
+        );
+    }
+
+    #[test]
+    fn deleted_pointer_validation_rejects_corruption() {
+        let layout = test_layout();
+        let mut bm = DeletedBitmap::new(9);
+        bm.set(0);
+        bm.set(8);
+        let ptr = DeletedPointer::from_bitmap(5, "gen-000001".into(), layout, &bm);
+        let ok = validate_deleted_pointer(&ptr, bm.as_bytes(), "gen-000001", &layout, 100);
+        assert_eq!(ok.expect("valid"), DeletedPointerState::Live);
+
+        // Corrupt CRC: flip a tombstone bit without fixing the pointer.
+        let mut corrupt = bm.as_bytes().to_vec();
+        corrupt[0] ^= 0b10;
+        assert!(matches!(
+            validate_deleted_pointer(&ptr, &corrupt, "gen-000001", &layout, 100),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // Truncated bitmap: file shorter than pointer bitmap_len.
+        assert!(matches!(
+            validate_deleted_pointer(&ptr, &bm.as_bytes()[..1], "gen-000001", &layout, 100),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // Popcount mismatch: pointer count lies (CRC recomputed so
+        // only the popcount cross-check can catch it).
+        let mut lying = ptr.clone();
+        lying.deleted_count += 1;
+        assert!(matches!(
+            validate_deleted_pointer(&lying, bm.as_bytes(), "gen-000001", &layout, 100),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // Padding bits beyond snapshot_end are rejected (§18).
+        let mut padded = bm.as_bytes().to_vec();
+        padded[1] |= 0b10; // row 9 >= snapshot_end 9
+        assert!(matches!(
+            DeletedBitmap::from_bytes(padded.clone(), 9),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // snapshot_end beyond recovered physical rows is corruption.
+        assert!(matches!(
+            validate_deleted_pointer(&ptr, bm.as_bytes(), "gen-000001", &layout, 8),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // Whole-mode inconsistencies are corruption, not inert.
+        let whole = DeletedPointer::for_whole_partition(6, "gen-000001".into(), layout, 10);
+        assert_eq!(
+            validate_deleted_pointer(&whole, &[], "gen-000001", &layout, 10).expect("whole valid"),
+            DeletedPointerState::Live
+        );
+        let mut bad_whole = whole.clone();
+        bad_whole.deleted_count = 9;
+        assert!(matches!(
+            validate_deleted_pointer(&bad_whole, &[], "gen-000001", &layout, 10),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        assert!(matches!(
+            validate_deleted_pointer(&whole, &[0], "gen-000001", &layout, 10),
+            Err(Error::CorruptColumnFile(_))
+        ));
+    }
+
+    #[test]
+    fn deleted_pointer_and_layout_parse_reject_malformed_lines() {
+        // A committed pointer that cannot be parsed must fail loudly
+        // (CorruptColumnFile), never be silently treated as absent
+        // (§18 step 4: dropping it would resurrect acked deletions).
+        for bad in [
+            "",
+            "v2 5 - 3 100 deadbeef 12345678 9 2 2 00000000\n",
+            "v1 five - 3 100 deadbeef 12345678 9 2 2 00000000\n",
+            "v1 5 nowhere 3 100 deadbeef 12345678 9 2 2 00000000\n",
+            "v1 5 - 3 100 deadbeef 12345678 9 2 2\n",
+            "v1 5 - 3 100 deadbeef 12345678 9 2 2 00000000 extra\n",
+            "v1 5 - 3 100 xyz 12345678 9 2 2 00000000\n",
+        ] {
+            assert!(
+                matches!(
+                    DeletedPointer::parse_line(bad),
+                    Err(Error::CorruptColumnFile(_))
+                ),
+                "pointer line must be rejected: {bad:?}"
+            );
+        }
+        for bad in [
+            "",
+            "v2 3 100 deadbeef 12345678\n",
+            "v1 3 100 deadbeef\n",
+            "v1 3 100 deadbeef 12345678 extra\n",
+        ] {
+            assert!(
+                matches!(
+                    LayoutDesc::parse_line(bad),
+                    Err(Error::CorruptColumnFile(_))
+                ),
+                "layout line must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_pointer_gen_or_layout_mismatch_is_inert() {
+        let layout = test_layout();
+        let bm = DeletedBitmap::new(4);
+        let ptr = DeletedPointer::from_bitmap(5, "gen-000001".into(), layout, &bm);
+        // Generation flip superseded the pointer: inert, not an error.
+        assert_eq!(
+            validate_deleted_pointer(&ptr, bm.as_bytes(), "gen-000002", &layout, 100)
+                .expect("inert gen"),
+            DeletedPointerState::InertGenMismatch
+        );
+        // Layout event intervened (descriptor moved): inert, not error.
+        let moved = LayoutDesc {
+            epoch: layout.epoch + 1,
+            ..layout
+        };
+        assert_eq!(
+            validate_deleted_pointer(&ptr, bm.as_bytes(), "gen-000001", &moved, 100)
+                .expect("inert layout"),
+            DeletedPointerState::InertLayoutMismatch
+        );
+    }
+
+    #[test]
+    fn partition_deleted_slot_defaults_absent_and_snapshot_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut part = Partition::new(
+            dir.path().to_path_buf(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            schema(),
+        );
+        assert!(part.deleted_state().is_none(), "absent by default");
+        let bm = DeletedBitmap::new(4);
+        let ptr = DeletedPointer::from_bitmap(3, "-".into(), test_layout(), &bm);
+        let state = Arc::new(DeletedState::from_validated(&ptr, bm.as_bytes().to_vec()));
+        part.set_deleted_state(Some(Arc::clone(&state)));
+        let snap = part.snapshot_clone(4);
+        assert!(Arc::ptr_eq(snap.deleted_state().expect("pinned"), &state));
+        // Re-seeding/clearing the template must not move the snapshot.
+        part.set_deleted_state(None);
+        assert!(part.deleted_state().is_none());
+        assert!(snap.deleted_state().is_some(), "snapshot pin survives");
+        // Whole-mode DeletedState semantics (§4.4).
+        let whole_ptr = DeletedPointer::for_whole_partition(4, "-".into(), test_layout(), 10);
+        let whole = DeletedState::from_validated(&whole_ptr, Vec::new());
+        assert!(whole.is_whole_mode());
+        assert!(whole.is_deleted(9) && !whole.is_deleted(10));
+        assert_eq!(whole.deleted_below(15), 10);
+        assert_eq!(whole.live_below(15), 5);
     }
 }

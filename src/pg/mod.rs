@@ -1517,11 +1517,14 @@ fn text_query_response(
 }
 
 fn command_tag(tag: &str, rows_affected: u64) -> Tag {
+    // PostgreSQL prints the count for INSERT and DELETE even at 0
+    // (`INSERT 0 0`, `DELETE 0`); every other tag omits a zero count
+    // (design §2.4/§15). INSERT keeps its three-field oid form.
     if tag == "INSERT" {
         Tag::new("INSERT")
             .with_oid(0)
             .with_rows(rows_affected as usize)
-    } else if rows_affected > 0 {
+    } else if tag == "DELETE" || rows_affected > 0 {
         Tag::new(tag).with_rows(rows_affected as usize)
     } else {
         Tag::new(tag)
@@ -4610,6 +4613,25 @@ mod tests {
         );
         assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+    }
+
+    #[test]
+    fn delete_command_tag_always_prints_count() {
+        // PostgreSQL prints `DELETE 0` (design §2.4/§15): DELETE
+        // joins INSERT in command_tag's always-count branch.
+        let tag_of = |tag: &str, rows: u64| -> String {
+            let complete: pgwire::messages::response::CommandComplete =
+                command_tag(tag, rows).into();
+            complete.tag
+        };
+        assert_eq!(tag_of("DELETE", 0), "DELETE 0");
+        assert_eq!(tag_of("DELETE", 17), "DELETE 17");
+        // Neighbours unchanged: INSERT keeps its three-field form,
+        // zero-count non-INSERT/DELETE tags stay bare.
+        assert_eq!(tag_of("INSERT", 0), "INSERT 0 0");
+        assert_eq!(tag_of("INSERT", 3), "INSERT 0 3");
+        assert_eq!(tag_of("DROP TABLE", 0), "DROP TABLE");
+        assert_eq!(tag_of("DROP TABLE", 2), "DROP TABLE 2");
     }
 
     #[test]
