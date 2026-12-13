@@ -355,6 +355,50 @@ fn mid_run_cancel_frees_thread_quickly() {
     }
 }
 
+/// Finding 5 (review2): the plain-column fast path
+/// (`try_plain_relation_result`) took no token and `execute_select_complex`
+/// never checked after it, so a deadline expiring during the plain
+/// scan still returned `Ok`. The invariant asserted here is purely
+/// "never Ok with an expired token at return" — race-free by
+/// construction once the fast path checks before returning — plus,
+/// when the deadline lands inside the conversion (~0.70x baseline), a
+/// `Cancelled` outcome is expected.
+#[test]
+fn plain_fastpath_never_returns_success_after_deadline() {
+    let _guard = serial_guard();
+    let engine = shared_engine();
+    for sql in [
+        "SELECT sub.ts, sub.px FROM (SELECT ts, px FROM trades) AS sub ORDER BY sub.ts",
+        "SELECT sub.ts, sub.px FROM (SELECT ts, px FROM trades) AS sub",
+        "SELECT ts, px FROM trades ORDER BY ts",
+    ] {
+        let _ = engine.execute(sql).expect("warmup");
+        let t0 = Instant::now();
+        let _ = engine.execute(sql).expect("baseline run");
+        let baseline = t0.elapsed();
+        // ~0.70x baseline: the deadline lands after the relation is
+        // materialised (and its entry check passed) but during the
+        // plain conversion — the reviewer's repro used 173.9ms
+        // against a 248ms baseline on this dataset.
+        let timeout = (baseline * 7 / 10).max(Duration::from_millis(5));
+        let token = Arc::new(CancelToken::with_timeout(timeout));
+        let t0 = Instant::now();
+        let res = engine.execute_with_cancel(sql, token.clone());
+        let elapsed = t0.elapsed();
+        assert!(
+            !(res.is_ok() && token.is_cancelled()),
+            "{sql}: returned Ok after deadline expiry (timeout {timeout:?}, \
+             elapsed {elapsed:?}, baseline {baseline:?})"
+        );
+        if matches!(res, Err(Error::Cancelled("statement timeout"))) {
+            assert!(
+                elapsed < baseline,
+                "{sql}: cancelled run took {elapsed:?} not better than baseline {baseline:?}"
+            );
+        }
+    }
+}
+
 fn count_of(engine: &Engine, table: &str) -> u64 {
     match engine
         .execute(&format!("SELECT COUNT(*) FROM {table}"))
@@ -449,6 +493,15 @@ mod wire {
         password: Option<&str>,
         statement_timeout_ms: u64,
     ) -> (SocketAddr, ServerHandle) {
+        start_server_on(shared_engine(), auth, password, statement_timeout_ms).await
+    }
+
+    async fn start_server_on(
+        engine: Arc<Engine>,
+        auth: AuthMode,
+        password: Option<&str>,
+        statement_timeout_ms: u64,
+    ) -> (SocketAddr, ServerHandle) {
         let config = PgConfig {
             listen: "127.0.0.1:0".parse().expect("loopback"),
             user: "esuyo".to_string(),
@@ -462,7 +515,7 @@ mod wire {
             replication: None,
             copy_chunk_rows: 100_000,
         };
-        let handle = start(shared_engine(), config).await.expect("server starts");
+        let handle = start(engine, config).await.expect("server starts");
         (handle.local_addr(), handle)
     }
 
@@ -1318,5 +1371,126 @@ mod wire {
             assert_usable(&mut stream).await;
             handle.shutdown().await;
         }
+    }
+
+    // -- Finding 8 (review2): coalesced (deferred) executemany must
+    // -- record metrics like the sequential path, and its
+    // -- statement deadline must include queueing time.
+
+    /// Small dedicated engine (fresh metrics registry) with one
+    /// insert target table.
+    fn small_engine() -> Arc<Engine> {
+        let engine = Engine::in_memory();
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create t");
+        Arc::new(engine)
+    }
+
+    const INSERT_SQL: &str = "INSERT INTO t (ts, sym, px, qty) VALUES ($1,$2,$3,$4)";
+
+    /// Bind (unnamed portal, named statement `ins`, text params) +
+    /// Execute (unnamed portal) for one deferred-insert row.
+    fn deferred_insert_pair(qty: &str) -> Vec<u8> {
+        let params: [&[u8]; 4] = [b"2026-12-11 12:00:00", b"TSLA", b"1.5", qty.as_bytes()];
+        let mut p = cstr("");
+        p.extend_from_slice(&cstr("ins"));
+        p.extend_from_slice(&1i16.to_be_bytes()); // one param format code: text
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for param in params {
+            p.extend_from_slice(&(param.len() as i32).to_be_bytes());
+            p.extend_from_slice(param);
+        }
+        p.extend_from_slice(&0i16.to_be_bytes()); // result formats
+        let mut w = frame(b'B', &p);
+        w.extend_from_slice(&execute_frame("", 0));
+        w
+    }
+
+    /// Parse the shared INSERT statement (named `ins`) on an
+    /// unnamed-portal connection and consume its ParseComplete.
+    async fn prepare_deferred_insert(stream: &mut TcpStream) {
+        let mut blob = parse_frame("ins", INSERT_SQL);
+        blob.extend_from_slice(&frame(b'S', &[]));
+        stream.write_all(&blob).await.expect("write parse ins");
+        let msgs = read_until_ready(stream).await;
+        assert_eq!(error_code(&msgs), None, "parse ins failed: {msgs:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn coalesced_executemany_records_metrics() {
+        let _guard = serial_guard();
+        let engine = small_engine();
+        let (addr, handle) = start_server_on(engine.clone(), AuthMode::Trust, None, 0).await;
+        let (mut stream, _msgs) = raw_connect(addr).await;
+        prepare_deferred_insert(&mut stream).await;
+
+        // One pipelined batch of 10 Bind/Execute pairs, one Sync:
+        // this is the coalesced deferred path (unnamed portal).
+        let mut blob = Vec::new();
+        for _ in 0..10 {
+            blob.extend_from_slice(&deferred_insert_pair("7"));
+        }
+        blob.extend_from_slice(&frame(b'S', &[]));
+        stream.write_all(&blob).await.expect("write pipeline");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(error_code(&msgs), None, "coalesced batch errored: {msgs:?}");
+        let completes = msgs.iter().filter(|(k, _)| *k == b'C').count();
+        assert_eq!(completes, 10, "expected 10 CommandCompletes: {msgs:?}");
+
+        let snap = engine.metrics_registry().snapshot();
+        let (ok, err) = snap.statement(esuyo_tsdb::StatementKind::Insert);
+        assert_eq!(
+            (ok, err),
+            (10, 0),
+            "coalesced executemany recorded no INSERT metrics (ok={ok} err={err})"
+        );
+        assert_eq!(snap.rows_ingested, 10, "coalesced rows_ingested missing");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn coalesced_executemany_deadline_includes_queue_time() {
+        let _guard = serial_guard();
+        let engine = small_engine();
+        // 400ms statement timeout, then queue the execute for
+        // ~900ms before Sync: the deadline (which starts when the
+        // statement entered the pipeline) has long expired by
+        // flush time, so the batch must fail 57014 and apply
+        // nothing instead of succeeding.
+        let (addr, handle) = start_server_on(engine.clone(), AuthMode::Trust, None, 400).await;
+        let (mut stream, _msgs) = raw_connect(addr).await;
+        prepare_deferred_insert(&mut stream).await;
+
+        stream
+            .write_all(&deferred_insert_pair("7"))
+            .await
+            .expect("write deferred execute");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        stream
+            .write_all(&frame(b'S', &[]))
+            .await
+            .expect("write sync");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("57014"),
+            "deadline excluded queueing time; batch succeeded: {msgs:?}"
+        );
+
+        let snap = engine.metrics_registry().snapshot();
+        let (ok, err) = snap.statement(esuyo_tsdb::StatementKind::Insert);
+        assert_eq!(
+            (ok, err),
+            (0, 1),
+            "cancelled batch should record one INSERT error (ok={ok} err={err})"
+        );
+        assert_eq!(snap.rows_ingested, 0, "cancelled batch ingested rows");
+        let n = count_of(&engine, "t");
+        assert_eq!(n, 0, "cancelled coalesced batch applied {n} rows");
+        handle.shutdown().await;
     }
 }
