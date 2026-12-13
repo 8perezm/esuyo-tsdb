@@ -2636,3 +2636,113 @@ fn alter_variable_numeric_fails_unsupported() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// IF EXISTS / IF NOT EXISTS forms: skip a missing object, keep the error
+// without the guard, in memory and on disk (including WAL replay).
+// ---------------------------------------------------------------------------
+
+fn column_names(engine: &Engine, table: &str) -> Vec<String> {
+    match ok(engine, &format!("SELECT * FROM {table} LIMIT 0")) {
+        QueryResult::Rows(rs) => rs.column_names,
+        other => panic!("expected rows for {table}: {other:?}"),
+    }
+}
+
+/// Every IF EXISTS / IF NOT EXISTS form ALTER accepts must skip a
+/// missing object (with a successful command), while the unguarded
+/// form still errors with 42703 (`Error::UnknownColumn`). The guard
+/// must also work inside a multi-action ALTER, where the later
+/// actions have to see the schema after the skipped one.
+#[test]
+fn alter_if_exists_forms_skip_missing_in_memory_and_disk() {
+    let setup = [
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG, q LONG)",
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1, 2)",
+    ];
+
+    // ---- in memory -------------------------------------------------------
+    {
+        let engine = Engine::in_memory();
+        for sql in setup {
+            ok(&engine, sql);
+        }
+        assert!(matches!(
+            engine.execute("ALTER TABLE t DROP COLUMN nosuch"),
+            Err(Error::UnknownColumn(_))
+        ));
+        match ok(&engine, "ALTER TABLE t DROP COLUMN IF EXISTS nosuch") {
+            QueryResult::Command { tag, .. } => assert_eq!(tag, "ALTER TABLE"),
+            other => panic!("expected ALTER command, got {other:?}"),
+        }
+        assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n", "q"]);
+        // Multi-action: skip the missing column, drop a present one,
+        // then add a new column (fresh id, correct final schema).
+        ok(
+            &engine,
+            "ALTER TABLE t DROP COLUMN IF EXISTS nosuch, DROP COLUMN q, ADD COLUMN p LONG",
+        );
+        assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n", "p"]);
+        // The other guarded forms keep their established skip semantics.
+        ok(
+            &engine,
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS n LONG, ADD COLUMN IF NOT EXISTS r LONG",
+        );
+        assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n", "p", "r"]);
+        ok(&engine, "ALTER TABLE IF EXISTS nosuch DROP COLUMN n");
+        assert_eq!(count_rows(&engine, "t"), 1);
+    }
+
+    // ---- on disk (plain, then reopen) -----------------------------------
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        {
+            let engine = Engine::open(&root).expect("open");
+            for sql in setup {
+                ok(&engine, sql);
+            }
+            assert!(matches!(
+                engine.execute("ALTER TABLE t DROP COLUMN nosuch"),
+                Err(Error::UnknownColumn(_))
+            ));
+            ok(&engine, "ALTER TABLE t DROP COLUMN IF EXISTS nosuch");
+            ok(
+                &engine,
+                "ALTER TABLE t DROP COLUMN IF EXISTS nosuch, DROP COLUMN q",
+            );
+            ok(&engine, "ALTER TABLE t ADD COLUMN IF NOT EXISTS n LONG");
+            assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n"]);
+        }
+        let engine = Engine::open(&root).expect("reopen after alter");
+        assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n"]);
+        assert_eq!(count_rows(&engine, "t"), 1);
+        // The unguarded error stays an error after reopen too.
+        assert!(matches!(
+            engine.execute("ALTER TABLE t DROP COLUMN nosuch"),
+            Err(Error::UnknownColumn(_))
+        ));
+    }
+
+    // ---- on disk with WAL: replay must produce the same schema -----------
+    {
+        let _guard = alter_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        {
+            let (engine, _state) = replicated_engine(&root);
+            for sql in setup {
+                ok(&engine, sql);
+            }
+            ok(
+                &engine,
+                "ALTER TABLE t DROP COLUMN IF EXISTS nosuch, DROP COLUMN q",
+            );
+            assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n"]);
+        }
+        // Reopen with a fresh WAL engine: every record is replayed.
+        let (engine, _state) = replicated_engine(&root);
+        assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n"]);
+        assert_eq!(count_rows(&engine, "t"), 1);
+    }
+}
