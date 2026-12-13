@@ -5329,6 +5329,50 @@ impl<'a> ExprPlanner<'a> {
             }
             other => return unsupported(format!("binary operator {other}")),
         };
+        // Intervals have no engine type. They are only meaningful in
+        // TIMESTAMP ± interval (or interval + TIMESTAMP): fold the literal
+        // to its nanosecond LONG length here, where the other operand's
+        // type is known. Doing this in the syntactic rewrite silently made
+        // `long_col + interval '1 day'` valid; every other combination
+        // must keep its Unsupported/TypeError. `extract`/`date_part` over
+        // an interval literal are self-typed and stay in pg_compat.
+        if matches!(mapped, BinaryOp::Plus | BinaryOp::Minus) {
+            let left_ns = super::pg_compat::interval_literal_ns(left_ast);
+            let right_ns = super::pg_compat::interval_literal_ns(right_ast);
+            if left_ns.is_some() || right_ns.is_some() {
+                let (other, interval_on_left) = match (left_ns, right_ns) {
+                    (Some(_), Some(_)) => {
+                        return type_error("operator is not defined for interval and interval")
+                    }
+                    (Some(_), None) => (self.plan(right_ast, allow_agg)?, true),
+                    (None, Some(_)) => (self.plan(left_ast, allow_agg)?, false),
+                    (None, None) => unreachable!("at least one interval literal"),
+                };
+                if other.ty() != SqlType::Timestamp {
+                    return type_error(format!(
+                        "operator {mapped:?} is not defined for interval and {}",
+                        other.ty()
+                    ));
+                }
+                // Only interval + TIMESTAMP (not interval - TIMESTAMP).
+                if interval_on_left && mapped == BinaryOp::Minus {
+                    return type_error("operator is not defined for interval and timestamp");
+                }
+                let ns = left_ns.or(right_ns).expect("one interval literal");
+                let folded = Expr::Literal(Value::Long(ns));
+                let (left, right) = if interval_on_left {
+                    (folded, other)
+                } else {
+                    (other, folded)
+                };
+                return Ok(Expr::Binary {
+                    op: mapped,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    ty: SqlType::Timestamp,
+                });
+            }
+        }
         let left = self.plan(left_ast, allow_agg)?;
         let right = self.plan(right_ast, allow_agg)?;
         // Unknown-typed text literals coerce to the other side's

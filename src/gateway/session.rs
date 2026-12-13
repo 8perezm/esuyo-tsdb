@@ -974,7 +974,11 @@ fn expected_terminals(msgs: &[FrontendMsg]) -> usize {
 }
 
 fn is_terminal_tag(tag: u8) -> bool {
-    matches!(tag, b'1' | b'2' | b'3' | b'T' | b'n' | b's' | b'C')
+    // 'I' is EmptyQueryResponse: executing an empty statement answers it
+    // instead of CommandComplete. Without it a Flush-terminated batch
+    // whose Execute is empty never reaches `expected` terminals and the
+    // relay hangs waiting for another backend message.
+    matches!(tag, b'1' | b'2' | b'3' | b'T' | b'n' | b's' | b'C' | b'I')
 }
 
 /// Whether a batch closes with a `Sync` (or is a simple `Query`),
@@ -2586,6 +2590,25 @@ enum StatementStateError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_query_response_is_a_flush_terminal() {
+        // Parse|Bind|Execute(empty)|Flush: the backend answers
+        // ParseComplete, BindComplete and EmptyQueryResponse ('I').
+        // 'I' must count as the Execute's terminal or the relay waits
+        // forever for a CommandComplete that never comes.
+        let msg = |tag| FrontendMsg {
+            tag,
+            payload: vec![],
+            raw: vec![],
+        };
+        let msgs = vec![msg(b'P'), msg(b'B'), msg(b'E'), msg(b'H')];
+        assert_eq!(expected_terminals(&msgs), 3);
+        assert!(is_terminal_tag(b'I'));
+        assert!(!is_terminal_tag(b'Z'));
+        // A non-empty Execute still ends in CommandComplete.
+        assert!(is_terminal_tag(b'C'));
+    }
 
     #[test]
     fn consistency_option_parsing() {

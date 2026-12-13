@@ -2319,3 +2319,116 @@ async fn pipeline_flush_batches_through_gateway() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// An Execute of an empty statement answers EmptyQueryResponse ('I').
+/// A Flush-terminated batch must count that as the Execute's terminal
+/// response: without it the relay waits forever for a CommandComplete
+/// that never arrives, and the client hangs.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_statement_flush_batch_completes() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let mut raw = RawClient::connect(gw.local_addr()).await;
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&parse_frame("empty", "", &[]));
+    blob.extend_from_slice(&bind_frame("", "empty", &[], &[], &[]));
+    blob.extend_from_slice(&execute_frame("", 0));
+    blob.extend_from_slice(&frame(b'H', &[])); // Flush, no Sync
+    raw.write.write_all(&blob).await.expect("raw write");
+    raw.write.flush().await.expect("raw flush");
+
+    let mut tags = Vec::new();
+    loop {
+        let (tag, _) = tokio::time::timeout(Duration::from_secs(15), read_one(&mut raw.read))
+            .await
+            .expect("gateway hung on an empty-statement Flush batch")
+            .expect("connection closed");
+        tags.push(tag);
+        if tag == b'I' {
+            break;
+        }
+    }
+    assert_eq!(tags, vec![b'1', b'2', b'I'], "empty flush: {tags:?}");
+
+    // The following Sync-only batch still closes the pipeline normally.
+    let got = raw.roundtrip(&[sync_frame()]).await;
+    assert!(error_code(&got).is_none(), "sync: {got:?}");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// INSERT ... RETURNING over a replicated leader (real WAL replication)
+/// both directly and through esuyo-gateway: the inserted row is returned
+/// with its stored types and is visible after the replicas catch up.
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_returning_replicated_leader_and_gateway() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+
+    // Direct connection to the leader node's PG port (replication on).
+    let (leader, conn) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={} user=esuyo dbname=esuyo",
+            cluster.leader.pg_addr.port()
+        ),
+        NoTls,
+    )
+    .await
+    .expect("leader connect");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    leader
+        .execute("CREATE TABLE rtr (ts TIMESTAMP, sym SYMBOL, qty LONG)", &[])
+        .await
+        .expect("create on leader");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    // Direct: full-row RETURNING keeps the stored column types/order.
+    let rows = leader
+        .query(
+            "INSERT INTO rtr VALUES ('2026-12-11 10:00:00','AAPL',1) RETURNING *",
+            &[],
+        )
+        .await
+        .expect("leader INSERT ... RETURNING *");
+    assert_eq!(rows.len(), 1, "leader returning rows");
+    assert_eq!(rows[0].get::<_, String>(1), "AAPL");
+    assert_eq!(rows[0].get::<_, i64>(2), 1);
+
+    // Through the gateway: explicit RETURNING list and generated-keys
+    // style statement both round-trip the inserted values.
+    let gclient = gw_client(addr, "").await;
+    let rows = gclient
+        .query(
+            "INSERT INTO rtr (ts, sym, qty) VALUES ('2026-12-11 10:01:00','MSFT',2) \
+             RETURNING qty, sym",
+            &[],
+        )
+        .await
+        .expect("gateway INSERT ... RETURNING list");
+    assert_eq!(rows.len(), 1, "gateway returning rows");
+    assert_eq!(rows[0].get::<_, i64>(0), 2);
+    assert_eq!(rows[0].get::<_, String>(1), "MSFT");
+
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    assert!(
+        gw_count(&gclient, "SELECT COUNT(*) FROM rtr").await >= 2,
+        "returned rows must be visible after replication"
+    );
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
