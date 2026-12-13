@@ -218,6 +218,21 @@ struct RaftMeta {
     committed: Option<LogId<u64>>,
     membership: Option<StoredMembership<u64, BasicNode>>,
     snapshot: Option<LogId<u64>>,
+    /// Last snapshot known fully installed (root swap + WAL reset
+    /// completed). Unlike `snapshot` (persisted before the swap so
+    /// a crash mid-install recovers the membership), this is proof
+    /// the local data files actually are that snapshot.
+    #[serde(default)]
+    snapshot_installed: Option<LogId<u64>>,
+    /// Damaged-log fence: set by startup reconciliation when the
+    /// local WAL/state combination is irreconcilable (see
+    /// `reconcile_damaged_log_at_startup`). A fenced node boots
+    /// with an empty log but must not vote or campaign until the
+    /// leader heals it (snapshot install or committed-apply catch
+    /// -up), so its empty log can never help elect a stale leader
+    /// or let it lead on divergent data.
+    #[serde(default)]
+    fenced: bool,
     /// term -> leader node id, recorded on every log append BEFORE
     /// the WAL write. WAL records carry only the term, but Openraft
     /// `LogId`s also carry the proposing leader's node id and must
@@ -485,27 +500,46 @@ fn last_log_id_of(
     )))
 }
 
+/// The highest log id whose entries are provably reflected in the
+/// state machine and may safely be reported as purged: the maximum
+/// (by index) of the persisted purge marker, a fully installed
+/// snapshot, and — for the install crash window — a snapshot whose
+/// WAL floor already sits exactly at its base (WAL reset step
+/// completed, purged marker not yet persisted).
+///
+/// Openraft only ever purges up to a snapshot's last log id, and a
+/// snapshot is built only after the column files are flushed
+/// (`create_snapshot`) or installed from verified, synced files, so
+/// every entry at or below this coverage is durable in the state
+/// machine. `applied_state` relies on that invariant to clamp a
+/// stale persisted applied watermark (see there).
 #[allow(clippy::result_large_err)]
 fn purged_log_id_of(
     state: &ReplState,
     meta: &RaftMeta,
 ) -> std::result::Result<Option<LogId<u64>>, StorageError<u64>> {
-    if let Some(p) = meta.purged {
-        return Ok(Some(p));
+    let mut best = meta.purged;
+    if let Some(s) = meta.snapshot_installed {
+        if best.map(|b| s.index > b.index).unwrap_or(true) {
+            best = Some(s);
+        }
     }
     if let Some(s) = meta.snapshot {
         // Snapshot installed (WAL reset to the snapshot seq) but the
         // purged marker not yet persisted (crash window in
         // install_snapshot): the wal floor then sits exactly one
-        // past the snapshot, i.e. raft index == first_seq - 2.
+        // past the snapshot, i.e. raft index == first_seq - 2. This
+        // must be considered even when an older purged marker
+        // exists; taking the max by index does so.
         if let Some(wal) = state.wal() {
             let first = wal.first_seq();
-            if first >= 2 && s.index == first - 2 {
-                return Ok(Some(s));
+            if first >= 2 && s.index == first - 2 && best.map(|b| s.index > b.index).unwrap_or(true)
+            {
+                best = Some(s);
             }
         }
     }
-    Ok(meta.purged)
+    Ok(best)
 }
 
 /// Scan retained WAL entries for the newest membership at or below
@@ -593,7 +627,11 @@ impl RaftLogReaderImpl {
         let meta = self.meta.snapshot();
         // Range is in Raft indexes; WAL seq = index + 1. The first
         // retained wal seq is max(purged raft index + 2, wal floor).
-        let purged_floor_wal = meta.purged.map(|l| l.index.saturating_add(2)).unwrap_or(1);
+        // The purge floor must be the same coverage `get_log_state`
+        // reports (including the snapshot-install crash window), or
+        // startup re-apply and the reader disagree on the window.
+        let purged = purged_log_id_of(&self.state, &meta)?;
+        let purged_floor_wal = purged.map(|l| l.index.saturating_add(2)).unwrap_or(1);
         let floor = purged_floor_wal.max(wal.first_seq());
         let from = start.saturating_add(1).max(floor);
         let to = end_exclusive
@@ -880,6 +918,33 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // meta.purged=327 against a WAL floored at 393). Meta ahead
         // of the WAL is the safe direction: the records are still
         // there on restart and a later purge reclaims them.
+        //
+        // The applied watermark must be durable BEFORE the entries
+        // it covers are destroyed, for the same reason: the
+        // persisted `.repl_state` applied_seq otherwise lags the
+        // in-memory value for a whole stable term (it is only
+        // fsynced opportunistically), and a SIGKILLed node would
+        // restart reporting an applied index below the purge
+        // point. Openraft then tries to re-apply
+        // `(applied, committed]` from a WAL whose floor has moved
+        // past those entries and fail-stops startup with
+        // "Failed to get log entries, expected index: [N, N+64),
+        // got [None, None)" — permanently, on every relaunch.
+        // The purge target is snapshot-gated by Openraft
+        // (purge_upto <= snapshot_last_log_id <= applied), and the
+        // startup-cleanup caller purges to `applied_state`, so
+        // persisting at least the target watermark never claims
+        // entries the state machine does not hold; the clamp in
+        // `applied_state` covers state already damaged this way.
+        self.state
+            .set_applied_persisted(log_id.index.saturating_add(1))
+            .map_err(|e| {
+                map_storage_err(
+                    e,
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Write,
+                )
+            })?;
         let lid = log_id;
         self.meta.update(|m| m.purged = Some(lid)).map_err(|e| {
             StorageError::from_io_error(
@@ -950,15 +1015,32 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
     > {
         let meta = self.meta.snapshot();
         let applied = self.state.applied_seq();
+        // Purge/snapshot coverage: every entry at or below it is
+        // provably reflected in the state machine (see
+        // `purged_log_id_of`). The persisted `applied_seq` in
+        // `.repl_state` is only fsynced opportunistically and can
+        // lag far behind the true applied index across a SIGKILL,
+        // while compaction has already removed the WAL entries
+        // between the stale value and the coverage. Reporting the
+        // stale index would make Openraft re-apply purged-away
+        // entries at startup and fail-stop ("Failed to get log
+        // entries ... got [None, None)"). Clamp up to the coverage
+        // and raise the in-memory watermark to match; claiming
+        // coverage is safe precisely because purge is
+        // snapshot-gated and snapshots are built/installed only
+        // from flushed column files.
+        let coverage = purged_log_id_of(&self.state, &meta)?;
         // `applied` is a WAL seq; the raft index is one less.
-        let last_applied = if applied == 0 {
+        let mut last_applied = if applied == 0 {
             None
         } else {
             let raft_index = applied - 1;
             // Prefer a persisted whole LogId (snapshot/purged) when it
             // covers exactly this index: it carries the true leader
             // node id even if the WAL record itself was purged.
-            if let Some(l) = meta.snapshot.filter(|l| l.index == raft_index) {
+            if let Some(l) = coverage.filter(|l| l.index == raft_index) {
+                Some(l)
+            } else if let Some(l) = meta.snapshot.filter(|l| l.index == raft_index) {
                 Some(l)
             } else if let Some(l) = meta.purged.filter(|l| l.index == raft_index) {
                 Some(l)
@@ -971,7 +1053,14 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 Some(make_log_id(term, meta.leader_node(term), raft_index))
             }
         };
-        let membership = scan_membership(&self.state, &meta, applied);
+        if let Some(cov) = coverage {
+            if last_applied.map(|l| l.index < cov.index).unwrap_or(true) {
+                let _ = self.state.set_applied(cov.index.saturating_add(1));
+                last_applied = Some(cov);
+            }
+        }
+        let applied_for_scan = last_applied.map(|l| l.index.saturating_add(1)).unwrap_or(0);
+        let membership = scan_membership(&self.state, &meta, applied_for_scan);
         Ok((last_applied, membership))
     }
 
@@ -1082,13 +1171,22 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             )
         })?;
         let purged = meta.last_log_id;
-        self.meta.update(|m| m.purged = purged).map_err(|e| {
-            StorageError::from_io_error(
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Write,
-                e,
-            )
-        })?;
+        self.meta
+            .update(|m| {
+                m.purged = purged;
+                // The swap + WAL reset inside `finish()` completed:
+                // the snapshot is now provably installed. It does not
+                // lift the fence: the leader may have committed past
+                // the snapshot (see `fence_can_lift`).
+                m.snapshot_installed = purged;
+            })
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Snapshot(None),
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
+            })?;
         self.cache_write(Snapshot {
             meta: meta.clone(),
             snapshot: Box::new(Cursor::new(bytes)),
@@ -1197,6 +1295,14 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             ),
         };
         if let Some(l) = last_log_id {
+            // The snapshot's column files were flushed inside
+            // `create_snapshot` at `manifest.seq`; persist that
+            // applied watermark before Openraft can schedule the
+            // snapshot-gated purge that destroys the covered WAL
+            // entries (see `purge`). `purge` re-persists as a
+            // second line of defence, and `applied_state` clamps
+            // to the coverage as a third.
+            let _ = self.state.set_applied_persisted(manifest.seq);
             let _ = self.meta.update(|m| m.snapshot = Some(l));
         }
         let snap = Snapshot {
@@ -1502,6 +1608,17 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
         rpc: openraft::raft::VoteRequest<u64>,
         option: RPCOption,
     ) -> std::result::Result<openraft::raft::VoteResponse<u64>, RpcErr> {
+        // Fenced (damaged-log reset): never campaign. Soliciting
+        // votes with an empty log could let this node lead on
+        // divergent state once peers' logs are also short, and
+        // even soliciting is a disruption. Refusing outbound
+        // vote RPCs keeps it electable by nobody until the
+        // leader heals it via snapshot/log replication.
+        if self.meta.snapshot().fenced {
+            return Err(self.unreachable(
+                "node fenced after damaged-log reset; refusing to campaign until healed by leader snapshot".into(),
+            ));
+        }
         let payload = serde_json::to_vec(&rpc)
             .map_err(|e| self.unreachable(format!("serialize vote: {e}")))?;
         type VoteRes = std::result::Result<openraft::raft::VoteResponse<u64>, RaftError<u64>>;
@@ -2128,12 +2245,40 @@ impl RaftRuntime {
         if ty == net::MSG_RAFT_APPEND_REQ {
             let rpc: openraft::raft::AppendEntriesRequest<TypeConfig> =
                 serde_json::from_slice(body).map_err(|e| format!("bad append-entries rpc: {e}"))?;
+            let leader_term = rpc.vote.leader_id().term;
+            let leader_commit = rpc.leader_commit;
+            // Where this log matches the leader's if the append succeeds.
+            let matched = rpc.entries.last().map(|e| e.log_id).or(rpc.prev_log_id);
             let res = self.raft.append_entries(rpc).await;
+            if matches!(res, Ok(openraft::raft::AppendEntriesResponse::Success))
+                && self.meta.snapshot().fenced
+                && fence_can_lift(leader_term, leader_commit, matched)
+            {
+                self.meta
+                    .update(|m| m.fenced = false)
+                    .map_err(|e| format!("persist fence lift: {e}"))?;
+            }
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_APPEND_RESP, payload))
         } else if ty == net::MSG_RAFT_VOTE_REQ {
             let rpc: openraft::raft::VoteRequest<u64> =
                 serde_json::from_slice(body).map_err(|e| format!("bad vote rpc: {e}"))?;
+            if self.meta.snapshot().fenced {
+                // Fenced (damaged-log reset): never grant a vote.
+                // With an empty log this node would grant to any
+                // candidate, and in a 3-node cluster that vote can
+                // be the majority-maker for a stale candidate
+                // missing committed entries (the node that held a
+                // committed copy is exactly the one whose disk was
+                // damaged). AppendEntries/snapshot RPCs still flow
+                // so the leader can heal the node; the fence lifts
+                // once its log reaches the leader's commit index.
+                let vote = self.meta.snapshot().vote.unwrap_or_default();
+                let res: std::result::Result<openraft::raft::VoteResponse<u64>, RaftError<u64>> =
+                    Ok(openraft::raft::VoteResponse::new(vote, None, false));
+                let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+                return Ok((net::MSG_RAFT_VOTE_RESP, payload));
+            }
             let res = self.raft.vote(rpc).await;
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_VOTE_RESP, payload))
@@ -2737,6 +2882,159 @@ async fn watcher_loop(
     }
 }
 
+/// Whether a fenced node may vote again. It must hold everything it
+/// could have acknowledged before the damage that counted toward a
+/// commit: its log matches the current leader's up to at least that
+/// leader's commit index, and the commit is from the leader's own
+/// term (only then does it cover all earlier commits). Applying some
+/// entry, or installing a snapshot, is not enough: the node could
+/// then elect a candidate that lacks a committed entry.
+fn fence_can_lift(
+    leader_term: u64,
+    leader_commit: Option<openraft::LogId<u64>>,
+    matched: Option<openraft::LogId<u64>>,
+) -> bool {
+    match (leader_commit, matched) {
+        (Some(commit), Some(matched)) => {
+            commit.leader_id.term == leader_term && matched.index >= commit.index
+        }
+        _ => false,
+    }
+}
+
+/// Copy the log segments into `<wal>/damaged-<unix seconds>/` before
+/// they are discarded, so an operator can still recover from them.
+/// The directory lives under `wal/`, which snapshots exclude and
+/// `reset_to` leaves alone.
+fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dest = wal_dir.join(format!("damaged-{stamp}"));
+    std::fs::create_dir_all(&dest)?;
+    for entry in std::fs::read_dir(wal_dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|x| x == "seg") {
+            if let Some(name) = path.file_name() {
+                let copy = dest.join(name);
+                std::fs::copy(&path, &copy)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&copy)?
+                    .sync_all()?;
+            }
+        }
+    }
+    Ok(dest)
+}
+
+/// Startup reconciliation for genuinely damaged local Raft state.
+///
+/// Healthy states — including the stale-persisted-applied window
+/// that `applied_state` clamps to purge/snapshot coverage — pass
+/// through untouched. What remains irreconcilable (Openraft would
+/// fail-stop startup with a log-gap Fatal) is a combination where
+/// entries Openraft must re-apply or load are neither in the WAL
+/// nor covered by a snapshot/purge proof:
+///
+/// * the WAL floor jumped past the coverage and entries above the
+///   coverage exist (a crash window in install/compaction that
+///   moved the floor without a durable snapshot base);
+/// * the persisted committed index is beyond the applied clamp
+///   and beyond the retained WAL (re-apply would read air);
+/// * the persisted applied index is beyond the WAL tail without
+///   coverage (state machine claims entries the log cannot back);
+/// * a snapshot identity was persisted but its install never
+///   completed and the WAL is empty (root swap happened, WAL
+///   reset did not — the data root is ambiguous).
+///
+/// Recovery is a fenced reset, not an exit: discard the local log,
+/// zero the applied/commit watermarks, and fence the node. The
+/// node boots, accepts AppendEntries/snapshot RPCs, and the
+/// leader heals it (snapshot install replaces the data root
+/// wholesale; log catch-up replays positionally, which is safe
+/// because the state machine only ever applied committed entries,
+/// i.e. a true leader prefix). The persisted vote is kept so
+/// terms never regress, and the membership *config* is kept so
+/// the node still knows its voter set — but its log id is
+/// dropped: seeding Openraft membership state with the old
+/// entry's log id makes the leader's replayed membership entry
+/// at that same log id fail Openraft's "new membership has to
+/// have a greater log_id" invariant and kill the raft core,
+/// whereas a `None` log id is exactly how pristine nodes are
+/// seeded (and join via AppendEntries) in the first place.
+/// While fenced the node
+/// neither grants nor solicits votes (see `RaftNetworkImpl::vote`
+/// and `RaftRuntime::raft_rpc`), so its empty log can never make
+/// a stale candidate electable or let it lead: election safety
+/// only ever relies on votes from nodes whose logs are true
+/// prefixes, and a fenced node contributes none until healed.
+/// Acknowledged data is never at risk from the reset itself:
+/// committed entries live on a quorum, and this node's copies
+/// beyond the leader's snapshot point are by construction the
+/// ones its quorum-backed log could not prove.
+fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile) -> Result<()> {
+    let Some(wal) = state.wal() else {
+        return Ok(());
+    };
+    let meta = meta_file.snapshot();
+    let coverage = purged_log_id_of(state, &meta).ok().flatten();
+    let coverage_wal = coverage.map(|l| l.index.saturating_add(1)).unwrap_or(0);
+    let applied_wal = state.applied_seq();
+    let clamped_applied_wal = applied_wal.max(coverage_wal);
+    let committed_wal = meta
+        .committed
+        .map(|l| l.index.saturating_add(1))
+        .unwrap_or(0);
+    let snapshot_wal = meta
+        .snapshot
+        .map(|l| l.index.saturating_add(1))
+        .unwrap_or(0);
+    let snapshot_installed_wal = meta
+        .snapshot_installed
+        .map(|l| l.index.saturating_add(1))
+        .unwrap_or(0);
+    let (first_wal, wal_last) = (wal.first_seq(), wal.last_seq());
+    let damaged = (first_wal > coverage_wal.saturating_add(1) && wal_last > coverage_wal)
+        || (committed_wal > clamped_applied_wal
+            && (committed_wal > wal_last || first_wal > clamped_applied_wal.saturating_add(1)))
+        || (applied_wal > wal_last && applied_wal > coverage_wal)
+        || (wal_last == 0 && snapshot_wal > coverage_wal && snapshot_wal > snapshot_installed_wal);
+    if !damaged {
+        return Ok(());
+    }
+    eprintln!(
+        "esuyo-server: raft: local log/state irreconcilable \
+         (wal_first={first_wal} wal_last={wal_last} applied={applied_wal} \
+         committed={committed_wal} coverage_wal={coverage_wal}); \
+         resetting to an empty log and fencing this node until the \
+         leader heals it (snapshot/log catch-up)"
+    );
+    let kept = preserve_damaged_log(&state.wal_dir())?;
+    eprintln!(
+        "esuyo-server: raft: damaged log segments kept in {}",
+        kept.display()
+    );
+    wal.reset_to(0)?;
+    state.force_set_applied_persisted(0)?;
+    // Keep the membership config, drop its log id (see above):
+    // the replayed membership entry carries that same log id and
+    // Openraft requires every appended membership to be greater.
+    let membership = meta
+        .membership
+        .as_ref()
+        .map(|sm| StoredMembership::new(None, sm.membership().clone()));
+    meta_file.update(|m| {
+        m.committed = None;
+        m.purged = None;
+        m.snapshot = None;
+        m.snapshot_installed = None;
+        m.membership = membership.clone();
+        m.fenced = true;
+    })?;
+    Ok(())
+}
+
 /// Start a Raft node on an engine whose `ReplState` is in Raft mode
 /// and whose WAL is open. The repl listener should already be running
 /// (`net::start_node` with the raft listen address; no follower loop).
@@ -2783,6 +3081,11 @@ pub async fn start_raft_node(
     }
     engine.init_replication()?;
     let meta = RaftMetaFile::open(&state).map_err(Error::Io)?;
+    // A single-voter cluster has nobody to heal from: resetting would
+    // only discard its log and leave it unable to elect.
+    if cfg.peers.len() > 1 {
+        reconcile_damaged_log_at_startup(&state, &meta)?;
+    }
     let config = Config {
         cluster_name: "esuyo".to_string(),
         election_timeout_min: cfg.election_timeout_min_ms,
@@ -2885,4 +3188,318 @@ pub async fn start_raft_node(
         }
     }
     Ok(runtime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repl::state::ReplConfig;
+    use crate::EngineOptions;
+
+    fn make_engine_and_state(root: &Path, id: u64) -> (Arc<crate::Engine>, Arc<ReplState>) {
+        let rcfg = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: id.to_string(),
+            initial_role: Some(crate::repl::state::Role::Replica),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), rcfg).expect("raft repl state");
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+            .expect("engine open");
+        (Arc::new(engine), state)
+    }
+
+    fn blank_entry(term: u64, leader: u64, index: u64) -> RaftEntry {
+        RaftEntry {
+            log_id: make_log_id(term, leader, index),
+            payload: EntryPayload::Blank,
+        }
+    }
+
+    /// Append `count` Blank entries (raft indexes `start..start+count`,
+    /// term 1 / leader 1) directly to the WAL, mirroring what
+    /// `RaftLogStore::append` persists (term->leader map first).
+    fn append_blanks(wal: &Wal, meta: &RaftMetaFile, start: u64, count: u64) {
+        meta.update(|m| {
+            m.term_leaders.insert(1, 1);
+        })
+        .expect("persist term_leaders");
+        for i in 0..count {
+            let index = start + i;
+            let rec = LogRecord::new(index + 1, 1, RecordKind::Noop);
+            assert!(wal.append_at(&rec).expect("wal append_at"), "fresh seq");
+        }
+        wal.sync().expect("wal sync");
+    }
+
+    fn persisted_applied_seq(root: &Path) -> u64 {
+        let text = std::fs::read_to_string(root.join(".repl_state")).expect(".repl_state exists");
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("applied_seq=") {
+                return v.trim().parse().expect(".repl_state applied_seq parses");
+            }
+        }
+        panic!(".repl_state has no applied_seq line: {text:?}");
+    }
+
+    fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
+        let path = root.join(".repl_state");
+        let text = std::fs::read_to_string(&path).expect(".repl_state exists");
+        let mut out = String::new();
+        for line in text.lines() {
+            if line.starts_with("applied_seq=") {
+                out.push_str(&format!("applied_seq={wal_seq}"));
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        std::fs::write(&path, out).expect("rewrite .repl_state");
+    }
+
+    /// Regression (killed-node restart): `purge()` destroys WAL
+    /// entries, so the applied watermark must be durable on disk
+    /// BEFORE the compaction it gates. Pre-fix, `.repl_state`
+    /// `applied_seq` stayed at its startup value (0) for a whole
+    /// stable term, and a cold restart reported that stale value to
+    /// Openraft, which then tried to re-apply purged-away entries
+    /// and fail-stopped startup.
+    #[tokio::test]
+    async fn purge_persists_applied_watermark_before_compacting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        append_blanks(&wal, &meta, 0, 10);
+
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::new(FaultControl::new()),
+        );
+        let entries: Vec<RaftEntry> = (0..10).map(|i| blank_entry(1, 1, i)).collect();
+        sm.apply(entries).await.expect("apply blanks");
+        assert_eq!(state.applied_seq(), 10);
+
+        let mut log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        log_store
+            .save_committed(Some(make_log_id(1, 1, 9)))
+            .await
+            .expect("save committed");
+        log_store
+            .purge(make_log_id(1, 1, 5))
+            .await
+            .expect("purge to 5");
+
+        let persisted = persisted_applied_seq(&root);
+        assert!(
+            persisted >= 6,
+            "purge to raft index 5 (wal seq 6) must persist an applied watermark \
+             covering it; .repl_state applied_seq={persisted}"
+        );
+    }
+
+    /// Regression (killed-node restart, exact field signature):
+    /// construct the on-disk state a SIGKILL leaves behind when the
+    /// persisted applied watermark lagged a snapshot purge
+    /// (`.repl_state applied_seq=10 wal` while meta says
+    /// purged/committed are far ahead and the WAL floor has moved
+    /// past them). Pre-fix, `start_raft_node` fails with
+    /// "Failed to get log entries, expected index: [10, 74), got
+    /// [None, None)". Post-fix the node boots: entries at or below
+    /// the purge point are covered by the snapshot whose flushed
+    /// files the purge was gated on, so `applied_state` must never
+    /// report an index below the purge coverage.
+    #[tokio::test]
+    async fn stale_persisted_applied_after_purge_recovers_on_cold_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        {
+            let (engine, state) = make_engine_and_state(&root, 1);
+            engine.init_replication().expect("init replication");
+            let meta = RaftMetaFile::open(&state).expect("meta open");
+            let wal = state.wal().expect("wal attached");
+            append_blanks(&wal, &meta, 0, 200);
+            let mut sm = RaftSM::new(
+                Arc::clone(&engine),
+                Arc::clone(&state),
+                Arc::clone(&meta),
+                Arc::new(FaultControl::new()),
+            );
+            let entries: Vec<RaftEntry> = (0..200).map(|i| blank_entry(1, 1, i)).collect();
+            sm.apply(entries).await.expect("apply blanks");
+            // committed=199 raft index, persisted (simulating the
+            // tiered save_committed boundary being crossed), plus
+            // the membership/vote a real bootstrapped node would
+            // have persisted (single-voter membership at index 0).
+            let membership = Membership::new(
+                vec![BTreeSet::from([1u64])],
+                BTreeMap::from([(1u64, BasicNode::new("127.0.0.1:1"))]),
+            );
+            meta.update(|m| {
+                m.committed = Some(make_log_id(1, 1, 199));
+                m.membership = Some(StoredMembership::new(
+                    Some(make_log_id(1, 1, 0)),
+                    membership,
+                ));
+                m.vote = Some(Vote::new_committed(1, 1));
+            })
+            .expect("persist committed/membership/vote");
+            let mut log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+            log_store
+                .purge(make_log_id(1, 1, 150))
+                .await
+                .expect("purge to 150");
+            // Simulate the crash-window lag: the .repl_state file on
+            // disk still carries the old applied watermark.
+            set_persisted_applied_seq(&root, 10);
+            wal.close().expect("wal close");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Cold restart: fresh engine/state from the same files.
+        let (engine, state) = make_engine_and_state(&root, 1);
+        assert_eq!(state.applied_seq(), 10, "stale persisted applied loaded");
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            RaftMetaFile::open(&state).expect("meta reopen"),
+            Arc::new(FaultControl::new()),
+        );
+        engine.init_replication().expect("init replication");
+        let (last_applied, _) = sm.applied_state().await.expect("applied_state");
+        let applied_index = last_applied.map(|l| l.index).unwrap_or(0);
+        assert!(
+            applied_index >= 150,
+            "applied_state must be clamped to purge coverage (150), got {applied_index}"
+        );
+
+        // Full boot path (Openraft get_initial_state + reapply).
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), Arc::clone(&state), rcfg)
+            .await
+            .expect("raft node must boot from stale-applied + purged state");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let m = runtime.raft_handle().metrics().borrow().clone();
+            if matches!(m.state, openraft::ServerState::Leader) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "single node did not elect itself after recovery: \
+                 state={:?} term={} leader={:?} running={:?} last_log={:?} \
+                 last_applied={:?} membership={:?}",
+                m.state,
+                m.current_term,
+                m.current_leader,
+                m.running_state,
+                m.last_log_index,
+                m.last_applied,
+                m.membership_config
+                    .membership()
+                    .nodes()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        runtime.shutdown().await;
+    }
+
+    /// The fenced reset must drop the persisted membership's log
+    /// id while keeping the config (and the vote): the leader
+    /// heals the node by replaying/installing a membership whose
+    /// log id is the old entry's, and Openraft debug-asserts that
+    /// every appended membership has a greater log id than the
+    /// seeded effective membership — seeding it with that same
+    /// log id kills the raft core thread on first heal contact.
+    #[test]
+    fn damaged_reset_drops_membership_log_id_but_keeps_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        append_blanks(&wal, &meta, 0, 10);
+        let membership = Membership::new(
+            vec![BTreeSet::from([1u64])],
+            BTreeMap::from([(1u64, BasicNode::new("127.0.0.1:1"))]),
+        );
+        meta.update(|m| {
+            m.committed = Some(make_log_id(1, 1, 9));
+            m.purged = Some(make_log_id(1, 1, 5));
+            m.membership = Some(StoredMembership::new(
+                Some(make_log_id(1, 1, 0)),
+                membership,
+            ));
+            m.vote = Some(Vote::new_committed(1, 1));
+        })
+        .expect("persist meta");
+        // Damage: WAL floor jumps far past every coverage proof.
+        wal.reset_to(100_000).expect("damage wal floor");
+
+        reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
+
+        let after = meta.snapshot();
+        assert!(after.fenced, "reset must fence the node");
+        assert_eq!(after.committed, None);
+        assert_eq!(after.purged, None);
+        assert_eq!(after.snapshot, None);
+        let sm = after.membership.expect("membership config kept");
+        assert_eq!(sm.log_id(), &None, "membership log id must be dropped");
+        assert!(
+            sm.voter_ids().any(|id| id == 1),
+            "membership config must survive the reset"
+        );
+        assert_eq!(
+            after.vote.map(|v| v.leader_id().term),
+            Some(1),
+            "vote must survive so terms never regress"
+        );
+        assert_eq!(wal.last_seq(), 0, "wal reset to empty");
+        assert_eq!(persisted_applied_seq(&root), 0, "applied zeroed on disk");
+    }
+
+    #[test]
+    fn fence_lifts_only_at_the_current_terms_commit() {
+        let id = |term, index| openraft::LogId::new(openraft::LeaderId::new(term, 1), index);
+        // Caught up to a commit of the leader's own term.
+        assert!(super::fence_can_lift(3, Some(id(3, 100)), Some(id(3, 100))));
+        assert!(super::fence_can_lift(3, Some(id(3, 100)), Some(id(3, 120))));
+        // Behind the commit index: may still miss an acknowledged entry.
+        assert!(!super::fence_can_lift(3, Some(id(3, 100)), Some(id(3, 99))));
+        // New leader that has not committed in its own term yet.
+        assert!(!super::fence_can_lift(
+            3,
+            Some(id(2, 100)),
+            Some(id(2, 100))
+        ));
+        assert!(!super::fence_can_lift(3, None, Some(id(3, 100))));
+        assert!(!super::fence_can_lift(3, Some(id(3, 100)), None));
+    }
 }
