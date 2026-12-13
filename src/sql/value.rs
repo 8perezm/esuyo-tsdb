@@ -43,8 +43,13 @@ impl SqlType {
     pub fn from_column_type(ty: ColumnType) -> Self {
         match ty {
             ColumnType::Bool => SqlType::Bool,
-            ColumnType::Long => SqlType::Long,
-            ColumnType::Float => SqlType::Float,
+            // Temporary widening until task N2 adds dedicated
+            // SqlType::Short/Int/Real (and N3/N6 numeric); storage
+            // types are unreachable from DDL until then.
+            ColumnType::Short | ColumnType::Int | ColumnType::Long | ColumnType::Numeric => {
+                SqlType::Long
+            }
+            ColumnType::Real | ColumnType::Float => SqlType::Float,
             ColumnType::Symbol => SqlType::Symbol,
             ColumnType::Timestamp => SqlType::Timestamp,
         }

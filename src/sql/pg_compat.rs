@@ -4120,9 +4120,11 @@ fn reorder_rows(
                     Some(i) => row.get(i).cloned().unwrap_or(Value::Null),
                     None => match c.ty {
                         ColumnType::Bool => Value::Bool(false),
-                        ColumnType::Long => Value::Long(0),
-                        ColumnType::Float => Value::Float(0.0),
-                        ColumnType::Symbol | ColumnType::Timestamp => Value::Null,
+                        ColumnType::Short | ColumnType::Int | ColumnType::Long => Value::Long(0),
+                        ColumnType::Real | ColumnType::Float => Value::Float(0.0),
+                        ColumnType::Numeric | ColumnType::Symbol | ColumnType::Timestamp => {
+                            Value::Null
+                        }
                     },
                 })
                 .collect()
@@ -4136,6 +4138,7 @@ fn col(name: &str, ty: ColumnType) -> ColumnDef {
         ty,
         id: 0,
         default: None,
+        typmod: -1,
     }
 }
 
@@ -4169,7 +4172,17 @@ fn render_column_default(default: &ColumnDefault) -> String {
                 "false".to_string()
             }
         }
+        ColumnDefault::Short(n) => n.to_string(),
+        ColumnDefault::Int(n) => n.to_string(),
         ColumnDefault::Long(n) => n.to_string(),
+        ColumnDefault::Real(f) => {
+            let s = format_float(*f as f64);
+            if s == "Infinity" || s == "-Infinity" || s == "NaN" {
+                format!("'{s}'")
+            } else {
+                s
+            }
+        }
         ColumnDefault::Float(f) => {
             let s = format_float(*f);
             if s == "Infinity" || s == "-Infinity" || s == "NaN" {
@@ -4190,38 +4203,52 @@ fn flt(v: f64) -> Value {
 fn pg_type_oid(ty: ColumnType) -> i64 {
     match ty {
         ColumnType::Bool => 16,
+        ColumnType::Short => 21,
+        ColumnType::Int => 23,
         ColumnType::Long => 20,
+        ColumnType::Real => 700,
         ColumnType::Float => 701,
         ColumnType::Symbol => 1043,
         ColumnType::Timestamp => 1114,
+        ColumnType::Numeric => 1700,
     }
 }
 
 fn pg_type_name(ty: ColumnType) -> &'static str {
     match ty {
         ColumnType::Bool => "bool",
+        ColumnType::Short => "int2",
+        ColumnType::Int => "int4",
         ColumnType::Long => "int8",
+        ColumnType::Real => "float4",
         ColumnType::Float => "float8",
         ColumnType::Symbol => "varchar",
         ColumnType::Timestamp => "timestamp",
+        ColumnType::Numeric => "numeric",
     }
 }
 
 fn pg_data_type(ty: ColumnType) -> &'static str {
     match ty {
         ColumnType::Bool => "boolean",
+        ColumnType::Short => "smallint",
+        ColumnType::Int => "integer",
         ColumnType::Long => "bigint",
+        ColumnType::Real => "real",
         ColumnType::Float => "double precision",
         ColumnType::Symbol => "character varying",
         ColumnType::Timestamp => "timestamp without time zone",
+        ColumnType::Numeric => "numeric",
     }
 }
 
 fn typlen(ty: ColumnType) -> i64 {
     match ty {
         ColumnType::Bool => 1,
+        ColumnType::Short => 2,
+        ColumnType::Int | ColumnType::Real => 4,
         ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => 8,
-        ColumnType::Symbol => -1,
+        ColumnType::Symbol | ColumnType::Numeric => -1,
     }
 }
 

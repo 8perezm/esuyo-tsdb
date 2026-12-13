@@ -403,12 +403,27 @@ impl crate::Engine {
         let mut bytes: Vec<u8> = Vec::new();
         match col {
             ColumnData::Bool(v) => bytes.extend_from_slice(v.as_slice()),
+            ColumnData::Short(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ColumnData::Int(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
             ColumnData::Long(v) => {
                 for x in v {
                     bytes.extend_from_slice(&x.to_le_bytes());
                 }
             }
             ColumnData::Float(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
+            ColumnData::Real(v) => {
                 for x in v {
                     bytes.extend_from_slice(&x.to_bits().to_le_bytes());
                 }
@@ -455,7 +470,10 @@ impl crate::Engine {
         for col in state.mem_columns.iter_mut() {
             match col {
                 ColumnData::Bool(v) => v.truncate(to),
+                ColumnData::Short(v) => v.truncate(to),
+                ColumnData::Int(v) => v.truncate(to),
                 ColumnData::Long(v) => v.truncate(to),
+                ColumnData::Real(v) => v.truncate(to),
                 ColumnData::Float(v) => v.truncate(to),
                 ColumnData::Symbol(v) => v.truncate(to),
                 ColumnData::SymbolStr(v) => v.truncate(to),
@@ -476,10 +494,15 @@ impl crate::Engine {
                 .iter()
                 .map(|def| match def.ty {
                     ColumnType::Bool => ColumnData::Bool(Vec::new()),
+                    ColumnType::Short => ColumnData::Short(Vec::new()),
+                    ColumnType::Int => ColumnData::Int(Vec::new()),
                     ColumnType::Long => ColumnData::Long(Vec::new()),
+                    ColumnType::Real => ColumnData::Real(Vec::new()),
                     ColumnType::Float => ColumnData::Float(Vec::new()),
                     ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
                     ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
+                    // Numeric storage lands in task N3.
+                    ColumnType::Numeric => ColumnData::Long(Vec::new()),
                 })
                 .collect();
         }
@@ -495,7 +518,10 @@ impl crate::Engine {
         for (dst, src) in state.mem_columns.iter_mut().zip(columns.iter()) {
             match (dst, src) {
                 (ColumnData::Bool(a), ColumnData::Bool(b)) => a.extend_from_slice(b),
+                (ColumnData::Short(a), ColumnData::Short(b)) => a.extend_from_slice(b),
+                (ColumnData::Int(a), ColumnData::Int(b)) => a.extend_from_slice(b),
                 (ColumnData::Long(a), ColumnData::Long(b)) => a.extend_from_slice(b),
+                (ColumnData::Real(a), ColumnData::Real(b)) => a.extend_from_slice(b),
                 (ColumnData::Float(a), ColumnData::Float(b)) => a.extend_from_slice(b),
                 (ColumnData::SymbolStr(a), ColumnData::SymbolStr(b)) => a.extend_from_slice(b),
                 (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a.extend_from_slice(b),
@@ -538,7 +564,7 @@ impl crate::Engine {
                 for (def, col) in handle.schema().iter().zip(typed.iter()) {
                     Self::append_typed_file(
                         &staging.join(&def.name),
-                        def.ty.width(),
+                        def.require_fixed_width()?,
                         prior_rows,
                         col,
                         false,
@@ -556,7 +582,7 @@ impl crate::Engine {
                     // non-durable segment bytes on a follower.
                     Self::append_typed_file(
                         &part_root.join(partition::seg_file_name(txid, &def.name)),
-                        def.ty.width(),
+                        def.require_fixed_width()?,
                         prior_rows,
                         col,
                         true,
@@ -953,7 +979,9 @@ impl crate::Engine {
                         })?;
                     for def in handle.schema() {
                         let seg = part_root.join(partition::seg_file_name(txid, &def.name));
-                        let want = part.row_count.saturating_mul(def.ty.width() as u64);
+                        let want = part
+                            .row_count
+                            .saturating_mul(def.require_fixed_width()? as u64);
                         match std::fs::metadata(&seg) {
                             Ok(m) if m.len() == want => {}
                             Ok(m) => {

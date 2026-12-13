@@ -28,8 +28,9 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL,
-    SYMBOL_NULL, TIMESTAMP_NULL,
+    checked_int, checked_long, checked_short, ColumnData, ColumnDef, ColumnDefault, ColumnSlice,
+    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL,
+    TIMESTAMP_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -886,10 +887,32 @@ impl<'a> RawScalar<'a> {
 fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
     match default {
         ColumnDefault::Bool(b) => RawScalar::Bool(*b),
+        ColumnDefault::Short(n) => RawScalar::Long(*n as i64),
+        ColumnDefault::Int(n) => RawScalar::Long(*n as i64),
         ColumnDefault::Long(n) => RawScalar::Long(*n),
+        ColumnDefault::Real(f) => RawScalar::Float(*f as f64),
         ColumnDefault::Float(f) => RawScalar::Float(*f),
         ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
         ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
+    }
+}
+
+/// Widen a stored short to the executor's `i64` scratch
+/// representation, mapping the NULL sentinel across.
+fn widen_short(x: i16) -> i64 {
+    if x == SHORT_NULL {
+        LONG_NULL
+    } else {
+        x as i64
+    }
+}
+
+/// [`widen_short`] for stored ints.
+fn widen_int(x: i32) -> i64 {
+    if x == INT_NULL {
+        LONG_NULL
+    } else {
+        x as i64
     }
 }
 
@@ -904,10 +927,17 @@ fn parse_bool_text(t: &str) -> Option<bool> {
 pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
     match ty {
         ColumnType::Bool => ColumnData::Bool(Vec::new()),
+        ColumnType::Short => ColumnData::Short(Vec::new()),
+        ColumnType::Int => ColumnData::Int(Vec::new()),
         ColumnType::Long => ColumnData::Long(Vec::new()),
+        ColumnType::Real => ColumnData::Real(Vec::new()),
         ColumnType::Float => ColumnData::Float(Vec::new()),
         ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
         ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
+        // Numeric storage lands in task N3; `push_typed` rejects
+        // numeric targets until then, so this placeholder column is
+        // never pushed into through a real schema.
+        ColumnType::Numeric => ColumnData::Long(Vec::new()),
     }
 }
 
@@ -944,20 +974,86 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
                 )))
             }
         },
-        (ColumnType::Long, ColumnData::Long(out)) => match v {
-            RawScalar::Null => out.push(LONG_NULL),
-            RawScalar::Long(n) => out.push(*n),
-            RawScalar::Float(f) => out.push(float_to_i64_round(*f)?),
+        // Integer targets (Short/Int/Long) share one shape. The
+        // `checked_*` calls enforce design §5.1 on this write path:
+        // a genuine minimum value (or anything out of range) is
+        // `22003`, never a silent NULL; only `RawScalar::Null`
+        // writes the sentinel.
+        (ColumnType::Short, ColumnData::Short(out)) => match v {
+            RawScalar::Null => out.push(SHORT_NULL),
+            RawScalar::Long(n) => out.push(checked_short(*n)?),
+            RawScalar::Float(f) => out.push(checked_short(float_to_i64_round(*f)?)?),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<i64>() {
-                    Ok(n) => out.push(n),
+                    Ok(n) => out.push(checked_short(n)?),
+                    Err(_) => {
+                        return Err(Error::TypeError(format!("invalid smallint literal: {t:?}")))
+                    }
+                }
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot insert {} into SMALLINT column {:?}",
+                    other.kind(),
+                    def.name
+                )))
+            }
+        },
+        (ColumnType::Int, ColumnData::Int(out)) => match v {
+            RawScalar::Null => out.push(INT_NULL),
+            RawScalar::Long(n) => out.push(checked_int(*n)?),
+            RawScalar::Float(f) => out.push(checked_int(float_to_i64_round(*f)?)?),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+                let t = v.as_str().unwrap_or_default().trim();
+                match t.parse::<i64>() {
+                    Ok(n) => out.push(checked_int(n)?),
+                    Err(_) => {
+                        return Err(Error::TypeError(format!("invalid integer literal: {t:?}")))
+                    }
+                }
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot insert {} into INTEGER column {:?}",
+                    other.kind(),
+                    def.name
+                )))
+            }
+        },
+        (ColumnType::Long, ColumnData::Long(out)) => match v {
+            RawScalar::Null => out.push(LONG_NULL),
+            RawScalar::Long(n) => out.push(checked_long(*n)?),
+            RawScalar::Float(f) => out.push(checked_long(float_to_i64_round(*f)?)?),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+                let t = v.as_str().unwrap_or_default().trim();
+                match t.parse::<i64>() {
+                    Ok(n) => out.push(checked_long(n)?),
                     Err(_) => return Err(Error::TypeError(format!("invalid long literal: {t:?}"))),
                 }
             }
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot insert {} into LONG column {:?}",
+                    other.kind(),
+                    def.name
+                )))
+            }
+        },
+        (ColumnType::Real, ColumnData::Real(out)) => match v {
+            RawScalar::Null => out.push(REAL_NULL),
+            RawScalar::Float(f) => out.push(if f.is_nan() { REAL_NULL } else { *f as f32 }),
+            RawScalar::Long(n) => out.push(*n as f32),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+                let t = v.as_str().unwrap_or_default().trim();
+                match t.parse::<f32>() {
+                    Ok(f) => out.push(if f.is_nan() { REAL_NULL } else { f }),
+                    Err(_) => return Err(Error::TypeError(format!("invalid real literal: {t:?}"))),
+                }
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot insert {} into REAL column {:?}",
                     other.kind(),
                     def.name
                 )))
@@ -1004,6 +1100,13 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
                 )))
             }
         },
+        // Numeric ingest arrives with the numeric tiers (task N3).
+        (ColumnType::Numeric, _) => {
+            return Err(Error::Unsupported(format!(
+                "cannot insert into NUMERIC column {:?} until task N3",
+                def.name
+            )))
+        }
         _ => {
             return Err(Error::TypeError(format!(
                 "internal: column {:?} type mismatch in typed ingest",
@@ -1017,7 +1120,10 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
 fn column_len(col: &ColumnData) -> usize {
     match col {
         ColumnData::Bool(v) => v.len(),
+        ColumnData::Short(v) => v.len(),
+        ColumnData::Int(v) => v.len(),
         ColumnData::Long(v) => v.len(),
+        ColumnData::Real(v) => v.len(),
         ColumnData::Float(v) => v.len(),
         ColumnData::SymbolStr(v) => v.len(),
         ColumnData::Symbol(v) => v.len(),
@@ -1028,7 +1134,10 @@ fn column_len(col: &ColumnData) -> usize {
 fn truncate_column(col: &mut ColumnData, len: usize) {
     match col {
         ColumnData::Bool(v) => v.truncate(len),
+        ColumnData::Short(v) => v.truncate(len),
+        ColumnData::Int(v) => v.truncate(len),
         ColumnData::Long(v) => v.truncate(len),
+        ColumnData::Real(v) => v.truncate(len),
         ColumnData::Float(v) => v.truncate(len),
         ColumnData::SymbolStr(v) => v.truncate(len),
         ColumnData::Symbol(v) => v.truncate(len),
@@ -12236,6 +12345,11 @@ fn parted_direct_agg(
         Some(ColumnSlice::Timestamp(v)) => RunView::I(sub(v, range), i64::MIN),
         Some(ColumnSlice::Bool(v)) => RunView::B(sub(v, range)),
         Some(ColumnSlice::Symbol(v)) => RunView::Sym(sub(v, range)),
+        // Short/Int/Real aggregate kernels are task N2; the types
+        // are unreachable from DDL until then.
+        Some(ColumnSlice::Short(_)) | Some(ColumnSlice::Int(_)) | Some(ColumnSlice::Real(_)) => {
+            RunView::None
+        }
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -13782,7 +13896,10 @@ type LatestWinners = HashMap<Vec<KeyVal>, (usize, usize)>;
 fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
     let (len, ptr, stride): (usize, *const u8, usize) = match slice {
         ColumnSlice::Bool(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<u8>()),
+        ColumnSlice::Short(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<i16>()),
+        ColumnSlice::Int(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<i32>()),
         ColumnSlice::Long(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<i64>()),
+        ColumnSlice::Real(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<f32>()),
         ColumnSlice::Float(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<f64>()),
         ColumnSlice::Symbol(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<u32>()),
         ColumnSlice::Timestamp(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<i64>()),
@@ -15004,7 +15121,10 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
 fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[bool]>) {
     let n = match slice {
         ColumnSlice::Bool(v) => v.len(),
+        ColumnSlice::Short(v) => v.len(),
+        ColumnSlice::Int(v) => v.len(),
         ColumnSlice::Long(v) => v.len(),
+        ColumnSlice::Real(v) => v.len(),
         ColumnSlice::Float(v) => v.len(),
         ColumnSlice::Symbol(v) => v.len(),
         ColumnSlice::Timestamp(v) => v.len(),
@@ -15044,6 +15164,33 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
                     }
+                }
+            }
+        }
+        // Narrow storage widened into the executor's scratch
+        // representations (sentinel-mapped); the typed Short/Int/
+        // Real relation columns arrive with the SQL layer (task N2).
+        (RelCol::Long(out), ColumnSlice::Short(v)) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &x) in v.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(widen_short(x));
+                }
+            }
+        }
+        (RelCol::Long(out), ColumnSlice::Int(v)) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &x) in v.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(widen_int(x));
+                }
+            }
+        }
+        (RelCol::Float(out), ColumnSlice::Real(v)) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &x) in v.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(x as f64);
                 }
             }
         }
@@ -15310,7 +15457,10 @@ fn materialize_table(
                     // reference sharing; rebuild the borrow via match.
                     slices[idx] = Some(match slice {
                         ColumnSlice::Bool(v) => ChunkCol::Storage(ColumnSlice::Bool(v)),
+                        ColumnSlice::Short(v) => ChunkCol::Storage(ColumnSlice::Short(v)),
+                        ColumnSlice::Int(v) => ChunkCol::Storage(ColumnSlice::Int(v)),
                         ColumnSlice::Long(v) => ChunkCol::Storage(ColumnSlice::Long(v)),
+                        ColumnSlice::Real(v) => ChunkCol::Storage(ColumnSlice::Real(v)),
                         ColumnSlice::Float(v) => ChunkCol::Storage(ColumnSlice::Float(v)),
                         ColumnSlice::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(v)),
                         ColumnSlice::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
@@ -16629,6 +16779,34 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| v.get(i as usize).copied().unwrap_or(LONG_NULL))
                 .collect(),
         ),
+        // Narrow storage widened to executor scratch types until
+        // the SQL-layer types land (task N2); sentinel-mapped.
+        ColumnSlice::Short(v) => GatheredCol::Long(
+            positions
+                .iter()
+                .map(|&i| {
+                    v.get(i as usize)
+                        .map(|&x| widen_short(x))
+                        .unwrap_or(LONG_NULL)
+                })
+                .collect(),
+        ),
+        ColumnSlice::Int(v) => GatheredCol::Long(
+            positions
+                .iter()
+                .map(|&i| {
+                    v.get(i as usize)
+                        .map(|&x| widen_int(x))
+                        .unwrap_or(LONG_NULL)
+                })
+                .collect(),
+        ),
+        ColumnSlice::Real(v) => GatheredCol::Float(
+            positions
+                .iter()
+                .map(|&i| v.get(i as usize).map(|&x| x as f64).unwrap_or(f64::NAN))
+                .collect(),
+        ),
         ColumnSlice::Float(v) => GatheredCol::Float(
             positions
                 .iter()
@@ -16698,6 +16876,18 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
     match slice {
         ColumnSlice::Bool(v) => GatheredCol::Bool(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Long(v) => GatheredCol::Long(v[..n.min(v.len())].to_vec()),
+        ColumnSlice::Short(v) => GatheredCol::Long(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&x| widen_short(x))
+                .collect(),
+        ),
+        ColumnSlice::Int(v) => {
+            GatheredCol::Long(v[..n.min(v.len())].iter().map(|&x| widen_int(x)).collect())
+        }
+        ColumnSlice::Real(v) => {
+            GatheredCol::Float(v[..n.min(v.len())].iter().map(|&x| x as f64).collect())
+        }
         ColumnSlice::Float(v) => GatheredCol::Float(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Timestamp(v) => GatheredCol::Timestamp(v[..n.min(v.len())].to_vec()),
@@ -17114,7 +17304,7 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
         // schema per call, which measurably penalises every join.
         let root = engine.backend().root()?;
         let first = handle.schema().first()?;
-        let width = first.ty.width() as u64;
+        let width = first.width() as u64;
         if width == 0 {
             return None;
         }
@@ -17233,8 +17423,17 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
         (RelCol::Long(out), ColumnSlice::Long(v)) => {
             out.push(v.get(pos).copied().unwrap_or(LONG_NULL))
         }
+        (RelCol::Long(out), ColumnSlice::Short(v)) => {
+            out.push(v.get(pos).map(|&x| widen_short(x)).unwrap_or(LONG_NULL))
+        }
+        (RelCol::Long(out), ColumnSlice::Int(v)) => {
+            out.push(v.get(pos).map(|&x| widen_int(x)).unwrap_or(LONG_NULL))
+        }
         (RelCol::Float(out), ColumnSlice::Float(v)) => {
             out.push(v.get(pos).copied().unwrap_or(f64::NAN))
+        }
+        (RelCol::Float(out), ColumnSlice::Real(v)) => {
+            out.push(v.get(pos).map(|&x| x as f64).unwrap_or(f64::NAN))
         }
         (RelCol::Symbol(out), ColumnSlice::Symbol(v)) => {
             out.push(v.get(pos).copied().unwrap_or(SYMBOL_NULL))
@@ -19051,10 +19250,19 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
         },
         GatheredCol::Long(out) => match slice {
             Some(ColumnSlice::Long(v)) => out.push(v.get(pos).copied().unwrap_or(LONG_NULL)),
+            Some(ColumnSlice::Short(v)) => {
+                out.push(v.get(pos).map(|&x| widen_short(x)).unwrap_or(LONG_NULL))
+            }
+            Some(ColumnSlice::Int(v)) => {
+                out.push(v.get(pos).map(|&x| widen_int(x)).unwrap_or(LONG_NULL))
+            }
             _ => out.push(LONG_NULL),
         },
         GatheredCol::Float(out) => match slice {
             Some(ColumnSlice::Float(v)) => out.push(v.get(pos).copied().unwrap_or(f64::NAN)),
+            Some(ColumnSlice::Real(v)) => {
+                out.push(v.get(pos).map(|&x| x as f64).unwrap_or(f64::NAN))
+            }
             _ => out.push(f64::NAN),
         },
         GatheredCol::Symbol(out) => match slice {
@@ -19901,6 +20109,96 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Design §5.1 on the single SQL/COPY ingest point: writing a
+    /// type's minimum (or anything out of range) errors `22003`
+    /// (`Error::Overflow`), never a silent NULL; an explicit NULL
+    /// still writes the sentinel.
+    #[test]
+    fn push_typed_rejects_minimum_and_out_of_range() {
+        fn def(ty: ColumnType) -> ColumnDef {
+            ColumnDef::new("c", ty).expect("col def")
+        }
+        // Short via Long / Float / Text inputs.
+        for bad in [
+            RawScalar::Long(i16::MIN as i64),
+            RawScalar::Long(32768),
+            RawScalar::Float(-32768.0),
+            RawScalar::Text("-32768"),
+        ] {
+            let mut col = empty_column(ColumnType::Short);
+            let err = push_typed(&mut col, &def(ColumnType::Short), &bad)
+                .expect_err("short minimum/range must error");
+            assert!(
+                matches!(err, Error::Overflow(ref m) if m.contains("smallint out of range")),
+                "short {bad:?} -> {err:?}"
+            );
+            assert_eq!(column_len(&col), 0, "rejected value must not be pushed");
+        }
+        // Int via Long input.
+        for bad in [
+            RawScalar::Long(i32::MIN as i64),
+            RawScalar::Long(2147483648),
+        ] {
+            let mut col = empty_column(ColumnType::Int);
+            assert!(
+                matches!(
+                    push_typed(&mut col, &def(ColumnType::Int), &bad),
+                    Err(Error::Overflow(_))
+                ),
+                "int {bad:?} must overflow"
+            );
+        }
+        // Long: only the sentinel itself is rejected, via Long,
+        // Float (-2^63 rounds to i64::MIN) and Text inputs.
+        for bad in [
+            RawScalar::Long(i64::MIN),
+            RawScalar::Float(-9223372036854775808.0),
+            RawScalar::Text("-9223372036854775808"),
+        ] {
+            let mut col = empty_column(ColumnType::Long);
+            assert!(
+                matches!(
+                    push_typed(&mut col, &def(ColumnType::Long), &bad),
+                    Err(Error::Overflow(_))
+                ),
+                "long {bad:?} must overflow"
+            );
+        }
+        // Happy paths + NULL sentinel writes.
+        let mut col = empty_column(ColumnType::Short);
+        push_typed(&mut col, &def(ColumnType::Short), &RawScalar::Long(32767)).expect("max");
+        push_typed(&mut col, &def(ColumnType::Short), &RawScalar::Null).expect("null");
+        assert!(
+            matches!(col, ColumnData::Short(ref v) if v == &[32767, SHORT_NULL]),
+            "{col:?}"
+        );
+        let mut col = empty_column(ColumnType::Int);
+        push_typed(&mut col, &def(ColumnType::Int), &RawScalar::Long(-5)).expect("in range");
+        push_typed(&mut col, &def(ColumnType::Int), &RawScalar::Null).expect("null");
+        assert!(
+            matches!(col, ColumnData::Int(ref v) if v == &[-5, INT_NULL]),
+            "{col:?}"
+        );
+        let mut col = empty_column(ColumnType::Long);
+        push_typed(&mut col, &def(ColumnType::Long), &RawScalar::Null).expect("null");
+        assert!(
+            matches!(col, ColumnData::Long(ref v) if v == &[LONG_NULL]),
+            "{col:?}"
+        );
+        let mut col = empty_column(ColumnType::Real);
+        push_typed(&mut col, &def(ColumnType::Real), &RawScalar::Float(1.5)).expect("real");
+        push_typed(&mut col, &def(ColumnType::Real), &RawScalar::Long(3)).expect("real int");
+        push_typed(&mut col, &def(ColumnType::Real), &RawScalar::Null).expect("null");
+        match col {
+            ColumnData::Real(v) => {
+                assert_eq!(v[0], 1.5);
+                assert_eq!(v[1], 3.0);
+                assert!(v[2].is_nan(), "real null is NaN sentinel");
+            }
+            other => panic!("expected Real column, got {other:?}"),
+        }
+    }
 
     fn repl_test_engine(root: &std::path::Path) -> Arc<crate::Engine> {
         let rcfg = crate::repl::ReplConfig {

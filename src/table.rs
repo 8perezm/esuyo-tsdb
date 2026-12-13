@@ -269,12 +269,27 @@ fn ts_tail_reads() -> u64 {
 fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     column_write_fault_check()?;
-    let mut buffer = Vec::with_capacity(data.len() * data.column_type().width());
+    let mut buffer = Vec::with_capacity(data.len() * data.width());
     match data {
         ColumnData::Bool(values) => buffer.extend_from_slice(values),
+        ColumnData::Short(values) => {
+            for value in values {
+                buffer.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        ColumnData::Int(values) => {
+            for value in values {
+                buffer.extend_from_slice(&value.to_le_bytes());
+            }
+        }
         ColumnData::Long(values) | ColumnData::Timestamp(values) => {
             for value in values {
                 buffer.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        ColumnData::Real(values) => {
+            for value in values {
+                buffer.extend_from_slice(&value.to_bits().to_le_bytes());
             }
         }
         ColumnData::Float(values) => {
@@ -972,7 +987,7 @@ impl Table {
             let Ok(meta) = fs::metadata(&file_path) else {
                 continue;
             };
-            let desired = keep_rows.saturating_mul(definition.ty.width() as u64);
+            let desired = keep_rows.saturating_mul(definition.require_fixed_width()? as u64);
             if meta.len() > desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
                 file.set_len(desired)?;

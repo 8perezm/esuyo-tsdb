@@ -49,6 +49,33 @@ fn engine_is_send_and_sync() {
     assert_send_sync::<Engine>();
 }
 
+/// Design §5.1 at the SQL layer: inserting the genuine `bigint`
+/// minimum (`i64::MIN`, via arithmetic — the literal spelling may
+/// parse as a float) is `22003`, never a silent NULL; an explicit
+/// NULL and `i64::MAX` still insert.
+#[test]
+fn insert_long_minimum_errors_overflow_both_backends() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (ts TIMESTAMP, qty LONG)");
+        let err = engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 0 - 9223372036854775807 - 1)")
+            .expect_err("i64::MIN insert must error");
+        assert!(
+            matches!(err, Error::Overflow(ref m) if m.contains("bigint out of range")),
+            "expected Overflow(bigint out of range), got {err:?}"
+        );
+        ok(engine, "INSERT INTO t VALUES ('2026-12-11 10:00:00', NULL)");
+        ok(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:01:00', 9223372036854775807)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM t"),
+            vec![vec![Value::Long(2)]]
+        );
+    });
+}
+
 #[test]
 fn basic_crud_both_backends() {
     both_backends(|engine| {

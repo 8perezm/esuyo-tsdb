@@ -170,6 +170,18 @@ const TAG_LONG: u8 = 1;
 const TAG_FLOAT: u8 = 2;
 const TAG_SYMBOL_STR: u8 = 3;
 const TAG_TIMESTAMP: u8 = 4;
+/// `smallint` column data: `i16` LE × rows (sentinel = NULL).
+const TAG_SMALLINT: u8 = 5;
+/// `integer` column data: `i32` LE × rows (sentinel = NULL).
+const TAG_INTEGER: u8 = 6;
+/// `real` column data: `f32` LE bits × rows (NaN = NULL).
+const TAG_REAL: u8 = 7;
+// Numeric data tags 8 (F8), 9 (F16) and 10 (variable) arrive with
+// the numeric storage tiers (tasks N3/N6).
+/// Schema-only type tag for `Numeric` columns in CREATE_TABLE /
+/// ALTER_TABLE payloads (the tier is derived from the typmod);
+/// distinct from the numeric *data* tags above.
+const TAG_NUMERIC: u8 = 11;
 
 #[derive(Debug, Clone)]
 pub enum RecordKind {
@@ -330,6 +342,12 @@ fn w_u32(out: &mut Vec<u8>, v: u32) {
 fn w_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
+fn w_i16(out: &mut Vec<u8>, v: i16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn w_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
 fn w_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -338,6 +356,7 @@ fn w_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
+#[derive(Clone)]
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -372,6 +391,13 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
+    }
+    fn i16(&mut self) -> Result<i16> {
+        let b = self.take(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+    fn i32(&mut self) -> Result<i32> {
+        Ok(self.u32()? as i32)
     }
     fn i64(&mut self) -> Result<i64> {
         Ok(self.u64()? as i64)
@@ -426,10 +452,28 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
                     w_u8(out, b);
                 }
             }
+            ColumnData::Short(v) => {
+                w_u8(out, TAG_SMALLINT);
+                for &x in v {
+                    w_i16(out, x);
+                }
+            }
+            ColumnData::Int(v) => {
+                w_u8(out, TAG_INTEGER);
+                for &x in v {
+                    w_i32(out, x);
+                }
+            }
             ColumnData::Long(v) => {
                 w_u8(out, TAG_LONG);
                 for &x in v {
                     w_i64(out, x);
+                }
+            }
+            ColumnData::Real(v) => {
+                w_u8(out, TAG_REAL);
+                for &x in v {
+                    w_u32(out, x.to_bits());
                 }
             }
             ColumnData::Float(v) => {
@@ -475,10 +519,16 @@ fn parse_date(r: &mut Reader, what: &str) -> Result<Date> {
 }
 
 // ---------------------------------------------------------------------------
-// Schema v2 payload codec (design §5.1)
+// Schema v2 payload codec (design §5.1) with the v2.1 typmod rung
+// (NUMERIC-TYPES §4.3)
 // ---------------------------------------------------------------------------
 //
-// Per column: `[name][type u8][id u32][default-tag u8][typed value…]`.
+// Per column (v2.1, the only layout current encoders write):
+// `[name][type u8][typmod i32][id u32][default-tag u8][typed value…]`.
+// The v2 layout is the same without the `[typmod i32]` field; decode
+// tries v2 first, then v2.1, each requiring exact consumption of the
+// enclosing payload (the §5.1 ladder), so logs written before the
+// typmod rung still replay.
 // Default tags (the design fixes the layout but not the byte values):
 //   0 = no default
 //   1 = Bool      [u8 0/1]
@@ -486,6 +536,9 @@ fn parse_date(r: &mut Reader, what: &str) -> Result<Date> {
 //   3 = Float     [u64 LE bits]
 //   4 = Symbol    [string]
 //   5 = Timestamp [i64 LE ns]
+//   6 = Short     [i16 LE]
+//   7 = Int       [i32 LE]
+//   8 = Real      [u32 LE bits]
 // A default whose value type disagrees with the column type is
 // corruption at both encode and decode.
 
@@ -495,12 +548,16 @@ const DEFAULT_TAG_LONG: u8 = 2;
 const DEFAULT_TAG_FLOAT: u8 = 3;
 const DEFAULT_TAG_SYMBOL: u8 = 4;
 const DEFAULT_TAG_TIMESTAMP: u8 = 5;
+const DEFAULT_TAG_SHORT: u8 = 6;
+const DEFAULT_TAG_INT: u8 = 7;
+const DEFAULT_TAG_REAL: u8 = 8;
 
-fn encode_schema_v2(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
+fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
     w_u32(out, schema.len() as u32);
     for c in schema {
         w_str(out, &c.name);
         w_u8(out, type_tag(c.ty));
+        w_i32(out, c.typmod);
         w_u32(out, c.id);
         match &c.default {
             None => w_u8(out, DEFAULT_TAG_NONE),
@@ -516,9 +573,21 @@ fn encode_schema_v2(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
                         w_u8(out, DEFAULT_TAG_BOOL);
                         w_u8(out, u8::from(*b));
                     }
+                    (ColumnDefault::Short(n), ColumnType::Short) => {
+                        w_u8(out, DEFAULT_TAG_SHORT);
+                        w_i16(out, *n);
+                    }
+                    (ColumnDefault::Int(n), ColumnType::Int) => {
+                        w_u8(out, DEFAULT_TAG_INT);
+                        w_i32(out, *n);
+                    }
                     (ColumnDefault::Long(n), ColumnType::Long) => {
                         w_u8(out, DEFAULT_TAG_LONG);
                         w_i64(out, *n);
+                    }
+                    (ColumnDefault::Real(f), ColumnType::Real) => {
+                        w_u8(out, DEFAULT_TAG_REAL);
+                        w_u32(out, f.to_bits());
                     }
                     (ColumnDefault::Float(f), ColumnType::Float) => {
                         w_u8(out, DEFAULT_TAG_FLOAT);
@@ -540,13 +609,20 @@ fn encode_schema_v2(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
     Ok(())
 }
 
-fn decode_schema_v2(r: &mut Reader) -> Result<Vec<ColumnDef>> {
+/// Decode one schema block: the legacy v2 layout (`v21 == false`,
+/// typmods decode as unconstrained) or the v2.1 layout with the
+/// per-column `[typmod i32]` field.
+fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
     let n = r.u32()? as usize;
     if n == 0 || n > 4096 {
         return Err(corrupt(format!("schema v2 column count {n} out of range")));
     }
-    // Each column needs at least 10 bytes (len + type + id + tag).
-    if n.checked_mul(10).is_none_or(|need| need > r.remaining()) {
+    // Each column needs at least 10 bytes (len + type + id + tag);
+    // v2.1 adds the 4-byte typmod.
+    let min_col = if v21 { 14 } else { 10 };
+    if n.checked_mul(min_col)
+        .is_none_or(|need| need > r.remaining())
+    {
         return Err(corrupt(format!(
             "schema v2 column count {n} exceeds remaining payload {} bytes",
             r.remaining()
@@ -556,6 +632,7 @@ fn decode_schema_v2(r: &mut Reader) -> Result<Vec<ColumnDef>> {
     for _ in 0..n {
         let name = r.string()?;
         let ty = tag_type(r.u8()?)?;
+        let typmod = if v21 { r.i32()? } else { -1 };
         let id = r.u32()?;
         let tag = r.u8()?;
         let tag_ty = match tag {
@@ -565,6 +642,9 @@ fn decode_schema_v2(r: &mut Reader) -> Result<Vec<ColumnDef>> {
             DEFAULT_TAG_FLOAT => Some(ColumnType::Float),
             DEFAULT_TAG_SYMBOL => Some(ColumnType::Symbol),
             DEFAULT_TAG_TIMESTAMP => Some(ColumnType::Timestamp),
+            DEFAULT_TAG_SHORT => Some(ColumnType::Short),
+            DEFAULT_TAG_INT => Some(ColumnType::Int),
+            DEFAULT_TAG_REAL => Some(ColumnType::Real),
             other => return Err(corrupt(format!("unknown column default tag {other}"))),
         };
         if let Some(want) = tag_ty {
@@ -583,7 +663,10 @@ fn decode_schema_v2(r: &mut Reader) -> Result<Vec<ColumnDef>> {
                 }
                 Some(ColumnDefault::Bool(b == 1))
             }
+            DEFAULT_TAG_SHORT => Some(ColumnDefault::Short(r.i16()?)),
+            DEFAULT_TAG_INT => Some(ColumnDefault::Int(r.i32()?)),
             DEFAULT_TAG_LONG => Some(ColumnDefault::Long(r.i64()?)),
+            DEFAULT_TAG_REAL => Some(ColumnDefault::Real(f32::from_bits(r.u32()?))),
             DEFAULT_TAG_FLOAT => Some(ColumnDefault::Float(f64::from_bits(r.u64()?))),
             DEFAULT_TAG_SYMBOL => Some(ColumnDefault::Symbol(r.string()?)),
             DEFAULT_TAG_TIMESTAMP => Some(ColumnDefault::Timestamp(r.i64()?)),
@@ -591,6 +674,7 @@ fn decode_schema_v2(r: &mut Reader) -> Result<Vec<ColumnDef>> {
         };
         let mut def =
             ColumnDef::new(name, ty).map_err(|e| corrupt(format!("bad column def: {e}")))?;
+        def.typmod = typmod;
         def.id = id;
         def.default = default;
         schema.push(def);
@@ -754,7 +838,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             // start with the name's length) still replay.
             w_u32(&mut out, CREATE_V2_MARKER);
             w_str(&mut out, name);
-            encode_schema_v2(&mut out, schema)?;
+            encode_schema_v21(&mut out, schema)?;
             encode_cluster_flag(&mut out, cluster_by);
         }
         RecordKind::DropTable { name } => {
@@ -888,7 +972,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_u64(&mut out, *txid);
             w_str(&mut out, table);
             w_u64(&mut out, *expected_version);
-            encode_schema_v2(&mut out, final_schema)?;
+            encode_schema_v21(&mut out, final_schema)?;
             encode_cluster_flag(&mut out, final_cluster_by);
             w_u32(&mut out, ops.len() as u32);
             for op in ops {
@@ -934,19 +1018,27 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
 fn type_tag(ty: ColumnType) -> u8 {
     match ty {
         ColumnType::Bool => TAG_BOOL,
+        ColumnType::Short => TAG_SMALLINT,
+        ColumnType::Int => TAG_INTEGER,
         ColumnType::Long => TAG_LONG,
+        ColumnType::Real => TAG_REAL,
         ColumnType::Float => TAG_FLOAT,
         ColumnType::Symbol => TAG_SYMBOL_STR,
         ColumnType::Timestamp => TAG_TIMESTAMP,
+        ColumnType::Numeric => TAG_NUMERIC,
     }
 }
 fn tag_type(tag: u8) -> Result<ColumnType> {
     Ok(match tag {
         TAG_BOOL => ColumnType::Bool,
+        TAG_SMALLINT => ColumnType::Short,
+        TAG_INTEGER => ColumnType::Int,
         TAG_LONG => ColumnType::Long,
+        TAG_REAL => ColumnType::Real,
         TAG_FLOAT => ColumnType::Float,
         TAG_SYMBOL_STR => ColumnType::Symbol,
         TAG_TIMESTAMP => ColumnType::Timestamp,
+        TAG_NUMERIC => ColumnType::Numeric,
         other => return Err(corrupt(format!("unknown column tag {other}"))),
     })
 }
@@ -979,6 +1071,8 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
         // Per-tag minimum bytes/row must also fit what's left.
         let min_per_row = match tag {
             TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP => 8,
+            TAG_INTEGER | TAG_REAL => 4,
+            TAG_SMALLINT => 2,
             _ => 1,
         };
         if rows
@@ -1002,12 +1096,33 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                 }
                 ColumnData::Bool(v)
             }
+            TAG_SMALLINT => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(r.i16()?);
+                }
+                ColumnData::Short(v)
+            }
+            TAG_INTEGER => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(r.i32()?);
+                }
+                ColumnData::Int(v)
+            }
             TAG_LONG => {
                 let mut v = Vec::with_capacity(rows);
                 for _ in 0..rows {
                     v.push(r.i64()?);
                 }
                 ColumnData::Long(v)
+            }
+            TAG_REAL => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(f32::from_bits(r.u32()?));
+                }
+                ColumnData::Real(v)
             }
             TAG_FLOAT => {
                 let mut v = Vec::with_capacity(rows);
@@ -1099,18 +1214,75 @@ const CREATE_V2_MARKER: u32 = u32::MAX;
 /// [schema v2][cluster flag]`, always written by current encoders, so
 /// the cluster flag is required here.
 fn decode_create_table_v2(r: &mut Reader) -> Result<RecordKind> {
+    // Decode ladder (NUMERIC-TYPES §4.3): try the legacy v2 layout
+    // first, then v2.1; each attempt must consume the payload
+    // exactly, so pre-typmod logs still replay.
+    let mut legacy = Reader {
+        buf: r.buf,
+        pos: r.pos,
+    };
+    match decode_create_table_v2_body(&mut legacy, false) {
+        Ok(kind) => {
+            // Commit the clone's position: the caller still holds
+            // `r` and finishes against it.
+            r.pos = legacy.pos;
+            Ok(kind)
+        }
+        Err(_) => decode_create_table_v2_body(r, true),
+    }
+}
+
+fn decode_create_table_v2_body(r: &mut Reader, v21: bool) -> Result<RecordKind> {
     if r.u32()? != CREATE_V2_MARKER {
         return Err(corrupt("bad CreateTable v2 marker".to_string()));
     }
     let name = r.string()?;
     check_name(&name)?;
-    let schema = decode_schema_v2(r)?;
+    let schema = decode_schema(r, v21)?;
     let cluster_by = decode_cluster_flag(r, &schema)?;
     r.finish()?;
     Ok(RecordKind::CreateTable {
         name,
         schema,
         cluster_by,
+    })
+}
+
+fn decode_alter_table_body(r: &mut Reader, v21: bool) -> Result<RecordKind> {
+    let txid = r.u64()?;
+    let table = r.string()?;
+    check_name(&table)?;
+    let expected_version = r.u64()?;
+    let final_schema = decode_schema(r, v21)?;
+    let final_cluster_by = decode_cluster_flag(r, &final_schema)?;
+    let op_count = r.u32()? as usize;
+    if op_count > 100_000 {
+        return Err(corrupt(format!(
+            "AlterTable op count {op_count} out of range"
+        )));
+    }
+    // Each op needs at least 2 bytes (tag + flag/id byte).
+    if op_count
+        .checked_mul(2)
+        .is_none_or(|need| need > r.remaining())
+    {
+        return Err(corrupt(format!(
+            "AlterTable op count {op_count} exceeds remaining payload {} bytes",
+            r.remaining()
+        )));
+    }
+    let mut ops = Vec::with_capacity(op_count);
+    for _ in 0..op_count {
+        ops.push(decode_alter_op(r)?);
+    }
+    r.finish()?;
+    Ok(RecordKind::AlterTable {
+        txid,
+        table,
+        expected_version,
+        final_schema,
+        final_cluster_by,
+        ops,
     })
 }
 
@@ -1302,39 +1474,18 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             RecordKind::TxAbort { txid }
         }
         KIND_ALTER_TABLE => {
-            let txid = r.u64()?;
-            let table = r.string()?;
-            check_name(&table)?;
-            let expected_version = r.u64()?;
-            let final_schema = decode_schema_v2(&mut r)?;
-            let final_cluster_by = decode_cluster_flag(&mut r, &final_schema)?;
-            let op_count = r.u32()? as usize;
-            if op_count > 100_000 {
-                return Err(corrupt(format!(
-                    "AlterTable op count {op_count} out of range"
-                )));
-            }
-            // Each op needs at least 2 bytes (tag + flag/id byte).
-            if op_count
-                .checked_mul(2)
-                .is_none_or(|need| need > r.remaining())
-            {
-                return Err(corrupt(format!(
-                    "AlterTable op count {op_count} exceeds remaining payload {} bytes",
-                    r.remaining()
-                )));
-            }
-            let mut ops = Vec::with_capacity(op_count);
-            for _ in 0..op_count {
-                ops.push(decode_alter_op(&mut r)?);
-            }
-            RecordKind::AlterTable {
-                txid,
-                table,
-                expected_version,
-                final_schema,
-                final_cluster_by,
-                ops,
+            // Same v2 → v2.1 decode ladder as CREATE_TABLE (the
+            // final_schema rides the schema codec).
+            let mut legacy = Reader {
+                buf: r.buf,
+                pos: r.pos,
+            };
+            match decode_alter_table_body(&mut legacy, false) {
+                Ok(kind) => {
+                    r.pos = legacy.pos;
+                    kind
+                }
+                Err(_) => decode_alter_table_body(&mut r, true)?,
             }
         }
         KIND_RENAME_TABLE => {
@@ -1374,7 +1525,10 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
         .iter()
         .map(|c| match c {
             ColumnData::Bool(v) => ColumnData::Bool(v.get(skip..).unwrap_or(&[]).to_vec()),
+            ColumnData::Short(v) => ColumnData::Short(v.get(skip..).unwrap_or(&[]).to_vec()),
+            ColumnData::Int(v) => ColumnData::Int(v.get(skip..).unwrap_or(&[]).to_vec()),
             ColumnData::Long(v) => ColumnData::Long(v.get(skip..).unwrap_or(&[]).to_vec()),
+            ColumnData::Real(v) => ColumnData::Real(v.get(skip..).unwrap_or(&[]).to_vec()),
             ColumnData::Float(v) => ColumnData::Float(v.get(skip..).unwrap_or(&[]).to_vec()),
             ColumnData::Symbol(v) => ColumnData::Symbol(v.get(skip..).unwrap_or(&[]).to_vec()),
             ColumnData::SymbolStr(v) => {
@@ -1554,6 +1708,7 @@ mod tests {
             ty,
             id,
             default,
+            typmod: -1,
         }
     }
 
@@ -1802,6 +1957,84 @@ mod tests {
         // Decode: truncated payload.
         let good = encode_payload(&ok_kind).expect("encode ok");
         assert!(decode_payload(KIND_ALTER_TABLE, &good[..good.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn append_new_type_tags_round_trip() {
+        // WAL tags 5/6/7 (design §13.1): smallint/integer/real
+        // column blocks, sentinels included (a sentinel on the wire
+        // is materialised NULL, exactly like Long).
+        let kind = RecordKind::Append {
+            table: "t".to_string(),
+            date: Date::parse("2026.12.11").expect("date"),
+            start_row: 0,
+            columns: vec![
+                ColumnData::Short(vec![7, crate::types::SHORT_NULL, -32767]),
+                ColumnData::Int(vec![42, crate::types::INT_NULL, -2147483647]),
+                ColumnData::Real(vec![1.5, crate::types::REAL_NULL, -0.25]),
+            ],
+        };
+        let payload = encode_payload(&kind).expect("encode");
+        match decode_payload(KIND_APPEND, &payload).expect("decode") {
+            RecordKind::Append { columns, .. } => {
+                assert!(
+                    matches!(columns[0], ColumnData::Short(ref v) if v == &[7, crate::types::SHORT_NULL, -32767]),
+                    "{columns:?}"
+                );
+                assert!(
+                    matches!(columns[1], ColumnData::Int(ref v) if v == &[42, crate::types::INT_NULL, -2147483647]),
+                    "{columns:?}"
+                );
+                match &columns[2] {
+                    ColumnData::Real(v) => {
+                        assert_eq!(v[0], 1.5);
+                        assert!(v[1].is_nan());
+                        assert_eq!(v[2], -0.25);
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_table_legacy_v2_payload_still_decodes() {
+        // Hand-roll the pre-typmod v2 layout: [marker][name][count]
+        // per column [name][type tag][id][default tag + value], then
+        // the cluster flag. The v2 -> v2.1 decode ladder must accept
+        // it (typmod decodes as unconstrained, -1).
+        let mut p = Vec::new();
+        w_u32(&mut p, CREATE_V2_MARKER);
+        w_str(&mut p, "trades");
+        w_u32(&mut p, 2);
+        w_str(&mut p, "n");
+        p.push(type_tag(ColumnType::Long));
+        w_u32(&mut p, 11);
+        p.push(DEFAULT_TAG_LONG);
+        w_i64(&mut p, -42);
+        w_str(&mut p, "x");
+        p.push(type_tag(ColumnType::Float));
+        w_u32(&mut p, 12);
+        p.push(DEFAULT_TAG_NONE);
+        p.push(0); // cluster flag
+        match decode_payload(KIND_CREATE_TABLE, &p).expect("legacy v2 decode") {
+            RecordKind::CreateTable {
+                name,
+                schema,
+                cluster_by,
+            } => {
+                assert_eq!(name, "trades");
+                assert_eq!(cluster_by, None);
+                assert_eq!(schema.len(), 2);
+                assert_eq!(schema[0].ty, ColumnType::Long);
+                assert_eq!(schema[0].id, 11);
+                assert_eq!(schema[0].typmod, -1);
+                assert_eq!(schema[0].default, Some(ColumnDefault::Long(-42)));
+                assert_eq!(schema[1].default, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

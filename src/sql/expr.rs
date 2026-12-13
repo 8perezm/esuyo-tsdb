@@ -2243,6 +2243,15 @@ impl<'a> ChunkView<'a> {
             ChunkCol::Storage(ColumnSlice::Bool(v)) => Vector::BoolSlice(v),
             ChunkCol::Storage(ColumnSlice::Long(v)) => Vector::LongSlice(v),
             ChunkCol::Storage(ColumnSlice::Float(v)) => Vector::FloatSlice(v),
+            // Dedicated Short/Int/Real SQL vectors land in task N2;
+            // these storage types are unreachable from DDL until then.
+            ChunkCol::Storage(ColumnSlice::Short(_))
+            | ChunkCol::Storage(ColumnSlice::Int(_))
+            | ChunkCol::Storage(ColumnSlice::Real(_)) => {
+                return Err(Error::Unsupported(
+                    "short/int/real column vectors arrive in task N2".to_string(),
+                ))
+            }
             ChunkCol::Storage(ColumnSlice::Symbol(v)) => Vector::SymbolSlice(v),
             ChunkCol::Storage(ColumnSlice::Timestamp(v)) => Vector::TimestampSlice(v),
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
@@ -2262,7 +2271,10 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
     }
     match slice {
         ColumnSlice::Bool(v) => ColumnSlice::Bool(clamp(v, &range)),
+        ColumnSlice::Short(v) => ColumnSlice::Short(clamp(v, &range)),
+        ColumnSlice::Int(v) => ColumnSlice::Int(clamp(v, &range)),
         ColumnSlice::Long(v) => ColumnSlice::Long(clamp(v, &range)),
+        ColumnSlice::Real(v) => ColumnSlice::Real(clamp(v, &range)),
         ColumnSlice::Float(v) => ColumnSlice::Float(clamp(v, &range)),
         ColumnSlice::Symbol(v) => ColumnSlice::Symbol(clamp(v, &range)),
         ColumnSlice::Timestamp(v) => ColumnSlice::Timestamp(clamp(v, &range)),

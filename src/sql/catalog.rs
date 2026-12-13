@@ -22,8 +22,9 @@ use crate::error::{Error, Result};
 use crate::partition::Partition;
 use crate::table::Table;
 use crate::types::{
-    Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL,
-    SYMBOL_NULL, TIMESTAMP_NULL,
+    checked_int, checked_long, checked_short, Batch, ColumnData, ColumnDef, ColumnSlice,
+    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL,
+    TIMESTAMP_NULL,
 };
 
 use super::value::Value;
@@ -153,8 +154,14 @@ impl SymSnapshot {
 pub enum MemColumn {
     /// Bool bytes (0/1).
     Bool(Vec<u8>),
+    /// Short values (`i16::MIN` is NULL).
+    Short(Vec<i16>),
+    /// Int values (`i32::MIN` is NULL).
+    Int(Vec<i32>),
     /// Long values (`i64::MIN` is NULL).
     Long(Vec<i64>),
+    /// Real values (NaN is NULL).
+    Real(Vec<f32>),
     /// Float values (NaN is NULL).
     Float(Vec<f64>),
     /// Symbol dictionary indexes (`u32::MAX` is NULL).
@@ -168,7 +175,10 @@ impl MemColumn {
     pub fn len(&self) -> usize {
         match self {
             MemColumn::Bool(v) => v.len(),
+            MemColumn::Short(v) => v.len(),
+            MemColumn::Int(v) => v.len(),
             MemColumn::Long(v) => v.len(),
+            MemColumn::Real(v) => v.len(),
             MemColumn::Float(v) => v.len(),
             MemColumn::Symbol(v) => v.len(),
             MemColumn::Timestamp(v) => v.len(),
@@ -179,7 +189,10 @@ impl MemColumn {
     pub fn as_slice(&self) -> ColumnSlice<'_> {
         match self {
             MemColumn::Bool(v) => ColumnSlice::Bool(v),
+            MemColumn::Short(v) => ColumnSlice::Short(v),
+            MemColumn::Int(v) => ColumnSlice::Int(v),
             MemColumn::Long(v) => ColumnSlice::Long(v),
+            MemColumn::Real(v) => ColumnSlice::Real(v),
             MemColumn::Float(v) => ColumnSlice::Float(v),
             MemColumn::Symbol(v) => ColumnSlice::Symbol(v),
             MemColumn::Timestamp(v) => ColumnSlice::Timestamp(v),
@@ -190,7 +203,10 @@ impl MemColumn {
     pub fn permuted(&self, perm: &[u32]) -> MemColumn {
         match self {
             MemColumn::Bool(v) => MemColumn::Bool(perm.iter().map(|&i| v[i as usize]).collect()),
+            MemColumn::Short(v) => MemColumn::Short(perm.iter().map(|&i| v[i as usize]).collect()),
+            MemColumn::Int(v) => MemColumn::Int(perm.iter().map(|&i| v[i as usize]).collect()),
             MemColumn::Long(v) => MemColumn::Long(perm.iter().map(|&i| v[i as usize]).collect()),
+            MemColumn::Real(v) => MemColumn::Real(perm.iter().map(|&i| v[i as usize]).collect()),
             MemColumn::Float(v) => MemColumn::Float(perm.iter().map(|&i| v[i as usize]).collect()),
             MemColumn::Symbol(v) => {
                 MemColumn::Symbol(perm.iter().map(|&i| v[i as usize]).collect())
@@ -204,7 +220,10 @@ impl MemColumn {
     fn extend_from(&mut self, other: MemColumn) {
         match (self, other) {
             (MemColumn::Bool(a), MemColumn::Bool(b)) => a.extend(b),
+            (MemColumn::Short(a), MemColumn::Short(b)) => a.extend(b),
+            (MemColumn::Int(a), MemColumn::Int(b)) => a.extend(b),
             (MemColumn::Long(a), MemColumn::Long(b)) => a.extend(b),
+            (MemColumn::Real(a), MemColumn::Real(b)) => a.extend(b),
             (MemColumn::Float(a), MemColumn::Float(b)) => a.extend(b),
             (MemColumn::Symbol(a), MemColumn::Symbol(b)) => a.extend(b),
             (MemColumn::Timestamp(a), MemColumn::Timestamp(b)) => a.extend(b),
@@ -215,10 +234,17 @@ impl MemColumn {
     fn empty_for(ty: ColumnType) -> Self {
         match ty {
             ColumnType::Bool => MemColumn::Bool(Vec::new()),
+            ColumnType::Short => MemColumn::Short(Vec::new()),
+            ColumnType::Int => MemColumn::Int(Vec::new()),
             ColumnType::Long => MemColumn::Long(Vec::new()),
+            ColumnType::Real => MemColumn::Real(Vec::new()),
             ColumnType::Float => MemColumn::Float(Vec::new()),
             ColumnType::Symbol => MemColumn::Symbol(Vec::new()),
             ColumnType::Timestamp => MemColumn::Timestamp(Vec::new()),
+            // Numeric storage lands in task N3; numeric columns are
+            // unreachable from DDL until then, so this placeholder
+            // is never materialised through a real schema.
+            ColumnType::Numeric => MemColumn::Long(Vec::new()),
         }
     }
 }
@@ -344,7 +370,10 @@ impl MemTable {
             for col in cols.iter_mut() {
                 match col {
                     MemColumn::Bool(v) => v.truncate(keep_rows),
+                    MemColumn::Short(v) => v.truncate(keep_rows),
+                    MemColumn::Int(v) => v.truncate(keep_rows),
                     MemColumn::Long(v) => v.truncate(keep_rows),
+                    MemColumn::Real(v) => v.truncate(keep_rows),
                     MemColumn::Float(v) => v.truncate(keep_rows),
                     MemColumn::Symbol(v) => v.truncate(keep_rows),
                     MemColumn::Timestamp(v) => v.truncate(keep_rows),
@@ -1650,10 +1679,16 @@ impl TableHandle {
                     .iter()
                     .map(|c| match c.ty {
                         ColumnType::Bool => ColumnData::Bool(Vec::new()),
+                        ColumnType::Short => ColumnData::Short(Vec::new()),
+                        ColumnType::Int => ColumnData::Int(Vec::new()),
                         ColumnType::Long => ColumnData::Long(Vec::new()),
+                        ColumnType::Real => ColumnData::Real(Vec::new()),
                         ColumnType::Float => ColumnData::Float(Vec::new()),
                         ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
                         ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
+                        // Numeric storage lands in task N3 (see
+                        // `MemColumn::empty_for`).
+                        ColumnType::Numeric => ColumnData::Long(Vec::new()),
                     })
                     .collect();
                 disk.ensure_visible_entry(epoch)?;
@@ -1766,7 +1801,10 @@ pub(crate) fn data_to_mem_columns(
     for (def, col) in schema.iter().zip(columns) {
         let mem = match (def.ty, col) {
             (ColumnType::Bool, ColumnData::Bool(v)) => MemColumn::Bool(v),
+            (ColumnType::Short, ColumnData::Short(v)) => MemColumn::Short(v),
+            (ColumnType::Int, ColumnData::Int(v)) => MemColumn::Int(v),
             (ColumnType::Long, ColumnData::Long(v)) => MemColumn::Long(v),
+            (ColumnType::Real, ColumnData::Real(v)) => MemColumn::Real(v),
             (ColumnType::Float, ColumnData::Float(v)) => MemColumn::Float(v),
             (ColumnType::Timestamp, ColumnData::Timestamp(v)) => MemColumn::Timestamp(v),
             (ColumnType::Symbol, ColumnData::Symbol(v)) => MemColumn::Symbol(v),
@@ -1832,11 +1870,37 @@ pub(crate) fn build_disk_columns(
                     })
                     .collect::<Result<Vec<u8>>>()?,
             ),
+            ColumnType::Short => ColumnData::Short(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(SHORT_NULL),
+                        Value::Long(v) => checked_short(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into SMALLINT column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i16>>>()?,
+            ),
+            ColumnType::Int => ColumnData::Int(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(INT_NULL),
+                        Value::Long(v) => checked_int(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into INTEGER column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i32>>>()?,
+            ),
             ColumnType::Long => ColumnData::Long(
                 rows.iter()
                     .map(|row| match &row[idx] {
                         Value::Null => Ok(LONG_NULL),
-                        Value::Long(v) => Ok(*v),
+                        Value::Long(v) => checked_long(*v),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into LONG column {:?}",
                             value_desc(other),
@@ -1844,6 +1908,20 @@ pub(crate) fn build_disk_columns(
                         ))),
                     })
                     .collect::<Result<Vec<i64>>>()?,
+            ),
+            ColumnType::Real => ColumnData::Real(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(REAL_NULL),
+                        Value::Float(f) => Ok(if f.is_nan() { REAL_NULL } else { *f as f32 }),
+                        Value::Long(v) => Ok(*v as f32),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into REAL column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<f32>>>()?,
             ),
             ColumnType::Float => ColumnData::Float(
                 rows.iter()
@@ -1885,6 +1963,13 @@ pub(crate) fn build_disk_columns(
                     })
                     .collect::<Result<Vec<i64>>>()?,
             ),
+            // Numeric storage lands in task N3.
+            ColumnType::Numeric => {
+                return Err(Error::Unsupported(format!(
+                    "cannot insert into NUMERIC column {:?} until task N3",
+                    def.name
+                )))
+            }
         };
         columns.push(column);
     }
@@ -1923,11 +2008,37 @@ fn build_mem_columns_interner(
                     })
                     .collect::<Result<Vec<u8>>>()?,
             ),
+            ColumnType::Short => MemColumn::Short(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(SHORT_NULL),
+                        Value::Long(v) => checked_short(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into SMALLINT column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i16>>>()?,
+            ),
+            ColumnType::Int => MemColumn::Int(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(INT_NULL),
+                        Value::Long(v) => checked_int(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into INTEGER column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i32>>>()?,
+            ),
             ColumnType::Long => MemColumn::Long(
                 rows.iter()
                     .map(|row| match &row[idx] {
                         Value::Null => Ok(LONG_NULL),
-                        Value::Long(v) => Ok(*v),
+                        Value::Long(v) => checked_long(*v),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into LONG column {:?}",
                             value_desc(other),
@@ -1935,6 +2046,20 @@ fn build_mem_columns_interner(
                         ))),
                     })
                     .collect::<Result<Vec<i64>>>()?,
+            ),
+            ColumnType::Real => MemColumn::Real(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(REAL_NULL),
+                        Value::Float(f) => Ok(if f.is_nan() { REAL_NULL } else { *f as f32 }),
+                        Value::Long(v) => Ok(*v as f32),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into REAL column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<f32>>>()?,
             ),
             ColumnType::Float => MemColumn::Float(
                 rows.iter()
@@ -1980,6 +2105,13 @@ fn build_mem_columns_interner(
                     })
                     .collect::<Result<Vec<i64>>>()?,
             ),
+            // Numeric storage lands in task N3.
+            ColumnType::Numeric => {
+                return Err(Error::Unsupported(format!(
+                    "cannot insert into NUMERIC column {:?} until task N3",
+                    def.name
+                )))
+            }
         };
         columns.push(column);
     }
@@ -2076,7 +2208,10 @@ impl<'a> PartitionSource<'a> {
 fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
     match slice {
         ColumnSlice::Bool(v) => ColumnSlice::Bool(&v[..n.min(v.len())]),
+        ColumnSlice::Short(v) => ColumnSlice::Short(&v[..n.min(v.len())]),
+        ColumnSlice::Int(v) => ColumnSlice::Int(&v[..n.min(v.len())]),
         ColumnSlice::Long(v) => ColumnSlice::Long(&v[..n.min(v.len())]),
+        ColumnSlice::Real(v) => ColumnSlice::Real(&v[..n.min(v.len())]),
         ColumnSlice::Float(v) => ColumnSlice::Float(&v[..n.min(v.len())]),
         ColumnSlice::Symbol(v) => ColumnSlice::Symbol(&v[..n.min(v.len())]),
         ColumnSlice::Timestamp(v) => ColumnSlice::Timestamp(&v[..n.min(v.len())]),

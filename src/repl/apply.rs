@@ -13,7 +13,9 @@ use super::record::{row_count_of, slice_columns_tail, LogRecord, RecordKind};
 use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
-use crate::types::{ColumnData, ColumnSlice, ColumnType, Date, SYMBOL_NULL};
+use crate::types::{
+    ColumnData, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL, SHORT_NULL, SYMBOL_NULL,
+};
 
 /// A deferred publish target: `(table handle, partition date,
 /// visible rows)` collected during apply and published once the
@@ -377,7 +379,10 @@ impl crate::Engine {
             match col {
                 ColumnData::SymbolStr(_)
                 | ColumnData::Bool(_)
+                | ColumnData::Short(_)
+                | ColumnData::Int(_)
                 | ColumnData::Long(_)
+                | ColumnData::Real(_)
                 | ColumnData::Float(_)
                 | ColumnData::Timestamp(_) => {}
                 ColumnData::Symbol(_) => {
@@ -1532,6 +1537,18 @@ fn record_row_keys(
                     .get(r)
                     .map(|&x| CellKey::Int(x))
                     .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Short(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Int(if x == SHORT_NULL { LONG_NULL } else { x as i64 }))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Int(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Int(if x == INT_NULL { LONG_NULL } else { x as i64 }))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Real(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Float(float_key_bits(f64::from(x))))
+                    .ok_or_else(|| missing_cell(ci, r))?,
                 ColumnData::Float(v) => v
                     .get(r)
                     .map(|&x| CellKey::Float(float_key_bits(x)))
@@ -1562,6 +1579,15 @@ fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
         MemColumn::Long(v) | MemColumn::Timestamp(v) => v.get(row).map(|&x| CellKey::Int(x)),
         MemColumn::Float(v) => v.get(row).map(|&x| CellKey::Float(float_key_bits(x))),
         MemColumn::Symbol(v) => v.get(row).map(|&x| sym_cell_key(x)),
+        MemColumn::Short(v) => v
+            .get(row)
+            .map(|&x| CellKey::Int(if x == SHORT_NULL { LONG_NULL } else { x as i64 })),
+        MemColumn::Int(v) => v
+            .get(row)
+            .map(|&x| CellKey::Int(if x == INT_NULL { LONG_NULL } else { x as i64 })),
+        MemColumn::Real(v) => v
+            .get(row)
+            .map(|&x| CellKey::Float(float_key_bits(f64::from(x)))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }
@@ -1572,6 +1598,15 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
         ColumnSlice::Long(v) | ColumnSlice::Timestamp(v) => v.get(row).map(|&x| CellKey::Int(x)),
         ColumnSlice::Float(v) => v.get(row).map(|&x| CellKey::Float(float_key_bits(x))),
         ColumnSlice::Symbol(v) => v.get(row).map(|&x| sym_cell_key(x)),
+        ColumnSlice::Short(v) => v
+            .get(row)
+            .map(|&x| CellKey::Int(if x == SHORT_NULL { LONG_NULL } else { x as i64 })),
+        ColumnSlice::Int(v) => v
+            .get(row)
+            .map(|&x| CellKey::Int(if x == INT_NULL { LONG_NULL } else { x as i64 })),
+        ColumnSlice::Real(v) => v
+            .get(row)
+            .map(|&x| CellKey::Float(float_key_bits(f64::from(x)))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }

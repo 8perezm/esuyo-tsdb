@@ -5,10 +5,19 @@
 //! | Type      | Null sentinel        |
 //! |-----------|----------------------|
 //! | `Bool`    | *(none — always 0/1)* |
+//! | `Short`   | [`SHORT_NULL`] (`i16::MIN`) |
+//! | `Int`     | [`INT_NULL`] (`i32::MIN`) |
 //! | `Long`    | [`LONG_NULL`] (`i64::MIN`, q's `0N`) |
+//! | `Real`    | [`REAL_NULL`] (canonical NaN `f32`; any NaN reads as NULL) |
 //! | `Float`   | [`FLOAT_NULL`] (`f64::NAN`, q's `0n`) |
 //! | `Symbol`  | [`SYMBOL_NULL`] (`u32::MAX` index) |
 //! | `Timestamp` | [`TIMESTAMP_NULL`] (`i64::MIN`, nanoseconds since the Unix epoch) |
+//!
+//! Writing a type's minimum *value* is an error (`22003`) on every
+//! value-bearing write path (design §5.1, settled 13 Dec 2026): the
+//! sentinel is written only for an actual NULL. Layers that carry
+//! already-materialised rows (batch/WAL/mem vectors) encode NULL as
+//! the sentinel itself, as before.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -26,52 +35,205 @@ pub const TIMESTAMP_NULL: i64 = i64::MIN;
 pub const SYMBOL_NULL: u32 = u32::MAX;
 /// Null sentinel for `Float` columns (q's `0n`).
 pub const FLOAT_NULL: f64 = f64::NAN;
+/// Null sentinel for `Short` columns (`i16::MIN`).
+pub const SHORT_NULL: i16 = i16::MIN;
+/// Null sentinel for `Int` columns (`i32::MIN`).
+pub const INT_NULL: i32 = i32::MIN;
+/// Canonical NaN bit pattern written for `Real` NULLs.
+pub const REAL_NULL_BITS: u32 = 0x7fc0_0000;
+/// Null sentinel for `Real` columns (canonical NaN; any NaN bit
+/// pattern on read is NULL).
+pub const REAL_NULL: f32 = f32::from_bits(REAL_NULL_BITS);
 
-/// The five column types stored by the engine. Every type is fixed-width, so a
-/// column is a flat little-endian file with no header.
+/// Range-check a value destined for a `Short` column on a
+/// value-bearing write path (INSERT/COPY/casts into a column):
+/// out-of-range values and the NULL sentinel itself are errors
+/// (`22003`, "smallint out of range"), never a silent NULL
+/// (design §5.1). NULL inputs never reach here — they take the
+/// sentinel arm at the call site.
+pub(crate) fn checked_short(n: i64) -> Result<i16> {
+    if n <= i16::MIN as i64 || n > i16::MAX as i64 {
+        return Err(Error::Overflow("smallint out of range".to_string()));
+    }
+    Ok(n as i16)
+}
+
+/// [`checked_short`] for `Int` columns ("integer out of range").
+pub(crate) fn checked_int(n: i64) -> Result<i32> {
+    if n <= i32::MIN as i64 || n > i32::MAX as i64 {
+        return Err(Error::Overflow("integer out of range".to_string()));
+    }
+    Ok(n as i32)
+}
+
+/// [`checked_short`] for `Long` columns ("bigint out of range"):
+/// the only rejected `i64` value is the [`LONG_NULL`] sentinel.
+pub(crate) fn checked_long(n: i64) -> Result<i64> {
+    if n == LONG_NULL {
+        return Err(Error::Overflow("bigint out of range".to_string()));
+    }
+    Ok(n)
+}
+
+/// The column types stored by the engine. Every type except the
+/// variable numeric tier (task N6) is fixed-width, so a column is a
+/// flat little-endian file with no header. The on-disk width of a
+/// column is a property of its *definition* (the numeric tier
+/// depends on the typmod), see [`ColumnDef::width`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColumnType {
     /// One byte, 0 or 1. No null value.
     Bool,
-    /// 8-byte signed integer.
+    /// 2-byte signed integer (`smallint`); [`SHORT_NULL`] is null.
+    Short,
+    /// 4-byte signed integer (`integer`); [`INT_NULL`] is null.
+    Int,
+    /// 8-byte signed integer (`bigint`, canonical token `long`).
     Long,
-    /// 8-byte IEEE-754 double.
+    /// 4-byte IEEE-754 single precision (`real`); NaN is null.
+    Real,
+    /// 8-byte IEEE-754 double (`double precision`, canonical token
+    /// `float`).
     Float,
     /// 4-byte index into the shared symbol dictionary ([`crate::SymbolDictionary`]).
     Symbol,
     /// 8-byte signed integer, nanoseconds since the Unix epoch.
     Timestamp,
+    /// Arbitrary-precision decimal (`numeric`/`decimal`). The fixed
+    /// tiers (precision ≤ 38) store a bare scaled coefficient;
+    /// tiers above 38 digits and unconstrained columns use the
+    /// variable offset-pair layout (task N6) and have no fixed
+    /// width. Storage/SQL support lands in tasks N3/N6; until then
+    /// only the schema representation (typmod) is plumbed.
+    Numeric,
+}
+
+/// PostgreSQL typmod encoding for `numeric(p,s)`:
+/// `((p << 16) | (s as u16 as i32)) + 4`; `-1` means unconstrained.
+pub const NUMERIC_UNCONSTRAINED: i32 = -1;
+
+/// Encode a `numeric(p,s)` typmod the PostgreSQL way. Callers must
+/// have validated `p` in `1..=1000` and `s` in `-1000..=1000`
+/// (see [`validate_numeric_typmod`]).
+pub fn encode_numeric_typmod(precision: u16, scale: i16) -> i32 {
+    (((precision as i32) << 16) | ((scale as u16) as i32)) + 4
+}
+
+/// Decode the precision of a `numeric(p,s)` typmod; `None` for an
+/// unconstrained (`-1`) or malformed typmod.
+pub fn numeric_precision(typmod: i32) -> Option<u16> {
+    if typmod < 0 {
+        return None;
+    }
+    let v = typmod.checked_sub(4)?;
+    let p = (v >> 16) as u16;
+    (p != 0).then_some(p)
+}
+
+/// Decode the scale of a `numeric(p,s)` typmod (`0` when
+/// unconstrained or malformed).
+pub fn numeric_scale(typmod: i32) -> i16 {
+    if typmod < 0 {
+        return 0;
+    }
+    match typmod.checked_sub(4) {
+        Some(v) => (v as u16) as i16,
+        None => 0,
+    }
+}
+
+/// Whether `(precision, scale)` is a legal explicit `numeric`
+/// typmod (PostgreSQL: precision 1–1000, scale −1000–1000).
+pub fn validate_numeric_typmod(precision: u16, scale: i16) -> bool {
+    (1..=1000).contains(&precision) && (-1000..=1000).contains(&scale)
+}
+
+/// Parse the parenthesised parameter list of a `numeric` schema
+/// token — `""` (unconstrained), `"(p)"`, or `"(p,s)"` — into its
+/// typmod. Malformed or out-of-range parameters are
+/// [`Error::InvalidColumnType`].
+fn parse_numeric_params(params: &str) -> Result<i32> {
+    let bad = || Error::InvalidColumnType(format!("numeric{params}"));
+    let inner = params.trim();
+    if inner.is_empty() {
+        return Ok(NUMERIC_UNCONSTRAINED);
+    }
+    let inner = inner
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(bad)?;
+    let mut parts = inner.split(',');
+    let p: i64 = parts
+        .next()
+        .ok_or_else(bad)?
+        .trim()
+        .parse()
+        .map_err(|_| bad())?;
+    let s: i64 = match parts.next() {
+        Some(part) => part.trim().parse().map_err(|_| bad())?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return Err(bad());
+    }
+    let (Ok(p), Ok(s)) = (u16::try_from(p), i16::try_from(s)) else {
+        return Err(bad());
+    };
+    if !validate_numeric_typmod(p, s) {
+        return Err(bad());
+    }
+    Ok(encode_numeric_typmod(p, s))
 }
 
 impl ColumnType {
-    /// On-disk width of one value, in bytes.
-    pub fn width(self) -> usize {
-        match self {
-            ColumnType::Bool => 1,
-            ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => 8,
-            ColumnType::Symbol => 4,
-        }
-    }
-
-    /// Canonical lowercase name used in `.schema` files.
+    /// Canonical lowercase name used in `.schema` files. Existing
+    /// spellings for the int8/float8 types (`long`/`float`) are kept
+    /// canonical so existing data directories are never rewritten
+    /// merely to rename a type (design decision D10); new types use
+    /// their PostgreSQL names.
     pub fn as_str(self) -> &'static str {
         match self {
             ColumnType::Bool => "bool",
+            ColumnType::Short => "smallint",
+            ColumnType::Int => "integer",
             ColumnType::Long => "long",
+            ColumnType::Real => "real",
             ColumnType::Float => "float",
             ColumnType::Symbol => "symbol",
             ColumnType::Timestamp => "timestamp",
+            ColumnType::Numeric => "numeric",
         }
     }
 
     /// Parse a canonical type name as written in a `.schema` file.
+    /// A `numeric(p,s)` token parses as [`ColumnType::Numeric`]
+    /// with its typmod discarded; use
+    /// [`ColumnType::parse_with_typmod`] where the typmod matters.
     pub fn parse(s: &str) -> Result<Self> {
-        match s.trim() {
-            "bool" => Ok(ColumnType::Bool),
-            "long" => Ok(ColumnType::Long),
-            "float" => Ok(ColumnType::Float),
-            "symbol" => Ok(ColumnType::Symbol),
-            "timestamp" => Ok(ColumnType::Timestamp),
+        Ok(Self::parse_with_typmod(s)?.0)
+    }
+
+    /// Parse a canonical `.schema` type token plus its typmod:
+    /// `(Bool|Short|Int|Long|Real|Float|Symbol|Timestamp, -1)` for
+    /// the fixed-width types, and `(Numeric, typmod)` for
+    /// `numeric`, `numeric(p)`, `numeric(p,s)`.
+    pub fn parse_with_typmod(s: &str) -> Result<(Self, i32)> {
+        let s = s.trim();
+        let (head, params) = match s.find('(') {
+            Some(i) => (s[..i].trim(), s[i..].trim()),
+            None => (s, ""),
+        };
+        match head {
+            "numeric" => Ok((ColumnType::Numeric, parse_numeric_params(params)?)),
+            _ if !params.is_empty() => Err(Error::InvalidColumnType(s.to_string())),
+            "bool" => Ok((ColumnType::Bool, NUMERIC_UNCONSTRAINED)),
+            "smallint" => Ok((ColumnType::Short, NUMERIC_UNCONSTRAINED)),
+            "integer" => Ok((ColumnType::Int, NUMERIC_UNCONSTRAINED)),
+            "long" => Ok((ColumnType::Long, NUMERIC_UNCONSTRAINED)),
+            "real" => Ok((ColumnType::Real, NUMERIC_UNCONSTRAINED)),
+            "float" => Ok((ColumnType::Float, NUMERIC_UNCONSTRAINED)),
+            "symbol" => Ok((ColumnType::Symbol, NUMERIC_UNCONSTRAINED)),
+            "timestamp" => Ok((ColumnType::Timestamp, NUMERIC_UNCONSTRAINED)),
             other => Err(Error::InvalidColumnType(other.to_string())),
         }
     }
@@ -232,8 +394,14 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 pub enum ColumnDefault {
     /// Boolean default.
     Bool(bool),
+    /// Short default.
+    Short(i16),
+    /// Int default.
+    Int(i32),
     /// Long default.
     Long(i64),
+    /// Real default.
+    Real(f32),
     /// Float default.
     Float(f64),
     /// Symbol default (the symbol string, not a dictionary index).
@@ -247,7 +415,10 @@ impl ColumnDefault {
     pub fn ty(&self) -> ColumnType {
         match self {
             ColumnDefault::Bool(_) => ColumnType::Bool,
+            ColumnDefault::Short(_) => ColumnType::Short,
+            ColumnDefault::Int(_) => ColumnType::Int,
             ColumnDefault::Long(_) => ColumnType::Long,
+            ColumnDefault::Real(_) => ColumnType::Real,
             ColumnDefault::Float(_) => ColumnType::Float,
             ColumnDefault::Symbol(_) => ColumnType::Symbol,
             ColumnDefault::Timestamp(_) => ColumnType::Timestamp,
@@ -272,6 +443,10 @@ pub struct ColumnDef {
     /// fill. `None` = no default (omissions fill the type's NULL
     /// sentinel, as before schema v2).
     pub default: Option<ColumnDefault>,
+    /// PostgreSQL typmod for `Numeric` columns (see
+    /// [`encode_numeric_typmod`]); [`NUMERIC_UNCONSTRAINED`] (`-1`)
+    /// for unconstrained numeric and for every non-numeric type.
+    pub typmod: i32,
 }
 
 impl ColumnDef {
@@ -287,6 +462,7 @@ impl ColumnDef {
             ty,
             id: 0,
             default: None,
+            typmod: NUMERIC_UNCONSTRAINED,
         })
     }
 
@@ -296,6 +472,71 @@ impl ColumnDef {
         let mut def = ColumnDef::new(name, ty)?;
         def.id = id;
         Ok(def)
+    }
+
+    /// Precision of a constrained `numeric(p,s)` column; `None` for
+    /// unconstrained numeric and all other types.
+    pub fn precision(&self) -> Option<u16> {
+        match self.ty {
+            ColumnType::Numeric => numeric_precision(self.typmod),
+            _ => None,
+        }
+    }
+
+    /// Scale of a `numeric(p,s)` column (`0` when unconstrained or
+    /// not numeric).
+    pub fn scale(&self) -> i16 {
+        match self.ty {
+            ColumnType::Numeric => numeric_scale(self.typmod),
+            _ => 0,
+        }
+    }
+
+    /// Fixed on-disk width of one value in bytes, or `None` for the
+    /// variable numeric tier (precision > 38 or unconstrained;
+    /// task N6), which has no fixed width.
+    pub fn fixed_width(&self) -> Option<usize> {
+        match self.ty {
+            ColumnType::Bool => Some(1),
+            ColumnType::Short => Some(2),
+            ColumnType::Int | ColumnType::Real | ColumnType::Symbol => Some(4),
+            ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => Some(8),
+            ColumnType::Numeric => match self.precision() {
+                Some(p) if p <= 18 => Some(8),
+                Some(p) if p <= 38 => Some(16),
+                _ => None,
+            },
+        }
+    }
+
+    /// On-disk width of one value in bytes (design §4.1): the fixed
+    /// tier width for fixed-width columns, and `0` for the variable
+    /// numeric tier, which has no fixed width. Callers that divide
+    /// file lengths by the width must handle the variable tier
+    /// separately (recovery rejects it until task N6).
+    pub fn width(&self) -> usize {
+        self.fixed_width().unwrap_or(0)
+    }
+
+    /// Whether this is a variable-tier numeric column (no fixed
+    /// width; storage arrives in task N6).
+    pub fn is_variable_numeric(&self) -> bool {
+        self.ty == ColumnType::Numeric && self.fixed_width().is_none()
+    }
+
+    /// [`ColumnDef::width`] as a fallible value: an error for the
+    /// variable numeric tier, whose storage (task N6) does not exist
+    /// yet. Width-dividing/multiplying sites in recovery, TX
+    /// staging, truncation and snapshots call this so a variable
+    /// column fails cleanly instead of dividing by zero.
+    pub(crate) fn require_fixed_width(&self) -> Result<usize> {
+        self.fixed_width().ok_or_else(|| {
+            Error::Unsupported(format!(
+                "variable-tier numeric column {:?} (precision > 38 or unconstrained) \
+                 is not supported until task N6",
+                self.name
+            ))
+        })
     }
 }
 
@@ -361,6 +602,30 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                 column.id, column.name
             )));
         }
+        // Typmod discipline (design §4.1): only numeric columns carry
+        // one, and a constrained typmod must decode to a legal
+        // (precision, scale) pair.
+        match column.ty {
+            ColumnType::Numeric => {
+                if column.typmod != NUMERIC_UNCONSTRAINED {
+                    let p = numeric_precision(column.typmod);
+                    let s = numeric_scale(column.typmod);
+                    if p.is_none_or(|p| !validate_numeric_typmod(p, s)) {
+                        return Err(Error::InvalidSchemaFile(format!(
+                            "bad numeric typmod {} for column {:?}",
+                            column.typmod, column.name
+                        )));
+                    }
+                }
+            }
+            _ if column.typmod != NUMERIC_UNCONSTRAINED => {
+                return Err(Error::InvalidSchemaFile(format!(
+                    "typmod {} on non-numeric column {:?}",
+                    column.typmod, column.name
+                )));
+            }
+            _ => {}
+        }
         if let Some(default) = &column.default {
             if default.ty() != column.ty {
                 return Err(Error::InvalidSchemaFile(format!(
@@ -368,6 +633,22 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                     column.name,
                     default.ty().as_str(),
                     column.ty.as_str()
+                )));
+            }
+            // A default equal to the type's NULL sentinel could never
+            // be written as a value (22003 on the write paths), so it
+            // is rejected here instead of failing later inserts.
+            // (A NaN `Real` default is accepted, like `Float`'s: it
+            // fills as NULL, and encoding `rnan` round-trips it.)
+            let sentinel_default = match default {
+                ColumnDefault::Short(n) => *n == SHORT_NULL,
+                ColumnDefault::Int(n) => *n == INT_NULL,
+                _ => false,
+            };
+            if sentinel_default {
+                return Err(Error::InvalidSchemaFile(format!(
+                    "default for column {:?} is the type's NULL sentinel",
+                    column.name
                 )));
             }
             if let ColumnDefault::Symbol(s) = default {
@@ -419,11 +700,27 @@ fn percent_decode(text: &str) -> Result<String> {
 }
 
 /// Encode a column default in the `.schema` v2 `<enc>` grammar:
-/// `b0|b1 | l<i64> | f<f64 decimal> | t<ns i64> | s<percent-encoded>`.
+/// `b0|b1 | h<i16> | i<i32> | l<i64> | r<f32 decimal> |
+/// f<f64 decimal> | t<ns i64> | s<percent-encoded>`.
 fn encode_default(default: &ColumnDefault) -> String {
     match default {
         ColumnDefault::Bool(b) => (if *b { "b1" } else { "b0" }).to_string(),
+        ColumnDefault::Short(n) => format!("h{n}"),
+        ColumnDefault::Int(n) => format!("i{n}"),
         ColumnDefault::Long(n) => format!("l{n}"),
+        ColumnDefault::Real(f) => {
+            if f.is_nan() {
+                "rnan".to_string()
+            } else if f.is_infinite() {
+                if *f > 0.0 {
+                    "rinf".to_string()
+                } else {
+                    "r-inf".to_string()
+                }
+            } else {
+                format!("r{f}")
+            }
+        }
         ColumnDefault::Float(f) => {
             if f.is_nan() {
                 "fnan".to_string()
@@ -449,10 +746,27 @@ fn decode_default(enc: &str) -> Result<ColumnDefault> {
     match (tag, rest) {
         ("b", "0") => Ok(ColumnDefault::Bool(false)),
         ("b", "1") => Ok(ColumnDefault::Bool(true)),
+        ("h", digits) => digits
+            .parse::<i16>()
+            .map(ColumnDefault::Short)
+            .map_err(|_| bad()),
+        ("i", digits) => digits
+            .parse::<i32>()
+            .map(ColumnDefault::Int)
+            .map_err(|_| bad()),
         ("l", digits) => digits
             .parse::<i64>()
             .map(ColumnDefault::Long)
             .map_err(|_| bad()),
+        ("r", digits) => match digits {
+            "nan" => Ok(ColumnDefault::Real(f32::NAN)),
+            "inf" => Ok(ColumnDefault::Real(f32::INFINITY)),
+            "-inf" => Ok(ColumnDefault::Real(f32::NEG_INFINITY)),
+            _ => digits
+                .parse::<f32>()
+                .map(ColumnDefault::Real)
+                .map_err(|_| bad()),
+        },
         ("f", digits) => match digits {
             "nan" => Ok(ColumnDefault::Float(f64::NAN)),
             "inf" => Ok(ColumnDefault::Float(f64::INFINITY)),
@@ -478,6 +792,13 @@ fn format_column(column: &ColumnDef, v2: bool) -> String {
     out.push_str(&column.name);
     out.push(':');
     out.push_str(column.ty.as_str());
+    // v2.1 grammar (design §4.2): a constrained numeric column
+    // carries its `(p,s)` in the type token itself.
+    if column.ty == ColumnType::Numeric {
+        if let Some(p) = column.precision() {
+            out.push_str(&format!("({p},{})", column.scale()));
+        }
+    }
     if v2 {
         if column.id != 0 {
             out.push_str(&format!("#{}", column.id));
@@ -496,7 +817,9 @@ fn format_column(column: &ColumnDef, v2: bool) -> String {
 /// any schema carrying ids or defaults is rendered in v2 form
 /// (without header lines — see [`format_schema_with_header`]).
 pub fn format_schema(schema: &[ColumnDef]) -> String {
-    let v2 = schema.iter().any(|c| c.id != 0 || c.default.is_some());
+    let v2 = schema
+        .iter()
+        .any(|c| c.id != 0 || c.default.is_some() || c.typmod != NUMERIC_UNCONSTRAINED);
     let mut out = String::new();
     for column in schema {
         out.push_str(&format_column(column, v2));
@@ -579,8 +902,9 @@ pub fn parse_schema_file_text(text: &str) -> Result<ParsedSchema> {
             Some((t, i)) => (t, Some(i)),
             None => (ty_id, None),
         };
-        let ty = ColumnType::parse(ty_text.trim())?;
+        let (ty, typmod) = ColumnType::parse_with_typmod(ty_text.trim())?;
         let mut def = ColumnDef::new(name.trim(), ty)?;
+        def.typmod = typmod;
         if let Some(id_text) = id_text {
             def.id = id_text.trim().parse::<u32>().map_err(|_| {
                 Error::InvalidSchemaFile(format!("line {lineno}: bad column id {id_text:?}"))
@@ -687,8 +1011,14 @@ pub(crate) fn write_schema_file_with_header(
 pub enum ColumnData {
     /// Bool values, each 0 or 1.
     Bool(Vec<u8>),
+    /// Short values; [`SHORT_NULL`] is null.
+    Short(Vec<i16>),
+    /// Int values; [`INT_NULL`] is null.
+    Int(Vec<i32>),
     /// Long values; [`LONG_NULL`] is null.
     Long(Vec<i64>),
+    /// Real values; NaN is null.
+    Real(Vec<f32>),
     /// Float values; NaN is null.
     Float(Vec<f64>),
     /// Raw symbol dictionary indexes; [`SYMBOL_NULL`] is null.
@@ -709,10 +1039,27 @@ impl ColumnData {
     pub fn column_type(&self) -> ColumnType {
         match self {
             ColumnData::Bool(_) => ColumnType::Bool,
+            ColumnData::Short(_) => ColumnType::Short,
+            ColumnData::Int(_) => ColumnType::Int,
             ColumnData::Long(_) => ColumnType::Long,
+            ColumnData::Real(_) => ColumnType::Real,
             ColumnData::Float(_) => ColumnType::Float,
             ColumnData::Symbol(_) | ColumnData::SymbolStr(_) => ColumnType::Symbol,
             ColumnData::Timestamp(_) => ColumnType::Timestamp,
+        }
+    }
+
+    /// On-disk width of one value in bytes (the materialised width;
+    /// `SymbolStr` counts as its eventual symbol-index width).
+    pub fn width(&self) -> usize {
+        match self {
+            ColumnData::Bool(_) => 1,
+            ColumnData::Short(_) => 2,
+            ColumnData::Int(_)
+            | ColumnData::Real(_)
+            | ColumnData::Symbol(_)
+            | ColumnData::SymbolStr(_) => 4,
+            ColumnData::Long(_) | ColumnData::Float(_) | ColumnData::Timestamp(_) => 8,
         }
     }
 
@@ -720,7 +1067,10 @@ impl ColumnData {
     pub fn len(&self) -> usize {
         match self {
             ColumnData::Bool(v) => v.len(),
+            ColumnData::Short(v) => v.len(),
+            ColumnData::Int(v) => v.len(),
             ColumnData::Long(v) => v.len(),
+            ColumnData::Real(v) => v.len(),
             ColumnData::Float(v) => v.len(),
             ColumnData::Symbol(v) => v.len(),
             ColumnData::SymbolStr(v) => v.len(),
@@ -782,8 +1132,14 @@ impl From<Vec<ColumnData>> for Batch {
 pub enum ColumnSlice<'a> {
     /// Bool values (0/1).
     Bool(&'a [u8]),
+    /// Short values.
+    Short(&'a [i16]),
+    /// Int values.
+    Int(&'a [i32]),
     /// Long values.
     Long(&'a [i64]),
+    /// Real values.
+    Real(&'a [f32]),
     /// Float values.
     Float(&'a [f64]),
     /// Symbol dictionary indexes.
@@ -797,7 +1153,10 @@ impl<'a> ColumnSlice<'a> {
     pub fn column_type(&self) -> ColumnType {
         match self {
             ColumnSlice::Bool(_) => ColumnType::Bool,
+            ColumnSlice::Short(_) => ColumnType::Short,
+            ColumnSlice::Int(_) => ColumnType::Int,
             ColumnSlice::Long(_) => ColumnType::Long,
+            ColumnSlice::Real(_) => ColumnType::Real,
             ColumnSlice::Float(_) => ColumnType::Float,
             ColumnSlice::Symbol(_) => ColumnType::Symbol,
             ColumnSlice::Timestamp(_) => ColumnType::Timestamp,
@@ -808,7 +1167,10 @@ impl<'a> ColumnSlice<'a> {
     pub fn len(&self) -> usize {
         match self {
             ColumnSlice::Bool(v) => v.len(),
+            ColumnSlice::Short(v) => v.len(),
+            ColumnSlice::Int(v) => v.len(),
             ColumnSlice::Long(v) => v.len(),
+            ColumnSlice::Real(v) => v.len(),
             ColumnSlice::Float(v) => v.len(),
             ColumnSlice::Symbol(v) => v.len(),
             ColumnSlice::Timestamp(v) => v.len(),
@@ -844,21 +1206,238 @@ mod tests {
     fn column_type_parse_and_width() {
         for (text, ty, width) in [
             ("bool", ColumnType::Bool, 1),
+            ("smallint", ColumnType::Short, 2),
+            ("integer", ColumnType::Int, 4),
             ("long", ColumnType::Long, 8),
+            ("real", ColumnType::Real, 4),
             ("float", ColumnType::Float, 8),
             ("symbol", ColumnType::Symbol, 4),
             ("timestamp", ColumnType::Timestamp, 8),
         ] {
             assert_eq!(ColumnType::parse(text).expect("known type"), ty);
             assert_eq!(ty.as_str(), text);
-            assert_eq!(ty.width(), width);
             assert_eq!(ty.to_string(), text);
+            // Width is a property of the definition now (design §4.1).
+            let def = ColumnDef::new("c", ty).expect("col");
+            assert_eq!(def.width(), width, "{text}");
+            assert_eq!(def.fixed_width(), Some(width), "{text}");
+            assert_eq!(def.precision(), None);
+            assert_eq!(def.scale(), 0);
         }
         assert!(ColumnType::parse("varchar").is_err());
         assert_eq!(LONG_NULL, i64::MIN);
         assert_eq!(TIMESTAMP_NULL, i64::MIN);
         assert!(FLOAT_NULL.is_nan());
         assert_eq!(SYMBOL_NULL, u32::MAX);
+        assert_eq!(SHORT_NULL, i16::MIN);
+        assert_eq!(INT_NULL, i32::MIN);
+        assert_eq!(REAL_NULL_BITS, 0x7fc0_0000);
+        assert!(REAL_NULL.is_nan());
+        assert_eq!(REAL_NULL.to_bits(), REAL_NULL_BITS);
+    }
+
+    #[test]
+    fn checked_int_range_rejects_minimum_and_overflow() {
+        // Design §5.1: the type minimum is the NULL sentinel, so a
+        // genuine minimum on a value-bearing write path is `22003`,
+        // never a silent NULL; NULL inputs never reach these helpers.
+        assert_eq!(checked_short(7).expect("in range"), 7);
+        assert_eq!(checked_short(-32767).expect("above min"), -32767);
+        assert_eq!(checked_short(32767).expect("max"), 32767);
+        for bad in [i16::MIN as i64, -32769, 32768] {
+            assert!(
+                matches!(checked_short(bad), Err(Error::Overflow(ref m)) if m.contains("smallint out of range")),
+                "short {bad} must overflow, got {:?}",
+                checked_short(bad)
+            );
+        }
+        assert_eq!(checked_int(-2147483647).expect("above min"), -2147483647);
+        assert_eq!(checked_int(2147483647).expect("max"), 2147483647);
+        for bad in [i32::MIN as i64, 2147483648, i64::MIN] {
+            assert!(
+                matches!(checked_int(bad), Err(Error::Overflow(ref m)) if m.contains("integer out of range")),
+                "int {bad} must overflow, got {:?}",
+                checked_int(bad)
+            );
+        }
+        assert_eq!(checked_long(i64::MAX).expect("max"), i64::MAX);
+        assert_eq!(
+            checked_long(-9223372036854775807).expect("above min"),
+            -9223372036854775807
+        );
+        assert!(
+            matches!(checked_long(i64::MIN), Err(Error::Overflow(ref m)) if m.contains("bigint out of range")),
+            "long minimum must overflow"
+        );
+    }
+
+    #[test]
+    fn numeric_typmod_encoding_round_trip() {
+        // PostgreSQL encoding: ((p << 16) | (s as u16)) + 4.
+        assert_eq!(encode_numeric_typmod(10, 2), 655_366);
+        assert_eq!(encode_numeric_typmod(10, -3), 720_897);
+        assert_eq!(encode_numeric_typmod(1, 0), 65_540);
+        for (p, s) in [
+            (10u16, 2i16),
+            (10, -3),
+            (1, 0),
+            (1000, 1000),
+            (1000, -1000),
+            (38, 0),
+        ] {
+            let tm = encode_numeric_typmod(p, s);
+            assert_eq!(numeric_precision(tm), Some(p), "typmod {tm}");
+            assert_eq!(numeric_scale(tm), s, "typmod {tm}");
+            assert!(validate_numeric_typmod(p, s));
+        }
+        assert_eq!(numeric_precision(NUMERIC_UNCONSTRAINED), None);
+        assert_eq!(numeric_scale(NUMERIC_UNCONSTRAINED), 0);
+        assert!(!validate_numeric_typmod(0, 0));
+        assert!(!validate_numeric_typmod(1001, 0));
+        assert!(!validate_numeric_typmod(10, 1001));
+        assert!(!validate_numeric_typmod(10, -1001));
+    }
+
+    #[test]
+    fn numeric_column_width_tiers() {
+        let width_of = |token: &str| {
+            let (ty, tm) = ColumnType::parse_with_typmod(token).expect("token");
+            let mut def = ColumnDef::new("n", ty).expect("col");
+            def.typmod = tm;
+            (
+                def.width(),
+                def.precision(),
+                def.scale(),
+                def.is_variable_numeric(),
+            )
+        };
+        // F8 tier (p <= 18) and F16 tier (19..=38), design §5.2.
+        assert_eq!(width_of("numeric(10,2)"), (8, Some(10), 2, false));
+        assert_eq!(width_of("numeric(18,0)"), (8, Some(18), 0, false));
+        assert_eq!(width_of("numeric(19,0)"), (16, Some(19), 0, false));
+        assert_eq!(width_of("numeric(38,5)"), (16, Some(38), 5, false));
+        // Variable tier: p > 38 and unconstrained have no fixed width.
+        assert_eq!(width_of("numeric(39,0)"), (0, Some(39), 0, true));
+        assert_eq!(width_of("numeric"), (0, None, 0, true));
+        // Omitted scale defaults to 0 (PG rule).
+        assert_eq!(width_of("numeric(12)"), (8, Some(12), 0, false));
+    }
+
+    #[test]
+    fn numeric_typmod_malformed_rejected() {
+        for bad in [
+            "numeric(0,2)",
+            "numeric(1001,2)",
+            "numeric(10,1001)",
+            "numeric(10,-1001)",
+            "numeric(x)",
+            "numeric(10,x)",
+            "numeric(10,2,3)",
+            "numeric()",
+            "numeric(10,)",
+            "numeric(,2)",
+            "numeric(10",
+            "long(8)",
+            "smallint(2)",
+        ] {
+            assert!(
+                matches!(
+                    ColumnType::parse_with_typmod(bad),
+                    Err(Error::InvalidColumnType(_))
+                ),
+                "{bad:?} should be InvalidColumnType"
+            );
+            assert!(
+                parse_schema_text(&format!("n:{bad}\n")).is_err(),
+                "{bad:?} in .schema should be rejected"
+            );
+        }
+        for good in ["numeric", "numeric(10)", "numeric(10,2)", "numeric(10,-3)"] {
+            let (ty, _) = ColumnType::parse_with_typmod(good).expect("good token");
+            assert_eq!(ty, ColumnType::Numeric, "{good}");
+        }
+    }
+
+    #[test]
+    fn schema_v21_numeric_and_new_type_tokens_round_trip() {
+        // Hand-written v2.1 lines (design §4.2): constrained and
+        // unconstrained numeric, plus the new fixed-width tokens.
+        let parsed = parse_schema_file_text(
+            "#table 9\n#version 2\n\
+             a:smallint#1:default=h7\n\
+             b:integer#2:default=i-42\n\
+             c:real#3:default=r1.5\n\
+             d:numeric(10,2)#4\n\
+             e:numeric#5\n\
+             f:numeric(12,-3)#6\n",
+        )
+        .expect("v2.1 parse");
+        let cols = &parsed.columns;
+        assert_eq!(cols[0].ty, ColumnType::Short);
+        assert_eq!(cols[0].default, Some(ColumnDefault::Short(7)));
+        assert_eq!(cols[1].ty, ColumnType::Int);
+        assert_eq!(cols[1].default, Some(ColumnDefault::Int(-42)));
+        assert_eq!(cols[2].ty, ColumnType::Real);
+        assert_eq!(cols[2].default, Some(ColumnDefault::Real(1.5)));
+        assert_eq!(cols[3].ty, ColumnType::Numeric);
+        assert_eq!(cols[3].typmod, encode_numeric_typmod(10, 2));
+        assert_eq!(cols[3].precision(), Some(10));
+        assert_eq!(cols[3].scale(), 2);
+        assert_eq!(cols[3].width(), 8);
+        assert_eq!(cols[4].ty, ColumnType::Numeric);
+        assert_eq!(cols[4].typmod, NUMERIC_UNCONSTRAINED);
+        assert_eq!(cols[5].precision(), Some(12));
+        assert_eq!(cols[5].scale(), -3);
+        // Rendering reproduces the v2.1 tokens.
+        let text = format_schema(cols);
+        assert!(text.contains("a:smallint#1:default=h7\n"), "{text:?}");
+        assert!(text.contains("b:integer#2:default=i-42\n"), "{text:?}");
+        assert!(text.contains("c:real#3:default=r1.5\n"), "{text:?}");
+        assert!(text.contains("d:numeric(10,2)#4\n"), "{text:?}");
+        assert!(text.contains("e:numeric#5\n"), "{text:?}");
+        assert!(text.contains("f:numeric(12,-3)#6\n"), "{text:?}");
+        assert_eq!(parse_schema_text(&text).expect("reparse"), *cols);
+    }
+
+    #[test]
+    fn schema_typmod_discipline_rejected() {
+        // A typmod on a non-numeric column, and out-of-range typmods
+        // smuggled in any other way, are invalid schemas.
+        let mut def = ColumnDef::new("n", ColumnType::Long).expect("col");
+        def.typmod = encode_numeric_typmod(10, 2);
+        assert!(validate_schema(std::slice::from_ref(&def)).is_err());
+        let mut def = ColumnDef::new("n", ColumnType::Numeric).expect("col");
+        def.typmod = encode_numeric_typmod(0, 0);
+        assert!(validate_schema(std::slice::from_ref(&def)).is_err());
+        let mut def = ColumnDef::new("n", ColumnType::Numeric).expect("col");
+        def.typmod = -7;
+        assert!(validate_schema(std::slice::from_ref(&def)).is_err());
+        // Sentinel-valued defaults for the new int types are rejected.
+        let schema = vec![col_with(
+            "s",
+            ColumnType::Short,
+            1,
+            Some(ColumnDefault::Short(SHORT_NULL)),
+        )];
+        assert!(validate_schema(&schema).is_err(), "short sentinel default");
+        let schema = vec![col_with(
+            "i",
+            ColumnType::Int,
+            1,
+            Some(ColumnDefault::Int(INT_NULL)),
+        )];
+        assert!(validate_schema(&schema).is_err(), "int sentinel default");
+        // Mismatched new-type defaults are rejected by the type check.
+        let schema = vec![col_with(
+            "s",
+            ColumnType::Short,
+            1,
+            Some(ColumnDefault::Long(3)),
+        )];
+        assert!(
+            validate_schema(&schema).is_err(),
+            "long default on short column"
+        );
     }
 
     #[test]
@@ -917,6 +1496,7 @@ mod tests {
             ty,
             id,
             default,
+            typmod: NUMERIC_UNCONSTRAINED,
         }
     }
 
