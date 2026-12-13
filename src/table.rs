@@ -55,9 +55,7 @@ impl PartitionWriter {
         // lengths; on error they stay at the pre-batch values the
         // caller rolls back to (F-07).
         for (len, data) in self.byte_lens.iter_mut().zip(columns.iter()) {
-            *len = len.saturating_add(
-                (data.len() as u64).saturating_mul(data.width() as u64),
-            );
+            *len = len.saturating_add((data.len() as u64).saturating_mul(data.width() as u64));
         }
         Ok(())
     }
