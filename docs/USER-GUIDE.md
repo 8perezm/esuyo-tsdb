@@ -1,0 +1,790 @@
+# User guide
+
+This guide is for someone who has never seen esuyo-tsdb. It installs the
+server from source on Linux, runs it, connects with `psql` and with Python
+(psycopg 3), loads data, and works through every query feature — including
+the time-series extensions — then covers replication, Raft, the gateway,
+backup, and the limits of this branch.
+
+[`README.md`](../README.md) is the project overview; the linked documents
+in [`docs/`](.) are the detailed references. This guide links to them
+instead of repeating them.
+
+> **Not yet available on this branch** (listed in detail in
+> [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
+> `ALTER TABLE`, `DELETE` (and `UPDATE`), and additional numeric column
+> types beyond the current `LONG`/`DOUBLE`. They return an
+> `0A000` "unsupported" error today. Atomic `COPY` is also not yet in
+> effect: `COPY` currently commits in chunks (see
+> [Loading data with COPY](#loading-data-with-copy)).
+
+## What this is
+
+A Rust time-series database: memory-mapped column files in daily
+partitions, an embedded SQL engine, and a server speaking enough of the
+PostgreSQL wire protocol (3.0) for `psql`, psycopg 3, JDBC (pgjdbc) and
+Grafana's PostgreSQL data source to connect. Optional pieces: manual
+leader/replica replication or Raft consensus, a read gateway, and offline
+backup/restore.
+
+v1 supports **Linux only**. Windows and macOS are not supported for v1.
+
+## Install on Linux from source
+
+You need a checkout of this repository, a stable Rust toolchain, and —
+for the `ring` cryptography used by the server — a C compiler and Perl
+(the container build in [`packaging/Dockerfile`](../packaging/Dockerfile)
+installs `gcc` and `perl` for the same reason). On Debian/Ubuntu:
+
+```sh
+sudo apt-get install -y gcc perl
+```
+
+If Rust is not installed, the same rustup invocation CI uses
+([`azure-pipelines.yml`](../azure-pipelines.yml)) works:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+Build the server (and optionally the gateway):
+
+```sh
+cd <this-repository>
+cargo build --release --locked --bin esuyo-server
+cargo build --release --locked --bin esuyo-gateway   # optional, see Gateway
+./target/release/esuyo-server --help
+```
+
+The binaries are in `target/release/`. Copy them somewhere on your
+`PATH` (e.g. `/usr/local/bin/`) if you like; container and systemd
+packaging examples that are *not* installed by the build live in
+[`packaging/`](../packaging/) — start with the header comments there.
+
+For local experiments you can also run the gateway/server from
+`target/release/` directly, as every example below does.
+
+## Start the server and connect with psql
+
+The server needs a password by default (SCRAM authentication), from
+`--password-file` or the `ESUYO_PASSWORD` environment variable. The data
+directory is created if needed. Open two terminals:
+
+```sh
+# terminal 1 — the server
+export ESUYO_PASSWORD='change-me'
+./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432
+```
+
+```sh
+# terminal 2 — psql (any PostgreSQL client works the same way)
+export PGPASSWORD='change-me'
+psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
+```
+
+Defaults worth knowing (full flag list: `esuyo-server --help` and
+[`docs/PROTOCOL.md`](PROTOCOL.md)): listen `127.0.0.1:5432`, the single
+accepted user name is `esuyo`, auth `scram`, database name `esuyo` in
+the examples (the same `-d esuyo` used by `README.md` and the
+real-client scripts). There is exactly one PostgreSQL user and no
+per-table privileges. Ctrl-C stops the server gracefully. For a
+throwaway demo, `--data-dir :memory:` runs an in-memory engine whose
+data is lost on exit.
+
+Useful session checks once connected:
+
+```sql
+SHOW esuyo_role;        -- text value: standalone, leader or replica
+SELECT version();       -- reports a 16.0-compatible server string
+\dt                     -- psql meta-commands work (see docs/PROTOCOL.md
+\d trades               -- for exactly which ones are verified)
+```
+
+Timestamps over the wire are UTC and are rendered by psql with six
+fractional digits (`2026-12-11 10:00:00.000000`), as in every output
+below.
+
+## Create a table and insert data
+
+Column types are `BOOLEAN`, `LONG`, `DOUBLE`, `TIMESTAMP`, and
+`SYMBOL`/`VARCHAR`/`TEXT` (the last three are dictionary-encoded text).
+Integer spellings such as `INT`, `INTEGER`, `BIGINT` and `SMALLINT` are
+accepted but all stored as 8-byte `LONG` today, and `FLOAT`/`REAL` are
+stored as 8-byte `DOUBLE`; narrower/decimal storage types are not yet
+available (see [Limits](#limits-and-differences-from-postgresql)).
+Column decorations such as `PRIMARY KEY`, `NOT NULL` or `DEFAULT` in
+`CREATE TABLE` are not supported.
+
+The first `TIMESTAMP` column is the table's *designated* time column:
+each row is routed to the daily partition named by its UTC date, and
+`NULL` there is rejected. A table with no `TIMESTAMP` column uses the
+1970-01-01 partition. This example dataset is used throughout the guide:
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG);
+INSERT INTO trades VALUES
+  ('2026-12-11 09:30:00', 'AAPL', 100.0, 10),
+  ('2026-12-11 09:31:00', 'AAPL', 101.0, 20),
+  ('2026-12-11 09:32:00', 'AAPL', 102.0, 30),
+  ('2026-12-11 10:05:00', 'AAPL', 110.0, 40),
+  ('2026-12-11 09:30:00', 'MSFT', 200.0,  5),
+  ('2026-12-11 09:45:00', 'MSFT', 210.0,  6),
+  ('2026-12-11 10:05:00', 'MSFT', 220.0,  7),
+  ('2026-12-12 09:30:00', 'AAPL', 120.0, 50);
+CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE);
+INSERT INTO quotes VALUES
+  ('2026-12-11 09:29:00', 'AAPL',  99.0),
+  ('2026-12-11 09:31:00', 'AAPL', 101.5),
+  ('2026-12-11 09:31:00', 'AAPL', 101.6),
+  ('2026-12-11 10:00:00', 'AAPL', 109.0),
+  ('2026-12-11 09:30:00', 'MSFT', 199.0),
+  ('2026-12-11 09:50:00', 'MSFT', 215.0);
+```
+
+`CREATE TABLE IF NOT EXISTS`, `CREATE OR REPLACE TABLE` and
+`DROP TABLE [IF EXISTS]` exist; `INSERT` takes an optional column list
+and also exists as `INSERT ... SELECT`. The SQL summary (joins,
+subqueries, CTEs, set operations, expressions, scalar functions,
+aggregates) is in [`README.md`](../README.md#sql).
+
+```sql
+SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
+```
+
+```text
+ sym  | count | sum
+------+-------+-----
+ AAPL |     5 | 150
+ MSFT |     3 |  18
+(2 rows)
+```
+
+Statements autocommit: there are no real transactions. `BEGIN` /
+`COMMIT` / `ROLLBACK` are accepted and the transaction-status byte is
+tracked, but a write is visible immediately and `ROLLBACK` does not
+undo it (it raises a WARNING notice if the transaction wrote). See
+[Limits](#limits-and-differences-from-postgresql).
+
+On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
+
+```text
+db/
+  sym                              shared symbol dictionary, one symbol per line
+  2026.12.11/trades/.schema        one `name:type` line per column
+  2026.12.11/trades/ts             flat fixed-width little-endian columns
+  2026.12.11/trades/sym            …
+  2026.12.12/trades/…
+  wal/                             write-ahead log segments
+```
+
+One directory per UTC day per table; that split is what makes
+date-range scans cheap, and it is also why `SAMPLE BY`, `LATEST ON` and
+partition sealing below are organized the way they are.
+
+## Loading data with COPY
+
+Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
+psql, psycopg, JDBC, or any client that speaks `COPY FROM STDIN` /
+`TO STDOUT` (the gateway forwards it too; see
+[Gateway](#the-gateway)). Server-side file paths
+(`COPY t FROM '/path/file'`) are not supported.
+
+With psql, `\copy` is the client-side form (it streams the file over
+`COPY FROM STDIN`):
+
+```sh
+cat > trades_2026-12-11.csv <<'EOF'
+ts,sym,px,qty
+2026-12-11 09:30:00,AAPL,100.0,10
+2026-12-11 09:31:00,AAPL,101.0,20
+2026-12-11 09:32:00,AAPL,102.0,30
+EOF
+
+psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo \
+  -c "CREATE TABLE loaded (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)"
+psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo \
+  -c "\copy loaded FROM 'trades_2026-12-11.csv' WITH (FORMAT csv, HEADER match)"
+# COPY 3
+```
+
+The same statement works inline in a psql script (`COPY ... FROM STDIN`,
+data lines, then `\.`). [`docs/INGEST.md`](INGEST.md) documents the
+options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
+`ENCODING` — `UTF8`/`SQLASCII` only — and `HEADER match`, which is for
+`COPY FROM` only) and the old-style `WITH CSV HEADER` spelling.
+
+Two behaviours differ from PostgreSQL and matter when a load fails:
+
+- **COPY is chunk-prefix, not atomic.** Rows are appended in chunks of
+  `--copy-chunk-rows` (default 100000). If a row fails, earlier chunks —
+  and, within the failing chunk, the rows before the bad row — stay
+  committed; the error is reported at the end of the COPY. Rows after
+  the bad row in that chunk are discarded.
+- A zero-row `COPY ... TO STDOUT` with header/binary framing can
+  report a row count off by one in its tag.
+
+Python COPY examples are in [Connecting with Python](#connecting-with-python-psycopg-3).
+
+## Time-series queries
+
+Outputs below show the result rows psql prints for the dataset
+created above (the same rows are pinned by
+[`tests/sql/timeseries.test`](../tests/sql/timeseries.test)).
+
+### SAMPLE BY — bucketed aggregates
+
+`SAMPLE BY <n><unit>` groups rows into time buckets and aggregates each
+bucket; plain (non-aggregate) columns in the select list become group
+keys, the timestamp column appears bare as the bucket start, and there
+is no separate `GROUP BY`. Units: `us`, `ms`, `s`, `m`, `h`, `d`, `w`
+(compound intervals such as `1m30s` also parse). `WHERE` goes before
+the clause, as usual.
+
+```sql
+SELECT ts, sym, AVG(px), COUNT(*), SUM(qty)
+FROM trades SAMPLE BY 30m ORDER BY ts, sym;
+```
+
+```text
+        ts        | sym  | avg  | count | sum
+------------------+------+------|-------+-----
+ 2026-12-11 09:30:00.000000 | AAPL | 101 | 3 | 60
+ 2026-12-11 09:30:00.000000 | MSFT | 205 | 2 | 11
+ 2026-12-11 10:00:00.000000 | AAPL | 110 | 1 | 40
+ 2026-12-11 10:00:00.000000 | MSFT | 220 | 1 |  7
+ 2026-12-12 09:30:00.000000 | AAPL | 120 | 1 | 50
+(5 rows)
+```
+
+Output shape: one row per (bucket, key) that contains data — without
+`FILL`, empty buckets are omitted. By default buckets align to the
+calendar (epoch-aligned boundaries: `30m` buckets start at `:00`/`:30`).
+With `ALIGN TO FIRST OBSERVATION` each key's buckets instead start at
+that key's first observed timestamp: for `SAMPLE BY 1h ALIGN TO FIRST
+OBSERVATION` the AAPL rows land in buckets starting `09:30` (both days),
+not `09:00`.
+
+Rules the planner enforces: the table needs a designated timestamp
+column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
+timestamp may only appear bare or inside aggregates; the usual
+aggregates (`avg`, `count`, `sum`, `min`, `max`, …) go in the select
+list.
+
+### FILL — emitting empty buckets
+
+`SAMPLE BY ... FILL(...)` also emits the empty buckets *between* a
+key's first and last observed bucket (never before the first or after
+the last). Modes: `FILL(NONE)` (the default — omit empties),
+`FILL(NULL)` (aggregate columns NULL, counts 0), `FILL(PREV)` (carry
+the previous bucket's aggregate values, counts included),
+`FILL(LINEAR)` (interpolate numeric aggregates between the neighbouring
+observed buckets), and `FILL(<constant>)` (use that constant for
+non-count aggregates, counts 0).
+
+```sql
+SELECT ts, sym, AVG(px), COUNT(*), SUM(qty)
+FROM trades WHERE ts < '2026-12-12 00:00:00'
+SAMPLE BY 15m FILL(NULL) ORDER BY ts, sym;
+```
+
+```text
+        ts        | sym  | avg | count | sum
+------------------+------+-----+-------+-----
+ 2026-12-11 09:30:00.000000 | AAPL | 101  | 3 | 60
+ 2026-12-11 09:30:00.000000 | MSFT | 200  | 1 |  5
+ 2026-12-11 09:45:00.000000 | AAPL |      | 0 |
+ 2026-12-11 09:45:00.000000 | MSFT | 210  | 1 |  6
+ 2026-12-11 10:00:00.000000 | AAPL | 110  | 1 | 40
+ 2026-12-11 10:00:00.000000 | MSFT | 220  | 1 |  7
+(6 rows)
+```
+
+For the filled `09:45` AAPL row, `FILL(PREV)` would repeat
+`101 / 3 / 60`, `FILL(LINEAR)` would give `105.5 / 2 / 50`, and
+`FILL(0)` would give `0 / 0 / 0`.
+
+### LATEST ON — last row per key
+
+`LATEST ON <ts> PARTITION BY <keys>` returns, per key, the row with the
+greatest `<ts>` (ties: the later-stored row wins). `WHERE` goes
+*after* the clause. Without `PARTITION BY` it returns the single latest
+row overall.
+
+```sql
+SELECT sym, ts, px, qty FROM trades
+LATEST ON ts PARTITION BY sym ORDER BY sym;
+```
+
+```text
+ sym  |        ts        | px  | qty
+------+------------------+-----+-----
+ AAPL | 2026-12-12 09:30:00.000000 | 120 |  50
+ MSFT | 2026-12-11 10:05:00.000000 | 220 |   7
+(2 rows)
+```
+
+```sql
+SELECT sym, ts, px, qty FROM trades
+LATEST ON ts PARTITION BY sym WHERE qty < 25 ORDER BY sym;
+-- AAPL's latest row with qty < 25 is the 09:31 row (px 101, qty 20);
+-- MSFT is unchanged.
+```
+
+It cannot be combined with `GROUP BY`/`HAVING`/aggregates, `SAMPLE BY`,
+or window functions in the same SELECT, and `<ts>` must name a
+timestamp column.
+
+### ASOF JOIN and LT JOIN — last quote at or before each trade
+
+`ASOF JOIN` keeps every left row and attaches the right row with the
+greatest timestamp `<=` the left row's timestamp among rows matching
+the join keys — left-join semantics, with NULLs when nothing matches
+yet. The canonical shape keys on equality columns through `ON` (the
+time comparison itself is implicit); a time-only form
+(`ON (q.ts <= t.ts)`, no key) also works. `LT JOIN` is the strict
+variant: greatest timestamp `<` the left timestamp. `TOLERANCE <n><unit>`
+drops matches older than the tolerance (a match exactly at the
+tolerance boundary still counts).
+
+```sql
+SELECT t.sym, t.ts, q.px FROM trades t
+ASOF JOIN quotes q ON (t.sym = q.sym)
+ORDER BY t.ts, t.sym;
+```
+
+```text
+ sym  |        ts        | px
+------+------------------+-----
+ AAPL | 2026-12-11 09:30:00.000000 |  99
+ MSFT | 2026-12-11 09:30:00.000000 | 199
+ AAPL | 2026-12-11 09:31:00.000000 | 101.6
+ AAPL | 2026-12-11 09:32:00.000000 | 101.6
+ MSFT | 2026-12-11 09:45:00.000000 | 199
+ AAPL | 2026-12-11 10:05:00.000000 | 109
+ MSFT | 2026-12-11 10:05:00.000000 | 215
+ AAPL | 2026-12-12 09:30:00.000000 | 109
+(8 rows)
+```
+
+Note the third row: two AAPL quotes share `09:31:00`, and the
+later-stored one (`101.6`) wins the tie. The same query with
+`LT JOIN` differs exactly where a quote timestamp equals the trade
+timestamp — the AAPL `09:31` trade matches the `09:29` quote (`99`)
+instead of `101.6`, and the MSFT `09:30` trade matches nothing (NULL).
+With `TOLERANCE 1m` added to the ASOF query, the MSFT `09:45` trade,
+both `10:05` trades and the next-day trade match nothing (their latest
+quotes are more than a minute old) and their `px` comes back NULL.
+
+### Window functions
+
+Standard `OVER (PARTITION BY ... ORDER BY ...)` with `row_number()`,
+`rank()`, `dense_rank()`, `lag(x[, offset[, default]])`,
+`lead(...)`, `first_value(x)`, `last_value(x)`, and `sum`/`avg`/`min`/
+`max`/`count` over a frame. Frames: `ROWS BETWEEN ...` with offsets
+works fully; `RANGE` supports only the `UNBOUNDED`/`CURRENT ROW`
+bounds (no `RANGE n PRECEDING`, no `GROUPS`). Window functions cannot
+be combined with `GROUP BY`/aggregates in the same SELECT — compute the
+aggregate first (e.g. in a derived table) and window over that.
+
+```sql
+SELECT sym, ts, px,
+       lag(px) OVER (PARTITION BY sym ORDER BY ts) AS prev_px,
+       row_number() OVER (PARTITION BY sym ORDER BY ts) AS rn,
+       avg(px) OVER (PARTITION BY sym ORDER BY ts
+                     ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS px_ma2
+FROM trades ORDER BY sym, ts;
+```
+
+```text
+ sym  |        ts        | px  | prev_px | rn | px_ma2
+------+------------------+-----+---------+----+--------
+ AAPL | 2026-12-11 09:30:00.000000 | 100 |       |  1 |    100
+ AAPL | 2026-12-11 09:31:00.000000 | 101 |   100 |  2 |  100.5
+ AAPL | 2026-12-11 09:32:00.000000 | 102 |   101 |  3 |  101.5
+ AAPL | 2026-12-11 10:05:00.000000 | 110 |   102 |  4 |    106
+ AAPL | 2026-12-12 09:30:00.000000 | 120 |   110 |  5 |    115
+ MSFT | 2026-12-11 09:30:00.000000 | 200 |       |  1 |    200
+ MSFT | 2026-12-11 09:45:00.000000 | 210 |   200 |  2 |    205
+ MSFT | 2026-12-11 10:05:00.000000 | 220 |   210 |  3 |    215
+(8 rows)
+```
+
+## CLUSTER BY, sealing and closing partitions
+
+By default a partition's rows sit in timestamp order. A table declared
+with `CLUSTER BY (<symbol column>)` additionally keeps each *sealed*
+partition sorted by `(sym, ts)` with a small per-symbol slice index, so
+`sym = ...` queries seek into one slice. Exactly one column may be
+clustered and it must be a `SYMBOL` column; the newest (open) partition
+always stays append-only in timestamp order.
+[`docs/CLUSTERING.md`](CLUSTERING.md) has the full story.
+
+```sql
+CREATE TABLE bars (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+  CLUSTER BY (sym);
+INSERT INTO bars VALUES
+  ('2026-12-11 10:00:00', 'MSFT', 402.25, 25),
+  ('2026-12-11 10:00:00', 'AAPL', 191.50, 100),
+  ('2026-12-12 09:30:00', 'AAPL', 193.00,  10);
+
+SEAL TABLE bars FOR DATE '2026-12-11';
+-- SEAL TABLE
+```
+
+- `SEAL TABLE t` seals every partition of a clustered table;
+  `SEAL TABLE t FOR DATE 'YYYY-MM-DD'` seals one. Sealing a table
+  without `CLUSTER BY` is an error. Sealing also happens automatically:
+  the first append to a newer date auto-seals the older unsealed,
+  unclosed partitions (best-effort — a seal error never blocks the
+  append), and an existing data directory can be converted offline with
+  the server stopped (`esuyo-server admin cluster <data-dir> --table
+  bars [--column <sym-col>]`).
+- Sealing is **not** closing. Late rows appended to a sealed partition
+  land in a small timestamp-ordered tail segment and merge into the
+  body at the next seal; results are never affected, only speed.
+- There is **no `CLOSE TABLE` SQL statement**. Closing is the Rust
+  library API only (`Table::close_partition`): it seals the partition
+  first (on clustered tables) and then marks it `.closed`, after which
+  appends to that date fail — including after a restart.
+
+```rust
+use esuyo_tsdb::{Database, Date};
+
+let db = Database::open("./db")?;
+let bars = db.table("bars")?;
+bars.close_partition(Date::new(2026, 12, 11)?)?;
+```
+
+On disk, a sealed clustered partition keeps `.schema`/`.attrs`/`.closed`
+at the partition root, a `CURRENT` generation pointer, and the column
+files plus per-symbol `.parted` indexes inside `gen-NNNNNN/` — see
+[`docs/CLUSTERING.md`](CLUSTERING.md#on-disk-layout) if you need to
+inspect a data directory by hand.
+
+## Connecting with Python (psycopg 3)
+
+Verified against a live server by
+[`scripts/check_psycopg.py`](../scripts/check_psycopg.py) (it ends with
+`ALL PSYCOPG CHECKS PASSED`). Install the client in a virtualenv:
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+python -m pip install "psycopg[binary]"
+```
+
+```python
+import psycopg
+
+conn = psycopg.connect(
+    "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me",
+    autocommit=True,
+)
+cur = conn.cursor()
+
+cur.execute("SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym")
+print(cur.fetchall())   # [('AAPL', 5, 150), ('MSFT', 3, 18)]
+
+# Typed parameters (%s) use the extended protocol
+cur.execute("SELECT px FROM trades WHERE sym = %s ORDER BY ts LIMIT 1", ("AAPL",))
+print(cur.fetchone())   # (100.0,)
+
+# COPY in (text format: tab-separated, newline-terminated; uses the
+# `loaded` table from the COPY section above — create it the same way
+# if you skipped ahead)
+with cur.copy("COPY loaded FROM STDIN") as copy:
+    copy.write("2026-12-11 11:00:00\tTSLA\t200.5\t7\n")
+
+# COPY in (CSV with header)
+with cur.copy("COPY loaded FROM STDIN WITH (FORMAT csv, HEADER true)") as copy:
+    copy.write("ts,sym,px,qty\n")
+    copy.write("2026-12-11 11:01:00,NVDA,300.5,11\n")
+
+# COPY out
+with cur.copy("COPY loaded TO STDOUT") as copy:
+    for row in copy.rows():
+        print(row)
+```
+
+Result types follow the wire type mapping in
+[`docs/PROTOCOL.md`](PROTOCOL.md#type-mapping): `LONG` → Python `int`,
+`DOUBLE` → `float`, `SYMBOL`/`VARCHAR`/`TEXT` → `str`, `TIMESTAMP` →
+`datetime`, `BOOLEAN` → `bool`. `executemany` works (pipelined batches
+are coalesced server-side). Server-side cursors (`DECLARE`) are
+rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
+without a name work normally.
+
+Because statements autocommit, prefer `autocommit=True` unless you
+really want psycopg to drive `BEGIN`/`COMMIT`: `commit()` behaves as
+expected, but `rollback()` does not undo writes already applied (the
+documented deviation, verified in the check script).
+
+## Replication (manual leader/replica)
+
+For a small cluster you operate yourself: one leader accepts writes,
+replicas are read-only (writes fail with SQLSTATE `25006`) and follow
+the leader's write-ahead log. Failover is manual. Full details —
+WAL/transport formats, snapshots, ack modes — are in
+[`docs/REPLICATION.md`](REPLICATION.md).
+
+All nodes share one long random cluster secret (mutual HMAC
+authentication, protocol v2; every node, gateway and admin client must
+speak protocol v2 — there is no rolling upgrade from v1):
+
+```sh
+printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
+
+# terminal 1 — leader
+ESUYO_PASSWORD='change-me' ./target/release/esuyo-server \
+  --data-dir ./db-leader --listen 127.0.0.1:5432 --role leader \
+  --repl-listen 127.0.0.1:5433 --cluster-secret-file secret.txt --node-id leader1
+
+# terminal 2 — replica
+ESUYO_PASSWORD='change-me' ./target/release/esuyo-server \
+  --data-dir ./db-replica --listen 127.0.0.1:5442 --role replica \
+  --repl-listen 127.0.0.1:5443 \
+  --follow 127.0.0.1:5433 --cluster-secret-file secret.txt --node-id replica1
+```
+
+Writes go to the leader's PostgreSQL port; reads work on either node
+(replica reads can lag — see the gateway if you need consistency
+guarantees). The default `--ack-mode local` acknowledges a write after
+the leader's local WAL append; `--ack-mode replicas=1` additionally
+waits for a replica's ack (on timeout the statement fails for the
+client but the record stays logged and applied on the leader, so
+replaying it is safe). WAL defaults: `--wal-sync batch`,
+`--wal-segment-bytes 67108864` — see
+[`docs/REPLICATION.md`](REPLICATION.md#cli-flags).
+
+Check and drive the cluster over the replication listener:
+
+```sh
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt compact
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt promote
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt demote 127.0.0.1:5433
+```
+
+Over SQL, `SHOW esuyo_status` and `SELECT * FROM esuyo_replication`
+report role/term/applied seq, and `SELECT esuyo_wait_for_seq(seq,
+timeout_ms)` blocks until a replica has applied a given seq.
+
+Manual failover: `promote` the replica, then `demote` the old leader
+(pointing it at the new leader). Followers capture their leader's
+address at startup, so afterwards **restart each surviving replica**
+with `--follow <new-leader-repl>` and re-add the old leader as a
+replica with `--role replica --follow <new-leader-repl>`.
+
+## Raft cluster (automatic election)
+
+`--raft-id` replaces manual `--role`/`--follow` with automatic leader
+election and quorum-committed writes: a write is acknowledged only
+after a majority of nodes have committed and applied it; writes to a
+non-leader fail with `25006`, unconfirmable writes with `40001`. The two
+modes are never mixable on one data directory, and `--role`, `--follow`,
+`--wal-sync none` and a non-`local` `--ack-mode` are refused in Raft
+mode. Architecture and failure behaviour:
+[`docs/RAFT.md`](RAFT.md).
+
+A 3-node cluster on one host (ports as in `scripts/raft_chaos.py`).
+Every node lists **all** peers, including itself;
+`--raft-peer <id>=<pg>@<raft>` (the `@pg` part is optional). Omit
+`--raft-peer` entirely for a 1-node cluster. Start node 1 first — on a
+pristine cluster only the smallest-id node bootstraps it:
+
+```sh
+printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
+
+# node 1
+ESUYO_PASSWORD='change-me' ./target/release/esuyo-server \
+  --data-dir ./node1 --listen 127.0.0.1:26432 \
+  --raft-id 1 --raft-listen 127.0.0.1:26433 \
+  --raft-peer 1=127.0.0.1:26432@127.0.0.1:26433 \
+  --raft-peer 2=127.0.0.1:26532@127.0.0.1:26533 \
+  --raft-peer 3=127.0.0.1:26632@127.0.0.1:26633 \
+  --cluster-secret-file secret.txt
+
+# node 2: identical except --data-dir ./node2, --listen 127.0.0.1:26532,
+#         --raft-listen 127.0.0.1:26533, --raft-id 2
+# node 3: identical except --data-dir ./node3, --listen 127.0.0.1:26632,
+#         --raft-listen 127.0.0.1:26633, --raft-id 3
+```
+
+Defaults: `--raft-election-timeout-ms 500-1000`,
+`--raft-heartbeat-ms 150`, `--raft-read-mode readindex` (leader reads
+confirm leadership with a majority before answering; `lease` and `none`
+are the alternatives). Within a second or two one node is leader —
+find it with `SHOW esuyo_raft_state` on each node's port, or
+`admin ... status` against a raft listener. No promote step exists in
+this mode.
+
+Membership is managed, not by editing flags:
+
+```sh
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt snapshot
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt add-node 4=127.0.0.1:26733
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt remove-node 4
+```
+
+(`compact` maps to `snapshot`; `promote`/`demote` are refused.) One
+operational note: Raft metadata lives in a sibling file next to the data
+directory (`<parent>/<name>.raft_meta.json`), so the *parent* of
+`--data-dir` must be writable — with `--data-dir ./node1` that is the
+working directory, and under the example systemd unit you want a nested
+data dir such as `/var/lib/esuyo/db`.
+
+## The gateway
+
+`esuyo-gateway` is a message-level PostgreSQL proxy in front of a
+cluster. Clients connect to it exactly as to a server; it terminates
+client authentication, discovers the current leader by polling node
+status (default every 250 ms, so it follows manual promotes and Raft
+elections without restarts or client reconnects), routes writes to the
+leader and reads to lag-eligible replicas, and preserves prepared
+statements, suspended portals and transactions across backends.
+`COPY` is leader-bound and passed through. Details and failure
+semantics: [`docs/GATEWAY.md`](GATEWAY.md).
+
+```sh
+ESUYO_PASSWORD='change-me' ESUYO_BACKEND_PASSWORD='change-me' \
+./target/release/esuyo-gateway --listen 127.0.0.1:6543 \
+  --node 127.0.0.1:5432@127.0.0.1:5433 \
+  --node 127.0.0.1:5442@127.0.0.1:5443 \
+  --cluster-secret-file secret.txt
+psql -h 127.0.0.1 -p 6543 -U esuyo -d esuyo
+```
+
+(For a Raft cluster, pass each node's `<pg>@<raft>` addresses instead —
+discovery works unchanged.)
+
+Per-session read consistency defaults to `read_your_writes` and is set
+with `SET esuyo.consistency = 'eventual' | 'read_your_writes' | 'leader'
+| 'seq:<n>'` (or a `/*+ leader */` comment hint per statement, `SHOW`/
+`RESET esuyo.consistency`, or a startup-packet option). `eventual` may
+read stale replica data; `read_your_writes` waits (bounded by
+`--wait-for-seq-timeout-ms`, then falls back to the leader) until the
+chosen replica has applied the session's last write.
+`SHOW esuyo_gateway` and `SELECT * FROM esuyo_gateway_nodes` summarise
+the cluster as the gateway sees it.
+
+## Backup, restore and health checks
+
+Backup is **offline**: stop the server first (this is enforced — the
+data-directory lock makes `backup`/`restore` refuse a directory a
+running server holds, and a raw file copy of a live directory can tear).
+There is no online file-copy backup on this branch.
+
+```sh
+./target/release/esuyo-server admin backup  ./db /var/backups/esuyo-2026-12-13
+./target/release/esuyo-server admin verify  /var/backups/esuyo-2026-12-13
+./target/release/esuyo-server admin restore /var/backups/esuyo-2026-12-13 ./db-restored
+```
+
+`backup` copies then verifies its own copy (sizes + CRC32C manifest);
+`restore` verifies the whole backup before touching the target;
+destinations/targets must not exist, or must be empty directories.
+`verify` is read-only and safe to run any time. For a Raft cluster,
+back up/restore the whole cluster while stopped — restoring one node
+beside its live original duplicates identity/state lineage; to rejoin a
+*live* cluster, start from a fresh data directory and let catch-up
+populate it. The full runbook (manifest format, guarantees, metrics
+endpoint) is in [`docs/OPERATIONS.md`](OPERATIONS.md).
+
+With `--metrics-listen <addr>` (off by default, loopback only unless
+`--metrics-allow-non-loopback` is given — there is no authentication on
+it), both binaries serve `GET /health`, `GET /ready` and
+`GET /metrics` (Prometheus text). Adding
+`--metrics-listen 127.0.0.1:9187` to the server command above:
+
+```sh
+curl localhost:9187/health   # 200 ok
+curl localhost:9187/ready    # 200 ready when accepting queries
+```
+
+## Limits and differences from PostgreSQL
+
+Differences that will bite if you assume stock PostgreSQL behaviour,
+each verified against the code/tests on this branch:
+
+- **Not yet available — being built, do not rely on them:**
+  `ALTER TABLE` (no add/drop/rename/retype columns; the workaround is
+  a new table plus copying data — design:
+  [`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`](design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md)),
+  `DELETE` and `UPDATE` (all reported as unsupported feature, SQLSTATE
+  `0A000`), and further numeric column types — distinct 2/4-byte
+  integer storage, 4-byte `REAL` storage, `NUMERIC`/`DECIMAL(p,s)` and
+  `SERIAL` (design:
+  [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md)). Today
+  every integer spelling is stored as 8-byte `LONG` and every float
+  spelling as 8-byte `DOUBLE`; `NUMERIC`/`DECIMAL`/`SERIAL` as column
+  types are unsupported errors. Atomic `COPY` (all-or-nothing) is
+  designed but not in effect — COPY is chunk-prefix, above.
+- **No TLS.** `SSLRequest`/`GSSENCRequest` are refused; the listener is
+  plaintext. Terminate TLS in front of it or keep it on a trusted
+  network.
+- **One user, no privileges.** `--user` (default `esuyo`) is the only
+  accepted name; nothing per-table. Password required unless
+  `--auth trust`, which is refused on non-loopback listen addresses.
+- **No real transactions.** Autocommit underneath; `ROLLBACK` does not
+  undo applied writes (a WARNING is sent when the transaction wrote),
+  and a failed transaction rejects statements with `25P02` until
+  `ROLLBACK`. `BEGIN READ ONLY` pinning exists at the gateway, but the
+  engine does not enforce read-only.
+- **Unsupported SQL:** `MERGE`, `RIGHT`/`FULL` joins, correlated
+  subqueries in general (narrow catalog-query rewrites for psql/JDBC
+  exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)), recursive CTEs,
+  `NATURAL` joins, `CREATE TABLE AS`, temporary tables, table/column
+  constraints and column options (`PRIMARY KEY`, `NOT NULL`, `DEFAULT`,
+  …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side
+  cursors (`DECLARE`), `COPY (SELECT …)`, server-side `COPY` files.
+  Unknown features fail with `0A000` and the connection stays usable.
+- **Types and values:** five storage types only (`bool` 1 B with no
+  NULL; `long`/`timestamp` 8 B; `float` 8 B; `symbol` 4 B
+  dictionary index). NULLs are in-band sentinels on disk — the minimum
+  `long`/`timestamp` value and float NaN read back as NULL. `DATE`
+  columns are stored as `TIMESTAMP` (UTC midnight). Timestamps are
+  nanoseconds in the engine but truncated to microseconds on the wire;
+  `::timestamptz` is treated as UTC and interval arithmetic such as
+  `ts + interval '1 day'` is not supported.
+- **COPY deviations:** chunk-prefix commit (above), `ENCODING` accepts
+  only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
+  `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported, and a
+  possible off-by-one tag count on zero-row `COPY TO` with framing.
+- **Statement timeout / cancel are cooperative** (SQLSTATE `57014`):
+  checked at chunk granularity, so a very long uninterruptible segment
+  finishes first; a write already past its log/propose point always
+  applies in full. Defaults `--max-connections 100` (excess gets
+  `53300`), `--max-message-bytes 16777216`.
+- **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
+  `pg_settings` etc. are generated views over the engine catalog;
+  `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
+  psql describe shapes are best-effort. See
+  [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before scripting
+  against catalog output.
+- **Ordering:** without `ORDER BY`, row order is unspecified (storage
+  order, clustered order after sealing, …); float aggregate results
+  can differ in the last bit between layouts. One writer per data
+  directory: `esuyo-server` refuses to start on a locked directory.
+- **Replication/Raft specifics:** protocol v2 is a stop-all upgrade
+  (no rolling compatibility); without a cluster secret, replication is
+  loopback-only corruption detection, not authentication. Manual mode
+  has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
+  no check-quorum step-down — a partitioned ex-leader stays "leader"
+  in its own view but never acks (see
+  [`docs/RAFT.md`](RAFT.md#known-gaps)); both are safe, both are worth
+  knowing before you page anyone.
+
+## Where to go next
+
+- [`README.md`](../README.md) — overview, SQL inventory, on-disk layout,
+  library use.
+- [`docs/PROTOCOL.md`](PROTOCOL.md) — wire protocol, flags, type
+  mapping, catalog stubs, verified psql meta-command coverage.
+- [`docs/INGEST.md`](INGEST.md) — COPY formats/limits, batched insert.
+- [`docs/CLUSTERING.md`](CLUSTERING.md) — `CLUSTER BY`, sealing,
+  parted partitions.
+- [`docs/REPLICATION.md`](REPLICATION.md) · [`docs/RAFT.md`](RAFT.md) ·
+  [`docs/GATEWAY.md`](GATEWAY.md) — clusters, gateway routing and
+  consistency modes.
+- [`docs/OPERATIONS.md`](OPERATIONS.md) — health/metrics endpoints and
+  the backup runbook.
