@@ -513,3 +513,7 @@ and the chunks outlive every snapshot borrow, so handing out `&str`
 views into the arena is sound. Assumes a little-endian target
 for zero-copy typed slices (all common x86-64/ARM64 Windows and Linux
 targets qualify) and a single writer per database root.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
