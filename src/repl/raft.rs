@@ -1593,10 +1593,9 @@ fn package_snapshot(
     dir: &Path,
     manifest: &crate::repl::snapshot::SnapshotManifest,
 ) -> Result<Vec<u8>> {
-    let mut text = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
-    for e in &manifest.entries {
-        text.push_str(&format!("file {:08x} {} {}\n", e.crc, e.len, e.path));
-    }
+    // Shared text encoding (includes the §5.4 visible/open_tx
+    // sections; task A4).
+    let text = crate::repl::snapshot::manifest_text(manifest);
     let mut out = Vec::new();
     out.extend_from_slice(&(text.len() as u32).to_le_bytes());
     out.extend_from_slice(text.as_bytes());

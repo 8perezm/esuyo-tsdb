@@ -1687,7 +1687,9 @@ the tx never commits.
 Raft snapshot packaging inherits this (it packages
 `create_snapshot` output). Install: visible map := manifest
 `visible`; tx registry := manifest `open_tx`; WAL resets to manifest
-seq (unblocked last-resolved); records after that seq replay
+seq (blocked-durable applied seq as implemented — see the
+implementation note below; the unblocked-last-resolved field is a
+separate record, §5.2); records after that seq replay
 normally — an open tx's later `TX_COMMIT` publishes by payload
 verification against the preserved tails/staging (§3.2/§5.2), and if
 no commit ever arrives, recovery truncates its `InPlace` tails to the
@@ -1698,6 +1700,23 @@ identically on first open (§2.4); a cleanly stopped dir has no
 staging. Documented ops change: none required; optionally note
 "backup after crash is safe; first open of the restore rolls forward
 or discards per markers".
+
+*Implementation note (A4, as built):* the manifest `seq` is the
+**blocked-durable** applied seq (`durable_applied_seq()`, never past an
+open tx's first record) rather than the unblocked last-resolved seq
+above. WAL replay after install is the single recovery authority
+across restarts and rebuilds even in-memory staging, so keeping the
+log replay from the blocked watermark makes snapshot install and
+process restart share one recovery path; the cost is replaying chunk
+records the snapshot already describes. Staging inclusion for listed
+open txs is made safe by redo-truncate on chunk replay (segment files
+truncate to their acknowledged prefix before re-landing). Live column
+files are copied truncated to the manifest `visible` counts and
+install seeds each handle's visible map from the `visible` section.
+`.alter-tmp-*` is always skipped: a snapshot taken during a concurrent
+ALTER build carries the pre-ALTER schema, and the ALTER record
+replays after install, building and publishing on the follower
+(verified never-torn under a real concurrent ALTER).
 
 Gateway: no classify change (already leader-bound Writes). COPY
 pass-through streams to the pinned leader session; on leader
@@ -1986,8 +2005,10 @@ be merged before A1 (recovery-on-open, dict ordering — §1).
    fix or file specifics before Phase B. Docs: `docs/INGEST.md`,
    `docs/PROTOCOL.md`, `docs/GATEWAY.md` COPY sections. *Durable:
    Design A complete and independently shippable.*
-   **Status (perf gate measured; snapshot-manifest/F-test/docs
-   remainder of A4 still open):** release builds on the bench
+   **Status: complete** (perf gate measured below; the
+   snapshot-manifest/F-test/docs remainder is implemented in the
+   same pass — see the completion note at the end of this item):**
+   release builds on the bench
    server, old = `main` (`d1d2ab5c`, substrate without the TX
    frontend) vs new = this branch (owner-decision redesign).
    COPY throughput, 1M rows, median of 3 alternating runs
@@ -2076,6 +2097,40 @@ be merged before A1 (recovery-on-open, dict ordering — §1).
    in-place merge under lock is retained, with everything else
    (segment fsync, journal/WAL write, verification) already
    outside the lock.
+   **Completion note (snapshot/backup/F-tests/docs):** manifest v2
+   (`visible`/`open_tx` sections, text + binary + Raft packaging),
+   conditional staging inclusion for listed open txs, install
+   seeding of the visible map from the manifest, and unconditional
+   `.alter-tmp-*` skipping are implemented (§5.4 implementation
+   note: manifest `seq` is the blocked-durable applied seq, keeping
+   WAL replay the single recovery authority). Tests: F9 ×3 +
+   concurrent-ALTER snapshot + F10 backup-of-crashed-dir + F5 ×2 in
+   `tests/atomic_copy.rs` (7 tests); F1/F2 process-kill in
+   `tests/repl_process.rs`; F3 partitioned-leader/durable-commit in
+   `tests/raft_cluster.rs`; F11 gateway no-retry-mid-COPY in
+   `tests/gateway.rs` (audit conclusion: no gateway code change —
+   mid-stream failures set `sent=true`, so `TransportFailed` cannot
+   retry a COPY once data flowed; pinned by test). Bug found by F5
+   and fixed: standalone COPY discard outcomes
+   (`PartitionClosed`/`SchemaChanged`) were swallowed, reporting
+   client success with zero rows landed; `commit_standalone` now
+   maps the outcome and deletes the journal COMMIT under the commit
+   lock (manual/Raft modes already mapped it). ≥400k-row Raft COPY
+   gate (ignored test, debug co-located 3-node cluster, follower
+   killed beforehand): COPY finished in 3.34 s, killed follower
+   caught up via snapshot by 10.30 s total, exact `SUM(n)` asserted
+   (the test raises the harness write timeout to 60 s — a 400k-row
+   commit confirmation legitimately exceeds the suite's 10 s in
+   debug builds under load). Docs updated: `docs/GATEWAY.md`
+   (COPY failover), `docs/REPLICATION.md` (manifest format),
+   `docs/INGEST.md` (snapshot mid-COPY). Full suite on the bench
+   server: 42 test binaries pass; remaining failures are not A4
+   regressions — `numeric_alter_add_column_and_retype_planning`
+   deterministically expects pre-B5 `Unsupported` (stale since the
+   `feat/alter` base merge; untouched by A4), and two Raft timing
+   tests (`failover_unavailability_breakdown`,
+   `isolated_follower_heal_converges_no_data_loss`) exceed budgets
+   only under full-suite parallel load and pass in isolation.
 
 ### Phase B — ALTER TABLE (builds on A4; schema_version is 1 until B4)
 

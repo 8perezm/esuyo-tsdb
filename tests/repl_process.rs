@@ -4,9 +4,10 @@
 
 #![cfg(feature = "server")]
 
+use futures::SinkExt;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -58,6 +59,32 @@ fn spawn_node_with_repl_port(
     node_id: &str,
     repl_port_opt: Option<u16>,
 ) -> ChildProc {
+    spawn_node_opts(
+        data_dir,
+        role,
+        follow,
+        segment_bytes,
+        secret_file,
+        node_id,
+        repl_port_opt,
+        None,
+    )
+}
+
+/// Like `spawn_node_with_repl_port`, with an optional
+/// `--copy-chunk-rows` override (atomic-COPY kill tests land a
+/// chunk deterministically instead of streaming 100k rows).
+#[allow(clippy::too_many_arguments)]
+fn spawn_node_opts(
+    data_dir: &Path,
+    role: &str,
+    follow: Option<u16>,
+    segment_bytes: u64,
+    secret_file: &Path,
+    node_id: &str,
+    repl_port_opt: Option<u16>,
+    copy_chunk_rows: Option<usize>,
+) -> ChildProc {
     let pg_port = free_port();
     let repl_port = repl_port_opt.unwrap_or_else(free_port);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_esuyo-server"));
@@ -76,6 +103,9 @@ fn spawn_node_with_repl_port(
         .args(["--wal-sync", "always"]);
     if let Some(lp) = follow {
         cmd.args(["--follow", &format!("127.0.0.1:{lp}")]);
+    }
+    if let Some(n) = copy_chunk_rows {
+        cmd.args(["--copy-chunk-rows", &n.to_string()]);
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let child = cmd.spawn().expect("spawn esuyo-server");
@@ -330,4 +360,296 @@ async fn process_kill_restart_many_cycles_long() {
     insert_batch(leader.pg_port, 9999, 3).await;
     total += 3;
     assert!(wait_pg_count(replica.pg_port, "trades", total, Duration::from_secs(30)).await);
+}
+
+// ---------------------------------------------------------------------
+// Atomic COPY (Phase A4): process kills mid-stream / after commit
+// ---------------------------------------------------------------------
+
+fn tree_has_seg(dir: &Path) -> bool {
+    fn visit(d: &Path) -> bool {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".seg-") {
+                return true;
+            }
+            if e.path().is_dir() && visit(&e.path()) {
+                return true;
+            }
+        }
+        false
+    }
+    visit(dir)
+}
+
+async fn wait_for_seg(dir: &Path, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if tree_has_seg(dir) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn pg_copy_count_where(port: u16, sym: &str) -> Option<i64> {
+    let client = pg_connect(port).await;
+    let rows = client
+        .query(
+            &format!("SELECT COUNT(*) FROM trades WHERE sym = '{sym}'"),
+            &[],
+        )
+        .await
+        .ok()?;
+    rows.first().and_then(|r| r.get::<_, Option<i64>>(0))
+}
+
+async fn pg_copy_in(port: u16, payload: &[u8]) -> Result<u64, tokio_postgres::Error> {
+    let client = pg_connect(port).await;
+    let stmt = client.prepare("COPY trades FROM STDIN").await?;
+    let sink = client.copy_in(&stmt).await?;
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::copy_from_slice(payload))
+        .await?;
+    sink.as_mut().finish().await
+}
+
+fn write_secret(base: &Path) -> PathBuf {
+    let secret_file = base.join("secret.txt");
+    std::fs::write(&secret_file, "copy-kill-secret\n").expect("secret");
+    secret_file
+}
+
+/// F1 (standalone): kill the process mid-COPY-stream, after a
+/// chunk has landed. The restarted server must show zero COPY
+/// rows, no segment staging, and stay clean on a second restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_standalone_copy_kill_midstream_zero_rows() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("node");
+    let secret_file = write_secret(base.path());
+    let mut node = spawn_node_opts(
+        &data_dir,
+        "leader",
+        None,
+        4096,
+        &secret_file,
+        "solo1",
+        None,
+        Some(2),
+    );
+    let repl_port = node.repl_port;
+    let lc = pg_connect(node.pg_port).await;
+    lc.execute(
+        "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+        &[],
+    )
+    .await
+    .expect("create");
+    lc.execute(
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'SEED', 1.0)",
+        &[],
+    )
+    .await
+    .expect("seed");
+    drop(lc);
+
+    // Open a COPY and land one 2-row segment chunk, then kill the
+    // process with the stream still open (no CopyDone).
+    let client = pg_connect(node.pg_port).await;
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:01:00\tCPY\t2.0\n2026-12-11 10:01:01\tCPY\t3.0\n",
+        ))
+        .await
+        .expect("send chunk");
+    assert!(
+        wait_for_seg(&data_dir, Duration::from_secs(20)).await,
+        "COPY chunk never landed as segment staging"
+    );
+    let _ = node.child.kill();
+    let _ = node.child.wait();
+    drop(client);
+
+    // Restart: journal recovery discards the open tx.
+    for restart in 0..2 {
+        node = spawn_node_opts(
+            &data_dir,
+            "leader",
+            None,
+            4096,
+            &secret_file,
+            "solo1",
+            Some(repl_port),
+            Some(2),
+        );
+        assert_eq!(
+            pg_count(node.pg_port, "trades").await,
+            Some(1),
+            "restart {restart}: only the seed row may survive"
+        );
+        assert_eq!(
+            pg_copy_count_where(node.pg_port, "CPY").await,
+            Some(0),
+            "restart {restart}: killed COPY must land zero rows"
+        );
+        assert!(
+            !tree_has_seg(&data_dir),
+            "restart {restart}: no orphan segment staging"
+        );
+        if restart == 0 {
+            let _ = node.child.kill();
+            let _ = node.child.wait();
+        }
+    }
+}
+
+/// F2 (manual WAL): kill the leader mid-COPY (replica must never
+/// see a prefix; restart aborts the orphan), then a committed
+/// COPY followed by a leader kill still converges to the full
+/// rows on the replica — exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_manual_copy_kill_midstream_then_commit_converges() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let leader_dir = base.path().join("leader");
+    let replica_dir = base.path().join("replica");
+    let secret_file = write_secret(base.path());
+
+    let mut leader = spawn_node_opts(
+        &leader_dir,
+        "leader",
+        None,
+        4096,
+        &secret_file,
+        "leader1",
+        None,
+        Some(2),
+    );
+    let leader_repl = leader.repl_port;
+    let replica = spawn_node_opts(
+        &replica_dir,
+        "replica",
+        Some(leader_repl),
+        4096,
+        &secret_file,
+        "replica1",
+        None,
+        Some(2),
+    );
+
+    let lc = pg_connect(leader.pg_port).await;
+    lc.execute(
+        "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+        &[],
+    )
+    .await
+    .expect("create");
+    lc.execute(
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'SEED', 1.0)",
+        &[],
+    )
+    .await
+    .expect("seed");
+    drop(lc);
+    assert!(
+        wait_pg_count(replica.pg_port, "trades", 1, Duration::from_secs(30)).await,
+        "replica initial catch-up"
+    );
+
+    // Phase 1: COPY lands (and replicates) but never commits;
+    // the leader is killed mid-stream.
+    let client = pg_connect(leader.pg_port).await;
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:01:00\tCPY\t2.0\n2026-12-11 10:01:01\tCPY\t3.0\n",
+        ))
+        .await
+        .expect("send chunk");
+    assert!(
+        wait_for_seg(&replica_dir, Duration::from_secs(20)).await,
+        "chunk never replicated to the follower"
+    );
+    let _ = leader.child.kill();
+    let _ = leader.child.wait();
+    drop(client);
+    // The follower must never expose the uncommitted prefix.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(pg_count(replica.pg_port, "trades").await, Some(1));
+    assert_eq!(pg_copy_count_where(replica.pg_port, "CPY").await, Some(0));
+
+    // Restart: the leader logs TX_ABORT for the orphan; the
+    // replica converges on seed-only, then fresh writes flow.
+    leader = spawn_node_opts(
+        &leader_dir,
+        "leader",
+        None,
+        4096,
+        &secret_file,
+        "leader1",
+        Some(leader_repl),
+        Some(2),
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        pg_copy_count_where(replica.pg_port, "CPY").await,
+        Some(0),
+        "orphan abort must discard the mid-stream COPY everywhere"
+    );
+    insert_batch(leader.pg_port, 7000, 3).await;
+    assert!(
+        wait_pg_count(replica.pg_port, "trades", 4, Duration::from_secs(30)).await,
+        "replica converges after orphan abort + fresh writes"
+    );
+    assert_eq!(pg_copy_count_where(replica.pg_port, "CPY").await, Some(0));
+
+    // Phase 2: a COPY that commits, then the leader is killed.
+    let copied = pg_copy_in(
+        leader.pg_port,
+        b"2026-12-11 10:05:00\tCPY2\t5.0\n2026-12-11 10:05:01\tCPY2\t6.0\n\
+          2026-12-11 10:05:02\tCPY2\t7.0\n2026-12-11 10:05:03\tCPY2\t8.0\n",
+    )
+    .await
+    .expect("committed COPY");
+    assert_eq!(copied, 4);
+    let _ = leader.child.kill();
+    let _ = leader.child.wait();
+
+    leader = spawn_node_opts(
+        &leader_dir,
+        "leader",
+        None,
+        4096,
+        &secret_file,
+        "leader1",
+        Some(leader_repl),
+        Some(2),
+    );
+    assert!(
+        wait_pg_count(replica.pg_port, "trades", 8, Duration::from_secs(30)).await,
+        "replica must converge to the full committed COPY"
+    );
+    assert_eq!(pg_copy_count_where(replica.pg_port, "CPY2").await, Some(4));
+    assert_eq!(pg_copy_count_where(leader.pg_port, "CPY2").await, Some(4));
+    assert_eq!(pg_copy_count_where(replica.pg_port, "CPY").await, Some(0));
+    // Settle: no duplicate redelivery of the committed COPY.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(pg_count(replica.pg_port, "trades").await, Some(8));
 }

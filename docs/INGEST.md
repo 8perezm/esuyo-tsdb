@@ -273,8 +273,12 @@ binary reads the `PGCOPY` header/flags, i16 field counts, i32 lengths
 invisibly and become visible together when the load commits. A bad row,
 a cancel or a disconnect leaves none of the load behind. Parse errors
 during data are stashed and reported at CopyDone (never mid-stream, so
-the client stream cannot desync). Design:
-`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`.
+the client stream cannot desync). This holds across snapshots too: a
+snapshot taken mid-COPY records the open transaction in its manifest
+(`visible`/`open_tx`, see `docs/REPLICATION.md` §Snapshots), and a
+follower installing it replays the COPY's chunks from the log and
+publishes or discards them atomically at the resolution record.
+Design: `docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`.
 
 Phase 7d fix (Bug #15): any CopyData arriving **after** the EOF
 marker — the binary `0xFFFF` trailer row or the text `\.` line —

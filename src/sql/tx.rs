@@ -304,6 +304,41 @@ impl crate::Engine {
         ids
     }
 
+    /// Point-in-time copy of every open transaction's staging
+    /// state for a snapshot manifest's `open_tx` section (design
+    /// §5.4; task A4). Read under the registry lock; the caller
+    /// (`create_snapshot`) additionally holds the repl write lock,
+    /// so no chunk land/commit/abort can interleave in replicated
+    /// modes. Sorted by txid, partitions by date.
+    pub(crate) fn snapshot_open_txs(&self) -> Vec<crate::repl::snapshot::SnapshotOpenTx> {
+        let reg = self.tx_registry_lock();
+        let mut out: Vec<crate::repl::snapshot::SnapshotOpenTx> = reg
+            .txs
+            .values()
+            .map(|tx| crate::repl::snapshot::SnapshotOpenTx {
+                txid: tx.txid,
+                table: tx.table.clone(),
+                schema_version: tx.schema_version,
+                first_seq: tx.first_seq,
+                next_chunk_seq: tx.next_chunk_seq,
+                partitions: tx
+                    .partitions
+                    .iter()
+                    .map(
+                        |(date, st)| crate::repl::snapshot::SnapshotOpenTxPartition {
+                            date: date.to_string(),
+                            placement: st.placement.tag(),
+                            start_row: st.start_row,
+                            rows_so_far: st.rows_so_far,
+                        },
+                    )
+                    .collect(),
+            })
+            .collect();
+        out.sort_by_key(|t| t.txid);
+        out
+    }
+
     /// Register a live COPY frontend for `txid` on this node
     /// (orphan abort skips live frontends; see `TxRegistry`).
     pub(crate) fn tx_frontend_register(&self, txid: u64) {
