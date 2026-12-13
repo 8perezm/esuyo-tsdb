@@ -221,6 +221,14 @@ pub struct NodeConfig {
 
 pub struct NodeHandle {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Live accepted-connection tasks (Phase 7f): tracked so
+    /// `shutdown` aborts them too. Previously connection tasks were
+    /// detached spawns: after a (simulated or real) node restart the
+    /// zombie connections kept answering RPCs from the dead core
+    /// with instant Fatal errors — transport-successful replies that
+    /// let a peer's cached session stay poisoned forever, so
+    /// AppendEntries never reached the restarted node.
+    conns: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     repl_addr: Option<std::net::SocketAddr>,
 }
 
@@ -229,6 +237,11 @@ impl Drop for NodeHandle {
         for t in &self.tasks {
             t.abort();
         }
+        if let Ok(mut conns) = self.conns.lock() {
+            for t in conns.drain(..) {
+                t.abort();
+            }
+        }
     }
 }
 
@@ -236,6 +249,11 @@ impl NodeHandle {
     pub fn shutdown(self) {
         for t in &self.tasks {
             t.abort();
+        }
+        if let Ok(mut conns) = self.conns.lock() {
+            for t in conns.drain(..) {
+                t.abort();
+            }
         }
     }
     /// Bound repl listener address, when serving.
@@ -254,6 +272,8 @@ pub async fn start_node(
 ) -> Result<NodeHandle> {
     engine.init_replication()?;
     let mut tasks = Vec::new();
+    let conns: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut repl_addr = None;
     if let Some(addr) = &config.listen_addr {
         let bind: std::net::SocketAddr = addr
@@ -270,8 +290,9 @@ pub async fn start_node(
         let eng = Arc::clone(&engine);
         let st = Arc::clone(&state);
         let secret = config.secret.clone();
+        let conn_registry = Arc::clone(&conns);
         tasks.push(tokio::spawn(async move {
-            serve_listener(listener, eng, st, secret).await;
+            serve_listener(listener, eng, st, secret, conn_registry).await;
         }));
     }
     if let Some(leader) = &config.follow_addr {
@@ -283,7 +304,11 @@ pub async fn start_node(
             follower_loop(eng, st, secret, leader).await;
         }));
     }
-    Ok(NodeHandle { tasks, repl_addr })
+    Ok(NodeHandle {
+        tasks,
+        conns,
+        repl_addr,
+    })
 }
 
 async fn serve_listener(
@@ -291,6 +316,7 @@ async fn serve_listener(
     engine: Arc<crate::Engine>,
     state: Arc<ReplState>,
     secret: Option<Vec<u8>>,
+    conn_registry: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 ) {
     loop {
         match listener.accept().await {
@@ -301,9 +327,15 @@ async fn serve_listener(
                 let eng = Arc::clone(&engine);
                 let st = Arc::clone(&state);
                 let sec = secret.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let _ = handle_conn(stream, peer, eng, st, sec).await;
                 });
+                // Tracked so NodeHandle::shutdown drops the socket
+                // (see NodeHandle::conns); finished handles pruned.
+                if let Ok(mut conns) = conn_registry.lock() {
+                    conns.retain(|t| !t.is_finished());
+                    conns.push(handle);
+                }
             }
             Err(_) => continue,
         }

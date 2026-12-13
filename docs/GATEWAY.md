@@ -66,10 +66,11 @@ within ~2 polls — no operator promote involved. See
 through the gateway against a 3-node Raft cluster).
 
 Phase 7f failover fast-path: a leader-bound batch that fails
-*before anything was forwarded* (backend connection refused) or is
-definitively refused with `25006` (read-only replica / not leader —
-the error is intercepted before any reply bytes reach the client, so
-the batch provably did not execute) triggers **immediate on-demand
+*before any of its bytes were sent to a backend* (backend
+connection refused, prelude failure) or is definitively refused
+with `25006` (read-only replica / not leader — the error is
+intercepted before any reply bytes reach the client, so the batch
+provably did not execute) triggers **immediate on-demand
 re-discovery** instead of waiting for the next poll tick: the
 gateway polls node status right away (serialized across sessions
 through a poll lock, so concurrent sessions share one in-flight
@@ -108,11 +109,13 @@ Failures mid-batch: a backend dying mid-batch surfaces to the client
 as SQLSTATE **`08006`** (connection failure). Exactly **one**
 transparent retry is attempted, only for read-class, unpinned batches
 where nothing was forwarded to the client yet. Writes follow the
-same provably-not-executed rule (Phase 7f): an unpinned leader-bound
-batch is retried on the newly discovered leader only when nothing
-was forwarded, or when the backend's `25006` refusal was intercepted
+provably-not-executed rule (Phase 7f): an unpinned leader-bound
+batch is retried on the newly discovered leader only when **none
+of its bytes were sent to a backend** (connection/prelude
+failure), or when the backend's `25006` refusal was intercepted
 before any reply reached the client; a batch whose bytes may have
-reached a backend (outcome unknown) is **never** auto-retried — it
+reached a backend (outcome unknown — including a leader that
+applied it and died before replying) is **never** auto-retried — it
 surfaces `08006` and the client decides (replay would be safe
 because apply is positional/idempotent, but only the client knows
 whether to retry). Pinned batches (transaction / suspended portal)

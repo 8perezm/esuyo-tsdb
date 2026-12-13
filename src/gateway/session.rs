@@ -1346,9 +1346,18 @@ const LEADER_RETRY_BUDGET: Duration = Duration::from_secs(3);
 
 enum AttemptOutcome {
     Success,
-    /// Transport failed; `forwarded` = anything already sent to client.
+    /// Transport failed. `forwarded` = anything already sent to the
+    /// client (the read-retry criterion: nothing seen, safe to
+    /// re-route). `sent` = the client batch's bytes were handed to
+    /// a backend (conservatively true from the first write attempt,
+    /// even a failed one, since a partial kernel delivery can still
+    /// be executed by the backend). The write-retry criterion is
+    /// `!sent` — `!forwarded` alone is NOT safe: a leader can apply
+    /// the batch and die before its reply is relayed (found by
+    /// raft_chaos phase 2: the retry duplicated an applied batch).
     TransportFailed {
         forwarded: bool,
+        sent: bool,
     },
     /// Backend refused the batch with SQLSTATE 25006 (read-only /
     /// not-leader): definitively not applied on that node, and
@@ -1483,13 +1492,21 @@ impl Session {
     {
         let spec = match self.cluster.node_spec(node) {
             Some(s) => s,
-            None => return AttemptOutcome::TransportFailed { forwarded: false },
+            None => {
+                return AttemptOutcome::TransportFailed {
+                    forwarded: false,
+                    sent: false,
+                }
+            }
         };
         let mut conn = match self.get_backend(node).await {
             Ok(c) => c,
             Err(_) => {
                 self.cluster.mark_unhealthy(node).await;
-                return AttemptOutcome::TransportFailed { forwarded: false };
+                return AttemptOutcome::TransportFailed {
+                    forwarded: false,
+                    sent: false,
+                };
             }
         };
         match self.ensure_batch_statements(node, &mut conn, msgs).await {
@@ -1510,13 +1527,19 @@ impl Session {
                             self.cluster.mark_unhealthy(node).await;
                             self.discard_backend(node, fresh).await;
                             self.backend_stmt_hashes.remove(&node);
-                            return AttemptOutcome::TransportFailed { forwarded: false };
+                            return AttemptOutcome::TransportFailed {
+                                forwarded: false,
+                                sent: false,
+                            };
                         }
                         conn = fresh;
                     }
                     Err(_) => {
                         self.cluster.mark_unhealthy(node).await;
-                        return AttemptOutcome::TransportFailed { forwarded: false };
+                        return AttemptOutcome::TransportFailed {
+                            forwarded: false,
+                            sent: false,
+                        };
                     }
                 }
             }
@@ -1524,7 +1547,10 @@ impl Session {
                 self.cluster.mark_unhealthy(node).await;
                 self.discard_backend(node, conn).await;
                 self.backend_stmt_hashes.remove(&node);
-                return AttemptOutcome::TransportFailed { forwarded: false };
+                return AttemptOutcome::TransportFailed {
+                    forwarded: false,
+                    sent: false,
+                };
             }
         }
         // Session-state sync (Phase 7e): this backend connection may
@@ -1535,7 +1561,10 @@ impl Session {
             self.cluster.mark_unhealthy(node).await;
             self.discard_backend(node, conn).await;
             self.backend_stmt_hashes.remove(&node);
-            return AttemptOutcome::TransportFailed { forwarded: false };
+            return AttemptOutcome::TransportFailed {
+                forwarded: false,
+                sent: false,
+            };
         }
         // Cancel forwarding target for the duration of the batch.
         {
@@ -1567,7 +1596,12 @@ impl Session {
         let mut saw_not_leader = false;
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
-            outcome = AttemptOutcome::TransportFailed { forwarded };
+            // Batch bytes may be partially in the kernel/backend:
+            // outcome unknown — never auto-retry a write from here.
+            outcome = AttemptOutcome::TransportFailed {
+                forwarded,
+                sent: true,
+            };
         } else {
             // Buffer relayed frames and flush in chunks (64 KiB, at
             // portal suspension, and at ReadyForQuery): flushing per
@@ -1590,7 +1624,10 @@ impl Session {
                             break;
                         }
                         Err(PumpError::TransportFailed) => {
-                            outcome = AttemptOutcome::TransportFailed { forwarded };
+                            outcome = AttemptOutcome::TransportFailed {
+                                forwarded,
+                                sent: true,
+                            };
                             break;
                         }
                     }
@@ -1680,7 +1717,10 @@ impl Session {
                         }
                     }
                     Ok(None) | Err(_) => {
-                        outcome = AttemptOutcome::TransportFailed { forwarded };
+                        outcome = AttemptOutcome::TransportFailed {
+                            forwarded,
+                            sent: true,
+                        };
                         break;
                     }
                 }
@@ -1851,10 +1891,11 @@ impl Session {
         let retryable = plan.decision == RouteDecision::ReadRoute && pinned.is_none();
         // Phase 7f Bug #23: an unpinned leader-bound (write) batch is
         // retried across a leader change — on a transport failure
-        // before anything was forwarded, or a definitive 25006
-        // refusal — by re-polling for the new leader immediately and
-        // re-attempting within a bounded budget. Pinned batches
-        // (inside a transaction / suspended portal) never move.
+        // before anything was sent to a backend (!sent), or a
+        // definitive 25006 refusal — by re-polling for the new leader
+        // immediately and re-attempting within a bounded budget.
+        // Pinned batches (inside a transaction / suspended portal)
+        // never move.
         let leader_wait = plan.decision == RouteDecision::LeaderBound && pinned.is_none();
         let mut leader_deadline: Option<std::time::Instant> = None;
 
@@ -1927,7 +1968,7 @@ impl Session {
                         .await;
                     return;
                 }
-                AttemptOutcome::TransportFailed { forwarded } => {
+                AttemptOutcome::TransportFailed { forwarded, sent } => {
                     attempts += 1;
                     let can_retry = retryable && !forwarded && attempts == 1;
                     if can_retry {
@@ -1937,10 +1978,14 @@ impl Session {
                         }
                     }
                     self.log(&format!(
-                        "batch transport-failed on node {node} forwarded={forwarded}; \
+                        "batch transport-failed on node {node} forwarded={forwarded} sent={sent}; \
                          leader_wait={leader_wait}"
                     ));
-                    if leader_wait && !forwarded {
+                    // Write retry requires !sent (batch never reached
+                    // a backend), NOT merely !forwarded (nothing
+                    // reached the client): a dead leader may have
+                    // applied a batch whose reply we never relayed.
+                    if leader_wait && !sent {
                         if let Some(next) =
                             self.wait_for_leader(Some(node), &mut leader_deadline).await
                         {

@@ -1482,6 +1482,14 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
                 RPCTypes::AppendEntries,
             )
             .await?;
+        // Phase 7f: a Fatal reply means the peer's Raft core is dead
+        // (e.g. mid-restart) even though the transport round trip
+        // succeeded and `roundtrip` re-cached the session. Keeping
+        // it would pin every future RPC to the corpse; drop it so
+        // the next call redials the restarted peer.
+        if matches!(res, Err(RaftError::Fatal(_))) {
+            self.session = None;
+        }
         res.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
     }
 
@@ -1502,6 +1510,10 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
                 RPCTypes::Vote,
             )
             .await?;
+        // Fatal => peer core dead; drop the cached session (above).
+        if matches!(res, Err(RaftError::Fatal(_))) {
+            self.session = None;
+        }
         res.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
     }
 
@@ -1558,6 +1570,11 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
                     },
                 }),
             })?;
+        // Snapshot install errors are Fatal by type: peer core dead;
+        // drop the cached session (see append_entries).
+        if res.is_err() {
+            self.session = None;
+        }
         res.map_err(|f| StreamingError::RemoteError(RemoteError::new(self.target, f)))
     }
 

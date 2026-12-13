@@ -332,8 +332,8 @@ impl MetricsRegistry {
             err[i] = self.statements_err[i].load(Ordering::Relaxed);
         }
         let mut buckets = [0u64; LATENCY_BUCKETS_SECS.len()];
-        for i in 0..LATENCY_BUCKETS_SECS.len() {
-            buckets[i] = self.latency_buckets[i].load(Ordering::Relaxed);
+        for (bucket, counter) in buckets.iter_mut().zip(&self.latency_buckets) {
+            *bucket = counter.load(Ordering::Relaxed);
         }
         RegistrySnapshot {
             connections_current: self.connections_current(),

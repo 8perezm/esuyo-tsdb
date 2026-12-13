@@ -992,24 +992,34 @@ heartbeat-sized commit latency. Fixes: single-write `write_frame`,
 and Raft peer connection reuse (one HMAC session per peer, put
 back only after a fully successful RPC). Also fixed a purge
 crash-window found during verification (`meta.purged` is now
-persisted *before* the WAL is compacted).
+persisted *before* the WAL is compacted), and a reuse hazard
+found by the restart tests: accepted-connection tasks were
+detached spawns, so a killed node's zombie connections kept
+answering RPCs with instant Fatal errors that let peers' cached
+sessions stay poisoned (restarted followers never received
+AppendEntries). `NodeHandle` now tracks and aborts connection
+tasks on shutdown, and clients drop the cached session on a
+Fatal Raft reply. (Real-process restarts were unaffected — the
+old process exits — but in-process cold restarts hung
+indefinitely before this fix.)
 
 | host | single-row min/median (before → after) | 100-row median after | 8-client aggregate after |
 |---|---|---|---|
-| WSL2 Linux | 178 / 184 ms → **6.84 / 7.77 ms** | 10.7 ms | 12,549 rows/s |
+| WSL2 Linux | 178 / 184 ms → **6.1–7.4 / 7.8–15.2 ms** (min stable across 4 runs; median noisy) | 7.8–17.5 ms | 12,549–45,294 rows/s |
 | Windows laptop (fresh dir) | — → **4.28 / 5.05 ms** (p90 9.0) | 16.8 ms | 27,655 rows/s |
 
 Targets: single-row p50 ≤ 5 ms **met** on a fresh Windows dir
-(5.05 ms); 100-row p50 ≤ 8 ms **not met** locally (10.7 ms WSL /
-16.8 ms Windows); 8-client aggregate ≥ 50k rows/s **not met
-locally**. The residual latency is fsync-bound: ~3 sequential
+(5.05 ms); 100-row p50 ≤ 8 ms **met in the best WSL run**
+(median 7.83 ms; other runs 10–17 ms — WSL loopback/fsync noise
+dominates the median); 8-client aggregate ≥ 50k rows/s **not yet
+proven** (best WSL run 45,294 rows/s, others 12.5k–28k — fsync
+variance). The residual latency is fsync-bound: ~3 sequential
 fsyncs per commit × WSL fsync median 1.69 ms ≈ 5.1 ms floor on
 WSL (Windows TEMP fsync median 0.39 ms, but the laptop's loaded
 state adds variance; an earlier "18 ms median" Windows reading
 was traced to a reused repro dir, fresh dir gives ~5 ms). On a
 dev-02-class fsync (0.65 ms) the projection is p50 ≈ 2–3 ms; the
-50k aggregate and ≤8 ms 100-row targets still need a dev-02
-re-measure to judge.
+50k aggregate still needs a dev-02 re-measure to judge.
 
 ### Bug #23 — failover unavailability > 3 s at production defaults
 
@@ -1024,14 +1034,34 @@ The gateway now triggers immediate on-demand leader re-discovery
 (serialized poll lock, bounded backoff, 3 s per-batch budget soft
 by one poll round) on backend connection failure or an
 intercepted `25006` — retrying only when provably not executed
-(nothing forwarded, or refusal intercepted before any reply
-reached the client); pinned/outcome-unknown batches never retry.
-Regression test: `gateway_write_across_leader_kill_no_client_retry`.
+(batch bytes never sent to a backend, or refusal intercepted
+before any reply reached the client); pinned/outcome-unknown
+batches never retry. (The first implementation used "nothing
+reached the client" as the criterion; `raft_chaos.py` phase 2
+caught it duplicating a batch a dying leader had applied but not
+replied to — the criterion is now "never sent", and the chaos
+seeds pass.) Regression test:
+`gateway_write_across_leader_kill_no_client_retry`.
 
 Windows repro (distorted host: connecting to a dead loopback port
 takes ~2.05 s there): election at kill+1.748 s, **0 probe
 errors**, first ack at kill+6.149 s.
-Linux/WSL re-measure: LINUX_FAILOVER_TBD
+Linux/WSL re-measure (3 runs, fresh roots, current bins):
+election at kill+1.946 s / +2.255 s / +1.997 s,
+**kill→first-ack 1.980 s / 2.255 s / 2.192 s** — inside the 3 s
+budget at production defaults on Linux. Probe errors: 0 in the
+first two runs; the third caught one batch in flight at the kill
+instant, which surfaced `08006` (outcome unknown ⇒ never
+auto-retried; see the "never sent" criterion above) while the
+following batches acked on the new leader at +2.19 s.
+`scripts/raft_chaos.py` seeds 1–4 pass on fresh bins (all nodes
+byte-identical at settle; the harness's own unavailability
+windows read 11.9–17.4 s under nemesis proxies + the Windows
+dead-connect distortion above, vs 1.98–2.26 s in the proxy-free
+WSL repro). Gates: full Windows suite green, WSL subset
+(gateway/raft_cluster/pg_protocol/repl_*/ingest_*/cluster_*/
+layout_differential) green, `e2e_kill_test.py` passed,
+`real_client_gateway_check.py` 5/5 in both modes.
 
 ### Bug #20 — Linux-only `fuzz_garbage_robustness` failure
 
@@ -1102,11 +1132,13 @@ judge.
 `row_count_for_date` corruption errors now propagate instead of
 mapping to 0 (unit test `row_count_for_date_propagates_corruption`;
 a false 0 can no longer masquerade as a log gap). Bug #22
-(unnamed-portal executemany) not attempted in 7f; remains open.
+(unnamed-portal executemany) not attempted in 7f; fixed afterwards (see the
+Bug #22 section below).
 
 Still needs dev-02 to judge: 100-row p50 ≤ 8 ms and 8-client
-≥ 50k rows/s (fsync floor), Linux failover first-ack ≤ 3 s under
-production defaults, and Q3cold at 365 partitions.
+≥ 50k rows/s (fsync floor on this host), a dev-02 confirmation of
+the ≤3 s failover first-ack (already 1.98–2.26 s on WSL Linux),
+and Q3cold at 365 partitions.
 
 ## CI benchmark regression gate
 

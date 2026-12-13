@@ -27,36 +27,14 @@ use crate::types::{
     read_schema_file, schema_file_is_empty, validate_name, validate_schema, ColumnDef,
 };
 
-/// Identity of a lock file (device + inode / volume + file index),
+/// Identity of a lock file (device + inode / volume + file id),
 /// used to detect that the directory at a root path was swapped
 /// (snapshot install renames a new tree over the same path): a
 /// registry entry keyed by path alone would alias the *old*,
 /// renamed-aside `.lock` file and leave the new root unlocked.
-/// `None` on platforms without a stable file identity (validation
-/// skipped there).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LockFileId(u64, u64);
-
-#[cfg(unix)]
-fn lock_file_id(path: &Path) -> Option<LockFileId> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path).ok()?;
-    Some(LockFileId(meta.dev(), meta.ino()))
-}
-
-#[cfg(windows)]
-fn lock_file_id(path: &Path) -> Option<LockFileId> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = fs::metadata(path).ok()?;
-    Some(LockFileId(
-        u64::from(meta.volume_serial_number()?),
-        meta.file_index()?,
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn lock_file_id(_path: &Path) -> Option<LockFileId> {
-    None
+/// `None` when it cannot be read (validation skipped then).
+fn lock_file_id(path: &Path) -> Option<file_id::FileId> {
+    file_id::get_file_id(path).ok()
 }
 
 /// Locked `<root>/.lock` file held (exclusively) by a writer-mode
@@ -70,8 +48,8 @@ struct RootLockState {
     #[allow(dead_code)]
     file: File,
     /// Identity of the locked file at acquisition time (see
-    /// [`LockFileId`]); validated on registry hits.
-    id: Option<LockFileId>,
+    /// [`lock_file_id`]); validated on registry hits.
+    id: Option<file_id::FileId>,
 }
 
 /// In-process registry of held root locks, keyed by canonical root
@@ -83,7 +61,7 @@ struct RootLockState {
 /// leaked handles (tests that never drop an engine) keep their entry
 /// and their lock, which is exactly the OS-level truth. A registry
 /// hit is shared only while the registered file still identifies
-/// the `<root>/.lock` currently at the path (see [`LockFileId`]);
+/// the `<root>/.lock` currently at the path (see [`lock_file_id`]);
 /// after a snapshot-install swap the entry is replaced by a fresh
 /// lock on the new root's file.
 type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize)>;

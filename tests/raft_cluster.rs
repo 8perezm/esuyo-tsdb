@@ -2540,6 +2540,15 @@ async fn raft_gateway_session_sets_survive_leader_change() {
             }
         }
     }
+    // Wait until every node has applied the seed before spreading
+    // eventual reads: routing uses poll snapshots that can predate
+    // the CREATE/INSERT, so a follower can be eligible-by-stale-
+    // snapshot while it has not applied the table yet (E42P01) —
+    // the same race Bug #20's fix canonicalised with wait_caught_up.
+    // (Observed flaking under parallel-suite load: passes alone.)
+    for node in &cluster.nodes {
+        wait_count(node, 10, Duration::from_secs(30)).await;
+    }
     client
         .query("SET esuyo.consistency = 'eventual'", &[])
         .await
