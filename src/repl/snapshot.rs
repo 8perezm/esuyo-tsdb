@@ -8,6 +8,7 @@
 //! root is deleted only after a successful reopen — or kept aside as
 //! `<root>.diverged-<ts>` when local divergent data must be preserved).
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -59,7 +60,22 @@ fn is_skipped_rel(rel: &Path) -> bool {
     }
     // Skip temp/diverged siblings that somehow nest inside root.
     let name = rel.as_os_str().to_string_lossy();
-    name.contains(".incoming-") || name.contains(".old-") || name.contains(".diverged-")
+    if name.contains(".incoming-") || name.contains(".old-") || name.contains(".diverged-") {
+        return true;
+    }
+    // Skip transaction staging: segment files / copy-tmp generations
+    // / seal temp dirs inside a partition, and standalone COPY
+    // journals under `.tx`. These belong to still-open (or crashed)
+    // transactions; the follower re-derives them by replaying the
+    // log from the durable seq, and copying them could resurrect
+    // uncommitted payloads.
+    rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s == ".tx"
+            || s.starts_with(".seg-")
+            || s.starts_with(".copy-tmp-")
+            || s.starts_with(".seal-")
+    })
 }
 
 fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -121,6 +137,13 @@ pub fn create_snapshot(
     // flush failure must abort the snapshot: copying partially
     // flushed files while reporting success would install a torn
     // snapshot on followers.
+    //
+    // Also build the per-column-file byte limit (visible rows ×
+    // column width) for every live disk partition: physical files
+    // may extend beyond the visible watermark (an open in-place
+    // tx's tail), and only the visible prefix may be copied, or the
+    // follower would expose uncommitted rows it can never truncate.
+    let mut trunc_limits: HashMap<String, u64> = HashMap::new();
     {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,
@@ -128,6 +151,28 @@ pub fn create_snapshot(
         };
         for handle in catalog.values() {
             handle.flush_disk()?;
+            if handle.is_in_memory() {
+                continue;
+            }
+            for date in handle.list_dates()? {
+                let visible = handle.row_count_for_date(date)? as u64;
+                let part_root = root.join(date.to_string()).join(handle.name());
+                let storage = crate::partition::resolve_storage_dir(&part_root);
+                let Ok(storage_rel) = storage.strip_prefix(&root) else {
+                    continue;
+                };
+                let storage_rel_s = storage_rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                for def in handle.schema() {
+                    trunc_limits.insert(
+                        format!("{storage_rel_s}/{}", def.name),
+                        visible * def.ty.width() as u64,
+                    );
+                }
+            }
         }
     }
     if let Some(wal) = state.wal() {
@@ -144,7 +189,10 @@ pub fn create_snapshot(
             continue;
         }
         let rel_s = rel_string(&root, &file);
-        let bytes = fs::read(&file)?;
+        let mut bytes = fs::read(&file)?;
+        if let Some(limit) = trunc_limits.get(&rel_s) {
+            bytes.truncate((*limit).min(bytes.len() as u64) as usize);
+        }
         let crc = crc32c(&bytes);
         let dest = dest_dir.join(&rel);
         if let Some(parent) = dest.parent() {

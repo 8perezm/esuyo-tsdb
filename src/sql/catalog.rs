@@ -1111,6 +1111,23 @@ impl TableHandle {
         }
     }
 
+    /// Hold (or release) the `append`-triggered auto-seal of `date`
+    /// on disk tables (in-memory tables never auto-seal: no-op).
+    /// See `Table::set_auto_seal_hold`.
+    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().set_auto_seal_hold(date, held);
+        }
+    }
+
+    /// Auto-seal the partitions older than `before` of a clustered
+    /// disk table (best effort, as on the append path).
+    pub(crate) fn auto_seal_older(&self, before: Date) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().maybe_auto_seal_older(before);
+        }
+    }
+
     /// Check that `col` names an existing `SYMBOL` column: the same
     /// requirement `seal_partition_date` apply enforces.
     pub(crate) fn validate_seal_column(&self, col: &str) -> Result<()> {
