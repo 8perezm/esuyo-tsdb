@@ -125,3 +125,29 @@ Open questions:
 - Should a q-style front end be added later for existing kdb+ users?
 - Is Linux-only acceptable for v1? (Resolved: yes — v1 is Linux-only.)
 - What is the project name?
+
+## Additions (13 Dec 2026)
+
+Requested by the owner after the first plan. Each is designed before it is built.
+
+### DELETE
+
+`DELETE FROM t [WHERE ...]` with PostgreSQL behaviour: atomic, reports the number of rows removed, replicated in manual and Raft modes, and crash-safe. Live `INSERT`s keep flowing while it runs.
+
+### Numeric types
+
+Match the types and storage sizes of [PostgreSQL Table 8.2](https://www.postgresql.org/docs/current/datatype-numeric.html).
+
+| Type | Storage | Range | Today |
+| --- | --- | --- | --- |
+| `smallint` | 2 bytes | -32768 to +32767 | missing |
+| `integer` | 4 bytes | -2147483648 to +2147483647 | missing |
+| `bigint` | 8 bytes | -9223372036854775808 to +9223372036854775807 | `LONG` |
+| `decimal` / `numeric` | variable | up to 131072 digits before the decimal point, 16383 after | missing |
+| `real` | 4 bytes | 6 decimal digits precision | missing |
+| `double precision` | 8 bytes | 15 decimal digits precision | `DOUBLE` |
+| `smallserial` | 2 bytes | 1 to 32767 | missing |
+| `serial` | 4 bytes | 1 to 2147483647 | missing |
+| `bigserial` | 8 bytes | 1 to 9223372036854775807 | missing |
+
+NULL is currently a reserved value inside the column (as in kdb+), so the lowest value of each signed integer type cannot be stored unless that changes.
