@@ -32,6 +32,7 @@ use crate::types::{
     TIMESTAMP_NULL,
 };
 
+use super::cancel::{check_token, CancelToken};
 use super::catalog::{PartitionSource, SymSnapshot, TableHandle};
 use super::expr::{
     bool_col, compare_values, eval_expr, eval_group_expr, eval_tri, f64_col, i64_col, sub_slice,
@@ -58,6 +59,62 @@ const CHUNK_ROWS: usize = 262_144;
 fn exec_profile_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("ESUYO_EXEC_PROFILE").is_some())
+}
+
+/// Stable sort with cooperative cancellation.
+///
+/// With no token this is exactly `slice.sort_by(cmp)` (the default
+/// library path pays nothing). With a token it runs a bottom-up
+/// merge sort, checking the token every chunk of merged output
+/// (`CHUNK_ROWS`-bounded counters, never per comparison), so a
+/// cancel requested mid-sort frees the thread within one chunk
+/// instead of after an uninterruptible O(n log n) library sort.
+/// Stability matches `sort_by`, so results are identical either way.
+fn merge_sort_cancellable<T: Copy>(
+    slice: &mut [T],
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let Some(token) = cancel else {
+        slice.sort_by(|a, b| cmp(a, b));
+        return Ok(());
+    };
+    token.check()?;
+    let n = slice.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let mut src: Vec<T> = slice.to_vec();
+    let mut dst: Vec<T> = src.clone();
+    let mut width = 1usize;
+    while width < n {
+        let mut lo = 0usize;
+        while lo < n {
+            let mid = (lo + width).min(n);
+            let hi = (lo + 2 * width).min(n);
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if k & (CHUNK_ROWS - 1) == 0 {
+                    token.check()?;
+                }
+                if j >= hi || (i < mid && cmp(&src[i], &src[j]) != std::cmp::Ordering::Greater) {
+                    dst[k] = src[i];
+                    i += 1;
+                } else {
+                    dst[k] = src[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        width *= 2;
+    }
+    slice.copy_from_slice(&src);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +355,11 @@ pub fn execute_plan<'a>(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<QueryResult> {
+    // Cancellation point for CREATE/DROP/SEAL/INSERT: checked before
+    // any logging or apply below, so a cancelled write applies
+    // nothing. Once a write is logged/proposed (see
+    // `append_partitioned`) it is past the point of cancellation.
+    stats.check_cancel()?;
     // Replication: replica/fenced nodes reject writes outright (25006 at
     // the PG layer); leader/standalone-with-WAL nodes log before apply.
     if let Some(state) = engine.replication() {
@@ -1145,11 +1207,26 @@ pub(crate) fn resolve_target_indexes(
 /// sealed-partition refusal, then (in replication order) Raft
 /// pipelined propose, manual WAL batch log+apply+ack, or a direct
 /// standalone append. Returns rows appended.
+///
+/// Cancellation / point of no return: `cancel` is honoured only
+/// *before* anything is logged, proposed or appended — at entry,
+/// while waiting for the manual-replication write lock, and again
+/// just before the WAL batch is logged / the Raft pipeline is
+/// submitted. The moment a write is WAL-logged, Raft-proposed or
+/// the first standalone partition is appended, the statement is
+/// past the point of cancellation: the append runs to completion
+/// (success, or the replication layer's outcome-unknown error) so
+/// a cancel can never leave a partially applied or partially
+/// logged statement. Callers therefore check the token while
+/// *building* the rows (all in memory, no side effects) and rely
+/// on the entry check here as the last pre-append gate.
 pub(crate) fn append_partitioned(
     engine: &crate::Engine,
     handle: &TableHandle,
     partitions: Vec<(Date, Vec<ColumnData>)>,
+    cancel: Option<&CancelToken>,
 ) -> Result<u64> {
+    check_token(cancel)?;
     if partitions.is_empty() {
         return Ok(0);
     }
@@ -1189,16 +1266,29 @@ pub(crate) fn append_partitioned(
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
+            // Pre-proposal gate (again inside `raft_append_partitioned`):
+            // after `pipeline_submit` the write is committed to the
+            // Raft log and no longer cancellable.
+            check_token(cancel)?;
             return raft_append_partitioned(engine, &rt, &state, handle, partitions)
                 .map(|_| total_rows);
         }
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
-        let _lock = engine
-            .repl_write_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        // Cancellable lock wait: still before the log point, so a
+        // cancel here applies nothing.
+        let _lock = loop {
+            match engine.repl_write_lock().try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    check_token(cancel)?;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+        check_token(cancel)?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             let start_row = handle.row_count_for_date(*date)? as u64;
@@ -1216,6 +1306,9 @@ pub(crate) fn append_partitioned(
         return Ok(total_rows);
     }
 
+    // Past the point of no return: the standalone append runs to
+    // completion across all partitions (no cancellation checks in
+    // this loop), so a statement is never partially applied.
     let mem_symbols = engine.mem_symbols();
     for (date, columns) in partitions {
         handle.append_columns_data(date, columns, mem_symbols.as_deref())?;
@@ -1305,7 +1398,7 @@ fn execute_insert<'a>(
     insert: &'a InsertPlan,
     dict: &'a Arc<SymSnapshot>,
     now_ns: i64,
-    _stats: &mut ExecStats,
+    stats: &mut ExecStats,
 ) -> Result<QueryResult> {
     let handle = engine.lookup_table(&insert.table)?;
     let schema = handle.schema().to_vec();
@@ -1321,7 +1414,12 @@ fn execute_insert<'a>(
                 dict: dict.as_ref(),
                 now_ns,
             };
-            for row in rows {
+            // Building rows is side-effect free, so cancellation is
+            // honoured throughout; nothing is appended on cancel.
+            for (ri, row) in rows.iter().enumerate() {
+                if ri & (CHUNK_ROWS - 1) == 0 {
+                    stats.check_cancel()?;
+                }
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
                     let vector = eval_expr(expr, &chunk)?;
@@ -1334,10 +1432,18 @@ fn execute_insert<'a>(
         }
         InsertSource::Query(select) => {
             // Full SELECT first so INSERT INTO t SELECT ... FROM t reads
-            // a consistent snapshot.
-            let mut inner_stats = ExecStats::default();
+            // a consistent snapshot. The SELECT runs under the same
+            // token; the append below is the point of no return.
+            let mut inner_stats = ExecStats {
+                cancel_token: stats.cancel_token.clone(),
+                ..ExecStats::default()
+            };
             let rs = execute_query(engine, select, dict, now_ns, &mut inner_stats)?;
-            for row in rs.rows() {
+            stats.check_cancel()?;
+            for (ri, row) in rs.rows().iter().enumerate() {
+                if ri & (CHUNK_ROWS - 1) == 0 {
+                    stats.check_cancel()?;
+                }
                 let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
                 builder.push_row(&scalars)?;
             }
@@ -1346,7 +1452,7 @@ fn execute_insert<'a>(
 
     let total = builder.total_rows();
     let partitions = builder.take_partitions();
-    append_partitioned(engine, &handle, partitions)?;
+    append_partitioned(engine, &handle, partitions, stats.cancel_token())?;
     Ok(QueryResult::Command {
         tag: "INSERT".to_string(),
         rows_affected: total,
@@ -2233,6 +2339,7 @@ pub(crate) fn try_fast_insert(
     sql: &str,
     params: &[Value],
     hints: &[Option<u32>],
+    cancel: Option<&CancelToken>,
 ) -> Option<Result<u64>> {
     let parsed = parse_fast_insert(sql)?;
     if params.len() != parsed.param_count {
@@ -2242,12 +2349,16 @@ pub(crate) fn try_fast_insert(
         return Some(Err(e));
     }
     Some((|| {
+        check_token(cancel)?;
         let (handle, mut builder) = fast_builder(engine, &parsed)?;
-        for row in &parsed.rows {
+        for (ri, row) in parsed.rows.iter().enumerate() {
+            if ri & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             push_fast_row(&mut builder, row, params, hints)?;
         }
         let total = builder.total_rows();
-        append_partitioned(engine, &handle, builder.take_partitions())?;
+        append_partitioned(engine, &handle, builder.take_partitions(), cancel)?;
         Ok(total)
     })())
 }
@@ -2271,6 +2382,7 @@ pub(crate) fn try_execute_insert_many(
     sql: &str,
     param_sets: &[Vec<Value>],
     hints: &[Option<u32>],
+    cancel: Option<&CancelToken>,
 ) -> Option<std::result::Result<InsertManyOutcome, InsertManyFailure>> {
     let parsed = parse_fast_insert(sql)?;
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
@@ -2297,6 +2409,35 @@ pub(crate) fn try_execute_insert_many(
         };
         let mut per_execute_rows: Vec<u64> = Vec::with_capacity(param_sets.len());
         for (s, params) in param_sets.iter().enumerate() {
+            // Cancellation gate between executes (every 32 sets):
+            // sets built so far live only in the in-memory
+            // accumulator. On cancel the already-built prefix is
+            // appended exactly as on a build error below (each
+            // pipelined execute is its own autocommit statement),
+            // then the cancel is reported for execute `s`; if the
+            // prefix append itself fails, nothing is reported
+            // committed. The coalesced single append at the end is
+            // the point of no return for the whole batch.
+            if s & 31 == 0 {
+                if let Err(e) = check_token(cancel) {
+                    if !accumulator.is_empty() {
+                        if let Err(aerr) =
+                            append_partitioned(engine, &handle, accumulator.take_partitions(), None)
+                        {
+                            return Err(InsertManyFailure {
+                                error: aerr,
+                                committed_executes: 0,
+                                per_execute_rows: Vec::new(),
+                            });
+                        }
+                    }
+                    return Err(InsertManyFailure {
+                        error: e,
+                        committed_executes: s,
+                        per_execute_rows,
+                    });
+                }
+            }
             // Build straight into the accumulator (one builder per
             // batch, not per execute — schema clone + target
             // resolution + merge copies dominated at 20k sets).
@@ -2313,8 +2454,10 @@ pub(crate) fn try_execute_insert_many(
             if let Some(e) = build_err {
                 accumulator.rollback(cp);
                 if !accumulator.is_empty() {
+                    // Prefix commit for executes `< s` (already
+                    // accepted): past the cancellation point.
                     if let Err(aerr) =
-                        append_partitioned(engine, &handle, accumulator.take_partitions())
+                        append_partitioned(engine, &handle, accumulator.take_partitions(), None)
                     {
                         return Err(InsertManyFailure {
                             error: aerr,
@@ -2333,7 +2476,9 @@ pub(crate) fn try_execute_insert_many(
         }
         let _ = &handle;
         let total_handle = handle.clone();
-        if let Err(e) = append_partitioned(engine, &total_handle, accumulator.take_partitions()) {
+        if let Err(e) =
+            append_partitioned(engine, &total_handle, accumulator.take_partitions(), cancel)
+        {
             return Err(InsertManyFailure {
                 error: e,
                 committed_executes: 0,
@@ -3328,9 +3473,14 @@ fn compare_key(a: &Value, b: &Value, item: &OrderItem, dict: &SymSnapshot) -> st
     }
 }
 
-fn sort_entries(entries: &mut [Entry], order_by: &[OrderItem], dict: &SymSnapshot) {
+fn sort_entries(
+    entries: &mut Vec<Entry>,
+    order_by: &[OrderItem],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     if order_by.is_empty() || entries.len() < 2 {
-        return;
+        return check_token(cancel);
     }
     // Already-ordered skip (Phase 7c Q11): clustered slices and
     // window outputs arrive ts-ordered; a stable sort would keep
@@ -3345,21 +3495,48 @@ fn sort_entries(entries: &mut [Entry], order_by: &[OrderItem], dict: &SymSnapsho
         }
         std::cmp::Ordering::Equal
     };
+    if let Some(token) = cancel {
+        token.check()?;
+        let mut already = true;
+        for (wi, w) in entries.windows(2).enumerate() {
+            if wi & (CHUNK_ROWS - 1) == 0 {
+                token.check()?;
+            }
+            if cmp_pair(&w[0], &w[1]) == std::cmp::Ordering::Greater {
+                already = false;
+                break;
+            }
+        }
+        if already {
+            return Ok(());
+        }
+        // Cancellable path: merge-sort row indexes (checking per
+        // chunk of merges), then reorder the entries by permutation.
+        let mut perm: Vec<u32> = (0..entries.len() as u32).collect();
+        merge_sort_cancellable(
+            &mut perm,
+            |&a, &b| cmp_pair(&entries[a as usize], &entries[b as usize]),
+            cancel,
+        )?;
+        let mut taken: Vec<Option<Entry>> = std::mem::take(entries).into_iter().map(Some).collect();
+        let mut reordered: Vec<Entry> = Vec::with_capacity(taken.len());
+        for &i in &perm {
+            match taken.get_mut(i as usize).and_then(Option::take) {
+                Some(entry) => reordered.push(entry),
+                None => return Err(internal_err("sort permutation lost an entry")),
+            }
+        }
+        *entries = reordered;
+        return Ok(());
+    }
     if entries
         .windows(2)
         .all(|w| cmp_pair(&w[0], &w[1]) != std::cmp::Ordering::Greater)
     {
-        return;
+        return Ok(());
     }
-    entries.sort_by(|a, b| {
-        for (idx, item) in order_by.iter().enumerate() {
-            let ord = compare_key(&a.keys[idx], &b.keys[idx], item, dict);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
+    entries.sort_by(|a, b| cmp_pair(a, b));
+    Ok(())
 }
 
 fn apply_distinct(entries: Vec<Entry>) -> Vec<Entry> {
@@ -6439,8 +6616,7 @@ fn symbol_ids_to_text(s: &[u32], dict: &SymSnapshot) -> Vec<Option<String>> {
         return seq(s, dict);
     }
     let chunk_len = (s.len() / 8).max(1);
-    let parts: Vec<Vec<Option<String>>> =
-        s.par_chunks(chunk_len).map(|c| seq(c, dict)).collect();
+    let parts: Vec<Vec<Option<String>>> = s.par_chunks(chunk_len).map(|c| seq(c, dict)).collect();
     let mut out = Vec::with_capacity(s.len());
     for part in parts {
         out.extend(part);
@@ -6745,7 +6921,9 @@ fn finalize_direct_chunks(
     plan: &SelectPlan,
     chunks: Vec<DirectChunk>,
     dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
 ) -> Result<ResultSet> {
+    check_token(cancel)?;
     let types = plan.output_types();
     let total: usize = chunks.iter().map(|c| c.kept).sum();
     if plan.order_by.is_empty() {
@@ -6791,9 +6969,22 @@ fn finalize_direct_chunks(
         std::cmp::Ordering::Equal
     };
     let mut perm: Vec<u32> = (0..total as u32).collect();
-    let already = perm
-        .windows(2)
-        .all(|w| cmp_rows(w[0] as usize, w[1] as usize) != std::cmp::Ordering::Greater);
+    let already = if let Some(token) = cancel {
+        let mut already = true;
+        for (wi, w) in perm.windows(2).enumerate() {
+            if wi & (CHUNK_ROWS - 1) == 0 {
+                token.check()?;
+            }
+            if cmp_rows(w[0] as usize, w[1] as usize) == std::cmp::Ordering::Greater {
+                already = false;
+                break;
+            }
+        }
+        already
+    } else {
+        perm.windows(2)
+            .all(|w| cmp_rows(w[0] as usize, w[1] as usize) != std::cmp::Ordering::Greater)
+    };
     if already {
         // Identity permutation (the common clustered/window case):
         // slice the concatenated columns directly instead of
@@ -6807,7 +6998,7 @@ fn finalize_direct_chunks(
             columns: cols,
         });
     }
-    perm.sort_by(|&a, &b| cmp_rows(a as usize, b as usize));
+    merge_sort_cancellable(&mut perm, |&a, &b| cmp_rows(a as usize, b as usize), cancel)?;
     if plan.offset > 0 {
         let drop_n = plan.offset.min(perm.len());
         perm.drain(0..drop_n);
@@ -7142,6 +7333,7 @@ fn run_select<'a>(
     }
     let mut tasks: Vec<Task<'_>> = Vec::new();
     for (source_idx, source) in sources.iter().enumerate() {
+        stats.check_cancel()?;
         let rows = source.row_count();
         let effective: usize;
         match sels.and_then(|s| s.get(source_idx)) {
@@ -7212,7 +7404,12 @@ fn run_select<'a>(
     // queries; DISTINCT keeps the Entry path (dedup needs rows).
     let direct_rows = !plan.is_aggregate && !plan.distinct;
 
+    let cancel_token = stats.cancel_token.clone();
     let run_task = |task: &Task<'_>| -> Result<TaskOutput> {
+        // Per-chunk gate: tasks not yet started bail out immediately
+        // on cancel; a running task finishes at most its current
+        // CHUNK_ROWS chunk.
+        check_token(cancel_token.as_deref())?;
         let source = &sources[task.source];
         match &task.kind {
             TaskKind::Range(range) => {
@@ -7282,7 +7479,7 @@ fn run_select<'a>(
         }
     }
 
-    finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns)
+    finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns, stats.cancel_token())
 }
 
 fn finalize_task_outputs(
@@ -7291,7 +7488,9 @@ fn finalize_task_outputs(
     mode: AggMode,
     dict_ref: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<ResultSet> {
+    check_token(cancel)?;
     // ---- finalize -------------------------------------------------------------
     if plan.is_aggregate {
         // Merge per-chunk partials into (key_values, agg_values) groups
@@ -7303,6 +7502,7 @@ fn finalize_task_outputs(
                 let mut tgroups: Vec<TypedGroup> = Vec::new();
                 let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
                 for output in outputs {
+                    check_token(cancel)?;
                     let chunk_result = match output {
                         TaskOutput::Typed(chunk_result) => chunk_result,
                         _ => {
@@ -7343,6 +7543,7 @@ fn finalize_task_outputs(
                 let mut order: Vec<GroupKey> = Vec::new();
                 let mut groups: HashMap<GroupKey, AggGroup> = HashMap::new();
                 for output in outputs {
+                    check_token(cancel)?;
                     let mut chunk_result = match output {
                         TaskOutput::Agg(chunk_result) => chunk_result,
                         _ => {
@@ -7407,7 +7608,10 @@ fn finalize_task_outputs(
         }
 
         let mut entries: Vec<Entry> = Vec::with_capacity(merged.len());
-        for (key_values, agg_values) in &merged {
+        for (gi, (key_values, agg_values)) in merged.iter().enumerate() {
+            if gi & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             if let Some(having) = &plan.having {
                 let verdict = eval_group_expr(
                     having,
@@ -7449,11 +7653,11 @@ fn finalize_task_outputs(
             // DISTINCT over grouped output: dedupe projected rows.
             let deduped = apply_distinct(entries);
             let mut entries = deduped;
-            sort_entries(&mut entries, &plan.order_by, dict_ref);
+            sort_entries(&mut entries, &plan.order_by, dict_ref, cancel)?;
             let entries = apply_offset_limit(entries, plan.offset, plan.limit);
             return entries_to_result_set(plan, entries);
         }
-        sort_entries(&mut entries, &plan.order_by, dict_ref);
+        sort_entries(&mut entries, &plan.order_by, dict_ref, cancel)?;
         let entries = apply_offset_limit(entries, plan.offset, plan.limit);
         entries_to_result_set(plan, entries)
     } else {
@@ -7467,7 +7671,7 @@ fn finalize_task_outputs(
                     _ => unreachable!(),
                 }
             }
-            return finalize_direct_chunks(plan, chunks, dict_ref);
+            return finalize_direct_chunks(plan, chunks, dict_ref, cancel);
         }
         let total_rows: usize = outputs
             .iter()
@@ -7491,7 +7695,7 @@ fn finalize_task_outputs(
         if plan.distinct {
             entries = apply_distinct(entries);
         }
-        sort_entries(&mut entries, &plan.order_by, dict_ref);
+        sort_entries(&mut entries, &plan.order_by, dict_ref, cancel)?;
         let entries = apply_offset_limit(entries, plan.offset, plan.limit);
         entries_to_result_set(plan, entries)
     }
@@ -7556,6 +7760,7 @@ pub fn execute_query(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
+    stats.check_cancel()?;
     match plan {
         QueryPlan::Select(sel) => {
             let rewritten = rewrite_select_plan(engine, sel, dict, now_ns, stats)?;
@@ -7620,9 +7825,7 @@ fn relcol_to_result_column(
     n: usize,
 ) -> Option<ResultColumn> {
     Some(match (col, ty) {
-        (RelCol::Bool(v), SqlType::Bool) => {
-            ResultColumn::Bool(v.iter().take(n).copied().collect())
-        }
+        (RelCol::Bool(v), SqlType::Bool) => ResultColumn::Bool(v.iter().take(n).copied().collect()),
         (RelCol::Long(v), SqlType::Long) => ResultColumn::Long(
             v.iter()
                 .take(n)
@@ -7844,7 +8047,9 @@ fn run_plan_over_relation(
     rel: &Relation,
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<ResultSet> {
+    check_token(cancel)?;
     let dict_ref: &SymSnapshot = dict.as_ref();
     if let Some(rs) = try_plain_relation_result(plan, rel, dict_ref, now_ns)? {
         return Ok(rs);
@@ -7866,6 +8071,7 @@ fn run_plan_over_relation(
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
+            check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
                 Ok(match mode {
@@ -7886,7 +8092,7 @@ fn run_plan_over_relation(
             outputs.len()
         );
     }
-    finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns)
+    finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns, cancel)
 }
 
 /// Materialise the plan's base rows (source output or single table),
@@ -8128,7 +8334,9 @@ fn compute_window_columns(
     rel: &Relation,
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<RelCol>> {
+    check_token(cancel)?;
     // Typed fast path for covered shapes (single plain partition key,
     // single plain numeric order key, plain-column argument); anything
     // else falls back to the generic Value-based implementation.
@@ -8140,7 +8348,10 @@ fn compute_window_columns(
     let mut perm_cache = WindowPermCache::new();
     for (wi, def) in plan.windows.iter().enumerate() {
         let t0 = exec_profile_enabled().then(std::time::Instant::now);
-        let col = compute_window_column_fast(def, rel, &mut perm_cache);
+        let col = compute_window_column_fast(def, rel, &mut perm_cache, cancel);
+        // The fast path reports cancellation as a decline (`None`);
+        // surface it here instead of falling through to generic.
+        check_token(cancel)?;
         if let Some(t) = t0 {
             eprintln!(
                 "[exec-profile] window[{wi}] func={:?} fast={} ms={:.3}",
@@ -8160,7 +8371,7 @@ fn compute_window_columns(
     if all_fast {
         return Ok(fast);
     }
-    compute_window_columns_generic(plan, rel, dict, now_ns)
+    compute_window_columns_generic(plan, rel, dict, now_ns, cancel)
 }
 
 /// Typed scalar extracted from a window argument/key column.
@@ -8397,7 +8608,14 @@ fn compute_window_column_fast(
     def: &WindowDef,
     rel: &Relation,
     perm_cache: &mut WindowPermCache,
+    cancel: Option<&CancelToken>,
 ) -> Option<RelCol> {
+    // Cancellation inside this `Option`-returning fast path is
+    // reported as a decline (`None`); `compute_window_columns`
+    // checks the token immediately after each call and surfaces
+    // `Error::Cancelled` instead of falling back to generic.
+    let cancelled_at =
+        |i: usize| i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled());
     let n = rel.len;
     if n > u32::MAX as usize {
         return None;
@@ -8468,10 +8686,8 @@ fn compute_window_column_fast(
             _ => None,
         };
         let func_ok = matches!(def.func, WindowFunc::Lag | WindowFunc::Lead)
-            || (matches!(
-                def.func,
-                WindowFunc::Agg(AggFunc::Avg | AggFunc::Sum)
-            ) && matches!(&def.frame, Some(fr) if fr.rows));
+            || (matches!(def.func, WindowFunc::Agg(AggFunc::Avg | AggFunc::Sum))
+                && matches!(&def.frame, Some(fr) if fr.rows));
         if let (Some(vals), true) = (float_arg, func_ok) {
             // Segments: storage-order runs of equal partition key
             // (symbol ids non-decreasing, NULL group last — the same
@@ -8665,6 +8881,9 @@ fn compute_window_column_fast(
                     perm.resize(n, 0);
                     let mut cursor = offsets;
                     for (row, &id) in ids.iter().take(n).enumerate() {
+                        if cancelled_at(row) {
+                            return None;
+                        }
                         let slot = slot_of(id, slots);
                         perm[cursor[slot]] = row as u32;
                         cursor[slot] += 1;
@@ -8674,12 +8893,38 @@ fn compute_window_column_fast(
                     perm.extend(0..n as u32);
                     let mut keys: Vec<Option<u64>> = Vec::with_capacity(n);
                     for row in 0..n {
+                        if cancelled_at(row) {
+                            return None;
+                        }
                         keys.push(col.packed(row));
                     }
-                    perm.sort_unstable_by_key(|&row| {
-                        let k = keys[row as usize];
-                        (k.is_none(), k.unwrap_or(0), row)
-                    });
+                    if cancel.is_some() {
+                        // Cancellable merge sort replaces the
+                        // uninterruptible library sort; the row
+                        // tiebreaker keeps the total order identical.
+                        if merge_sort_cancellable(
+                            &mut perm,
+                            |&a, &b| {
+                                let ka = keys[a as usize];
+                                let kb = keys[b as usize];
+                                (ka.is_none(), ka.unwrap_or(0), a).cmp(&(
+                                    kb.is_none(),
+                                    kb.unwrap_or(0),
+                                    b,
+                                ))
+                            },
+                            cancel,
+                        )
+                        .is_err()
+                        {
+                            return None;
+                        }
+                    } else {
+                        perm.sort_unstable_by_key(|&row| {
+                            let k = keys[row as usize];
+                            (k.is_none(), k.unwrap_or(0), row)
+                        });
+                    }
                 }
             }
 
@@ -8694,6 +8939,9 @@ fn compute_window_column_fast(
                         if let Some(col) = &part_col {
                             let first = col.packed(perm[s] as usize);
                             while e < n && col.packed(perm[e] as usize) == first {
+                                if cancelled_at(e) {
+                                    return None;
+                                }
                                 e += 1;
                             }
                         } else {
@@ -8712,6 +8960,9 @@ fn compute_window_column_fast(
         };
 
     for (gs, ge) in segments {
+        if cancelled_at(gs) {
+            return None;
+        }
         let m = ge - gs;
         if m == 0 {
             continue;
@@ -8730,6 +8981,9 @@ fn compute_window_column_fast(
             };
             let mut already = true;
             for p in 1..m {
+                if cancelled_at(gs + p) {
+                    return None;
+                }
                 if oriented(perm[gs + p] as usize) < oriented(perm[gs + p - 1] as usize) {
                     already = false;
                     break;
@@ -8737,7 +8991,21 @@ fn compute_window_column_fast(
             }
             if !already {
                 let seg = perm.get_mut(gs..ge)?;
-                seg.sort_unstable_by_key(|&row| (oriented(row as usize), row));
+                if cancel.is_some() {
+                    // Cancellable merge sort (checked per chunk of
+                    // merges); row tiebreaker keeps order identical.
+                    if merge_sort_cancellable(
+                        seg,
+                        |&a, &b| (oriented(a as usize), a).cmp(&(oriented(b as usize), b)),
+                        cancel,
+                    )
+                    .is_err()
+                    {
+                        return None;
+                    }
+                } else {
+                    seg.sort_unstable_by_key(|&row| (oriented(row as usize), row));
+                }
             }
         }
         let sorted = &perm[gs..ge];
@@ -8766,6 +9034,9 @@ fn compute_window_column_fast(
             if let Some((ocol, _, _)) = &order {
                 let mut s = 0usize;
                 while s < m {
+                    if cancelled_at(gs + s) {
+                        return None;
+                    }
                     let first = ocol.packed(sorted[s] as usize);
                     let mut e = s + 1;
                     while e < m && ocol.packed(sorted[e] as usize) == first {
@@ -8834,6 +9105,9 @@ fn compute_window_column_fast(
         match &def.func {
             WindowFunc::RowNumber => {
                 for (pos, &row) in sorted.iter().enumerate() {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
                     win_set(&mut out, row as usize, WVal::I(pos as i64 + 1));
                 }
             }
@@ -8841,6 +9115,9 @@ fn compute_window_column_fast(
                 let mut dense: i64 = 0;
                 let mut s = 0usize;
                 while s < m {
+                    if cancelled_at(s) {
+                        return None;
+                    }
                     dense += 1;
                     let v = if matches!(def.func, WindowFunc::Rank) {
                         WVal::I(s as i64 + 1)
@@ -8860,6 +9137,9 @@ fn compute_window_column_fast(
                     return None;
                 };
                 for (pos, &row) in sorted.iter().enumerate() {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
                     // i128: see the identity-path lag/lead note.
                     let target: i128 = if is_lag {
                         pos as i128 - def.offset as i128
@@ -8882,6 +9162,9 @@ fn compute_window_column_fast(
                 };
                 let first = matches!(def.func, WindowFunc::FirstValue);
                 for (pos, &row) in sorted.iter().enumerate() {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
                     let v = match frame_range(pos) {
                         Some((l, r)) => arg.scalar(sorted[if first { l } else { r }] as usize),
                         None => WVal::Null,
@@ -8893,6 +9176,9 @@ fn compute_window_column_fast(
                 AggFunc::Count => {
                     if def.star {
                         for (pos, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
                             let len = match frame_range(pos) {
                                 Some((l, r)) => r - l + 1,
                                 None => 0,
@@ -8905,9 +9191,15 @@ fn compute_window_column_fast(
                         };
                         let mut pref = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
+                            }
                             pref[i + 1] = pref[i] + if arg.is_null(row as usize) { 0 } else { 1 };
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
                             let c = match frame_range(pos) {
                                 Some((l, r)) => pref[r + 1] - pref[l],
                                 None => 0,
@@ -8923,11 +9215,17 @@ fn compute_window_column_fast(
                     let mut pref = vec![0f64; m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
+                        if cancelled_at(i) {
+                            return None;
+                        }
                         let (v, c) = arg.num_f64(row as usize);
                         pref[i + 1] = pref[i] + v;
                         cnt[i + 1] = cnt[i] + c;
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if cancelled_at(pos) {
+                            return None;
+                        }
                         let v = match frame_range(pos) {
                             Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                 WVal::F(pref[r + 1] - pref[l])
@@ -8944,11 +9242,17 @@ fn compute_window_column_fast(
                     let mut pref = vec![0i128; m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
+                        if cancelled_at(i) {
+                            return None;
+                        }
                         let (v, c) = arg.num_i128(row as usize);
                         pref[i + 1] = pref[i] + v;
                         cnt[i + 1] = cnt[i] + c;
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if cancelled_at(pos) {
+                            return None;
+                        }
                         let v = match frame_range(pos) {
                             Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                 let s = pref[r + 1] - pref[l];
@@ -8970,11 +9274,17 @@ fn compute_window_column_fast(
                     let mut pref = vec![0f64; m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
+                        if cancelled_at(i) {
+                            return None;
+                        }
                         let (v, c) = arg.num_f64(row as usize);
                         pref[i + 1] = pref[i] + v;
                         cnt[i + 1] = cnt[i] + c;
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if cancelled_at(pos) {
+                            return None;
+                        }
                         let v = match frame_range(pos) {
                             Some((l, r)) => {
                                 let c = cnt[r + 1] - cnt[l];
@@ -9008,6 +9318,9 @@ fn compute_window_column_fast(
                         std::collections::VecDeque::new();
                     let mut inserted: i64 = 0;
                     for pos in 0..m {
+                        if cancelled_at(pos) {
+                            return None;
+                        }
                         let (_, raw_r) = frame_raw(pos);
                         let raw_r = raw_r.min(m as i64 - 1);
                         if raw_r >= inserted {
@@ -9061,26 +9374,28 @@ fn compute_window_columns_generic(
     rel: &Relation,
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<RelCol>> {
+    check_token(cancel)?;
     let n = rel.len;
     let mut out_cols: Vec<RelCol> = Vec::with_capacity(plan.windows.len());
     for def in &plan.windows {
         let partition_vals: Vec<Vec<Value>> = def
             .partition_by
             .iter()
-            .map(|e| eval_over_relation(rel, e, dict, now_ns))
+            .map(|e| eval_over_relation(rel, e, dict, now_ns, cancel))
             .collect::<Result<Vec<_>>>()?;
         let order_vals: Vec<Vec<Value>> = def
             .order_by
             .iter()
-            .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns))
+            .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
             .collect::<Result<Vec<_>>>()?;
         let arg_vals: Vec<Value> = match &def.arg {
-            Some(a) => eval_over_relation(rel, a, dict, now_ns)?,
+            Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
             None => vec![Value::Null; n],
         };
         let default_vals: Option<Vec<Value>> = match &def.default {
-            Some(d) => Some(eval_over_relation(rel, d, dict, now_ns)?),
+            Some(d) => Some(eval_over_relation(rel, d, dict, now_ns, cancel)?),
             None => None,
         };
         let mut result: Vec<Value> = vec![Value::Null; n];
@@ -9089,6 +9404,9 @@ fn compute_window_columns_generic(
         let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
         let mut groups: HashMap<Vec<KeyVal>, Vec<usize>> = HashMap::new();
         for i in 0..n {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             let key: Vec<KeyVal> = partition_vals.iter().map(|v| KeyVal::of(&v[i])).collect();
             match groups.get_mut(&key) {
                 Some(g) => g.push(i),
@@ -9100,6 +9418,7 @@ fn compute_window_columns_generic(
         }
 
         for key in &group_order {
+            check_token(cancel)?;
             let mut sorted: Vec<usize> = groups.get(key).cloned().unwrap_or_default();
             if !def.order_by.is_empty() {
                 let ord_items: Vec<OrderItem> = def
@@ -9111,15 +9430,35 @@ fn compute_window_columns_generic(
                         nulls_first: i.nulls_first,
                     })
                     .collect();
-                sorted.sort_by(|&a, &b| {
-                    for (oi, item) in ord_items.iter().enumerate() {
-                        let ord = compare_key(&order_vals[oi][a], &order_vals[oi][b], item, dict);
-                        if ord != std::cmp::Ordering::Equal {
-                            return ord;
+                if cancel.is_some() {
+                    // Cancellable stable merge sort (checked per
+                    // chunk of merges) instead of the stock sort.
+                    merge_sort_cancellable(
+                        &mut sorted,
+                        |&a, &b| {
+                            for (oi, item) in ord_items.iter().enumerate() {
+                                let ord =
+                                    compare_key(&order_vals[oi][a], &order_vals[oi][b], item, dict);
+                                if ord != std::cmp::Ordering::Equal {
+                                    return ord;
+                                }
+                            }
+                            std::cmp::Ordering::Equal
+                        },
+                        cancel,
+                    )?;
+                } else {
+                    sorted.sort_by(|&a, &b| {
+                        for (oi, item) in ord_items.iter().enumerate() {
+                            let ord =
+                                compare_key(&order_vals[oi][a], &order_vals[oi][b], item, dict);
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
                         }
-                    }
-                    std::cmp::Ordering::Equal
-                });
+                        std::cmp::Ordering::Equal
+                    });
+                }
             }
             let m = sorted.len();
             if m == 0 {
@@ -9131,6 +9470,9 @@ fn compute_window_columns_generic(
             {
                 let mut s = 0usize;
                 while s < m {
+                    if s & (CHUNK_ROWS - 1) == 0 {
+                        check_token(cancel)?;
+                    }
                     let mut e = s + 1;
                     while e < m
                         && order_vals.iter().enumerate().all(|(oi, _)| {
@@ -9209,6 +9551,9 @@ fn compute_window_columns_generic(
             match &def.func {
                 WindowFunc::RowNumber => {
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
                         result[row] = Value::Long(pos as i64 + 1);
                     }
                 }
@@ -9216,6 +9561,9 @@ fn compute_window_columns_generic(
                     let mut dense: i64 = 0;
                     let mut s = 0usize;
                     while s < m {
+                        if s & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
                         dense += 1;
                         let v = if matches!(def.func, WindowFunc::Rank) {
                             Value::Long(s as i64 + 1)
@@ -9232,6 +9580,9 @@ fn compute_window_columns_generic(
                 WindowFunc::Lag | WindowFunc::Lead => {
                     let is_lag = matches!(def.func, WindowFunc::Lag);
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
                         // i128: see the identity-path lag/lead note.
                         let target: i128 = if is_lag {
                             pos as i128 - def.offset as i128
@@ -9249,6 +9600,9 @@ fn compute_window_columns_generic(
                 }
                 WindowFunc::FirstValue => {
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
                         result[row] = match frame_range(pos) {
                             Some((l, _)) => arg_vals[sorted[l]].clone(),
                             None => Value::Null,
@@ -9257,6 +9611,9 @@ fn compute_window_columns_generic(
                 }
                 WindowFunc::LastValue => {
                     for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
                         result[row] = match frame_range(pos) {
                             Some((_, r)) => arg_vals[sorted[r]].clone(),
                             None => Value::Null,
@@ -9267,6 +9624,9 @@ fn compute_window_columns_generic(
                     AggFunc::Count => {
                         if def.star {
                             for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
                                 let len = match frame_range(pos) {
                                     Some((l, r)) => r - l + 1,
                                     None => 0,
@@ -9276,9 +9636,15 @@ fn compute_window_columns_generic(
                         } else {
                             let mut pref = vec![0u64; m + 1];
                             for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
                                 pref[i + 1] = pref[i] + if arg_vals[row].is_null() { 0 } else { 1 };
                             }
                             for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
                                 let c = match frame_range(pos) {
                                     Some((l, r)) => pref[r + 1] - pref[l],
                                     None => 0,
@@ -9291,6 +9657,9 @@ fn compute_window_columns_generic(
                         let mut pref = vec![0f64; m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
+                            if i & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             let (v, c) = match &arg_vals[row] {
                                 Value::Float(f) => (*f, 1u64),
                                 Value::Long(x) => (*x as f64, 1u64),
@@ -9300,6 +9669,9 @@ fn compute_window_columns_generic(
                             cnt[i + 1] = cnt[i] + c;
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             result[row] = match frame_range(pos) {
                                 Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                     Value::Float(pref[r + 1] - pref[l])
@@ -9312,6 +9684,9 @@ fn compute_window_columns_generic(
                         let mut pref = vec![0i128; m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
+                            if i & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             let (v, c) = match &arg_vals[row] {
                                 Value::Long(x) => (i128::from(*x), 1u64),
                                 Value::Float(f) => (*f as i128, 1u64),
@@ -9321,6 +9696,9 @@ fn compute_window_columns_generic(
                             cnt[i + 1] = cnt[i] + c;
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             result[row] = match frame_range(pos) {
                                 Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                     let s = pref[r + 1] - pref[l];
@@ -9338,6 +9716,9 @@ fn compute_window_columns_generic(
                         let mut pref = vec![0f64; m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
+                            if i & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             let (v, c) = match &arg_vals[row] {
                                 Value::Float(f) => (*f, 1u64),
                                 Value::Long(x) => (*x as f64, 1u64),
@@ -9347,6 +9728,9 @@ fn compute_window_columns_generic(
                             cnt[i + 1] = cnt[i] + c;
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             result[row] = match frame_range(pos) {
                                 Some((l, r)) => {
                                     let c = cnt[r + 1] - cnt[l];
@@ -9366,6 +9750,9 @@ fn compute_window_columns_generic(
                             std::collections::VecDeque::new();
                         let mut inserted: i64 = 0;
                         for pos in 0..m {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
                             let (_, raw_r) = frame_raw(pos);
                             let raw_r = raw_r.min(m as i64 - 1);
                             if raw_r >= inserted {
@@ -9436,7 +9823,7 @@ fn execute_with_windows(
     let mat_ms = t_mat.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let base_width = rel.cols.len();
     let t_win = prof.then(std::time::Instant::now);
-    let win_cols = compute_window_columns(plan, &rel, dict_ref, now_ns)?;
+    let win_cols = compute_window_columns(plan, &rel, dict_ref, now_ns, stats.cancel_token())?;
     let win_ms = t_win.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     rel.cols.extend(win_cols);
     let mut out = plan.clone();
@@ -9476,7 +9863,7 @@ fn execute_with_windows(
     }
     out.windows = Vec::new();
     let t_fin = prof.then(std::time::Instant::now);
-    let rs = run_plan_over_relation(&out, &rel, dict, now_ns)?;
+    let rs = run_plan_over_relation(&out, &rel, dict, now_ns, stats.cancel_token())?;
     if prof {
         eprintln!(
             "[exec-profile] windows rows={} mat_ms={mat_ms:.3} win_ms={win_ms:.3} fin_ms={:.3}",
@@ -9704,6 +10091,7 @@ fn sample_synthetic_parts(
 /// FILL), FILL expansion, default bucket/key ordering, projection and
 /// ORDER BY/LIMIT evaluation. `rows` are synthetic
 /// `[bucket, keys..., aggregates...]` rows.
+#[allow(clippy::too_many_arguments)]
 fn finish_sample_by(
     plan: &SelectPlan,
     sample: &SamplePlan,
@@ -9712,10 +10100,15 @@ fn finish_sample_by(
     rows: Vec<Vec<Value>>,
     dict_ref: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<ResultSet> {
+    check_token(cancel)?;
     let nkey = group_by.len();
     let mut observed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (ri, row) in rows.into_iter().enumerate() {
+        if ri & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
         if let Some(having) = &out_plan.having {
             // Borrow segments instead of cloning both per row.
             let klen = nkey.min(row.len());
@@ -9731,8 +10124,9 @@ fn finish_sample_by(
     let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref)?;
     let mut filled_rows = rows;
     if plan.order_by.is_empty() {
-        // SAMPLE BY default order: bucket, then group keys.
-        filled_rows.sort_by(|a, b| {
+        // SAMPLE BY default order: bucket, then group keys. With a
+        // token, cancellable merge sort over a row permutation.
+        let cmp_filled = |a: &Vec<Value>, b: &Vec<Value>| {
             for pos in 0..nkey {
                 let ord = compare_values(
                     a.get(pos).unwrap_or(&Value::Null),
@@ -9744,7 +10138,25 @@ fn finish_sample_by(
                 }
             }
             std::cmp::Ordering::Equal
-        });
+        };
+        if cancel.is_some() {
+            let mut perm: Vec<u32> = (0..filled_rows.len() as u32).collect();
+            merge_sort_cancellable(
+                &mut perm,
+                |&a, &b| cmp_filled(&filled_rows[a as usize], &filled_rows[b as usize]),
+                cancel,
+            )?;
+            let mut taken: Vec<Option<Vec<Value>>> = std::mem::take(&mut filled_rows)
+                .into_iter()
+                .map(Some)
+                .collect();
+            filled_rows = perm
+                .iter()
+                .map(|&i| taken[i as usize].take().unwrap_or_default())
+                .collect();
+        } else {
+            filled_rows.sort_by(|a, b| cmp_filled(a, b));
+        }
     }
     // Fast path (Phase 7c Q9all): when every projection / ORDER BY
     // item resolves directly to a group key or aggregate slot,
@@ -9777,7 +10189,10 @@ fn finish_sample_by(
         .map(|item| resolve_group_ref(&item.expr, group_by))
         .collect();
     let mut entries: Vec<Entry> = Vec::with_capacity(filled_rows.len());
-    for row in filled_rows {
+    for (ri, row) in filled_rows.into_iter().enumerate() {
+        if ri & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
         if let (Some(prefs), Some(orefs)) = (&proj_refs, &order_refs) {
             let mut row_iter = row.into_iter();
             let key_values: Vec<Value> = row_iter.by_ref().take(nkey).collect();
@@ -9825,7 +10240,8 @@ fn finish_sample_by(
     if out_plan.distinct {
         entries = apply_distinct(entries);
     }
-    sort_entries(&mut entries, &out_plan.order_by, dict_ref);
+    sort_entries(&mut entries, &out_plan.order_by, dict_ref, cancel)?;
+    check_token(cancel)?;
     let entries = apply_offset_limit(entries, out_plan.offset, out_plan.limit);
     entries_to_result_set(out_plan, entries)
 }
@@ -10393,9 +10809,11 @@ fn try_sample_by_parted(
 
     let interval = sample.interval_ns;
     let null_slot = |pi: &crate::attributes::PartedIndex| pi.num_symbols();
+    let cancel_token = stats.cancel_token.clone();
     let per_slice: Vec<Vec<Value>> = match work
         .par_iter()
         .map(|w| -> Result<Vec<Vec<Value>>> {
+            check_token(cancel_token.as_deref())?;
             let source = &sources[w.source];
             let pi = &parteds[w.source];
             let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
@@ -10447,6 +10865,7 @@ fn try_sample_by_parted(
             };
             let mut start = w.range.start;
             while start < w.range.end {
+                check_token(cancel_token.as_deref())?;
                 let end = (start + CHUNK_ROWS).min(w.range.end);
                 let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
                 // No-WHERE slices skip mask allocation entirely.
@@ -10532,7 +10951,14 @@ fn try_sample_by_parted(
     }
     let (_, _, group_by, out_plan) = sample_synthetic_parts(plan, sample, plan.columns.len());
     Some(finish_sample_by(
-        plan, sample, &group_by, &out_plan, rows_out, dict_ref, now_ns,
+        plan,
+        sample,
+        &group_by,
+        &out_plan,
+        rows_out,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
     ))
 }
 
@@ -10607,6 +11033,7 @@ fn try_sample_by_streaming(
             Vec::new(),
             dict_ref,
             now_ns,
+            stats.cancel_token(),
         ));
     }
     let scanned_dates: Vec<Date> = all_dates
@@ -10720,6 +11147,9 @@ fn try_sample_by_streaming(
     }
 
     for source in &sources {
+        if let Err(e) = stats.check_cancel() {
+            return Some(Err(e));
+        }
         let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
             Ok(ColumnSlice::Timestamp(v)) => v,
             _ => {
@@ -10754,6 +11184,9 @@ fn try_sample_by_streaming(
         };
         let mut start = range.start;
         while start < range.end {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
             let end = (start + CHUNK_ROWS).min(range.end);
             let chunk = match make_chunk(plan, source, start..end, dict_ref, now_ns) {
                 Ok(c) => c,
@@ -10890,7 +11323,14 @@ fn try_sample_by_streaming(
 
     let (_, _, group_by, out_plan) = sample_synthetic_parts(plan, sample, plan.columns.len());
     Some(finish_sample_by(
-        plan, sample, &group_by, &out_plan, rows_out, dict_ref, now_ns,
+        plan,
+        sample,
+        &group_by,
+        &out_plan,
+        rows_out,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
     ))
 }
 
@@ -10933,6 +11373,9 @@ fn execute_sample_by(
     let mut anchors: HashMap<Vec<KeyVal>, i64> = HashMap::new();
     if sample.align_first {
         for (i, ts_opt) in ts_vals.iter().copied().enumerate() {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
             if let Some(ts) = ts_opt {
                 let key: Vec<KeyVal> = sample
                     .key_cols
@@ -10951,6 +11394,9 @@ fn execute_sample_by(
     }
     let mut buckets: Vec<i64> = Vec::with_capacity(rel.len);
     for (i, ts_opt) in ts_vals.iter().copied().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
         match ts_opt {
             None => buckets.push(i64::MIN),
             Some(ts) => {
@@ -11004,7 +11450,7 @@ fn execute_sample_by(
     synthetic.offset = 0;
     synthetic.is_aggregate = true;
 
-    let rs = run_plan_over_relation(&synthetic, &rel, dict, now_ns)?;
+    let rs = run_plan_over_relation(&synthetic, &rel, dict, now_ns, stats.cancel_token())?;
     finish_sample_by(
         plan,
         &sample,
@@ -11013,6 +11459,7 @@ fn execute_sample_by(
         rs.rows(),
         dict_ref,
         now_ns,
+        stats.cancel_token(),
     )
 }
 
@@ -11042,6 +11489,9 @@ fn execute_latest_on(
     };
     let mut best: HashMap<Vec<KeyVal>, (i64, usize)> = HashMap::new();
     for i in 0..rel.len {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
         let ts = match rel.cols.get(latest.ts_idx) {
             Some(RelCol::Timestamp(v)) => v.get(i).copied().unwrap_or(i64::MIN),
             Some(_) => value_to_ts(&cell(latest.ts_idx, i)).unwrap_or(i64::MIN),
@@ -11069,7 +11519,7 @@ fn execute_latest_on(
     let mut out = plan.clone();
     out.where_expr = None;
     out.latest_on = None;
-    run_plan_over_relation(&out, &sub, dict, now_ns)
+    run_plan_over_relation(&out, &sub, dict, now_ns, stats.cancel_token())
 }
 
 /// Winning `(ts, row)` per group key for `latest_on_candidates`.
@@ -11161,6 +11611,7 @@ fn latest_on_candidates(
     let mut examined: u64 = 0;
 
     for (sidx, (source, date)) in sources.iter().zip(src_dates.iter()).enumerate() {
+        stats.check_cancel()?;
         let rows = source.row_count();
         if rows == 0 {
             continue;
@@ -11197,6 +11648,7 @@ fn latest_on_candidates(
                 }
             });
             for slot in slots {
+                stats.check_cancel()?;
                 let full = match slot {
                     Some(id) => pi.slice(id),
                     None => pi.null_slice(),
@@ -11209,6 +11661,7 @@ fn latest_on_candidates(
                 let mut end = range.end;
                 let mut found_pos: Option<usize> = None;
                 while end > range.start && found_pos.is_none() {
+                    stats.check_cancel()?;
                     if plan.where_expr.is_none() {
                         examined += 1;
                         found_pos = Some(end - 1);
@@ -11286,6 +11739,7 @@ fn latest_on_candidates(
             }
         });
         for slot in slots {
+            stats.check_cancel()?;
             let positions: &[u32] = match slot {
                 Some(id) => gi.positions(id),
                 None => gi.null_positions(),
@@ -11309,6 +11763,9 @@ fn latest_on_candidates(
             let mut found_pos: Option<usize> = None;
             for &p in positions[lo_idx..hi_idx].iter().rev() {
                 examined += 1;
+                if examined & (CHUNK_ROWS as u64 - 1) == 0 {
+                    stats.check_cancel()?;
+                }
                 if plan.where_expr.is_none() {
                     found_pos = Some(p as usize);
                     break;
@@ -11488,7 +11945,13 @@ fn try_latest_on_fast(
             let mut out = plan.clone();
             out.where_expr = None;
             out.latest_on = None;
-            return Ok(Some(run_plan_over_relation(&out, &rel, dict, now_ns)?));
+            return Ok(Some(run_plan_over_relation(
+                &out,
+                &rel,
+                dict,
+                now_ns,
+                stats.cancel_token(),
+            )?));
         }
         stats.rows_scanned = saved_rows_scanned;
     }
@@ -11602,9 +12065,11 @@ fn try_latest_on_fast(
     let mut examined: u64 = 0;
     'scan: for sidx in (0..sources.len()).rev() {
         visited += 1;
+        stats.check_cancel()?;
         let rows = sources[sidx].row_count();
         let mut chunk_end = rows;
         while chunk_end > 0 {
+            stats.check_cancel()?;
             let chunk_start = chunk_end.saturating_sub(CHUNK_ROWS);
             let range = chunk_start..chunk_end;
             let chunk = make_chunk(plan, &sources[sidx], range.clone(), dict_ref, now_ns)?;
@@ -11660,7 +12125,13 @@ fn try_latest_on_fast(
     let mut out = plan.clone();
     out.where_expr = None;
     out.latest_on = None;
-    Ok(Some(run_plan_over_relation(&out, &rel, dict, now_ns)?))
+    Ok(Some(run_plan_over_relation(
+        &out,
+        &rel,
+        dict,
+        now_ns,
+        stats.cancel_token(),
+    )?))
 }
 
 /// Literal for a rewritten scalar-subquery value, cast when its runtime
@@ -12168,13 +12639,16 @@ fn filter_relation(
     preds: &[Expr],
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Relation> {
+    check_token(cancel)?;
     if preds.is_empty() {
         return Ok(rel.clone());
     }
     let mut keep: Vec<Option<usize>> = Vec::with_capacity(rel.len);
     let mut start = 0;
     while start < rel.len {
+        check_token(cancel)?;
         let end = (start + CHUNK_ROWS).min(rel.len);
         let chunk = relation_chunk(rel, start..end, dict, now_ns);
         let mut mask = vec![true; chunk.len];
@@ -12480,8 +12954,10 @@ fn materialize_table(
     let t_gather = prof.then(std::time::Instant::now);
 
     for (src_idx, source) in sources.iter().enumerate() {
+        stats.check_cancel()?;
         if let SourceSelection::Positions(positions) = &sels[src_idx] {
             for pos_chunk in positions.chunks(CHUNK_ROWS) {
+                stats.check_cancel()?;
                 let mut gathered: Vec<Option<GatheredCol>> =
                     (0..schema.len()).map(|_| None).collect();
                 for &idx in &open {
@@ -12554,6 +13030,7 @@ fn materialize_table(
             let rows = sel_range.end;
             let mut start = sel_range.start;
             while start < rows {
+                stats.check_cancel()?;
                 let end = (start + CHUNK_ROWS).min(rows);
                 let range = start..end;
                 // Chunk view over just the opened columns (for predicates).
@@ -12877,7 +13354,7 @@ fn execute_source(
         }
         SourcePlan::Derived { query, .. } | SourcePlan::CteRef { query, .. } => {
             let rel = materialize_query_relation(engine, query, dict, now_ns, stats)?;
-            filter_relation(&rel, preds, dict.as_ref(), now_ns)
+            filter_relation(&rel, preds, dict.as_ref(), now_ns, stats.cancel_token())
         }
         SourcePlan::Join {
             left,
@@ -12972,9 +13449,16 @@ fn execute_source(
                 &right_keep,
                 dict.as_ref(),
                 now_ns,
+                stats.cancel_token(),
             )?;
             stats.materialised_join_rows += joined.len as u64;
-            filter_relation(&joined, &post_preds, dict.as_ref(), now_ns)
+            filter_relation(
+                &joined,
+                &post_preds,
+                dict.as_ref(),
+                now_ns,
+                stats.cancel_token(),
+            )
         }
     }
 }
@@ -13042,13 +13526,18 @@ fn extract_side_keys(
     modes: &[KeyMode],
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<Option<Vec<JoinKey>>>> {
+    check_token(cancel)?;
     let mut per_col: Vec<Vec<Option<JoinKey>>> = Vec::with_capacity(exprs.len());
     for (expr, &mode) in exprs.iter().zip(modes.iter()) {
-        per_col.push(extract_col_keys(rel, expr, mode, dict, now_ns)?);
+        per_col.push(extract_col_keys(rel, expr, mode, dict, now_ns, cancel)?);
     }
     let mut rows: Vec<Option<Vec<JoinKey>>> = Vec::with_capacity(rel.len);
     for i in 0..rel.len {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
         let mut key: Vec<JoinKey> = Vec::with_capacity(per_col.len());
         let mut ok = true;
         for col in &per_col {
@@ -13073,7 +13562,9 @@ fn extract_col_keys(
     mode: KeyMode,
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<Option<JoinKey>>> {
+    check_token(cancel)?;
     if let Expr::Column { idx, .. } = expr {
         if let Some(col) = rel.cols.get(*idx) {
             let fast: Option<Vec<Option<JoinKey>>> = match (col, mode) {
@@ -13138,6 +13629,7 @@ fn extract_col_keys(
     let mut out: Vec<Option<JoinKey>> = Vec::with_capacity(rel.len);
     let mut start = 0;
     while start < rel.len {
+        check_token(cancel)?;
         let end = (start + CHUNK_ROWS).min(rel.len);
         let chunk = relation_chunk(rel, start..end, dict, now_ns);
         let vector = eval_expr(expr, &chunk)?;
@@ -13195,10 +13687,13 @@ fn eval_mask_relation(
     expr: &Expr,
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<bool>> {
+    check_token(cancel)?;
     let mut out = Vec::with_capacity(rel.len);
     let mut start = 0;
     while start < rel.len {
+        check_token(cancel)?;
         let end = (start + CHUNK_ROWS).min(rel.len);
         let chunk = relation_chunk(rel, start..end, dict, now_ns);
         let tri = eval_tri(expr, &chunk)?;
@@ -13328,7 +13823,9 @@ fn execute_join(
     right_keep: &[usize],
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Relation> {
+    check_token(cancel)?;
     // --- classify: equi keys (+ residual), nested loop, or cross ----
     let (equi, residual) = classify_join(left_out, right_out, on, using)?;
 
@@ -13350,8 +13847,8 @@ fn execute_join(
             .collect();
         let lexprs: Vec<Expr> = equi.iter().map(|(l, _)| l.clone()).collect();
         let rexprs: Vec<Expr> = equi.iter().map(|(_, r)| r.clone()).collect();
-        let left_keys = extract_side_keys(left, &lexprs, &modes, dict, now_ns)?;
-        let right_keys = extract_side_keys(right, &rexprs, &modes, dict, now_ns)?;
+        let left_keys = extract_side_keys(left, &lexprs, &modes, dict, now_ns, cancel)?;
+        let right_keys = extract_side_keys(right, &rexprs, &modes, dict, now_ns, cancel)?;
 
         let build_right = join_type == JoinType::Left || right.len <= left.len;
         let (build_keys, probe_keys): (&[Option<Vec<JoinKey>>], &[Option<Vec<JoinKey>>]) =
@@ -13363,21 +13860,36 @@ fn execute_join(
         let mut index: std::collections::HashMap<Vec<JoinKey>, Vec<usize>> =
             std::collections::HashMap::new();
         for (row, key) in build_keys.iter().enumerate() {
+            if row & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             if let Some(k) = key {
                 index.entry(k.clone()).or_default().push(row);
             }
         }
         // Parallel probe (rayon); collect preserves probe order.
+        // The closure cannot fail, so on cancel it yields empty
+        // matches; the check right after the collect surfaces the
+        // cancellation instead of using partial probe results.
         let per_probe: Vec<Vec<usize>> = probe_keys
             .par_iter()
-            .map(|key| match key {
-                Some(k) => index.get(k).cloned().unwrap_or_default(),
-                None => Vec::new(),
+            .map(|key| {
+                if cancel.is_some_and(|t| t.is_cancelled()) {
+                    return Vec::new();
+                }
+                match key {
+                    Some(k) => index.get(k).cloned().unwrap_or_default(),
+                    None => Vec::new(),
+                }
             })
             .collect();
+        check_token(cancel)?;
         // Candidate pairs normalized to (left, right), probe-major.
         let mut flat: Vec<(usize, usize, usize)> = Vec::new(); // (probe, l, r)
         for (probe, rows) in per_probe.iter().enumerate() {
+            if probe & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             for &b in rows {
                 flat.push(if build_right {
                     (probe, probe, b)
@@ -13394,7 +13906,7 @@ fn execute_join(
             let temp = pair_relation(left, right, &cand);
             let mut mask = vec![true; cand.len()];
             for res in &residual {
-                let m = eval_mask_relation(&temp, res, dict, now_ns)?;
+                let m = eval_mask_relation(&temp, res, dict, now_ns, cancel)?;
                 for (i, &k) in m.iter().enumerate() {
                     if !k {
                         mask[i] = false;
@@ -13412,6 +13924,9 @@ fn execute_join(
             // flat list is probe-major, i.e. ordered by l.
             let mut cursor = 0;
             for l in 0..left.len {
+                if l & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
                 let mut any = false;
                 while cursor < kept_flat.len() && kept_flat[cursor].1 == l {
                     out_pairs.push((l, Some(kept_flat[cursor].2)));
@@ -13435,14 +13950,20 @@ fn execute_join(
         // equi/hash path above covers the common cases.
         let mut cand: Vec<(usize, usize)> = Vec::new();
         for l in 0..left.len {
+            if l & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             for r in 0..right.len {
+                if r & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
                 cand.push((l, r));
             }
         }
         let kept: Vec<(usize, usize)> = match on {
             Some(on_expr) => {
                 let temp = pair_relation(left, right, &cand);
-                let mask = eval_mask_relation(&temp, on_expr, dict, now_ns)?;
+                let mask = eval_mask_relation(&temp, on_expr, dict, now_ns, cancel)?;
                 cand.into_iter()
                     .zip(mask)
                     .filter(|(_, k)| *k)
@@ -13469,7 +13990,13 @@ fn execute_join(
     } else {
         // ---- cross join ---------------------------------------------
         for l in 0..left.len {
+            if l & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             for r in 0..right.len {
+                if r & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
                 out_pairs.push((l, Some(r)));
             }
         }
@@ -13660,7 +14187,12 @@ fn build_slot_index(hash: u64, mask: usize) -> usize {
 }
 
 impl BuildTable {
-    fn build(rel: &Relation, keys: &[StreamKey], dict: &SymSnapshot) -> BuildTable {
+    fn build(
+        rel: &Relation,
+        keys: &[StreamKey],
+        dict: &SymSnapshot,
+        cancel: Option<&CancelToken>,
+    ) -> Result<BuildTable> {
         let cap = (rel.len.saturating_mul(2).max(16)).next_power_of_two();
         let mask = cap - 1;
         let mut slots: Vec<Option<BuildSlot>> = vec![None; cap];
@@ -13684,6 +14216,9 @@ impl BuildTable {
         };
         let mut words: Vec<u64> = vec![0; nkeys];
         for row in 0..rel.len {
+            if row & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
             let mut ok = true;
             for (i, k) in keys.iter().enumerate() {
                 match rel
@@ -13740,14 +14275,14 @@ impl BuildTable {
                 }
             }
         }
-        BuildTable {
+        Ok(BuildTable {
             slots,
             mask,
             next,
             dense,
             build_words,
             nkeys,
-        }
+        })
     }
 
     /// Head of the build-row chain for these probe key words, plus
@@ -14365,10 +14900,13 @@ fn eval_over_relation(
     expr: &Expr,
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<Value>> {
+    check_token(cancel)?;
     let mut out = Vec::with_capacity(rel.len);
     let mut start = 0;
     while start < rel.len {
+        check_token(cancel)?;
         let end = (start + CHUNK_ROWS).min(rel.len);
         let chunk = relation_chunk(rel, start..end, dict, now_ns);
         let vec = eval_expr(expr, &chunk)?;
@@ -14731,7 +15269,7 @@ fn execute_asof_join(
                 stats,
             ) {
                 let rel = result?;
-                return filter_relation(&rel, &post_preds, dict_ref, now_ns);
+                return filter_relation(&rel, &post_preds, dict_ref, now_ns, stats.cancel_token());
             }
         }
     }
@@ -14744,7 +15282,13 @@ fn execute_asof_join(
 
     let mut left_key_vals: Vec<Vec<Value>> = Vec::with_capacity(decomp.keys.len());
     for (le, _) in &decomp.keys {
-        left_key_vals.push(eval_over_relation(&left_rel, le, dict_ref, now_ns)?);
+        left_key_vals.push(eval_over_relation(
+            &left_rel,
+            le,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?);
     }
     // Right-side expressions carry combined indexes (>= lwidth);
     // remap them to right-local positions for `right_rel`.
@@ -14755,33 +15299,64 @@ fn execute_asof_join(
     let mut right_key_vals: Vec<Vec<Value>> = Vec::with_capacity(decomp.keys.len());
     for (_, re) in &decomp.keys {
         let local = right_local(re);
-        right_key_vals.push(eval_over_relation(&right_rel, &local, dict_ref, now_ns)?);
+        right_key_vals.push(eval_over_relation(
+            &right_rel,
+            &local,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?);
     }
-    let left_times: Vec<Option<i64>> =
-        eval_over_relation(&left_rel, &decomp.left_time, dict_ref, now_ns)?
-            .iter()
-            .map(value_to_ts)
-            .collect();
+    let left_times: Vec<Option<i64>> = eval_over_relation(
+        &left_rel,
+        &decomp.left_time,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    )?
+    .iter()
+    .map(value_to_ts)
+    .collect();
     let right_time_local = right_local(&decomp.right_time);
-    let right_times: Vec<Option<i64>> =
-        eval_over_relation(&right_rel, &right_time_local, dict_ref, now_ns)?
-            .iter()
-            .map(value_to_ts)
-            .collect();
+    let right_times: Vec<Option<i64>> = eval_over_relation(
+        &right_rel,
+        &right_time_local,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    )?
+    .iter()
+    .map(value_to_ts)
+    .collect();
 
-    let left_keys: Vec<Vec<KeyVal>> = (0..left_rel.len)
-        .map(|i| {
-            decomp
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(k, _)| asof_key_val(&left_key_vals[k][i]))
-                .collect()
-        })
-        .collect();
+    let mut left_keys: Vec<Vec<KeyVal>> = Vec::with_capacity(left_rel.len);
+    if left_key_vals.is_empty() {
+        for _ in 0..left_rel.len {
+            left_keys.push(Vec::new());
+        }
+    } else {
+        // Transpose the key columns row-wise (all columns have
+        // `left_rel.len` entries by construction).
+        let mut col_iters: Vec<std::slice::Iter<'_, Value>> =
+            left_key_vals.iter().map(|c| c.iter()).collect();
+        for (i, _) in left_key_vals[0].iter().enumerate() {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            left_keys.push(
+                col_iters
+                    .iter_mut()
+                    .map(|it| asof_key_val(it.next().expect("key column length mismatch")))
+                    .collect(),
+            );
+        }
+    }
 
     let mut groups: HashMap<Vec<KeyVal>, (Vec<usize>, Vec<i64>)> = HashMap::new();
     for j in 0..right_rel.len {
+        if j & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
         if right_times[j].is_none() {
             continue;
         }
@@ -14800,7 +15375,20 @@ fn execute_asof_join(
         groups.entry(key).or_default().0.push(j);
     }
     for (rows, times) in groups.values_mut() {
-        rows.sort_by_key(|&j| right_times[j].unwrap_or(i64::MIN));
+        stats.check_cancel()?;
+        if stats.cancel_token().is_some() {
+            merge_sort_cancellable(
+                rows,
+                |&a, &b| {
+                    right_times[a]
+                        .unwrap_or(i64::MIN)
+                        .cmp(&right_times[b].unwrap_or(i64::MIN))
+                },
+                stats.cancel_token(),
+            )?;
+        } else {
+            rows.sort_by_key(|&j| right_times[j].unwrap_or(i64::MIN));
+        }
         *times = rows
             .iter()
             .map(|&j| right_times[j].unwrap_or(i64::MIN))
@@ -14833,9 +15421,11 @@ fn execute_asof_join(
         Ok(true)
     };
 
+    let cancel_token = stats.cancel_token.clone();
     let results: Vec<(Option<usize>, u64)> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<(Option<usize>, u64)> {
+            check_token(cancel_token.as_deref())?;
             let mut examined: u64 = 0;
             let Some(lt) = left_times.get(i).copied().flatten() else {
                 return Ok((None, 0));
@@ -14884,7 +15474,7 @@ fn execute_asof_join(
         len: left_rel.len,
         cols,
     };
-    filter_relation(&out, &post_preds, dict_ref, now_ns)
+    filter_relation(&out, &post_preds, dict_ref, now_ns, stats.cancel_token())
 }
 
 /// Direct ASOF path over a base-table right side: per left row, binary
@@ -15111,11 +15701,16 @@ fn try_asof_direct(
     let prof = exec_profile_enabled();
     let t_setup = prof.then(std::time::Instant::now);
     // Left key/time values.
-    let left_times: Vec<Option<i64>> =
-        match eval_over_relation(left_rel, &decomp.left_time, dict, now_ns) {
-            Ok(vs) => vs.iter().map(value_to_ts).collect(),
-            Err(e) => return Some(Err(e)),
-        };
+    let left_times: Vec<Option<i64>> = match eval_over_relation(
+        left_rel,
+        &decomp.left_time,
+        dict,
+        now_ns,
+        stats.cancel_token(),
+    ) {
+        Ok(vs) => vs.iter().map(value_to_ts).collect(),
+        Err(e) => return Some(Err(e)),
+    };
     let left_syms: Vec<Option<u32>> = match (key_right_idx, decomp.keys.first()) {
         (Some(_), Some((le, _))) => {
             // Fast path: a plain left symbol column is already raw
@@ -15133,16 +15728,18 @@ fn try_asof_direct(
             };
             match plain_left {
                 Some(v) => v,
-                None => match eval_over_relation(left_rel, le, dict, now_ns) {
-                    Ok(vs) => vs
-                        .iter()
-                        .map(|v| match v {
-                            Value::Text(t) => dict.resolve(t),
-                            _ => None,
-                        })
-                        .collect(),
-                    Err(e) => return Some(Err(e)),
-                },
+                None => {
+                    match eval_over_relation(left_rel, le, dict, now_ns, stats.cancel_token()) {
+                        Ok(vs) => vs
+                            .iter()
+                            .map(|v| match v {
+                                Value::Text(t) => dict.resolve(t),
+                                _ => None,
+                            })
+                            .collect(),
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
             }
         }
         _ => vec![None; left_rel.len],
@@ -15172,7 +15769,12 @@ fn try_asof_direct(
             let mut ok = true;
             let mut keyed: usize = 0;
             let mut distinct: usize = 0;
-            for (&lt, &sym) in left_times.iter().zip(left_syms.iter()) {
+            for (ci, (&lt, &sym)) in left_times.iter().zip(left_syms.iter()).enumerate() {
+                if ci & (CHUNK_ROWS - 1) == 0 {
+                    if let Err(e) = stats.check_cancel() {
+                        return Some(Err(e));
+                    }
+                }
                 let (Some(t), Some(s)) = (lt, sym) else {
                     continue;
                 };
@@ -15204,6 +15806,7 @@ fn try_asof_direct(
         );
     }
     let t_match = prof.then(std::time::Instant::now);
+    let cancel_token = stats.cancel_token.clone();
     let results: Vec<(Option<(usize, usize)>, u64)> = if gallop_direct {
         let ts_parts: Vec<&[i64]> = parts.iter().map(|p| p.ts.as_slice()).collect();
         let pis: Vec<Option<Arc<crate::attributes::PartedIndex>>> =
@@ -15217,9 +15820,11 @@ fn try_asof_direct(
             ranges.push(start..end);
             start = end;
         }
-        let chunked: Vec<AsofMatchChunk> = ranges
+        let cancel_token = stats.cancel_token.clone();
+        let chunked: Vec<AsofMatchChunk> = match ranges
             .par_iter()
-            .map(|range| {
+            .map(|range| -> Result<AsofMatchChunk> {
+                check_token(cancel_token.as_deref())?;
                 let mut cursors: Vec<Option<AsofCursor>> = vec![None; dict.len()];
                 let mut out: AsofMatchChunk = Vec::with_capacity(range.end - range.start);
                 for i in range.clone() {
@@ -15265,14 +15870,19 @@ fn try_asof_direct(
                     };
                     out.push((found, ex));
                 }
-                out
+                Ok(out)
             })
-            .collect();
+            .collect::<Result<Vec<AsofMatchChunk>>>()
+        {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
         chunked.into_iter().flatten().collect()
     } else {
-        (0..left_rel.len)
+        match (0..left_rel.len)
             .into_par_iter()
-            .map(|i| -> (Option<(usize, usize)>, u64) {
+            .map(|i| -> Result<(Option<(usize, usize)>, u64)> {
+                check_token(cancel_token.as_deref())?;
                 let mut examined: u64 = 0;
                 let mut found: Option<(usize, usize)> = None;
                 if let Some(lt) = left_times[i] {
@@ -15354,9 +15964,13 @@ fn try_asof_direct(
                         }
                     }
                 }
-                (found, examined)
+                Ok((found, examined))
             })
-            .collect()
+            .collect::<Result<Vec<(Option<(usize, usize)>, u64)>>>()
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        }
     };
     if prof {
         eprintln!(
@@ -15387,9 +16001,16 @@ fn try_asof_direct(
     // pass over assignments. The old per-partition rescan was
     // O(parts × left_rows) (365 right partitions at 1B scale).
     let mut positions_per_part: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
-    for (pidx, pos) in assignments.iter().flatten() {
-        if let Some(bucket) = positions_per_part.get_mut(*pidx) {
-            bucket.push(*pos);
+    for (ai, a) in assignments.iter().enumerate() {
+        if ai & (CHUNK_ROWS - 1) == 0 {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+        }
+        if let Some((pidx, pos)) = a {
+            if let Some(bucket) = positions_per_part.get_mut(*pidx) {
+                bucket.push(*pos);
+            }
         }
     }
     for (pidx, part) in parts.iter().enumerate() {
@@ -15438,7 +16059,12 @@ fn try_asof_direct(
     for &j in &eff_needed {
         needed_flags[j] = true;
     }
-    for a in &assignments {
+    for (ai, a) in assignments.iter().enumerate() {
+        if ai & (CHUNK_ROWS - 1) == 0 {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+        }
         match a {
             None => {
                 for &j in &eff_needed {
@@ -15699,7 +16325,11 @@ fn try_execute_join_streaming(
     if build_rel.len > i32::MAX as usize {
         return None;
     }
-    let build_table = BuildTable::build(&build_rel, &stream_keys, dict_ref);
+    let build_table =
+        match BuildTable::build(&build_rel, &stream_keys, dict_ref, stats.cancel_token()) {
+            Ok(t) => t,
+            Err(e) => return Some(Err(e)),
+        };
 
     // Probe-side partition pruning from pushed probe predicates
     // (leaf-schema indexes), mirroring `materialize_table`.
@@ -15802,9 +16432,11 @@ fn try_execute_join_streaming(
         AggMode::Generic
     };
     let is_left_join = *join_type == JoinType::Left;
+    let cancel_token = stats.cancel_token.clone();
     let outputs = tasks
         .par_iter()
         .map(|task| {
+            check_token(cancel_token.as_deref())?;
             stream_join_task(
                 &sources[task.source],
                 &schema,
@@ -15854,7 +16486,12 @@ fn try_execute_join_streaming(
     }
 
     Some(finalize_task_outputs(
-        plan, outputs, agg_mode, dict_ref, now_ns,
+        plan,
+        outputs,
+        agg_mode,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
     ))
 }
 
@@ -16571,9 +17208,11 @@ fn try_execute_asof_streaming_agg(
         ranges.push(start..end);
         start = end;
     }
+    let cancel_token = stats.cancel_token.clone();
     let chunk_out = ranges
         .par_iter()
         .map(|range| -> Result<(TaskOutput, u64)> {
+            check_token(cancel_token.as_deref())?;
             let left_chunk = relation_chunk(&left_rel, range.clone(), dict_ref, now_ns);
             let chunk_len = left_chunk.len;
             // Left times (typed fast path, generic fallback).
@@ -16769,7 +17408,14 @@ fn try_execute_asof_streaming_agg(
             }
         }
     }
-    Some(finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns))
+    Some(finalize_task_outputs(
+        plan,
+        outputs,
+        mode,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    ))
 }
 
 /// Execute a `SELECT` whose `FROM` is a join / derived table / CTE:
@@ -16828,9 +17474,11 @@ fn execute_select_complex(
     }
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
+    let cancel_token = stats.cancel_token.clone();
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
+            check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
                 Ok(match mode {
@@ -16849,7 +17497,7 @@ fn execute_select_complex(
             rel.len
         );
     }
-    finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns)
+    finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns, stats.cancel_token())
 }
 
 /// Execute `left UNION [ALL] right` with whole-result
@@ -16870,7 +17518,10 @@ fn execute_union(
     if !union.all {
         let mut seen: HashSet<Vec<KeyVal>> = HashSet::new();
         let mut deduped: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (ri, row) in rows.into_iter().enumerate() {
+            if ri & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
             let key: Vec<KeyVal> = row.iter().map(KeyVal::of).collect();
             if seen.insert(key) {
                 deduped.push(row);
@@ -16891,6 +17542,7 @@ fn execute_union(
         let mut all: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         let mut start = 0;
         while start < rel.len {
+            stats.check_cancel()?;
             let end = (start + CHUNK_ROWS).min(rel.len);
             let chunk = relation_chunk(&rel, start..end, dict_ref, now_ns);
             let mut vecs: Vec<Vector<'_>> = Vec::with_capacity(union.order_by.len());
@@ -16910,7 +17562,12 @@ fn execute_union(
         .zip(keys_per_row)
         .map(|(values, keys)| Entry { values, keys })
         .collect();
-    sort_entries(&mut entries, &union.order_by, dict_ref);
+    sort_entries(
+        &mut entries,
+        &union.order_by,
+        dict_ref,
+        stats.cancel_token(),
+    )?;
     let entries = apply_offset_limit(entries, union.offset, union.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
     ResultSet::from_rows(names, &types, out_rows)

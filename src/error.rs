@@ -160,6 +160,16 @@ pub enum Error {
     #[error("not leader: {0}")]
     NotLeader(String),
 
+    /// The statement was cancelled cooperatively: either the client
+    /// sent a PostgreSQL CancelRequest (`"user request"`) or the
+    /// statement deadline passed (`"statement timeout"`). Surfaced
+    /// over PostgreSQL as SQLSTATE `57014`. A write cancelled before
+    /// it was logged/proposed applied nothing; once a write is past
+    /// that point it is no longer cancellable and completes instead
+    /// (see `docs/PROTOCOL.md`).
+    #[error("canceling statement due to {0}")]
+    Cancelled(&'static str),
+
     /// Raft mode: a write was proposed but its outcome is unknown — it
     /// may or may not have been committed before a leader change or
     /// timeout. It was definitely NOT acknowledged as committed; the

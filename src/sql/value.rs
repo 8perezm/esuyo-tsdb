@@ -8,7 +8,10 @@
 //! `t`/`f`, timestamps as `YYYY-MM-DD HH:MM:SS.ffffff`, and SQL NULL as
 //! `None` from [`ResultSet::to_text_rows`].
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
+use crate::sql::cancel::{check_token, CancelToken};
 use crate::types::{ColumnType, Date};
 
 /// Logical SQL types known to the planner. `Symbol` is the dictionary-encoded
@@ -535,6 +538,27 @@ pub struct ExecStats {
     /// plus candidates checked). On the direct on-disk path this stays
     /// far below the right table's row count for a small left side.
     pub asof_right_rows_examined: u64,
+    /// Cooperative-cancellation token for this statement (`None` on
+    /// the default library path). Internal plumbing: `ExecStats` is
+    /// the mutable context already threaded through every executor
+    /// entry point, so executors read the per-statement token from
+    /// here instead of threading a new parameter through dozens of
+    /// internal signatures. Not part of the reported statistics.
+    pub(crate) cancel_token: Option<Arc<CancelToken>>,
+}
+
+impl ExecStats {
+    /// The statement's cancellation token, if any.
+    pub(crate) fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel_token.as_deref()
+    }
+
+    /// Fail with [`Error::Cancelled`] when the statement token was
+    /// cancelled or its deadline passed. Call at chunk granularity
+    /// (per partition / per chunk task), never per row.
+    pub(crate) fn check_cancel(&self) -> Result<()> {
+        check_token(self.cancel_token.as_deref())
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -268,9 +268,31 @@ impl crate::Engine {
         params: &[Value],
         param_oids: &[Option<u32>],
     ) -> Result<QueryResult> {
+        self.execute_params_typed_token(sql, params, param_oids, None)
+    }
+
+    /// Like [`Engine::execute_params_typed`], cooperatively
+    /// cancellable via `token` (see [`Engine::execute_with_cancel`]).
+    pub fn execute_params_typed_cancel(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+        token: std::sync::Arc<crate::sql::CancelToken>,
+    ) -> Result<QueryResult> {
+        self.execute_params_typed_token(sql, params, param_oids, Some(token))
+    }
+
+    pub(crate) fn execute_params_typed_token(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+        token: Option<std::sync::Arc<crate::sql::CancelToken>>,
+    ) -> Result<QueryResult> {
         let started = std::time::Instant::now();
         let kind = crate::ops::StatementKind::from_sql(sql);
-        match self.execute_params_typed_inner(sql, params, param_oids) {
+        match self.execute_params_typed_inner(sql, params, param_oids, token) {
             Ok(r) => {
                 let rows = match &r {
                     QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
@@ -295,12 +317,16 @@ impl crate::Engine {
         sql: &str,
         params: &[Value],
         param_oids: &[Option<u32>],
+        token: Option<std::sync::Arc<crate::sql::CancelToken>>,
     ) -> Result<QueryResult> {
+        super::cancel::check_token(token.as_deref())?;
         // Phase 7b fast INSERT for prepared/extended executes:
         // literal+placeholder templates append directly. Parameter
         // count mismatches and other shapes fall back to the AST
         // substitution path below (which produces the proper error).
-        if let Some(res) = super::exec::try_fast_insert(self, sql, params, param_oids) {
+        if let Some(res) =
+            super::exec::try_fast_insert(self, sql, params, param_oids, token.as_deref())
+        {
             let rows = res?;
             return Ok(QueryResult::Command {
                 tag: "INSERT".to_string(),
@@ -326,7 +352,7 @@ impl crate::Engine {
             .collect();
         substitute_params(&mut stmt, params, &hints)?;
         rewrite_statement(self, &mut stmt)?;
-        Ok(self.execute_parsed(&stmt, extras)?.0)
+        Ok(self.execute_parsed(&stmt, extras, token)?.0)
     }
 }
 

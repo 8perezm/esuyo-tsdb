@@ -95,9 +95,10 @@ answered `N` (no TLS — see deviations).
   (sym)` and `SEAL TABLE t [FOR DATE 'YYYY-MM-DD']` (see
   `docs/CLUSTERING.md`). `SEAL` on a replicated leader is logged and
   applied like any other statement (record kind 9).
-- `CancelRequest` is accepted and the connection is closed (best
-  effort: the blocking engine call keeps running detached; see
-  deviations).
+- `CancelRequest` cooperatively cancels the in-flight statement:
+  the engine checks a per-statement token at chunk granularity, so
+  the blocking thread stops promptly, the client gets `57014`, and
+  the connection stays usable (see deviations).
 - Robustness: startup slow-loris timeout (30s), connection limit with
   `53300`, idle timeout, message-size cap, streamed result encoding,
   and a fuzz test (200 abrupt garbage/truncated connections) proving
@@ -367,11 +368,27 @@ the fixture set.
   timestamp literals (`+00:00`, `+0000`, `Z`, …) are converted to UTC.
   `interval` arithmetic (e.g. `ts + interval '1 day'`) is not supported
   by the engine.
-- **Statement timeout is best effort**: on timeout the client gets
-  `57014`, but the blocking engine call continues detached on its
-  thread (it cannot be cancelled safely).
-- **CancelRequest** closes the connection; the in-flight engine call
-  likewise continues detached.
+- **Statement timeout / CancelRequest (cooperative `57014`)**: both
+  cancel the statement for real. Each statement runs under a
+  per-statement token (atomic flag + deadline) that the engine
+  checks per partition/chunk (never per row on hot paths) across
+  scans, aggregation, SAMPLE BY, ASOF JOIN, window functions,
+  LATEST ON, sorting, joins, and COPY; the blocking thread is
+  awaited until it observes the cancellation, then the client gets
+  SQLSTATE `57014` ("canceling statement due to user request" /
+  "…statement timeout") and the connection remains usable. The
+  timeout comes from `--statement-timeout-ms` (default `0` = off),
+  overridable per session with `SET statement_timeout` (including
+  `0` to disable; `SHOW statement_timeout` reports it). Caveats:
+  checks happen at chunk granularity (262144 rows), so very long
+  uninterruptible segments (one huge sort chunk, an append already
+  past its log/propose point) finish before `57014` is sent; a
+  write already logged/proposed is past the point of cancellation
+  and always applies in full — a cancelled write that never reached
+  that point applies nothing (COPY IN keeps its chunk-commit
+  semantics: earlier chunks stay committed). As a last resort, if
+  the engine thread has not stopped 30s after cancellation, the
+  `57014` is sent and the thread detached.
 - **Message-size cap is handler-level**: pgwire's codec allows ~1 GiB
   frames; `--max-message-bytes` is enforced when the query/parse
   message is handled (`54000` statement-too-complex).
