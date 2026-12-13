@@ -17,11 +17,14 @@ use futures::SinkExt;
 
 enum Step {
     Sql(&'static str),
+    /// A statement that must be refused (e.g. ALTER while tombstones
+    /// are live); the refusal itself must not damage the tree.
+    SqlErr(&'static str),
     /// Table and tab-separated rows, loaded with COPY over the wire.
     Copy(&'static str, &'static str),
     Restart,
 }
-use Step::{Copy, Restart, Sql};
+use Step::{Copy, Restart, Sql, SqlErr};
 
 fn open(root: &Path) -> (Arc<Engine>, Arc<ReplState>) {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -125,6 +128,12 @@ async fn run(steps: &[Step], tables: &[&str]) {
                 engine
                     .execute(sql)
                     .unwrap_or_else(|e| panic!("step {n} {sql}: {e}"));
+            }
+            SqlErr(sql) => {
+                assert!(
+                    engine.execute(sql).is_err(),
+                    "step {n} {sql} should be refused"
+                );
             }
             Copy(table, data) => copy(&engine, &state, table, data).await,
             Restart => {
@@ -369,7 +378,12 @@ const SEAL: &str = "SEAL TABLE t FOR DATE '2026-12-11'";
 scenario!(
     copy_into_empty_partition_then_seal,
     ["t"],
-    [Sql(CREATE_CLUSTERED), Copy("t", ROWS_A), Sql(SEAL), Sql(INSERT_C)]
+    [
+        Sql(CREATE_CLUSTERED),
+        Copy("t", ROWS_A),
+        Sql(SEAL),
+        Sql(INSERT_C)
+    ]
 );
 scenario!(
     copy_seal_copy,
@@ -416,5 +430,105 @@ scenario!(
         Sql("INSERT INTO v VALUES ('2026-12-11 09:30:00', 'ORCL', 1.0)"),
         Sql("DROP TABLE t"),
         Sql("INSERT INTO v VALUES ('2026-12-11 09:31:00', 'NVDA', 2.0)"),
+    ]
+);
+
+// --- DELETE through a server-like (WAL leader) engine -------------------
+// Each scenario ends with two restarts (see `run`); the WAL replays over
+// whatever the last persisted applied position was, so a lag must never
+// resurrect a deleted row or fail to replay a later write.
+
+// DELETE some rows, then more INSERTs (whose rows sit beyond the
+// delete snapshot and must survive), with a restart between the two.
+scenario!(
+    delete_then_more_inserts,
+    ["t"],
+    [
+        Sql(CREATE),
+        Sql(INSERT_A),
+        Sql(INSERT_B),
+        Sql("DELETE FROM t WHERE sym = 'AAPL'"),
+        Restart,
+        Sql(INSERT_C),
+        Sql("INSERT INTO t VALUES ('2026-12-13 09:30:00', 'NVDA', 400.0)"),
+    ]
+);
+
+// Whole-table DELETE followed by an INSERT: the survivor rows are
+// physically above the whole-mode tombstone ceiling.
+scenario!(
+    delete_everything_then_insert,
+    ["t"],
+    [
+        Sql(CREATE),
+        Sql(INSERT_A),
+        Sql(INSERT_B),
+        Sql("DELETE FROM t"),
+        Restart,
+        Sql(INSERT_C),
+    ]
+);
+
+// DELETE then SEAL a clustered partition: the seal filters corpses
+// and flips the generation. Replay must never resurrect them.
+scenario!(
+    delete_then_seal_clustered,
+    ["t"],
+    [
+        Sql(CREATE_CLUSTERED),
+        Sql(INSERT_A),
+        Sql(INSERT_B),
+        Sql(INSERT_C),
+        Sql("DELETE FROM t WHERE sym = 'AAPL'"),
+        Sql(SEAL),
+        Restart,
+        Sql(INSERT_A),
+    ]
+);
+
+// DELETE after a COPY, then COPY again: the second COPY's rows land
+// beyond the delete's snapshot and survive replay.
+scenario!(
+    delete_after_copy_then_copy_again,
+    ["t"],
+    [
+        Sql(CREATE),
+        Copy("t", ROWS_A),
+        Sql("DELETE FROM t WHERE sym = 'TSLA'"),
+        Restart,
+        Copy("t", ROWS_B),
+        Sql(INSERT_A),
+    ]
+);
+
+// DELETE then DROP and recreate the table: replay of the old table's
+// DELETE must not be applied into the new generation.
+scenario!(
+    delete_then_drop_and_recreate,
+    ["t"],
+    [
+        Sql(CREATE),
+        Sql(INSERT_A),
+        Sql(INSERT_B),
+        Sql("DELETE FROM t WHERE sym = 'AAPL'"),
+        Sql("DROP TABLE t"),
+        Restart,
+        Sql(CREATE),
+        Sql(INSERT_C),
+    ]
+);
+
+// ALTER is refused while live tombstones exist (the sanctioned v1
+// interim); the refusal is harmless and the tree still restarts.
+scenario!(
+    delete_then_alter_refused,
+    ["t"],
+    [
+        Sql(CREATE),
+        Sql(INSERT_A),
+        Sql(INSERT_B),
+        Sql("DELETE FROM t WHERE sym = 'AAPL'"),
+        SqlErr("ALTER TABLE t ADD COLUMN qty LONG"),
+        Sql(INSERT_C),
     ]
 );

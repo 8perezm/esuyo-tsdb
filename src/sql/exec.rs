@@ -771,7 +771,7 @@ static DELETE_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: used by the pause tests
-pub(crate) fn arm_delete_pause_for(table: &str) {
+pub fn arm_delete_pause_for(table: &str) {
     DELETE_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
     DELETE_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
     *crate::lock(&DELETE_PAUSE_TABLE) = Some(table.to_string());
@@ -780,13 +780,13 @@ pub(crate) fn arm_delete_pause_for(table: &str) {
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: used by the pause tests
-pub(crate) fn delete_pause_reached() -> bool {
+pub fn delete_pause_reached() -> bool {
     DELETE_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: used by the pause tests
-pub(crate) fn release_delete_pause() {
+pub fn release_delete_pause() {
     DELETE_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -820,6 +820,51 @@ fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
 
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
+
+// ---------------------------------------------------------------------------
+// DELETE crash-injection hooks (design §18; mirrors `set_tx_fault`, §1.2).
+// ---------------------------------------------------------------------------
+
+/// Arm point: the replicated DELETE's WAL commit marker is durable, but
+/// the apply (bitmap/pointer writes + in-memory publish) has not run. A
+/// restart replays the record and the DELETE completes — the marker is
+/// the single point of no return (§2.5/§6.2/§18).
+pub const DELETE_FAULT_AFTER_LOG: u32 = 1;
+/// Arm point: before the replicated DELETE logs anything. A crash here
+/// leaves no record and no files: nothing was deleted (§18).
+pub const DELETE_FAULT_BEFORE_LOG: u32 = 2;
+
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_FAULT_POINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Arm a one-shot DELETE fault (0 = disarms). Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn set_delete_fault(point: u32) {
+    DELETE_FAULT_POINT.store(point, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Disarm any armed DELETE fault. Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn delete_fault_checkpoint_disarm() {
+    DELETE_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn delete_fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if DELETE_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) == point {
+            DELETE_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::other(format!(
+                "injected DELETE fault at checkpoint {point}"
+            ))));
+        }
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = point;
+    Ok(())
+}
 
 /// Whether the predicate is provably true for every row of
 /// partition `date` (design §5.5 whole-partition proof, v1 rules):
@@ -979,7 +1024,11 @@ fn execute_delete(
         DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState,
     };
 
-    if engine.replication().is_some() {
+    // Manual WAL mode (a server with a data directory, leader with no
+    // followers) is supported: the scan is shared and only the commit
+    // plumbing forks to a WAL marker (§7). Raft stays refused with the
+    // task-7 message until the pipeline flow lands.
+    if engine.is_raft_mode() {
         return Err(Error::Unsupported(format!(
             "DELETE FROM {table:?} is not available in replicated mode yet \
              (standalone execution only)"
@@ -1176,6 +1225,24 @@ fn execute_delete(
     }
     check_token(cancel)?;
 
+    // Replicated commit plumbing (§7/§8): a single WAL `DeleteCommit`
+    // is the marker; apply is shared with followers and replay. The
+    // scan above is byte-for-byte the standalone scan. No bitmap file
+    // is written here — the apply arm owns it on every node.
+    if engine.replication().is_some() {
+        return commit_delete_replicated(
+            engine,
+            &handle,
+            table,
+            &staged,
+            txid,
+            schema_version,
+            now_ns,
+            total_newly,
+            cancel,
+        );
+    }
+
     // §6.2 step 2: bitmap files durable before the marker.
     for s in &staged {
         if let Some(bm) = &s.bitmap {
@@ -1316,6 +1383,101 @@ fn execute_delete(
         }
     }
 
+    Ok(QueryResult::Command {
+        tag: "DELETE".to_string(),
+        rows_affected: total_newly,
+    })
+}
+
+/// Replicated (manual WAL) commit for a DELETE (design §§7–8). The
+/// per-partition successor bitmaps were computed by the shared scan;
+/// this logs ONE `DeleteCommit` frame (the durable point of no return)
+/// and applies it locally through the same path followers and startup
+/// replay use. The repl write lock serialises the layout recheck with
+/// the log+apply, so no seal/ALTER can move a descriptor between the
+/// check and the marker (§8.2 step 4).
+#[allow(clippy::too_many_arguments)]
+fn commit_delete_replicated(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    staged: &[StagedDelete],
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    total_newly: u64,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    use crate::partition::{current_layout_desc, live_generation_name};
+    use crate::repl::{DeletePartitionCommit, RecordKind};
+
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    if handle.is_retired()
+        || !engine
+            .lookup_table(table)
+            .is_ok_and(|h| Arc::ptr_eq(&h, handle))
+        || handle.schema_version() != schema_version
+    {
+        return Err(Error::SchemaChanged(format!(
+            "table {table:?} changed during DELETE; retry the statement"
+        )));
+    }
+    for s in staged {
+        if live_generation_name(&s.part_root) != s.pointer.gen_name
+            || current_layout_desc(&s.part_root)? != s.pointer.layout
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} partition {} changed layout during DELETE \
+                 (seal/ALTER raced the scan); retry the statement",
+                s.date
+            )));
+        }
+    }
+    check_token(cancel)?;
+    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+
+    let partitions: Vec<DeletePartitionCommit> = staged
+        .iter()
+        .map(|s| DeletePartitionCommit {
+            date: s.date,
+            layout: s.pointer.layout,
+            snapshot_end: s.pointer.snapshot_end,
+            deleted_count: s.pointer.deleted_count,
+            bitmap: s
+                .bitmap
+                .as_ref()
+                .map(|b| b.as_bytes().to_vec())
+                .unwrap_or_default(),
+        })
+        .collect();
+    let kind = RecordKind::DeleteCommit {
+        txid,
+        table: handle.name().to_string(),
+        schema_version,
+        now_ns,
+        partitions,
+    };
+    // `log_and_apply_locked` fsyncs the frame before local apply; a
+    // crash in between is healed by WAL replay (§18). No rollback is
+    // possible past the marker — a local apply failure poisons the
+    // node until restart, which replays the committed record.
+    let rec = engine.log_and_apply_locked(kind)?;
+    engine.wait_ack_mode(rec.seq)?;
+
+    // Best-effort GC of superseded bitmaps (recovery orphan-GC is the
+    // backstop, §18 step 5).
+    for s in staged {
+        if s.prev_had_bitmap {
+            if let Some(prev_txid) = s.prev_txid {
+                if prev_txid != txid {
+                    let _ = std::fs::remove_file(
+                        s.part_root
+                            .join(crate::partition::deleted_bitmap_file_name(prev_txid)),
+                    );
+                }
+            }
+        }
+    }
     Ok(QueryResult::Command {
         tag: "DELETE".to_string(),
         rows_affected: total_newly,
@@ -24073,25 +24235,28 @@ mod tests {
     }
 
     #[test]
-    fn delete_replicated_and_mem_return_unsupported() {
-        // Replicated (manual WAL) engine: clear Unsupported, no
-        // silent no-op success (tasks 6-7 own replication).
+    fn delete_replicated_succeeds_mem_still_unsupported() {
+        // Manual WAL (a server with a data directory) is supported:
+        // the DELETE commits as one WAL record and survives replay.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let engine = repl_test_engine(&root);
         tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
         tomb_ok(&engine, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");
-        let err = engine
-            .execute("DELETE FROM t")
-            .expect_err("replicated DELETE must refuse");
-        assert!(
-            matches!(err, Error::Unsupported(ref m) if m.contains("replicated")),
-            "expected replicated Unsupported, got {err:?}"
-        );
-        assert_eq!(tomb_scan_nums(&engine, "SELECT px FROM t"), vec![1]);
+        match engine.execute("DELETE FROM t").expect("replicated DELETE") {
+            crate::QueryResult::Command { tag, rows_affected } => {
+                assert_eq!(tag, "DELETE");
+                assert_eq!(rows_affected, 1);
+            }
+            other => panic!("unexpected DELETE result: {other:?}"),
+        }
+        assert!(tomb_scan_nums(&engine, "SELECT px FROM t").is_empty());
         drop(engine);
+        let reopened = repl_test_engine(&root);
+        assert!(tomb_scan_nums(&reopened, "SELECT px FROM t").is_empty());
+        drop(reopened);
 
-        // In-memory engine: likewise Unsupported (task 11 owns mem).
+        // In-memory engine: Unsupported (task 11 owns mem).
         let mem = crate::Engine::in_memory();
         tomb_ok(&mem, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
         tomb_ok(&mem, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");

@@ -7,6 +7,7 @@
 //! indexes, so replicas intern in their own order-independent way.
 
 use crate::error::{Error, Result};
+use crate::partition::LayoutDesc;
 use crate::types::{
     normalize_column_ids, validate_name, validate_schema, ColumnData, ColumnDef, ColumnDefault,
     ColumnType, Date,
@@ -46,6 +47,15 @@ pub const KIND_TX_ABORT: u8 = 13;
 pub const KIND_ALTER_TABLE: u8 = 14;
 pub const KIND_RENAME_TABLE: u8 = 15;
 pub const KIND_REPAIR_PARTITIONS: u8 = 16;
+/// DELETE commit marker (DELETE design §8.1, task 6). ALTER took 14–16
+/// (D11: whoever lands second takes the next free numbers), so DELETE is
+/// 17. One record carries the whole statement's successor bitmaps: it is
+/// the single durable point of no return, applied identically on the
+/// leader and every follower (and replayed idempotently at open).
+/// Begin/Chunk/Abort (§8.1) are not landed — see the limitations in the
+/// task report; a single frame keeps crash atomicity and follower
+/// convergence provable for this round.
+pub const KIND_DELETE_COMMIT: u8 = 17;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
 /// bound). The COPY frontend (task A3) splits builder flushes to
@@ -139,6 +149,23 @@ pub struct TxPartitionCommit {
     /// `Segment`/`NewPartition` (the count is authoritative there).
     pub start_row: u64,
     pub row_count: u64,
+}
+
+/// One partition's successor tombstone state in a `DeleteCommit`
+/// (DELETE design Appendix A). `bitmap` is the raw LSB-first packed
+/// bitmap; empty means whole-partition mode (every row below
+/// `snapshot_end` is deleted). `layout` is the descriptor the
+/// positions are defined under and is checked by every applier before
+/// a single bit lands (§8.4.5 fence); the generation name is deliberately
+/// absent — each applier binds the pointer to its OWN live generation
+/// (§4.2 local guard, never a cross-node identity).
+#[derive(Debug, Clone)]
+pub struct DeletePartitionCommit {
+    pub date: Date,
+    pub layout: LayoutDesc,
+    pub snapshot_end: u64,
+    pub deleted_count: u64,
+    pub bitmap: Vec<u8>,
 }
 
 /// One replayable schema-change operation inside an `ALTER_TABLE`
@@ -294,6 +321,17 @@ pub enum RecordKind {
         table: String,
         schema_version: u64,
     },
+    /// One whole DELETE statement: the durable commit marker carrying
+    /// every affected partition's successor bitmap (DELETE design §8.1).
+    /// Applied on the leader and all followers through the shared apply
+    /// path; replay is positional and idempotent (§14.4/§18).
+    DeleteCommit {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        now_ns: i64,
+        partitions: Vec<DeletePartitionCommit>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +368,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::AlterTable { .. } => KIND_ALTER_TABLE,
         RecordKind::RenameTable { .. } => KIND_RENAME_TABLE,
         RecordKind::RepairPartitions { .. } => KIND_REPAIR_PARTITIONS,
+        RecordKind::DeleteCommit { .. } => KIND_DELETE_COMMIT,
     }
 }
 
@@ -1013,6 +1052,37 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, table);
             w_u64(&mut out, *schema_version);
         }
+        RecordKind::DeleteCommit {
+            txid,
+            table,
+            schema_version,
+            now_ns,
+            partitions,
+        } => {
+            check_name(table)?;
+            if partitions.is_empty() || partitions.len() > 100_000 {
+                return Err(corrupt(format!(
+                    "DeleteCommit partition count {} out of range",
+                    partitions.len()
+                )));
+            }
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *schema_version);
+            w_u64(&mut out, *now_ns as u64);
+            w_u32(&mut out, partitions.len() as u32);
+            for part in partitions {
+                w_str(&mut out, &part.date.to_string());
+                w_u64(&mut out, part.layout.epoch);
+                w_u64(&mut out, part.layout.body_rows);
+                w_u32(&mut out, part.layout.parted_crc);
+                w_u32(&mut out, part.layout.dict_crc);
+                w_u64(&mut out, part.snapshot_end);
+                w_u64(&mut out, part.deleted_count);
+                w_u32(&mut out, part.bitmap.len() as u32);
+                out.extend_from_slice(&part.bitmap);
+            }
+        }
     }
     // TX chunk payload cap (see TX_CHUNK_MAX_PAYLOAD): enforced at
     // encode so an oversized chunk can never enter the log; decode
@@ -1522,6 +1592,58 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 txid,
                 table,
                 schema_version,
+            }
+        }
+        KIND_DELETE_COMMIT => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let schema_version = r.u64()?;
+            let now_ns = r.u64()? as i64;
+            let count = r.u32()? as usize;
+            if count == 0 || count > 100_000 {
+                return Err(corrupt(format!(
+                    "DeleteCommit partition count {count} out of range"
+                )));
+            }
+            // Every partition needs at least a date, 8+8+4+4+8+8 layout/
+            // count fields and a u32 bitmap length (>= 41 bytes).
+            if count
+                .checked_mul(16)
+                .is_none_or(|need| need > r.remaining())
+            {
+                return Err(corrupt(format!(
+                    "DeleteCommit partition count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let date = parse_date(&mut r, "DeleteCommit")?;
+                let layout = LayoutDesc {
+                    epoch: r.u64()?,
+                    body_rows: r.u64()?,
+                    parted_crc: r.u32()?,
+                    dict_crc: r.u32()?,
+                };
+                let snapshot_end = r.u64()?;
+                let deleted_count = r.u64()?;
+                let bitmap_len = r.u32()? as usize;
+                let bitmap = r.take(bitmap_len)?.to_vec();
+                partitions.push(DeletePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end,
+                    deleted_count,
+                    bitmap,
+                });
+            }
+            RecordKind::DeleteCommit {
+                txid,
+                table,
+                schema_version,
+                now_ns,
+                partitions,
             }
         }
         other => return Err(corrupt(format!("unknown record kind {other}"))),

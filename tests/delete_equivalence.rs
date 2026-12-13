@@ -4,8 +4,40 @@
 
 mod equivalence;
 
+use std::path::Path;
+
 use equivalence::check;
-use esuyo_tsdb::{Engine, QueryResult};
+use esuyo_tsdb::repl::state::Role;
+use esuyo_tsdb::{Engine, EngineOptions, QueryResult, ReplConfig, ReplState};
+
+/// Open the engine the way the library or a server does. A server with a
+/// data directory always has a manual-mode replication state and WAL, so
+/// run the same equivalence checks through both openings; replay on each
+/// reopen must preserve every delete.
+fn open_engine(dir: &Path, wal: bool) -> Engine {
+    if wal {
+        let state = ReplState::new(
+            dir.to_path_buf(),
+            ReplConfig {
+                node_id: "leader".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        Engine::open_with_options(
+            dir,
+            EngineOptions {
+                replication: Some(state),
+                ..Default::default()
+            },
+        )
+        .expect("open (WAL)")
+    } else {
+        Engine::open(dir).expect("open (standalone)")
+    }
+}
 
 const ROWS: usize = 240;
 
@@ -101,13 +133,14 @@ fn delete(engine: &Engine, table: &str, clause: &str, expected: usize) {
     }
 }
 
-fn run(ty: (&str, &str, &str), cluster: &str) -> Vec<String> {
+fn run(ty: (&str, &str, &str), cluster: &str, wal: bool) -> Vec<String> {
     let mut failures = Vec::new();
     let (a, b, c) = ty;
+    let transport = if wal { " wal" } else { "" };
     for (n, deletes) in DELETES.iter().enumerate() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let stage = format!("{a}{cluster} delete set {n}");
-        let engine = Engine::open(dir.path()).expect("open");
+        let stage = format!("{a}{cluster}{transport} delete set {n}");
+        let engine = open_engine(dir.path(), wal);
         for table in ["kept", "kept_r", "gone", "gone_r"] {
             engine
                 .execute(&format!(
@@ -135,7 +168,7 @@ fn run(ty: (&str, &str, &str), cluster: &str) -> Vec<String> {
         failures.extend(check(&engine, "kept", "gone", &stage));
 
         drop(engine);
-        let engine = Engine::open(dir.path()).expect("reopen");
+        let engine = open_engine(dir.path(), wal);
         failures.extend(check(
             &engine,
             "kept",
@@ -169,7 +202,7 @@ fn run(ty: (&str, &str, &str), cluster: &str) -> Vec<String> {
             }
             failures.extend(check(&engine, "kept", "gone", &format!("{stage}, sealed")));
             drop(engine);
-            let engine = Engine::open(dir.path()).expect("reopen sealed");
+            let engine = open_engine(dir.path(), wal);
             failures.extend(check(
                 &engine,
                 "kept",
@@ -197,12 +230,12 @@ fn report(failures: Vec<String>) {
 
 #[test]
 fn deleted_rows_are_gone_from_every_query() {
-    report(run(("BIGINT", "BIGINT", "DOUBLE PRECISION"), ""));
+    report(run(("BIGINT", "BIGINT", "DOUBLE PRECISION"), "", false));
 }
 
 #[test]
 fn deleted_rows_are_gone_from_narrow_columns() {
-    report(run(("SMALLINT", "INTEGER", "REAL"), ""));
+    report(run(("SMALLINT", "INTEGER", "REAL"), "", false));
 }
 
 #[test]
@@ -210,5 +243,28 @@ fn deleted_rows_are_gone_from_clustered_tables() {
     report(run(
         ("BIGINT", "BIGINT", "DOUBLE PRECISION"),
         " CLUSTER BY (sym)",
+        false,
+    ));
+}
+
+// The same equivalence checks through a server-like WAL engine: every
+// DELETE is logged and replayed on each reopen, so a reader that ignores
+// tombstones after replay shows up here too.
+#[test]
+fn wal_deleted_rows_are_gone_from_every_query() {
+    report(run(("BIGINT", "BIGINT", "DOUBLE PRECISION"), "", true));
+}
+
+#[test]
+fn wal_deleted_rows_are_gone_from_narrow_columns() {
+    report(run(("SMALLINT", "INTEGER", "REAL"), "", true));
+}
+
+#[test]
+fn wal_deleted_rows_are_gone_from_clustered_tables() {
+    report(run(
+        ("BIGINT", "BIGINT", "DOUBLE PRECISION"),
+        " CLUSTER BY (sym)",
+        true,
     ));
 }
