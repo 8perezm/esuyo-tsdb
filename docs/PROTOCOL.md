@@ -35,7 +35,10 @@ ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
 | `--idle-timeout-secs <n>` | `0` (off) | closes idle connections |
 | `--statement-timeout-ms <n>` | `0` (off) | best effort (see deviations) |
 | `--max-message-bytes <n>` | `16777216` (16 MiB) | handler-level query/parse size cap (`54000` on excess) |
+| `--copy-chunk-rows <n>` | `100000` | rows per COPY chunk (see COPY commit semantics below) |
 | `--log-queries` | off | one stderr line per statement (for capturing real-client SQL, e.g. what `psql -E` sends for a meta-command) |
+| `--metrics-listen <addr\|off>` | `off` | HTTP `/health`/`/ready`/`/metrics` listen address (see `docs/OPERATIONS.md`) |
+| `--metrics-allow-non-loopback` | off | explicit opt-in for a non-loopback `--metrics-listen` address |
 | `-h` / `--help` | | |
 
 Graceful shutdown on Ctrl-C. `SSLRequest` and `GSSENCRequest` are
@@ -75,15 +78,18 @@ answered `N` (no TLS — see deviations).
   (`DECLARE`) are rejected with `0A000`.
 - `COPY t [(cols)] FROM STDIN|TO STDOUT` (Phase 7b): text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
-  ESCAPE, HEADER …)` and old-style `WITH CSV HEADER` syntaxes.
-  Rows are appended in chunks of `--copy-chunk-rows` (default
+  ESCAPE, HEADER …, ENCODING …)` and old-style `WITH CSV HEADER`
+  syntaxes. Rows are appended in chunks of `--copy-chunk-rows` (default
   100,000). **Chunk-prefix commit semantics** (deviation from
   PostgreSQL's atomic COPY): chunks committed before a failing
   chunk stay committed, and within the failing chunk only rows
   before the bad row commit; the error is reported at CopyDone.
-  Unsupported (`0A000`): `COPY (SELECT …)`, server-side files,
-  `FORCE_NULL`/`FORCE_NOT_NULL` and other options. Details and
-  limits in `docs/INGEST.md`.
+  `ENCODING` accepts only `UTF8`/`SQLASCII` (anything else is
+  `0A000`); `HEADER MATCH` is supported for `COPY FROM` only
+  (`0A000` for `TO`), and `HEADER` with binary format is a syntax
+  error (`42601`). Unsupported (`0A000`): `COPY (SELECT …)`,
+  server-side files, `FORCE_NULL`/`FORCE_NOT_NULL` and other
+  options. Details and limits in `docs/INGEST.md`.
 - Pipelined `executemany` (Phase 7b): consecutive Bind/Execute pairs
   for one fast INSERT on the unnamed portal are deferred and
   coalesced into a single append at Flush/Sync, then answered in
@@ -224,7 +230,7 @@ float8, and `::timestamp` / `::timestamptz` casts are accepted
 
 ## Verified clients
 
-`tests/pg_protocol.rs` (28 tests) runs the server in-process on port 0
+`tests/pg_protocol.rs` (31 tests) runs the server in-process on port 0
 and covers auth modes, simple/extended protocols, typed parameters
 (text+binary, NULL), portal suspension, transaction status bytes,
 catalog joins, psql-16 introspection SQL (`\l`/`\dt`/`\d t`/`\dn`/
@@ -241,9 +247,11 @@ Real-client scripts in `scripts/` were run against a live
 `esuyo-server` (SCRAM, `--log-queries`):
 
 ```sh
-# psycopg 3 (python -m pip install "psycopg[binary]" in a venv)
+# psycopg 3 (python -m pip install "psycopg[binary]" in a venv; start
+# esuyo-server listening on port 5433 first — the script's default DSN
+# targets 127.0.0.1:5433, and any port works if passed in the DSN)
 ESUYO_PASSWORD=esuyo-test-pw python scripts/check_psycopg.py \
-  "host=127.0.0.1 port=55443 dbname=esuyo user=esuyo password=esuyo-test-pw"
+  "host=127.0.0.1 port=5433 dbname=esuyo user=esuyo password=esuyo-test-pw"
 # -> all checks PASS, ending "ALL PSYCOPG CHECKS PASSED"
 # covers: typed %s params, cur.description OIDs (varchar 1043, float8 701),
 # fetchmany, executemany, COPY IN (text + CSV/HEADER), COPY OUT, COPY
@@ -252,9 +260,9 @@ ESUYO_PASSWORD=esuyo-test-pw python scripts/check_psycopg.py \
 # pg_class, information_schema, 42P01 recovery, tx commit/rollback
 # deviation, DECLARE rejected 0A000, sql.Identifier quoting.
 
-# pgjdbc 42.7.4
+# pgjdbc 42.7.4 (port argument: the script's default is 5433)
 javac -cp postgresql-42.7.4.jar -d classes scripts/JdbcCheck.java
-java -cp postgresql-42.7.4.jar:classes JdbcCheck 127.0.0.1 55450 esuyo esuyo-test-pw
+java -cp postgresql-42.7.4.jar:classes JdbcCheck 127.0.0.1 5433 esuyo esuyo-test-pw
 # -> all checks PASS, ending "ALL JDBC CHECKS PASSED"
 # covers: PreparedStatement typed params, executeBatch, CopyManager
 # copyIn (text + CSV), copyOut, COPY bad-row recovery, DatabaseMetaData

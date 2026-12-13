@@ -474,9 +474,9 @@ acked by the new leader without any client retry
 Chaos/verification harnesses:
 
 ```sh
-# in-process Rust tests (21 tests, incl. 4 Phase 7b pipelining safety
-# tests and the 2 Phase 7d item-6 tests — failover breakdown +
-# heal convergence — + 2 ignored soaks, <180 s debug)
+# in-process Rust tests (26 tests: 24 run by default + 2 ignored
+# soaks, incl. 4 Phase 7b pipelining safety tests and the 2 Phase 7d
+# item-6 tests — failover breakdown + heal convergence)
 cargo test --test raft_cluster
 cargo test --test raft_cluster -- --ignored   # soak variants
 

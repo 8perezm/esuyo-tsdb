@@ -31,7 +31,9 @@ All options accept `--flag value` and `--flag=value`; `esuyo-gateway
 `--max-lag-records` (default 1000), `--max-lag-ms`, `--poll-interval-ms`
 (default 250), `--wait-for-seq-timeout-ms` (default 2000),
 `--max-connections` (default 100), `--idle-timeout-secs`,
-`--max-frame-bytes`, `--log-routing`. Ctrl-C shuts down gracefully.
+`--max-frame-bytes`, `--log-routing`, `--metrics-listen` (default
+off; see `docs/OPERATIONS.md`), `--metrics-allow-non-loopback`.
+Ctrl-C shuts down gracefully.
 
 ## Authentication
 

@@ -30,9 +30,10 @@ SEAL TABLE trades FOR DATE '2026-01-02';        -- one partition
   - the first append to a *newer* date auto-seals older unsealed,
     unclosed partitions of the table (best-effort: seal errors never
     block the append);
-  - closing a partition (`CLOSE TABLE .. PARTITION ..` /
-    `Table::close_partition`) seals it first when the table is
-    clustered, then writes `.closed`.
+  - closing a partition via the Rust API (`Table::close_partition`)
+    seals it first when the table is clustered, then writes
+    `.closed`. (There is no `CLOSE TABLE` SQL statement; `SEAL TABLE`
+    above is the SQL surface.)
 - Offline converter (server stopped, or any time no writer is active
   on the table; see Limitations):
 
@@ -232,16 +233,17 @@ partitions will visibly stall following/applies while it runs.
 
 ## Tests
 
-`tests/cluster_storage.rs` (seal/tail/determinism/corruption),
-`tests/cluster_crash.rs` (fault injection at every seal checkpoint),
-`tests/cluster_sql.rs` (SQL surface on both backends incl. SAMPLE
-BY/LATEST ON/ASOF, the dates-cache/closed fast path, and
-no-`ts`-open column pruning on sealed partitions),
-`tests/layout_differential.rs` (fixed battery +
-`tests/bench_1b_gen.rs` (generator + CLI validation:
-`--help`/unknown arguments rejected, clustered gen seals without
-a redundant `sym.gidx`),
-5,000-case randomized differential over
-{memory, disk} × {ts-ordered, clustered}), and
-`tests/repl_replication.rs::seal_replicates_byte_identical`
-(leader/replica byte-identical sealed files).
+- `tests/cluster_storage.rs` (seal/tail/determinism/corruption)
+- `tests/cluster_crash.rs` (fault injection at every seal checkpoint)
+- `tests/cluster_sql.rs` (SQL surface on both backends incl. SAMPLE
+  BY/LATEST ON/ASOF, the dates-cache/closed fast path, and
+  no-`ts`-open column pruning on sealed partitions)
+- `tests/layout_differential.rs` (fixed query battery over
+  {memory, disk} × {ts-ordered, clustered+sealed} against the
+  {memory, ts-ordered} reference, plus a ≥5,000-case randomized
+  differential of plain vs clustered+sealed in-memory engines)
+- `tests/bench_1b_gen.rs` (generator core for `examples/bench_1b.rs`,
+  included directly; CLI validation: `--help`/unknown arguments
+  rejected, clustered gen seals without a redundant `sym.gidx`)
+- `tests/repl_replication.rs::seal_replicates_byte_identical`
+  (leader/replica byte-identical sealed files)

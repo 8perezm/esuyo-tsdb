@@ -253,9 +253,12 @@ real pipelined clients abort to Sync on error anyway.
 
 `COPY t [(cols)] FROM STDIN|TO STDOUT` in text, CSV and binary
 formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE, ESCAPE,
-HEADER …)` and old-style `WITH CSV HEADER` forms (including optional
-`=` before values). Unsupported (0A000): `COPY (SELECT …)`,
-server-side files, `FORCE_NULL`/`FORCE_NOT_NULL` and other options.
+HEADER …, ENCODING …)` and old-style `WITH CSV HEADER` forms
+(including optional `=` before values). `ENCODING` accepts only
+`UTF8`/`SQLASCII` (else 0A000); `HEADER MATCH` is for `COPY FROM`
+only (0A000 for `TO`), and `HEADER` with binary format is `42601`.
+Unsupported (0A000): `COPY (SELECT …)`, server-side files,
+`FORCE_NULL`/`FORCE_NOT_NULL` and other options.
 Parsers are incremental across CopyData chunks (CSV state machine is
 CRLF-safe across chunk boundaries incl. quoted embedded newlines and
 `""` doubling; text unescaping peeks without consuming terminators;
@@ -365,9 +368,9 @@ gateway checks below.
 ## Verification
 
 - `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`:
-  clean. Full `cargo test` green (incl. 27 test binaries).
+  clean. Full `cargo test` green (32 test files in `tests/*.rs`).
 - New/updated durable tests: `src/pg/copy.rs` unit fuzz + format
-  tests (6); `tests/ingest_copy.rs` (6); `tests/ingest_fast.rs` (6,
+  tests (10); `tests/ingest_copy.rs` (16); `tests/ingest_fast.rs` (9,
   incl. the replica-precedence regression above);
   `tests/pg_protocol.rs::pipelined_executemany_coalesced_and_prefix_on_error`;
   `tests/gateway.rs::copy_in_out_through_gateway`;

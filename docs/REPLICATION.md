@@ -54,8 +54,10 @@ starting at 1 and a `term`. Frame format (all little-endian):
 - **Frame version 2** (Phase 5b): bit 7 (`0x80`, `FRAME_VERSION_V2_FLAG`
   in `src/repl/log.rs`) of the kind byte is set on every frame written by
   this version. Readers mask it (`kind & 0x7F`), so version-1 segments
-  written by Phase 5a remain readable; the only payload change is the new
-  `Batch` kind (7) below.
+  written by Phase 5a remain readable; the payload change in that
+  revision was the new `Batch` kind (7) below. Kinds 8 (`RaftMembership`,
+  Phase 6) and 9 (`SealPartition`, Phase 7a) were added later in the
+  same framing.
 - CRC32C (Castagnoli, reflected, poly `0x82F63B78`, hand-rolled table in
   `src/repl/log.rs`) covers `term..payload` (everything after the CRC
   field).
@@ -70,8 +72,11 @@ starting at 1 and a `term`. Frame format (all little-endian):
 Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
 `CreateTable{name,schema,cluster_by}` (3), `DropTable{name}` (4),
 `Append{table,date,start_row,columns}` (5), `ClosePartition{table,date}`
-(6), `Batch{entries}` (7), and `SealPartition{table,date}` (9, Phase 7a;
-payload shape mirrors `ClosePartition`). Two Phase 7a payload notes:
+(6), `Batch{entries}` (7), `RaftMembership{bytes}` (8, Phase 6; an
+Openraft membership log entry — `[u32 len][serde_json(Membership)
+bytes]`, applying it to the column store is a no-op), and
+`SealPartition{table,date}` (9, Phase 7a; payload shape mirrors
+`ClosePartition`). Two Phase 7a payload notes:
 - `CreateTable` gains a **trailing** optional `cluster_by` field
   (flag byte + name) naming the table's `CLUSTER BY` symbol column.
   Decoders tolerate absent trailing bytes and yield `None`, so
@@ -98,8 +103,8 @@ and multi-table `DROP` is one `Batch` of `DropTable` entries (a
 single-entry batch collapses to the plain kind). One frame = one CRC =
 all-or-nothing under a torn tail. Payloads are hand-rolled little-endian: strings are
 `[u32 len][bytes]`, counts are `u32`, and an `Append` is table name,
-date (`u16 year, u8 month, u8 day`), `start_row u64`, row count `u32`,
-then one typed vector per schema column (tag byte `0=bool,1=long,
+date as a `YYYY.MM.DD` string, `start_row u64`, row count `u32`,
+column count `u32`, then one typed vector per schema column (tag byte `0=bool,1=long,
 2=float,3=symbol-str,4=timestamp`; symbol columns travel as **strings**,
 never dictionary indexes, so each node interns in its own order). Decoders
 validate everything (column lengths equal, bool ≤ 1, symbol strings
@@ -123,13 +128,16 @@ or garbage bytes become `Error::CorruptLog`, never a panic.
 
 ### Torn-write recovery beyond the WAL
 
-During replication init the engine also recovers data files before WAL
-replay: a torn final column append (file length not a multiple of the
-column width, or indexes/`sym` inconsistent after a crash) is truncated
-to the whole-row prefix, as is a torn final line of the symbol
-dictionary (`<root>/sym`). Recovery runs on the replication write path
-and on `Table::open_writer`, not on plain read-only opens (Phase 1
-behaviour is preserved there).
+`Database::open` recovers data files before any WAL replay, in all
+modes — standalone disk engines included, not only replicated ones: a
+torn final column append (file length not a multiple of the column
+width, or indexes/`sym` inconsistent after a crash) is truncated to
+the whole-row prefix, as is a torn final line of the symbol
+dictionary (`<root>/sym`, when the dictionary is opened for writing).
+Recovery runs under the exclusive writer lock on `<root>/.lock`: a
+second process opening a locked directory gets a read-only database
+and recovery is skipped (writes fail with `Error::ReadOnly`), and
+`Table::open_writer` also recovers its partition.
 
 ## Log-first writes and positional apply
 
@@ -168,10 +176,12 @@ ride `admin_command`) is authenticated:
 `[len u32 LE][seq u64 LE][type u8][payload][mac 32]`, where the MAC
 is HMAC-SHA256 under a per-connection, per-direction key (below)
 over `seq || len || type || payload`, compared in constant time.
-`len ≤ 512 MiB`, checked *before* allocating the frame buffer
-(and, for secure frames, a minimum-length check first); sequence
-numbers start at 0 per direction and increase by exactly one per
-frame. `PROTO_VERSION = 2`. All multi-byte integers in payloads
+`len ≤ 256 MiB` (`MAX_FRAME` in `src/repl/net.rs`), checked *before*
+allocating the frame buffer (and, for secure frames, a
+minimum-length check first); handshake frames, read from peers that
+have not authenticated yet, are capped at 64 KiB
+(`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
+and increase by exactly one per frame. `PROTO_VERSION = 2`. All multi-byte integers in payloads
 are LE. **Protocol v2 is a stop-all upgrade from v1** (which
 authenticated only the client, once, and then relied on the WAL
 CRC): there is no rolling compatibility and no downgrade — a node
@@ -185,15 +195,15 @@ every node, the gateway and admin clients together.
 | 1 | Challenge | `proto u32, nonce_server[32], term u64, node_id str` |
 | 2 | Hello | `proto u32, nonce_client[32], term u64, node_id str, proof bytes` |
 | 3 | Welcome | `term u64, applied_seq u64, first_seq u64, last_seq u64, leader_id str, proof bytes` |
-| 4 | Subscribe | `from_seq u64, applied_seq u64, force_snapshot u8` |
+| 4 | Subscribe | `from_seq u64, term u64, force_snapshot u8, node_id str` |
 | 5 | Entries | `count u32, then per record: [len u32][frame bytes]` |
 | 6 | Heartbeat | `term u64, last_seq u64` |
 | 7 | Ack | `acked_seq u64, term u64, node_id str` |
 | 8 | SnapshotManifest | manifest encoding (below) |
-| 9 | SnapshotFile | `path str, total_len u64, data...` |
+| 9 | SnapshotFile | `path str, data` (the rest of the frame; no length field — the frame bounds it) |
 | 10 | SnapshotDone | `seq u64` |
 | 11 | Error | `message str` |
-| 12 | AdminRequest | `command str` |
+| 12 | AdminRequest | `op str, arg str` (arg is empty when the operation takes none) |
 | 13 | AdminResponse | `message str` |
 | 14 | Fetch | (empty; pull hint) |
 
@@ -282,16 +292,31 @@ after applying each `Entries` frame. Together these removed the old
 
 `create_snapshot` writes `snapshot.manifest` plus a copy of the data
 tree (schema/column/sym files, `.closed`, `.attrs`, `.gidx`) at a point
-in time: a brief gate keeps the manifest metadata coherent, then CRCs
-are computed unlocked over append-only prefixes. Phase 7a clustered
-layout files (`CURRENT`, `gen-*/` column files, `.parted`,
-`<table>.cluster`) are ordinary tree files and are included verbatim;
-sealing holds the repl write gate, so a copy never straddles a seal
-flip. Manifest encoding:
-`reserved u64, seq u64, term u64, file_count u32`, then per file
-`path str, len u64, crc32c u32`. Files are verified against the manifest
-(length + CRC32C) before install; `snapshot.manifest` itself is excluded
-from file walks.
+in time. It holds the repl write lock and the snapshot gate for the
+whole copy (writers are flushed and the WAL synced first), so the
+seq/term in the manifest match the files exactly and CRCs are computed
+over the copied bytes while those locks are held — not unlocked.
+Phase 7a clustered layout files (`CURRENT`, `gen-*/` column files,
+`.parted`, `<table>.cluster`) are ordinary tree files and are included
+verbatim; sealing holds the repl write gate, so a copy never straddles
+a seal flip. Excluded from the copy are `wal/`, `.repl_state`,
+`.repl_state.tmp`, `.snapshots/`, `.lock`, `snapshot.manifest` itself,
+and any nested `.incoming-*`/`.old-*`/`.diverged-*` paths.
+
+The on-disk `snapshot.manifest` file is text (`write_manifest_file` in
+`src/repl/snapshot.rs`):
+
+```text
+seq=<applied seq>
+term=<term>
+file <crc32c as 8 hex digits> <len> <slash-separated relative path>
+... (one file line per entry)
+```
+
+The manifest sent on the wire is a different, binary encoding
+(`seq u64, term u64, count u32`, then per file `crc u32, len u64,
+path str`; no reserved field). Files are verified against the manifest
+(length + CRC32C) before install.
 
 Install (`install_snapshot`) is Windows-safe directory swap:
 
@@ -343,9 +368,12 @@ secret is configured; loopback-only without one). After
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt demote 127.0.0.1:5433
 ```
 
-`compact` snapshots the leader state and compacts WAL segments before
-the snapshot seq. `promote` bumps term + writes `TermStart`; `demote`
-takes an optional leader address to follow.
+In manual mode `compact` only compacts WAL segments before the applied
+seq (`wal.compact_before(applied)`); it does not take a snapshot, and
+the manual dispatch has no `snapshot` operation (it is answered as an
+unknown admin operation). In Raft mode `compact` instead maps to the
+`snapshot` bridge operation. `promote` bumps term + writes
+`TermStart`; `demote` takes an optional leader address to follow.
 
 ## CLI flags
 
@@ -401,8 +429,9 @@ SQLSTATE `25006` naming the leader; unconfirmable writes fail
 
 Admin in Raft mode gains `snapshot`, `add-node <id>=<addr>` and
 `remove-node <id>` (joint consensus; end-to-end coverage in
-`tests/raft_membership.rs`, currently failing at the first `add-node`
-— see the known-failure note in [`docs/RAFT.md`](RAFT.md) §Membership);
+`tests/raft_membership.rs` — see the fixed membership-admin note in
+[`docs/RAFT.md`](RAFT.md) §Membership: the admin path is async
+end-to-end, awaiting `RaftRuntime::admin_async`);
 `promote`/`demote` are refused. WAL seqs are raft index + 1 internally;
 status rows report wal-seq space. Full architecture, safety notes
 (including the openraft 0.9.26 no-check-quorum-step-down limitation),
