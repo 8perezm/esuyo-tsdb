@@ -6912,6 +6912,7 @@ mod tests {
         // surface; either way they must error, never plan.
         for sql in [
             "DELETE FROM t WHERE n > 1 LIMIT 1",
+            "DELETE FROM t WHERE n > 1 ORDER BY n LIMIT 1",
             "DELETE t FROM t WHERE n > 1",
         ] {
             assert!(plan_sql(&e, sql).is_err(), "must reject: {sql}");

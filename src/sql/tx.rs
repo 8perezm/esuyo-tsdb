@@ -1491,23 +1491,27 @@ mod tests {
 
     /// KNOWN BUG (DELETE design §1.7, task 5b owns the fix — do not
     /// "fix" this by editing the abort path here): TX-abort
-    /// truncation cuts the wrong rows when auto-seal runs while an
+    /// truncation cuts the wrong rows when a seal runs while an
     /// in-place TX tail is open. `tx_discard_registered` truncates
     /// the partition to the recorded `start_row`, assuming nothing
-    /// permuted it since; but `Table::maybe_auto_seal_older`
-    /// bypasses the TX registry entirely, so an INSERT to a newer
-    /// date seals the older partition *including the invisible TX
-    /// tail*, and the abort cut then lands in sealed order — tail
-    /// rows survive, pre-TX rows are discarded, silently.
+    /// permuted it since; the append-triggered auto-seal now holds
+    /// off such partitions (`set_auto_seal_hold`, taken at chunk
+    /// land), but the standalone explicit seal path does not: it
+    /// consults neither the hold nor `tx_must_defer_seal` (only
+    /// replicated apply defers), so `SEAL TABLE` permutes the
+    /// partition *including the invisible TX tail*, and the abort
+    /// cut then lands in sealed order — tail rows survive, pre-TX
+    /// rows are discarded, silently.
     ///
     /// Expected (correct) behaviour after the task-5b fix
-    /// (auto-seal defers while an InPlace tail is open, §8.4.3 /
-    /// §12): abort restores exactly the pre-TX row set
-    /// {101..=106}. Today this test fails with the sealed-prefix
-    /// set {101,103,105,201,202,203} — that failure is the bug
-    /// report. Remove `#[ignore]` when 5b lands the deferral.
+    /// (standalone seal defers/discards while an InPlace tail is
+    /// open, §8.4.3 / §12): abort restores exactly the pre-TX row
+    /// set {101..=106}. Today this test fails with the
+    /// sealed-prefix set {101,103,105,201,202,203} — that failure
+    /// is the bug report. Remove `#[ignore]` when 5b lands the
+    /// deferral.
     #[test]
-    #[ignore = "known bug (DELETE §1.7): TX abort truncates wrong rows after auto-seal permutes an open InPlace tail; fix owned by task 5b"]
+    #[ignore = "known bug (DELETE §1.7): TX abort truncates wrong rows after a standalone seal permutes an open InPlace tail; fix owned by task 5b"]
     fn tx_abort_after_auto_seal_keeps_exactly_pre_tx_rows() {
         use crate::sql::value::parse_timestamp_ns;
         use crate::Value;
@@ -1566,16 +1570,18 @@ mod tests {
                 }],
             )
             .expect("tx chunk lands invisibly");
-        // Auto-seal trigger: first append to a newer date seals
-        // every older unsealed partition — including D1 with its
-        // invisible TX tail (the registry is never consulted).
+        // Seal trigger: the append-triggered auto-seal is held off
+        // this partition (chunk land took the hold; a newer-date
+        // INSERT would defer), but the standalone explicit SEAL
+        // path consults neither the hold nor the TX registry, so
+        // it permutes D1 including its invisible TX tail.
         engine
-            .execute("INSERT INTO t VALUES ('2026-12-02 10:00:00', 'AAA', 999)")
-            .expect("newer-date insert triggers auto-seal");
+            .execute("SEAL TABLE t FOR DATE '2026-12-01'")
+            .expect("explicit seal permutes the open-tail partition");
         let part_root = dir.path().join("2026.12.01").join("t");
         assert!(
             part_root.join(crate::partition::CURRENT_FILE).exists(),
-            "auto-seal must have flipped CURRENT for the bug to engage"
+            "explicit seal must have flipped CURRENT for the bug to engage"
         );
         // Abort: must restore exactly the pre-TX rows.
         engine.apply_tx_abort(txid).expect("tx abort");
@@ -1596,7 +1602,7 @@ mod tests {
         assert_eq!(
             got,
             vec![101, 102, 103, 104, 105, 106],
-            "abort after auto-seal must keep exactly the pre-TX rows \
+            "abort after standalone seal must keep exactly the pre-TX rows \
              (bug: sealed-prefix truncation keeps TX tail 201..=203 \
              and drops pre-TX AAA rows)"
         );

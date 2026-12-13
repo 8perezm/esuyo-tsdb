@@ -3158,6 +3158,44 @@ mod tests {
     }
 
     #[test]
+    fn deleted_pointer_and_layout_parse_reject_malformed_lines() {
+        // A committed pointer that cannot be parsed must fail loudly
+        // (CorruptColumnFile), never be silently treated as absent
+        // (§18 step 4: dropping it would resurrect acked deletions).
+        for bad in [
+            "",
+            "v2 5 - 3 100 deadbeef 12345678 9 2 2 00000000\n",
+            "v1 five - 3 100 deadbeef 12345678 9 2 2 00000000\n",
+            "v1 5 nowhere 3 100 deadbeef 12345678 9 2 2 00000000\n",
+            "v1 5 - 3 100 deadbeef 12345678 9 2 2\n",
+            "v1 5 - 3 100 deadbeef 12345678 9 2 2 00000000 extra\n",
+            "v1 5 - 3 100 xyz 12345678 9 2 2 00000000\n",
+        ] {
+            assert!(
+                matches!(
+                    DeletedPointer::parse_line(bad),
+                    Err(Error::CorruptColumnFile(_))
+                ),
+                "pointer line must be rejected: {bad:?}"
+            );
+        }
+        for bad in [
+            "",
+            "v2 3 100 deadbeef 12345678\n",
+            "v1 3 100 deadbeef\n",
+            "v1 3 100 deadbeef 12345678 extra\n",
+        ] {
+            assert!(
+                matches!(
+                    LayoutDesc::parse_line(bad),
+                    Err(Error::CorruptColumnFile(_))
+                ),
+                "layout line must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn deleted_pointer_gen_or_layout_mismatch_is_inert() {
         let layout = test_layout();
         let bm = DeletedBitmap::new(4);
