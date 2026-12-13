@@ -2146,12 +2146,26 @@ fn join_output_columns(
     out
 }
 
+/// Maximum join nodes in one FROM clause (review2, Finding 2).
+/// Join chains plan into a left-deep `SourcePlan::Join` tree and
+/// `execute_source` recurses over its left spine: measured on a
+/// 2 MiB stack (debug build) execution overflows at roughly 650
+/// joins, so chains are rejected here - before the deep plan tree
+/// is built or executed - with a wide safety margin. The sqlparser
+/// AST itself stores joins in a flat Vec and is not the hazard.
+const MAX_JOIN_CHAIN: usize = 256;
+
 /// Plan a relation plus its join chain into a source tree.
 fn plan_table_with_joins(
     engine: &crate::Engine,
     twj: &sast::TableWithJoins,
     ctx: &PlanCtx,
 ) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
+    if twj.joins.len() > MAX_JOIN_CHAIN {
+        return unsupported(format!(
+            "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
+        ));
+    }
     let (mut source, mut cols) = plan_table_factor(engine, &twj.relation, ctx)?;
     for join in &twj.joins {
         if join.global {
@@ -2292,6 +2306,15 @@ fn plan_from_clause(
             table: None,
             schema: Vec::new(),
         });
+    }
+    // Comma-separated items become left-deep cross joins over the
+    // same recursive executor: bound the total join nodes in the
+    // clause (see `MAX_JOIN_CHAIN`).
+    let relations: usize = from.iter().map(|item| item.joins.len() + 1).sum();
+    if relations > MAX_JOIN_CHAIN + 1 {
+        return unsupported(format!(
+            "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
+        ));
     }
     // Legacy fast path: one plain base table, no joins, not a CTE.
     if from.len() == 1 && from[0].joins.is_empty() {

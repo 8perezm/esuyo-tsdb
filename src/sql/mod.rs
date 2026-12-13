@@ -628,7 +628,13 @@ impl Engine {
         &self,
         sql: &str,
     ) -> Result<(sqlparser::ast::Statement, ts_syntax::TsExtras)> {
+        // Reject over-deep statements from the raw text first
+        // (review2, Finding 2): a flat 100k-term AND chain would
+        // otherwise be built into a deep AST whose recursive
+        // drop/clone aborts the process before validation runs.
+        pg_compat::validate_sql_text_shape(sql)?;
         let preparsed = ts_syntax::preparse(sql)?;
+        pg_compat::validate_sql_text_shape(&preparsed.sql)?;
         let statements = Parser::parse_sql(&GenericDialect {}, &preparsed.sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
         if statements.len() != 1 {

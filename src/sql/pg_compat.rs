@@ -723,13 +723,46 @@ fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
         }
     }
     // UNION ALL of SELECTs (bare VALUES bodies are not plannable).
-    let sql = rows.join(" UNION ALL ");
+    // Parse in chunks and combine the chunk bodies into a balanced
+    // UNION tree (review2, Finding 2): one joined string with up to
+    // 10,000 `UNION ALL` legs would build a left-deep SetOperation
+    // tree 10,000 deep, whose planner recursion and drop overflow
+    // small stacks. UNION ALL is associative, so the balanced tree
+    // is equivalent, and each chunk parse stays shallow.
     let dialect = sqlparser::dialect::GenericDialect {};
-    let parsed = sqlparser::parser::Parser::parse_sql(&dialect, &sql).ok()?;
-    match parsed.into_iter().next()? {
-        sast::Statement::Query(q) => Some(*q),
-        _ => None,
+    let mut outer = match sqlparser::parser::Parser::parse_sql(&dialect, "SELECT 1")
+        .ok()?
+        .into_iter()
+        .next()?
+    {
+        sast::Statement::Query(q) => *q,
+        _ => return None,
+    };
+    let mut bodies: std::collections::VecDeque<Box<sast::SetExpr>> =
+        std::collections::VecDeque::new();
+    for chunk in rows.chunks(256) {
+        let sql = chunk.join(" UNION ALL ");
+        let parsed = sqlparser::parser::Parser::parse_sql(&dialect, &sql).ok()?;
+        match parsed.into_iter().next()? {
+            sast::Statement::Query(q) => {
+                let sast::Query { body, .. } = *q;
+                bodies.push_back(body);
+            }
+            _ => return None,
+        }
     }
+    while bodies.len() > 1 {
+        let left = bodies.pop_front()?;
+        let right = bodies.pop_front()?;
+        bodies.push_back(Box::new(sast::SetExpr::SetOperation {
+            left,
+            right,
+            op: sast::SetOperator::Union,
+            set_quantifier: sast::SetQuantifier::All,
+        }));
+    }
+    outer.body = bodies.pop_front()?;
+    Some(outer)
 }
 
 fn generate_series_values(expr: &sast::Expr) -> Option<sast::Query> {
@@ -2080,6 +2113,1114 @@ where
 /// evaluator, or clone/drop recursion over the AST (Finding 8).
 pub(crate) fn validate_expr_depth(stmt: &sast::Statement) -> Result<()> {
     walk_statement(stmt, &mut |_| Ok(()))
+}
+
+// ---------------------------------------------------------------------------
+// Token-level pre-parse shape bound (review2, Finding 2).
+//
+// `validate_expr_depth` above runs on the AST, but sqlparser builds
+// the whole tree first: a 100k-term flat `x = 1 AND x = 1 AND ...`
+// chain parses into a deep left-spined tree whose recursive
+// drop/clone/Display aborts the process before validation can run.
+// The scanner below walks the SQL *text* with an explicit heap stack
+// (never the call stack), simulates the AST depth the tokens would
+// produce (frame stack for parens/brackets/CASE, a shunting-yard per
+// frame for operator precedence, segment resets on commas/clause
+// keywords so sibling lists - VALUES rows, IN lists, projections -
+// count by their deepest element, not their length), and rejects
+// with the same raw-depth error as soon as the simulated depth would
+// exceed `MAX_EXPR_RAW_DEPTH`. It runs before `Parser::parse_sql`,
+// so an over-deep tree never exists. String literals, quoted
+// identifiers, dollar-quoted strings and comments are single tokens
+// and never contribute operators or parens.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeTokKind {
+    Word,
+    /// String literal, quoted identifier, number, `$n` placeholder,
+    /// or dollar-quoted string: an operand with no inner structure.
+    Atom,
+    Sym,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShapeTok<'a> {
+    kind: ShapeTokKind,
+    text: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeFrameKind {
+    Root,
+    Paren,
+    /// Cast type parameters, e.g. the `(10)` in `varchar(10)`: the
+    /// result is discarded (the cast itself already counted).
+    TypeParen,
+    Bracket,
+    Case,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShapeOp {
+    prec: u8,
+    /// `Some(stage)` for BETWEEN: 0 awaits the separating AND,
+    /// 1 awaits the upper bound.
+    between: Option<u8>,
+}
+
+struct ShapeFrame {
+    kind: ShapeFrameKind,
+    /// Depth of the popped base operand for call parens / subscripts
+    /// (the function name or the subscripted value), if any.
+    base: Option<usize>,
+    /// Depths of operands awaiting reduction in this segment.
+    values: Vec<usize>,
+    values_max: usize,
+    ops: Vec<ShapeOp>,
+    /// Pending prefix operators (`NOT`, unary `-`, ...) awaiting the
+    /// next operand; each adds one depth level to it.
+    prefix: usize,
+    /// Deepest completed segment in this frame (comma/clause
+    /// siblings take the max, never the sum).
+    accum: usize,
+    expect_operand: bool,
+    /// Previous token was `.` in a qualified name: the next token is
+    /// part of the same identifier, not a new operand.
+    continuation: bool,
+    after_select: bool,
+    expect_by: bool,
+    join_head: bool,
+    set_quantifier: bool,
+    /// Accumulated left depth for UNION/EXCEPT/INTERSECT chains in
+    /// this frame (left-deep, like the AST).
+    set_result: Option<usize>,
+}
+
+impl ShapeFrame {
+    fn new(kind: ShapeFrameKind, base: Option<usize>) -> Self {
+        ShapeFrame {
+            kind,
+            base,
+            values: Vec::new(),
+            values_max: 0,
+            ops: Vec::new(),
+            prefix: 0,
+            accum: 0,
+            expect_operand: true,
+            continuation: false,
+            after_select: false,
+            expect_by: false,
+            join_head: false,
+            set_quantifier: false,
+            set_result: None,
+        }
+    }
+}
+
+fn shape_depth_err() -> Error {
+    Error::Parse(format!(
+        "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
+    ))
+}
+
+fn shape_recalc(f: &mut ShapeFrame) {
+    f.values_max = f.values.iter().copied().max().unwrap_or(0);
+}
+
+fn shape_push_value(f: &mut ShapeFrame, depth: usize) -> Result<()> {
+    if depth > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    f.values.push(depth);
+    f.values_max = f.values_max.max(depth);
+    // Pending operators will each wrap the deepest operand.
+    if f.values_max + f.ops.len() > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    f.expect_operand = false;
+    f.continuation = false;
+    f.after_select = false;
+    f.expect_by = false;
+    f.set_quantifier = false;
+    f.join_head = false;
+    Ok(())
+}
+
+fn shape_apply_postfix(f: &mut ShapeFrame) -> Result<()> {
+    if let Some(v) = f.values.last_mut() {
+        *v += 1;
+        let nv = *v;
+        if nv > MAX_EXPR_RAW_DEPTH {
+            return Err(shape_depth_err());
+        }
+        f.values_max = f.values_max.max(nv);
+    } else {
+        shape_push_value(f, 2)?;
+    }
+    f.expect_operand = false;
+    Ok(())
+}
+
+fn shape_reduce_top(f: &mut ShapeFrame) -> Result<()> {
+    let Some(op) = f.ops.pop() else {
+        return Ok(());
+    };
+    let result = if op.between == Some(1) {
+        let hi = f.values.pop().unwrap_or(1);
+        let lo = f.values.pop().unwrap_or(1);
+        let left = f.values.pop().unwrap_or(1);
+        hi.max(lo).max(left) + 1
+    } else {
+        let right = f.values.pop().unwrap_or(1);
+        let left = f.values.pop().unwrap_or(1);
+        right.max(left) + 1
+    };
+    if result > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    f.values.push(result);
+    shape_recalc(f);
+    if f.values_max + f.ops.len() > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    Ok(())
+}
+
+/// Finish the current comma/clause segment: reduce its operators and
+/// fold the result into the frame's running sibling maximum.
+fn shape_finalize_segment(f: &mut ShapeFrame) -> Result<()> {
+    while !f.ops.is_empty() {
+        shape_reduce_top(f)?;
+    }
+    if f.values_max > f.accum {
+        f.accum = f.values_max;
+    }
+    f.values.clear();
+    f.ops.clear();
+    f.values_max = 0;
+    f.prefix = 0;
+    f.expect_operand = true;
+    f.continuation = false;
+    f.after_select = false;
+    f.expect_by = false;
+    f.join_head = false;
+    f.set_quantifier = false;
+    Ok(())
+}
+
+fn shape_push_binary(f: &mut ShapeFrame, prec: u8, between: Option<u8>) -> Result<()> {
+    if f.values_max.max(1) + f.ops.len() + 1 > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    f.ops.push(ShapeOp { prec, between });
+    f.expect_operand = true;
+    f.prefix = 0;
+    f.continuation = false;
+    f.after_select = false;
+    f.expect_by = false;
+    f.set_quantifier = false;
+    f.join_head = false;
+    Ok(())
+}
+
+fn shape_binary(f: &mut ShapeFrame, prec: u8, between: Option<u8>) -> Result<()> {
+    while let Some(top) = f.ops.last() {
+        if top.prec >= prec {
+            shape_reduce_top(f)?;
+        } else {
+            break;
+        }
+    }
+    shape_push_binary(f, prec, between)
+}
+
+fn shape_and(f: &mut ShapeFrame) -> Result<()> {
+    // The AND separating a BETWEEN's bounds is not a logical AND.
+    while let Some(top) = f.ops.last().copied() {
+        if top.between == Some(0) {
+            f.ops.last_mut().expect("shape op").between = Some(1);
+            f.expect_operand = true;
+            f.prefix = 0;
+            return Ok(());
+        }
+        if top.prec >= 3 {
+            shape_reduce_top(f)?;
+        } else {
+            break;
+        }
+    }
+    shape_push_binary(f, 3, None)
+}
+
+/// Depth of a closing frame: deepest segment, plus one level for a
+/// pending set-operation combination when present.
+fn shape_finish(f: &mut ShapeFrame) -> Result<usize> {
+    shape_finalize_segment(f)?;
+    let mut result = f.accum.max(1);
+    if let Some(left) = f.set_result {
+        let combined = left.max(f.accum).max(1) + 1;
+        if combined > MAX_EXPR_RAW_DEPTH {
+            return Err(shape_depth_err());
+        }
+        result = result.max(combined);
+    }
+    if result > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    Ok(result)
+}
+
+fn shape_push_frame(
+    frames: &mut Vec<ShapeFrame>,
+    kind: ShapeFrameKind,
+    base: Option<usize>,
+) -> Result<()> {
+    if frames.len() > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    frames.push(ShapeFrame::new(kind, base));
+    Ok(())
+}
+
+fn shape_close_frame(
+    frames: &mut Vec<ShapeFrame>,
+    kinds: &[ShapeFrameKind],
+    extra_level: bool,
+) -> Result<()> {
+    let Some(top) = frames.last() else {
+        return Ok(());
+    };
+    if !kinds.contains(&top.kind) {
+        return Ok(()); // unmatched closer: the parser reports it
+    }
+    let mut frame = frames.pop().expect("shape frame");
+    let is_type = frame.kind == ShapeFrameKind::TypeParen;
+    let base = frame.base;
+    let inner = shape_finish(&mut frame)?;
+    if is_type {
+        return Ok(()); // type parameters were already counted by `::`
+    }
+    let mut result = inner.max(base.unwrap_or(0));
+    if extra_level {
+        result += 1;
+    }
+    if result > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    let Some(outer) = frames.last_mut() else {
+        return Ok(());
+    };
+    result = result.saturating_add(outer.prefix);
+    if result > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    outer.prefix = 0;
+    shape_push_value(outer, result)
+}
+
+fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
+    let f = frames.last_mut().expect("shape frame");
+    shape_finalize_segment(f)?;
+    let core = f.accum.max(1);
+    let combined = match f.set_result {
+        Some(prev) => {
+            let c = prev.max(core) + 1;
+            if c > MAX_EXPR_RAW_DEPTH {
+                return Err(shape_depth_err());
+            }
+            c
+        }
+        None => core,
+    };
+    f.set_result = Some(combined);
+    f.accum = 0;
+    f.expect_operand = true;
+    f.prefix = 0;
+    f.set_quantifier = true;
+    f.after_select = false;
+    f.expect_by = false;
+    f.join_head = false;
+    Ok(())
+}
+
+fn shape_prefix_op(frames: &mut [ShapeFrame]) -> Result<()> {
+    let f = frames.last_mut().expect("shape frame");
+    f.prefix += 1;
+    if f.prefix > MAX_EXPR_RAW_DEPTH {
+        return Err(shape_depth_err());
+    }
+    Ok(())
+}
+
+fn shape_is(text: &str, kw: &str) -> bool {
+    text.eq_ignore_ascii_case(kw)
+}
+
+fn shape_word_at<'a>(toks: &[ShapeTok<'a>], pos: usize, off: usize) -> Option<&'a str> {
+    match toks.get(pos + off) {
+        Some(t) if t.kind == ShapeTokKind::Word => Some(t.text),
+        _ => None,
+    }
+}
+
+fn shape_sym_at<'a>(toks: &[ShapeTok<'a>], pos: usize, off: usize) -> Option<&'a str> {
+    match toks.get(pos + off) {
+        Some(t) if t.kind == ShapeTokKind::Sym => Some(t.text),
+        _ => None,
+    }
+}
+
+/// Consume a (possibly qualified) name after COLLATE.
+fn shape_consume_name(toks: &[ShapeTok<'_>], pos: &mut usize) {
+    match toks.get(*pos) {
+        Some(t) if t.kind != ShapeTokKind::Sym => *pos += 1,
+        _ => return,
+    }
+    while shape_sym_at(toks, *pos, 0) == Some(".")
+        && matches!(toks.get(*pos + 1), Some(t) if t.kind != ShapeTokKind::Sym)
+    {
+        *pos += 2;
+    }
+}
+
+/// Consume the type after `::` (already counted as one postfix level
+/// by the caller). Parenthesised type parameters push a TypeParen
+/// frame for the main loop; each `[...]` array dimension adds one
+/// more postfix level, matching the nested `DataType::Array` depth.
+fn shape_consume_cast_type(
+    toks: &[ShapeTok<'_>],
+    pos: &mut usize,
+    frames: &mut Vec<ShapeFrame>,
+) -> Result<()> {
+    if shape_word_at(toks, *pos, 0).is_some_and(|w| shape_is(w, "setof")) {
+        *pos += 1;
+    }
+    match toks.get(*pos) {
+        Some(t) if t.kind != ShapeTokKind::Sym => *pos += 1,
+        _ => return Ok(()),
+    }
+    while shape_sym_at(toks, *pos, 0) == Some(".")
+        && matches!(toks.get(*pos + 1), Some(t) if t.kind != ShapeTokKind::Sym)
+    {
+        *pos += 2;
+    }
+    while let Some(w) = shape_word_at(toks, *pos, 0) {
+        if shape_is(w, "precision") || shape_is(w, "varying") {
+            *pos += 1;
+        } else if shape_is(w, "with") || shape_is(w, "without") {
+            *pos += 1;
+            if shape_word_at(toks, *pos, 0).is_some_and(|x| shape_is(x, "time")) {
+                *pos += 1;
+            }
+            if shape_word_at(toks, *pos, 0).is_some_and(|x| shape_is(x, "zone")) {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if shape_sym_at(toks, *pos, 0) == Some("(") {
+        *pos += 1;
+        return shape_push_frame(frames, ShapeFrameKind::TypeParen, None);
+    }
+    while shape_sym_at(toks, *pos, 0) == Some("[") {
+        let mut depth = 0usize;
+        while *pos < toks.len() {
+            let t = toks[*pos];
+            *pos += 1;
+            match t.text {
+                "[" => depth += 1,
+                "]" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let f = frames.last_mut().expect("shape frame");
+        shape_apply_postfix(f)?;
+    }
+    Ok(())
+}
+
+/// Handle the tokens after `IS` in operator position: `IS [NOT]
+/// DISTINCT FROM x` is a comparison; `IS [NOT] NULL|TRUE|...` is a
+/// postfix test on the current operand.
+fn shape_is_operator(
+    toks: &[ShapeTok<'_>],
+    pos: &mut usize,
+    frames: &mut [ShapeFrame],
+) -> Result<()> {
+    let w0 = shape_word_at(toks, *pos, 0);
+    let w1 = shape_word_at(toks, *pos, 1);
+    let w2 = shape_word_at(toks, *pos, 2);
+    let is_word = |w: Option<&str>, kw: &str| w.is_some_and(|x| shape_is(x, kw));
+    if (is_word(w0, "distinct") && is_word(w1, "from"))
+        || (is_word(w0, "not") && is_word(w1, "distinct") && is_word(w2, "from"))
+    {
+        *pos += if is_word(w0, "not") { 3 } else { 2 };
+        let f = frames.last_mut().expect("shape frame");
+        return shape_binary(f, 4, None);
+    }
+    let postfix = |w: Option<&str>| {
+        ["null", "true", "false", "unknown", "document"]
+            .iter()
+            .any(|kw| is_word(w, kw))
+    };
+    if postfix(w0) {
+        *pos += 1;
+    } else if is_word(w0, "not") && postfix(w1) {
+        *pos += 2;
+    } else {
+        return Ok(()); // unrecognised: leave the text to the parser
+    }
+    let f = frames.last_mut().expect("shape frame");
+    shape_apply_postfix(f)
+}
+
+fn shape_word(
+    text: &str,
+    toks: &[ShapeTok<'_>],
+    pos: &mut usize,
+    frames: &mut Vec<ShapeFrame>,
+) -> Result<()> {
+    {
+        let f = frames.last_mut().expect("shape frame");
+        if f.continuation {
+            f.continuation = false;
+            f.expect_operand = false;
+            return Ok(());
+        }
+    }
+    let expect_operand = frames.last().expect("shape frame").expect_operand;
+    let top_kind = frames.last().expect("shape frame").kind;
+    if shape_is(text, "case") && expect_operand {
+        return shape_push_frame(frames, ShapeFrameKind::Case, None);
+    }
+    if shape_is(text, "end") && top_kind == ShapeFrameKind::Case {
+        return shape_close_frame(frames, &[ShapeFrameKind::Case], true);
+    }
+    if !expect_operand {
+        if shape_is(text, "is") {
+            return shape_is_operator(toks, pos, frames);
+        }
+        if shape_is(text, "collate") {
+            {
+                let f = frames.last_mut().expect("shape frame");
+                shape_apply_postfix(f)?;
+            }
+            shape_consume_name(toks, pos);
+            return Ok(());
+        }
+        if shape_is(text, "at")
+            && shape_word_at(toks, *pos, 0).is_some_and(|w| shape_is(w, "time"))
+            && shape_word_at(toks, *pos, 1).is_some_and(|w| shape_is(w, "zone"))
+        {
+            *pos += 2;
+            let f = frames.last_mut().expect("shape frame");
+            return shape_binary(f, 5, None);
+        }
+        if shape_is(text, "and") {
+            let f = frames.last_mut().expect("shape frame");
+            return shape_and(f);
+        }
+        if shape_is(text, "or") {
+            let f = frames.last_mut().expect("shape frame");
+            return shape_binary(f, 2, None);
+        }
+        if shape_is(text, "union") || shape_is(text, "except") || shape_is(text, "intersect") {
+            return shape_set_op(frames);
+        }
+        if shape_is(text, "between") {
+            let f = frames.last_mut().expect("shape frame");
+            return shape_binary(f, 4, Some(0));
+        }
+        if shape_is(text, "in") || shape_is(text, "like") || shape_is(text, "ilike") {
+            let f = frames.last_mut().expect("shape frame");
+            return shape_binary(f, 4, None);
+        }
+        if shape_is(text, "similar") {
+            if shape_word_at(toks, *pos, 0).is_some_and(|w| shape_is(w, "to")) {
+                *pos += 1;
+            }
+            let f = frames.last_mut().expect("shape frame");
+            return shape_binary(f, 4, None);
+        }
+        if shape_is(text, "not") {
+            // `NOT IN/LIKE/BETWEEN ...` (next token handled as the
+            // operator) or a `NOT NULL` constraint: either way the
+            // NOT itself does not nest an operand here.
+            return Ok(());
+        }
+    }
+    if shape_is(text, "not") && expect_operand {
+        return shape_prefix_op(frames);
+    }
+    if shape_is(text, "exists") && expect_operand {
+        return shape_prefix_op(frames);
+    }
+    if (shape_is(text, "distinct") || shape_is(text, "all"))
+        && (frames.last().expect("shape frame").after_select
+            || frames.last().expect("shape frame").set_quantifier)
+    {
+        let f = frames.last_mut().expect("shape frame");
+        f.after_select = false;
+        f.set_quantifier = false;
+        return Ok(());
+    }
+    if !expect_operand
+        && (shape_is(text, "left")
+            || shape_is(text, "right")
+            || shape_is(text, "full")
+            || shape_is(text, "inner")
+            || shape_is(text, "outer")
+            || shape_is(text, "cross")
+            || shape_is(text, "natural"))
+    {
+        let f = frames.last_mut().expect("shape frame");
+        shape_finalize_segment(f)?;
+        f.join_head = true;
+        return Ok(());
+    }
+    if shape_is(text, "join") && (!expect_operand || frames.last().expect("shape frame").join_head)
+    {
+        let f = frames.last_mut().expect("shape frame");
+        return shape_finalize_segment(f);
+    }
+    if shape_is(text, "by") && frames.last().expect("shape frame").expect_by {
+        frames.last_mut().expect("shape frame").expect_by = false;
+        return Ok(());
+    }
+    if (shape_is(text, "when") || shape_is(text, "then") || shape_is(text, "else"))
+        && top_kind == ShapeFrameKind::Case
+    {
+        let f = frames.last_mut().expect("shape frame");
+        return shape_finalize_segment(f);
+    }
+    if shape_is(text, "select") {
+        let f = frames.last_mut().expect("shape frame");
+        shape_finalize_segment(f)?;
+        f.after_select = true;
+        return Ok(());
+    }
+    if shape_is(text, "partition") {
+        let f = frames.last_mut().expect("shape frame");
+        shape_finalize_segment(f)?;
+        f.expect_by = true;
+        return Ok(());
+    }
+    if shape_is(text, "from") {
+        let f = frames.last_mut().expect("shape frame");
+        return shape_finalize_segment(f);
+    }
+    if !expect_operand
+        && (shape_is(text, "where")
+            || shape_is(text, "group")
+            || shape_is(text, "having")
+            || shape_is(text, "order")
+            || shape_is(text, "limit")
+            || shape_is(text, "offset")
+            || shape_is(text, "fetch")
+            || shape_is(text, "window")
+            || shape_is(text, "returning")
+            || shape_is(text, "values")
+            || shape_is(text, "into")
+            || shape_is(text, "set")
+            || shape_is(text, "using")
+            || shape_is(text, "for")
+            || shape_is(text, "on")
+            || shape_is(text, "as")
+            || shape_is(text, "escape"))
+    {
+        let by = shape_is(text, "group") || shape_is(text, "order");
+        let f = frames.last_mut().expect("shape frame");
+        shape_finalize_segment(f)?;
+        if by {
+            f.expect_by = true;
+        }
+        return Ok(());
+    }
+    // Ordinary identifier/literal keyword operand.
+    let f = frames.last_mut().expect("shape frame");
+    let depth = 1 + f.prefix;
+    f.prefix = 0;
+    shape_push_value(f, depth)
+}
+
+fn shape_symbol(
+    text: &str,
+    toks: &[ShapeTok<'_>],
+    pos: &mut usize,
+    frames: &mut Vec<ShapeFrame>,
+) -> Result<()> {
+    if text == "*" && frames.last().is_some_and(|f| f.continuation) {
+        let f = frames.last_mut().expect("shape frame");
+        f.continuation = false;
+        f.expect_operand = false;
+        return Ok(());
+    }
+    let expect_operand = frames.last().expect("shape frame").expect_operand;
+    match text {
+        "(" => {
+            let base = {
+                let f = frames.last_mut().expect("shape frame");
+                if !f.expect_operand && !f.values.is_empty() {
+                    let b = f.values.pop();
+                    shape_recalc(f);
+                    b
+                } else {
+                    None
+                }
+            };
+            shape_push_frame(frames, ShapeFrameKind::Paren, base)
+        }
+        ")" => shape_close_frame(
+            frames,
+            &[ShapeFrameKind::Paren, ShapeFrameKind::TypeParen],
+            true,
+        ),
+        "[" => {
+            let base = {
+                let f = frames.last_mut().expect("shape frame");
+                if !f.expect_operand && !f.values.is_empty() {
+                    let b = f.values.pop();
+                    shape_recalc(f);
+                    b
+                } else {
+                    None
+                }
+            };
+            shape_push_frame(frames, ShapeFrameKind::Bracket, base)
+        }
+        "]" => shape_close_frame(frames, &[ShapeFrameKind::Bracket], true),
+        "," => {
+            let f = frames.last_mut().expect("shape frame");
+            shape_finalize_segment(f)
+        }
+        ";" => {
+            if frames.len() == 1 {
+                let f = &mut frames[0];
+                shape_finish(f)?;
+                f.set_result = None;
+                f.accum = 0;
+                f.values.clear();
+                f.ops.clear();
+                f.values_max = 0;
+                f.prefix = 0;
+                f.expect_operand = true;
+                f.continuation = false;
+                f.after_select = false;
+                f.expect_by = false;
+                f.join_head = false;
+                f.set_quantifier = false;
+                Ok(())
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_finalize_segment(f)
+            }
+        }
+        "." => {
+            let f = frames.last_mut().expect("shape frame");
+            if !f.expect_operand && !f.values.is_empty() {
+                f.expect_operand = true;
+                f.continuation = true;
+            }
+            Ok(())
+        }
+        "::" => {
+            if !expect_operand {
+                {
+                    let f = frames.last_mut().expect("shape frame");
+                    shape_apply_postfix(f)?;
+                }
+                shape_consume_cast_type(toks, pos, frames)?;
+                frames.last_mut().expect("shape frame").expect_operand = false;
+            }
+            Ok(())
+        }
+        "!" => {
+            if expect_operand {
+                shape_prefix_op(frames)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_apply_postfix(f)
+            }
+        }
+        "||" => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 6, None)
+            }
+        }
+        "?" => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 5, None)
+            }
+        }
+        "*" => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 8, None)
+            }
+        }
+        "+" | "-" => {
+            if expect_operand {
+                shape_prefix_op(frames)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 7, None)
+            }
+        }
+        "~" | "@" | "|/" | "||/" => {
+            if expect_operand {
+                shape_prefix_op(frames)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 5, None)
+            }
+        }
+        "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 4, None)
+            }
+        }
+        "/" | "%" => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 8, None)
+            }
+        }
+        "^" => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 9, None)
+            }
+        }
+        ":" => {
+            if frames.last().expect("shape frame").kind == ShapeFrameKind::Bracket {
+                let f = frames.last_mut().expect("shape frame");
+                shape_finalize_segment(f)
+            } else {
+                Ok(())
+            }
+        }
+        _ => {
+            if expect_operand {
+                let f = frames.last_mut().expect("shape frame");
+                let depth = 1 + f.prefix;
+                f.prefix = 0;
+                shape_push_value(f, depth)
+            } else {
+                let f = frames.last_mut().expect("shape frame");
+                shape_binary(f, 5, None)
+            }
+        }
+    }
+}
+
+fn shape_is_word_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn shape_is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+/// Scan a plain `'...'` string starting at the opening quote;
+/// returns the index just past the closing quote (or EOF).
+fn shape_scan_plain_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Scan an `E'...'` string starting at the opening quote; backslash
+/// escapes the next byte.
+fn shape_scan_escape_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
+    const MULTI_OPS: &[&str] = &[
+        "!~*", "->>", "#>>", "||/", "->", "#>", "@>", "<@", "@@", "!~", "~*", "||", "::", ":=",
+        "<=", ">=", "<>", "!=", "<<", ">>", "|/", "?|", "?&", "=>", "**",
+    ];
+    let bytes = sql.as_bytes();
+    let mut toks: Vec<ShapeTok<'_>> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            // PostgreSQL block comments nest.
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == b'\'' {
+            let start = i;
+            i = shape_scan_plain_string(bytes, i);
+            toks.push(ShapeTok {
+                kind: ShapeTokKind::Atom,
+                text: &sql[start..i],
+            });
+            continue;
+        }
+        if c == b'"' || c == b'`' {
+            let quote = c;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(ShapeTok {
+                kind: ShapeTokKind::Atom,
+                text: &sql[start..i],
+            });
+            continue;
+        }
+        if c == b'$' {
+            // Dollar-quoted string `$tag$...$tag$` (tag must not
+            // start with a digit, so `$1` placeholders stay atoms),
+            // a `$n` placeholder, or a lone `$` symbol.
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let tag_ok = j == i + 1 || !bytes[i + 1].is_ascii_digit();
+            if tag_ok && j < bytes.len() && bytes[j] == b'$' {
+                let delim = &sql[i..=j];
+                let (start, end) = match sql[j + 1..].find(delim) {
+                    Some(rel) => (i, j + 1 + rel + delim.len()),
+                    None => (i, bytes.len()),
+                };
+                toks.push(ShapeTok {
+                    kind: ShapeTokKind::Atom,
+                    text: &sql[start..end],
+                });
+                i = end;
+                continue;
+            }
+            if j > i + 1 && bytes[i + 1].is_ascii_digit() {
+                let mut k = i + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                toks.push(ShapeTok {
+                    kind: ShapeTokKind::Atom,
+                    text: &sql[i..k],
+                });
+                i = k;
+                continue;
+            }
+            toks.push(ShapeTok {
+                kind: ShapeTokKind::Sym,
+                text: "$",
+            });
+            i += 1;
+            continue;
+        }
+        if shape_is_word_start(c) {
+            let start = i;
+            while i < bytes.len() && shape_is_word_char(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            let first = word.as_bytes()[0];
+            if word.eq_ignore_ascii_case("u")
+                && bytes.get(i) == Some(&b'&')
+                && bytes.get(i + 1) == Some(&b'\'')
+            {
+                i += 1;
+                i = shape_scan_plain_string(bytes, i);
+                toks.push(ShapeTok {
+                    kind: ShapeTokKind::Atom,
+                    text: &sql[start..i],
+                });
+                continue;
+            }
+            if word.len() == 1 && matches!(first, b'e' | b'E') && bytes.get(i) == Some(&b'\'') {
+                i = shape_scan_escape_string(bytes, i);
+                toks.push(ShapeTok {
+                    kind: ShapeTokKind::Atom,
+                    text: &sql[start..i],
+                });
+                continue;
+            }
+            if word.len() == 1
+                && matches!(first, b'b' | b'B' | b'x' | b'X')
+                && bytes.get(i) == Some(&b'\'')
+            {
+                i = shape_scan_plain_string(bytes, i);
+                toks.push(ShapeTok {
+                    kind: ShapeTokKind::Atom,
+                    text: &sql[start..i],
+                });
+                continue;
+            }
+            toks.push(ShapeTok {
+                kind: ShapeTokKind::Word,
+                text: word,
+            });
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            let start = i;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                let exponent_sign = (ch == b'+' || ch == b'-')
+                    && i > start
+                    && matches!(bytes[i - 1], b'e' | b'E')
+                    && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+                if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'.' || exponent_sign {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            toks.push(ShapeTok {
+                kind: ShapeTokKind::Atom,
+                text: &sql[start..i],
+            });
+            continue;
+        }
+        let rest = &sql[i..];
+        if let Some(op) = MULTI_OPS.iter().find(|op| rest.starts_with(**op)) {
+            toks.push(ShapeTok {
+                kind: ShapeTokKind::Sym,
+                text: op,
+            });
+            i += op.len();
+            continue;
+        }
+        let ch_len = rest.chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+        toks.push(ShapeTok {
+            kind: ShapeTokKind::Sym,
+            text: &rest[..ch_len],
+        });
+        i += ch_len;
+    }
+    toks
+}
+
+/// Reject SQL text whose simulated AST depth would exceed
+/// `MAX_EXPR_RAW_DEPTH`, before any recursive AST is built from it
+/// (review2, Finding 2). Runs on the raw text and again on the
+/// pre-parsed text in `Engine::parse_one`.
+pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
+    let toks = shape_tokens(sql);
+    let mut frames = vec![ShapeFrame::new(ShapeFrameKind::Root, None)];
+    let mut pos = 0usize;
+    while pos < toks.len() {
+        let tok = toks[pos];
+        pos += 1;
+        match tok.kind {
+            ShapeTokKind::Atom => {
+                let f = frames.last_mut().expect("shape frame");
+                if f.continuation {
+                    f.continuation = false;
+                    f.expect_operand = false;
+                } else {
+                    let depth = 1 + f.prefix;
+                    f.prefix = 0;
+                    shape_push_value(f, depth)?;
+                }
+            }
+            ShapeTokKind::Word => shape_word(tok.text, &toks, &mut pos, &mut frames)?,
+            ShapeTokKind::Sym => shape_symbol(tok.text, &toks, &mut pos, &mut frames)?,
+        }
+    }
+    if frames.len() == 1 {
+        shape_finish(&mut frames[0])?;
+    }
+    Ok(())
 }
 
 /// True when the statement mentions `esuyo_wait_for_seq` as a function
@@ -4854,6 +5995,228 @@ mod tests {
             Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
             other => panic!("large IN list: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sql_text_shape_ignores_literals_comments_and_quoted_idents() {
+        // Junk that looks like deep nesting inside strings, quoted
+        // identifiers, dollar-quoted strings and comments must not
+        // count toward the token-level depth bound.
+        let junk = "(".repeat(5000) + &" AND x = 1 OR ".repeat(5000);
+        let sql = format!(
+            "SELECT {junk:?} AS \"(((AND\", $$ {junk} $$ FROM t \
+             WHERE x = 1 /* {junk} */ AND x = 1 -- {junk}\n"
+        );
+        validate_sql_text_shape(&sql).expect("literal/comment junk must not count");
+        let esc = format!("SELECT E'\\\\' || '{junk}'");
+        validate_sql_text_shape(&esc).expect("E-string junk must not count");
+        // ...but the same tokens as real operators/nesting reject.
+        let and_chain = format!(
+            "SELECT x FROM t WHERE {}",
+            "x = 1 AND ".repeat(5000) + "x = 1"
+        );
+        let err = validate_sql_text_shape(&and_chain).expect_err("real AND chain must reject");
+        assert!(err.to_string().contains("raw depth"), "{err}");
+    }
+
+    #[test]
+    fn deep_flat_shapes_rejected_on_small_stack() {
+        // Regression (review2, Finding 2): a 100k-term flat AND
+        // chain aborted the whole process (stack overflow) because
+        // the recursive AST was built and dropped before the
+        // post-parse depth check could run. Over-deep shapes of
+        // every flat flavour must now error from the token-level
+        // bound, on a 2 MiB stack, without aborting; legitimate
+        // large sibling lists (VALUES rows, IN lists, projections)
+        // must still work.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let e = crate::Engine::in_memory();
+                e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+                    .expect("create");
+                e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+                    .expect("insert");
+
+                let chain = |n: usize, term: &str, sep: &str| {
+                    let mut s = String::new();
+                    for i in 0..n {
+                        if i > 0 {
+                            s.push_str(sep);
+                        }
+                        s.push_str(term);
+                    }
+                    s
+                };
+                let raw_depth_err = |sql: &str, label: &str| match e.execute(sql) {
+                    Err(err) => assert!(
+                        err.to_string().contains("raw depth"),
+                        "{label}: unexpected error: {err}"
+                    ),
+                    Ok(other) => panic!("{label}: expected rejection, got {other:?}"),
+                };
+
+                // Flat operator chains: reject before any AST exists.
+                raw_depth_err(
+                    &format!("SELECT x FROM t WHERE {}", chain(100_000, "x = 1", " AND ")),
+                    "AND 100k",
+                );
+                raw_depth_err(
+                    &format!("SELECT x FROM t WHERE {}", chain(100_000, "x = 1", " OR ")),
+                    "OR 100k",
+                );
+                raw_depth_err(
+                    &format!("SELECT x FROM t WHERE x = {}", chain(100_000, "1", " + ")),
+                    "plus 100k",
+                );
+                raw_depth_err(
+                    &format!("SELECT {}", chain(100_000, "'a'", " || ")),
+                    "concat 100k",
+                );
+                raw_depth_err(
+                    &format!("SELECT x FROM t WHERE {}", chain(100_000, "x < 2", " = ")),
+                    "comparison chain",
+                );
+                // Nested CASE frames.
+                let nested_case = |depth: usize| {
+                    format!(
+                        "SELECT {}x{} FROM t",
+                        "CASE WHEN x = 1 THEN ".repeat(depth),
+                        " END".repeat(depth)
+                    )
+                };
+                raw_depth_err(&nested_case(5000), "nested CASE 5000");
+                // UNION legs accumulate left-deep set-operation depth.
+                raw_depth_err(
+                    &format!(
+                        "SELECT x FROM t{}",
+                        " UNION ALL SELECT x FROM t".repeat(5000)
+                    ),
+                    "UNION 5000",
+                );
+                // Deep `::` cast chain through the fast-insert path.
+                raw_depth_err(
+                    &format!(
+                        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1{})",
+                        "::bigint".repeat(5000)
+                    ),
+                    "cast chain 5000",
+                );
+                // Deep parenthesised nesting and prefix chains.
+                assert!(e
+                    .execute(&format!(
+                        "SELECT {}x{} FROM t",
+                        "(".repeat(5000),
+                        ")".repeat(5000)
+                    ))
+                    .is_err());
+                assert!(e
+                    .execute(&format!("SELECT {}x FROM t", "NOT ".repeat(5000)))
+                    .is_err());
+
+                // Legitimate shapes still work on the small stack.
+                match e.execute(&format!(
+                    "SELECT x FROM t WHERE {}",
+                    chain(500, "x = 1", " AND ")
+                )) {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+                    other => panic!("500-AND: {other:?}"),
+                }
+                // (Deeper CASE nesting than this is rejected cleanly
+                // by sqlparser's own recursion limit, as before.)
+                match e.execute(&nested_case(10)) {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+                    other => panic!("nested CASE 10: {other:?}"),
+                }
+                match e.execute(&format!(
+                    "SELECT x FROM t{}",
+                    " UNION ALL SELECT x FROM t".repeat(99)
+                )) {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 100),
+                    other => panic!("UNION 100: {other:?}"),
+                }
+                // JOIN chains: the AST holds them in a flat Vec, but
+                // they plan into a left-deep tree the executor
+                // recurses over, so long chains are rejected by the
+                // planner bound instead of overflowing the stack.
+                let join_sql = |n: usize| {
+                    let mut s = String::from("SELECT a0.x FROM t a0");
+                    for i in 1..n {
+                        s.push_str(&format!(" JOIN t a{i} ON a{i}.x = a{}.x", i - 1));
+                    }
+                    s
+                };
+                match e.execute(&join_sql(200)) {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+                    other => panic!("JOIN chain 200: {other:?}"),
+                }
+                match e.execute(&join_sql(1000)) {
+                    Err(err) => assert!(
+                        err.to_string().contains("JOIN chain"),
+                        "JOIN chain 1000: {err}"
+                    ),
+                    Ok(other) => panic!("JOIN chain 1000: expected rejection, got {other:?}"),
+                }
+                // IN list with 100k literals (siblings, not depth).
+                match e.execute(&format!(
+                    "SELECT x FROM t WHERE x IN ({})",
+                    chain(100_000, "1", ",")
+                )) {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+                    other => panic!("IN 100k: {other:?}"),
+                }
+                // Strings/comments/quoted identifiers full of fake
+                // nesting do not count.
+                let junk = "(".repeat(5000) + &" AND x = 1 OR ".repeat(5000);
+                match e.execute(&format!(
+                    "SELECT x AS \"(((AND\" FROM t WHERE x = 1 /* {junk} */ \
+                     AND 'a(((AND' = 'a(((AND' AND $$b(((AND$$ = $$b(((AND$$ -- {junk}\n"
+                )) {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+                    other => panic!("literal junk: {other:?}"),
+                }
+                // Multi-row INSERT with 100k literal rows (fast path).
+                e.execute("CREATE TABLE t_big (ts TIMESTAMP, x LONG)")
+                    .expect("create big");
+                let mut big = String::from("INSERT INTO t_big VALUES ");
+                for i in 0..100_000 {
+                    if i > 0 {
+                        big.push(',');
+                    }
+                    big.push_str("('2026-12-11 10:00:00', 1)");
+                }
+                match e.execute(&big) {
+                    Ok(QueryResult::Command { rows_affected, .. }) => {
+                        assert_eq!(rows_affected, 100_000);
+                    }
+                    other => panic!("100k-row INSERT: {other:?}"),
+                }
+                // Multi-row INSERT through the AST path (expression
+                // values defeat the fast path) also stays shallow.
+                e.execute("CREATE TABLE t_expr (ts TIMESTAMP, x LONG)")
+                    .expect("create expr");
+                let mut exprs = String::from("INSERT INTO t_expr VALUES ");
+                for i in 0..20_000 {
+                    if i > 0 {
+                        exprs.push(',');
+                    }
+                    exprs.push_str("('2026-12-11 10:00:00', 1 + 0)");
+                }
+                match e.execute(&exprs) {
+                    Ok(QueryResult::Command { rows_affected, .. }) => {
+                        assert_eq!(rows_affected, 20_000);
+                    }
+                    other => panic!("20k expression INSERT: {other:?}"),
+                }
+                // generate_series keeps working far past the UNION
+                // depth bound (balanced internal construction).
+                match e.execute("SELECT r FROM generate_series(1, 5000) AS s(r)") {
+                    Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 5000),
+                    other => panic!("generate_series 5000: {other:?}"),
+                }
+            })
+            .expect("spawn 2MiB thread");
+        handle.join().expect("2MiB thread panicked");
     }
 
     #[test]
