@@ -16,6 +16,7 @@ use pgwire::error::ErrorInfo;
 
 use crate::sql::catalog::TableHandle;
 use crate::sql::exec::{append_partitioned, PartitionedColumns, RawScalar};
+use crate::sql::value::column_value;
 use crate::types::{ColumnDef, ColumnType};
 use crate::Value;
 
@@ -1704,6 +1705,9 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
 /// Encode all rows; the first returned chunk carries the binary
 /// header / CSV header so pgwire's row counting stays correct
 /// (see `Response::CopyOut` handling notes in `docs/INGEST.md`).
+/// Retained as the reference implementation: production COPY TO
+/// uses [`encode_copy_out_rs`], and tests assert byte-equality.
+#[allow(dead_code)]
 pub(crate) fn encode_copy_out(
     spec: &CopySpec,
     defs: &[ColumnDef],
@@ -1778,6 +1782,194 @@ pub(crate) fn encode_copy_out(
     Ok(chunks)
 }
 
+/// Borrowed cell text for COPY text/csv output: borrowed for
+/// text/symbol columns, owned only where rendering requires it
+/// (numbers, timestamps, bools). `None` is a NULL cell.
+fn cell_text_rs<'a>(col: &'a crate::ResultColumn, i: usize) -> Option<std::borrow::Cow<'a, str>> {
+    match col.as_text_at(i) {
+        Some(Some(s)) => Some(std::borrow::Cow::Borrowed(s)),
+        Some(None) => None,
+        None => column_value(col, i).to_text().map(std::borrow::Cow::Owned),
+    }
+}
+
+fn encode_field_binary_rs(out: &mut Vec<u8>, def: &ColumnDef, col: &crate::ResultColumn, i: usize) {
+    use crate::ResultColumn as RC;
+    // Fast paths: column kind matches the target definition (the
+    // COPY TO shape). Anything else keeps the exact Value route.
+    match (def.ty, col) {
+        (ColumnType::Bool, RC::Bool(v)) => {
+            match v.get(i).copied().flatten() {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    out.extend_from_slice(&1i32.to_be_bytes());
+                    out.push(u8::from(b));
+                }
+            }
+            return;
+        }
+        (ColumnType::Long, RC::Long(v)) => {
+            match v.get(i).copied().flatten() {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(n) => {
+                    out.extend_from_slice(&8i32.to_be_bytes());
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+            }
+            return;
+        }
+        (ColumnType::Float, RC::Float(v)) => {
+            match v.get(i).copied().flatten() {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(f) => {
+                    out.extend_from_slice(&8i32.to_be_bytes());
+                    out.extend_from_slice(&f.to_be_bytes());
+                }
+            }
+            return;
+        }
+        (ColumnType::Timestamp, RC::Timestamp(v)) => {
+            const PG_EPOCH_US: i64 = 946_684_800_000_000;
+            match v.get(i).copied().flatten() {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(ns) => {
+                    let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                    out.extend_from_slice(&8i32.to_be_bytes());
+                    out.extend_from_slice(&us.to_be_bytes());
+                }
+            }
+            return;
+        }
+        (ColumnType::Symbol, RC::Text(_) | RC::Symbol { .. }) => {
+            match col.as_text_at(i) {
+                Some(Some(s)) => {
+                    out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    out.extend_from_slice(s.as_bytes());
+                }
+                _ => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+            return;
+        }
+        _ => {}
+    }
+    encode_field_binary(out, def, &column_value(col, i));
+}
+
+fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out: &mut String) {
+    let delim = spec.delimiter.chars().next().unwrap_or(',');
+    let quote = spec.quote as char;
+    for (i, col) in rs.columns.iter().enumerate() {
+        if i > 0 {
+            out.push(delim);
+        }
+        match cell_text_rs(col, row_idx) {
+            None => out.push_str(&spec.null_str),
+            Some(text) => {
+                let text: &str = &text;
+                let needs_quote = text.is_empty()
+                    || text.contains(delim)
+                    || text.contains(quote)
+                    || text.contains('\n')
+                    || text.contains('\r')
+                    || (!spec.null_str.is_empty() && text == spec.null_str);
+                if needs_quote {
+                    out.push(quote);
+                    for c in text.chars() {
+                        if c == quote {
+                            out.push(quote);
+                        }
+                        out.push(c);
+                    }
+                    out.push(quote);
+                } else {
+                    out.push_str(text);
+                }
+            }
+        }
+    }
+    out.push('\n');
+}
+
+/// [`encode_copy_out`] over a [`crate::ResultSet`]: identical bytes,
+/// but text/symbol cells encode from borrowed dictionary text
+/// instead of materialising every row as `Vec<Value>` first.
+pub(crate) fn encode_copy_out_rs(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    cancel: Option<&crate::CancelToken>,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
+    crate::sql::cancel::check_token(cancel)?;
+    let nrows = rs.row_count();
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
+    let mut prefix: Vec<u8> = Vec::new();
+    match spec.format {
+        CopyFormat::Binary => {
+            prefix.extend_from_slice(BINARY_HEADER);
+            prefix.extend_from_slice(&0i32.to_be_bytes());
+            prefix.extend_from_slice(&0i32.to_be_bytes());
+        }
+        CopyFormat::Text | CopyFormat::Csv => {
+            if spec.header {
+                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                let mut line = String::new();
+                encode_text_row(
+                    spec,
+                    &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
+                    &mut line,
+                );
+                prefix.extend_from_slice(line.as_bytes());
+            }
+        }
+    }
+    for ri in 0..nrows {
+        if ri & 4095 == 0 {
+            crate::sql::cancel::check_token(cancel)?;
+        }
+        let mut chunk = Vec::new();
+        if !prefix.is_empty() {
+            chunk.extend_from_slice(&prefix);
+            prefix.clear();
+        }
+        match spec.format {
+            CopyFormat::Binary => {
+                chunk.extend_from_slice(&(defs.len() as i16).to_be_bytes());
+                for (i, def) in defs.iter().enumerate() {
+                    match rs.columns.get(i) {
+                        Some(col) => encode_field_binary_rs(&mut chunk, def, col, ri),
+                        None => encode_field_binary(&mut chunk, def, &Value::Null),
+                    }
+                }
+            }
+            CopyFormat::Text => {
+                let mut line = String::new();
+                let delim = spec.delimiter.chars().next().unwrap_or('\t');
+                for (i, col) in rs.columns.iter().enumerate() {
+                    if i > 0 {
+                        line.push(delim);
+                    }
+                    match cell_text_rs(col, ri) {
+                        None => line.push_str(&spec.null_str),
+                        Some(text) => escape_text_value(&mut line, &text, delim),
+                    }
+                }
+                line.push('\n');
+                chunk.extend_from_slice(line.as_bytes());
+            }
+            CopyFormat::Csv => {
+                let mut line = String::new();
+                encode_csv_row_rs(spec, rs, ri, &mut line);
+                chunk.extend_from_slice(line.as_bytes());
+            }
+        }
+        chunks.push(chunk);
+    }
+    if !prefix.is_empty() {
+        chunks.push(prefix);
+    }
+    Ok(chunks)
+}
+
 fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String) {
     let delim = spec.delimiter.chars().next().unwrap_or('\t');
     for (i, field) in fields.iter().enumerate() {
@@ -1792,6 +1984,7 @@ fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String)
     out.push('\n');
 }
 
+#[allow(dead_code)] // only called by `encode_copy_out` (reference/tests)
 fn encode_csv_row(spec: &CopySpec, row: &[Value], out: &mut String) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
     let quote = spec.quote as char;
@@ -2306,5 +2499,43 @@ mod tests {
             assert!(state.error.is_none(), "{fmt_sql}: {:?}", state.error);
         }
         assert_eq!(row_count(&engine, "fuzz_t"), 2 + 6);
+    }
+
+    #[test]
+    fn copy_out_rs_matches_rows_encoder_all_formats() {
+        // The ResultSet encoder must be byte-identical to the rows
+        // encoder (which materialises symbol text) for text, csv and
+        // binary, including NULL symbols/values and empty results.
+        let engine = fuzz_engine();
+        engine
+            .execute(
+                "INSERT INTO fuzz_t VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 1.5, 3), \
+                 ('2026-12-11 10:00:01', NULL, NULL, NULL), \
+                 ('2026-12-11 10:00:02', 'M,B', 2.5, 4)",
+            )
+            .expect("seed");
+        let handle = engine.lookup_table("fuzz_t").expect("handle");
+        let defs = handle.schema().to_vec();
+        for fmt_sql in [
+            "COPY fuzz_t TO STDOUT",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv, HEADER true)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT binary)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv)",
+        ] {
+            let spec = parse_copy_spec(fmt_sql).expect("out spec");
+            for select_sql in [
+                "SELECT ts, sym, px, qty FROM fuzz_t ORDER BY ts",
+                "SELECT ts, sym, px, qty FROM fuzz_t WHERE px > 1000",
+            ] {
+                let rs = match engine.execute(select_sql).expect("select") {
+                    crate::QueryResult::Rows(rs) => rs,
+                    other => panic!("{other:?}"),
+                };
+                let old = encode_copy_out(&spec, &defs, &rs.rows(), None).expect("encode rows");
+                let new = encode_copy_out_rs(&spec, &defs, &rs, None).expect("encode rs");
+                assert_eq!(old, new, "fmt={fmt_sql} select={select_sql}");
+            }
+        }
     }
 }

@@ -75,9 +75,9 @@ pub use repl::{
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
-    Value,
+    SymSnapshot, Value,
 };
-pub use symbol::SymbolDictionary;
+pub use symbol::{SharedSymbols, SymbolDictionary};
 pub use table::Table;
 pub use types::{
     format_schema, parse_schema_text, Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date,

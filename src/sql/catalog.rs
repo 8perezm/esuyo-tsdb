@@ -131,6 +131,13 @@ impl SymSnapshot {
         self.len
     }
 
+    /// The shared append-only arena behind this snapshot (for carrying
+    /// dictionary-encoded result columns: arena + [`len`](Self::len)
+    /// watermark reproduce this snapshot's view exactly).
+    pub fn shared_arena(&self) -> Arc<crate::symbol::SharedSymbols> {
+        Arc::clone(&self.shared)
+    }
+
     /// Whether the dictionary snapshot is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0

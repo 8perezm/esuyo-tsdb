@@ -7,8 +7,8 @@
 //!    (`try_asof_direct`, `TsData::Borrowed`).
 //! 2. LIMIT/OFFSET prefix conversion in `try_plain_relation_result`
 //!    (`relcol_to_result_column(..., take)`).
-//! 3. Parallel symbol-id -> text materialisation for columns of
-//!    >= 32_768 rows (`symbol_ids_to_text` parallel branch).
+//! 3. Symbol result columns (now dictionary-encoded ids; this file
+//!    resolves them to text via `text_col`).
 //! 4. Parallel partition snapshot + attribute selection
 //!    (`execute_select` disk branch, `par_iter` over scanned dates).
 //! 5. Identity-order window fast path for float LAG/LEAD and
@@ -98,6 +98,11 @@ fn float_col(rs: &ResultSet, idx: usize) -> Vec<Option<f64>> {
 fn text_col(rs: &ResultSet, idx: usize) -> Vec<Option<String>> {
     match &rs.columns[idx] {
         ResultColumn::Text(v) => v.clone(),
+        // Symbol columns carry ids + dictionary; resolve to text for
+        // comparison (observable output is identical either way).
+        ResultColumn::Symbol { .. } => (0..rs.columns[idx].len())
+            .map(|i| rs.columns[idx].text_at(i).map(str::to_string))
+            .collect(),
         other => panic!("column {idx} is not Text: {other:?}"),
     }
 }

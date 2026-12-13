@@ -1229,6 +1229,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 crate::ResultColumn::Long(_) => Type::INT8,
                 crate::ResultColumn::Float(_) => Type::FLOAT8,
                 crate::ResultColumn::Text(_) => Type::VARCHAR,
+                crate::ResultColumn::Symbol { .. } => Type::VARCHAR,
                 crate::ResultColumn::Timestamp(_) => Type::TIMESTAMP,
             };
             let name = rs
@@ -1316,12 +1317,74 @@ fn row_stream(
     )
 }
 
-fn encode_row_stream_item(rs: &ResultSet, row_idx: usize, fields: &[FieldInfo]) -> DataRowOwned {
-    let mut values = Vec::with_capacity(rs.columns.len());
-    for col in &rs.columns {
-        values.push(column_value(col, row_idx));
+/// Encode one field directly from its result column: text/symbol
+/// cells are written from the borrowed `&str` (no `Value::Text`
+/// clone, no `to_text()` clone). Other kinds keep the `Value` route.
+fn encode_field_from_column(
+    buf: &mut BytesMut,
+    col: &crate::ResultColumn,
+    row_idx: usize,
+    field: &FieldInfo,
+) {
+    let pos = buf.len();
+    buf.put_i32(-1);
+    let mut is_null = false;
+    if field.format() == FieldFormat::Binary {
+        match col {
+            crate::ResultColumn::Bool(v) => match v.get(row_idx).copied().flatten() {
+                Some(b) => buf.put_u8(if b { 1 } else { 0 }),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_i64(x),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Float(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_f64(x),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Timestamp(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => {
+                    let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                    buf.put_i64(us);
+                }
+                None => is_null = true,
+            },
+            crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
+                match col.as_text_at(row_idx) {
+                    Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                    _ => is_null = true,
+                }
+            }
+        }
+    } else {
+        match col.as_text_at(row_idx) {
+            Some(Some(s)) => buf.put_slice(s.as_bytes()),
+            Some(None) => is_null = true,
+            None => match column_value(col, row_idx).to_text() {
+                Some(text) => buf.put_slice(text.as_bytes()),
+                None => is_null = true,
+            },
+        }
     }
-    encode_row_bytes(&values, fields)
+    if !is_null {
+        let len = i32::try_from(buf.len() - pos - 4).unwrap_or(i32::MAX);
+        if let Some(slot) = buf.get_mut(pos..pos + 4) {
+            slot.copy_from_slice(&len.to_be_bytes());
+        }
+    }
+}
+
+fn encode_row_stream_item(rs: &ResultSet, row_idx: usize, fields: &[FieldInfo]) -> DataRowOwned {
+    // NOTE: pgwire's DataRow encoder writes the field count itself.
+    let mut buf = BytesMut::new();
+    for (idx, field) in fields.iter().enumerate() {
+        match rs.columns.get(idx) {
+            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field),
+            None => encode_field(&mut buf, &Value::Null, field),
+        }
+    }
+    DataRowOwned { data: buf }
 }
 
 struct RowStreamState {
@@ -2609,7 +2672,7 @@ where
     .await;
     let response = match result {
         Ok(QueryResult::Rows(rs)) => {
-            match copy::encode_copy_out(&spec, &defs, &rs.rows(), Some(&arming.token)) {
+            match copy::encode_copy_out_rs(&spec, &defs, &rs, Some(&arming.token)) {
                 Ok(chunks) => {
                     let stream = futures::stream::iter(
                         chunks
