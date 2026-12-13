@@ -71,6 +71,10 @@ pub const TX_FAULT_MID_PUBLISH: u32 = 3;
 /// Arm point 4: after all byte moves, before staging cleanup and
 /// the outcome record (crash-after-publish redo, §3.3 A8).
 pub const TX_FAULT_AFTER_PUBLISH_MOVES: u32 = 4;
+/// Arm point 5: inside a zero-copy segment publish, after a
+/// column's segment file was renamed into place (crash with only
+/// some columns renamed; redo must finish the rest).
+pub const TX_FAULT_MID_SEGMENT_RENAME: u32 = 5;
 
 #[cfg(any(test, feature = "fault-inject"))]
 static TX_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
@@ -146,6 +150,11 @@ pub(crate) struct TxRegistry {
     txs: HashMap<u64, StagingTx>,
     pending_seals: Vec<(String, Date)>,
     pending_closes: Vec<(String, Date)>,
+    /// Txids with a live COPY frontend on this node (registered by
+    /// `CopyTxState::new`, removed on resolve/drop). The Raft
+    /// orphan abort skips these: a transaction this node's own
+    /// client is still streaming is not an orphan.
+    live_frontends: HashSet<u64>,
 }
 
 impl TxRegistry {
@@ -233,32 +242,14 @@ impl crate::Engine {
 
     /// Recompute the blocked watermark from the open-tx set and
     /// push it into `ReplState` (no-op without replication state).
-    /// Also refreshes each disk table's auto-seal deferral: while
-    /// any open transaction lands `InPlace` on a table, sealing an
-    /// older partition would permute its invisible tail.
+    /// Serialised end-to-end (compute + store under one lock) so
+    /// concurrent rebuilds from several threads cannot let a stale
+    /// snapshot overwrite a newer watermark.
     fn tx_rebuild_blocked(&self) {
-        let (blocked, inplace_tables): (u64, HashSet<String>) = {
-            let reg = self.tx_registry_lock();
-            let tables = reg
-                .txs
-                .values()
-                .filter(|tx| {
-                    tx.partitions
-                        .values()
-                        .any(|p| p.placement == TxPlacement::InPlace)
-                })
-                .map(|tx| tx.table.clone())
-                .collect();
-            (reg.blocked_before(), tables)
-        };
+        let _serial = crate::lock(&self.tx_rebuild_lock);
+        let blocked = self.tx_registry_lock().blocked_before();
         if let Some(s) = self.replication() {
             s.set_blocked_before(blocked);
-        }
-        if let Ok(catalog) = self.catalog().read() {
-            for handle in catalog.values() {
-                let name = handle.name().to_string();
-                handle.set_auto_seal_deferred(inplace_tables.contains(&name));
-            }
         }
     }
 
@@ -287,42 +278,38 @@ impl crate::Engine {
         ids
     }
 
-    /// Drop every frontend append token on every table (orphan
-    /// abort path: after the abort records are proposed/applied,
-    /// stale claims from a previous leadership term must not block
-    /// INSERTs on the new leader).
-    pub(crate) fn clear_all_append_tokens(&self) {
-        if let Ok(catalog) = self.catalog().read() {
-            for handle in catalog.values() {
-                handle.clear_append_tokens();
-            }
-        }
+    /// Register a live COPY frontend for `txid` on this node
+    /// (orphan abort skips live frontends; see `TxRegistry`).
+    pub(crate) fn tx_frontend_register(&self, txid: u64) {
+        self.tx_registry_lock().live_frontends.insert(txid);
     }
 
-    /// Standalone Segment commit allocation: takeover the
-    /// partition token (verifying it free under `commit_lock`),
-    /// allocate `start = visible`, and persist the allocation in
-    /// the segment start meta file BEFORE the journal COMMIT
-    /// record is written (journal recovery merges at the recorded
-    /// start; apply-time redo reuses the meta file). The token is
-    /// held by the caller until after publish, which excludes
-    /// in-place claims and INSERT appends from the merge range.
-    /// Returns the allocated start; the caller must have waited
-    /// for any previous holder to release (poll) — a holder found
-    /// here is reported so the caller can wait and retry.
+    /// Remove a resolved/dropped COPY frontend registration.
+    pub(crate) fn tx_frontend_unregister(&self, txid: u64) {
+        self.tx_registry_lock().live_frontends.remove(&txid);
+    }
+
+    /// Whether `txid` has a live COPY frontend on this node.
+    pub(crate) fn tx_has_live_frontend(&self, txid: u64) -> bool {
+        self.tx_registry_lock().live_frontends.contains(&txid)
+    }
+
+    /// Standalone Segment commit allocation: allocate
+    /// `start = visible` and persist it in the segment start meta
+    /// file BEFORE the journal COMMIT record is written (journal
+    /// recovery merges at the recorded start; apply-time redo
+    /// reuses the meta file). The caller holds the table
+    /// `commit_guard` across allocation + journal + merge +
+    /// publish (reentrant), so no INSERT append can move
+    /// `visible` between allocation and merge — INSERTs wait out
+    /// only that short commit window, never streaming.
     pub(crate) fn tx_allocate_segment_start(
         &self,
         handle: &TableHandle,
         txid: u64,
         date: Date,
-    ) -> Result<std::result::Result<u64, u64>> {
+    ) -> Result<u64> {
         let _commit = handle.commit_guard();
-        if let Some(other) = handle.append_token_holder(date) {
-            if other != txid {
-                return Ok(Err(other));
-            }
-        }
-        handle.set_append_token(date, txid);
         let visible = handle.row_count_for_date(date)? as u64;
         let part_root = self.tx_partition_root(handle.name(), date).ok_or_else(|| {
             Error::Repl("segment allocation on a disk table without a root".into())
@@ -337,7 +324,7 @@ impl crate::Engine {
                 }
             }
         }
-        Ok(Ok(visible))
+        Ok(visible)
     }
 
     /// Drop all staging state (snapshot swap: the WAL/catalog are
@@ -346,6 +333,7 @@ impl crate::Engine {
     /// on take) — a redo whose commit re-applies payload-only does
     /// not need them.
     pub(crate) fn clear_tx_registry(&self) {
+        let _serial = crate::lock(&self.tx_rebuild_lock);
         self.tx_registry_lock().txs.clear();
         if let Some(s) = self.replication() {
             s.set_blocked_before(0);
@@ -613,15 +601,6 @@ impl crate::Engine {
             .ok_or_else(|| Error::Repl("tx landing on a disk table without a root".into()))?;
         match part.placement {
             TxPlacement::InPlace => {
-                // Record the cross-process visibility bound before
-                // the first bytes land (see `partition::tx_bound_*`):
-                // a read-only open of this root caps its visible
-                // count at `start_row` while the tail is in flight.
-                if prior_rows == 0 {
-                    if let Some(root) = self.root() {
-                        partition::tx_bound_write(root, txid, handle.name(), date, part.start_row)?;
-                    }
-                }
                 // Positional land beyond the watermark, reusing the
                 // legacy Append overlap/verify machinery; the
                 // publish target is deliberately dropped (invisible
@@ -651,15 +630,17 @@ impl crate::Engine {
                 self.ensure_schema_file(&part_root, handle.schema())?;
                 let typed = self.intern_typed_columns(&part.columns)?;
                 for (def, col) in handle.schema().iter().zip(typed.iter()) {
-                    // Segment applies fsync segment files per chunk
-                    // (§2.1): a WAL commit must never reference
-                    // non-durable segment bytes on a follower.
+                    // Segment files are derived state: the WAL chunk
+                    // records (durable) re-create them on replay, and
+                    // the standalone journal COMMIT is written only
+                    // after a once-at-commit fsync of every segment
+                    // file. No per-chunk fsync needed.
                     Self::append_typed_file(
                         &part_root.join(partition::seg_file_name(txid, &def.name)),
                         def.ty.width(),
                         prior_rows,
                         col,
-                        true,
+                        false,
                     )?;
                 }
                 Ok(())
@@ -848,37 +829,45 @@ impl crate::Engine {
 
     /// Remove a registered tx's staging: truncate in-place tails to
     /// their recorded starts, delete segment/staging files, drop
-    /// registry state. Caller holds NO registry lock.
+    /// registry state. Caller holds NO registry lock. The tail is
+    /// truncated and staging deleted BEFORE the registry entry is
+    /// removed (and the blocked watermark rebuilt), so no
+    /// concurrent observer can see the tx gone while its bytes are
+    /// still physically present. The table-gone branch deletes
+    /// staging under the (missing) table's partition roots the
+    /// same way.
     fn tx_discard_registered(&self, txid: u64) -> Result<()> {
-        let removed = self.tx_registry_lock().txs.remove(&txid);
-        let Some(tx) = removed else {
+        #[allow(clippy::type_complexity)]
+        let snapshot: Option<(String, Vec<(Date, TxPlacement, u64)>)> = {
+            let reg = self.tx_registry_lock();
+            reg.txs.get(&txid).map(|tx| {
+                (
+                    tx.table.clone(),
+                    tx.partitions
+                        .iter()
+                        .map(|(d, st)| (*d, st.placement, st.start_row))
+                        .collect(),
+                )
+            })
+        };
+        let Some((table, partitions)) = snapshot else {
             return Ok(());
         };
-        if let Ok(handle) = self.lookup_table(&tx.table) {
+        if let Ok(handle) = self.lookup_table(&table) {
             let _commit = handle.commit_guard();
-            for (date, st) in &tx.partitions {
-                match st.placement {
-                    TxPlacement::InPlace if !handle.is_in_memory() => {
-                        handle.truncate_partition_date(*date, st.start_row)?;
-                    }
-                    _ => {}
+            for (date, placement, start_row) in &partitions {
+                if *placement == TxPlacement::InPlace && !handle.is_in_memory() {
+                    handle.truncate_partition_date(*date, *start_row)?;
                 }
                 self.delete_staging_files_for(&handle, txid, *date);
-                // Bound file goes only after the tail is cut back:
-                // a read-only open must never observe rows beyond
-                // the bound while they are still physically present.
-                if st.placement == TxPlacement::InPlace {
-                    if let Some(root) = self.root() {
-                        partition::tx_bound_delete(root, txid, &tx.table, *date);
-                    }
-                }
             }
         } else if let Some(root) = self.root() {
-            for date in tx.partitions.keys() {
-                let part_root = root.join(date.to_string()).join(&tx.table);
+            for (date, _, _) in &partitions {
+                let part_root = root.join(date.to_string()).join(&table);
                 partition::delete_tx_staging_in_partition(&part_root, txid);
             }
         }
+        self.tx_registry_lock().txs.remove(&txid);
         self.tx_rebuild_blocked();
         Ok(())
     }
@@ -1083,10 +1072,28 @@ impl crate::Engine {
                                 )));
                             }
                             Err(e) => {
-                                return Err(Error::CorruptColumnFile(format!(
-                                    "TxCommit tx {txid} segment {} missing: {e}",
-                                    seg.display()
-                                )));
+                                // Zero-copy publish may already have
+                                // renamed this column into place (or a
+                                // start-0 merge completed before a
+                                // crash): the live file holding the
+                                // full expected width is the renamed
+                                // segment. Standalone journal redo
+                                // (recorded start > 0, merged end in
+                                // place) lands here too.
+                                let storage = partition::resolve_storage_dir(&part_root);
+                                let live_len = std::fs::metadata(storage.join(&def.name))
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                let merged_end = part
+                                    .start_row
+                                    .saturating_add(part.row_count)
+                                    .saturating_mul(def.ty.width() as u64);
+                                if live_len != want && live_len != merged_end {
+                                    return Err(Error::CorruptColumnFile(format!(
+                                        "TxCommit tx {txid} segment {} missing: {e}",
+                                        seg.display()
+                                    )));
+                                }
                             }
                         }
                     }
@@ -1143,8 +1150,6 @@ impl crate::Engine {
                             .and_then(|tx| tx.partitions.get(&part.date))
                             .and_then(|st| st.allocated_start)
                             .or_else(|| self.seg_start_read(&part_root, txid));
-                        let visible = handle.row_count_for_date(part.date)? as u64;
-                        let physical = handle.physical_row_count_for_date(part.date)? as u64;
                         let start = match known_start {
                             Some(s) => s,
                             None => {
@@ -1152,6 +1157,7 @@ impl crate::Engine {
                                 // allocation BEFORE the merge so
                                 // crash-mid-merge redo truncates to
                                 // the same start (§3.2).
+                                let visible = handle.row_count_for_date(part.date)? as u64;
                                 self.seg_start_write(&part_root, txid, visible)?;
                                 if let Some(tx) = reg.txs.get_mut(&txid) {
                                     if let Some(st) = tx.partitions.get_mut(&part.date) {
@@ -1162,24 +1168,78 @@ impl crate::Engine {
                             }
                         };
                         let end = start.saturating_add(part.row_count);
-                        let already = visible == end && physical == end;
-                        if !already {
-                            if visible != start {
-                                return Err(Error::LogGap(format!(
-                                    "TxCommit Segment tx {txid} partition {}: visible={visible} \
-                                     != allocated start={start} (predecessor commit missing?)",
-                                    part.date
-                                )));
-                            }
+                        // Zero-copy states (clean, torn mid-rename,
+                        // or fully renamed): every live column is
+                        // empty or exactly the segment width, and
+                        // every segment is either intact or already
+                        // renamed (live at full width). The strict
+                        // visible/physical counts below cannot run
+                        // here — a torn live generation fails their
+                        // column-length consistency check — and the
+                        // merge itself is idempotent over exactly
+                        // these states. Sound because start==0 was
+                        // allocated against an empty partition and
+                        // log/journal order prevents any append from
+                        // applying between allocation and this merge.
+                        let zero_copy_state = start == 0
+                            && part.row_count > 0
+                            && handle.schema().iter().all(|def| {
+                                let want = part.row_count.saturating_mul(def.ty.width() as u64);
+                                let seg = part_root.join(partition::seg_file_name(txid, &def.name));
+                                let seg_full =
+                                    std::fs::metadata(&seg).is_ok_and(|m| m.len() == want);
+                                let storage = partition::resolve_storage_dir(&part_root);
+                                let live_len = std::fs::metadata(storage.join(&def.name))
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                (live_len == 0 || live_len == want)
+                                    && (seg_full || live_len == want)
+                            });
+                        if zero_copy_state {
+                            handle.drop_partition_writer(part.date)?;
+                            let mut on_renamed =
+                                || tx_fault_checkpoint(TX_FAULT_MID_SEGMENT_RENAME);
                             partition::merge_segment_into_live(
                                 &part_root,
                                 handle.schema(),
                                 txid,
                                 start,
                                 part.row_count,
+                                &mut on_renamed,
                             )?;
+                            end as usize
+                        } else {
+                            let visible = handle.row_count_for_date(part.date)? as u64;
+                            let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                            let already = visible == end && physical == end;
+                            if !already {
+                                if visible != start {
+                                    return Err(Error::LogGap(format!(
+                                    "TxCommit Segment tx {txid} partition {}: visible={visible} \
+                                     != allocated start={start} (predecessor commit missing?)",
+                                    part.date
+                                )));
+                                }
+                                if start == 0 {
+                                    // Zero-copy rename may replace the live
+                                    // files: close cached writers holding
+                                    // the old inodes first (an append to
+                                    // an unlinked inode would be lost).
+                                    handle.drop_partition_writer(part.date)?;
+                                }
+                                let mut on_renamed =
+                                    || tx_fault_checkpoint(TX_FAULT_MID_SEGMENT_RENAME);
+                                partition::merge_segment_into_live(
+                                    &part_root,
+                                    handle.schema(),
+                                    txid,
+                                    start,
+                                    part.row_count,
+                                    &mut on_renamed,
+                                )?;
+                            }
+                            end as usize
                         }
-                        end as usize
                     }
                     (false, TxPlacement::NewPartition) => {
                         let part_root = self
@@ -1213,15 +1273,6 @@ impl crate::Engine {
             // (above), deleted now; registry entry dropped.
             for part in partitions {
                 self.delete_staging_files_for(&handle, txid, part.date);
-                // The commit marker is durable and the bytes are
-                // in place: the cross-process visibility bound has
-                // served its purpose. Callers publish the returned
-                // targets immediately after this apply returns.
-                if part.placement == TxPlacement::InPlace {
-                    if let Some(root) = self.root() {
-                        partition::tx_bound_delete(root, txid, table, part.date);
-                    }
-                }
             }
             reg.txs.remove(&txid);
         }
@@ -1624,7 +1675,11 @@ mod tests {
             placement: TxPlacement::InPlace,
             start_row,
             columns: vec![
-                ColumnData::Timestamp((0..rows).map(|i| 1_765_440_000_000_000_000 + i as i64).collect()),
+                ColumnData::Timestamp(
+                    (0..rows)
+                        .map(|i| 1_765_440_000_000_000_000 + i as i64)
+                        .collect(),
+                ),
                 ColumnData::SymbolStr(vec![Some("NVDA".to_string()); rows]),
                 ColumnData::Float(vec![9.0; rows]),
             ],
@@ -1683,16 +1738,13 @@ mod tests {
             2,
             "tail truncated back to seed"
         );
-        let bound_dir = root.join(".txbound");
-        let bounds_left = std::fs::read_dir(&bound_dir).map(|rd| rd.count()).unwrap_or(0);
-        assert_eq!(bounds_left, 0, "visibility bound deleted with the tail");
     }
 
     /// Review item 2 (table-gone branch): discarding a tx whose
-    /// table was dropped must also delete its `.txbound` files,
-    /// or a stale bound would hide committed rows forever.
+    /// table was dropped cleans its staging files and registry
+    /// state instead of stranding them.
     #[test]
-    fn tx_discard_table_gone_deletes_txbounds() {
+    fn tx_discard_table_gone_cleans_up() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let engine = tx_test_engine(&root);
@@ -1701,13 +1753,25 @@ mod tests {
         engine
             .tx_land_local_chunk(7002, 0, &[tx_test_chunk(date, 2, 1)])
             .expect("land");
-        let bound_dir = root.join(".txbound");
-        let bounds_before = std::fs::read_dir(&bound_dir).map(|rd| rd.count()).unwrap_or(0);
-        assert_eq!(bounds_before, 1, "bound recorded at first touch");
 
         engine.execute("DROP TABLE trades").expect("drop");
         engine.tx_abort_local(7002).expect("abort table-gone tx");
-        let bounds_left = std::fs::read_dir(&bound_dir).map(|rd| rd.count()).unwrap_or(0);
-        assert_eq!(bounds_left, 0, "table-gone discard must delete .txbound files");
+        assert!(
+            !engine.open_tx_ids_snapshot().contains(&7002),
+            "table-gone tx deregistered"
+        );
+        let part_root = root.join(date.to_string()).join("trades");
+        let staging_left = std::fs::read_dir(&part_root)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with(".seg-7002--"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(staging_left, 0, "table-gone discard deletes staging");
     }
 }

@@ -302,6 +302,22 @@ pub(crate) fn publish_new_partition(
     Ok(live_partition_rows(partition_root, schema))
 }
 
+/// Rename `src` onto `dst`, replacing an existing destination
+/// (atomic on Unix; remove-then-rename fallback elsewhere — a
+/// crash in the gap is redo-safe: the segment is either still
+/// present under its old name or already correct at `dst`).
+fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) if dst.exists() => {
+            fs::remove_file(dst)?;
+            fs::rename(src, dst)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Merge a `Segment` transaction's segment files into the live
 /// generation at `start_row` (design §3.2): truncate live column
 /// files to `start_row`, stream-copy each segment (64 KiB buffer),
@@ -309,14 +325,58 @@ pub(crate) fn publish_new_partition(
 /// truncates to the same start and re-copies from the retained
 /// segments. Segment byte lengths must be exactly
 /// `row_count × width` per column (fsynced before the marker).
+///
+/// Zero-copy publish (owner decision): when `start_row == 0` and
+/// every live column file is either empty or already holds exactly
+/// `row_count` rows (a previous partially-renamed attempt), the
+/// segment files are renamed into the live generation instead of
+/// copied — backfilling an empty date costs no data copy. Per
+/// column: (segment present, live empty) renames; (segment gone,
+/// live full) was already renamed by a crashed attempt.
+/// `on_renamed` runs after each rename (fault injection joins a
+/// crash there in tests). Callers must drop cached partition
+/// writers for the date first (a writer holding the replaced
+/// inode open would append into an unlinked file) and fsync the
+/// segment files before the commit marker.
 pub(crate) fn merge_segment_into_live(
     partition_root: &Path,
     schema: &[ColumnDef],
     txid: u64,
     start_row: u64,
     row_count: u64,
+    on_renamed: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     use std::io::{Read, Write};
+    let storage = resolve_storage_dir(partition_root);
+    if start_row == 0 && row_count > 0 {
+        let mut zero_ok = true;
+        for def in schema {
+            let want = row_count.saturating_mul(def.ty.width() as u64);
+            let seg = partition_root.join(seg_file_name(txid, &def.name));
+            let seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
+            let live_len = fs::metadata(storage.join(&def.name))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let live_ok = live_len == 0 || live_len == want;
+            if !live_ok || (!seg_full && live_len != want) {
+                zero_ok = false;
+                break;
+            }
+        }
+        if zero_ok {
+            fs::create_dir_all(&storage)?;
+            for def in schema {
+                let seg = partition_root.join(seg_file_name(txid, &def.name));
+                if seg.exists() {
+                    rename_replace(&seg, &storage.join(&def.name))?;
+                    on_renamed()?;
+                }
+            }
+            sync_dir_best_effort(&storage);
+            sync_dir_best_effort(partition_root);
+            return Ok(());
+        }
+    }
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
         let want = row_count.saturating_mul(def.ty.width() as u64);
@@ -339,7 +399,6 @@ pub(crate) fn merge_segment_into_live(
         }
     }
     truncate_partition_tail(partition_root, schema, start_row)?;
-    let storage = resolve_storage_dir(partition_root);
     fs::create_dir_all(&storage)?;
     let mut buf = vec![0u8; 64 * 1024];
     for def in schema {
@@ -380,104 +439,11 @@ pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
     let _ = fs::remove_dir_all(partition_root.join(copy_tmp_dir_name(txid)));
 }
 
-/// --- Cross-process visibility bounds for in-place TX tails ---
-///
-/// A writer process landing an `InPlace` transaction writes real
-/// bytes beyond the visible watermark into the live column files.
-/// A second process opened read-only cannot see the writer's
-/// in-memory visible map (and refreshes its own from physical
-/// lengths, which would expose the uncommitted tail). To bound
-/// read-only visibility, the writer records one small bound file
-/// per in-place partition at first touch:
-/// `<root>/.txbound/<txid>-<date>-<table>` containing the
-/// transaction's `start_row`. The file is created before the first
-/// chunk lands and deleted after the tail is truncated (abort) or
-/// published (commit). Read-only opens take
-/// `visible = min(physical, bound)`; recovery deletes bound files
-/// for every journal it processes, and WAL replay re-derives them
-/// (chunk re-land rewrites them, commit/abort apply deletes them),
-/// so a stale bound cannot hide committed rows after recovery.
-fn tx_bound_dir(root: &Path) -> PathBuf {
-    root.join(".txbound")
-}
-
-fn tx_bound_path(root: &Path, txid: u64, table: &str, date: crate::types::Date) -> PathBuf {
-    tx_bound_dir(root).join(format!("{txid}-{date}-{table}"))
-}
-
-/// Record the visibility bound for one in-place partition of an
-/// open transaction (created at first touch, before bytes land).
-pub(crate) fn tx_bound_write(
-    root: &Path,
-    txid: u64,
-    table: &str,
-    date: crate::types::Date,
-    start_row: u64,
-) -> Result<()> {
-    let dir = tx_bound_dir(root);
-    fs::create_dir_all(&dir)?;
-    let path = tx_bound_path(root, txid, table, date);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)?;
-    use std::io::Write as _;
-    f.write_all(start_row.to_string().as_bytes())?;
-    Ok(())
-}
-
-/// Delete one partition's visibility bound file (best-effort).
-pub(crate) fn tx_bound_delete(root: &Path, txid: u64, table: &str, date: crate::types::Date) {
-    let _ = fs::remove_file(tx_bound_path(root, txid, table, date));
-}
-
-/// Delete every visibility bound file of one transaction
-/// (best-effort; journal recovery and orphan GC call this).
-pub(crate) fn tx_bound_delete_tx(root: &Path, txid: u64) {
-    let Ok(entries) = fs::read_dir(tx_bound_dir(root)) else {
-        return;
-    };
-    let prefix = format!("{txid}-");
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with(&prefix) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// The smallest visibility bound recorded for `(table, date)`
-/// across all open transactions, if any. Used by read-only opens
-/// and by visible-map seeding to keep uncommitted in-place tails
-/// invisible across processes.
-pub(crate) fn tx_bound_start(root: &Path, table: &str, date: crate::types::Date) -> Option<u64> {
-    let Ok(entries) = fs::read_dir(tx_bound_dir(root)) else {
-        return None;
-    };
-    let suffix = format!("-{date}-{table}");
-    let mut best: Option<u64> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        // `<txid>-<date>-<table>`: strip the txid segment, then the
-        // remainder must be exactly `<date>-<table>`.
-        let Some(rest) = name.split_once('-').map(|(_, r)| r) else {
-            continue;
-        };
-        if !rest.starts_with(&format!("{date}-")) || !name.ends_with(&suffix) {
-            continue;
-        }
-        if let Ok(text) = fs::read_to_string(entry.path()) {
-            if let Ok(start) = text.trim().parse::<u64>() {
-                best = Some(best.map_or(start, |b| b.min(start)));
-            }
-        }
-    }
-    best
-}
-
+/// NOTE (owner decision, INSERT priority): the COPY frontend emits
+/// only `Segment` placements — segment bytes never enter live files
+/// until the commit merge — so live files always hold committed
+/// rows only and no cross-process visibility bound (the former
+/// `.txbound/` mechanism for in-place tails) is needed.
 /// Orphan staging GC (design §2.4 step 5): delete `.seg-<txid>--*`
 /// files and `.copy-tmp-<txid>` directories under every partition
 /// root whose txid is not in `keep_txids`. Callers pass the live
@@ -871,7 +837,12 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                         // transaction's own merge.
                         if phys != start_row.saturating_add(*row_count) {
                             merge_segment_into_live(
-                                &part_root, &schema, txid, *start_row, *row_count,
+                                &part_root,
+                                &schema,
+                                txid,
+                                *start_row,
+                                *row_count,
+                                &mut || Ok(()),
                             )?;
                         }
                     }
@@ -905,10 +876,7 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 }
             }
         }
-        // The transaction is resolved by recovery either way:
-        // drop its cross-process visibility bounds now that the
-        // physical state matches the outcome above.
-        tx_bound_delete_tx(root, txid);
+        // The transaction is resolved by recovery either way.
         // Journal deleted last (after its roll-forward/truncation),
         // so a crash mid-recovery replays the same steps idempotently.
         let _ = fs::remove_file(&path);
@@ -2352,26 +2320,5 @@ mod tests {
         cleanup_tx_staging(dir.path(), &keep).expect("gc");
         assert!(!dead.exists(), "orphan staging collected");
         assert!(live.exists(), "live tx staging kept");
-    }
-
-    /// Review item 7: stale `.txbound` entries hide committed rows
-    /// forever, so the orphan GC must delete bounds whose txid is
-    /// not kept, and keep bounds of live transactions.
-    #[test]
-    fn cleanup_tx_staging_removes_stale_txbounds() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let date = Date::new(2026, 12, 11).expect("date");
-        tx_bound_write(dir.path(), 30, "trades", date, 5).expect("live bound");
-        tx_bound_write(dir.path(), 31, "trades", date, 0).expect("stale bound");
-        let keep: std::collections::HashSet<u64> = [30].into_iter().collect();
-        cleanup_tx_staging(dir.path(), &keep).expect("gc");
-        assert!(
-            tx_bound_path(dir.path(), 30, "trades", date).exists(),
-            "live tx bound kept"
-        );
-        assert!(
-            !tx_bound_path(dir.path(), 31, "trades", date).exists(),
-            "stale tx bound collected"
-        );
     }
 }

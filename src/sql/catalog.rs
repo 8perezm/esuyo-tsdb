@@ -574,11 +574,6 @@ pub struct DiskTable {
     /// (writers pre-insert it before their first bytes land, so a
     /// concurrent reader can never lazy-load a mid-append tail).
     visible: std::sync::Mutex<HashMap<Date, usize>>,
-    /// Append-token registry (design §2.5): per-partition token of the
-    /// last published append. Empty until task A3 registers tokens;
-    /// reserved here so the publish path has one home for it.
-    #[allow(dead_code)]
-    append_tokens: std::sync::Mutex<HashMap<Date, u64>>,
     /// Opened read-only (another process holds the writer lock):
     /// snapshots refresh the visible watermark from physical lengths
     /// on every read, preserving the pre-A1 serving semantics (the
@@ -646,47 +641,24 @@ impl DiskTable {
     /// propagate: a lazy load against a corrupt partition must not
     /// silently publish a guessed count.
     fn visible_count(&self, date: Date) -> Result<usize> {
-        // Cross-process bound: an open in-place COPY transaction in
-        // the writer process records its start_row in
-        // `<root>/.txbound/`; physical lengths include its invisible
-        // tail, so visibility is capped at the bound. This matters
-        // most for read-only handles (which refresh from physical on
-        // every call and would otherwise expose the tail), and for
-        // the lazy-seed path after a snapshot install that carried
-        // an open transaction's tail (and its bound file) along.
-        let bounded = |physical: usize, root: &Path, name: &str| -> usize {
-            match crate::partition::tx_bound_start(root, name, date) {
-                Some(start) => physical.min(start as usize),
-                None => physical,
-            }
-        };
+        // Live files only ever hold committed rows (the COPY
+        // frontend lands Segment files and merges at commit), so
+        // physical lengths are the visibility truth here.
         if self.read_only {
-            let (physical, root, name) = {
+            let physical = {
                 let table = self.lock();
-                let physical = table.partition(date)?.live_row_count()?;
-                (
-                    physical,
-                    table.root_dir().to_path_buf(),
-                    table.name().to_string(),
-                )
+                table.partition(date)?.live_row_count()?
             };
-            let visible = bounded(physical, &root, &name);
-            crate::lock(&self.visible).insert(date, visible);
-            return Ok(visible);
+            crate::lock(&self.visible).insert(date, physical);
+            return Ok(physical);
         }
         if let Some(v) = crate::lock(&self.visible).get(&date).copied() {
             return Ok(v);
         }
-        let (physical, root, name) = {
+        let seeded = {
             let table = self.lock();
-            let physical = table.partition(date)?.live_row_count()?;
-            (
-                physical,
-                table.root_dir().to_path_buf(),
-                table.name().to_string(),
-            )
+            table.partition(date)?.live_row_count()?
         };
-        let seeded = bounded(physical, &root, &name);
         let mut visible = crate::lock(&self.visible);
         Ok(*visible.entry(date).or_insert(seeded))
     }
@@ -938,8 +910,12 @@ pub struct TableHandle {
     /// computed against a stable pre-statement watermark. Replicated
     /// apply is serialized by the engine repl write lock instead and
     /// does not take this lock (except seal/close apply, which keeps
-    /// the standalone ordering identical in both modes).
-    commit_lock: std::sync::Mutex<()>,
+    /// the standalone ordering identical in both modes). Reentrant
+    /// so the standalone COPY commit can hold it across segment
+    /// allocation + journal + the apply-time merge (which re-takes
+    /// it): INSERTs then wait only for that short commit window,
+    /// never for streaming.
+    commit_lock: parking_lot::ReentrantMutex<()>,
     /// Publish gate for the visible-row watermark (design §3.6):
     /// snapshot acquisition takes it read-shared (grouped, once per
     /// query, so a multi-partition query cannot straddle a publish);
@@ -1250,8 +1226,8 @@ impl TableHandle {
 
     /// Statement-writer serialization lock for this table (see the
     /// `commit_lock` field docs).
-    pub(crate) fn commit_guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        crate::lock(&self.commit_lock)
+    pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+        self.commit_lock.lock()
     }
 
     /// Publish `rows` as the visible row count of `date` (disk tables
@@ -1278,82 +1254,13 @@ impl TableHandle {
         }
     }
 
-    // --- Append tokens (design §2.5; COPY frontend, task A3) ---
-    //
-    // The token registry maps a partition date to the txid of the
-    // open transaction landing `InPlace` there. It is a registry
-    // entry, not a held lock: claims are atomic under the registry
-    // mutex (callers additionally serialise claims against INSERT
-    // reservation per mode — standalone `commit_lock`, manual
-    // `repl_write_lock`, Raft pipeline submit lock — so a claim and
-    // a positional reservation can never interleave). INSERT
-    // writers that find a touched partition token-held by another
-    // transaction wait (holding no locks) until release.
-
-    /// Current append-token holder for `date` (`None` = free or
-    /// in-memory table).
-    pub(crate) fn append_token_holder(&self, date: Date) -> Option<u64> {
+    /// Flush and drop the cached partition writer for `date`
+    /// (zero-copy segment publish must close writers that hold the
+    /// replaced inode open; see `Table::drop_writer_for_date`).
+    pub(crate) fn drop_partition_writer(&self, date: Date) -> Result<()> {
         match &self.kind {
-            TableKind::Disk(disk) => crate::lock(&disk.append_tokens).get(&date).copied(),
-            TableKind::Mem(_) => None,
-        }
-    }
-
-    /// Claim the append token for `date` for `txid` if free.
-    /// Returns `true` when this call claimed it. The caller must
-    /// serialise against INSERT reservation for the mode (see the
-    /// section comment) — this method alone only makes the
-    /// check-and-insert atomic against other claims.
-    pub(crate) fn try_claim_append_token(&self, date: Date, txid: u64) -> bool {
-        match &self.kind {
-            TableKind::Disk(disk) => {
-                let mut tokens = crate::lock(&disk.append_tokens);
-                match tokens.get(&date) {
-                    None => {
-                        tokens.insert(date, txid);
-                        true
-                    }
-                    Some(holder) => *holder == txid,
-                }
-            }
-            TableKind::Mem(_) => true,
-        }
-    }
-
-    /// Insert (or overwrite) the append token for `date`. Used by
-    /// the standalone Segment-commit allocation, which takes the
-    /// token under `commit_lock` after verifying it is free.
-    pub(crate) fn set_append_token(&self, date: Date, txid: u64) {
-        if let TableKind::Disk(disk) = &self.kind {
-            crate::lock(&disk.append_tokens).insert(date, txid);
-        }
-    }
-
-    /// Release every append token held by `txid` on this table
-    /// (abort/commit cleanup where the caller did not track the
-    /// exact dates, e.g. standalone Segment allocation).
-    pub(crate) fn release_append_tokens_for(&self, txid: u64) {
-        if let TableKind::Disk(disk) = &self.kind {
-            let mut tokens = crate::lock(&disk.append_tokens);
-            tokens.retain(|_, holder| *holder != txid);
-        }
-    }
-
-    /// Drop every append token of this table (leadership change /
-    /// orphan abort: stale claims from a previous term must not
-    /// block INSERTs on the new leader).
-    pub(crate) fn clear_append_tokens(&self) {
-        if let TableKind::Disk(disk) = &self.kind {
-            crate::lock(&disk.append_tokens).clear();
-        }
-    }
-
-    /// Defer (or re-enable) auto-seal of older partitions while an
-    /// in-place COPY tail is open on this table (see
-    /// `Table::set_auto_seal_deferred`).
-    pub(crate) fn set_auto_seal_deferred(&self, deferred: bool) {
-        if let TableKind::Disk(disk) = &self.kind {
-            disk.lock().set_auto_seal_deferred(deferred);
+            TableKind::Disk(disk) => disk.lock().drop_writer_for_date(date),
+            TableKind::Mem(_) => Ok(()),
         }
     }
 
@@ -1495,7 +1402,7 @@ impl TableHandle {
             schema,
             kind: TableKind::Mem(mem),
             cluster_by: None,
-            commit_lock: std::sync::Mutex::new(()),
+            commit_lock: parking_lot::ReentrantMutex::new(()),
             publish_gate: PublishGate::new(),
         }))
     }
@@ -1542,24 +1449,10 @@ impl TableHandle {
                 // Single-partition direct append: serialize against
                 // whole-statement writers, pre-insert the watermark,
                 // then publish immediately (one partition = atomic
-                // by itself). An open in-place COPY transaction on
-                // this partition owns its tail: wait (holding no
-                // locks) for its token to release rather than
-                // appending into the invisible range.
-                while self.append_token_holder(date).is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                // by itself). A streaming COPY never touches live
+                // files, so nothing waits here except a commit
+                // merge briefly holding the same lock.
                 let _commit = self.commit_guard();
-                // Re-check under the commit lock: a COPY claim also
-                // takes it (standalone), so the token set is stable
-                // here; if a holder appeared in the gap, wait again.
-                if self.append_token_holder(date).is_some() {
-                    drop(_commit);
-                    while self.append_token_holder(date).is_some() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    return self.append_rows(date, rows, mem_symbols);
-                }
                 let visible_before = disk.ensure_visible_entry(date)?;
                 let columns = build_disk_columns(&self.schema, rows)?;
                 let appended = {
@@ -2272,23 +2165,7 @@ impl crate::Engine {
                         for date in dates {
                             match table.partition(date) {
                                 Ok(partition) => {
-                                    // Cap the seed at any open
-                                    // transaction's recorded bound
-                                    // (`<root>/.txbound/`): physical
-                                    // lengths include uncommitted
-                                    // in-place COPY tails carried by
-                                    // a snapshot install or a
-                                    // read-only open, and those rows
-                                    // must stay invisible until the
-                                    // transaction resolves.
-                                    let physical = partition.physical_min_row_count();
-                                    let seeded = match self.root().and_then(|root| {
-                                        crate::partition::tx_bound_start(root, &name, date)
-                                    }) {
-                                        Some(start) => physical.min(start as usize),
-                                        None => physical,
-                                    };
-                                    visible.insert(date, seeded);
+                                    visible.insert(date, partition.physical_min_row_count());
                                 }
                                 Err(e) => {
                                     eprintln!(
@@ -2311,7 +2188,6 @@ impl crate::Engine {
                     cache: std::sync::Mutex::new(PartitionCacheState::default()),
                     capacity: self.options.partition_cache_capacity,
                     visible: std::sync::Mutex::new(visible),
-                    append_tokens: std::sync::Mutex::new(HashMap::new()),
                     read_only,
                 }))
             }
@@ -2321,7 +2197,7 @@ impl crate::Engine {
             schema,
             kind,
             cluster_by,
-            commit_lock: std::sync::Mutex::new(()),
+            commit_lock: parking_lot::ReentrantMutex::new(()),
             publish_gate: PublishGate::new(),
         }))
     }
@@ -2426,48 +2302,6 @@ mod tests {
         );
         // Absent partitions are unaffected by the corruption.
         assert_eq!(handle.row_count_for_date(absent).expect("absent ok"), 0);
-    }
-
-    /// Review item 8: `append_rows` waits for the partition append
-    /// token with a loop (it previously recursed into itself when
-    /// the holder reappeared under the commit lock). The token
-    /// holder is another tx; once it releases, the append lands
-    /// exactly once and publishes.
-    #[test]
-    fn append_rows_waits_for_token_release() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let engine = Arc::new(Engine::open(dir.path()).expect("open"));
-        engine
-            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
-            .expect("create");
-        let handle = engine.lookup_table("t").expect("lookup");
-        let date = Date::new(2026, 12, 11).expect("date");
-        engine
-            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 0)")
-            .expect("seed");
-        handle.set_append_token(date, 999);
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        {
-            let h = Arc::clone(&handle);
-            std::thread::spawn(move || {
-                let rows = vec![vec![
-                    Value::Timestamp(1_765_440_000_000_000_000),
-                    Value::Long(7),
-                ]];
-                let _ = tx.send(h.append_rows(date, &rows, None).map(|n| n == 1).unwrap_or(false));
-            });
-        }
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
-            "append_rows must wait while the token is held"
-        );
-        handle.release_append_tokens_for(999);
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_secs(15))
-                .expect("append completes after release"),
-            "append_rows failed after token release"
-        );
-        assert_eq!(handle.row_count_for_date(date).expect("count"), 2);
     }
 
     /// Public write-path audit (A1 continuation): every catalog write

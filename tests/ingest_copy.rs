@@ -188,7 +188,7 @@ async fn copy_mid_error_discards_all_rows() {
         .unwrap_or_else(|| err.to_string());
     assert!(msg.contains("not-a-number"), "{msg}");
     assert_eq!(count(&client, "trades").await, 0);
-    // The aborted COPY released its append tokens: a follow-up COPY
+    // The aborted COPY's staging was discarded: a follow-up COPY
     // on the same partition succeeds and lands exactly its rows.
     let n = copy_in_payload(
         &client,
@@ -790,9 +790,10 @@ async fn copy_ts_out_of_range_errors_all_formats() {
 }
 
 // ---------------------------------------------------------------------------
-// Atomic COPY gaps (A3): open COPYs must not stall unrelated work
-// (gap 4) and a vanished client must abort its transaction (gap 2).
-// These need a disk engine (append tokens/bounds are disk state).
+// Atomic COPY gaps (A3; owner decision: INSERT priority): an open
+// COPY must not stall INSERTs — same table+date included — and a
+// vanished client must abort its transaction (gap 2). These need
+// a disk engine (segment files are disk state).
 // ---------------------------------------------------------------------------
 
 async fn start_disk_server(
@@ -814,21 +815,16 @@ async fn start_disk_server(
     (addr, server, engine)
 }
 
-fn bound_file_count(root: &std::path::Path) -> usize {
-    std::fs::read_dir(root.join(".txbound"))
-        .map(|rd| rd.count())
-        .unwrap_or(0)
-}
-
-async fn wait_for_bound(root: &std::path::Path, nonempty: bool) {
+async fn wait_for_no_seg_files(root: &std::path::Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        if (bound_file_count(root) > 0) == nonempty {
+        if seg_file_count(root) == 0 {
             return;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "bound files never became nonempty={nonempty}"
+            "segment files never disappeared (saw {})",
+            seg_file_count(root)
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
@@ -845,11 +841,16 @@ fn spawn_insert(engine: Arc<Engine>, sql: &'static str) -> std::sync::mpsc::Rece
 }
 
 #[tokio::test]
-async fn copy_open_blocks_only_its_partition() {
-    // Gap 4: while a COPY holds its partition's append token, an
-    // INSERT on a different partition proceeds immediately, reads
-    // see none of the COPY rows, and a same-partition INSERT waits
-    // only until the COPY commits (then lands after them).
+async fn copy_open_does_not_block_inserts() {
+    // Owner decision (INSERT priority): while a COPY is streaming
+    // (Segment files only, live files untouched), INSERTs on other
+    // partitions AND on the very same partition proceed
+    // immediately; reads see none of the COPY rows until commit.
+    // The same-partition INSERT lands first; the COPY's segment
+    // allocates its start after it at commit. Regression guard:
+    // under the superseded in-place-token design the
+    // same-partition INSERT blocked until CopyDone and this test's
+    // pre-commit receive timed out.
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let (addr, server, engine) = start_disk_server(&root, 2).await;
@@ -863,8 +864,8 @@ async fn copy_open_blocks_only_its_partition() {
         b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
     )
     .await;
-    // chunk_rows=2: the flush landed invisibly (bound recorded).
-    wait_for_bound(&root, true).await;
+    // chunk_rows=2: the flush landed invisibly in segment files.
+    wait_for_seg_files(&root, 4).await;
     assert_eq!(
         count(&client, "trades").await,
         0,
@@ -882,18 +883,25 @@ async fn copy_open_blocks_only_its_partition() {
         "other-partition INSERT failed"
     );
 
+    // The crucial case: same table+date as the open COPY, and the
+    // COPY has NOT committed yet when the INSERT completes.
     let rx_same = spawn_insert(
         engine.clone(),
         "INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'IBM', 1.0, 1)",
     );
     assert!(
         rx_same
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .is_err(),
-        "same-partition INSERT must wait for the append token"
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("same-partition INSERT must not wait for the open COPY"),
+        "same-partition INSERT failed"
+    );
+    assert_eq!(
+        count(&client, "trades").await,
+        2,
+        "both INSERTs visible while COPY still open; COPY rows still invisible"
     );
 
-    // Commit the COPY; the waiting INSERT then lands after its rows.
+    // Commit the COPY; its rows publish after the INSERT's.
     raw.send_frontend(b'c', &[]).await;
     let mut saw_done_tag = false;
     loop {
@@ -906,13 +914,11 @@ async fn copy_open_blocks_only_its_partition() {
         }
     }
     assert!(saw_done_tag, "COPY must succeed at CopyDone");
-    assert!(
-        rx_same
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("waiting INSERT completes after COPY commit"),
-        "waiting INSERT failed"
+    assert_eq!(
+        count(&client, "trades").await,
+        4,
+        "COPY rows publish after the interleaved INSERT rows"
     );
-    assert_eq!(count(&client, "trades").await, 4);
     server.shutdown().await;
 }
 
@@ -920,8 +926,8 @@ async fn copy_open_blocks_only_its_partition() {
 async fn copy_disconnect_without_done_discards_rows() {
     // Gap 2: the client vanishes mid-COPY (socket drop, no
     // CopyDone/CopyFail). The server must abort the transaction:
-    // bound/tail discarded and append token released so the next
-    // writer to the partition is not stuck behind a ghost.
+    // segment staging discarded so the next writer to the
+    // partition is not stuck behind a ghost.
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let (addr, server, engine) = start_disk_server(&root, 2).await;
@@ -935,10 +941,10 @@ async fn copy_disconnect_without_done_discards_rows() {
         b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
     )
     .await;
-    wait_for_bound(&root, true).await;
+    wait_for_seg_files(&root, 4).await;
     drop(raw); // abrupt disconnect: no CopyDone, no CopyFail
 
-    wait_for_bound(&root, false).await;
+    wait_for_no_seg_files(&root).await;
     assert_eq!(
         count(&client, "trades").await,
         0,
@@ -958,7 +964,8 @@ async fn copy_disconnect_without_done_discards_rows() {
 }
 
 // ---------------------------------------------------------------------------
-// Review item 5: crossing COPYs must not deadlock forever at commit.
+// Crossing COPYs: both stream Segment files on both dates and
+// commit concurrently — commits serialise briefly, both succeed.
 // ---------------------------------------------------------------------------
 
 fn seg_file_count(root: &std::path::Path) -> usize {
@@ -979,20 +986,6 @@ fn seg_file_count(root: &std::path::Path) -> usize {
         }
     }
     total
-}
-
-async fn wait_for_bound_count(root: &std::path::Path, want: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        if bound_file_count(root) >= want {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "bound files never reached {want}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
 }
 
 async fn wait_for_seg_files(root: &std::path::Path, want: usize) {
@@ -1045,13 +1038,14 @@ fn copy_outcome(msgs: &[(u8, Vec<u8>)]) -> &'static str {
     }
 }
 
-/// Review item 5: COPY A holds InPlace on d1 and lands Segment on
-/// d2 (held by B); COPY B is the mirror image. At commit both must
-/// wait on each other's token. That cross-wait must be detected:
-/// exactly one COPY fails with SQLSTATE 40P01 (its rows discarded)
-/// and the other commits — or both succeed — but neither hangs.
+/// Two concurrent COPYs streaming Segment files on the same two
+/// dates (crossing): neither holds anything the other needs while
+/// streaming, commits serialise on the standalone commit lock,
+/// and BOTH succeed with all 8 rows landed — no deadlock, no
+/// 40P01 victim. (Supersedes the in-place-token crossing test,
+/// which hung here pre-fix.)
 #[tokio::test]
-async fn copy_crossing_segment_commits_deadlock_detected_not_hang() {
+async fn copy_crossing_segment_commits_both_succeed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let (addr, server, _engine) = start_disk_server(&root, 2).await;
@@ -1067,7 +1061,7 @@ async fn copy_crossing_segment_commits_deadlock_detected_not_hang() {
             b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
         )
         .await;
-    wait_for_bound_count(&root, 1).await;
+    wait_for_seg_files(&root, 4).await;
 
     let mut raw_b = RawConn::connect(addr).await;
     raw_b.send_frontend(b'Q', b"COPY trades FROM STDIN\0").await;
@@ -1079,7 +1073,7 @@ async fn copy_crossing_segment_commits_deadlock_detected_not_hang() {
             b"2026-12-12 10:00:00\tGOOG\t1.0\t1\n2026-12-12 10:00:01\tIBM\t1.0\t1\n",
         )
         .await;
-    wait_for_bound_count(&root, 2).await;
+    wait_for_seg_files(&root, 8).await;
 
     // Cross: A lands Segment on B's date, B lands Segment on A's.
     raw_a
@@ -1094,8 +1088,8 @@ async fn copy_crossing_segment_commits_deadlock_detected_not_hang() {
             b"2026-12-11 10:00:02\tAAPL\t1.5\t5\n2026-12-11 10:00:03\tMSFT\t2.5\t6\n",
         )
         .await;
-    // 4 columns x 2 segment partitions landed.
-    wait_for_seg_files(&root, 8).await;
+    // 4 columns x 2 partitions x 2 transactions landed.
+    wait_for_seg_files(&root, 16).await;
 
     let fa = tokio::spawn(async move {
         let mut raw = raw_a;
@@ -1106,21 +1100,23 @@ async fn copy_crossing_segment_commits_deadlock_detected_not_hang() {
         finish_raw_copy(&mut raw).await
     });
     let joined = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
-        (fa.await.expect("copy A task"), fb.await.expect("copy B task"))
+        (
+            fa.await.expect("copy A task"),
+            fb.await.expect("copy B task"),
+        )
     })
     .await;
     let (msgs_a, msgs_b) = match joined {
         Ok(pair) => pair,
-        Err(_) => panic!("crossing COPYs hung at commit (deadlock not detected)"),
+        Err(_) => panic!("crossing COPYs hung at commit"),
     };
     let oa = copy_outcome(&msgs_a);
     let ob = copy_outcome(&msgs_b);
     let total = count(&client, "trades").await;
-    assert!(
-        (oa == "deadlock" && ob == "ok" && total == 4)
-            || (ob == "deadlock" && oa == "ok" && total == 4)
-            || (oa == "ok" && ob == "ok" && total == 8),
-        "crossing COPY outcomes inconsistent: oa={oa} ob={ob} total={total}"
+    assert_eq!(
+        (oa, ob, total),
+        ("ok", "ok", 8),
+        "both crossing COPYs must succeed with every row landed"
     );
     server.shutdown().await;
 }

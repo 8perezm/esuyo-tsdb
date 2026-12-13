@@ -3032,7 +3032,9 @@ async fn start_pg_chunk2(cluster: &mut Cluster, idx: usize) -> std::net::SocketA
         replication: Some(cluster.nodes[idx].st()),
         copy_chunk_rows: 2,
     };
-    let server = pg_start(cluster.nodes[idx].eng(), cfg).await.expect("pg start");
+    let server = pg_start(cluster.nodes[idx].eng(), cfg)
+        .await
+        .expect("pg start");
     let addr = server.local_addr();
     cluster.nodes[idx].pg_addr = Some(addr);
     cluster.nodes[idx].pg = Some(server);
@@ -3059,7 +3061,7 @@ fn assert_no_failed_nodes(cluster: &Cluster) {
 /// a stale pre-COPY start_row for the second INSERT. The COPY
 /// commit runs under the write gate + pipeline barrier, so the
 /// next INSERT reseeds its counter from the applied log.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn raft_copy_commit_under_continuous_load_no_failstop() {
     use futures::SinkExt;
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
@@ -3122,7 +3124,11 @@ async fn raft_copy_commit_under_continuous_load_no_failstop() {
     }
     assert_no_failed_nodes(&cluster);
     let want = load_ok.load(Ordering::SeqCst) + 18;
-    assert_eq!(count(&leader_eng), want, "exact total after load + sequences");
+    assert_eq!(
+        count(&leader_eng),
+        want,
+        "exact total after load + sequences"
+    );
     for node in &cluster.nodes {
         wait_count(node, want, Duration::from_secs(25)).await;
     }
@@ -3138,13 +3144,15 @@ async fn raft_copy_commit_under_continuous_load_no_failstop() {
     cluster.stop_all().await;
 }
 
-/// Review item 4: a replicated Segment commit must re-check the
-/// partition tokens while holding the claim-serialising barrier
-/// (not merely before taking it), so an InPlace claim racing the
-/// commit lands either wholly before the merge (segment commit
-/// waits for it) or wholly after (its start_row clears the merged
-/// rows) — never in between, where the merge would truncate it.
-#[tokio::test]
+/// A replicated Segment commit runs under the write gate +
+/// pipeline barrier (owner decision): its start row allocates at
+/// apply against a fully applied log, so a competing COPY commit
+/// or pipelined INSERT racing it lands either wholly before the
+/// merge (the segment allocates after those rows) or wholly
+/// after (its own allocation/start clears the merged rows) —
+/// never in between, where the merge would truncate it. All
+/// three COPYs here are Segment-only; B's commit races C's.
+#[tokio::test(flavor = "multi_thread")]
 async fn raft_segment_commit_rechecked_under_barrier() {
     use futures::SinkExt;
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
@@ -3168,7 +3176,7 @@ async fn raft_segment_commit_rechecked_under_barrier() {
     {
         let base = 1000 * (i as i64 + 1);
         let (na, nb, nc) = (base + 10, base + 20, base + 30);
-        // A lands InPlace on d and stays open.
+        // A lands Segment rows on d and stays open.
         let stmt = client_a
             .prepare("COPY trades FROM STDIN")
             .await
@@ -3184,13 +3192,15 @@ async fn raft_segment_commit_rechecked_under_barrier() {
             .await
             .expect("send A");
         tokio::time::sleep(Duration::from_millis(400)).await;
-        // B lands Segment on d (A holds the token) and stays open.
+        // B lands Segment on d concurrently and stays open.
         let stmt = client_b
             .prepare("COPY trades FROM STDIN")
             .await
             .expect("prepare B");
         let sink_b = client_b.copy_in(&stmt).await.expect("copy_in B");
-        tokio::pin!(sink_b);
+        // Box::pin (not tokio::pin!) so the sink can move into the
+        // spawned commit task below.
+        let mut sink_b = Box::pin(sink_b);
         sink_b
             .as_mut()
             .send(bytes::Bytes::from(format!(
@@ -3200,9 +3210,9 @@ async fn raft_segment_commit_rechecked_under_barrier() {
             .await
             .expect("send B");
         tokio::time::sleep(Duration::from_millis(400)).await;
-        // A commits, releasing the token.
+        // A commits.
         assert_eq!(sink_a.as_mut().finish().await.expect("finish A"), 2);
-        // B's segment commit starts racing C's InPlace claim on d.
+        // B's segment commit starts racing C's COPY on d.
         let fb = tokio::spawn(async move {
             sink_b
                 .as_mut()
@@ -3258,7 +3268,7 @@ async fn raft_segment_commit_rechecked_under_barrier() {
 /// own watcher aborts stall in the barrier (they cannot abort the
 /// tx either); cycling partitions until the original leader is
 /// re-elected then proves the live-frontend skip.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn raft_live_copy_survives_leader_reelection() {
     use futures::SinkExt;
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;

@@ -2962,40 +2962,75 @@ async fn admin_once(raft: &RaftHandle, op: &str, arg: &str) -> std::result::Resu
     }
 }
 
-/// Abort every still-open COPY transaction on this (new) leader
-/// (design §3.4 / gap 2): a client that vanished without
-/// `CopyDone`/`CopyFail`, or an old leader's transaction this node
-/// inherited via the log, would otherwise pin the durable
-/// watermark forever and block log purge. Proposals go through the
-/// Raft pipeline under a DDL-style barrier (never a direct WAL
+/// Abort every still-open orphan COPY transaction on this (new)
+/// leader (design §3.4 / gap 2; owner decision): a client that
+/// vanished without `CopyDone`/`CopyFail`, or an old leader's
+/// transaction this node inherited via the log, would otherwise
+/// pin the durable watermark forever and block log purge.
+///
+/// Discipline: take the write gate + pipeline barrier FIRST (the
+/// barrier waits for the SM to apply the whole log, so the open-tx
+/// listing below is complete and no in-flight append can still
+/// land), THEN list open txids and abort each one that has no
+/// live COPY frontend on this node — a transaction this node's
+/// own client is still streaming is not an orphan and must never
+/// be aborted from under it. Barrier/proposal failures retry
+/// while this node is still leader (a transient failure must not
+/// strand orphans until the next election). Proposals go through
+/// the Raft pipeline under the barrier (never a direct WAL
 /// append — followers would never see it and the open tx would
-/// stay pinned there), then local append tokens clear so no stale
-/// token from a never-replicated transaction survives the term.
+/// stay pinned there). No append tokens exist anymore to clear:
+/// streaming COPY holds none.
 fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state: &ReplState) {
-    let open = engine.open_tx_ids_snapshot();
-    if open.is_empty() {
-        engine.clear_all_append_tokens();
-        return;
-    }
-    let _gate = rt.lock_write_gate();
-    let barrier = match rt.pipeline_barrier_begin(state) {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    for txid in open {
+    loop {
+        let mut all_ok = true;
+        {
+            let _gate = rt.lock_write_gate();
+            let barrier = match rt.pipeline_barrier_begin(state) {
+                Ok(g) => g,
+                Err(_) => {
+                    if rt.ensure_leader_for_write().is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            let orphans: Vec<u64> = engine
+                .open_tx_ids_snapshot()
+                .into_iter()
+                .filter(|txid| !engine.tx_has_live_frontend(*txid))
+                .collect();
+            for txid in orphans {
+                if rt.ensure_leader_for_write().is_err() {
+                    return;
+                }
+                let rx = match rt.pipeline_submit(vec![RecordKind::TxAbort { txid }]) {
+                    Ok(rx) => rx,
+                    Err(_) => {
+                        all_ok = false;
+                        continue;
+                    }
+                };
+                match rt.await_pipeline_reply(rx) {
+                    Ok(idx) => {
+                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
+                            all_ok = false;
+                        }
+                    }
+                    Err(_) => all_ok = false,
+                }
+            }
+            drop(barrier);
+        }
+        if all_ok {
+            return;
+        }
         if rt.ensure_leader_for_write().is_err() {
             return;
         }
-        let rx = match rt.pipeline_submit(vec![RecordKind::TxAbort { txid }]) {
-            Ok(rx) => rx,
-            Err(_) => continue,
-        };
-        if let Ok(idx) = rt.await_pipeline_reply(rx) {
-            let _ = state.wait_for_seq(idx + 1, Duration::from_secs(65));
-        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    drop(barrier);
-    engine.clear_all_append_tokens();
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -42,7 +42,7 @@ pub use pg_compat::{Prepared, ResultColumnDesc};
 pub use tx::set_tx_fault;
 pub use tx::{
     TxOutcome, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
-    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
 };
 pub use value::{ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value};
 
@@ -116,6 +116,9 @@ pub struct Engine {
     metrics: Arc<crate::ops::MetricsRegistry>,
     /// Open atomic-COPY transactions (design §5.2).
     pub(crate) tx_registry: std::sync::Mutex<tx::TxRegistry>,
+    /// Serialises `tx_rebuild_blocked` compute+store so concurrent
+    /// rebuilds cannot let a stale snapshot overwrite a newer one.
+    pub(crate) tx_rebuild_lock: std::sync::Mutex<()>,
     /// Resolved-tx outcomes (design §5.3), pruned on take.
     pub(crate) tx_outcomes: std::sync::Mutex<tx::TxOutcomes>,
 }
@@ -140,6 +143,7 @@ impl Engine {
             raft_runtime: RwLock::new(None),
             metrics: Arc::new(crate::ops::MetricsRegistry::new()),
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
+            tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
         }
     }
@@ -165,6 +169,7 @@ impl Engine {
             raft_runtime: RwLock::new(None),
             metrics: Arc::new(crate::ops::MetricsRegistry::new()),
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
+            tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
         };
         engine.discover_disk_tables()?;

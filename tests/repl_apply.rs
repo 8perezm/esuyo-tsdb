@@ -437,7 +437,7 @@ use esuyo_tsdb::TxOutcome;
 #[cfg(feature = "fault-inject")]
 use esuyo_tsdb::{
     set_tx_fault, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
-    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
 };
 
 /// Serialize TX tests: fault injection is a process-global one-shot,
@@ -1154,14 +1154,16 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
             purpose: TxPurpose::Copy,
         })
         .expect("begin");
+    // Segment-only frontend shape: chunks carry start_row 0; the
+    // start allocates at commit apply.
     let chunk0 = leader
         .log_and_apply(RecordKind::TxChunk {
             txid: 900,
             chunk_seq: 0,
             partitions: vec![TxPartitionChunk {
                 date: d11(),
-                placement: TxPlacement::InPlace,
-                start_row: 2,
+                placement: TxPlacement::Segment,
+                start_row: 0,
                 columns: cols(&[
                     (ts(9), "NVDA", 9.0, true, 9),
                     (ts(10), "NVDA", 10.0, true, 10),
@@ -1169,7 +1171,7 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
             }],
         })
         .expect("chunk0");
-    assert_eq!(count(&leader, "trades"), 3, "open TX tail invisible");
+    assert_eq!(count(&leader, "trades"), 3, "open TX segments invisible");
     assert_eq!(lstate.blocked_before_seq(), begin.seq);
 
     // Snapshot mid-COPY: manifest seq must clamp below the BEGIN.
@@ -1187,8 +1189,8 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
             chunk_seq: 1,
             partitions: vec![TxPartitionChunk {
                 date: d11(),
-                placement: TxPlacement::InPlace,
-                start_row: 4,
+                placement: TxPlacement::Segment,
+                start_row: 0,
                 columns: cols(&[(ts(11), "NVDA", 11.0, true, 11)]),
             }],
         })
@@ -1200,8 +1202,8 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
             schema_version: 1,
             partitions: vec![TxPartitionCommit {
                 date: d11(),
-                placement: TxPlacement::InPlace,
-                start_row: 2,
+                placement: TxPlacement::Segment,
+                start_row: 0,
                 row_count: 3,
             }],
         })
@@ -1214,7 +1216,7 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
     assert_eq!(
         count(&replica, "trades"),
         3,
-        "install must not expose the open tail"
+        "install must not expose the open segment rows"
     );
     // ...and replay from manifest.seq + 1 redoes every chunk without
     // a gap, publishing all rows at the commit.
@@ -1228,10 +1230,9 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
     );
 }
 
-/// Review item 7 (snapshot half): install swaps the whole root
-/// tree, so stale local `.txbound` files from the previous tree
-/// cannot survive at the new root (they would hide committed
-/// rows forever).
+/// Install swaps the whole root tree, so stale local files from
+/// the previous tree (e.g. `.txbound` visibility bounds written
+/// by older versions) cannot survive at the new root.
 #[test]
 fn tx_snapshot_install_drops_stale_local_txbounds() {
     let _g = tx_lock();
@@ -1244,7 +1245,10 @@ fn tx_snapshot_install_drops_stale_local_txbounds() {
 
     let rdir = tempfile::tempdir().expect("rdir");
     let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "snap-stale-replica");
-    let stale = rdir.path().join(".txbound").join("424242-2026-12-11-trades");
+    let stale = rdir
+        .path()
+        .join(".txbound")
+        .join("424242-2026-12-11-trades");
     std::fs::create_dir_all(stale.parent().expect("parent")).expect("bound dir");
     std::fs::write(&stale, "0").expect("stale bound");
 
@@ -1257,8 +1261,8 @@ fn tx_snapshot_install_drops_stale_local_txbounds() {
 }
 
 /// Gap 3 (A3): a read-only open (root locked by the writer) serves
-/// only published rows even though an unresolved COPY tail is
-/// physically present — the persisted visibility bound caps seeding.
+/// only published rows; an unresolved COPY's rows sit in segment
+/// files and never touch the live generation, so nothing leaks.
 #[test]
 fn tx_readonly_open_hides_unresolved_tail() {
     let _g = tx_lock();
@@ -1281,8 +1285,8 @@ fn tx_readonly_open_hides_unresolved_tail() {
                 chunk_seq: 0,
                 partitions: vec![TxPartitionChunk {
                     date: d11(),
-                    placement: TxPlacement::InPlace,
-                    start_row: 2,
+                    placement: TxPlacement::Segment,
+                    start_row: 0,
                     columns: tx_cols5(&[
                         (ts(9), "NVDA", 9.0, true, 9),
                         (ts(10), "NVDA", 10.0, true, 10),
@@ -1290,13 +1294,30 @@ fn tx_readonly_open_hides_unresolved_tail() {
                 }],
             })
             .expect("chunk");
-        assert_eq!(count(&engine, "trades"), 3, "tail invisible pre-restart");
-        // Bound file written at first in-place touch (mechanism under test).
-        let bound_dir = root.join(".txbound");
-        let bound_count = std::fs::read_dir(&bound_dir)
-            .map(|rd| rd.count())
+        assert_eq!(
+            count(&engine, "trades"),
+            3,
+            "segment rows invisible pre-restart"
+        );
+        // Mechanism under test: the rows live only in segment
+        // files; no visibility bound is written anymore.
+        let part_root = root.join("2026.12.11").join("trades");
+        let seg_count = std::fs::read_dir(&part_root)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with(".seg-901--") && !n.ends_with("--start"))
+                    })
+                    .count()
+            })
             .unwrap_or(0);
-        assert_eq!(bound_count, 1, "one visibility bound for the open tail");
+        assert_eq!(seg_count, 5, "one segment file per column for the open tx");
+        assert!(
+            !root.join(".txbound").exists(),
+            "no .txbound visibility bounds in the segment-only design"
+        );
     }
     // Writer process gone; hold the OS writer lock so the next open
     // is read-only (the atomic_insert_visibility pattern).
@@ -1307,24 +1328,23 @@ fn tx_readonly_open_hides_unresolved_tail() {
     assert_eq!(
         count(&ro, "trades"),
         3,
-        "read-only open must cap at the bound, hiding the unresolved tail"
+        "read-only open serves only published rows; segment rows stay hidden"
     );
     drop(ro);
     drop(lock_file);
 }
 
-/// Review item 1: an open in-place transaction inherited through
-/// apply (no COPY frontend, hence no frontend append token on this
-/// node) must still exclude INSERTs from its tail. The hold comes
-/// from the transaction registry, which every node maintains
-/// through apply. The INSERT waits (cancellable) while the tail is
-/// open, and after the abort it lands with exact counts — the
-/// invisible tail is discarded, never published by the INSERT.
+/// Owner decision (INSERT priority, supersedes review item 1):
+/// an open Segment transaction inherited through apply (no COPY
+/// frontend on this node) must NOT hold INSERTs out of its
+/// partition — segment bytes never touch live files, so the
+/// INSERT lands immediately at the visible end while the segment
+/// is still open, and a later abort discards only the segment.
 #[test]
-fn tx_registry_hold_blocks_insert_without_frontend_token() {
+fn tx_open_segment_does_not_block_insert() {
     let _g = tx_lock();
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, _state) = repl_engine(dir.path(), Role::Leader, "tx-reghold");
+    let (engine, _state) = repl_engine(dir.path(), Role::Leader, "tx-seghold");
     seed(&engine); // seq1 create + seq2 insert; 3 rows (2 on d11)
     engine
         .log_and_apply(RecordKind::TxBegin {
@@ -1340,8 +1360,8 @@ fn tx_registry_hold_blocks_insert_without_frontend_token() {
             chunk_seq: 0,
             partitions: vec![TxPartitionChunk {
                 date: d11(),
-                placement: TxPlacement::InPlace,
-                start_row: 2,
+                placement: TxPlacement::Segment,
+                start_row: 0,
                 columns: tx_cols5(&[
                     (ts(9), "NVDA", 9.0, true, 9),
                     (ts(10), "NVDA", 10.0, true, 10),
@@ -1349,52 +1369,42 @@ fn tx_registry_hold_blocks_insert_without_frontend_token() {
             }],
         })
         .expect("chunk");
-    assert_eq!(count(&engine, "trades"), 3, "tail invisible while open");
+    assert_eq!(
+        count(&engine, "trades"),
+        3,
+        "segment rows invisible while open"
+    );
 
-    // No frontend ever claimed a token for tx 1000 on this node.
-    let token = Arc::new(esuyo_tsdb::CancelToken::new());
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // No COPY frontend exists for tx 1000 on this node, and none is
+    // needed: the INSERT must complete while the segment is open.
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     {
         let eng = Arc::clone(&engine);
-        let tok = Arc::clone(&token);
         std::thread::spawn(move || {
-            let res = eng.execute_with_cancel(
-                "INSERT INTO trades VALUES ('2026-12-11 10:00:09', 'IBM', 1.0, true, 1)",
-                tok,
-            );
-            let _ = tx.send(match res {
-                Ok(_) => "ok".to_string(),
-                Err(e) => format!("{e:?}"),
-            });
+            let ok = eng
+                .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:09', 'IBM', 1.0, true, 1)")
+                .is_ok();
+            let _ = tx.send(ok);
         });
     }
-    match rx.recv_timeout(std::time::Duration::from_millis(700)) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        other => panic!(
-            "INSERT into registry-held partition must wait for the open tx, \
-             but completed early: {other:?}"
-        ),
-    }
-    token.cancel();
-    let cancelled = rx
-        .recv_timeout(std::time::Duration::from_secs(15))
-        .expect("cancelled INSERT returns");
     assert!(
-        cancelled.contains("Cancelled"),
-        "expected cancellation, got {cancelled}"
+        rx.recv_timeout(std::time::Duration::from_secs(15))
+            .expect("INSERT must complete while the segment tx is open"),
+        "INSERT failed"
     );
-    assert_eq!(count(&engine, "trades"), 3, "cancelled INSERT applied nothing");
+    assert_eq!(
+        count(&engine, "trades"),
+        4,
+        "INSERT visible; segment rows still invisible"
+    );
 
     engine
         .log_and_apply(RecordKind::TxAbort { txid: 1000 })
         .expect("abort");
-    engine
-        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:09', 'IBM', 1.0, true, 1)")
-        .expect("INSERT after abort");
     assert_eq!(
         count(&engine, "trades"),
         4,
-        "abort discarded the tail; only the INSERT landed"
+        "abort discarded only the segment; the INSERT row stays"
     );
 }
 
@@ -1772,4 +1782,78 @@ fn tx_fault4_after_publish_moves_redo() {
         "1 seed + 2 in-place + 2 segment"
     );
     assert_eq!(engine.take_tx_outcome(205), Some(TxOutcome::Committed));
+}
+
+/// Zero-copy publish crash safety (owner decision): committing a
+/// Segment tx into an empty partition renames segment files into
+/// the live generation column by column. A crash after the first
+/// rename leaves a torn live generation (renamed column full,
+/// the rest still segments); redo must finish exactly the
+/// remaining renames — never re-copy, never duplicate, never lose.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault5_mid_segment_rename_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, root) = tx_engine("tx-f5-rename");
+    engine.apply_log_record(&tx_begin(2, 206)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            3,
+            206,
+            0,
+            vec![tx_part(
+                d12(),
+                TxPlacement::Segment,
+                0,
+                &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+            )],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(4, 206, &[(d12(), TxPlacement::Segment, 0, 2)]);
+    set_tx_fault(TX_FAULT_MID_SEGMENT_RENAME);
+    let err = engine.apply_log_record(&commit);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault5 must fire, got {err:?}"
+    );
+    // Torn mid-rename state (a real crash stops here; recovery
+    // redoes the commit before serving reads): the first column
+    // is already renamed into the live generation at full width,
+    // the remaining columns are still segment files.
+    let part_root = root.join("2026.12.12").join("trades");
+    let ts_len = std::fs::metadata(part_root.join("ts"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(ts_len, 16, "first column renamed live (2 rows x 8 B)");
+    assert!(
+        part_root.join(".seg-206--sym").exists(),
+        "remaining columns still segment files"
+    );
+    assert_eq!(
+        engine.take_tx_outcome(206),
+        None,
+        "outcome not yet recorded"
+    );
+    // Redo: columns already renamed verify against the live width,
+    // the rest rename now; publish lands both rows exactly once.
+    engine.apply_log_record(&commit).expect("commit redo");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(engine.take_tx_outcome(206), Some(TxOutcome::Committed));
+    let part_root = root.join("2026.12.12").join("trades");
+    let seg_left = std::fs::read_dir(&part_root)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(".seg-206--"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        seg_left, 0,
+        "every segment renamed into the live generation"
+    );
 }
