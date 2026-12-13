@@ -59,7 +59,12 @@ query message. Supported:
 
 - `CREATE TABLE` (including `IF NOT EXISTS` / `OR REPLACE` and
   `CLUSTER BY (symcol)`, see [`docs/CLUSTERING.md`](docs/CLUSTERING.md)),
-  `DROP TABLE` (including `IF EXISTS`), `SEAL TABLE t [FOR DATE '...']`
+  `DROP TABLE` (including `IF EXISTS`), `SEAL TABLE t [FOR DATE '...']`,
+  `ALTER TABLE` (`ADD COLUMN [IF NOT EXISTS] <name> <type>
+  [DEFAULT <literal>]`, `DROP COLUMN`, `RENAME TO`,
+  `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
+  `ALTER COLUMN <col> SET/DROP DEFAULT`; multiple comma-separated
+  actions in one statement are applied together)
 - `INSERT ... VALUES` (single- or multi-row, optional column list)
   and `INSERT ... SELECT`
 - `SELECT` with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
@@ -103,10 +108,10 @@ the previous value, NULL included, which made it degrade to
 `PREV` whenever an endpoint was NULL.)
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
-the wire): `UPDATE`, `DELETE`, `ALTER TABLE`, `MERGE`, `RIGHT`/`FULL`
+the wire): `UPDATE`, `DELETE`, `MERGE`, `RIGHT`/`FULL`
 joins, correlated subqueries, recursive CTEs, and other statements
-outside the list above. There is no `ALTER TABLE`: to change a schema,
-create a new table and copy the data.
+outside the list above. Column options in `ALTER TABLE` such as
+`NOT NULL` are unsupported (`0A000`).
 
 Column types are `BOOLEAN`, `LONG`/`BIGINT`/`INT`/`INTEGER`,
 `DOUBLE`/`FLOAT`/`REAL`, `TIMESTAMP`, and `SYMBOL`/`VARCHAR`/`TEXT`
