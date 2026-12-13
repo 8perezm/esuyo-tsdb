@@ -139,6 +139,16 @@ struct WalInner {
     /// explicit `sync()` and Always-mode fsyncs fail, simulating the
     /// "fsyncgate" disk failure Raft mode must fail-stop on.
     fault_fsync: bool,
+    /// Most recent background-flusher fsync failure. While set (and
+    /// `synced_seq` has not reached a waiter), `wait_synced` surfaces
+    /// it as an error instead of advancing `synced_seq` past unsynced
+    /// data or hanging. Cleared by the next successful sync, by
+    /// `truncate_after`/`reset_to`, or when the fsync fault is disarmed.
+    sync_error: Option<String>,
+    /// Set when a partial `write_all` could not be rolled back at the
+    /// segment tail: every further append fails until the WAL is
+    /// truncated/reset or reopened (reopen truncates the torn tail).
+    broken: Option<String>,
 }
 
 /// Bit 7 of the frame kind byte: set on every format-version-2 frame.
@@ -383,6 +393,8 @@ impl Wal {
                 sync_generation: 0,
                 closed: false,
                 fault_fsync: false,
+                sync_error: None,
+                broken: None,
             })),
             wake: Arc::new(Condvar::new()),
             flusher: Mutex::new(None),
@@ -420,29 +432,67 @@ impl Wal {
             if matches!(g.config.sync, WalSync::Batch | WalSync::Always)
                 && g.dirty_seq > g.synced_seq
                 && !g.sync_in_flight
-                && !g.fault_fsync
             {
                 g.sync_in_flight = true;
                 let target = g.dirty_seq;
                 let generation = g.sync_generation;
                 let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
+                let fault = g.fault_fsync;
                 drop(g);
-                if let Some(mut w) = writer_clone {
-                    let _ = w.flush();
-                    let _ = w.sync_all();
-                }
+                // Surface fsync failures: never advance `synced_seq`
+                // past data whose fsync failed. `fault_fsync` (test
+                // hook) synthesizes the same failure the disk would.
+                let res: std::result::Result<(), String> = if fault {
+                    Err("injected fsync failure (fault_fsync)".to_string())
+                } else if let Some(mut w) = writer_clone {
+                    w.flush()
+                        .and_then(|_| w.sync_all())
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("wal writer missing for sync".to_string())
+                };
                 let mut g = match inner.lock() {
                     Ok(x) => x,
                     Err(p) => p.into_inner(),
                 };
                 g.sync_in_flight = false;
-                if g.sync_generation == generation && target > g.synced_seq {
-                    g.synced_seq = target;
-                }
+                let failed = match res {
+                    Ok(()) => {
+                        if g.sync_generation == generation && target > g.synced_seq {
+                            g.synced_seq = target;
+                        }
+                        if g.sync_generation == generation {
+                            g.sync_error = None;
+                        }
+                        false
+                    }
+                    Err(msg) => {
+                        // Only record/waiter-visible if this sync is
+                        // still current (truncate/reset bumped the
+                        // generation and already settled the seq).
+                        if g.sync_generation == generation {
+                            g.sync_error = Some(msg);
+                        }
+                        true
+                    }
+                };
                 if g.dirty_seq <= g.synced_seq {
                     g.dirty = false;
                 }
                 wake.notify_all();
+                if failed {
+                    // Throttle retries to the condvar cadence so a
+                    // persistently failing disk does not busy-spin;
+                    // waiters have already been woken with the error.
+                    let (g2, _) = match wake.wait_timeout(g, Duration::from_millis(50)) {
+                        Ok(x) => x,
+                        Err(p) => p.into_inner(),
+                    };
+                    g = g2;
+                    if g.closed {
+                        return;
+                    }
+                }
                 continue;
             }
             // Nothing to sync (or a sync is already in flight on this
@@ -498,6 +548,13 @@ impl Wal {
     }
     #[cfg(not(feature = "server"))]
     fn notify_append_waiters(&self) {}
+
+    /// Wake manual-mode streamer tasks so they re-check the applied
+    /// watermark (a record becomes shippable when leader apply
+    /// advances `applied_seq`, which does not append to the WAL).
+    pub(crate) fn wake_streamers(&self) {
+        self.notify_append_waiters();
+    }
 
     pub fn term_at(&self, seq: u64) -> Option<u64> {
         self.lock().index.get(&seq).map(|e| e.term)
@@ -560,28 +617,38 @@ impl Wal {
             (record, sync_mode)
         };
         if matches!(sync_mode, WalSync::Batch | WalSync::Always) {
-            self.wait_synced(record.seq);
+            self.wait_synced(record.seq)?;
         }
         Ok(record)
     }
 
-    /// Block until `synced_seq >= seq` (or the WAL is closed). The
+    /// Block until `synced_seq >= seq`. Errors (rather than hanging or
+    /// falsely succeeding) when the background fsync failed, the
+    /// segment write path is broken, or the WAL is closed first. The
     /// flusher is kicked on every timeout as a safety net; in practice
     /// appends notify it immediately and completion notifies us.
-    fn wait_synced(&self, seq: u64) {
+    fn wait_synced(&self, seq: u64) -> Result<()> {
         let mut g = self.lock();
         loop {
-            if g.closed || g.synced_seq >= seq {
-                return;
+            if g.synced_seq >= seq {
+                return Ok(());
+            }
+            if let Some(m) = &g.broken {
+                return Err(Error::Io(std::io::Error::other(m.clone())));
+            }
+            if let Some(m) = &g.sync_error {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "wal fsync failed: {m}"
+                ))));
+            }
+            if g.closed {
+                return Err(Error::Repl("wal closed while waiting for sync".to_string()));
             }
             let (g2, _) = match self.wake.wait_timeout(g, Duration::from_millis(100)) {
                 Ok(x) => x,
                 Err(p) => p.into_inner(),
             };
             g = g2;
-            if g.closed || g.synced_seq >= seq {
-                return;
-            }
             // Safety kick in case the flusher missed a notification.
             self.wake.notify_all();
         }
@@ -630,6 +697,9 @@ impl Wal {
         record: &LogRecord,
         inline_always_sync: bool,
     ) -> Result<()> {
+        if let Some(m) = &g.broken {
+            return Err(Error::Io(std::io::Error::other(m.clone())));
+        }
         let frame = encode_frame(record)?;
         let frame_len = frame.len() as u64;
         let need_rotate = g.active_first != 0
@@ -645,12 +715,37 @@ impl Wal {
         }
         let seg_first = g.active_first;
         let offset = g.active_len;
-        {
+        let write_res = {
             let w = g
                 .writer
                 .as_mut()
                 .ok_or_else(|| Error::Repl("wal writer missing".into()))?;
-            w.write_all(&frame)?;
+            w.write_all(&frame)
+        };
+        if let Err(e) = write_res {
+            // Partial frame at the segment tail (e.g. ENOSPC mid-write):
+            // roll the file back to `offset` so later appends (and the
+            // in-memory index, which has not advanced) stay consistent.
+            // If the rollback itself fails, mark the WAL broken: all
+            // further appends error until truncate/reset/reopen.
+            let msg = e.to_string();
+            let path = g.dir.join(segment_name(seg_first));
+            g.writer.take();
+            let recovered = (|| -> std::io::Result<()> {
+                let f = OpenOptions::new().write(true).open(&path)?;
+                f.set_len(offset)?;
+                f.sync_all()?;
+                drop(f);
+                let wf = OpenOptions::new().append(true).open(&path)?;
+                g.writer = Some(wf);
+                Ok(())
+            })();
+            if let Err(rb) = recovered {
+                g.broken = Some(format!(
+                    "wal write failed ({msg}); segment tail rollback to {offset} also failed ({rb})"
+                ));
+            }
+            return Err(Error::Io(e));
         }
         g.active_len += frame_len;
         if let Some(info) = g.segments.get_mut(&seg_first) {
@@ -782,7 +877,19 @@ impl Wal {
     /// never arm it. Raft mode must fail-stop when a sync fails.
     #[cfg(any(test, feature = "fault-inject"))]
     pub fn set_fault_fsync(&self, on: bool) {
-        self.lock().fault_fsync = on;
+        {
+            let mut g = self.lock();
+            g.fault_fsync = on;
+            if !on {
+                // Disarming clears the recorded failure so the flusher
+                // retries the pending sync instead of leaving waiters
+                // (and the sticky error) stranded.
+                g.sync_error = None;
+            }
+        }
+        if !on {
+            self.wake.notify_all();
+        }
     }
 
     #[cfg(any(test, feature = "fault-inject"))]
@@ -803,6 +910,7 @@ impl Wal {
         }
         g.dirty = false;
         g.synced_seq = g.last_seq;
+        g.sync_error = None;
         Ok(())
     }
 
@@ -876,7 +984,10 @@ impl Wal {
         g.last_seq = seq;
         g.next_seq = seq + 1;
         g.dirty = false;
+        g.dirty_seq = seq;
         g.synced_seq = seq;
+        g.sync_error = None;
+        g.broken = None;
         g.sync_generation = g.sync_generation.wrapping_add(1);
         Ok(())
     }
@@ -939,7 +1050,10 @@ impl Wal {
         g.next_seq = base_seq + 1;
         g.last_seq = base_seq;
         g.dirty = false;
+        g.dirty_seq = base_seq;
         g.synced_seq = base_seq;
+        g.sync_error = None;
+        g.broken = None;
         g.sync_generation = g.sync_generation.wrapping_add(1);
         Ok(())
     }
@@ -1020,5 +1134,45 @@ mod tests {
         // CRC32C("123456789") = 0xE3069283
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
+    }
+
+    #[test]
+    fn batch_append_surfaces_fsync_failure_instead_of_hanging() {
+        // Regression: the group-commit flusher used to skip syncing
+        // entirely under `fault_fsync` while `wait_synced` waited
+        // forever, and ignored real fsync errors while advancing
+        // `synced_seq`. Append must now error promptly, leave
+        // `synced_seq` behind the failed seq, and recover once the
+        // fault is disarmed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        wal.set_fault_fsync(true);
+        let wal2 = Arc::clone(&wal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wal2.append(RecordKind::Noop, 1).map(|r| r.seq));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("append must not hang under fsync fault");
+        let err = res.expect_err("append must surface the fsync failure");
+        assert!(
+            err.to_string().contains("fsync"),
+            "expected fsync error, got {err}"
+        );
+        assert_eq!(wal.synced_seq(), 0, "failed fsync must not advance synced");
+        wal.set_fault_fsync(false);
+        wal.sync().expect("sync after disarm");
+        assert_eq!(wal.synced_seq(), wal.last_seq());
+        wal.append(RecordKind::Noop, 1)
+            .expect("append after recovery");
+        wal.close().expect("close");
     }
 }

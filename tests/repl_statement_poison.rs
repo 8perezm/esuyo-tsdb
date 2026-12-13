@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
-    ColumnData, Date, Engine, EngineOptions, Error, LogRecord, QueryResult, RecordKind, ReplConfig,
-    ReplState, ResultColumn, Value,
+    set_column_write_fault, ColumnData, Date, Engine, EngineOptions, Error, LogRecord, QueryResult,
+    RecordKind, ReplConfig, ReplState, ResultColumn, Value,
 };
 
 fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
@@ -508,4 +508,157 @@ fn wait_for_seq_returns_bool_and_rejects_mixed_selects() {
         }
         other => panic!("expected rows, got {other:?}"),
     }
+}
+
+/// Mid-apply I/O failure (simulated ENOSPC via the column-write fault
+/// hook) halfway through a multi-partition INSERT: the whole
+/// statement must roll back — no partial partition rows locally, no
+/// WAL record (so restart replay cannot resurrect it, the original
+/// chaos-cluster divergence where the leader showed fewer rows than
+/// its replicas/gateway and a restart produced yet another count) —
+/// and the same statement must succeed once the fault clears.
+#[test]
+fn failed_mid_batch_apply_rolls_back_and_never_replays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let two_rows = "INSERT INTO plain VALUES \
+        ('2026-12-11 12:00:00', 'MSFT', 2.0), \
+        ('2026-12-12 12:00:00', 'NVDA', 3.0)";
+    let wal_last;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-midbatch");
+        engine.execute(PLAIN_DDL).expect("create");
+        engine.execute(PLAIN_ROW).expect("insert setup row");
+        wal_last = state.wal().expect("wal").last_seq();
+        // Column writes per INSERT entry = 3 (ts/sym/px). Allow the
+        // 2026-12-11 entry (3 writes) plus one write of the
+        // 2026-12-12 entry, then fail: apply dies mid-second-partition
+        // with the first partition already written.
+        set_column_write_fault(4);
+        let err = engine
+            .execute(two_rows)
+            .expect_err("mid-batch ENOSPC must fail the statement");
+        assert!(
+            err.to_string().contains("injected column write failure"),
+            "expected injected ENOSPC, got {err:?}"
+        );
+        // Fully rolled back locally...
+        assert_eq!(count(&engine, "plain"), 1, "partial batch must not survive");
+        // ...and in the log: the failed statement left no record, so
+        // no restart (or replica) can ever apply it.
+        assert_eq!(state.wal().expect("wal").last_seq(), wal_last);
+        assert_eq!(state.applied_seq(), wal_last);
+        assert!(
+            state.apply_poison().is_none(),
+            "clean rollback must not poison"
+        );
+        // The hook auto-disarmed after firing: the identical statement
+        // now succeeds whole.
+        engine.execute(two_rows).expect("retry after fault clears");
+        assert_eq!(count(&engine, "plain"), 3);
+    }
+    // Restart: exactly the retried statement's rows — the failed
+    // attempt does not resurrect (previously the leader went
+    // 1085 -> 1100 across restart).
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-midbatch");
+    assert_eq!(count(&engine2, "plain"), 3);
+    assert_eq!(state2.applied_seq(), state2.wal().expect("wal").last_seq());
+}
+
+/// WAL fsync failure on the leader append path (`Batch` group
+/// commit): the statement errors (it must not hang, as it did when
+/// the flusher skipped faulted syncs forever), is not applied, and
+/// leaves no record to replay after restart.
+#[test]
+fn failed_fsync_append_neither_applies_nor_replays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let wal_last;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-fsync");
+        engine.execute(PLAIN_DDL).expect("create");
+        engine.execute(PLAIN_ROW).expect("insert setup row");
+        let wal = state.wal().expect("wal");
+        wal_last = wal.last_seq();
+        wal.set_fault_fsync(true);
+        let err = engine
+            .execute("INSERT INTO plain VALUES ('2026-12-11 13:00:00', 'MSFT', 9.0)")
+            .expect_err("fsync failure must fail the statement, not hang");
+        assert!(
+            err.to_string().contains("fsync"),
+            "expected fsync error, got {err:?}"
+        );
+        assert_eq!(
+            count(&engine, "plain"),
+            1,
+            "failed statement must not apply"
+        );
+        assert_eq!(wal.last_seq(), wal_last, "failed record must be truncated");
+        assert_eq!(state.applied_seq(), wal_last);
+        assert!(
+            state.apply_poison().is_none(),
+            "clean truncation must not poison"
+        );
+        wal.set_fault_fsync(false);
+        engine
+            .execute("INSERT INTO plain VALUES ('2026-12-11 13:00:00', 'MSFT', 9.0)")
+            .expect("insert after fsync fault clears");
+        assert_eq!(count(&engine, "plain"), 2);
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-fsync");
+    assert_eq!(count(&engine2, "plain"), 2, "no resurrection after restart");
+}
+
+/// Preflight: opening a *new* partition's writers fails (read-only
+/// partition directory — the `EMFILE`/permission analogue) before
+/// the statement is logged. Nothing is logged, nothing partial is
+/// written to earlier partitions of the same statement, and the
+/// directory reopens cleanly.
+#[cfg(unix)]
+#[test]
+fn preflight_unopenable_partition_neither_logs_nor_partially_applies() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let wal_last;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-preflight");
+        engine.execute(PLAIN_DDL).expect("create");
+        engine.execute(PLAIN_ROW).expect("insert setup row");
+        wal_last = state.wal().expect("wal").last_seq();
+        // Pre-create tomorrow's partition dir read-only (with the
+        // valid .schema already in place, so the failure is opening
+        // the column files for append, not a schema problem).
+        let part = root.join("2026.12.12").join("plain");
+        std::fs::create_dir_all(&part).expect("mkdir partition");
+        std::fs::write(part.join(".schema"), "ts:timestamp\nsym:symbol\npx:float\n")
+            .expect("write schema");
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod read-only");
+        let res = engine.execute(
+            "INSERT INTO plain VALUES \
+             ('2026-12-11 12:00:00', 'MSFT', 2.0), \
+             ('2026-12-12 12:00:00', 'NVDA', 3.0)",
+        );
+        // Restore writability whatever the outcome was.
+        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
+        res.expect_err("statement touching an unopenable partition must fail");
+        assert_eq!(
+            state.wal().expect("wal").last_seq(),
+            wal_last,
+            "must not log"
+        );
+        assert_eq!(state.applied_seq(), wal_last);
+        assert_eq!(
+            count(&engine, "plain"),
+            1,
+            "no partial first-partition rows"
+        );
+        engine
+            .execute("INSERT INTO plain VALUES ('2026-12-12 12:00:00', 'NVDA', 3.0)")
+            .expect("insert once partition is writable");
+        assert_eq!(count(&engine, "plain"), 2);
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-preflight");
+    assert_eq!(count(&engine2, "plain"), 2);
 }

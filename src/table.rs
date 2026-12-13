@@ -10,7 +10,6 @@
 //! column writes and corrupt row alignment. Appends are not transactional — an
 //! I/O error mid-batch can leave a partial batch on disk.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -64,8 +63,59 @@ impl PartitionWriter {
     }
 }
 
+/// Per-table bound on simultaneously open partition-writer column
+/// files. Writers used to be cached forever (one `BufWriter<File>` per
+/// column per date ever appended), so a long-lived node ingesting one
+/// row per day exhausted the process file-descriptor limit after
+/// ~1000/schema-widths days (`EMFILE`). The least-recently-used writers
+/// are now flushed and evicted once this bound would be exceeded;
+/// eviction is transparent because `open_writer` re-derives the
+/// sorted/last-ts state from disk on reopen.
+pub(crate) const MAX_OPEN_WRITER_FILES_PER_TABLE: usize = 256;
+
+// Test-only column-write fault injection (see
+// `set_column_write_fault`): counts down successful column writes
+// on the calling thread and fails the next one, simulating a
+// mid-batch `ENOSPC`. `-1` = disabled. Thread-local so parallel
+// tests arming the hook cannot fail each other's writes.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static COLUMN_WRITE_FAIL_AFTER: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+}
+
+/// Arm the column-write fault hook on the calling thread: the next
+/// `after_successful_writes` column writes succeed and the following
+/// one fails with an injected I/O error (the hook then
+/// auto-disables). Pass `-1` to disarm. Compiled only under
+/// `cfg(test)` or the `fault-inject` feature; production binaries
+/// never carry it (see `Wal::set_fault_fsync`).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_column_write_fault(after_successful_writes: i64) {
+    COLUMN_WRITE_FAIL_AFTER.with(|c| c.set(after_successful_writes));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn column_write_fault_check() -> Result<()> {
+    COLUMN_WRITE_FAIL_AFTER.with(|c| {
+        let cur = c.get();
+        if cur < 0 {
+            return Ok(());
+        }
+        if cur == 0 {
+            c.set(-1);
+            return Err(Error::Io(std::io::Error::other(
+                "injected column write failure (simulated ENOSPC)",
+            )));
+        }
+        c.set(cur - 1);
+        Ok(())
+    })
+}
+
 /// Serialize one already-materialized column as little-endian fixed-width bytes.
 fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    column_write_fault_check()?;
     let mut buffer = Vec::with_capacity(data.len() * data.column_type().width());
     match data {
         ColumnData::Bool(values) => buffer.extend_from_slice(values),
@@ -123,6 +173,70 @@ fn read_ts_tail(path: &std::path::Path) -> Option<Vec<i64>> {
     Some(vec![i64::from_le_bytes(buf)])
 }
 
+/// Open partition writers plus LRU bookkeeping. `open_files` counts
+/// column files across all cached writers and is kept within
+/// [`MAX_OPEN_WRITER_FILES_PER_TABLE`] by eviction on insert (see
+/// `Table::evict_writers_locked`).
+#[derive(Debug, Default)]
+struct WritersState {
+    map: HashMap<Date, PartitionWriter>,
+    last_used: HashMap<Date, u64>,
+    clock: u64,
+    open_files: usize,
+}
+
+impl WritersState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn contains(&self, date: Date) -> bool {
+        self.map.contains_key(&date)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn touch(&mut self, date: Date) {
+        self.clock = self.clock.wrapping_add(1);
+        self.last_used.insert(date, self.clock);
+    }
+
+    fn get_mut_touch(&mut self, date: Date) -> Option<&mut PartitionWriter> {
+        if self.map.contains_key(&date) {
+            self.touch(date);
+        }
+        self.map.get_mut(&date)
+    }
+
+    fn insert(&mut self, date: Date, writer: PartitionWriter) {
+        self.open_files += writer.columns.len();
+        self.map.insert(date, writer);
+        self.touch(date);
+    }
+
+    fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
+        let writer = self.map.remove(&date)?;
+        self.open_files = self.open_files.saturating_sub(writer.columns.len());
+        self.last_used.remove(&date);
+        Some(writer)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut PartitionWriter> {
+        self.map.values_mut()
+    }
+
+    /// Least-recently-used cached partition date, if any.
+    fn lru_date(&self) -> Option<Date> {
+        self.last_used
+            .iter()
+            .min_by_key(|(_, used)| **used)
+            .map(|(date, _)| *date)
+    }
+}
+
 /// A table with a fixed schema, appendable partition by partition.
 #[derive(Debug, Clone)]
 pub struct Table {
@@ -130,7 +244,7 @@ pub struct Table {
     name: String,
     schema: Vec<ColumnDef>,
     symbols: Arc<Mutex<SymbolDictionary>>,
-    writers: Arc<Mutex<HashMap<Date, PartitionWriter>>>,
+    writers: Arc<Mutex<WritersState>>,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
 }
@@ -147,7 +261,7 @@ impl Table {
             name,
             schema,
             symbols,
-            writers: Arc::new(Mutex::new(HashMap::new())),
+            writers: Arc::new(Mutex::new(WritersState::new())),
             cluster_by: None,
         }
     }
@@ -440,6 +554,101 @@ impl Table {
         })
     }
 
+    /// Flush and evict least-recently-used writers until
+    /// `incoming_files` more column files fit under
+    /// [`MAX_OPEN_WRITER_FILES_PER_TABLE`]. A single partition whose
+    /// schema alone exceeds the bound is still allowed (eviction stops
+    /// when nothing is left to evict). Eviction flushes the victim's
+    /// buffers first; on flush error nothing is evicted and the error
+    /// propagates, so buffered rows are never silently dropped. Must
+    /// be called with the writers lock held.
+    fn evict_writers_locked(
+        &self,
+        writers: &mut WritersState,
+        incoming_files: usize,
+    ) -> Result<()> {
+        while writers.open_files + incoming_files > MAX_OPEN_WRITER_FILES_PER_TABLE {
+            let Some(lru) = writers.lru_date() else {
+                break;
+            };
+            if let Some(writer) = writers.map.get_mut(&lru) {
+                writer.flush_buffers()?;
+            }
+            if let Some(writer) = writers.remove(lru) {
+                drop(writer);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensure the writers for `date` are open (creating the partition
+    /// directory/`.schema`/empty column files if needed), evicting
+    /// LRU writers to stay under the open-files bound. Used by the
+    /// replication leader path as a preflight: `EMFILE`/`ENOSPC`
+    /// opening a new partition then surfaces *before* the statement
+    /// is WAL-logged, instead of failing mid-apply after earlier
+    /// partitions of the statement were already written.
+    pub(crate) fn ensure_partition_writer(&self, date: Date) -> Result<()> {
+        let path = self.partition_path(date);
+        if path.join(".closed").exists() {
+            return Err(Error::PartitionClosed(date));
+        }
+        let mut writers = crate::lock(&self.writers);
+        if writers.contains(date) {
+            writers.touch(date);
+            return Ok(());
+        }
+        self.evict_writers_locked(&mut writers, self.schema.len())?;
+        let writer = self.open_writer(&path)?;
+        writers.insert(date, writer);
+        Ok(())
+    }
+
+    /// Number of partitions with currently open writers (tests:
+    /// proves the open-files bound holds).
+    #[cfg(test)]
+    pub(crate) fn open_writer_partition_count(&self) -> usize {
+        crate::lock(&self.writers).len()
+    }
+
+    /// Truncate partition `date` back to `keep_rows` rows: flush and
+    /// drop its writer, then shorten every column file to
+    /// `keep_rows * width` bytes. Used to roll back a partially
+    /// applied replicated statement on the leader (the WAL record is
+    /// truncated away in the same operation; see
+    /// `Engine::log_and_apply_locked`). A missing partition is a
+    /// no-op. The next append reopens the writer and re-derives
+    /// sorted/last-ts state from the truncated files.
+    pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
+        {
+            let mut writers = crate::lock(&self.writers);
+            if let Some(writer) = writers.map.get_mut(&date) {
+                writer.flush_buffers()?;
+            }
+            if let Some(writer) = writers.remove(date) {
+                drop(writer);
+            }
+        }
+        let path = self.partition_path(date);
+        if !path.is_dir() {
+            return Ok(());
+        }
+        let storage = resolve_storage_dir(&path);
+        for definition in &self.schema {
+            let file_path = storage.join(&definition.name);
+            let Ok(meta) = fs::metadata(&file_path) else {
+                continue;
+            };
+            let desired = keep_rows.saturating_mul(definition.ty.width() as u64);
+            if meta.len() > desired {
+                let file = OpenOptions::new().write(true).open(&file_path)?;
+                file.set_len(desired)?;
+                file.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Append one batch to the partition for `date`, creating the partition
     /// (directory, `.schema`, column files) on first use.
     ///
@@ -465,16 +674,23 @@ impl Table {
         // of a clustered table. Best-effort — a seal failure never
         // blocks ingest (the partition simply stays ts-ordered).
         if rows > 0 && self.cluster_by.is_some() {
-            let first_for_date = !crate::lock(&self.writers).contains_key(&date);
+            let first_for_date = !crate::lock(&self.writers).contains(date);
             if first_for_date {
                 self.maybe_auto_seal_older(date);
             }
         }
         let mut writers = crate::lock(&self.writers);
-        let writer = match writers.entry(date) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(self.open_writer(&path)?),
-        };
+        if !writers.contains(date) {
+            // Bound open files: evict LRU writers (flushed first) so
+            // opening this partition cannot exhaust the process FD
+            // limit no matter how many distinct dates were appended.
+            self.evict_writers_locked(&mut writers, self.schema.len())?;
+            let fresh = self.open_writer(&path)?;
+            writers.insert(date, fresh);
+        }
+        let writer = writers
+            .get_mut_touch(date)
+            .expect("writer just opened or already cached");
         // Maintain the sorted attribute in O(batch): batch internally
         // non-decreasing and its first value >= the stored last value.
         // Once false it stays false (no re-sorting).
@@ -549,7 +765,7 @@ impl Table {
             }
             {
                 let mut writers = crate::lock(&self.writers);
-                if let Some(mut writer) = writers.remove(&date) {
+                if let Some(mut writer) = writers.remove(date) {
                     let _ = writer.sync_all();
                 }
             }
@@ -577,7 +793,7 @@ impl Table {
         // superseded generation while files are rewritten.
         {
             let mut writers = crate::lock(&self.writers);
-            if let Some(mut writer) = writers.remove(&date) {
+            if let Some(mut writer) = writers.remove(date) {
                 writer.sync_all()?;
             }
         }
@@ -619,7 +835,7 @@ impl Table {
     pub(crate) fn flush_partition_buffers_and_symbols(&self, date: Date) -> Result<()> {
         {
             let mut writers = crate::lock(&self.writers);
-            if let Some(writer) = writers.get_mut(&date) {
+            if let Some(writer) = writers.get_mut_touch(date) {
                 writer.flush_buffers()?;
             }
         }
@@ -646,7 +862,7 @@ impl Table {
     pub fn recover_partition(&self, date: Date) -> Result<RecoveryReport> {
         {
             let mut writers = crate::lock(&self.writers);
-            if let Some(mut writer) = writers.remove(&date) {
+            if let Some(mut writer) = writers.remove(date) {
                 let _ = writer.flush_buffers();
             }
         }
@@ -662,7 +878,7 @@ impl Table {
         let mut writer_state: Option<(String, bool)> = None;
         {
             let mut writers = crate::lock(&self.writers);
-            if let Some(writer) = writers.remove(&date) {
+            if let Some(writer) = writers.remove(date) {
                 if let (Some(ts_name), sorted) = (writer.ts_col.clone(), writer.ts_sorted) {
                     writer_state = Some((ts_name, sorted));
                 }
@@ -733,7 +949,7 @@ impl Table {
     pub fn partition(&self, date: Date) -> Result<Partition> {
         {
             let mut writers = crate::lock(&self.writers);
-            if let Some(writer) = writers.get_mut(&date) {
+            if let Some(writer) = writers.get_mut_touch(date) {
                 writer.flush_buffers()?;
             }
         }
@@ -754,5 +970,143 @@ impl Table {
             self.schema.clone()
         };
         Ok(Partition::new(path, date, self.name.clone(), schema))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn test_table() -> (Table, PathBuf) {
+        let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("esuyo-table-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+            ColumnDef::new("qty", ColumnType::Long).expect("qty"),
+        ];
+        let symbols = Arc::new(Mutex::new(SymbolDictionary::open(&root).expect("dict")));
+        // Share the dictionary file the way `Database::open` does:
+        // distinct tables in one test get distinct roots anyway.
+        let table = Table::new(root.clone(), "t".to_string(), schema, symbols);
+        (table, root)
+    }
+
+    fn batch(ts: i64, px: f64) -> Vec<ColumnData> {
+        vec![
+            ColumnData::Timestamp(vec![ts]),
+            ColumnData::SymbolStr(vec![Some("AAPL".to_string())]),
+            ColumnData::Float(vec![px]),
+            ColumnData::Long(vec![7]),
+        ]
+    }
+
+    fn date_at(day_offset: i64) -> Date {
+        // 2026-01-01 + offset days, via day-number arithmetic.
+        let mut year = 2026i64;
+        let mut month = 1i64;
+        let mut day = 1i64 + day_offset;
+        let leap = |yy: i64| yy % 4 == 0 && (yy % 100 != 0 || yy % 400 == 0);
+        let dim = |yy: i64, mm: i64| match mm {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if leap(yy) {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 30,
+        };
+        while day > dim(year, month) {
+            day -= dim(year, month);
+            month += 1;
+            if month > 12 {
+                month = 1;
+                year += 1;
+            }
+        }
+        while day < 1 {
+            month -= 1;
+            if month < 1 {
+                month = 12;
+                year -= 1;
+            }
+            day += dim(year, month);
+        }
+        Date::new(year as u16, month as u8, day as u8).expect("date")
+    }
+
+    #[test]
+    fn open_writers_stay_bounded_across_many_partitions() {
+        let (mut table, root) = test_table();
+        let max_partitions = MAX_OPEN_WRITER_FILES_PER_TABLE / table.schema.len();
+        let base_ts = 1_767_225_600_000_000_000i64; // 2026-01-01-ish
+        let n_partitions = max_partitions + 40;
+        for i in 0..n_partitions {
+            let date = date_at(i as i64);
+            let ts = base_ts + (i as i64) * 86_400_000_000_000;
+            table
+                .append_columns(date, batch(ts, i as f64))
+                .expect("append");
+            assert!(
+                table.open_writer_partition_count() <= max_partitions,
+                "open writers {} exceed bound {max_partitions} after {i} partitions",
+                table.open_writer_partition_count()
+            );
+        }
+        table.flush().expect("flush");
+        // Every partition still reads back exactly one row (evicted
+        // writers reopen transparently and lose nothing).
+        for i in 0..n_partitions {
+            let date = date_at(i as i64);
+            assert_eq!(table.row_count(date).expect("row count"), 1, "date {date}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncate_partition_to_rolls_back_appended_rows() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        table
+            .append_columns(date, batch(base_ts, 1.0))
+            .expect("append 1");
+        table
+            .append_columns(date, batch(base_ts + 1, 2.0))
+            .expect("append 2");
+        table
+            .append_columns(date, batch(base_ts + 2, 3.0))
+            .expect("append 3");
+        assert_eq!(table.row_count(date).expect("rc"), 3);
+        table.truncate_partition_to(date, 1).expect("truncate");
+        assert_eq!(table.row_count(date).expect("rc after truncate"), 1);
+        // Appends after rollback reopen the writer and keep working.
+        table
+            .append_columns(date, batch(base_ts + 3, 4.0))
+            .expect("append after truncate");
+        assert_eq!(table.row_count(date).expect("rc after re-append"), 2);
+        table.flush().expect("flush");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_partition_writer_creates_and_reuses() {
+        let (table, root) = test_table();
+        let date = date_at(3);
+        table.ensure_partition_writer(date).expect("ensure");
+        assert_eq!(table.open_writer_partition_count(), 1);
+        table.ensure_partition_writer(date).expect("ensure again");
+        assert_eq!(table.open_writer_partition_count(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 }

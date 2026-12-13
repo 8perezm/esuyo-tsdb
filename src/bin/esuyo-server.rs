@@ -844,6 +844,7 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
+    esuyo_tsdb::raise_open_files_limit();
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(|s| s.as_str()) == Some("admin")
         && argv.get(2).map(|s| s.as_str()) == Some("cluster")

@@ -322,6 +322,63 @@ impl MemTable {
         }
     }
 
+    /// Truncate partition `date` to `keep_rows` rows (leader rollback
+    /// of a partially applied replicated statement; mirrors the disk
+    /// `Table::truncate_partition_to`). Cached indexes for the date
+    /// are dropped and the ts tail state is recomputed over the
+    /// retained prefix (a prefix of a sorted column stays sorted, so
+    /// the persisted sorted flag remains valid).
+    fn truncate_to(&self, schema: &[ColumnDef], date: Date, keep_rows: usize) {
+        let last_ts = {
+            let mut partitions = self.write();
+            let Some(cols) = partitions.get_mut(&date) else {
+                return;
+            };
+            for col in cols.iter_mut() {
+                match col {
+                    MemColumn::Bool(v) => v.truncate(keep_rows),
+                    MemColumn::Long(v) => v.truncate(keep_rows),
+                    MemColumn::Float(v) => v.truncate(keep_rows),
+                    MemColumn::Symbol(v) => v.truncate(keep_rows),
+                    MemColumn::Timestamp(v) => v.truncate(keep_rows),
+                }
+            }
+            let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+            match ts_idx.and_then(|i| cols.get(i)) {
+                Some(MemColumn::Timestamp(v)) => v.last().copied(),
+                _ => None,
+            }
+        };
+        {
+            let mut cache = match self.gidx_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cache.retain(|(d, _), _| *d != date);
+        }
+        {
+            let mut cache = match self.parted_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cache.retain(|(d, _), _| *d != date);
+        }
+        {
+            let mut lm = match self.last_ts.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            match last_ts {
+                Some(v) => {
+                    lm.insert(date, v);
+                }
+                None => {
+                    lm.remove(&date);
+                }
+            }
+        }
+    }
+
     /// `sorted` attribute for `date` (in-memory). Unknown dates are
     /// treated as sorted (empty partitions are trivially sorted).
     fn sorted_flag(&self, date: Date) -> bool {
@@ -1098,6 +1155,51 @@ impl TableHandle {
                 let mem_cols = data_to_mem_columns(&self.schema, columns, symbols)?;
                 mem.append(&self.schema, date, mem_cols);
                 Ok(rows)
+            }
+        }
+    }
+
+    /// Preflight for replicated appends: ensure writers for `date`
+    /// can be opened (creating the partition if needed) so `EMFILE` /
+    /// schema errors surface before the statement is WAL-logged.
+    /// In-memory tables need no files and always succeed. Closed
+    /// partitions fail with [`Error::PartitionClosed`].
+    pub fn ensure_partition_writer(&self, date: Date) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => {
+                if self.is_closed(date) {
+                    return Err(Error::PartitionClosed(date));
+                }
+                Ok(())
+            }
+            TableKind::Disk(disk) => {
+                {
+                    let table = disk.lock();
+                    table.ensure_partition_writer(date)?;
+                }
+                disk.note_append(date);
+                Ok(())
+            }
+        }
+    }
+
+    /// Roll back partition `date` to `keep_rows` rows (leader-side
+    /// rollback of a partially applied statement). Disk partitions
+    /// truncate their column files; in-memory partitions truncate
+    /// their vectors. Returns the row count now present.
+    pub fn truncate_partition_date(&self, date: Date, keep_rows: u64) -> Result<usize> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                mem.truncate_to(&self.schema, date, keep_rows as usize);
+                self.row_count_for_date(date)
+            }
+            TableKind::Disk(disk) => {
+                {
+                    let table = disk.lock();
+                    table.truncate_partition_to(date, keep_rows)?;
+                }
+                disk.invalidate_date(date);
+                self.row_count_for_date(date)
             }
         }
     }

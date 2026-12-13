@@ -59,6 +59,12 @@ impl crate::Engine {
                 } else {
                     s.set_applied(record.seq)?;
                 }
+                // The record is now shippable by the manual streamer
+                // (it gates on `seq <= applied_seq`); wake it, since
+                // advancing applied does not append to the WAL.
+                if let Some(w) = s.wal() {
+                    w.wake_streamers();
+                }
             }
         }
         Ok(())
@@ -311,6 +317,44 @@ impl crate::Engine {
 
     /// Log and apply one record as leader. Assumes the repl write lock is
     /// held by the caller (see `engine.log_and_apply`).
+    ///
+    /// # Leader atomicity guarantee (manual replication mode)
+    ///
+    /// A statement that returns an error is **not applied on any
+    /// node** — not locally, not on replicas, and not by WAL replay
+    /// after a restart — unless it returns
+    /// [`Error::OutcomeUnknown`]. Three layers enforce this:
+    ///
+    /// 1. *Preflight* (all-`Append` statements): schema/position
+    ///    validation identical to apply, plus opening every touched
+    ///    partition's writers, run *before* the WAL append. Deterministic
+    ///    failures (`EMFILE` opening a new partition, closed
+    ///    partition, schema mismatch, log gap) therefore surface
+    ///    before anything is logged or shipped.
+    /// 2. *Append failure*: if `wal.append` fails without indexing a
+    ///    record, nothing happened. If the record was indexed but not
+    ///    synced (fsync failure), it is truncated from the WAL tail;
+    ///    local apply never ran and the streamer only ships records
+    ///    at or below `applied_seq`, so it never reaches a replica.
+    /// 3. *Apply failure*: all-`Append` statements are rolled back by
+    ///    truncating every touched partition to its pre-statement row
+    ///    count and truncating the WAL record; the original error is
+    ///    returned and the statement may be retried. A single
+    ///    `CreateTable` is rolled back by removing the new table.
+    ///    Any other kind (Seal/Close/Drop/mixed batches) cannot be
+    ///    rolled back safely: the node is apply-poisoned (further
+    ///    leader writes refused until restart), the record is kept
+    ///    in the WAL unshipped, and [`Error::OutcomeUnknown`] is
+    ///    returned. If any rollback step itself fails, the same
+    ///    poison + `OutcomeUnknown` outcome applies — after a restart
+    ///    the retained record may then apply during replay, which is
+    ///    exactly the "outcome unknown" contract: the client must
+    ///    re-read and reconcile instead of assuming rejection.
+    ///
+    /// Raft mode never reaches this function for writes (proposals go
+    /// through the Raft runtime, whose committed entries cannot be
+    /// truncated); the guard below keeps the legacy
+    /// append-then-apply behaviour if it ever did.
     pub(crate) fn log_and_apply_locked(&self, kind: RecordKind) -> Result<LogRecord> {
         let state = self
             .replication()
@@ -318,15 +362,281 @@ impl crate::Engine {
         let wal = state
             .wal()
             .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        if let Some(reason) = state.apply_poison() {
+            return Err(Error::OutcomeUnknown(format!(
+                "statement not attempted: leader apply state poisoned ({reason}); \
+                 restart required"
+            )));
+        }
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
         let term = state.term();
-        let record = wal.append(kind, term)?;
+        let raft_mode = state.is_raft_mode();
+        // Layer 1: preflight (manual mode only; see doc comment).
+        let pre_rows = if raft_mode {
+            Vec::new()
+        } else {
+            self.preflight_appends(&kind)?
+        };
+        let prev_last = wal.last_seq();
+        let record = match wal.append(kind, term) {
+            Ok(record) => record,
+            Err(e) => {
+                if raft_mode {
+                    return Err(e);
+                }
+                // Layer 2: undo an indexed-but-unsynced record. Local
+                // apply has not run, and the streamer gate
+                // (`seq <= applied_seq`) keeps it unshipped.
+                let now_last = wal.last_seq();
+                if now_last == prev_last {
+                    return Err(e);
+                }
+                if now_last == prev_last + 1 {
+                    return match wal.truncate_after(prev_last) {
+                        Ok(()) => Err(e),
+                        Err(rb) => {
+                            state.poison_apply(format!(
+                                "wal append failed ({e}); rollback truncate failed ({rb})"
+                            ));
+                            Err(Error::OutcomeUnknown(format!(
+                                "wal append failed ({e}); outcome unknown: record seq {} \
+                                 could not be truncated from the WAL tail ({rb}); node \
+                                 poisoned until restart",
+                                prev_last + 1
+                            )))
+                        }
+                    };
+                }
+                state.poison_apply(format!(
+                    "wal append failed ({e}) with unexpected wal advance {prev_last} -> {now_last}"
+                ));
+                return Err(Error::OutcomeUnknown(format!(
+                    "wal append failed ({e}); outcome unknown: wal advanced unexpectedly \
+                     ({prev_last} -> {now_last}); node poisoned until restart"
+                )));
+            }
+        };
         // Apply (positional, idempotent); leader_write advances
         // last_write_seq together with applied_seq.
-        self.apply_log_record_inner(&record, true)?;
-        Ok(record)
+        match self.apply_log_record_inner(&record, true) {
+            Ok(()) => Ok(record),
+            Err(e) => {
+                if raft_mode {
+                    return Err(e);
+                }
+                // Layer 3: roll the statement back everywhere it landed.
+                self.rollback_failed_leader_record(&state, &wal, &record, &pre_rows, e)
+            }
+        }
+    }
+
+    /// Validate every `Append` entry of a leader statement exactly as
+    /// apply would (deterministic parts only) and open the writers of
+    /// every partition the statement will extend. Returns the
+    /// pre-statement row count per distinct `(table, date)` touched,
+    /// in first-touch order, for rollback. Appends to a table created
+    /// *earlier in the same statement* are skipped (no handle exists
+    /// yet; such mixed statements are not all-`Append`, so apply
+    /// failures there take the poison path instead of rollback).
+    fn preflight_appends(&self, kind: &RecordKind) -> Result<Vec<(String, Date, u64)>> {
+        use std::collections::HashSet;
+        let entries: Vec<&RecordKind> = match kind {
+            RecordKind::Batch { entries } => entries.iter().collect(),
+            other => vec![other],
+        };
+        let mut created: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<(String, Date)> = HashSet::new();
+        let mut pre_rows: Vec<(String, Date, u64)> = Vec::new();
+        for entry in entries {
+            match entry {
+                RecordKind::CreateTable { name, .. } => {
+                    created.insert(name.clone());
+                }
+                RecordKind::Append {
+                    table,
+                    date,
+                    start_row,
+                    columns,
+                } => {
+                    if created.contains(table) {
+                        continue;
+                    }
+                    let handle = self.lookup_table(table).map_err(|_| {
+                        Error::LogGap(format!(
+                            "Append to unknown table {table:?} at {date} start_row={start_row}"
+                        ))
+                    })?;
+                    if handle.is_closed(*date) {
+                        return Err(Error::PartitionClosed(*date));
+                    }
+                    if columns.len() != handle.schema().len() {
+                        return Err(Error::CorruptLog(format!(
+                            "Append to {table:?} has {} columns, schema has {}",
+                            columns.len(),
+                            handle.schema().len()
+                        )));
+                    }
+                    for (def, col) in handle.schema().iter().zip(columns.iter()) {
+                        if col.column_type() != def.ty {
+                            return Err(Error::CorruptLog(format!(
+                                "Append to {table:?} column {:?} type {:?} != schema {:?}",
+                                def.name,
+                                col.column_type(),
+                                def.ty
+                            )));
+                        }
+                        if matches!(col, ColumnData::Symbol(_)) {
+                            return Err(Error::CorruptLog(
+                                "Append carries raw symbol indexes; refusing".into(),
+                            ));
+                        }
+                    }
+                    let n = row_count_of(columns) as u64;
+                    let current = handle.row_count_for_date(*date)? as u64;
+                    if *start_row > current {
+                        return Err(Error::LogGap(format!(
+                            "Append to {table:?} partition {date} start_row={start_row} \
+                             ahead of current rows={current}"
+                        )));
+                    }
+                    let key = (handle.name().to_string(), *date);
+                    if seen.insert(key.clone()) {
+                        pre_rows.push((key.0.clone(), key.1, current));
+                    }
+                    if start_row + n > current {
+                        handle.ensure_partition_writer(*date)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(pre_rows)
+    }
+
+    /// Undo a leader record whose apply failed (layer 3 above).
+    /// Always returns `Err`: the original apply error when rollback
+    /// fully succeeded (statement applied nowhere, retryable), or
+    /// [`Error::OutcomeUnknown`] after poisoning the node when it
+    /// could not.
+    fn rollback_failed_leader_record(
+        &self,
+        state: &std::sync::Arc<crate::repl::state::ReplState>,
+        wal: &std::sync::Arc<crate::repl::log::Wal>,
+        record: &LogRecord,
+        pre_rows: &[(String, Date, u64)],
+        orig: Error,
+    ) -> Result<LogRecord> {
+        let all_append = match &record.kind {
+            RecordKind::Append { .. } => true,
+            RecordKind::Batch { entries } => entries
+                .iter()
+                .all(|e| matches!(e, RecordKind::Append { .. })),
+            _ => false,
+        };
+        let poison = |state: &std::sync::Arc<crate::repl::state::ReplState>,
+                      reason: String,
+                      msg: String|
+         -> Result<LogRecord> {
+            state.poison_apply(reason);
+            Err(Error::OutcomeUnknown(msg))
+        };
+        if all_append {
+            // Roll partitions back first (reverse touch order), then
+            // drop the WAL record. Either step failing leaves the
+            // outcome unknown: the retained record may apply on
+            // restart replay, and the streamer gate meanwhile keeps
+            // it off replicas (`seq > applied_seq`).
+            let mut rollback_err: Option<Error> = None;
+            for (table, date, keep) in pre_rows.iter().rev() {
+                let res = self
+                    .lookup_table(table)
+                    .and_then(|h| h.truncate_partition_date(*date, *keep))
+                    .map(|_| ());
+                if let Err(e) = res {
+                    if rollback_err.is_none() {
+                        rollback_err = Some(e);
+                    }
+                }
+            }
+            if let Some(rb) = rollback_err {
+                return poison(
+                    state,
+                    format!("apply failed ({orig}); partition rollback failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: partition rollback \
+                         failed ({rb}); WAL record seq {} retained unshipped; node \
+                         poisoned until restart",
+                        record.seq
+                    ),
+                );
+            }
+            return match wal.truncate_after(record.seq - 1) {
+                Ok(()) => Err(orig),
+                Err(rb) => poison(
+                    state,
+                    format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                         failed ({rb}); record seq {} retained unshipped; node poisoned \
+                         until restart",
+                        record.seq
+                    ),
+                ),
+            };
+        }
+        if let RecordKind::CreateTable { name, .. } = &record.kind {
+            // Single-table create: remove the half-created table,
+            // then drop the WAL record.
+            let mut remove_err: Option<Error> = None;
+            if let Ok(handle) = self.lookup_table(name) {
+                if !handle.is_in_memory() {
+                    if let Some(root) = self.root() {
+                        let root = root.to_path_buf();
+                        if let Err(e) = handle.remove_disk_partitions(&root) {
+                            remove_err = Some(e);
+                        }
+                    }
+                }
+            }
+            self.remove_table(name);
+            if let Some(rb) = remove_err {
+                return poison(
+                    state,
+                    format!("apply failed ({orig}); create rollback failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: CreateTable rollback \
+                         failed ({rb}); node poisoned until restart"
+                    ),
+                );
+            }
+            return match wal.truncate_after(record.seq - 1) {
+                Ok(()) => Err(orig),
+                Err(rb) => poison(
+                    state,
+                    format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                         failed ({rb}); node poisoned until restart"
+                    ),
+                ),
+            };
+        }
+        poison(
+            state,
+            format!(
+                "apply failed ({orig}); kind {} is not rollback-able",
+                record.kind_byte()
+            ),
+            format!(
+                "apply failed ({orig}); outcome unknown: statement kind {} cannot be \
+                 rolled back; WAL record seq {} retained unshipped; node poisoned \
+                 until restart",
+                record.kind_byte(),
+                record.seq
+            ),
+        )
     }
 
     /// Log and apply a whole statement as ONE `Batch` record (atomic in

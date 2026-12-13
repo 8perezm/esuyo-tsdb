@@ -247,6 +247,7 @@ fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, 
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
+    esuyo_tsdb::raise_open_files_limit();
     let argv: Vec<String> = std::env::args().collect();
     let args = match parse_args(&argv) {
         Ok(a) => a,

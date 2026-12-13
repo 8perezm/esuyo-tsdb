@@ -191,6 +191,16 @@ struct Inner {
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
     wal: Option<Arc<Wal>>,
+    /// Set when a leader-side apply failed after its WAL record was
+    /// appended and the rollback (partition truncate + WAL truncate)
+    /// could not be completed. The node then refuses further leader
+    /// writes (outcome-unknown semantics; restart required) and the
+    /// manual streamer does not ship the unapplied record. In-memory
+    /// only: after a restart, WAL replay positionally re-applies the
+    /// retained record or fails startup loudly — either way the
+    /// client's outcome-unknown answer stays truthful.
+    apply_poisoned: bool,
+    apply_poison_reason: Option<String>,
 }
 
 impl std::fmt::Debug for ReplState {
@@ -235,6 +245,8 @@ impl ReplState {
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
             wal: None,
+            apply_poisoned: false,
+            apply_poison_reason: None,
         };
         if !config.node_id.trim().is_empty() {
             inner.node_id = config.node_id.clone();
@@ -469,9 +481,33 @@ impl ReplState {
             .or_else(|| self.config.leader_addr.clone())
     }
     pub fn is_write_allowed(&self) -> bool {
-        matches!(self.role(), Role::Leader | Role::Standalone)
+        let g = self.lock_inner();
+        matches!(g.role, Role::Leader | Role::Standalone) && !g.apply_poisoned
+    }
+
+    /// Mark the node apply-poisoned (see the `Inner` field docs):
+    /// subsequent leader writes are refused until restart.
+    pub fn poison_apply(&self, reason: String) {
+        let mut g = self.lock_inner();
+        g.apply_poisoned = true;
+        g.apply_poison_reason = Some(reason);
+    }
+
+    /// Current apply-poison reason, if poisoned.
+    pub fn apply_poison(&self) -> Option<String> {
+        let g = self.lock_inner();
+        if g.apply_poisoned {
+            g.apply_poison_reason.clone()
+        } else {
+            None
+        }
     }
     pub fn read_only_error(&self) -> Error {
+        if let Some(reason) = self.apply_poison() {
+            return Error::ReadOnlyReplica(format!(
+                "writes rejected: apply state poisoned ({reason}); restart required"
+            ));
+        }
         match self.leader_addr() {
             Some(a) => Error::ReadOnlyReplica(format!(
                 "writes rejected: role={} leader={a}",

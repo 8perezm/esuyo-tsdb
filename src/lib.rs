@@ -77,11 +77,36 @@ pub use sql::{
     Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value,
 };
 pub use symbol::SymbolDictionary;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use table::set_column_write_fault;
 pub use table::Table;
 pub use types::{
     format_schema, parse_schema_text, Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date,
     Schema, FLOAT_NULL, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
+
+/// Best-effort startup limits hardening (unix): raise the soft
+/// `RLIMIT_NOFILE` to the hard limit so a low shell default (commonly
+/// 1024) does not cap long-lived servers far below what the host
+/// allows. This is an *addition* to the engine's own bounded writer
+/// cache (`MAX_OPEN_WRITER_FILES_PER_TABLE`), never a substitute: the
+/// bound keeps descriptor use flat regardless of partition count;
+/// this simply avoids inheriting an artificially low ceiling for
+/// sockets, tables, and other files. No-op on non-unix targets and
+/// when the hard limit is unlimited/already reached.
+pub fn raise_open_files_limit() {
+    #[cfg(unix)]
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0
+            && rl.rlim_max != libc::RLIM_INFINITY
+            && rl.rlim_cur < rl.rlim_max
+        {
+            rl.rlim_cur = rl.rlim_max;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+        }
+    }
+}
 
 /// Lock a mutex, recovering the guard if a previous holder panicked.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
