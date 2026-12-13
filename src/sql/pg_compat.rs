@@ -1315,6 +1315,27 @@ fn corr_apply_to_expr(
     Some(plan)
 }
 
+/// Whether a table factor (recursively through nested joins; derived
+/// tables are not descended into) names a virtual catalog relation.
+fn corr_tf_mentions_virtual(tf: &sast::TableFactor) -> bool {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name.0.last().is_some_and(|part| match part {
+            sast::ObjectNamePart::Identifier(id) => is_virtual_name(&id.value.to_ascii_lowercase()),
+            _ => false,
+        }),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            corr_tf_mentions_virtual(&table_with_joins.relation)
+                || table_with_joins
+                    .joins
+                    .iter()
+                    .any(|j| corr_tf_mentions_virtual(&j.relation))
+        }
+        _ => false,
+    }
+}
+
 fn corr_transform_select(sel: &mut sast::Select) {
     if sel.from.is_empty() {
         return;
@@ -1330,6 +1351,23 @@ fn corr_transform_select(sel: &mut sast::Select) {
             sast::SelectItem::Wildcard(_) | sast::SelectItem::QualifiedWildcard(_, _)
         )
     }) {
+        return;
+    }
+    // The LEFT JOIN decorrelation below exists for psql/pgjdbc
+    // *catalog* describe queries, where correlated columns are
+    // unique keys.  On ordinary user tables several inner rows can
+    // match one outer row and the rewrite would silently multiply
+    // result rows, so only apply it when this SELECT's FROM touches
+    // a virtual catalog relation; user-table correlated subqueries
+    // keep the planner's documented Unsupported error.
+    let touches_catalog = sel.from.iter().any(|tfj| {
+        corr_tf_mentions_virtual(&tfj.relation)
+            || tfj
+                .joins
+                .iter()
+                .any(|j| corr_tf_mentions_virtual(&j.relation))
+    });
+    if !touches_catalog {
         return;
     }
     let mut outer: HashSet<String> = HashSet::new();
@@ -6447,22 +6485,40 @@ mod tests {
             .expect("create");
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 2)")
             .expect("insert");
-        // Explicit projection: narrow correlated EXISTS (the psql
-        // describe shape) is rewritten and returns only named columns.
+        // The LEFT JOIN decorrelation is a catalog-describe aid: on
+        // ordinary user tables several inner rows can match one
+        // outer row and the rewrite would silently multiply result
+        // rows, so correlated subqueries on user tables stay
+        // Unsupported (documented behaviour), explicit projection
+        // or not.
         match e
             .execute("SELECT x.sym FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)")
         {
+            Err(crate::Error::Unsupported(_)) => {}
+            other => panic!("user-table correlated EXISTS must be Unsupported, got {other:?}"),
+        }
+        // The same shape against virtual catalog relations (the
+        // psql describe use case) is still rewritten and returns
+        // only the named columns.
+        match e.execute(
+            "SELECT t.typname FROM pg_catalog.pg_type t \
+             WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid = t.oid)",
+        ) {
             Ok(QueryResult::Rows(rs)) => {
                 assert_eq!(
                     rs.column_names()
                         .iter()
                         .map(String::as_str)
                         .collect::<Vec<_>>(),
-                    vec!["sym"]
+                    vec!["typname"]
                 );
-                assert_eq!(rs.row_count(), 1);
+                assert!(
+                    rs.row_count() >= 14,
+                    "catalog EXISTS rows {}",
+                    rs.row_count()
+                );
             }
-            other => panic!("explicit correlated EXISTS: {other:?}"),
+            other => panic!("catalog correlated EXISTS: {other:?}"),
         }
         // Wildcard projection: rewrite is skipped so the derived
         // helper columns cannot leak; the planner reports Unsupported.

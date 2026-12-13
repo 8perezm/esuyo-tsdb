@@ -1058,6 +1058,9 @@ const INTERVALS: [SampleCfg; 7] = [
 type PerKeyGroups = Vec<(Vec<Value>, Vec<(i64, Vec<Value>)>)>;
 /// (sym, qty) groups for the GROUP BY sym, qty template.
 type SymQtyGroups<'a> = Vec<((Option<String>, Option<i64>), Vec<&'a Row>)>;
+/// (left ts, left id, right ts, right id, output row) sort keys for
+/// the JOIN templates (right parts are None on LEFT JOIN misses).
+type JoinKeyedRow = (i64, i64, Option<i64>, Option<i64>, Vec<Value>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SampleKey {
@@ -1273,6 +1276,52 @@ impl FillKind {
     }
 }
 
+/// LINEAR fill at `bucket`: interpolate each column between its
+/// nearest numeric non-NULL anchors either side of the bucket
+/// (constant-extend when only one side exists; fall back to the
+/// previous observed value when a column has no anchors at all).
+fn linear_fill_values(
+    anchors: &[Vec<(i64, Value)>],
+    prev: &[Value],
+    bucket: i64,
+    interval: i64,
+) -> Vec<Value> {
+    prev.iter()
+        .enumerate()
+        .map(|(j, pv)| {
+            let col = &anchors[j];
+            let pa = col.iter().rev().find(|(b, _)| *b < bucket);
+            let na = col.iter().find(|(b, _)| *b > bucket);
+            match (pa, na) {
+                (Some((pb, pvv)), Some((nb, nvv))) => {
+                    let step = (i128::from(bucket) - i128::from(*pb)) / i128::from(interval);
+                    let total = (i128::from(*nb) - i128::from(*pb)) / i128::from(interval);
+                    match (pvv, nvv) {
+                        (Value::Long(a), Value::Long(b)) => Value::Long(
+                            (*a as i128
+                                + div_round_half_away((*b as i128 - *a as i128) * step, total))
+                                as i64,
+                        ),
+                        (Value::Float(a), Value::Float(b)) => {
+                            Value::Float(a + (b - a) * step as f64 / total as f64)
+                        }
+                        (Value::Long(a), Value::Float(b)) => {
+                            Value::Float(*a as f64 + (b - *a as f64) * step as f64 / total as f64)
+                        }
+                        (Value::Float(a), Value::Long(b)) => {
+                            Value::Float(a + (*b as f64 - a) * step as f64 / total as f64)
+                        }
+                        _ => pvv.clone(),
+                    }
+                }
+                (Some((_, pvv)), None) => pvv.clone(),
+                (None, Some((_, nvv))) => nvv.clone(),
+                (None, None) => pv.clone(),
+            }
+        })
+        .collect()
+}
+
 fn fill_values(
     kind: FillKind,
     prev: &[Value],
@@ -1360,6 +1409,22 @@ fn template_sample_fill(ds: &Dataset, rng: &mut Rng) -> Query {
     for (sym_keys, mut grows) in per_key {
         let sym = text_of(sym_keys.first().unwrap_or(&Value::Null));
         grows.sort_by_key(|(b, _)| *b);
+        // LINEAR anchors (engine semantics, see README): per
+        // aggregate column, observed numeric non-NULL values; a
+        // NULL aggregate is "no measurement" and is skipped as an
+        // interpolation endpoint.
+        let nagg = grows.first().map_or(0, |(_, v)| v.len());
+        let anchors: Vec<Vec<(i64, Value)>> = (0..nagg)
+            .map(|j| {
+                grows
+                    .iter()
+                    .filter_map(|(b, vals)| {
+                        let v = vals.get(j)?.clone();
+                        matches!(v, Value::Long(_) | Value::Float(_)).then_some((*b, v))
+                    })
+                    .collect()
+            })
+            .collect();
         for seg in 0..grows.len() {
             if seg > 0 {
                 let (pb, prev_agg) = &grows[seg - 1];
@@ -1367,17 +1432,22 @@ fn template_sample_fill(ds: &Dataset, rng: &mut Rng) -> Query {
                 let total = (nb - pb) / cfg.ns;
                 let mut s: i64 = 1;
                 while s < total {
-                    let mut row = vec![Value::Timestamp(pb + s * cfg.ns)];
+                    let bucket = pb + s * cfg.ns;
+                    let mut row = vec![Value::Timestamp(bucket)];
                     if with_sym {
                         row.push(v_sym(&sym));
                     }
-                    row.extend(fill_values(
-                        kind,
-                        prev_agg,
-                        next_agg,
-                        i128::from(s),
-                        i128::from(total),
-                    ));
+                    if kind == FillKind::Linear {
+                        row.extend(linear_fill_values(&anchors, prev_agg, bucket, cfg.ns));
+                    } else {
+                        row.extend(fill_values(
+                            kind,
+                            prev_agg,
+                            next_agg,
+                            i128::from(s),
+                            i128::from(total),
+                        ));
+                    }
                     expected.push(row);
                     s += 1;
                 }
@@ -2264,12 +2334,32 @@ fn template_groupby_ext(ds: &Dataset, rng: &mut Rng) -> Query {
             }
         }
         4 => {
-            // GROUP BY date_trunc('day', ts) ('month'/'year'/'week'
-            // units are unsupported by the engine — a documented
-            // feature gap vs PostgreSQL, not a wrong-result bug).
+            // GROUP BY date_trunc(unit, ts), PostgreSQL semantics
+            // (week = ISO Monday).  Hand-computed boundary cases
+            // live in `date_trunc_calendar_boundaries`.
+            let unit = *rng.pick(&["day", "week", "month", "quarter", "year"]);
+            let trunc_ref = |ts: i64| -> i64 {
+                let days = ts.div_euclid(NS_DAY);
+                match unit {
+                    "week" => {
+                        let dow = (days + 3).rem_euclid(7);
+                        (days - dow) * NS_DAY
+                    }
+                    "month" | "quarter" | "year" => {
+                        let (y, m, _) = civil_from_days(days);
+                        let tm = match unit {
+                            "year" => 1,
+                            "quarter" => (i64::from(m) - 1) / 3 * 3 + 1,
+                            _ => i64::from(m),
+                        };
+                        days_from_civil(y, tm, 1) * NS_DAY
+                    }
+                    _ => ts - ts.rem_euclid(NS_DAY),
+                }
+            };
             let mut groups: BTreeMap<i64, Vec<&Row>> = BTreeMap::new();
             for r in &ds.trades {
-                let d = r.ts - r.ts.rem_euclid(NS_DAY);
+                let d = trunc_ref(r.ts);
                 groups.entry(d).or_default().push(r);
             }
             let expected: Vec<Vec<Value>> = groups
@@ -2285,10 +2375,11 @@ fn template_groupby_ext(ds: &Dataset, rng: &mut Rng) -> Query {
                 })
                 .collect();
             Query {
-                name: "groupby_trunc_day".to_string(),
-                sql: "SELECT date_trunc('day', ts) AS d, count(*), sum(px), count(px) \
-                      FROM trades GROUP BY d ORDER BY d"
-                    .to_string(),
+                name: format!("groupby_trunc_{unit}"),
+                sql: format!(
+                    "SELECT date_trunc('{unit}', ts) AS d, count(*), sum(px), count(px) \
+                     FROM trades GROUP BY d ORDER BY d"
+                ),
                 expected,
                 unordered: false,
             }
@@ -2555,6 +2646,550 @@ fn template_empty_shapes(_ds: &Dataset, rng: &mut Rng) -> Query {
     }
 }
 
+/// Round-half-to-even for the CAST(float AS LONG) reference
+/// (PostgreSQL `rint` semantics, matching the engine).
+fn rint_i64(x: f64) -> i64 {
+    x.round_ties_even() as i64
+}
+
+fn template_join(ds: &Dataset, rng: &mut Rng) -> Query {
+    let variant = rng.below(4);
+    let left = variant >= 2;
+    let residual: Option<f64> = match variant {
+        1 => Some(*rng.pick(&[15.0, 40.0, 100.0])),
+        3 => Some(*rng.pick(&[15.0, 40.0])),
+        _ => None,
+    };
+    // (t.ts, t.id, q.ts, q.id, row) — q parts None for LEFT misses.
+    let mut keyed: Vec<JoinKeyedRow> = Vec::new();
+    for t in &ds.trades {
+        let mut matched = false;
+        for q in &ds.quotes {
+            let sym_eq = matches!((&t.sym, &q.sym), (Some(a), Some(b)) if a == b);
+            if !sym_eq {
+                continue;
+            }
+            if let Some(thr) = residual {
+                if !q.px.opt().is_some_and(|p| p > thr) {
+                    continue;
+                }
+            }
+            matched = true;
+            keyed.push((
+                t.ts,
+                t.id,
+                Some(q.ts),
+                Some(q.id),
+                vec![
+                    Value::Long(t.id),
+                    v_sym(&t.sym),
+                    Value::Timestamp(t.ts),
+                    v_opt_f64(t.px.opt()),
+                    Value::Long(q.id),
+                    v_sym(&q.sym),
+                    Value::Timestamp(q.ts),
+                    v_opt_f64(q.px.opt()),
+                ],
+            ));
+        }
+        if left && !matched {
+            keyed.push((
+                t.ts,
+                t.id,
+                None,
+                None,
+                vec![
+                    Value::Long(t.id),
+                    v_sym(&t.sym),
+                    Value::Timestamp(t.ts),
+                    v_opt_f64(t.px.opt()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            ));
+        }
+    }
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| cmp_opt(&a.2, &b.2, false))
+            .then_with(|| cmp_opt(&a.3, &b.3, false))
+    });
+    let expected: Vec<Vec<Value>> = keyed.into_iter().map(|(_, _, _, _, r)| r).collect();
+    let join_kw = if left { "LEFT JOIN" } else { "JOIN" };
+    let res_sql = match residual {
+        Some(thr) => format!(" AND q.px > {thr}"),
+        None => String::new(),
+    };
+    Query {
+        name: format!("join_{}", if left { "left" } else { "inner" }),
+        sql: format!(
+            "SELECT t.id, t.sym, t.ts, t.px, q.id, q.sym, q.ts, q.px \
+             FROM trades t {join_kw} quotes q ON t.sym = q.sym{res_sql} \
+             ORDER BY t.ts, t.id, q.ts, q.id"
+        ),
+        expected,
+        unordered: false,
+    }
+}
+
+fn template_subquery(ds: &Dataset, rng: &mut Rng) -> Query {
+    match rng.below(4) {
+        0 => {
+            // Scalar subquery in WHERE (avg over one symbol).
+            let sym = *rng.pick(&["AAA", "BBB", "CCC", "ZZZ"]);
+            let vals: Vec<f64> = ds
+                .trades
+                .iter()
+                .filter(|r| r.sym.as_deref() == Some(sym))
+                .filter_map(|r| r.px.opt())
+                .collect();
+            let avg: Option<f64> = if vals.is_empty() {
+                None
+            } else {
+                Some(vals.iter().sum::<f64>() / vals.len() as f64)
+            };
+            let mut keyed: Vec<(i64, i64, Vec<Value>)> = Vec::new();
+            for r in &ds.trades {
+                if let (Some(px), Some(a)) = (r.px.opt(), avg) {
+                    if px > a {
+                        keyed.push((r.ts, r.id, vec![Value::Long(r.id), Value::Float(px)]));
+                    }
+                }
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            Query {
+                name: "subq_scalar_where".to_string(),
+                sql: format!(
+                    "SELECT id, px FROM trades WHERE px > \
+                     (SELECT avg(px) FROM trades WHERE sym = '{sym}') ORDER BY ts, id"
+                ),
+                expected: keyed.into_iter().map(|(_, _, r)| r).collect(),
+                unordered: false,
+            }
+        }
+        1 => {
+            // IN / NOT IN subquery with full 3VL (quotes may hold a
+            // NULL sym, which makes NOT IN never-true).
+            let negated = rng.chance(50);
+            let thr = *rng.pick(&[15.0, 25.0, 40.0, 100.0]);
+            let set_syms: Vec<Option<String>> = ds
+                .quotes
+                .iter()
+                .filter(|q| q.px.opt().is_some_and(|p| p > thr))
+                .map(|q| q.sym.clone())
+                .collect();
+            let has_null = set_syms.iter().any(Option::is_none);
+            let mut keyed: Vec<(i64, i64, Vec<Value>)> = Vec::new();
+            for r in &ds.trades {
+                let keep = match &r.sym {
+                    Some(s) => {
+                        let eq = set_syms.iter().any(|x| x.as_ref() == Some(s));
+                        if negated {
+                            !eq && !has_null
+                        } else {
+                            eq
+                        }
+                    }
+                    None => false,
+                };
+                if keep {
+                    keyed.push((r.ts, r.id, vec![Value::Long(r.id)]));
+                }
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            Query {
+                name: if negated {
+                    "subq_not_in".to_string()
+                } else {
+                    "subq_in".to_string()
+                },
+                sql: format!(
+                    "SELECT id FROM trades WHERE sym {}IN \
+                     (SELECT sym FROM quotes WHERE px > {thr}) ORDER BY ts, id",
+                    if negated { "NOT " } else { "" }
+                ),
+                expected: keyed.into_iter().map(|(_, _, r)| r).collect(),
+                unordered: false,
+            }
+        }
+        2 => {
+            // FROM-subquery (grouped) with an outer filter.
+            let k = rng.below(4) as i64;
+            let mut groups: BTreeMap<Option<String>, Vec<&Row>> = BTreeMap::new();
+            for r in &ds.trades {
+                groups.entry(r.sym.clone()).or_default().push(r);
+            }
+            let expected: Vec<Vec<Value>> = group_agg_rows(&groups)
+                .into_iter()
+                .filter(|(_, a)| matches!(a.count_star(), Value::Long(c) if c >= k))
+                .map(|(sym, a)| vec![v_sym(&sym), a.count_star(), a.sum_px()])
+                .collect();
+            Query {
+                name: "subq_from".to_string(),
+                sql: format!(
+                    "SELECT sym, c, s FROM (SELECT sym, count(*) AS c, sum(px) AS s \
+                     FROM trades GROUP BY sym) d WHERE c >= {k} ORDER BY sym"
+                ),
+                expected,
+                unordered: false,
+            }
+        }
+        _ => {
+            // Scalar subquery in the SELECT list.
+            let mx = ds.quotes.iter().filter_map(|q| q.px.opt()).reduce(f64::max);
+            let mut rows_sorted: Vec<&Row> = ds.trades.iter().collect();
+            rows_sorted.sort_by_key(|r| r.id);
+            let expected: Vec<Vec<Value>> = rows_sorted
+                .iter()
+                .map(|r| vec![Value::Long(r.id), v_opt_f64(mx)])
+                .collect();
+            Query {
+                name: "subq_scalar_select".to_string(),
+                sql: "SELECT id, (SELECT max(px) FROM quotes) AS mx FROM trades ORDER BY id"
+                    .to_string(),
+                expected,
+                unordered: false,
+            }
+        }
+    }
+}
+
+fn template_cte(ds: &Dataset, rng: &mut Rng) -> Query {
+    match rng.below(2) {
+        0 => {
+            let k = 1 + rng.below(3) as i64;
+            let mut groups: BTreeMap<Option<String>, Vec<&Row>> = BTreeMap::new();
+            for r in &ds.trades {
+                groups.entry(r.sym.clone()).or_default().push(r);
+            }
+            let expected: Vec<Vec<Value>> = group_agg_rows(&groups)
+                .into_iter()
+                .filter(|(_, a)| matches!(a.count_star(), Value::Long(c) if c >= k))
+                .map(|(sym, a)| vec![v_sym(&sym), a.count_star()])
+                .collect();
+            Query {
+                name: "cte_groupby".to_string(),
+                sql: format!(
+                    "WITH a AS (SELECT sym, count(*) AS c FROM trades GROUP BY sym) \
+                     SELECT sym, c FROM a WHERE c >= {k} ORDER BY sym"
+                ),
+                expected,
+                unordered: false,
+            }
+        }
+        _ => {
+            let thr = *rng.pick(&[15.0, 30.0, 40.0, 100.0]);
+            let mut keyed: Vec<(i64, i64, Vec<Value>)> = Vec::new();
+            for r in &ds.trades {
+                if r.px.opt().is_some_and(|p| p >= thr) {
+                    keyed.push((r.ts, r.id, vec![Value::Long(r.id)]));
+                }
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            Query {
+                name: "cte_filter".to_string(),
+                sql: format!(
+                    "WITH big AS (SELECT sym, px, ts, id FROM trades WHERE px >= {thr}) \
+                     SELECT id FROM big ORDER BY ts, id"
+                ),
+                expected: keyed.into_iter().map(|(_, _, r)| r).collect(),
+                unordered: false,
+            }
+        }
+    }
+}
+
+fn template_distinct(ds: &Dataset, rng: &mut Rng) -> Query {
+    match rng.below(3) {
+        0 => {
+            let mut vals: Vec<Option<String>> = ds.trades.iter().map(|r| r.sym.clone()).collect();
+            vals.sort_by(|a, b| cmp_opt(a, b, false));
+            vals.dedup();
+            Query {
+                name: "distinct_sym".to_string(),
+                sql: "SELECT DISTINCT sym FROM trades ORDER BY sym".to_string(),
+                expected: vals.iter().map(|s| vec![v_sym(s)]).collect(),
+                unordered: false,
+            }
+        }
+        1 => {
+            let mut vals: Vec<(Option<String>, Option<i64>)> =
+                ds.trades.iter().map(|r| (r.sym.clone(), r.qty)).collect();
+            vals.sort_by(|a, b| {
+                cmp_opt(&a.0, &b.0, false).then_with(|| cmp_opt(&a.1, &b.1, false))
+            });
+            vals.dedup();
+            Query {
+                name: "distinct_sym_qty".to_string(),
+                sql: "SELECT DISTINCT sym, qty FROM trades ORDER BY sym, qty".to_string(),
+                expected: vals
+                    .iter()
+                    .map(|(s, q)| vec![v_sym(s), v_opt_long(*q)])
+                    .collect(),
+                unordered: false,
+            }
+        }
+        _ => {
+            let mut vals: Vec<Option<f64>> = ds.trades.iter().map(|r| r.px.opt()).collect();
+            vals.sort_by(|a, b| match (a, b) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(x), Some(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+            });
+            vals.dedup_by(|a, b| match (a, b) {
+                (Some(x), Some(y)) => x == y,
+                (None, None) => true,
+                _ => false,
+            });
+            Query {
+                name: "distinct_px".to_string(),
+                sql: "SELECT DISTINCT px FROM trades ORDER BY px".to_string(),
+                expected: vals.iter().map(|p| vec![v_opt_f64(*p)]).collect(),
+                unordered: false,
+            }
+        }
+    }
+}
+
+fn template_having(ds: &Dataset, rng: &mut Rng) -> Query {
+    match rng.below(4) {
+        0 => {
+            let k = 1 + rng.below(5) as i64;
+            let mut groups: BTreeMap<Option<String>, Vec<&Row>> = BTreeMap::new();
+            for r in &ds.trades {
+                groups.entry(r.sym.clone()).or_default().push(r);
+            }
+            let expected: Vec<Vec<Value>> = group_agg_rows(&groups)
+                .into_iter()
+                .filter(|(_, a)| matches!(a.count_star(), Value::Long(c) if c >= k))
+                .map(|(sym, a)| vec![v_sym(&sym), a.count_star()])
+                .collect();
+            Query {
+                name: "having_count".to_string(),
+                sql: format!(
+                    "SELECT sym, count(*) FROM trades GROUP BY sym \
+                     HAVING count(*) >= {k} ORDER BY sym"
+                ),
+                expected,
+                unordered: false,
+            }
+        }
+        1 => {
+            let mut groups: BTreeMap<Option<String>, Vec<&Row>> = BTreeMap::new();
+            for r in &ds.trades {
+                groups.entry(r.sym.clone()).or_default().push(r);
+            }
+            let expected: Vec<Vec<Value>> = group_agg_rows(&groups)
+                .into_iter()
+                .filter(|(_, a)| a.sum_px() != Value::Null)
+                .map(|(sym, a)| vec![v_sym(&sym), a.sum_px()])
+                .collect();
+            Query {
+                name: "having_sum_not_null".to_string(),
+                sql: "SELECT sym, sum(px) FROM trades GROUP BY sym \
+                      HAVING sum(px) IS NOT NULL ORDER BY sym"
+                    .to_string(),
+                expected,
+                unordered: false,
+            }
+        }
+        2 => {
+            let k = rng.below((ds.trades.len() + 3) as u64) as i64;
+            let expected: Vec<Vec<Value>> = if (ds.trades.len() as i64) > k {
+                vec![vec![Value::Long(ds.trades.len() as i64)]]
+            } else {
+                Vec::new()
+            };
+            Query {
+                name: "having_ungrouped".to_string(),
+                sql: format!("SELECT count(*) FROM trades HAVING count(*) > {k}"),
+                expected,
+                unordered: false,
+            }
+        }
+        _ => {
+            let thr = *rng.pick(&[10.0, 25.0, 40.0, 75.0]);
+            let mut groups: BTreeMap<Option<String>, Vec<&Row>> = BTreeMap::new();
+            for r in &ds.trades {
+                groups.entry(r.sym.clone()).or_default().push(r);
+            }
+            let expected: Vec<Vec<Value>> = group_agg_rows(&groups)
+                .into_iter()
+                .filter(|(_, a)| matches!(a.avg_px(), Value::Float(x) if x >= thr))
+                .map(|(sym, a)| vec![v_sym(&sym), a.avg_px()])
+                .collect();
+            Query {
+                name: "having_avg".to_string(),
+                sql: format!(
+                    "SELECT sym, avg(px) FROM trades GROUP BY sym \
+                     HAVING avg(px) >= {thr} ORDER BY sym"
+                ),
+                expected,
+                unordered: false,
+            }
+        }
+    }
+}
+
+fn template_expr(ds: &Dataset, _rng: &mut Rng) -> Query {
+    let mut rows_sorted: Vec<&Row> = ds.trades.iter().collect();
+    rows_sorted.sort_by_key(|r| r.id);
+    let expected: Vec<Vec<Value>> = rows_sorted
+        .iter()
+        .map(|r| {
+            let px = r.px.opt();
+            let px_qty: Value = match (px, r.qty) {
+                (Some(p), Some(q)) => Value::Float(p + q as f64),
+                _ => Value::Null,
+            };
+            let qty_half: Value = r.qty.map_or(Value::Null, |q| Value::Long(q / 2));
+            let coalesce_px = px.map_or(Value::Float(-1.0), Value::Float);
+            let coalesce_qty = Value::Long(r.qty.unwrap_or(-1));
+            let upper: Value = match &r.sym {
+                Some(s) => Value::Text(s.to_uppercase()),
+                None => Value::Null,
+            };
+            let len: Value = r
+                .sym
+                .as_ref()
+                .map_or(Value::Null, |s| Value::Long(s.chars().count() as i64));
+            let cast_d: Value = r.qty.map_or(Value::Null, |q| Value::Float(q as f64));
+            let cast_l: Value = px.map_or(Value::Null, |p| Value::Long(rint_i64(p)));
+            let concat: Value = match &r.sym {
+                Some(s) => Value::Text(format!("{s}!")),
+                None => Value::Null,
+            };
+            let (greatest, least): (Value, Value) = {
+                let mut vs: Vec<f64> = Vec::new();
+                if let Some(p) = px {
+                    vs.push(p);
+                }
+                if let Some(q) = r.qty {
+                    vs.push(q as f64);
+                }
+                match vs.iter().copied().reduce(f64::max) {
+                    Some(mx) => {
+                        let mn = vs.iter().copied().reduce(f64::min).unwrap_or(mx);
+                        (Value::Float(mx), Value::Float(mn))
+                    }
+                    None => (Value::Null, Value::Null),
+                }
+            };
+            let case_v: Value = Value::Text(if r.qty.is_none() {
+                "none".to_string()
+            } else {
+                "some".to_string()
+            });
+            vec![
+                Value::Long(r.id),
+                px_qty,
+                qty_half,
+                coalesce_px,
+                coalesce_qty,
+                upper,
+                len,
+                cast_d,
+                cast_l,
+                concat,
+                greatest,
+                least,
+                case_v,
+            ]
+        })
+        .collect();
+    Query {
+        name: "expr_mixed".to_string(),
+        sql: "SELECT id, px + qty, qty / 2, coalesce(px, -1.0), coalesce(qty, -1), \
+              upper(sym), length(sym), CAST(qty AS DOUBLE), CAST(px AS LONG), \
+              sym || '!', greatest(px, qty), least(px, qty), \
+              CASE WHEN qty IS NULL THEN 'none' ELSE 'some' END \
+              FROM trades ORDER BY id"
+            .to_string(),
+        expected,
+        unordered: false,
+    }
+}
+
+fn template_null_order(ds: &Dataset, rng: &mut Rng) -> Query {
+    // Explicit NULLS FIRST/LAST + LIMIT/OFFSET over a nullable key.
+    let col = *rng.pick(&["px", "qty", "sym"]);
+    let desc = rng.chance(50);
+    let nulls_first: Option<bool> = match rng.below(3) {
+        0 => None,
+        1 => Some(true),
+        _ => Some(false),
+    };
+    let limit = rng.below(14) as i64;
+    let offset = rng.below(7) as i64;
+    let nulls_is_first = match nulls_first {
+        Some(v) => v,
+        None => desc, // PG default: DESC -> NULLS FIRST
+    };
+    let mut rows: Vec<&Row> = ds.trades.iter().collect();
+    let key_of = |r: &Row| -> Value {
+        match col {
+            "px" => v_opt_f64(r.px.opt()),
+            "qty" => v_opt_long(r.qty),
+            _ => v_sym(&r.sym),
+        }
+    };
+    rows.sort_by(|a, b| {
+        let (ka, kb) = (key_of(a), key_of(b));
+        let o = match (&ka, &kb) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => {
+                if nulls_is_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (_, Value::Null) => {
+                if nulls_is_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            _ => {
+                let c = ka.cmp_value(&kb);
+                if desc {
+                    c.reverse()
+                } else {
+                    c
+                }
+            }
+        };
+        o.then(a.id.cmp(&b.id))
+    });
+    let total = rows.len() as i64;
+    let lo = (offset.min(total)) as usize;
+    let hi = ((offset + limit).min(total)) as usize;
+    let expected: Vec<Vec<Value>> = rows[lo..hi]
+        .iter()
+        .map(|r| vec![Value::Long(r.id), key_of(r)])
+        .collect();
+    let dir_sql = if desc { " DESC" } else { "" };
+    let nulls_sql = match nulls_first {
+        Some(true) => " NULLS FIRST",
+        Some(false) => " NULLS LAST",
+        None => "",
+    };
+    Query {
+        name: format!("null_order_{col}"),
+        sql: format!(
+            "SELECT id, {col} FROM trades ORDER BY {col}{dir_sql}{nulls_sql}, id \
+             LIMIT {limit} OFFSET {offset}"
+        ),
+        expected,
+        unordered: false,
+    }
+}
+
 fn queries_for(ds: &Dataset, case: u64) -> Vec<Query> {
     let mut rng = Rng::new(ds.seed ^ 0xABCD_EF01_2345_6789);
     let mut out = Vec::new();
@@ -2606,6 +3241,29 @@ fn queries_for(ds: &Dataset, case: u64) -> Vec<Query> {
     }
     if case.is_multiple_of(7) {
         out.push(template_global_agg(ds, &mut rng));
+    }
+    // Round-2 surface: joins, subqueries, CTEs, DISTINCT, HAVING,
+    // mixed-type expressions and explicit NULL ordering.
+    if case % 5 == 2 {
+        out.push(template_join(ds, &mut rng));
+    }
+    if case % 6 == 3 {
+        out.push(template_subquery(ds, &mut rng));
+    }
+    if case % 7 == 4 {
+        out.push(template_distinct(ds, &mut rng));
+    }
+    if case % 9 == 5 {
+        out.push(template_having(ds, &mut rng));
+    }
+    if case % 10 == 6 {
+        out.push(template_expr(ds, &mut rng));
+    }
+    if case % 11 == 7 {
+        out.push(template_null_order(ds, &mut rng));
+    }
+    if case % 12 == 8 {
+        out.push(template_cte(ds, &mut rng));
     }
     out
 }
@@ -2833,6 +3491,486 @@ fn sample_by_week_merges_across_sealed_partitions() {
             values_eq(&rows[0][3], &Value::Float(150.0)),
             "{lname}: merged sum(px) must be 150, got {:?}",
             rows[0][3]
+        );
+    }
+}
+
+fn ts_val(year: i64, month: i64, day: i64) -> Value {
+    Value::Timestamp(days_from_civil(year, month, day) * NS_DAY)
+}
+
+/// Hand-computed `date_trunc` boundaries: leap day, month/quarter
+/// ends, ISO-week Sundays, pre-epoch dates, GROUP BY, and NULL.
+#[test]
+fn date_trunc_calendar_boundaries() {
+    let engine = Engine::in_memory();
+    exec_ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG)",
+    );
+    exec_ok(
+        &engine,
+        "INSERT INTO t VALUES \
+         ('2024-02-29 15:00:00','AAA',1.0,1,1),\
+         ('2026-01-04 12:00:00','AAA',2.0,1,2),\
+         ('1969-12-31 23:59:59','BBB',3.0,1,3),\
+         ('1960-02-29 00:00:00','BBB',4.0,1,4),\
+         ('2026-01-31 00:00:00','CCC',5.0,1,5),\
+         ('2026-06-15 08:00:00','DDD',6.0,NULL,6)",
+    );
+    let rows = run_query(
+        &engine,
+        "SELECT id, date_trunc('week', ts), date_trunc('month', ts), \
+         date_trunc('quarter', ts), date_trunc('year', ts) FROM t ORDER BY id",
+    )
+    .expect("trunc query");
+    let expected: Vec<Vec<Value>> = vec![
+        // id, week(Mon), month, quarter, year
+        vec![
+            Value::Long(1),
+            ts_val(2024, 2, 26),
+            ts_val(2024, 2, 1),
+            ts_val(2024, 1, 1),
+            ts_val(2024, 1, 1),
+        ],
+        vec![
+            Value::Long(2),
+            ts_val(2025, 12, 29),
+            ts_val(2026, 1, 1),
+            ts_val(2026, 1, 1),
+            ts_val(2026, 1, 1),
+        ],
+        vec![
+            Value::Long(3),
+            ts_val(1969, 12, 29),
+            ts_val(1969, 12, 1),
+            ts_val(1969, 10, 1),
+            ts_val(1969, 1, 1),
+        ],
+        vec![
+            Value::Long(4),
+            ts_val(1960, 2, 29),
+            ts_val(1960, 2, 1),
+            ts_val(1960, 1, 1),
+            ts_val(1960, 1, 1),
+        ],
+        vec![
+            Value::Long(5),
+            ts_val(2026, 1, 26),
+            ts_val(2026, 1, 1),
+            ts_val(2026, 1, 1),
+            ts_val(2026, 1, 1),
+        ],
+        vec![
+            Value::Long(6),
+            ts_val(2026, 6, 15),
+            ts_val(2026, 6, 1),
+            ts_val(2026, 4, 1),
+            ts_val(2026, 1, 1),
+        ],
+    ];
+    assert!(
+        rows_eq(&rows, &expected),
+        "trunc rows mismatch:\n{rows:?}\nvs\n{expected:?}"
+    );
+    // GROUP BY month across the year boundary.
+    let rows = run_query(
+        &engine,
+        "SELECT date_trunc('month', ts) AS m, count(*) FROM t GROUP BY m ORDER BY m",
+    )
+    .expect("groupby month");
+    let expected: Vec<Vec<Value>> = vec![
+        vec![ts_val(1960, 2, 1), Value::Long(1)],
+        vec![ts_val(1969, 12, 1), Value::Long(1)],
+        vec![ts_val(2024, 2, 1), Value::Long(1)],
+        vec![ts_val(2026, 1, 1), Value::Long(2)],
+        vec![ts_val(2026, 6, 1), Value::Long(1)],
+    ];
+    assert!(
+        rows_eq(&rows, &expected),
+        "groupby month mismatch:\n{rows:?}"
+    );
+    // NULL timestamp argument propagates NULL (PG semantics).
+    let rows = run_query(
+        &engine,
+        "SELECT date_trunc('quarter', NULLIF(ts, ts)) FROM t WHERE id = 1",
+    )
+    .expect("null trunc");
+    assert_eq!(rows, vec![vec![Value::Null]], "NULLIF trunc: {rows:?}");
+    let rows = run_query(&engine, "SELECT date_trunc('week', NULL)").expect("literal null");
+    assert_eq!(
+        rows,
+        vec![vec![Value::Null]],
+        "literal NULL trunc: {rows:?}"
+    );
+}
+
+/// Correlated subqueries on user tables must be rejected (the
+/// documented behaviour), not silently decorrelated into a join
+/// that multiplies rows.  Uncorrelated EXISTS keeps working.
+#[test]
+fn correlated_subquery_user_tables_rejected() {
+    let engine = Engine::in_memory();
+    exec_ok(
+        &engine,
+        "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG)",
+    );
+    exec_ok(
+        &engine,
+        "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG)",
+    );
+    exec_ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-01-10 01:00:00','AAA',10.0,2,1),\
+         ('2026-01-10 02:00:00','BBB',20.0,3,2)",
+    );
+    exec_ok(
+        &engine,
+        "INSERT INTO quotes VALUES ('2026-01-10 01:30:00','AAA',11.0,1,101),\
+         ('2026-01-10 01:45:00','AAA',12.0,1,102)",
+    );
+    for sql in [
+        "SELECT id FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym) ORDER BY id",
+        "SELECT * FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym)",
+        "SELECT id, EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym) FROM trades t ORDER BY id",
+        "SELECT id FROM trades t WHERE sym IN (SELECT q.sym FROM quotes q WHERE q.px > t.px) ORDER BY id",
+    ] {
+        let err = run_query(&engine, sql).expect_err(sql);
+        assert!(
+            err.contains("correlated"),
+            "expected correlated-subquery error for {sql:?}, got: {err}"
+        );
+    }
+    // Correlated scalar subquery: must error (any message), never
+    // silently compute with a stolen outer column.
+    assert!(
+        run_query(
+            &engine,
+            "SELECT id FROM trades t WHERE px > (SELECT avg(q.px) FROM quotes q WHERE q.sym = t.sym) ORDER BY id",
+        )
+        .is_err()
+    );
+    // Uncorrelated EXISTS is unaffected.
+    let rows = run_query(
+        &engine,
+        "SELECT id FROM trades WHERE EXISTS (SELECT 1 FROM quotes) ORDER BY id",
+    )
+    .expect("uncorrelated exists");
+    assert_eq!(rows, vec![vec![Value::Long(1)], vec![Value::Long(2)]]);
+}
+
+/// Regression: on a sealed clustered table, `sym IN (SELECT ...)`
+/// used to emit each matching trade once per subquery row with the
+/// same symbol (the rewritten IN list keeps duplicates and the
+/// sealed-slice scan visited each listed symbol id separately).
+/// A literal IN list with repeated values behaved the same way.
+#[test]
+fn in_subquery_clustered_no_duplicates() {
+    let engine = Engine::in_memory();
+    exec_ok(
+        &engine,
+        "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG) CLUSTER BY (sym)",
+    );
+    exec_ok(
+        &engine,
+        "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG) CLUSTER BY (sym)",
+    );
+    exec_ok(
+        &engine,
+        "INSERT INTO trades VALUES \
+         ('2026-01-10 01:00:00','AAA',10.0,2,1),\
+         ('2026-01-10 02:00:00','AAA',20.0,3,2),\
+         ('2026-01-10 03:00:00','BBB',30.0,4,3)",
+    );
+    exec_ok(
+        &engine,
+        "INSERT INTO quotes VALUES \
+         ('2026-01-10 01:30:00','AAA',21.0,1,101),\
+         ('2026-01-10 01:45:00','AAA',22.0,1,102),\
+         ('2026-01-10 01:50:00','AAA',23.0,1,103),\
+         ('2026-01-10 03:30:00','BBB',5.0,1,104)",
+    );
+    exec_ok(&engine, "SEAL TABLE trades");
+    exec_ok(&engine, "SEAL TABLE quotes");
+    for sql in [
+        "SELECT id FROM trades WHERE sym IN (SELECT sym FROM quotes WHERE px > 15.0) ORDER BY ts, id",
+        "SELECT id FROM trades WHERE sym IN ('AAA', 'AAA', 'AAA') ORDER BY ts, id",
+    ] {
+        let rows = run_query(&engine, sql).expect(sql);
+        assert_eq!(
+            rows,
+            vec![vec![Value::Long(1)], vec![Value::Long(2)]],
+            "duplicated rows for {sql:?}: {rows:?}"
+        );
+    }
+}
+
+/// `round(float8)` ties-to-even (PG `rint`), `round(long, neg)`
+/// ties-away (PG numeric), matching the float->int cast rule.
+#[test]
+fn round_float_ties_even() {
+    let engine = Engine::in_memory();
+    let rows = run_query(
+        &engine,
+        "SELECT round(0.5), round(1.5), round(2.5), round(3.5), round(-0.5), round(-2.5), \
+         round(125.0, -1), round(2.567, 2)",
+    )
+    .expect("round floats");
+    let expected = vec![vec![
+        Value::Float(0.0),
+        Value::Float(2.0),
+        Value::Float(2.0),
+        Value::Float(4.0),
+        Value::Float(0.0),
+        Value::Float(-2.0),
+        Value::Float(120.0),
+        Value::Float(2.57),
+    ]];
+    assert!(rows_eq(&rows, &expected), "round mismatch: {rows:?}");
+    let rows = run_query(
+        &engine,
+        "SELECT round(1250, -2), CAST(2.5 AS LONG), CAST(-2.5 AS LONG)",
+    )
+    .expect("round long/cast");
+    let expected = vec![vec![Value::Long(1300), Value::Long(2), Value::Long(-2)]];
+    assert!(rows_eq(&rows, &expected), "long round mismatch: {rows:?}");
+}
+
+/// FILL(LINEAR) with NULL aggregate endpoints: interpolation uses
+/// the nearest non-NULL anchors; observed NULL buckets stay NULL.
+#[test]
+fn fill_linear_null_endpoint() {
+    let mk = |min: i64, sym: &str, px: Px, qty: i64, id: i64| Row {
+        ts: day_start(0) + (9 * 3600 + min * 60) * NS_SEC,
+        sym: Some(sym.to_string()),
+        px,
+        qty: Some(qty),
+        id,
+    };
+    let ds = Dataset {
+        trades: vec![
+            mk(0, "AAA", Px::Val(10.0), 1, 1),
+            mk(15, "AAA", Px::Null, 1, 2),
+            mk(45, "AAA", Px::Val(40.0), 1, 3),
+            mk(0, "BBB", Px::Null, 2, 4),
+            mk(30, "BBB", Px::Val(20.0), 2, 5),
+        ],
+        quotes: Vec::new(),
+        tail_start: 0,
+        qtail_start: 0,
+        unique_ts: true,
+        seed: 0xF111,
+    };
+    for layout in [Layout::Mem, Layout::MemClusteredResealed] {
+        let (engine, _dir) = build_engine(layout, &ds);
+        let rows = run_query(
+            &engine,
+            "SELECT ts, sym, count(*), count(px), sum(qty), avg(px), min(px), max(px) \
+             FROM trades SAMPLE BY 15m FILL(LINEAR) ORDER BY ts, sym",
+        )
+        .expect("fill linear");
+        let t = |min: i64| Value::Timestamp(day_start(0) + (9 * 3600 + min * 60) * NS_SEC);
+        let aaa = Value::Text("AAA".to_string());
+        let bbb = Value::Text("BBB".to_string());
+        let iv = |x: f64| Value::Float(x);
+        let il = |x: i64| Value::Long(x);
+        let expected: Vec<Vec<Value>> = vec![
+            vec![
+                t(0),
+                aaa.clone(),
+                il(1),
+                il(1),
+                il(1),
+                iv(10.0),
+                iv(10.0),
+                iv(10.0),
+            ],
+            vec![
+                t(0),
+                bbb.clone(),
+                il(1),
+                il(0),
+                il(2),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+            vec![
+                t(15),
+                aaa.clone(),
+                il(1),
+                il(0),
+                il(1),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+            // BBB 09:15: only a next anchor (20.0 at 09:30) -> constant.
+            vec![
+                t(15),
+                bbb.clone(),
+                il(1),
+                il(1),
+                il(2),
+                iv(20.0),
+                iv(20.0),
+                iv(20.0),
+            ],
+            // AAA 09:30: avg interpolates 09:00(10) -> 09:45(40)
+            // skipping the NULL 09:15 bucket: 10 + 30*2/3 = 30.
+            vec![
+                t(30),
+                aaa.clone(),
+                il(1),
+                il(1),
+                il(1),
+                iv(30.0),
+                iv(30.0),
+                iv(30.0),
+            ],
+            vec![
+                t(30),
+                bbb.clone(),
+                il(1),
+                il(1),
+                il(2),
+                iv(20.0),
+                iv(20.0),
+                iv(20.0),
+            ],
+            vec![
+                t(45),
+                aaa,
+                il(1),
+                il(1),
+                il(1),
+                iv(40.0),
+                iv(40.0),
+                iv(40.0),
+            ],
+        ];
+        assert!(
+            rows_eq(&rows, &expected),
+            "{}: FILL(LINEAR) mismatch:\n{rows:?}\nvs\n{expected:?}",
+            layout.name()
+        );
+    }
+}
+
+/// Integer overflow and division by zero are errors (PG); float
+/// division by zero yields infinity.
+#[test]
+fn arithmetic_overflow_divzero_errors() {
+    let engine = Engine::in_memory();
+    exec_ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG)",
+    );
+    exec_ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-01-10 01:00:00','AAA',10.0,9223372036854775807,1),\
+         ('2026-01-10 02:00:00','AAA',20.0,9223372036854775807,2),\
+         ('2026-01-10 03:00:00','BBB',30.0,0,3)",
+    );
+    let err_cases = [
+        "SELECT 1/0",
+        "SELECT qty/0 FROM t WHERE id = 3",
+        "SELECT 9223372036854775807 + 1",
+        "SELECT 9223372036854775807 * 2",
+        "SELECT qty + qty FROM t WHERE id = 1",
+        "SELECT qty * 2 FROM t WHERE id = 1",
+        "SELECT sum(qty) FROM t WHERE id IN (1, 2)",
+        "SELECT qty % 0 FROM t WHERE id = 3",
+    ];
+    for sql in err_cases {
+        let err = run_query(&engine, sql).expect_err(sql);
+        assert!(
+            err.contains("division by zero") || err.contains("overflow"),
+            "expected div0/overflow error for {sql:?}, got: {err}"
+        );
+    }
+    let rows =
+        run_query(&engine, "SELECT 1.0/0.0, -1.0/0.0, 7/2, -7/2, 7%3, -7%3").expect("float div0");
+    // values_eq compares floats by tolerance (inf - inf is NaN), so
+    // check the infinities by pattern and the rest by value.
+    assert_eq!(rows.len(), 1, "div0 rows: {rows:?}");
+    assert!(
+        matches!(rows[0][0], Value::Float(f) if f == f64::INFINITY),
+        "{rows:?}"
+    );
+    assert!(
+        matches!(rows[0][1], Value::Float(f) if f == f64::NEG_INFINITY),
+        "{rows:?}"
+    );
+    let tail: Vec<Vec<Value>> = rows[0][2..].iter().map(|v| vec![v.clone()]).collect();
+    let expected_tail: Vec<Vec<Value>> = [
+        [Value::Long(3)],
+        [Value::Long(-3)],
+        [Value::Long(1)],
+        [Value::Long(-1)],
+    ]
+    .iter()
+    .map(|r| r.to_vec())
+    .collect();
+    assert!(
+        rows_eq(&tail, &expected_tail),
+        "div results mismatch: {rows:?}"
+    );
+}
+
+/// INSERT INTO ... SELECT round-trips filtered rows (NULLs kept).
+#[test]
+fn insert_select_roundtrip() {
+    for layout in [Layout::Mem, Layout::Disk] {
+        let dir;
+        let engine = if layout.disk() {
+            dir = tempfile::tempdir().expect("tempdir");
+            Engine::open(dir.path()).expect("open disk")
+        } else {
+            dir = tempfile::tempdir().expect("tempdir");
+            Engine::in_memory()
+        };
+        let _ = &dir;
+        exec_ok(
+            &engine,
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG)",
+        );
+        exec_ok(
+            &engine,
+            "CREATE TABLE log (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id LONG)",
+        );
+        exec_ok(
+            &engine,
+            "INSERT INTO trades VALUES \
+             ('2026-01-10 01:00:00','AAA',10.0,2,1),\
+             ('2026-01-10 02:00:00',NULL,20.0,NULL,2),\
+             ('2026-01-10 03:00:00','BBB',NULL,0,3),\
+             ('2026-01-10 04:00:00','CCC',40.0,5,4)",
+        );
+        match engine
+            .execute("INSERT INTO log SELECT ts, sym, px, qty, id FROM trades WHERE px > 15.0")
+            .expect("insert select")
+        {
+            QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 2, "{}: affected", layout.name());
+            }
+            _ => panic!("expected Command result"),
+        }
+        let rows = run_query(&engine, "SELECT id, sym, px, qty FROM log ORDER BY ts, id")
+            .expect("select back");
+        let expected: Vec<Vec<Value>> = vec![
+            vec![Value::Long(2), Value::Null, Value::Float(20.0), Value::Null],
+            vec![
+                Value::Long(4),
+                Value::Text("CCC".to_string()),
+                Value::Float(40.0),
+                Value::Long(5),
+            ],
+        ];
+        assert!(
+            rows_eq(&rows, &expected),
+            "{}: insert-select mismatch: {rows:?}",
+            layout.name()
         );
     }
 }

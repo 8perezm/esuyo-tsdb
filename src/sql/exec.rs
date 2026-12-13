@@ -3007,6 +3007,12 @@ fn grouped_symbol_ids(
                     }
                 }
                 if usable {
+                    // A rewritten IN-subquery list repeats one entry
+                    // per matching inner row (and users may repeat
+                    // literals); consumers scan one slice per id, so
+                    // duplicates would emit rows multiple times.
+                    ids.sort_unstable();
+                    ids.dedup();
                     return Some((idx, ci, ids));
                 }
             }
@@ -10823,7 +10829,43 @@ fn apply_sample_fill(
             r.extend(agg_vals);
             r
         };
-        let fill_agg = |prev: &[Value], next: &[Value], step: i128, total: i128| -> Vec<Value> {
+        // LINEAR anchors: per aggregate column, the observed values
+        // that may anchor interpolation — numeric and non-NULL (a
+        // NULL aggregate, e.g. avg over an all-NULL bucket, means
+        // "no measurement": interpolation skips over it to the
+        // nearest measured buckets instead of treating NULL as a
+        // number).  With an anchor on only one side the value is
+        // held constant; with none (all-NULL or non-numeric column)
+        // the fill falls back to the previous row's value.  See
+        // README's FILL description.
+        let linear_anchors: Vec<Vec<(i64, Value)>> = (0..aggregates.len())
+            .map(|j| {
+                grows
+                    .iter()
+                    .filter_map(|row| {
+                        let v = row.get(agg_off + j)?.clone();
+                        let numeric = match &v {
+                            Value::Long(_) => true,
+                            Value::Float(f) => !f.is_nan(),
+                            _ => false,
+                        };
+                        numeric.then(|| {
+                            (
+                                value_to_ts(row.first().unwrap_or(&Value::Null))
+                                    .unwrap_or(i64::MIN),
+                                v,
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let fill_agg = |prev: &[Value],
+                        _next: &[Value],
+                        _step: i128,
+                        _total: i128,
+                        bucket: i64|
+         -> Vec<Value> {
             match &sample.fill {
                 FillSpec::Null => aggregates
                     .iter()
@@ -10851,27 +10893,44 @@ fn apply_sample_fill(
                     .enumerate()
                     .map(|(j, _)| {
                         let pv = prev.get(j).cloned().unwrap_or(Value::Null);
-                        let nv = next.get(j).cloned().unwrap_or(Value::Null);
-                        match (&pv, &nv) {
-                            (Value::Long(a), Value::Long(b)) => {
-                                let adj = div_round_i128((*b as i128 - *a as i128) * step, total);
-                                let s = *a as i128 + adj;
-                                Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                    i64::MAX
-                                } else {
-                                    i64::MIN
-                                }))
+                        let anchors = &linear_anchors[j];
+                        let prev_anchor = anchors.iter().rev().find(|(ab, _)| *ab < bucket);
+                        let next_anchor = anchors.iter().find(|(ab, _)| *ab > bucket);
+                        match (prev_anchor, next_anchor) {
+                            (Some((pa_b, pa_v)), Some((na_b, na_v))) => {
+                                let step_a = (i128::from(bucket) - i128::from(*pa_b))
+                                    / i128::from(sample.interval_ns);
+                                let total_a = (i128::from(*na_b) - i128::from(*pa_b))
+                                    / i128::from(sample.interval_ns);
+                                match (pa_v, na_v) {
+                                    (Value::Long(a), Value::Long(b)) => {
+                                        let adj = div_round_i128(
+                                            (*b as i128 - *a as i128) * step_a,
+                                            total_a,
+                                        );
+                                        let s = *a as i128 + adj;
+                                        Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
+                                            i64::MAX
+                                        } else {
+                                            i64::MIN
+                                        }))
+                                    }
+                                    (Value::Float(a), Value::Float(b)) => Value::Float(
+                                        a + (b - a) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    (Value::Long(a), Value::Float(b)) => Value::Float(
+                                        *a as f64
+                                            + (b - *a as f64) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    (Value::Float(a), Value::Long(b)) => Value::Float(
+                                        a + (*b as f64 - a) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    _ => pa_v.clone(),
+                                }
                             }
-                            (Value::Float(a), Value::Float(b)) => {
-                                Value::Float(a + (b - a) * (step as f64) / (total as f64))
-                            }
-                            (Value::Long(a), Value::Float(b)) => Value::Float(
-                                *a as f64 + (b - *a as f64) * (step as f64) / (total as f64),
-                            ),
-                            (Value::Float(a), Value::Long(b)) => {
-                                Value::Float(a + (*b as f64 - a) * (step as f64) / (total as f64))
-                            }
-                            _ => pv,
+                            (Some((_, pa_v)), None) => pa_v.clone(),
+                            (None, Some((_, na_v))) => na_v.clone(),
+                            (None, None) => pv,
                         }
                     })
                     .collect(),
@@ -10890,7 +10949,7 @@ fn apply_sample_fill(
                 let mut s: i128 = 1;
                 while s < total {
                     let b = pb.saturating_add((s as i64).saturating_mul(sample.interval_ns));
-                    out.push(make_row(b, fill_agg(&prev_agg, &next_agg, s, total)));
+                    out.push(make_row(b, fill_agg(&prev_agg, &next_agg, s, total, b)));
                     s += 1;
                 }
             }

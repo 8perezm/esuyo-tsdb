@@ -87,6 +87,21 @@ query message. Supported:
   `last_value`, and `sum`/`avg`/`min`/`max`/`count` over `ROWS`
   frames)
 
+`FILL` generates the missing buckets between a key's first and last
+observed bucket (never outside them): `NULL` fills counts with 0
+and other aggregates with NULL, a numeric literal does the same
+with that constant, `PREV` carries the previous bucket's values,
+and `LINEAR` interpolates each numeric aggregate linearly (by
+bucket distance) between the nearest observed *non-NULL* values
+of that aggregate — a NULL aggregate (e.g. `avg` over an
+all-NULL bucket) counts as "no measurement" and is skipped as an
+interpolation endpoint; on a side with no non-NULL value the
+nearest one is held constant, and an aggregate that is NULL at
+every observed bucket stays NULL. Observed buckets are never
+altered. (`LINEAR` with a NULL endpoint in older versions carried
+the previous value, NULL included, which made it degrade to
+`PREV` whenever an endpoint was NULL.)
+
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
 the wire): `UPDATE`, `DELETE`, `ALTER TABLE`, `MERGE`, `RIGHT`/`FULL`
 joins, correlated subqueries, recursive CTEs, and other statements
