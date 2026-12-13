@@ -3336,12 +3336,29 @@ async fn raft_live_copy_survives_leader_reelection() {
     let interim_term = cluster.nodes[interim].st().term();
     cluster.heal_all();
     // The healed original still calls itself leader of the old term
-    // until it hears from the interim leader.
+    // until it hears from the interim leader, and nobody may vote for
+    // it until its log has caught up with theirs.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while cluster.nodes[leader].is_leader() || cluster.nodes[leader].st().term() < interim_term {
+    loop {
+        let logs: Vec<Option<u64>> = cluster
+            .nodes
+            .iter()
+            .map(|n| {
+                let rt = n.runtime.as_ref().expect("node runtime");
+                let rx = rt.raft_handle().metrics();
+                let last = rx.borrow().last_log_index;
+                last
+            })
+            .collect();
+        if !cluster.nodes[leader].is_leader()
+            && cluster.nodes[leader].st().term() >= interim_term
+            && logs.iter().all(|l| *l == logs[interim])
+        {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "original leader never stepped down: {}",
+            "original leader never stepped down and caught up: {logs:?} {}",
             cluster.nodes[leader].diag()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3364,7 +3381,18 @@ async fn raft_live_copy_survives_leader_reelection() {
         "watcher aborted the live COPY tx on its own leader: {}",
         cluster.nodes[leader].diag()
     );
-    let copied = sink.as_mut().finish().await.expect("live COPY must commit");
+    let copied = match sink.as_mut().finish().await {
+        Ok(rows) => rows,
+        Err(e) => panic!(
+            "live COPY must commit: {e:?}; original={leader} interim={interim}: {}",
+            cluster
+                .nodes
+                .iter()
+                .map(|n| n.diag())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
     assert_eq!(copied, 2);
 
     cluster.heal_all();
