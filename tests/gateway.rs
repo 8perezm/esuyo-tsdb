@@ -442,6 +442,12 @@ fn execute_frame(portal: &str, max_rows: i32) -> Vec<u8> {
     frame(b'E', &p)
 }
 
+fn close_frame(kind: u8, name: &str) -> Vec<u8> {
+    let mut p = vec![kind];
+    p.extend_from_slice(&cstr(name));
+    frame(b'C', &p)
+}
+
 fn query_frame(sql: &str) -> Vec<u8> {
     frame(b'Q', &cstr(sql))
 }
@@ -1759,6 +1765,302 @@ async fn copy_in_out_through_gateway() {
     let text = String::from_utf8(data).expect("copy out utf8");
     assert!(text.contains("AAPL") && text.contains("GOOG"), "{text:?}");
     assert_eq!(tag_text, "COPY 3");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+// ---------------------------------------------------------------------
+// Prepared-statement tracking regressions (E26000 "Statement not
+// found" for a statement the client successfully prepared).
+//
+// Root cause class: the gateway's per-backend statement hashes
+// (`backend_stmt_hashes`) claimed a statement existed on a backend
+// when it physically did not — hashes were recorded optimistically
+// for Parses in a batch before the backend answered, and were never
+// invalidated when a Close/DEALLOCATE/DISCARD executed on that
+// backend. A later Bind-only batch routed to that backend then
+// skipped the replay and the backend answered E26000.
+// ---------------------------------------------------------------------
+
+async fn raw_set_consistency(raw: &mut RawClient, mode: &str) {
+    let msgs = raw
+        .roundtrip(&[query_frame(&format!("SET esuyo.consistency = '{mode}'"))])
+        .await;
+    assert!(error_code(&msgs).is_none(), "set {mode}: {msgs:?}");
+}
+
+async fn raw_parse_ok(raw: &mut RawClient, name: &str, sql: &str) {
+    let msgs = raw
+        .roundtrip(&[parse_frame(name, sql, &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse {name}: {msgs:?}");
+    assert!(
+        msgs.iter().any(|(t, _)| *t == b'1'),
+        "parse {name} without ParseComplete: {msgs:?}"
+    );
+}
+
+async fn raw_bind_count(raw: &mut RawClient, stmt: &str, expect: &str) {
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("", stmt, &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "bind/execute {stmt} must not fail (no E26000 for a prepared statement): {msgs:?}"
+    );
+    let rows = data_rows(&msgs);
+    assert_eq!(rows[0][0].as_deref(), Some(expect), "bind/execute {stmt}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_deallocate_discard_reprepare_no_e26000() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE); \
+             INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'S1', 101.0)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    // Prepare + execute on the leader only.
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_parse_ok(&mut raw, "s1", "SELECT COUNT(*) FROM trades").await;
+    raw_bind_count(&mut raw, "s1", "1").await;
+
+    // Close (extended protocol) executes on the leader: the leader
+    // backend no longer holds s1. Re-preparing s1 on a replica and
+    // then binding on the leader must replay the Parse there.
+    let msgs = raw
+        .roundtrip(&[close_frame(b'S', "s1"), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "close s1: {msgs:?}");
+    assert!(
+        msgs.iter().any(|(t, _)| *t == b'3'),
+        "expected CloseComplete: {msgs:?}"
+    );
+    raw_set_consistency(&mut raw, "eventual").await;
+    raw_parse_ok(&mut raw, "s1", "SELECT COUNT(*) FROM trades").await;
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_bind_count(&mut raw, "s1", "1").await;
+
+    // Same shape via simple-query DEALLOCATE (leader-routed here).
+    let msgs = raw.roundtrip(&[query_frame("DEALLOCATE s1")]).await;
+    assert!(error_code(&msgs).is_none(), "deallocate s1: {msgs:?}");
+    raw_set_consistency(&mut raw, "eventual").await;
+    raw_parse_ok(&mut raw, "s1", "SELECT COUNT(*) FROM trades").await;
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_bind_count(&mut raw, "s1", "1").await;
+
+    // And via DISCARD ALL (session reset).
+    let msgs = raw.roundtrip(&[query_frame("DISCARD ALL")]).await;
+    assert!(error_code(&msgs).is_none(), "discard all: {msgs:?}");
+    raw_set_consistency(&mut raw, "eventual").await;
+    raw_parse_ok(&mut raw, "s1", "SELECT COUNT(*) FROM trades").await;
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_bind_count(&mut raw, "s1", "1").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_parse_not_recorded_as_present_no_e26000() {
+    // A Parse the backend rejects must not be recorded as present
+    // on that backend. (Pre-fix the hash was inserted before the
+    // batch was even sent, so a later Bind-only batch skipped the
+    // replay and the backend answered E26000, disguising the real
+    // parse error.) Binding the recorded name afterwards must
+    // surface the backend's actual parse error (42601) from the
+    // replay, never E26000/08006.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+
+    raw_set_consistency(&mut raw, "leader").await;
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("sx", "SELECT COUNT(*) FORM trades", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("42601"),
+        "rejected parse must surface 42601: {msgs:?}"
+    );
+
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("", "sx", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("42601"),
+        "bind must replay and surface the parse error, not E26000: {msgs:?}"
+    );
+
+    // The session is unharmed: a valid statement still works.
+    raw_parse_ok(&mut raw, "sok", "SELECT COUNT(*) FROM trades").await;
+    raw_bind_count(&mut raw, "sok", "0").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_statement_replayed_on_other_backend() {
+    // Describe-statement must be replayed onto whichever backend
+    // the batch lands on, like Bind: preparing on the leader and
+    // describing under eventual consistency (a replica) must not
+    // answer E26000.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE); \
+             INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'S1', 101.0)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_parse_ok(&mut raw, "s1", "SELECT COUNT(*) FROM trades").await;
+
+    // A Describe-only batch is leader-bound by default, so shape
+    // this as clients do in mixed pipelines: a fresh Parse (makes
+    // the batch read-routed under eventual) plus Describe of the
+    // statement prepared earlier on the leader only.
+    raw_set_consistency(&mut raw, "eventual").await;
+    for round in 0..10 {
+        let msgs = raw
+            .roundtrip(&[
+                parse_frame("sd", "SELECT COUNT(*) FROM trades", &[]),
+                describe_frame(b'S', "s1"),
+                sync_frame(),
+            ])
+            .await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "describe round {round} must not E26000: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|(t, _)| *t == b't'),
+            "describe round {round}: expected ParameterDescription: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|(t, _)| *t == b'T'),
+            "describe round {round}: expected RowDescription: {msgs:?}"
+        );
+    }
+    raw_bind_count(&mut raw, "s1", "1").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn portal_execute_and_describe_pin_to_bound_node() {
+    // A portal bound by an earlier batch lives only on the node
+    // that executed its Bind. Executing (or describing) it in a
+    // later batch must pin to that node even when the consistency
+    // mode would otherwise spread the batch to a replica — there
+    // the portal does not exist. (Pre-fix only *suspended*
+    // portals pinned; a not-yet-executed portal was routed away.)
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE); \
+             INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'S1', 101.0); \
+             INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'S2', 102.0); \
+             INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'S3', 103.0)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_parse_ok(&mut raw, "sp", "SELECT px FROM trades").await;
+    // Bind only (portal created on the leader, not yet executed).
+    let msgs = raw
+        .roundtrip(&[bind_frame("pp", "sp", &[], &[], &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "bind pp: {msgs:?}");
+
+    raw_set_consistency(&mut raw, "eventual").await;
+    // Describe-portal in its own batch stays on the leader.
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'P', "pp"), sync_frame()])
+        .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "describe portal must stay pinned: {msgs:?}"
+    );
+    // Execute in its own batch: 2 rows + PortalSuspended.
+    let msgs = raw.roundtrip(&[execute_frame("pp", 2), sync_frame()]).await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "execute portal must stay pinned: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|(t, _)| *t == b's'),
+        "expected PortalSuspended: {msgs:?}"
+    );
+    let mut got: Vec<String> = data_rows(&msgs)
+        .iter()
+        .filter_map(|r| r[0].clone())
+        .collect();
+    assert_eq!(got.len(), 2, "first fetch: {msgs:?}");
+    // Suspended remainder also stays pinned (existing behaviour).
+    let msgs = raw.roundtrip(&[execute_frame("pp", 0), sync_frame()]).await;
+    assert!(error_code(&msgs).is_none(), "execute remainder: {msgs:?}");
+    got.extend(data_rows(&msgs).iter().filter_map(|r| r[0].clone()));
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), 3, "each row exactly once: {got:?}");
 
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
