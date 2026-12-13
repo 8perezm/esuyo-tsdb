@@ -4224,6 +4224,7 @@ mod tests {
                 ]],
                 binds_sent: 0,
                 first_seq: 0,
+                queued_at: std::time::Instant::now(),
             });
             g.deferred_binds = 1;
             g.deferred_execute_seq = 1;
