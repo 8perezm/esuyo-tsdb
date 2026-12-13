@@ -128,8 +128,13 @@ client retry after an unknown outcome is idempotent (positional).
 ### Transport
 
 Raft RPCs ride the **existing** repl listener and framing — same
-versioned handshake, same HMAC-SHA256 cluster-secret auth, same
-bounded frame allocation. New frame types (one RPC per connection):
+protocol-v2 mutually-authenticated handshake (both nonces/node
+ids/terms bound into both proofs), same per-frame HMAC-SHA256 +
+sequence-number authentication after the handshake (stop-all
+upgrade from v1; see `docs/REPLICATION.md` §Replication
+transport), same bounded frame allocation checked before any
+payload-sized allocation. New frame types (later RPCs reuse the
+cached authenticated connection):
 
 | frame | message |
 |---:|---|
@@ -138,10 +143,12 @@ bounded frame allocation. New frame types (one RPC per connection):
 | 24 / 25 | InstallSnapshot request / response |
 
 The client verifies the Welcome `node_id` equals the target raft id
-(in Raft mode the repl `node_id` is the raft id as a string) — a
-misdialled or impersonating peer is detected before any RPC payload is
-sent. Garbage frames close that connection; they never panic (fuzzed
-in `decoder_robustness_fuzz`).
+(in Raft mode the repl `node_id` is the raft id as a string) *and*
+the Welcome server proof (mutual authentication, above) — a
+misdialled or impersonating peer is detected before any RPC payload
+is sent, and every RPC frame thereafter is MAC/sequence-verified.
+Garbage frames close that connection; they never panic (fuzzed in
+`decoder_robustness_fuzz`).
 
 Snapshot transport is a single `full_snapshot` frame with envelope
 `[vote json][snapshot-meta json][term-leaders json][package bytes]`;
