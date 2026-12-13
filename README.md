@@ -11,13 +11,15 @@ overview and quickstart.
 
 ## Build and run
 
+v1 supports **Linux only**: the server and gateway are built and
+tested on Linux (see `packaging/` for the Linux container/systemd
+deployment). Windows and macOS are not supported for v1, although
+some Windows code paths remain in the source.
+
 ```sh
 cargo build --release --bin esuyo-server
 cargo build --release --bin esuyo-gateway   # optional, see Gateway below
 ```
-
-On Windows the binaries are `target\release\esuyo-server.exe` and
-`target\release\esuyo-gateway.exe`.
 
 Quickstart (SCRAM authentication is the default, so a password is
 required unless `--auth trust` is used):
@@ -84,6 +86,21 @@ query message. Supported:
   `rank()`, `dense_rank()`, `lag(...)`, `lead(...)`, `first_value`,
   `last_value`, and `sum`/`avg`/`min`/`max`/`count` over `ROWS`
   frames)
+
+`FILL` generates the missing buckets between a key's first and last
+observed bucket (never outside them): `NULL` fills counts with 0
+and other aggregates with NULL, a numeric literal does the same
+with that constant, `PREV` carries the previous bucket's values,
+and `LINEAR` interpolates each numeric aggregate linearly (by
+bucket distance) between the nearest observed *non-NULL* values
+of that aggregate — a NULL aggregate (e.g. `avg` over an
+all-NULL bucket) counts as "no measurement" and is skipped as an
+interpolation endpoint; on a side with no non-NULL value the
+nearest one is held constant, and an aggregate that is NULL at
+every observed bucket stays NULL. Observed buckets are never
+altered. (`LINEAR` with a NULL endpoint in older versions carried
+the previous value, NULL included, which made it degrade to
+`PREV` whenever an endpoint was NULL.)
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
 the wire): `UPDATE`, `DELETE`, `ALTER TABLE`, `MERGE`, `RIGHT`/`FULL`
@@ -284,8 +301,8 @@ docs; see `src/lib.rs`. The server can also run in-process via
 
 ```sh
 cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --all-features --no-fail-fast
+cargo clippy --all-features --all-targets -- -D warnings
 cargo fmt --check
 
 cargo run --release --example bench -- --quick   # 1M rows
@@ -293,9 +310,11 @@ cargo run --release --example bench              # 50M rows
 cargo run --release --example ingest_bench       # ingest shapes over the wire protocol
 ```
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests on Linux
-and Windows, `cargo audit`, a psycopg real-client check, and a
-benchmark regression gate.
+CI (`azure-pipelines.yml`, Azure DevOps) runs on Linux (Ubuntu)
+agents only: fmt, clippy (`--all-features --all-targets
+-D warnings`), full tests (`--all-features --no-fail-fast`) plus an
+engine-only compile check, `cargo audit`, a psycopg real-client
+check, and a benchmark regression gate.
 Container/systemd packaging files (not installed by the build) live
 in `packaging/`; see the headers there for build/install notes, and
 [`BENCHMARKS.md`](BENCHMARKS.md) for recorded benchmark runs.
@@ -310,6 +329,11 @@ single writer per database root.
 
 ## Documentation
 
+- [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) — start here if you have
+  never seen this project: install on Linux from source, run the server,
+  connect with psql/Python, load data, the time-series query features
+  (each with an example), replication/Raft/gateway setup, backup, and
+  limits/differences from PostgreSQL
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — PostgreSQL wire protocol,
   configuration flags, type mapping, catalog stubs, deviations
 - [`docs/REPLICATION.md`](docs/REPLICATION.md) — WAL, manual

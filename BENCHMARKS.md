@@ -1142,13 +1142,16 @@ and Q3cold at 365 partitions.
 
 ## CI benchmark regression gate
 
-`.github/workflows/ci.yml` runs the full `examples/bench` (50M rows;
+`azure-pipelines.yml` (Azure DevOps; Linux/Ubuntu agents only —
+v1 supports Linux only) runs the full `examples/bench` (50M rows;
 not `--quick`, whose sub-millisecond scan would make the 20 ms floor
 below unreachable) three times
 on an Ubuntu runner and fails only when BOTH the median
 `sum(px) full scan` time AND its same-run ratio against the bench's
 naive regen+sum loop worsen by more than 1.75× versus the baseline
-recorded from the last green `main` run (Actions cache), with an
+recorded from the last green `main` run (Azure Pipelines cache,
+with the run outputs and baseline also published as a pipeline
+artifact), with an
 additional >20 ms absolute floor. The same-machine swing recorded
 above (422–613 ms, ~1.45×) is why the threshold is 1.75× on
 median-of-3 dual criteria rather than a tight single-run bound:

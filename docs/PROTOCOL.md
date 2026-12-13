@@ -22,8 +22,6 @@ ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
     --data-dir ./db --listen 127.0.0.1:5432
 ```
 
-(On Windows the binary is `target\release\esuyo-server.exe`.)
-
 | flag | default | notes |
 |---|---|---|
 | `--data-dir <path>` | *(required)* | engine data root; `:memory:` for an in-memory engine |

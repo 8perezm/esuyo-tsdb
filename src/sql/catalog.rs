@@ -904,6 +904,14 @@ pub struct TableHandle {
     kind: TableKind,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
+    /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
+    /// Loaded from the `.schema` `#version` header at discovery;
+    /// in-memory/virtual handles are version 1 until ALTER swaps
+    /// the handle (B5).
+    schema_version: u64,
+    /// Stable table id (design §4.1 `#table` header); `0` = unset
+    /// (virtual handles). Advisory identity — names stay primary.
+    table_id: u64,
     /// Serializes whole-statement writers on this table (standalone
     /// appends, seal, close, direct `append_rows`): statement-level
     /// atomicity needs one writer at a time so publish targets are
@@ -1047,6 +1055,17 @@ impl TableHandle {
     /// The `CLUSTER BY` symbol column, when configured.
     pub fn cluster_by(&self) -> Option<&str> {
         self.cluster_by.as_deref()
+    }
+
+    /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
+
+    /// Stable table id (design §4.1); `0` when unset (virtual
+    /// handles).
+    pub fn table_id(&self) -> u64 {
+        self.table_id
     }
 
     /// Index of the cluster column in the schema, when configured.
@@ -1384,13 +1403,14 @@ impl TableHandle {
     /// through `intern` so indexes match the active query dictionary.
     pub fn virtual_mem<F>(
         name: String,
-        schema: Vec<ColumnDef>,
+        mut schema: Vec<ColumnDef>,
         rows: Vec<Vec<Value>>,
         intern: F,
     ) -> Result<Arc<TableHandle>>
     where
         F: Fn(&str) -> Result<u32>,
     {
+        crate::types::normalize_column_ids(&mut schema);
         let columns = build_mem_columns_interner(&schema, &rows, &intern)?;
         let mem = Arc::new(MemTable::new());
         if !rows.is_empty() || !columns.is_empty() {
@@ -1402,6 +1422,8 @@ impl TableHandle {
             schema,
             kind: TableKind::Mem(mem),
             cluster_by: None,
+            schema_version: 1,
+            table_id: 0,
             commit_lock: parking_lot::ReentrantMutex::new(()),
             publish_gate: PublishGate::new(),
         }))
@@ -2147,11 +2169,29 @@ impl crate::Engine {
         schema: Vec<ColumnDef>,
         cluster_by: Option<String>,
     ) -> Result<Arc<TableHandle>> {
+        let table_id = crate::types::stable_table_id(&name);
+        self.make_table_handle_cluster_versioned(name, schema, cluster_by, table_id, 1)
+    }
+
+    /// Like [`Self::make_table_handle_cluster`] with an explicit
+    /// schema identity (discovery from a v2 `.schema` header,
+    /// design §4.1). `table_id == 0` means unset (name-derived on
+    /// disk, `0` in memory).
+    pub(crate) fn make_table_handle_cluster_versioned(
+        &self,
+        name: String,
+        mut schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        table_id: u64,
+        schema_version: u64,
+    ) -> Result<Arc<TableHandle>> {
+        crate::types::normalize_column_ids(&mut schema);
         let kind = match self.backend() {
             Backend::Mem { .. } => TableKind::Mem(Arc::new(MemTable::new())),
             Backend::Disk { db } => {
-                let table =
+                let mut table =
                     db.create_table_with_options(&name, schema.clone(), cluster_by.clone())?;
+                table.set_schema_header(table_id, schema_version);
                 // Seed the visible watermark from physical lengths
                 // (open runs after torn-append recovery, so physical
                 // = published for every healthy partition). A damaged
@@ -2197,6 +2237,8 @@ impl crate::Engine {
             schema,
             kind,
             cluster_by,
+            schema_version,
+            table_id,
             commit_lock: parking_lot::ReentrantMutex::new(()),
             publish_gate: PublishGate::new(),
         }))

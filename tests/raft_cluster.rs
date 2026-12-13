@@ -35,11 +35,22 @@ const ELECTION_MAX_MS: u64 = 600;
 const HEARTBEAT_MS: u64 = 60;
 const SECRET: &[u8] = b"raft-cluster-test-secret";
 
+/// A listener address below the usual ephemeral range, distinct per
+/// call. Nodes are restarted on the same port, and a port the OS also
+/// hands to outgoing connections (which is what binding port 0 returns)
+/// can be taken while the node is down.
 fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
-    let addr = l.local_addr().expect("local addr").to_string();
-    drop(l);
-    addr
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // 10_000 + 19_900 + 1_999 stays below Linux's 32_768.
+    let base = 10_000 + (std::process::id() % 200) * 100;
+    for _ in 0..2_000 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = (base + n % 2_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!("no free test port from {base}");
 }
 
 fn make_engine(root: &Path, id: u64) -> (Arc<Engine>, Arc<ReplState>) {

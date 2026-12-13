@@ -1530,6 +1530,10 @@ SetSortedCol{id} / ClearSortedCol{id} / SetGrouped{id} / ClearGrouped{id}
 
 Schema encoding v2 inside `CREATE_TABLE`/`ALTER_TABLE` payloads:
 per column `[name][type u8][id u32][default-tag u8][typed value…]`.
+Implementation note: a v2 `CREATE_TABLE` payload starts with the marker
+`u32::MAX` (never a valid v1 name length), which selects the layout; this
+replaces the try-v1-then-v2 decode described below.
+
 Backward-compatible decode: `record.rs` `Reader::finish` already
 rejects trailing bytes; decode attempts the v1 layout first (name+type
 only, cluster flag trailing as today) and only if that does not consume

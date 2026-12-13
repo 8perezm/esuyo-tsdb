@@ -28,8 +28,8 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    ColumnData, ColumnDef, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL,
+    SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -426,6 +426,16 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Insert(insert) => execute_insert(engine, insert, dict, now_ns, stats),
+        // ALTER planning landed in task B3 (planner-only): execution
+        // is wired in B5. Returning Unsupported here — never a silent
+        // no-op success — keeps a planned ALTER from looking applied.
+        LogicalPlan::Alter(plan) => Err(Error::Unsupported(format!(
+            "ALTER TABLE {} execution is not available until task B5",
+            plan.table
+        ))),
+        LogicalPlan::RenameTable { old, new } => Err(Error::Unsupported(format!(
+            "RENAME TABLE {old:?} -> {new:?} execution is not available until task B5"
+        ))),
         LogicalPlan::Select(_) => Err(Error::Unsupported(
             "SELECT is dispatched by the engine entry point".into(),
         )),
@@ -871,6 +881,18 @@ impl<'a> RawScalar<'a> {
     }
 }
 
+/// Materialise a column default as an owned scalar for omission
+/// fill (design §4.1). Symbol defaults own their text.
+fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
+    match default {
+        ColumnDefault::Bool(b) => RawScalar::Bool(*b),
+        ColumnDefault::Long(n) => RawScalar::Long(*n),
+        ColumnDefault::Float(f) => RawScalar::Float(*f),
+        ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
+        ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
+    }
+}
+
 fn parse_bool_text(t: &str) -> Option<bool> {
     match t.trim().to_ascii_lowercase().as_str() {
         "t" | "true" | "1" | "yes" | "y" | "on" => Some(true),
@@ -879,7 +901,7 @@ fn parse_bool_text(t: &str) -> Option<bool> {
     }
 }
 
-fn empty_column(ty: ColumnType) -> ColumnData {
+pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
     match ty {
         ColumnType::Bool => ColumnData::Bool(Vec::new()),
         ColumnType::Long => ColumnData::Long(Vec::new()),
@@ -891,7 +913,7 @@ fn empty_column(ty: ColumnType) -> ColumnData {
 
 /// Convert one scalar into the typed column vector for `def`,
 /// mirroring the old `coerce_for_column` + storage-builder semantics.
-fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
+pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
     match (def.ty, col) {
         (ColumnType::Bool, ColumnData::Bool(out)) => match v {
             RawScalar::Null => {
@@ -1066,12 +1088,25 @@ impl PartitionedColumns {
     fn partition_date(&self, row: &[RawScalar<'_>]) -> Result<(Date, Option<i64>)> {
         match self.designated {
             Some(didx) => {
-                let scalar: &RawScalar<'_> = self
+                let targeted = self
                     .target_map
                     .get(didx)
                     .copied()
                     .flatten()
-                    .and_then(|pos| row.get(pos))
+                    .and_then(|pos| row.get(pos));
+                // An untargeted designated column falls back to its
+                // schema default for routing (design §4.1 omission
+                // fill); an explicitly targeted NULL still errors.
+                let default_owned = if targeted.is_none() {
+                    self.schema
+                        .get(didx)
+                        .and_then(|def| def.default.as_ref())
+                        .map(default_raw_scalar)
+                } else {
+                    None
+                };
+                let scalar: &RawScalar<'_> = targeted
+                    .or(default_owned.as_ref())
                     .unwrap_or(&RawScalar::Null);
                 match scalar {
                     RawScalar::Null => Err(Error::TypeError(
@@ -1134,9 +1169,17 @@ impl PartitionedColumns {
                     }
                 }
             }
+            // Omission fill (design §4.1): an untargeted column takes
+            // its schema default when it has one, else the NULL
+            // sentinel — the single point covering VALUES column
+            // lists, fast INSERT, executemany and COPY subsets.
+            let default_owned = match self.target_map[idx] {
+                Some(_) => None,
+                None => def.default.as_ref().map(default_raw_scalar),
+            };
             let scalar = match self.target_map[idx] {
                 Some(pos) => &row[pos],
-                None => &RawScalar::Null,
+                None => default_owned.as_ref().unwrap_or(&RawScalar::Null),
             };
             if let Err(e) = push_typed(&mut cols[idx], def, scalar) {
                 push_result = Err(e);
@@ -3485,7 +3528,7 @@ pub(crate) fn try_execute_insert_many(
 
 /// Constant value of a planned expression, if it has no column references
 /// (used for pruning bounds and the unknown-symbol shortcut).
-fn const_value(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<Value> {
+pub(crate) fn const_value(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<Value> {
     eval_group_expr(expr, &[], &[], &[], dict, now_ns).ok()
 }
 
@@ -3876,6 +3919,12 @@ fn grouped_symbol_ids(
                     }
                 }
                 if usable {
+                    // A rewritten IN-subquery list repeats one entry
+                    // per matching inner row (and users may repeat
+                    // literals); consumers scan one slice per id, so
+                    // duplicates would emit rows multiple times.
+                    ids.sort_unstable();
+                    ids.dedup();
                     return Some((idx, ci, ids));
                 }
             }
@@ -11692,7 +11741,43 @@ fn apply_sample_fill(
             r.extend(agg_vals);
             r
         };
-        let fill_agg = |prev: &[Value], next: &[Value], step: i128, total: i128| -> Vec<Value> {
+        // LINEAR anchors: per aggregate column, the observed values
+        // that may anchor interpolation — numeric and non-NULL (a
+        // NULL aggregate, e.g. avg over an all-NULL bucket, means
+        // "no measurement": interpolation skips over it to the
+        // nearest measured buckets instead of treating NULL as a
+        // number).  With an anchor on only one side the value is
+        // held constant; with none (all-NULL or non-numeric column)
+        // the fill falls back to the previous row's value.  See
+        // README's FILL description.
+        let linear_anchors: Vec<Vec<(i64, Value)>> = (0..aggregates.len())
+            .map(|j| {
+                grows
+                    .iter()
+                    .filter_map(|row| {
+                        let v = row.get(agg_off + j)?.clone();
+                        let numeric = match &v {
+                            Value::Long(_) => true,
+                            Value::Float(f) => !f.is_nan(),
+                            _ => false,
+                        };
+                        numeric.then(|| {
+                            (
+                                value_to_ts(row.first().unwrap_or(&Value::Null))
+                                    .unwrap_or(i64::MIN),
+                                v,
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let fill_agg = |prev: &[Value],
+                        _next: &[Value],
+                        _step: i128,
+                        _total: i128,
+                        bucket: i64|
+         -> Vec<Value> {
             match &sample.fill {
                 FillSpec::Null => aggregates
                     .iter()
@@ -11720,27 +11805,44 @@ fn apply_sample_fill(
                     .enumerate()
                     .map(|(j, _)| {
                         let pv = prev.get(j).cloned().unwrap_or(Value::Null);
-                        let nv = next.get(j).cloned().unwrap_or(Value::Null);
-                        match (&pv, &nv) {
-                            (Value::Long(a), Value::Long(b)) => {
-                                let adj = div_round_i128((*b as i128 - *a as i128) * step, total);
-                                let s = *a as i128 + adj;
-                                Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                    i64::MAX
-                                } else {
-                                    i64::MIN
-                                }))
+                        let anchors = &linear_anchors[j];
+                        let prev_anchor = anchors.iter().rev().find(|(ab, _)| *ab < bucket);
+                        let next_anchor = anchors.iter().find(|(ab, _)| *ab > bucket);
+                        match (prev_anchor, next_anchor) {
+                            (Some((pa_b, pa_v)), Some((na_b, na_v))) => {
+                                let step_a = (i128::from(bucket) - i128::from(*pa_b))
+                                    / i128::from(sample.interval_ns);
+                                let total_a = (i128::from(*na_b) - i128::from(*pa_b))
+                                    / i128::from(sample.interval_ns);
+                                match (pa_v, na_v) {
+                                    (Value::Long(a), Value::Long(b)) => {
+                                        let adj = div_round_i128(
+                                            (*b as i128 - *a as i128) * step_a,
+                                            total_a,
+                                        );
+                                        let s = *a as i128 + adj;
+                                        Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
+                                            i64::MAX
+                                        } else {
+                                            i64::MIN
+                                        }))
+                                    }
+                                    (Value::Float(a), Value::Float(b)) => Value::Float(
+                                        a + (b - a) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    (Value::Long(a), Value::Float(b)) => Value::Float(
+                                        *a as f64
+                                            + (b - *a as f64) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    (Value::Float(a), Value::Long(b)) => Value::Float(
+                                        a + (*b as f64 - a) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    _ => pa_v.clone(),
+                                }
                             }
-                            (Value::Float(a), Value::Float(b)) => {
-                                Value::Float(a + (b - a) * (step as f64) / (total as f64))
-                            }
-                            (Value::Long(a), Value::Float(b)) => Value::Float(
-                                *a as f64 + (b - *a as f64) * (step as f64) / (total as f64),
-                            ),
-                            (Value::Float(a), Value::Long(b)) => {
-                                Value::Float(a + (*b as f64 - a) * (step as f64) / (total as f64))
-                            }
-                            _ => pv,
+                            (Some((_, pa_v)), None) => pa_v.clone(),
+                            (None, Some((_, na_v))) => na_v.clone(),
+                            (None, None) => pv,
                         }
                     })
                     .collect(),
@@ -11759,7 +11861,7 @@ fn apply_sample_fill(
                 let mut s: i128 = 1;
                 while s < total {
                     let b = pb.saturating_add((s as i64).saturating_mul(sample.interval_ns));
-                    out.push(make_row(b, fill_agg(&prev_agg, &next_agg, s, total)));
+                    out.push(make_row(b, fill_agg(&prev_agg, &next_agg, s, total, b)));
                     s += 1;
                 }
             }
@@ -12377,6 +12479,15 @@ fn try_sample_by_parted(
         return None;
     }
     if sample.key_cols.len() != 1 {
+        return None;
+    }
+    // This kernel emits one finished row per (partition, symbol)
+    // slice.  A bucket that is not contained in a single day —
+    // any interval that does not divide a day, e.g. 1w — can span
+    // several day partitions and would be emitted once per
+    // partition instead of merged.  Decline those shapes and let
+    // the generic path handle them.
+    if sample.interval_ns <= 0 || crate::sql::value::NS_PER_DAY % sample.interval_ns != 0 {
         return None;
     }
     let key_idx = sample.key_cols[0];

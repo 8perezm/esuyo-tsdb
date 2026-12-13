@@ -1665,7 +1665,7 @@ async fn max_message_bytes_enforced() {
     config.max_message_bytes = 1024;
     let handle = start(seeded_engine(), config).await.expect("start");
     let addr = handle.local_addr();
-    let mut client = connect_ok(addr, "esuyo", None).await;
+    let client = connect_ok(addr, "esuyo", None).await;
 
     let mut sql = String::from("SELECT /*");
     sql.push_str(&"x".repeat(4096));
@@ -1675,9 +1675,13 @@ async fn max_message_bytes_enforced() {
         .await
         .expect_err("oversized query rejected");
     assert_eq!(db_code(&err).as_deref(), Some("54000"), "{err}");
-    // And the connection is still usable.
-    let rows = simple_text_rows(&mut client, "SELECT 1").await;
-    assert_eq!(rows[0][0].as_deref(), Some("1"));
+    // Oversized frames are rejected at the transport layer and the
+    // connection is closed afterwards (the stream cannot resynchronize
+    // past the skipped frame body).
+    assert!(
+        client.simple_query("SELECT 1").await.is_err(),
+        "connection must be closed after a transport-level oversize rejection"
+    );
     handle.shutdown().await;
 }
 

@@ -636,6 +636,18 @@ fn utf8_err() -> ErrorInfo {
     data_err("invalid UTF-8 in COPY data")
 }
 
+/// Hard bound on bytes buffered for one incomplete COPY row/field/header.
+/// COPY data arrives in many small CopyData frames, so a client that
+/// never terminates a row could otherwise grow parser state without
+/// bound. 16 MiB matches the default `--max-message-bytes` ceiling.
+const MAX_INCOMPLETE_COPY_BYTES: usize = 16 * 1024 * 1024;
+
+fn copy_too_large_err(what: &str) -> ErrorInfo {
+    data_err(format!(
+        "COPY {what} exceeds the maximum incomplete row size ({MAX_INCOMPLETE_COPY_BYTES} bytes)"
+    ))
+}
+
 /// `ESUYO_COPY_PROFILE=1` phase timers (see `CopyInState` fields).
 /// Checked once; timing calls are skipped entirely when off so
 /// the profiling fields cost nothing on the hot path.
@@ -1126,6 +1138,9 @@ impl TextParser {
             let mut start = 0usize;
             while let Some(rel) = data[start..].iter().position(|b| *b == b'\n') {
                 let pos = start + rel;
+                if pos - start > MAX_INCOMPLETE_COPY_BYTES {
+                    return Err(copy_too_large_err("text line"));
+                }
                 let mut line_end = pos;
                 if line_end > start && data[line_end - 1] == b'\r' {
                     line_end -= 1;
@@ -1148,12 +1163,20 @@ impl TextParser {
                 }
             }
             self.pending.extend_from_slice(&data[start..]);
+            if self.pending.len() > MAX_INCOMPLETE_COPY_BYTES {
+                self.pending.clear();
+                return Err(copy_too_large_err("text line"));
+            }
             return Ok(());
         }
         self.pending.extend_from_slice(data);
         let mut start = 0usize;
         while let Some(rel) = self.pending[start..].iter().position(|b| *b == b'\n') {
             let pos = start + rel;
+            if pos - start > MAX_INCOMPLETE_COPY_BYTES {
+                self.pending.clear();
+                return Err(copy_too_large_err("text line"));
+            }
             let mut line_end = pos;
             if line_end > start && self.pending[line_end - 1] == b'\r' {
                 line_end -= 1;
@@ -1177,6 +1200,10 @@ impl TextParser {
         }
         if start > 0 {
             self.pending.drain(..start);
+        }
+        if self.pending.len() > MAX_INCOMPLETE_COPY_BYTES {
+            self.pending.clear();
+            return Err(copy_too_large_err("text line"));
         }
         Ok(())
     }
@@ -1218,6 +1245,25 @@ impl CsvParser {
         self.field = self.pool.pop().unwrap_or_default();
         self.field_quoted = false;
         self.state = CsvState::StartField;
+    }
+
+    /// A valid row has exactly the target column count, so more fields
+    /// can never become valid. Cheap enough to run after every field.
+    fn check_fields(&self, state: &CopyInState) -> Result<(), ErrorInfo> {
+        if self.row.len() > state.target_defs.len() {
+            return Err(copy_too_large_err("csv row"));
+        }
+        Ok(())
+    }
+
+    /// Bound the bytes of the row left unterminated at the end of a
+    /// chunk (within one chunk the frame limit already bounds it).
+    fn check_pending_size(&self) -> Result<(), ErrorInfo> {
+        let total: usize = self.field.len() + self.row.iter().map(|(b, _)| b.len()).sum::<usize>();
+        if total > MAX_INCOMPLETE_COPY_BYTES {
+            return Err(copy_too_large_err("csv field"));
+        }
+        Ok(())
     }
 
     fn clear_row_buffers(&mut self) {
@@ -1321,6 +1367,7 @@ impl CsvParser {
                     } else if byte == delim {
                         i += 1;
                         self.end_field();
+                        self.check_fields(state)?;
                     } else if byte == b'\n' {
                         i += 1;
                         self.end_row(state)?;
@@ -1340,6 +1387,7 @@ impl CsvParser {
                         i += 1;
                     }
                     self.field.extend_from_slice(&data[start..i]);
+                    self.check_fields(state)?;
                     if i >= data.len() {
                         break;
                     }
@@ -1347,6 +1395,7 @@ impl CsvParser {
                     i += 1;
                     if byte == delim {
                         self.end_field();
+                        self.check_fields(state)?;
                     } else if byte == b'\n' {
                         self.end_row(state)?;
                     } else {
@@ -1368,6 +1417,7 @@ impl CsvParser {
                         i += 1;
                     }
                     self.field.extend_from_slice(&data[start..i]);
+                    self.check_fields(state)?;
                     if i >= data.len() {
                         break;
                     }
@@ -1384,6 +1434,7 @@ impl CsvParser {
                     i += 1;
                     if byte == delim {
                         self.end_field();
+                        self.check_fields(state)?;
                     } else if byte == b'\n' {
                         self.end_row(state)?;
                     } else if byte == b'\r' {
@@ -1391,10 +1442,12 @@ impl CsvParser {
                         self.end_row(state)?;
                     } else {
                         self.field.push(byte);
+                        self.check_fields(state)?;
                     }
                 }
                 CsvState::QuotedEscape => {
                     self.field.push(data[i]);
+                    self.check_fields(state)?;
                     i += 1;
                     self.state = CsvState::Quoted;
                 }
@@ -1403,9 +1456,11 @@ impl CsvParser {
                     i += 1;
                     if byte == quote {
                         self.field.push(quote);
+                        self.check_fields(state)?;
                         self.state = CsvState::Quoted;
                     } else if byte == delim {
                         self.end_field();
+                        self.check_fields(state)?;
                     } else if byte == b'\n' {
                         self.end_row(state)?;
                     } else if byte == b'\r' {
@@ -1413,12 +1468,13 @@ impl CsvParser {
                         self.end_row(state)?;
                     } else {
                         self.field.push(byte);
+                        self.check_fields(state)?;
                         self.state = CsvState::AfterQuote;
                     }
                 }
             }
         }
-        Ok(())
+        self.check_pending_size()
     }
 
     fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
@@ -1562,6 +1618,10 @@ impl BinaryParser {
                     return Err(data_err("invalid COPY binary header extension length"));
                 }
                 let total = BINARY_HEADER.len() + 8 + ext_len as usize;
+                if total > MAX_INCOMPLETE_COPY_BYTES {
+                    self.buffer.drain(..pos);
+                    return Err(copy_too_large_err("binary header"));
+                }
                 if avail < total {
                     break;
                 }
@@ -1604,6 +1664,12 @@ impl BinaryParser {
                 self.buffer.drain(..pos);
                 return Err(data_err("invalid field count in COPY binary"));
             }
+            if nfields as usize > state.target_defs.len() {
+                self.buffer.drain(..pos);
+                return Err(data_err(
+                    "extra data after last expected column in COPY binary",
+                ));
+            }
             // Scan the row without consuming.
             let mut offset = pos + 2;
             let mut complete = true;
@@ -1627,6 +1693,10 @@ impl BinaryParser {
                     return Err(data_err("invalid field length in COPY binary"));
                 } else {
                     let flen = flen as usize;
+                    if flen > MAX_INCOMPLETE_COPY_BYTES {
+                        self.buffer.drain(..pos);
+                        return Err(copy_too_large_err("binary field"));
+                    }
                     if self.buffer.len() < offset + flen {
                         complete = false;
                         break;
@@ -1672,6 +1742,10 @@ impl BinaryParser {
         }
         if pos > 0 {
             self.buffer.drain(..pos);
+        }
+        if self.buffer.len() > MAX_INCOMPLETE_COPY_BYTES {
+            self.buffer.clear();
+            return Err(copy_too_large_err("binary row"));
         }
         Ok(())
     }
@@ -2164,6 +2238,60 @@ mod tests {
             .execute("CREATE TABLE fuzz_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
             .expect("create fuzz_t");
         engine
+    }
+
+    #[test]
+    fn incomplete_copy_rows_are_bounded() {
+        // Regression: an authenticated COPY client could grow the
+        // text pending line / CSV field without bound by never ending
+        // the row, or make the binary parser wait for an absurd
+        // declared header extension. Each incomplete accumulation has
+        // a hard bound and errors instead of growing forever.
+        let engine = fuzz_engine();
+        let mib = vec![b'a'; 1024 * 1024];
+
+        let mut text = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        for _ in 0..17 {
+            text.feed(&engine, &mib);
+            if text.error.is_some() {
+                break;
+            }
+        }
+        let err = text.error.as_ref().expect("oversized text line must error");
+        assert_eq!(err.code, "22P02", "{err:?}");
+        assert!(err.message.contains("exceeds"), "{err:?}");
+
+        let mut csv = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv)",
+            100,
+        );
+        csv.feed(&engine, b"\"");
+        for _ in 0..17 {
+            csv.feed(&engine, &mib);
+            if csv.error.is_some() {
+                break;
+            }
+        }
+        let err = csv.error.as_ref().expect("oversized csv field must error");
+        assert_eq!(err.code, "22P02", "{err:?}");
+        assert!(err.message.contains("exceeds"), "{err:?}");
+
+        let mut binary = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        let mut header = BINARY_HEADER.to_vec();
+        header.extend_from_slice(&0i32.to_be_bytes());
+        header.extend_from_slice(&i32::MAX.to_be_bytes());
+        binary.feed(&engine, &header);
+        let err = binary
+            .error
+            .as_ref()
+            .expect("absurd binary header extension must error immediately");
+        assert_eq!(err.code, "22P02", "{err:?}");
+        assert!(err.message.contains("exceeds"), "{err:?}");
     }
 
     fn structured_payload(rng: &mut Rng, format: CopyFormat, rows: usize) -> Vec<u8> {

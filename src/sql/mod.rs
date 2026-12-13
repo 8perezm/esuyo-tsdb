@@ -186,7 +186,7 @@ impl Engine {
             Backend::Mem { .. } => Vec::new(),
         };
         for name in names {
-            let (schema, cluster_by) = match self.backend() {
+            let (schema, cluster_by, table_id, version) = match self.backend() {
                 Backend::Disk { db } => {
                     // A table whose every partition schema is damaged
                     // (unreadable/corrupt `.schema`) is skipped with a
@@ -205,11 +205,14 @@ impl Engine {
                     (
                         table.schema().to_vec(),
                         table.cluster_by().map(str::to_string),
+                        table.table_id(),
+                        table.schema_version(),
                     )
                 }
-                Backend::Mem { .. } => (Vec::new(), None),
+                Backend::Mem { .. } => (Vec::new(), None, 0, 1),
             };
-            let handle = self.make_table_handle_cluster(name, schema, cluster_by)?;
+            let handle = self
+                .make_table_handle_cluster_versioned(name, schema, cluster_by, table_id, version)?;
             self.register_table(handle);
         }
         Ok(())
@@ -688,6 +691,9 @@ impl Engine {
                 date: seal.date,
             });
         }
+        if let Some(alter) = extras.alter.take() {
+            return plan::plan_alter_spec(self, alter);
+        }
         let ts_cursor =
             std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
         let planned = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
@@ -730,6 +736,15 @@ impl Engine {
                 table: seal.table,
                 date: seal.date,
             };
+            let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+            return Ok((result, stats));
+        }
+        // Task B3: custom ALTER TABLE forms were rewritten to a dummy
+        // SELECT by the pre-parser; plan via plan_alter_spec and
+        // dispatch to execute_plan (which returns Unsupported until
+        // ALTER execution lands in task B5).
+        if let Some(alter) = extras.alter.take() {
+            let plan = plan::plan_alter_spec(self, alter)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }

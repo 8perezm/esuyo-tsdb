@@ -2075,3 +2075,96 @@ async fn portal_execute_and_describe_pin_to_bound_node() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// Read frames until the next `ReadyForQuery`, returning their tags.
+/// Bounded, so a swallowed request fails the test instead of hanging.
+async fn tags_to_ready(raw: &mut RawClient, what: &str) -> Vec<u8> {
+    let mut tags = Vec::new();
+    loop {
+        let (tag, _) = tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: timeout after {tags:?}"))
+            .expect("raw closed");
+        tags.push(tag);
+        if tag == b'Z' {
+            return tags;
+        }
+    }
+}
+
+async fn await_copy_in_response(raw: &mut RawClient) {
+    loop {
+        let (tag, _) = tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+            .await
+            .expect("copy-in response timeout")
+            .expect("raw closed");
+        assert_ne!(tag, b'E', "unexpected error before CopyInResponse");
+        if tag == b'G' {
+            return;
+        }
+    }
+}
+
+/// A client may send its next request right behind the end of a COPY,
+/// without waiting for `CommandComplete` or `ReadyForQuery`
+/// (tokio-postgres does). The COPY pump must leave those frames for the
+/// next batch: it used to drop them and forward their `Sync`, which
+/// hung the client or desynchronised the protocol.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_then_pipelined_request_through_gateway() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create: {msgs:?}");
+
+    // Extended protocol: CopyData + CopyDone + Sync, with the next
+    // Parse/Bind/Execute/Sync in the same write.
+    let mut blob: Vec<u8> = Vec::new();
+    blob.extend_from_slice(&parse_frame("", "COPY trades FROM STDIN", &[]));
+    blob.extend_from_slice(&bind_frame("", "", &[], &[], &[]));
+    blob.extend_from_slice(&execute_frame("", 0));
+    blob.extend_from_slice(&sync_frame());
+    raw.write.write_all(&blob).await.expect("copy batch");
+    await_copy_in_response(&mut raw).await;
+    let mut blob: Vec<u8> = Vec::new();
+    blob.extend_from_slice(&frame(b'd', b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n"));
+    blob.extend_from_slice(&frame(b'c', &[]));
+    blob.extend_from_slice(&sync_frame());
+    blob.extend_from_slice(&parse_frame("", "SELECT COUNT(*) FROM trades", &[]));
+    blob.extend_from_slice(&bind_frame("", "", &[], &[], &[]));
+    blob.extend_from_slice(&execute_frame("", 0));
+    blob.extend_from_slice(&sync_frame());
+    raw.write.write_all(&blob).await.expect("copy end + next");
+    let copy = tags_to_ready(&mut raw, "extended copy").await;
+    assert_eq!(copy.iter().filter(|t| **t == b'C').count(), 1, "{copy:?}");
+    let next = tags_to_ready(&mut raw, "request after extended copy").await;
+    assert_eq!(next, vec![b'1', b'2', b'D', b'C', b'Z']);
+
+    // Simple protocol: CopyData + CopyDone, with the next Query in
+    // the same write.
+    raw.write
+        .write_all(&query_frame("COPY trades FROM STDIN"))
+        .await
+        .expect("copy query");
+    await_copy_in_response(&mut raw).await;
+    let mut blob: Vec<u8> = Vec::new();
+    blob.extend_from_slice(&frame(b'd', b"2026-12-11 10:00:01\tMSFT\t2.5\t4\n"));
+    blob.extend_from_slice(&frame(b'c', &[]));
+    blob.extend_from_slice(&query_frame("SELECT COUNT(*) FROM trades"));
+    raw.write.write_all(&blob).await.expect("copy end + query");
+    let copy = tags_to_ready(&mut raw, "simple copy").await;
+    assert_eq!(copy.iter().filter(|t| **t == b'C').count(), 1, "{copy:?}");
+    let next = tags_to_ready(&mut raw, "query after simple copy").await;
+    assert_eq!(next, vec![b'T', b'D', b'C', b'Z']);
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}

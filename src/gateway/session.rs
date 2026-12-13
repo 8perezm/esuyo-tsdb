@@ -23,7 +23,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::backend::{filter_options, BackendConn, BackendStartParams, PumpError, ReplayError};
+use super::backend::{
+    filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
+};
 use super::classify::{
     classify_one, detect_virtual, extract_hint, split_statements, strip_leading_comments, Class,
     Consistency, Hint, VirtualQuery,
@@ -34,6 +36,13 @@ use super::proto::{
 };
 use super::{CancelRegistry, CancelTarget, ClusterState, GatewayConfig, NodeInfo, PidAllocator};
 use crate::pg::AuthMode;
+
+/// Overall deadline for the pre-authentication phase (startup packet,
+/// negotiation requests, and the password/SCRAM exchange). A peer that
+/// has not finished authenticating within this budget is dropped, so
+/// silent or trickling unauthenticated connections cannot hold gateway
+/// connection permits indefinitely.
+const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------
 // Wire-level batch representation
@@ -449,13 +458,17 @@ pub async fn handle_connection(
     registry: CancelRegistry,
     pid_alloc: std::sync::Arc<PidAllocator>,
 ) -> GwResult<()> {
+    // One fixed deadline covers negotiation and every auth read below,
+    // so repeated SSL/GSS requests or trickled bytes cannot extend it.
+    let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
     // ---- negotiation loop (TLS/GSS are refused with 'N') ----
     let params = loop {
         let mut len_buf = [0u8; 4];
-        match stream.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(GwError::Io(e)),
+        match tokio::time::timeout_at(auth_deadline, stream.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(e)) => return Err(GwError::Io(e)),
+            Err(_) => return Ok(()),
         }
         let len = i32::from_be_bytes(len_buf);
         if len < 4 || len as usize > 1_048_576 {
@@ -464,7 +477,12 @@ pub async fn handle_connection(
             )));
         }
         let mut body = vec![0u8; (len - 4) as usize];
-        stream.read_exact(&mut body).await.map_err(GwError::Io)?;
+        match tokio::time::timeout_at(auth_deadline, stream.read_exact(&mut body)).await {
+            Ok(result) => {
+                result.map_err(GwError::Io)?;
+            }
+            Err(_) => return Ok(()),
+        }
         if body.len() < 4 {
             return Err(GwError::Protocol("short startup packet".into()));
         }
@@ -580,7 +598,7 @@ pub async fn handle_connection(
             proto::write_raw(&mut stream, &proto::msg_authentication_cleartext())
                 .await
                 .map_err(|_| GwError::Closed)?;
-            match read_password(&mut stream, cfg.max_frame_bytes).await {
+            match read_password(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
                 Some(got) if crate::rng::constant_time_eq(got.as_bytes(), password.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
@@ -620,7 +638,7 @@ pub async fn handle_connection(
                 .await
                 .map_err(|_| GwError::Closed)?;
             let expected = md5_password_response(&cfg.user, &password, &salt);
-            match read_password(&mut stream, cfg.max_frame_bytes).await {
+            match read_password(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
                 Some(got) if crate::rng::constant_time_eq(got.as_bytes(), expected.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
@@ -654,21 +672,22 @@ pub async fn handle_connection(
             proto::write_raw(&mut stream, &proto::msg_authentication_sasl())
                 .await
                 .map_err(|_| GwError::Closed)?;
-            let (mech, initial) = match read_frame_payload(&mut stream, cfg.max_frame_bytes).await {
-                Some(p) => {
-                    let mut pos = 0;
-                    let mech = read_cstr(&p, &mut pos).unwrap_or_default();
-                    let data = if p.len() >= pos + 4 {
-                        let n = i32::from_be_bytes(p[pos..pos + 4].try_into().unwrap_or([0; 4]))
-                            as usize;
-                        p.get(pos + 4..pos + 4 + n).unwrap_or(&[]).to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    (mech, data)
-                }
-                None => return Ok(()),
-            };
+            let (mech, initial) =
+                match read_frame_payload(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
+                    Some(p) => {
+                        let mut pos = 0;
+                        let mech = read_cstr(&p, &mut pos).unwrap_or_default();
+                        let data = if p.len() >= pos + 4 {
+                            let n = i32::from_be_bytes(p[pos..pos + 4].try_into().unwrap_or([0; 4]))
+                                as usize;
+                            p.get(pos + 4..pos + 4 + n).unwrap_or(&[]).to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        (mech, data)
+                    }
+                    None => return Ok(()),
+                };
             if mech != "SCRAM-SHA-256" {
                 let _ = proto::write_raw(
                     &mut stream,
@@ -729,10 +748,11 @@ pub async fn handle_connection(
             )
             .await
             .map_err(|_| GwError::Closed)?;
-            let final_msg = match read_frame_payload(&mut stream, cfg.max_frame_bytes).await {
-                Some(p) => p,
-                None => return Ok(()),
-            };
+            let final_msg =
+                match read_frame_payload(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
+                    Some(p) => p,
+                    None => return Ok(()),
+                };
             match proto::scram_verify_client_final2(&state, &server_first, &final_msg) {
                 Some(server_final) => {
                     let _ = proto::write_raw(
@@ -843,11 +863,20 @@ pub async fn handle_connection(
     result
 }
 
-async fn read_password<R>(reader: &mut R, max_frame: usize) -> Option<String>
+async fn read_password<R>(
+    reader: &mut R,
+    max_frame: usize,
+    deadline: tokio::time::Instant,
+) -> Option<String>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let (tag, payload) = proto::read_frame(reader, max_frame).await.ok().flatten()?;
+    let frame = tokio::time::timeout_at(deadline, proto::read_frame(reader, max_frame))
+        .await
+        .ok()?
+        .ok()
+        .flatten()?;
+    let (tag, payload) = frame;
     if tag != b'p' {
         return None;
     }
@@ -855,12 +884,16 @@ where
     read_cstr(&payload, &mut pos)
 }
 
-async fn read_frame_payload<R>(reader: &mut R, max_frame: usize) -> Option<Vec<u8>>
+async fn read_frame_payload<R>(
+    reader: &mut R,
+    max_frame: usize,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    match proto::read_frame(reader, max_frame).await {
-        Ok(Some((b'p', payload))) => Some(payload),
+    match tokio::time::timeout_at(deadline, proto::read_frame(reader, max_frame)).await {
+        Ok(Ok(Some((b'p', payload)))) => Some(payload),
         _ => None,
     }
 }
@@ -1613,7 +1646,7 @@ impl Session {
         suppress_not_leader: bool,
     ) -> AttemptOutcome
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let kind = crate::ops::StatementKind::from_sql(
@@ -1649,7 +1682,7 @@ impl Session {
         suppress_not_leader: bool,
     ) -> AttemptOutcome
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let spec = match self.cluster.node_spec(node) {
@@ -1789,10 +1822,12 @@ impl Session {
             // ('G'); from then on the client pump forwards CopyData/
             // CopyDone/Sync concurrently (see BackendConn).
             let mut copy_phase = false;
+            let extended = !msgs.iter().any(|m| m.tag == b'Q');
+            let mut pump = CopyPump::new(extended);
             loop {
                 let next = if copy_phase {
                     match conn
-                        .read_message_pumping_client(read, self.cfg.max_frame_bytes)
+                        .read_message_pumping_client(read, self.cfg.max_frame_bytes, &mut pump)
                         .await
                     {
                         Ok(frame) => Ok(Some(frame)),
@@ -1876,6 +1911,8 @@ impl Session {
                             // (incl. BindComplete) so the client starts
                             // streaming CopyData, then pump.
                             copy_phase = true;
+                            // A multi-statement query may COPY again.
+                            pump = CopyPump::new(extended);
                         }
                         // Flush at CommandComplete during copy-in too:
                         // extended-protocol clients may wait for it
@@ -2077,7 +2114,7 @@ impl Session {
 
     async fn run<R, W>(&mut self, read: &mut R, write: &mut W) -> GwResult<()>
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         loop {
@@ -2100,7 +2137,7 @@ impl Session {
 
     async fn execute_batch<R, W>(&mut self, read: &mut R, msgs: &[FrontendMsg], write: &mut W)
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let plan = self.plan_batch(msgs);
@@ -2470,6 +2507,49 @@ mod tests {
             combine(RouteDecision::ReadRoute, Class::Session),
             RouteDecision::ReadRoute
         );
+    }
+
+    #[tokio::test]
+    async fn read_password_times_out_on_silent_peer() {
+        // Regression: pre-auth reads had no deadline, so a silent peer
+        // could hold a gateway connection permit forever.
+        let (_client, mut server) = tokio::io::duplex(64);
+        let task = tokio::spawn(async move {
+            read_password(
+                &mut server,
+                1024,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await
+        });
+        match tokio::time::timeout(Duration::from_secs(2), task).await {
+            Ok(joined) => assert_eq!(joined.expect("password task"), None),
+            Err(_) => panic!("read_password hung on a silent peer"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_password_accepts_valid_frame_before_deadline() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let mut frame = vec![b'p'];
+        frame.extend_from_slice(&12i32.to_be_bytes());
+        frame.extend_from_slice(b"hunter2\0");
+        client
+            .write_all(&frame)
+            .await
+            .expect("write password frame");
+        let got = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_password(
+                &mut server,
+                1024,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("password read timed out")
+        .expect("password present");
+        assert_eq!(got, "hunter2");
     }
 
     #[test]

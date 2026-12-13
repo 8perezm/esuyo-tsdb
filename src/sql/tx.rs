@@ -31,10 +31,10 @@ use crate::repl::record::{TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPu
 use crate::sql::catalog::TableHandle;
 use crate::types::{ColumnData, ColumnType, Date};
 
-/// Current schema version stamped into TX records. Phase B (task
-/// B1) adds per-handle `schema_version` fields; until then every
-/// table is version 1 and any other version in a commit payload is
-/// a stale discard (§5.2).
+/// Fallback schema version for TX records naming a table with no
+/// catalog handle (task B1): known tables compare against their
+/// handle's `schema_version`; unknown tables keep the pre-ALTER
+/// expectation of version 1 (§5.2).
 pub const CURRENT_SCHEMA_VERSION: u64 = 1;
 
 /// Client-visible outcome of a resolved transaction (design §5.3),
@@ -379,9 +379,13 @@ impl crate::Engine {
                 "TX_BEGIN reuses txid {txid} against a different table/schema_version"
             )));
         }
-        if schema_version != CURRENT_SCHEMA_VERSION {
+        let current_version = self
+            .lookup_table(table)
+            .map(|h| h.schema_version())
+            .unwrap_or(CURRENT_SCHEMA_VERSION);
+        if schema_version != current_version {
             return Err(Error::LogGap(format!(
-                "TX_BEGIN schema_version {schema_version} != current {CURRENT_SCHEMA_VERSION}"
+                "TX_BEGIN schema_version {schema_version} != current {current_version}"
             )));
         }
         self.tx_registry_lock().txs.insert(
@@ -521,11 +525,16 @@ impl crate::Engine {
         Ok(())
     }
 
-    fn ensure_schema_file(&self, dir: &Path, schema: &[crate::types::ColumnDef]) -> Result<()> {
+    fn ensure_schema_file(&self, dir: &Path, handle: &TableHandle) -> Result<()> {
         let path = dir.join(".schema");
         if !path.exists() || crate::types::schema_file_is_empty(&path) {
             std::fs::create_dir_all(dir)?;
-            crate::types::write_schema_file(&path, schema)?;
+            crate::types::write_schema_file_with_header(
+                &path,
+                handle.schema(),
+                handle.table_id(),
+                handle.schema_version(),
+            )?;
         }
         Ok(())
     }
@@ -611,8 +620,8 @@ impl crate::Engine {
             TxPlacement::NewPartition => {
                 let staging = part_root.join(partition::copy_tmp_dir_name(txid));
                 std::fs::create_dir_all(&staging)?;
-                self.ensure_schema_file(&part_root, handle.schema())?;
-                self.ensure_schema_file(&staging, handle.schema())?;
+                self.ensure_schema_file(&part_root, handle)?;
+                self.ensure_schema_file(&staging, handle)?;
                 let typed = self.intern_typed_columns(&part.columns)?;
                 for (def, col) in handle.schema().iter().zip(typed.iter()) {
                     Self::append_typed_file(
@@ -627,7 +636,7 @@ impl crate::Engine {
             }
             TxPlacement::Segment => {
                 std::fs::create_dir_all(&part_root)?;
-                self.ensure_schema_file(&part_root, handle.schema())?;
+                self.ensure_schema_file(&part_root, handle)?;
                 let typed = self.intern_typed_columns(&part.columns)?;
                 for (def, col) in handle.schema().iter().zip(typed.iter()) {
                     // Segment files are derived state: the WAL chunk
@@ -961,13 +970,14 @@ impl crate::Engine {
                 return Ok(Vec::new());
             }
         };
-        if schema_version != CURRENT_SCHEMA_VERSION {
+        if schema_version != handle.schema_version() {
+            let current = handle.schema_version();
             self.tx_discard_registered(txid)?;
             self.tx_record_outcome(
                 txid,
                 TxOutcome::SchemaChanged(format!(
                     "tx {txid} committed at schema_version {schema_version}, \
-                     current is {CURRENT_SCHEMA_VERSION}"
+                     current is {current}"
                 )),
             );
             self.tx_rebuild_blocked();

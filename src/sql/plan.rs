@@ -16,10 +16,14 @@ use sqlparser::ast as sast;
 use sqlparser::ast::Expr as AstExpr;
 
 use crate::error::{Error, Result};
-use crate::types::{validate_schema, ColumnDef, ColumnType, Date};
+use crate::repl::record::AlterOp;
+use crate::types::{
+    normalize_column_ids, validate_name, validate_schema, ColumnData, ColumnDef, ColumnDefault,
+    ColumnType, Date,
+};
 
 use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
-use super::ts_syntax::{FillSpec, SharedTsCursor, TsCursor};
+use super::ts_syntax::{AlterSpec, AlterSpecAction, FillSpec, SharedTsCursor, TsCursor};
 use super::value::{parse_timestamp_ns, SqlType, Value};
 
 // ---------------------------------------------------------------------------
@@ -60,6 +64,162 @@ pub enum LogicalPlan {
     Insert(Box<InsertPlan>),
     /// `SELECT` (a single select, or a UNION of selects).
     Select(Box<QueryPlan>),
+    /// `ALTER TABLE ...` (design §4, task B3 planning; execution is
+    /// wired in task B5 — until then execution returns
+    /// [`Error::Unsupported`], never a silent no-op).
+    Alter(Box<AlterPlan>),
+    /// `ALTER TABLE <old> RENAME TO <new>` stands alone (design §4.3).
+    RenameTable {
+        /// Current table name (normalized).
+        old: String,
+        /// New table name (normalized).
+        new: String,
+    },
+}
+
+/// A fully resolved `ALTER TABLE` plan (design §4.2, task B3):
+/// `final_schema`/`final_cluster_by` are the post-ALTER shape,
+/// `ops` is the WAL [`AlterOp`] list B5 will log (kind 14), and
+/// `actions` mirrors what was actually applied per statement element
+/// (IF EXISTS / IF NOT EXISTS skips and identity retypes record
+/// nothing). `expected_version` is the catalog schema version the
+/// plan was built against (optimistic concurrency at apply, B5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterPlan {
+    /// Table name (normalized).
+    pub table: String,
+    /// Stable table id (design §4.1).
+    pub table_id: u64,
+    /// Catalog schema version at plan time.
+    pub expected_version: u64,
+    /// Post-ALTER schema (ids and defaults resolved).
+    pub final_schema: Vec<ColumnDef>,
+    /// `CLUSTER BY` column index into `final_schema`, if any.
+    pub final_cluster_by: Option<u32>,
+    /// WAL operations to log at execution (design §5.2).
+    pub ops: Vec<AlterOp>,
+    /// Resolved per-element actions, in statement order.
+    pub actions: Vec<AlterAction>,
+    /// `IF EXISTS` was given on the statement.
+    pub if_table_exists: bool,
+    /// Nothing would change: B5 logs nothing.
+    pub noop: bool,
+    /// Standalone `REPAIR PARTITIONS` (design §4.8): no schema change.
+    pub repair_only: bool,
+}
+
+/// One resolved ALTER element (design §4.2 sketch, with column ids
+/// resolved against the working schema).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterAction {
+    /// `ADD COLUMN` (including its resolved default, if any).
+    AddColumn {
+        /// New column name.
+        column: String,
+        /// Freshly assigned column id.
+        column_id: u32,
+        /// New column storage type.
+        ty: ColumnType,
+        /// Resolved default (`None` = type NULL sentinel).
+        default: Option<ColumnDefault>,
+    },
+    /// `DROP COLUMN`.
+    DropColumn {
+        /// Dropped column name.
+        column: String,
+        /// Dropped column id.
+        column_id: u32,
+    },
+    /// `COPY COLUMN <src> TO <dst>`.
+    CopyColumn {
+        /// Source column name.
+        src: String,
+        /// Source column id.
+        src_id: u32,
+        /// Destination column name.
+        dst: String,
+        /// Destination column id.
+        dst_id: u32,
+    },
+    /// Retype (`ALTER COLUMN ... [SET DATA] TYPE ... [USING ...]`).
+    RetypeColumn {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+        /// Previous storage type.
+        from: ColumnType,
+        /// New storage type.
+        to: ColumnType,
+        /// USING expression text (`None` = implicit cast rules).
+        using_sql: Option<String>,
+    },
+    /// `ALTER COLUMN ... SET DEFAULT <expr>` (schema-only; no WAL op —
+    /// the change rides in `final_schema`).
+    SetDefault {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+        /// Resolved default (`None` = clear, SQL `DEFAULT NULL`).
+        default: Option<ColumnDefault>,
+    },
+    /// `ALTER COLUMN ... DROP DEFAULT` (schema-only, as `SetDefault`).
+    DropDefault {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `SET CLUSTERED <col>` (custom form).
+    SetClustered {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `DROP CLUSTERED <col>` (custom form).
+    ClearClustered {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `SET SORTED <col>` (custom form).
+    SetSorted {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `DROP SORTED <col>` (custom form).
+    ClearSorted {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `SET GROUPED <col>` (custom form).
+    SetGrouped {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `DROP GROUPED <col>` (custom form).
+    ClearGrouped {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `REORDER COLUMNS (...)` (custom form; schema-only).
+    ReorderColumns {
+        /// Column names in their new order.
+        columns: Vec<String>,
+    },
+    /// `REPAIR PARTITIONS` (custom form).
+    RepairPartitions,
 }
 
 /// A query: either one `SELECT` or a `UNION [ALL]` of two queries.
@@ -1461,6 +1621,7 @@ pub fn plan_statement(
             engine, query, &base_ctx,
         )?))),
         sast::Statement::CreateTable(ct) => plan_create(ct, &base_ctx.ts),
+        sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
         sast::Statement::Drop {
             object_type,
@@ -1519,6 +1680,10 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
         schema.push(ColumnDef {
             name: norm_ident(&col.name),
             ty: storage_ty,
+            // CREATE assigns ids 1..=n in order (design §4.1/§7);
+            // later entry points normalize again idempotently.
+            id: schema.len() as u32 + 1,
+            default: None,
         });
     }
     validate_schema(&schema)?;
@@ -1548,6 +1713,945 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
         or_replace: ct.or_replace,
         cluster_by,
     })
+}
+
+// ---------------------------------------------------------------------------
+// ALTER TABLE planning (design §4, task B3)
+// ---------------------------------------------------------------------------
+//
+// Planning only: plans resolve against the catalog handle's current
+// schema and produce the final schema + WAL op list; execution is
+// task B5 (`execute_plan` returns Unsupported until then). Elements
+// resolve sequentially against a working schema clone, so later
+// elements see earlier ones (ADD then SET DEFAULT on the new column
+// works; DROP then ADD of the same name gets a fresh id).
+
+/// Raw (unresolved) ALTER element, converted from the sqlparser AST
+/// or the pre-parser custom forms.
+enum RawAlterAction {
+    AddColumn {
+        /// Column definition with `id: 0` (assigned at resolution).
+        def: ColumnDef,
+        /// `DEFAULT <expr>` clause, if any.
+        default_expr: Option<AstExpr>,
+        /// `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+    },
+    DropColumn {
+        name: String,
+    },
+    CopyColumn {
+        src: String,
+        dst: String,
+    },
+    RetypeColumn {
+        name: String,
+        new_ty: ColumnType,
+        using: Option<AstExpr>,
+    },
+    SetDefault {
+        name: String,
+        /// `None` is only reachable via `SET DEFAULT NULL`-fallthrough;
+        /// kept explicit for symmetry with `DropDefault`.
+        expr: Option<AstExpr>,
+    },
+    DropDefault {
+        name: String,
+    },
+    SetClustered {
+        name: String,
+        on: bool,
+    },
+    SetSorted {
+        name: String,
+        on: bool,
+    },
+    SetGrouped {
+        name: String,
+        on: bool,
+    },
+    ReorderColumns {
+        names: Vec<String>,
+    },
+    RepairPartitions,
+}
+
+/// Plan a standard `ALTER TABLE` statement (sqlparser AST path).
+/// `ts` carries the pre-parser-stripped `USING` expressions.
+fn plan_alter_statement(
+    engine: &crate::Engine,
+    at: &sast::AlterTable,
+    ts: &SharedTsCursor,
+) -> Result<LogicalPlan> {
+    if at.on_cluster.is_some() {
+        return unsupported("ALTER TABLE ... ON CLUSTER");
+    }
+    if at.location.is_some() {
+        return unsupported("ALTER TABLE ... SET LOCATION");
+    }
+    if at.table_type.is_some() {
+        return unsupported("ALTER TABLE with a table type (ICEBERG/DYNAMIC/EXTERNAL/FOREIGN)");
+    }
+    let table = object_name_last(&at.name)?;
+    // RENAME TABLE must be the only operation (design §4.3).
+    let mut rename_to: Option<String> = None;
+    for op in &at.operations {
+        if let sast::AlterTableOperation::RenameTable { table_name } = op {
+            if rename_to.is_some() || at.operations.len() > 1 {
+                return unsupported("RENAME TABLE combined with other ALTER TABLE operations");
+            }
+            let new_name = match table_name {
+                sast::RenameTableNameKind::To(name) | sast::RenameTableNameKind::As(name) => {
+                    object_name_last(name)?
+                }
+            };
+            rename_to = Some(new_name);
+        }
+    }
+    if let Some(new_name) = rename_to {
+        if !engine.table_exists(&table) {
+            if at.if_exists {
+                return Ok(LogicalPlan::Alter(Box::new(noop_alter_plan(&table, true))));
+            }
+            return Err(Error::TableNotFound(table));
+        }
+        validate_name(&new_name)?;
+        if new_name == table {
+            return Ok(LogicalPlan::Alter(Box::new(noop_alter_plan(
+                &table,
+                at.if_exists,
+            ))));
+        }
+        if engine.table_exists(&new_name) {
+            return Err(Error::TableExists(new_name));
+        }
+        return Ok(LogicalPlan::RenameTable {
+            old: table,
+            new: new_name,
+        });
+    }
+    let handle = match engine.lookup_table(&table) {
+        Ok(h) => h,
+        Err(Error::TableNotFound(_)) if at.if_exists => {
+            return Ok(LogicalPlan::Alter(Box::new(noop_alter_plan(&table, true))));
+        }
+        Err(e) => return Err(e),
+    };
+    let raw = convert_alter_operations(&at.operations, ts)?;
+    Ok(LogicalPlan::Alter(Box::new(plan_alter_actions(
+        engine,
+        &handle,
+        &table,
+        at.if_exists,
+        raw,
+    )?)))
+}
+
+/// Plan a custom-form `ALTER TABLE` extracted by the pre-parser
+/// (design §4.2): COPY COLUMN / REORDER COLUMNS / REPAIR PARTITIONS /
+/// SET|DROP SORTED|GROUPED|CLUSTERED.
+pub(crate) fn plan_alter_spec(engine: &crate::Engine, spec: AlterSpec) -> Result<LogicalPlan> {
+    let handle = engine.lookup_table(&spec.table)?;
+    let raw = match spec.action {
+        AlterSpecAction::CopyColumn { src, dst } => {
+            vec![RawAlterAction::CopyColumn { src, dst }]
+        }
+        AlterSpecAction::ReorderColumns { cols } => {
+            vec![RawAlterAction::ReorderColumns { names: cols }]
+        }
+        AlterSpecAction::RepairPartitions => vec![RawAlterAction::RepairPartitions],
+        AlterSpecAction::SetSorted { column, on } => {
+            vec![RawAlterAction::SetSorted { name: column, on }]
+        }
+        AlterSpecAction::SetGrouped { column, on } => {
+            vec![RawAlterAction::SetGrouped { name: column, on }]
+        }
+        AlterSpecAction::SetClustered { column, on } => {
+            vec![RawAlterAction::SetClustered { name: column, on }]
+        }
+    };
+    Ok(LogicalPlan::Alter(Box::new(plan_alter_actions(
+        engine,
+        &handle,
+        &spec.table,
+        false,
+        raw,
+    )?)))
+}
+
+/// The no-op plan returned for `IF EXISTS` on a missing table and
+/// rename-to-self: `expected_version: 0` with an empty schema — B5
+/// logs nothing for `noop` plans, so the placeholder fields are inert.
+fn noop_alter_plan(table: &str, if_table_exists: bool) -> AlterPlan {
+    AlterPlan {
+        table: table.to_string(),
+        table_id: crate::types::stable_table_id(table),
+        expected_version: 0,
+        final_schema: Vec::new(),
+        final_cluster_by: None,
+        ops: Vec::new(),
+        actions: Vec::new(),
+        if_table_exists,
+        noop: true,
+        repair_only: false,
+    }
+}
+
+/// SQL type -> storage type for ALTER column definitions, mirroring
+/// `plan_create`.
+fn alter_storage_ty(dt: &sast::DataType) -> Result<ColumnType> {
+    let sql_ty = sql_type_from_data_type(dt)?;
+    sql_ty
+        .to_column_type()
+        .ok_or_else(|| Error::Unsupported(format!("column type {dt}")))
+}
+
+/// Convert one ADD COLUMN column definition: only a `DEFAULT` option
+/// is supported (design §4.4); everything else is Unsupported.
+fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlterAction> {
+    let mut default_expr = None;
+    for opt in &def.options {
+        match &opt.option {
+            sast::ColumnOption::Default(expr) => {
+                if default_expr.is_some() {
+                    return Err(Error::Parse("duplicate DEFAULT clause".to_string()));
+                }
+                default_expr = Some(expr.clone());
+            }
+            other => {
+                return unsupported(format!("ADD COLUMN option {other}"));
+            }
+        }
+    }
+    Ok(RawAlterAction::AddColumn {
+        def: ColumnDef {
+            name: norm_ident(&def.name),
+            ty: alter_storage_ty(&def.data_type)?,
+            id: 0,
+            default: None,
+        },
+        default_expr,
+        if_not_exists,
+    })
+}
+
+/// Convert sqlparser ALTER operations to raw actions. RENAME TABLE
+/// is handled by the caller; RENAME/CHANGE/MODIFY COLUMN and every
+/// other operation are Unsupported (design §4.2 supported set).
+/// USING expressions were stripped by the pre-parser (the generic
+/// dialect cannot parse them) and arrive via the cursor queue in
+/// operation order.
+fn convert_alter_operations(
+    ops: &[sast::AlterTableOperation],
+    ts: &SharedTsCursor,
+) -> Result<Vec<RawAlterAction>> {
+    let mut raw = Vec::new();
+    for op in ops {
+        match op {
+            sast::AlterTableOperation::AddColumn {
+                if_not_exists,
+                column_def,
+                ..
+            } => {
+                raw.push(alter_add_column(column_def, *if_not_exists)?);
+            }
+            sast::AlterTableOperation::DropColumn { column_names, .. } => {
+                for name in column_names {
+                    raw.push(RawAlterAction::DropColumn {
+                        name: norm_ident(name),
+                    });
+                }
+            }
+            sast::AlterTableOperation::AlterColumn { column_name, op } => {
+                let name = norm_ident(column_name);
+                match op {
+                    sast::AlterColumnOperation::SetDefault { value } => {
+                        raw.push(RawAlterAction::SetDefault {
+                            name,
+                            expr: Some(value.clone()),
+                        });
+                    }
+                    sast::AlterColumnOperation::DropDefault => {
+                        raw.push(RawAlterAction::DropDefault { name });
+                    }
+                    sast::AlterColumnOperation::SetDataType {
+                        data_type, using, ..
+                    } => {
+                        let using = match using {
+                            Some(u) => Some(u.clone()),
+                            None => match super::ts_syntax::lock_cursor(ts).pop_alter_using() {
+                                Some(text) => Some(parse_alter_using_text(&text)?),
+                                None => None,
+                            },
+                        };
+                        raw.push(RawAlterAction::RetypeColumn {
+                            name,
+                            new_ty: alter_storage_ty(data_type)?,
+                            using,
+                        });
+                    }
+                    other => {
+                        return unsupported(format!("ALTER COLUMN {other}"));
+                    }
+                }
+            }
+            sast::AlterTableOperation::RenameTable { .. } => {
+                // Handled by the caller (sole op) or rejected (mixed).
+                return unsupported("RENAME TABLE");
+            }
+            other => {
+                return unsupported(format!("{other}"));
+            }
+        }
+    }
+    Ok(raw)
+}
+
+/// Id of the designated timestamp column (first TIMESTAMP), if any.
+fn designated_col_id(schema: &[ColumnDef]) -> Option<u32> {
+    schema
+        .iter()
+        .find(|c| c.ty == ColumnType::Timestamp)
+        .map(|c| c.id)
+}
+
+/// Working-schema column lookup: exact name first, then
+/// case-insensitive (mirrors expression column resolution).
+fn find_working(schema: &[ColumnDef], name: &str) -> Option<usize> {
+    schema.iter().position(|c| c.name == name).or_else(|| {
+        schema
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    })
+}
+
+fn resolve_working(schema: &[ColumnDef], name: &str) -> Result<usize> {
+    find_working(schema, name)
+        .ok_or_else(|| Error::UnknownColumn(format!("column {name:?} does not exist")))
+}
+
+/// Implicit (no-USING) retype conversions, exactly as design §4.4
+/// lists them: identity, long<->float, long<->timestamp,
+/// bool->long/float, long->bool, float->bool.
+fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
+    use ColumnType::*;
+    from == to
+        || matches!(
+            (from, to),
+            (Long, Float)
+                | (Float, Long)
+                | (Long, Timestamp)
+                | (Timestamp, Long)
+                | (Bool, Long)
+                | (Bool, Float)
+                | (Long, Bool)
+                | (Float, Bool)
+        )
+}
+
+/// Sequentially resolve raw ALTER actions against the handle's
+/// current schema (design §4.4/§4.7 invariants).
+fn plan_alter_actions(
+    engine: &crate::Engine,
+    handle: &super::TableHandle,
+    table: &str,
+    if_table_exists: bool,
+    raw_actions: Vec<RawAlterAction>,
+) -> Result<AlterPlan> {
+    let mut initial = handle.schema().to_vec();
+    normalize_column_ids(&mut initial);
+    let initial_cluster_idx: Option<usize> = match handle.cluster_by() {
+        Some(name) => find_working(&initial, name),
+        None => None,
+    };
+    let initial_designated = designated_col_id(&initial);
+    let mut working = initial.clone();
+    let mut cluster_id: Option<u32> = initial_cluster_idx.map(|i| initial[i].id);
+    // Monotonic: a DROP then ADD of the same name in one statement
+    // must never reuse the dropped id in the ops list.
+    let mut next_id: u32 = initial.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+    let mut ops: Vec<AlterOp> = Vec::new();
+    let mut actions: Vec<AlterAction> = Vec::new();
+    let mut repair_only = false;
+    let dict = engine.symbol_snapshot();
+    let now_ns = wall_now_ns();
+
+    for raw in raw_actions {
+        match raw {
+            RawAlterAction::AddColumn {
+                def,
+                default_expr,
+                if_not_exists,
+            } => {
+                if find_working(&working, &def.name).is_some() {
+                    if if_not_exists {
+                        continue;
+                    }
+                    return Err(Error::DuplicateColumn(format!(
+                        "column {:?} already exists",
+                        def.name
+                    )));
+                }
+                validate_name(&def.name)?;
+                // A first TIMESTAMP would silently become the
+                // designated column (design §4.7).
+                if def.ty == ColumnType::Timestamp && designated_col_id(&working).is_none() {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot add TIMESTAMP column {:?} to table {table:?} with no designated timestamp column",
+                        def.name
+                    )));
+                }
+                let default = match &default_expr {
+                    Some(expr) => eval_alter_default(engine, def.ty, expr, &dict, now_ns)?,
+                    None => None,
+                };
+                let col_name = def.name.clone();
+                let id = next_id;
+                next_id += 1;
+                working.push(ColumnDef {
+                    id,
+                    default: default.clone(),
+                    ..def
+                });
+                ops.push(AlterOp::AddColumn { id });
+                actions.push(AlterAction::AddColumn {
+                    column: col_name,
+                    column_id: id,
+                    ty: def.ty,
+                    default,
+                });
+            }
+            RawAlterAction::DropColumn { name } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, col_name) = (working[idx].id, working[idx].name.clone());
+                if designated_col_id(&working) == Some(id) {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot drop the designated timestamp column {col_name:?}"
+                    )));
+                }
+                if cluster_id == Some(id) {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot drop the clustered column {col_name:?}"
+                    )));
+                }
+                working.remove(idx);
+                ops.push(AlterOp::DropColumn { id });
+                actions.push(AlterAction::DropColumn {
+                    column: col_name,
+                    column_id: id,
+                });
+            }
+            RawAlterAction::CopyColumn { src, dst } => {
+                let src_idx = resolve_working(&working, &src)?;
+                let dst_idx = resolve_working(&working, &dst)?;
+                if src_idx == dst_idx {
+                    continue; // identity copy: records nothing
+                }
+                let (src_id, dst_id) = (working[src_idx].id, working[dst_idx].id);
+                let (src_name, dst_name) =
+                    (working[src_idx].name.clone(), working[dst_idx].name.clone());
+                ops.push(AlterOp::CopyColumn { dst_id, src_id });
+                actions.push(AlterAction::CopyColumn {
+                    src: src_name,
+                    src_id,
+                    dst: dst_name,
+                    dst_id,
+                });
+            }
+            RawAlterAction::RetypeColumn {
+                name,
+                new_ty,
+                using,
+            } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, old_ty, col_name) =
+                    (working[idx].id, working[idx].ty, working[idx].name.clone());
+                if designated_col_id(&working) == Some(id) {
+                    // Designated id is immutable (design §4.7):
+                    // identity without USING is a noop; anything
+                    // else (different type, or USING at all) is
+                    // Unsupported.
+                    if new_ty != ColumnType::Timestamp || using.is_some() {
+                        return unsupported(format!(
+                            "retyping the designated timestamp column {col_name:?}"
+                        ));
+                    }
+                    continue;
+                }
+                if cluster_id == Some(id) && new_ty != ColumnType::Symbol {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot retype clustered column {col_name:?} away from SYMBOL"
+                    )));
+                }
+                let using_sql = match &using {
+                    Some(expr) => {
+                        let planned = validate_alter_using(engine, &working, expr)?;
+                        if !using_result_pushable(planned.ty(), new_ty) {
+                            return type_error(format!(
+                                "USING expression result type {:?} cannot be stored in column {col_name:?}",
+                                planned.ty()
+                            ));
+                        }
+                        Some(expr.to_string())
+                    }
+                    None => {
+                        if old_ty == new_ty {
+                            continue; // identity retype without USING: noop
+                        }
+                        if !implicit_retype_ok(old_ty, new_ty) {
+                            return type_error(format!(
+                                "cannot retype column {col_name:?} from {old_ty:?} to {new_ty:?} without USING"
+                            ));
+                        }
+                        None
+                    }
+                };
+                working[idx].ty = new_ty;
+                if old_ty != new_ty {
+                    // Defaults are typed values and no cast rule is
+                    // specified for them: a type change drops the
+                    // column default.
+                    working[idx].default = None;
+                }
+                ops.push(AlterOp::RetypeColumn {
+                    id,
+                    using_sql: using_sql.clone(),
+                });
+                actions.push(AlterAction::RetypeColumn {
+                    column: col_name,
+                    column_id: id,
+                    from: old_ty,
+                    to: new_ty,
+                    using_sql,
+                });
+            }
+            RawAlterAction::SetDefault { name, expr } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, ty, col_name) =
+                    (working[idx].id, working[idx].ty, working[idx].name.clone());
+                let default = match &expr {
+                    Some(e) => eval_alter_default(engine, ty, e, &dict, now_ns)?,
+                    None => None,
+                };
+                working[idx].default = default.clone();
+                // Schema-only change: no WAL op; rides in final_schema.
+                actions.push(AlterAction::SetDefault {
+                    column: col_name,
+                    column_id: id,
+                    default,
+                });
+            }
+            RawAlterAction::DropDefault { name } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, col_name) = (working[idx].id, working[idx].name.clone());
+                working[idx].default = None;
+                actions.push(AlterAction::DropDefault {
+                    column: col_name,
+                    column_id: id,
+                });
+            }
+            RawAlterAction::SetClustered { name, on } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, ty, col_name) =
+                    (working[idx].id, working[idx].ty, working[idx].name.clone());
+                if on {
+                    if ty != ColumnType::Symbol {
+                        return Err(Error::InvalidName(format!(
+                            "SET CLUSTERED requires a symbol column, {col_name:?} is {ty:?}"
+                        )));
+                    }
+                    cluster_id = Some(id);
+                    ops.push(AlterOp::SetClustered { col_id: Some(id) });
+                    actions.push(AlterAction::SetClustered {
+                        column: col_name,
+                        column_id: id,
+                    });
+                } else {
+                    if cluster_id != Some(id) {
+                        return unsupported(format!(
+                            "DROP CLUSTERED: column {col_name:?} is not the clustered column"
+                        ));
+                    }
+                    cluster_id = None;
+                    ops.push(AlterOp::SetClustered { col_id: None });
+                    actions.push(AlterAction::ClearClustered {
+                        column: col_name,
+                        column_id: id,
+                    });
+                }
+            }
+            RawAlterAction::SetSorted { name, on } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, col_name) = (working[idx].id, working[idx].name.clone());
+                // SORTED only ever applies to the designated
+                // timestamp column; the data scan deferred to B5
+                // (design §4.5) never gets a chance to run on
+                // anything else (design §4.7).
+                if designated_col_id(&working) != Some(id) {
+                    return unsupported(format!(
+                        "SET SORTED is only supported on the designated timestamp column, not {col_name:?}"
+                    ));
+                }
+                if on {
+                    ops.push(AlterOp::SetSortedCol { id });
+                    actions.push(AlterAction::SetSorted {
+                        column: col_name,
+                        column_id: id,
+                    });
+                } else {
+                    ops.push(AlterOp::ClearSortedCol { id });
+                    actions.push(AlterAction::ClearSorted {
+                        column: col_name,
+                        column_id: id,
+                    });
+                }
+            }
+            RawAlterAction::SetGrouped { name, on } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, ty, col_name) =
+                    (working[idx].id, working[idx].ty, working[idx].name.clone());
+                if ty != ColumnType::Symbol {
+                    return Err(Error::InvalidName(format!(
+                        "{} GROUPED requires a symbol column, {col_name:?} is {ty:?}",
+                        if on { "SET" } else { "DROP" }
+                    )));
+                }
+                if on {
+                    ops.push(AlterOp::SetGrouped { id });
+                    actions.push(AlterAction::SetGrouped {
+                        column: col_name,
+                        column_id: id,
+                    });
+                } else {
+                    ops.push(AlterOp::ClearGrouped { id });
+                    actions.push(AlterAction::ClearGrouped {
+                        column: col_name,
+                        column_id: id,
+                    });
+                }
+            }
+            RawAlterAction::ReorderColumns { names } => {
+                if names.len() != working.len() {
+                    return Err(Error::InvalidName(format!(
+                        "REORDER COLUMNS must list every column exactly once ({} given, {} columns)",
+                        names.len(),
+                        working.len()
+                    )));
+                }
+                let mut order: Vec<usize> = Vec::with_capacity(names.len());
+                for n in &names {
+                    let Some(idx) = find_working(&working, n) else {
+                        return Err(Error::InvalidName(format!(
+                            "REORDER COLUMNS: unknown column {n:?}"
+                        )));
+                    };
+                    if order.contains(&idx) {
+                        return Err(Error::InvalidName(format!(
+                            "REORDER COLUMNS: duplicate column {n:?}"
+                        )));
+                    }
+                    order.push(idx);
+                }
+                // The designated column must keep its position
+                // (design §4.7); other columns move freely.
+                if let Some(old_pos) = working.iter().position(|c| c.ty == ColumnType::Timestamp) {
+                    let new_pos = order
+                        .iter()
+                        .position(|&i| i == old_pos)
+                        .unwrap_or(usize::MAX);
+                    if new_pos != old_pos {
+                        return Err(Error::InvalidName(
+                            "REORDER COLUMNS must not move the designated timestamp column"
+                                .to_string(),
+                        ));
+                    }
+                }
+                let old = std::mem::take(&mut working);
+                working = order.iter().map(|&i| old[i].clone()).collect();
+                let cols: Vec<String> = working.iter().map(|c| c.name.clone()).collect();
+                actions.push(AlterAction::ReorderColumns { columns: cols });
+            }
+            RawAlterAction::RepairPartitions => {
+                repair_only = true;
+                actions.push(AlterAction::RepairPartitions);
+            }
+        }
+    }
+
+    validate_schema(&working)?;
+    // Final designated sanity (defensive; the per-action checks
+    // should already guarantee it).
+    if designated_col_id(&working) != initial_designated {
+        return Err(Error::DependentColumn(
+            "ALTER would change the designated timestamp column".to_string(),
+        ));
+    }
+    let final_cluster_idx: Option<u32> = match cluster_id {
+        Some(id) => {
+            let pos = working.iter().position(|c| c.id == id).ok_or_else(|| {
+                Error::DependentColumn("ALTER would drop the clustered column".to_string())
+            })?;
+            if working[pos].ty != ColumnType::Symbol {
+                return Err(Error::DependentColumn(format!(
+                    "clustered column {:?} is no longer a symbol column",
+                    working[pos].name
+                )));
+            }
+            Some(pos as u32)
+        }
+        None => None,
+    };
+    let cluster_unchanged = final_cluster_idx.map(|i| i as usize) == initial_cluster_idx;
+    let noop = ops.is_empty() && working == initial && cluster_unchanged && !repair_only;
+    Ok(AlterPlan {
+        table: table.to_string(),
+        table_id: handle.table_id(),
+        expected_version: handle.schema_version(),
+        final_schema: working,
+        final_cluster_by: final_cluster_idx,
+        ops,
+        actions,
+        if_table_exists,
+        noop,
+        repair_only,
+    })
+}
+
+/// Re-parse a USING expression text stripped by the pre-parser
+/// (design §4.4) via a synthetic `SELECT <expr>` projection.
+fn parse_alter_using_text(text: &str) -> Result<AstExpr> {
+    let sql = format!("SELECT {text}");
+    let stmts = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, &sql)
+        .map_err(|e| Error::Parse(e.to_string()))?;
+    let bad = || {
+        Error::Parse(format!(
+            "USING expression {text:?} is not a single expression"
+        ))
+    };
+    match stmts.into_iter().next() {
+        Some(sast::Statement::Query(q)) => match &*q.body {
+            sast::SetExpr::Select(sel) => match sel.projection.as_slice() {
+                [sast::SelectItem::UnnamedExpr(e)] => Ok(e.clone()),
+                _ => Err(bad()),
+            },
+            _ => Err(bad()),
+        },
+        _ => Err(bad()),
+    }
+}
+
+fn wall_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// Evaluate a constant `DEFAULT` expression (design §4.4) into a
+/// typed [`ColumnDefault`]. The cast rules are INSERT's exactly:
+/// the evaluated value round-trips through
+/// [`super::exec::push_typed`] and the stored default is read back
+/// out of the typed column, so `ALTER ... SET DEFAULT` and INSERT
+/// can never disagree. `NULL` evaluates to no default.
+fn eval_alter_default(
+    engine: &crate::Engine,
+    ty: ColumnType,
+    expr_ast: &AstExpr,
+    dict: &super::SymSnapshot,
+    now_ns: i64,
+) -> Result<Option<ColumnDefault>> {
+    let ctx = PlanCtx::default();
+    let planned = plan_value_expr(engine, expr_ast, &ctx)?;
+    reject_nonconstant_expr(&planned, false, "DEFAULT")?;
+    let value = match super::exec::const_value(&planned, dict, now_ns) {
+        Some(v) => v,
+        None => {
+            // Surface the evaluation error (division by zero, overflow…)
+            // instead of silently dropping the default.
+            let _ = super::expr::eval_group_expr(&planned, &[], &[], &[], dict, now_ns)?;
+            return Ok(None);
+        }
+    };
+    if value == Value::Null {
+        return Ok(None);
+    }
+    let template = ColumnDef {
+        name: String::new(),
+        ty,
+        id: 0,
+        default: None,
+    };
+    let mut col = super::exec::empty_column(ty);
+    let raw = super::exec::RawScalar::from_value(&value);
+    super::exec::push_typed(&mut col, &template, &raw)?;
+    // Note: `DEFAULT ''` on a symbol column stores `Symbol("")`,
+    // which the v2 wire codec encodes as "no default" (empty) —
+    // B1 behaviour, accepted there.
+    Ok(match col {
+        ColumnData::Bool(v) => Some(ColumnDefault::Bool(v[0] != 0)),
+        ColumnData::Long(v) => Some(ColumnDefault::Long(v[0])),
+        ColumnData::Float(v) => Some(ColumnDefault::Float(v[0])),
+        ColumnData::SymbolStr(v) => v[0].as_ref().map(|s| ColumnDefault::Symbol(s.clone())),
+        ColumnData::Timestamp(v) => Some(ColumnDefault::Timestamp(v[0])),
+        ColumnData::Symbol(_) => None,
+    })
+}
+
+/// Plan and validate a USING expression against the working schema
+/// (columns allowed; aggregates/windows/subqueries/volatiles not).
+fn validate_alter_using(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    ast: &AstExpr,
+) -> Result<Expr> {
+    let combined = columns_from_schema(schema, "", None);
+    let mut aggregates = Vec::new();
+    let mut windows = Vec::new();
+    let aliases: HashMap<String, Expr> = HashMap::new();
+    let ctx = PlanCtx::default();
+    let mut planner = ExprPlanner {
+        depth: 0,
+        columns: &combined,
+        engine,
+        ctx: &ctx,
+        aliases: &aliases,
+        alias_mode: false,
+        aggregates: &mut aggregates,
+        windows: &mut windows,
+        allow_window: false,
+    };
+    let planned = planner.plan(ast, false)?;
+    reject_nonconstant_expr(&planned, true, "USING")?;
+    Ok(planned)
+}
+
+/// Whether a USING result of SQL type `result` can be stored in a
+/// `target` column: mirrors `push_typed`'s acceptance at the type
+/// level, plus the implicit-conversion pairs of design §4.4.
+fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
+    use ColumnType::*;
+    let strict = match target {
+        Symbol => true, // push_typed textifies any scalar
+        Bool => matches!(result, SqlType::Bool | SqlType::Long | SqlType::Text),
+        Long => matches!(
+            result,
+            SqlType::Long | SqlType::Float | SqlType::Text | SqlType::Null
+        ),
+        Float => matches!(
+            result,
+            SqlType::Float | SqlType::Long | SqlType::Text | SqlType::Null
+        ),
+        Timestamp => matches!(result, SqlType::Timestamp | SqlType::Text | SqlType::Null),
+    };
+    strict
+        || result
+            .to_column_type()
+            .is_some_and(|rs| implicit_retype_ok(rs, target))
+}
+
+/// Reject non-constant subexpressions in DEFAULT/USING expressions
+/// (design §4.4): column references (unless `allow_columns`, i.e.
+/// USING), aggregates, window functions, subqueries and volatile
+/// functions must never reach const-eval (a `now()` default would
+/// otherwise freeze the plan-time clock into the schema). Iterative
+/// walk: deeply nested crafted input cannot overflow the stack
+/// here (the planner's own depth cap has already run anyway).
+fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> Result<()> {
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Literal(_) => {}
+            Expr::Column { .. } => {
+                if !allow_columns {
+                    return unsupported(format!(
+                        "column references are not allowed in {context} expressions"
+                    ));
+                }
+            }
+            Expr::Aggregate { .. } | Expr::Window { .. } => {
+                return unsupported(format!(
+                    "aggregate/window functions are not allowed in {context} expressions"
+                ));
+            }
+            Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => {
+                return unsupported(format!(
+                    "subqueries are not allowed in {context} expressions"
+                ));
+            }
+            Expr::Function { name, args, .. } => {
+                if is_volatile_function(name) {
+                    return unsupported(format!(
+                        "volatile function {name:?} is not allowed in {context} expressions"
+                    ));
+                }
+                stack.extend(args.iter());
+            }
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Extract { expr, .. } => {
+                stack.push(expr);
+            }
+            Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list.iter());
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, val) in whens {
+                    stack.push(cond);
+                    stack.push(val);
+                }
+                if let Some(els) = else_result {
+                    stack.push(els);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_volatile_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "now"
+            | "clock_timestamp"
+            | "statement_timestamp"
+            | "timeofday"
+            | "txid_current"
+            | "random"
+            | "nextval"
+            | "currval"
+            | "lastval"
+            | "setval"
+            | "gen_random_uuid"
+            | "gen_random_text"
+            | "uuid"
+            | "pg_backend_pid"
+            | "pg_sleep"
+    )
 }
 
 fn plan_insert(
@@ -5079,5 +6183,414 @@ impl<'a> ExprPlanner<'a> {
             args,
             ty,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine_with(setup: &[&str]) -> crate::Engine {
+        let e = crate::Engine::in_memory();
+        for s in setup {
+            e.execute(s).expect("setup statement");
+        }
+        e
+    }
+
+    /// Standard table: ts(1, TIMESTAMP), sym(2, SYMBOL), n(3, LONG).
+    fn std_engine() -> crate::Engine {
+        engine_with(&["CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)"])
+    }
+
+    /// Clustered table: ts(1), sym(2, clustered), n(3).
+    fn clustered_engine() -> crate::Engine {
+        engine_with(&["CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)"])
+    }
+
+    fn plan_sql(e: &crate::Engine, sql: &str) -> Result<LogicalPlan> {
+        let (stmt, extras) = e.parse_one(sql)?;
+        e.plan_parsed(&stmt, extras)
+    }
+
+    fn alter_plan(e: &crate::Engine, sql: &str) -> AlterPlan {
+        match plan_sql(e, sql).expect("plan") {
+            LogicalPlan::Alter(p) => *p,
+            other => panic!("expected Alter plan for {sql:?}, got {other:?}"),
+        }
+    }
+
+    fn plan_err(e: &crate::Engine, sql: &str) -> Error {
+        match plan_sql(e, sql) {
+            Err(err) => err,
+            Ok(p) => panic!("expected plan error for {sql:?}, got {p:?}"),
+        }
+    }
+
+    #[test]
+    fn add_column_assigns_next_id_and_default() {
+        let e = std_engine();
+        let p = alter_plan(&e, "ALTER TABLE t ADD COLUMN px DOUBLE DEFAULT 1.5");
+        assert_eq!(p.table, "t");
+        assert_eq!(p.expected_version, 1);
+        assert!(!p.noop && !p.repair_only && !p.if_table_exists);
+        assert_eq!(p.ops, vec![AlterOp::AddColumn { id: 4 }]);
+        assert_eq!(
+            p.actions,
+            vec![AlterAction::AddColumn {
+                column: "px".to_string(),
+                column_id: 4,
+                ty: ColumnType::Float,
+                default: Some(ColumnDefault::Float(1.5)),
+            }]
+        );
+        let ids: Vec<u32> = p.final_schema.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(p.final_schema[3].default, Some(ColumnDefault::Float(1.5)));
+        assert_eq!(p.final_cluster_by, None);
+    }
+
+    #[test]
+    fn drop_then_add_same_name_gets_fresh_id() {
+        let e = std_engine();
+        let p = alter_plan(&e, "ALTER TABLE t DROP COLUMN n, ADD COLUMN n2 LONG");
+        assert_eq!(
+            p.ops,
+            vec![AlterOp::DropColumn { id: 3 }, AlterOp::AddColumn { id: 4 }]
+        );
+        let names: Vec<&str> = p.final_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["ts", "sym", "n2"]);
+        let ids: Vec<u32> = p.final_schema.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn drop_multiple_columns_one_op_each() {
+        let e = std_engine();
+        let p = alter_plan(&e, "ALTER TABLE t DROP COLUMN sym, DROP COLUMN n");
+        assert_eq!(
+            p.ops,
+            vec![AlterOp::DropColumn { id: 2 }, AlterOp::DropColumn { id: 3 }]
+        );
+        assert_eq!(p.final_schema.len(), 1);
+    }
+
+    #[test]
+    fn set_and_drop_default_are_schema_only() {
+        let e = std_engine();
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT 7");
+        assert!(p.ops.is_empty(), "SET DEFAULT emits no WAL op: {:?}", p.ops);
+        assert_eq!(
+            p.actions,
+            vec![AlterAction::SetDefault {
+                column: "n".to_string(),
+                column_id: 3,
+                default: Some(ColumnDefault::Long(7)),
+            }]
+        );
+        assert_eq!(p.final_schema[2].default, Some(ColumnDefault::Long(7)));
+        assert!(!p.noop, "schema changed: not a noop");
+
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n DROP DEFAULT");
+        assert!(p.ops.is_empty());
+        assert!(matches!(
+            p.actions.as_slice(),
+            [AlterAction::DropDefault { column_id: 3, .. }]
+        ));
+        // Default was already absent: nothing changed -> noop.
+        assert!(p.noop);
+    }
+
+    #[test]
+    fn retype_implicit_using_and_identity() {
+        let e = std_engine();
+        // Implicit long -> float.
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n SET DATA TYPE DOUBLE");
+        assert_eq!(
+            p.ops,
+            vec![AlterOp::RetypeColumn {
+                id: 3,
+                using_sql: None
+            }]
+        );
+        assert_eq!(p.final_schema[2].ty, ColumnType::Float);
+        // With USING (any pairing, expression text preserved).
+        let p = alter_plan(
+            &e,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE DOUBLE USING n * 2",
+        );
+        assert_eq!(
+            p.ops,
+            vec![AlterOp::RetypeColumn {
+                id: 3,
+                using_sql: Some("n * 2".to_string())
+            }]
+        );
+        // Identity without USING records nothing.
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n TYPE LONG");
+        assert!(p.ops.is_empty() && p.actions.is_empty() && p.noop);
+    }
+
+    #[test]
+    fn retype_designated_guards() {
+        let e = std_engine();
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t ALTER COLUMN ts SET DATA TYPE LONG"),
+            Error::Unsupported(_)
+        ));
+        assert!(matches!(
+            plan_err(
+                &e,
+                "ALTER TABLE t ALTER COLUMN ts SET DATA TYPE TIMESTAMP USING ts"
+            ),
+            Error::Unsupported(_)
+        ));
+        // Identity retype of the designated column without USING: noop.
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN ts TYPE TIMESTAMP");
+        assert!(p.noop && p.ops.is_empty());
+    }
+
+    #[test]
+    fn cluster_guards() {
+        let e = clustered_engine();
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t DROP COLUMN sym"),
+            Error::DependentColumn(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t ALTER COLUMN sym SET DATA TYPE LONG"),
+            Error::DependentColumn(_)
+        ));
+        // DROP CLUSTERED alone clears the marker (custom forms are
+        // whole-statement, so it cannot combine with DROP COLUMN).
+        let p = alter_plan(&e, "ALTER TABLE t DROP CLUSTERED sym");
+        assert_eq!(p.ops, vec![AlterOp::SetClustered { col_id: None }]);
+        assert_eq!(p.final_cluster_by, None);
+    }
+
+    #[test]
+    fn custom_form_plans() {
+        let e = clustered_engine();
+        // COPY COLUMN
+        let p = alter_plan(&e, "ALTER TABLE t COPY COLUMN n TO sym");
+        assert_eq!(
+            p.ops,
+            vec![AlterOp::CopyColumn {
+                dst_id: 2,
+                src_id: 3
+            }]
+        );
+        assert!(matches!(
+            p.actions.as_slice(),
+            [AlterAction::CopyColumn {
+                src_id: 3,
+                dst_id: 2,
+                ..
+            }]
+        ));
+        // SET / DROP SORTED on the designated column.
+        let p = alter_plan(&e, "ALTER TABLE t SET SORTED ts");
+        assert_eq!(p.ops, vec![AlterOp::SetSortedCol { id: 1 }]);
+        let p = alter_plan(&e, "ALTER TABLE t DROP SORTED ts");
+        assert_eq!(p.ops, vec![AlterOp::ClearSortedCol { id: 1 }]);
+        // SET GROUPED on a symbol column.
+        let p = alter_plan(&e, "ALTER TABLE t SET GROUPED sym");
+        assert_eq!(p.ops, vec![AlterOp::SetGrouped { id: 2 }]);
+        // REORDER keeping the designated position.
+        let p = alter_plan(&e, "ALTER TABLE t REORDER COLUMNS (ts, n, sym)");
+        assert!(p.ops.is_empty());
+        let names: Vec<&str> = p.final_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["ts", "n", "sym"]);
+        assert_eq!(p.final_cluster_by, Some(2));
+        assert!(matches!(
+            p.actions.as_slice(),
+            [AlterAction::ReorderColumns { .. }]
+        ));
+        // REPAIR PARTITIONS.
+        let p = alter_plan(&e, "ALTER TABLE t REPAIR PARTITIONS");
+        assert!(p.repair_only && !p.noop && p.ops.is_empty());
+        assert_eq!(p.actions, vec![AlterAction::RepairPartitions]);
+        assert_eq!(
+            p.final_schema
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ts", "sym", "n"]
+        );
+    }
+
+    #[test]
+    fn rename_plans() {
+        let e = std_engine();
+        match plan_sql(&e, "ALTER TABLE t RENAME TO t2").expect("plan") {
+            LogicalPlan::RenameTable { old, new } => {
+                assert_eq!(old, "t");
+                assert_eq!(new, "t2");
+            }
+            other => panic!("expected RenameTable, got {other:?}"),
+        }
+        // Rename to self: noop Alter plan.
+        let p = alter_plan(&e, "ALTER TABLE t RENAME TO t");
+        assert!(p.noop && p.ops.is_empty() && p.actions.is_empty());
+        // Mixed with other operations: Unsupported.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t RENAME TO t2, ADD COLUMN x LONG"),
+            Error::Unsupported(_)
+        ));
+        // Missing source without IF EXISTS.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE nope RENAME TO t2"),
+            Error::TableNotFound(_)
+        ));
+        // Missing source with IF EXISTS: noop plan.
+        let p = alter_plan(&e, "ALTER TABLE IF EXISTS nope RENAME TO t2");
+        assert!(p.noop && p.if_table_exists);
+    }
+
+    #[test]
+    fn rename_to_existing_rejected() {
+        let e = engine_with(&[
+            "CREATE TABLE t (ts TIMESTAMP, n LONG)",
+            "CREATE TABLE other (ts TIMESTAMP, n LONG)",
+        ]);
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t RENAME TO other"),
+            Error::TableExists(_)
+        ));
+    }
+
+    #[test]
+    fn if_exists_missing_table_noop() {
+        let e = std_engine();
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE nope ADD COLUMN x LONG"),
+            Error::TableNotFound(_)
+        ));
+        let p = alter_plan(&e, "ALTER TABLE IF EXISTS nope ADD COLUMN x LONG");
+        assert!(p.noop && p.if_table_exists && p.final_schema.is_empty());
+        assert_eq!(p.table, "nope");
+    }
+
+    #[test]
+    fn default_volatile_and_bad_cast_rejected() {
+        let e = std_engine();
+        // now() is volatile: it plans as a function, the walker rejects.
+        match plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT now()") {
+            Error::Unsupported(msg) => assert!(msg.contains("volatile"), "{msg}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        // Bad cast under INSERT rules (push_typed): TypeError.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT 'abc'"),
+            Error::TypeError(_)
+        ));
+        // Column references are not constants (plan_value_expr has no
+        // columns to resolve against).
+        assert!(plan_sql(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT sym").is_err());
+        // Division by zero surfaces as an evaluation error.
+        assert!(plan_sql(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT 1 / 0").is_err());
+        // NULL literal clears / means no default.
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT NULL");
+        assert_eq!(p.final_schema[2].default, None);
+    }
+
+    #[test]
+    fn guards_for_add_timestamp_and_reorder() {
+        let e = engine_with(&[
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)",
+            "CREATE TABLE tless (a LONG, b SYMBOL)",
+        ]);
+        // First TIMESTAMP on a ts-less table would silently become
+        // designated: DependentColumn (design §4.7).
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE tless ADD COLUMN ts2 TIMESTAMP"),
+            Error::DependentColumn(_)
+        ));
+        // ...but a second TIMESTAMP on a table that has a designated
+        // column is fine.
+        let p = alter_plan(&e, "ALTER TABLE t ADD COLUMN ts2 TIMESTAMP");
+        assert_eq!(p.final_schema[3].ty, ColumnType::Timestamp);
+        // REORDER: length, unknown, duplicate, designated moves.
+        for sql in [
+            "ALTER TABLE t REORDER COLUMNS (ts, sym)",
+            "ALTER TABLE t REORDER COLUMNS (ts, sym, nope)",
+            "ALTER TABLE t REORDER COLUMNS (ts, sym, sym)",
+            "ALTER TABLE t REORDER COLUMNS (sym, ts, n)",
+        ] {
+            assert!(
+                matches!(plan_err(&e, sql), Error::InvalidName(_)),
+                "expected InvalidName for {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_designated_and_unknown_rejected() {
+        let e = std_engine();
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t DROP COLUMN ts"),
+            Error::DependentColumn(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t DROP COLUMN nope"),
+            Error::UnknownColumn(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t SET SORTED n"),
+            Error::Unsupported(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t SET GROUPED n"),
+            Error::InvalidName(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t SET CLUSTERED n"),
+            Error::InvalidName(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t DROP CLUSTERED n"),
+            Error::Unsupported(_)
+        ));
+        // Implicit retype not in the §4.4 matrix: TypeError.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t ALTER COLUMN sym SET DATA TYPE LONG"),
+            Error::TypeError(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SYMBOL"),
+            Error::TypeError(_)
+        ));
+        // USING result type not pushable: TypeError.
+        assert!(matches!(
+            plan_err(
+                &e,
+                "ALTER TABLE t ALTER COLUMN n SET DATA TYPE TIMESTAMP USING sym"
+            ),
+            Error::TypeError(_)
+        ));
+    }
+
+    #[test]
+    fn execute_alter_unsupported_until_b5() {
+        let e = std_engine();
+        for sql in [
+            "ALTER TABLE t ADD COLUMN px DOUBLE",
+            "ALTER TABLE t COPY COLUMN n TO sym",
+            "ALTER TABLE t REPAIR PARTITIONS",
+            "ALTER TABLE t RENAME TO t2",
+        ] {
+            match e.execute(sql) {
+                Err(Error::Unsupported(msg)) => {
+                    assert!(msg.contains("B5"), "{sql}: {msg}");
+                }
+                other => panic!("expected Unsupported(B5) for {sql:?}, got {other:?}"),
+            }
+        }
+        // Nothing was applied: the same ALTER still plans with the
+        // same next id, and the table still answers queries.
+        let p = alter_plan(&e, "ALTER TABLE t ADD COLUMN px DOUBLE");
+        assert_eq!(p.ops, vec![AlterOp::AddColumn { id: 4 }]);
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert still works");
     }
 }

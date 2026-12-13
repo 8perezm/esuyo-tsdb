@@ -248,6 +248,26 @@ fn ref_sample(
         if buckets.is_empty() {
             continue;
         }
+        // LINEAR anchors (engine semantics, see README): per
+        // aggregate column, observed numeric non-NULL values; a
+        // NULL aggregate is skipped as an interpolation endpoint.
+        let anchors: Vec<Vec<(i64, Value)>> = (0..5)
+            .map(|j| {
+                buckets
+                    .iter()
+                    .filter_map(|&b| {
+                        let a = agg(&groups[&(b, sym.clone())]);
+                        let v = a.get(j)?.clone();
+                        let numeric = match &v {
+                            Value::Long(_) => true,
+                            Value::Float(f) => !f.is_nan(),
+                            _ => false,
+                        };
+                        numeric.then_some((b, v))
+                    })
+                    .collect()
+            })
+            .collect();
         let mut prev_agg: Option<Vec<Value>> = None;
         let mut prev_bucket = 0i64;
         for &b in &buckets {
@@ -256,7 +276,7 @@ fn ref_sample(
                     let steps = (b - prev_bucket) / interval_ns;
                     for s in 1..steps {
                         let fb = prev_bucket + s * interval_ns;
-                        let next_agg = agg(&groups[&(b, sym.clone())]);
+                        let _next_agg = agg(&groups[&(b, sym.clone())]);
                         let fill_agg: Vec<Value> = match fill {
                             Fill::Null => vec![
                                 Value::Null,
@@ -275,7 +295,7 @@ fn ref_sample(
                                 ]
                             }
                             Fill::Prev => prev.clone(),
-                            Fill::Linear => linear_interp(prev, &next_agg, s, steps),
+                            Fill::Linear => linear_interp_anchors(&anchors, prev, fb, interval_ns),
                             Fill::None => unreachable!(),
                         };
                         let mut row = vec![Value::Timestamp(fb), Value::Text(sym.clone())];
@@ -321,7 +341,12 @@ fn ref_sample(
     out
 }
 
-fn linear_interp(prev: &[Value], next: &[Value], step: i64, total: i64) -> Vec<Value> {
+fn linear_interp_anchors(
+    anchors: &[Vec<(i64, Value)>],
+    prev: &[Value],
+    bucket: i64,
+    interval_ns: i64,
+) -> Vec<Value> {
     let num = |v: &Value| -> Option<f64> {
         match v {
             Value::Float(f) => Some(*f),
@@ -330,18 +355,33 @@ fn linear_interp(prev: &[Value], next: &[Value], step: i64, total: i64) -> Vec<V
         }
     };
     prev.iter()
-        .zip(next.iter())
-        .map(|(p, n)| match (p, n) {
-            (Value::Long(a), Value::Long(b)) => {
-                // Longs: round-half-away interpolation through i128.
-                let adj =
-                    div_round_i128(((*b as i128) - (*a as i128)) * step as i128, total as i128);
-                Value::Long((*a as i128 + adj) as i64)
+        .enumerate()
+        .map(|(j, p)| {
+            let col = &anchors[j];
+            let pa = col.iter().rev().find(|(b, _)| *b < bucket);
+            let na = col.iter().find(|(b, _)| *b > bucket);
+            match (pa, na) {
+                (Some((pb, pv)), Some((nb, nv))) => {
+                    let step = ((bucket - pb) / interval_ns) as i128;
+                    let total = ((nb - pb) / interval_ns) as i128;
+                    match (pv, nv) {
+                        (Value::Long(a), Value::Long(b)) => {
+                            // Longs: round-half-away interpolation through i128.
+                            let adj = div_round_i128(((*b as i128) - (*a as i128)) * step, total);
+                            Value::Long((*a as i128 + adj) as i64)
+                        }
+                        _ => match (num(pv), num(nv)) {
+                            (Some(pf), Some(nf)) => {
+                                Value::Float(pf + (nf - pf) * step as f64 / total as f64)
+                            }
+                            _ => pv.clone(),
+                        },
+                    }
+                }
+                (Some((_, pv)), None) => pv.clone(),
+                (None, Some((_, nv))) => nv.clone(),
+                (None, None) => p.clone(),
             }
-            _ => match (num(p), num(n)) {
-                (Some(pf), Some(nf)) => Value::Float(pf + (nf - pf) * step as f64 / total as f64),
-                _ => p.clone(),
-            },
         })
         .collect()
 }
