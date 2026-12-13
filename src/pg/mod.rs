@@ -1192,6 +1192,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::OutcomeUnknown(_) => "40001",
         EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
+        // Schema-change / atomic-COPY mappings (design §6).
+        EngineError::DuplicateColumn(_) => "42701",
+        EngineError::DependentColumn(_) => "2BP01",
+        EngineError::PartitionClosed(_) => "55000",
+        EngineError::SchemaMismatch(_) => "55000",
+        EngineError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "53100",
         _ => "XX000",
     };
     err_info(code, e.to_string())
@@ -4419,6 +4425,51 @@ mod tests {
         assert_eq!(classify("ROLLBACK TO s"), SessionCmd::Other);
         assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+    }
+
+    #[test]
+    fn engine_error_sqlstate_mapping() {
+        // Design §6 additions (task B2).
+        let code_of = |e: &EngineError| map_engine_error(e).code.clone();
+        assert_eq!(
+            code_of(&EngineError::DuplicateColumn("qty".to_string())),
+            "42701"
+        );
+        assert_eq!(
+            code_of(&EngineError::DependentColumn(
+                "cannot drop designated timestamp column".to_string()
+            )),
+            "2BP01"
+        );
+        assert_eq!(
+            code_of(&EngineError::PartitionClosed(
+                crate::types::Date::parse("2026.12.11").expect("date")
+            )),
+            "55000"
+        );
+        assert_eq!(
+            code_of(&EngineError::SchemaMismatch("extra column".to_string())),
+            "55000"
+        );
+        assert_eq!(
+            code_of(&EngineError::Io(std::io::Error::from(
+                std::io::ErrorKind::StorageFull
+            ))),
+            "53100",
+            "ENOSPC surfaces as 53100 disk_full"
+        );
+        // Pre-existing neighbours stay put.
+        assert_eq!(
+            code_of(&EngineError::SchemaChanged("stale".to_string())),
+            "40001"
+        );
+        assert_eq!(code_of(&EngineError::LogGap("gap".to_string())), "55000");
+        assert_eq!(
+            code_of(&EngineError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound
+            ))),
+            "XX000"
+        );
     }
 
     #[test]

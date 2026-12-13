@@ -7,7 +7,10 @@
 //! indexes, so replicas intern in their own order-independent way.
 
 use crate::error::{Error, Result};
-use crate::types::{validate_name, validate_schema, ColumnData, ColumnDef, ColumnType, Date};
+use crate::types::{
+    normalize_column_ids, validate_name, validate_schema, ColumnData, ColumnDef, ColumnDefault,
+    ColumnType, Date,
+};
 
 pub const KIND_NOOP: u8 = 1;
 pub const KIND_TERM_START: u8 = 2;
@@ -37,6 +40,12 @@ pub const KIND_TX_BEGIN: u8 = 10;
 pub const KIND_TX_CHUNK: u8 = 11;
 pub const KIND_TX_COMMIT: u8 = 12;
 pub const KIND_TX_ABORT: u8 = 13;
+/// Schema-change records (design §5.1, task B2): one ALTER statement
+/// is one `ALTER_TABLE` record carrying the final v2 schema plus the
+/// replayable `AlterOp` list; apply lands in task B4.
+pub const KIND_ALTER_TABLE: u8 = 14;
+pub const KIND_RENAME_TABLE: u8 = 15;
+pub const KIND_REPAIR_PARTITIONS: u8 = 16;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
 /// bound). Raft AppendEntries batches are bounded (≤32 entries /
@@ -128,6 +137,34 @@ pub struct TxPartitionCommit {
     pub row_count: u64,
 }
 
+/// One replayable schema-change operation inside an `ALTER_TABLE`
+/// record (design §5.1). Rename-column / reorder / set-default carry
+/// no data transform and therefore no op: they are derived from the
+/// record's `final_schema` by column id at apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterOp {
+    /// New column `id` appears in `final_schema`; fill existing rows
+    /// from that column's default (or the type NULL sentinel).
+    AddColumn { id: u32 },
+    /// Column `id` disappears from `final_schema`.
+    DropColumn { id: u32 },
+    /// Materialise `src_id`'s values into `dst_id` (COPY COLUMN).
+    CopyColumn { dst_id: u32, src_id: u32 },
+    /// Retype column `id`; `using_sql` is the USING expression text,
+    /// `None` meaning the implicit cast rules of design §4.4.
+    RetypeColumn { id: u32, using_sql: Option<String> },
+    /// `Some(col_id)` sets the CLUSTER BY column, `None` clears it.
+    SetClustered { col_id: Option<u32> },
+    /// Mark column `id` as the sorted column (`SET SORTED`).
+    SetSortedCol { id: u32 },
+    /// Clear the sorted marker on column `id` (`DROP SORTED`).
+    ClearSortedCol { id: u32 },
+    /// Mark column `id` grouped (`SET GROUPED`).
+    SetGrouped { id: u32 },
+    /// Clear the grouped marker on column `id` (`DROP GROUPED`).
+    ClearGrouped { id: u32 },
+}
+
 const TAG_BOOL: u8 = 0;
 const TAG_LONG: u8 = 1;
 const TAG_FLOAT: u8 = 2;
@@ -209,6 +246,38 @@ pub enum RecordKind {
     TxAbort {
         txid: u64,
     },
+    /// One ALTER TABLE statement (design §5.1): `txid` is the alter
+    /// id, `expected_version` the schema version the leader planned
+    /// against, `final_schema` the complete v2 schema after all
+    /// actions, `final_cluster_by` the CLUSTER BY column name after
+    /// the statement, and `ops` the replayable data transforms.
+    /// Apply lands in task B4; until then apply returns
+    /// `Unsupported` so the record can never be silently ignored.
+    AlterTable {
+        txid: u64,
+        table: String,
+        expected_version: u64,
+        final_schema: Vec<ColumnDef>,
+        final_cluster_by: Option<String>,
+        ops: Vec<AlterOp>,
+    },
+    /// Rename a table (design §5.1/§4.8). `table_id` is the stable
+    /// advisory identity from the `.schema` header; `old_name` is
+    /// the name current at this record's log position.
+    RenameTable {
+        txid: u64,
+        table_id: u64,
+        old_name: String,
+        new_name: String,
+    },
+    /// Fill missing column files in `table`'s partitions from the
+    /// current schema defaults (design §4.5). `schema_version` is
+    /// the version the leader planned the repair against.
+    RepairPartitions {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +311,9 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::TxChunk { .. } => KIND_TX_CHUNK,
         RecordKind::TxCommit { .. } => KIND_TX_COMMIT,
         RecordKind::TxAbort { .. } => KIND_TX_ABORT,
+        RecordKind::AlterTable { .. } => KIND_ALTER_TABLE,
+        RecordKind::RenameTable { .. } => KIND_RENAME_TABLE,
+        RecordKind::RepairPartitions { .. } => KIND_REPAIR_PARTITIONS,
     }
 }
 
@@ -409,6 +481,258 @@ fn parse_date(r: &mut Reader, what: &str) -> Result<Date> {
     Date::parse(&date_s).map_err(|_| corrupt(format!("bad date in {what}: {date_s:?}")))
 }
 
+// ---------------------------------------------------------------------------
+// Schema v2 payload codec (design §5.1)
+// ---------------------------------------------------------------------------
+//
+// Per column: `[name][type u8][id u32][default-tag u8][typed value…]`.
+// Default tags (the design fixes the layout but not the byte values):
+//   0 = no default
+//   1 = Bool      [u8 0/1]
+//   2 = Long      [i64 LE]
+//   3 = Float     [u64 LE bits]
+//   4 = Symbol    [string]
+//   5 = Timestamp [i64 LE ns]
+// A default whose value type disagrees with the column type is
+// corruption at both encode and decode.
+
+const DEFAULT_TAG_NONE: u8 = 0;
+const DEFAULT_TAG_BOOL: u8 = 1;
+const DEFAULT_TAG_LONG: u8 = 2;
+const DEFAULT_TAG_FLOAT: u8 = 3;
+const DEFAULT_TAG_SYMBOL: u8 = 4;
+const DEFAULT_TAG_TIMESTAMP: u8 = 5;
+
+fn encode_schema_v2(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
+    w_u32(out, schema.len() as u32);
+    for c in schema {
+        w_str(out, &c.name);
+        w_u8(out, type_tag(c.ty));
+        w_u32(out, c.id);
+        match &c.default {
+            None => w_u8(out, DEFAULT_TAG_NONE),
+            Some(value) => {
+                let mismatched = || {
+                    corrupt(format!(
+                        "default for column {:?} does not match column type {:?}",
+                        c.name, c.ty
+                    ))
+                };
+                match (value, c.ty) {
+                    (ColumnDefault::Bool(b), ColumnType::Bool) => {
+                        w_u8(out, DEFAULT_TAG_BOOL);
+                        w_u8(out, u8::from(*b));
+                    }
+                    (ColumnDefault::Long(n), ColumnType::Long) => {
+                        w_u8(out, DEFAULT_TAG_LONG);
+                        w_i64(out, *n);
+                    }
+                    (ColumnDefault::Float(f), ColumnType::Float) => {
+                        w_u8(out, DEFAULT_TAG_FLOAT);
+                        w_u64(out, f.to_bits());
+                    }
+                    (ColumnDefault::Symbol(s), ColumnType::Symbol) => {
+                        w_u8(out, DEFAULT_TAG_SYMBOL);
+                        w_str(out, s);
+                    }
+                    (ColumnDefault::Timestamp(ns), ColumnType::Timestamp) => {
+                        w_u8(out, DEFAULT_TAG_TIMESTAMP);
+                        w_i64(out, *ns);
+                    }
+                    _ => return Err(mismatched()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_schema_v2(r: &mut Reader) -> Result<Vec<ColumnDef>> {
+    let n = r.u32()? as usize;
+    if n == 0 || n > 4096 {
+        return Err(corrupt(format!("schema v2 column count {n} out of range")));
+    }
+    // Each column needs at least 10 bytes (len + type + id + tag).
+    if n.checked_mul(10).is_none_or(|need| need > r.remaining()) {
+        return Err(corrupt(format!(
+            "schema v2 column count {n} exceeds remaining payload {} bytes",
+            r.remaining()
+        )));
+    }
+    let mut schema = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = r.string()?;
+        let ty = tag_type(r.u8()?)?;
+        let id = r.u32()?;
+        let tag = r.u8()?;
+        let tag_ty = match tag {
+            DEFAULT_TAG_NONE => None,
+            DEFAULT_TAG_BOOL => Some(ColumnType::Bool),
+            DEFAULT_TAG_LONG => Some(ColumnType::Long),
+            DEFAULT_TAG_FLOAT => Some(ColumnType::Float),
+            DEFAULT_TAG_SYMBOL => Some(ColumnType::Symbol),
+            DEFAULT_TAG_TIMESTAMP => Some(ColumnType::Timestamp),
+            other => return Err(corrupt(format!("unknown column default tag {other}"))),
+        };
+        if let Some(want) = tag_ty {
+            if want != ty {
+                return Err(corrupt(format!(
+                    "default tag {tag} for column {name:?} has type {want:?}, column is {ty:?}"
+                )));
+            }
+        }
+        let default = match tag {
+            DEFAULT_TAG_NONE => None,
+            DEFAULT_TAG_BOOL => {
+                let b = r.u8()?;
+                if b > 1 {
+                    return Err(corrupt(format!("bad bool default byte {b}")));
+                }
+                Some(ColumnDefault::Bool(b == 1))
+            }
+            DEFAULT_TAG_LONG => Some(ColumnDefault::Long(r.i64()?)),
+            DEFAULT_TAG_FLOAT => Some(ColumnDefault::Float(f64::from_bits(r.u64()?))),
+            DEFAULT_TAG_SYMBOL => Some(ColumnDefault::Symbol(r.string()?)),
+            DEFAULT_TAG_TIMESTAMP => Some(ColumnDefault::Timestamp(r.i64()?)),
+            _ => unreachable!("tag checked above"),
+        };
+        let mut def =
+            ColumnDef::new(name, ty).map_err(|e| corrupt(format!("bad column def: {e}")))?;
+        def.id = id;
+        def.default = default;
+        schema.push(def);
+    }
+    validate_schema(&schema).map_err(|e| corrupt(format!("invalid schema: {e}")))?;
+    Ok(schema)
+}
+
+/// The trailing `[flag u8][name]` CLUSTER BY encoding shared by the
+/// v1/v2 CREATE layouts and the ALTER_TABLE payload.
+fn encode_cluster_flag(out: &mut Vec<u8>, cluster_by: &Option<String>) {
+    match cluster_by {
+        None => w_u8(out, 0),
+        Some(col) => {
+            w_u8(out, 1);
+            w_str(out, col);
+        }
+    }
+}
+
+fn check_cluster_column(schema: &[ColumnDef], col: &str) -> Result<String> {
+    match schema.iter().find(|c| c.name == col) {
+        Some(def) if def.ty == ColumnType::Symbol => Ok(col.to_string()),
+        _ => Err(corrupt(format!(
+            "CLUSTER BY column {col:?} is not a symbol column in schema"
+        ))),
+    }
+}
+
+fn decode_cluster_flag(r: &mut Reader, schema: &[ColumnDef]) -> Result<Option<String>> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let col = r.string()?;
+            Ok(Some(check_cluster_column(schema, &col)?))
+        }
+        other => Err(corrupt(format!("bad cluster flag {other}"))),
+    }
+}
+
+/// AlterOp tags (design §5.1 lists the ops; byte values are ours):
+/// 0 AddColumn, 1 DropColumn, 2 CopyColumn, 3 RetypeColumn,
+/// 4 SetClustered, 5 SetSortedCol, 6 ClearSortedCol, 7 SetGrouped,
+/// 8 ClearGrouped. Id-carrying ops are followed by one `u32` id
+/// (CopyColumn: dst then src; RetypeColumn: id then
+/// `[flag u8][using_sql]`; SetClustered: `[flag u8][col_id u32?]`).
+fn encode_alter_op(out: &mut Vec<u8>, op: &AlterOp) {
+    match op {
+        AlterOp::AddColumn { id } => {
+            w_u8(out, 0);
+            w_u32(out, *id);
+        }
+        AlterOp::DropColumn { id } => {
+            w_u8(out, 1);
+            w_u32(out, *id);
+        }
+        AlterOp::CopyColumn { dst_id, src_id } => {
+            w_u8(out, 2);
+            w_u32(out, *dst_id);
+            w_u32(out, *src_id);
+        }
+        AlterOp::RetypeColumn { id, using_sql } => {
+            w_u8(out, 3);
+            w_u32(out, *id);
+            match using_sql {
+                None => w_u8(out, 0),
+                Some(sql) => {
+                    w_u8(out, 1);
+                    w_str(out, sql);
+                }
+            }
+        }
+        AlterOp::SetClustered { col_id } => {
+            w_u8(out, 4);
+            match col_id {
+                None => w_u8(out, 0),
+                Some(id) => {
+                    w_u8(out, 1);
+                    w_u32(out, *id);
+                }
+            }
+        }
+        AlterOp::SetSortedCol { id } => {
+            w_u8(out, 5);
+            w_u32(out, *id);
+        }
+        AlterOp::ClearSortedCol { id } => {
+            w_u8(out, 6);
+            w_u32(out, *id);
+        }
+        AlterOp::SetGrouped { id } => {
+            w_u8(out, 7);
+            w_u32(out, *id);
+        }
+        AlterOp::ClearGrouped { id } => {
+            w_u8(out, 8);
+            w_u32(out, *id);
+        }
+    }
+}
+
+fn decode_alter_op(r: &mut Reader) -> Result<AlterOp> {
+    Ok(match r.u8()? {
+        0 => AlterOp::AddColumn { id: r.u32()? },
+        1 => AlterOp::DropColumn { id: r.u32()? },
+        2 => {
+            let dst_id = r.u32()?;
+            let src_id = r.u32()?;
+            AlterOp::CopyColumn { dst_id, src_id }
+        }
+        3 => {
+            let id = r.u32()?;
+            let using_sql = match r.u8()? {
+                0 => None,
+                1 => Some(r.string()?),
+                other => return Err(corrupt(format!("bad RetypeColumn using flag {other}"))),
+            };
+            AlterOp::RetypeColumn { id, using_sql }
+        }
+        4 => {
+            let col_id = match r.u8()? {
+                0 => None,
+                1 => Some(r.u32()?),
+                other => return Err(corrupt(format!("bad SetClustered flag {other}"))),
+            };
+            AlterOp::SetClustered { col_id }
+        }
+        5 => AlterOp::SetSortedCol { id: r.u32()? },
+        6 => AlterOp::ClearSortedCol { id: r.u32()? },
+        7 => AlterOp::SetGrouped { id: r.u32()? },
+        8 => AlterOp::ClearGrouped { id: r.u32()? },
+        other => return Err(corrupt(format!("unknown AlterOp tag {other}"))),
+    })
+}
+
 pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match kind {
@@ -432,19 +756,13 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                     }
                 }
             }
+            // Schema v2 (design §5.1): ids and defaults ride the
+            // payload, announced by a marker so older logs (which
+            // start with the name's length) still replay.
+            w_u32(&mut out, CREATE_V2_MARKER);
             w_str(&mut out, name);
-            w_u32(&mut out, schema.len() as u32);
-            for c in schema {
-                w_str(&mut out, &c.name);
-                w_u8(&mut out, type_tag(c.ty));
-            }
-            match cluster_by {
-                None => w_u8(&mut out, 0),
-                Some(col) => {
-                    w_u8(&mut out, 1);
-                    w_str(&mut out, col);
-                }
-            }
+            encode_schema_v2(&mut out, schema)?;
+            encode_cluster_flag(&mut out, cluster_by);
         }
         RecordKind::DropTable { name } => {
             check_name(name)?;
@@ -556,6 +874,56 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
         }
         RecordKind::TxAbort { txid } => {
             w_u64(&mut out, *txid);
+        }
+        RecordKind::AlterTable {
+            txid,
+            table,
+            expected_version,
+            final_schema,
+            final_cluster_by,
+            ops,
+        } => {
+            check_name(table)?;
+            validate_schema(final_schema)
+                .map_err(|e| corrupt(format!("invalid schema in AlterTable: {e}")))?;
+            if let Some(col) = final_cluster_by {
+                check_cluster_column(final_schema, col)?;
+            }
+            if ops.len() > 100_000 {
+                return Err(corrupt("AlterTable op count out of range"));
+            }
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *expected_version);
+            encode_schema_v2(&mut out, final_schema)?;
+            encode_cluster_flag(&mut out, final_cluster_by);
+            w_u32(&mut out, ops.len() as u32);
+            for op in ops {
+                encode_alter_op(&mut out, op);
+            }
+        }
+        RecordKind::RenameTable {
+            txid,
+            table_id,
+            old_name,
+            new_name,
+        } => {
+            check_name(old_name)?;
+            check_name(new_name)?;
+            w_u64(&mut out, *txid);
+            w_u64(&mut out, *table_id);
+            w_str(&mut out, old_name);
+            w_str(&mut out, new_name);
+        }
+        RecordKind::RepairPartitions {
+            txid,
+            table,
+            schema_version,
+        } => {
+            check_name(table)?;
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *schema_version);
         }
     }
     // TX chunk payload cap (see TX_CHUNK_MAX_PAYLOAD): enforced at
@@ -692,6 +1060,67 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
     Ok(columns)
 }
 
+/// The pre-v2 CREATE_TABLE layout (design §5.1 backward-compatible
+/// decode): `[name][count][name,type…][cluster flag?]` with no ids
+/// or defaults. On success the schema's ids are assigned
+/// positionally, exactly as a v1 `.schema` file parses. The reader
+/// must be exhausted on return — callers use that exact-consumption
+/// property to decide whether this layout applies at all.
+fn decode_create_table_v1(r: &mut Reader) -> Result<RecordKind> {
+    let name = r.string()?;
+    check_name(&name)?;
+    let n = r.u32()? as usize;
+    if n == 0 || n > 4096 {
+        return Err(corrupt(format!(
+            "CreateTable column count {n} out of range"
+        )));
+    }
+    let mut schema = Vec::with_capacity(n);
+    for _ in 0..n {
+        let cname = r.string()?;
+        let ty = tag_type(r.u8()?)?;
+        let def = ColumnDef::new(cname, ty).map_err(|e| corrupt(format!("bad column def: {e}")))?;
+        schema.push(def);
+    }
+    validate_schema(&schema).map_err(|e| corrupt(format!("invalid schema: {e}")))?;
+    // Phase 7a trailing [flag][name]; absent on pre-7a logs.
+    let cluster_by = if r.remaining() > 0 {
+        decode_cluster_flag(r, &schema)?
+    } else {
+        None
+    };
+    r.finish()?;
+    normalize_column_ids(&mut schema);
+    Ok(RecordKind::CreateTable {
+        name,
+        schema,
+        cluster_by,
+    })
+}
+
+/// First word of a v2 CREATE_TABLE payload. A v1 payload starts with
+/// the length of the table name, which can never be this value.
+const CREATE_V2_MARKER: u32 = u32::MAX;
+
+/// The v2 CREATE_TABLE layout (design §5.1): `[marker][name]
+/// [schema v2][cluster flag]`, always written by current encoders, so
+/// the cluster flag is required here.
+fn decode_create_table_v2(r: &mut Reader) -> Result<RecordKind> {
+    if r.u32()? != CREATE_V2_MARKER {
+        return Err(corrupt("bad CreateTable v2 marker".to_string()));
+    }
+    let name = r.string()?;
+    check_name(&name)?;
+    let schema = decode_schema_v2(r)?;
+    let cluster_by = decode_cluster_flag(r, &schema)?;
+    r.finish()?;
+    Ok(RecordKind::CreateTable {
+        name,
+        schema,
+        cluster_by,
+    })
+}
+
 pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
     // WAL frame format version 2 sets bit 7 of the kind byte (see
     // `crate::repl::log`); version-1 frames leave it clear. Both decode.
@@ -700,48 +1129,13 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
     let kind = match kind_byte {
         KIND_NOOP => RecordKind::Noop,
         KIND_TERM_START => RecordKind::TermStart { term: r.u64()? },
+        // Backward-compatible decode (design §5.1): the marker says
+        // which layout this is. Current encoders always write v2.
         KIND_CREATE_TABLE => {
-            let name = r.string()?;
-            check_name(&name)?;
-            let n = r.u32()? as usize;
-            if n == 0 || n > 4096 {
-                return Err(corrupt(format!(
-                    "CreateTable column count {n} out of range"
-                )));
-            }
-            let mut schema = Vec::with_capacity(n);
-            for _ in 0..n {
-                let cname = r.string()?;
-                let ty = tag_type(r.u8()?)?;
-                let def = ColumnDef::new(cname, ty)
-                    .map_err(|e| corrupt(format!("bad column def: {e}")))?;
-                schema.push(def);
-            }
-            validate_schema(&schema).map_err(|e| corrupt(format!("invalid schema: {e}")))?;
-            // Phase 7a trailing [flag][name]; absent on pre-7a logs.
-            let cluster_by = if r.remaining() > 0 {
-                match r.u8()? {
-                    0 => None,
-                    1 => {
-                        let col = r.string()?;
-                        match schema.iter().find(|c| c.name == col) {
-                            Some(def) if def.ty == ColumnType::Symbol => Some(col),
-                            _ => {
-                                return Err(corrupt(format!(
-                                    "CLUSTER BY column {col:?} is not a symbol column in schema"
-                                )))
-                            }
-                        }
-                    }
-                    other => return Err(corrupt(format!("bad cluster flag {other}"))),
-                }
+            if payload.starts_with(&CREATE_V2_MARKER.to_le_bytes()) {
+                decode_create_table_v2(&mut r)?
             } else {
-                None
-            };
-            RecordKind::CreateTable {
-                name,
-                schema,
-                cluster_by,
+                decode_create_table_v1(&mut r)?
             }
         }
         KIND_DROP_TABLE => {
@@ -913,6 +1307,67 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
         KIND_TX_ABORT => {
             let txid = r.u64()?;
             RecordKind::TxAbort { txid }
+        }
+        KIND_ALTER_TABLE => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let expected_version = r.u64()?;
+            let final_schema = decode_schema_v2(&mut r)?;
+            let final_cluster_by = decode_cluster_flag(&mut r, &final_schema)?;
+            let op_count = r.u32()? as usize;
+            if op_count > 100_000 {
+                return Err(corrupt(format!(
+                    "AlterTable op count {op_count} out of range"
+                )));
+            }
+            // Each op needs at least 2 bytes (tag + flag/id byte).
+            if op_count
+                .checked_mul(2)
+                .is_none_or(|need| need > r.remaining())
+            {
+                return Err(corrupt(format!(
+                    "AlterTable op count {op_count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut ops = Vec::with_capacity(op_count);
+            for _ in 0..op_count {
+                ops.push(decode_alter_op(&mut r)?);
+            }
+            RecordKind::AlterTable {
+                txid,
+                table,
+                expected_version,
+                final_schema,
+                final_cluster_by,
+                ops,
+            }
+        }
+        KIND_RENAME_TABLE => {
+            let txid = r.u64()?;
+            let table_id = r.u64()?;
+            let old_name = r.string()?;
+            check_name(&old_name)?;
+            let new_name = r.string()?;
+            check_name(&new_name)?;
+            RecordKind::RenameTable {
+                txid,
+                table_id,
+                old_name,
+                new_name,
+            }
+        }
+        KIND_REPAIR_PARTITIONS => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let schema_version = r.u64()?;
+            RecordKind::RepairPartitions {
+                txid,
+                table,
+                schema_version,
+            }
         }
         other => return Err(corrupt(format!("unknown record kind {other}"))),
     };
@@ -1110,6 +1565,262 @@ mod tests {
             checked_rows_u32(u32::MAX as usize + 1).is_err(),
             "one past the u32 row count must error"
         );
+    }
+
+    fn v2col(name: &str, ty: ColumnType, id: u32, default: Option<ColumnDefault>) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            id,
+            default,
+        }
+    }
+
+    #[test]
+    fn create_table_v2_roundtrip_all_default_kinds() {
+        let schema = vec![
+            v2col("b", ColumnType::Bool, 10, Some(ColumnDefault::Bool(true))),
+            v2col("n", ColumnType::Long, 11, Some(ColumnDefault::Long(-42))),
+            v2col("x", ColumnType::Float, 12, Some(ColumnDefault::Float(1.5))),
+            v2col(
+                "inf",
+                ColumnType::Float,
+                13,
+                Some(ColumnDefault::Float(f64::INFINITY)),
+            ),
+            v2col(
+                "sym",
+                ColumnType::Symbol,
+                14,
+                Some(ColumnDefault::Symbol("AAPL".to_string())),
+            ),
+            v2col(
+                "ts",
+                ColumnType::Timestamp,
+                15,
+                Some(ColumnDefault::Timestamp(1_700_000_000_000_000_000)),
+            ),
+            v2col("plain", ColumnType::Long, 16, None),
+        ];
+        let kind = RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema,
+            cluster_by: Some("sym".to_string()),
+        };
+        assert_eq!(kind_byte_of(&kind), KIND_CREATE_TABLE);
+        let payload = encode_payload(&kind).expect("encode v2 create");
+        let back = decode_payload(KIND_CREATE_TABLE, &payload).expect("decode v2 create");
+        assert_eq!(format!("{back:?}"), format!("{kind:?}"));
+    }
+
+    #[test]
+    fn create_table_v1_payload_still_decodes_positionally() {
+        // Hand-roll the exact pre-v2 layout: [name][count][name,type…]
+        // plus the Phase 7a trailing cluster flag.
+        let mut p = Vec::new();
+        w_str(&mut p, "trades");
+        w_u32(&mut p, 3);
+        w_str(&mut p, "ts");
+        p.push(type_tag(ColumnType::Timestamp));
+        w_str(&mut p, "sym");
+        p.push(type_tag(ColumnType::Symbol));
+        w_str(&mut p, "px");
+        p.push(type_tag(ColumnType::Float));
+        p.push(1);
+        w_str(&mut p, "sym");
+        match decode_payload(KIND_CREATE_TABLE, &p).expect("v1 decode") {
+            RecordKind::CreateTable {
+                name,
+                schema,
+                cluster_by,
+            } => {
+                assert_eq!(name, "trades");
+                assert_eq!(cluster_by.as_deref(), Some("sym"));
+                let ids: Vec<u32> = schema.iter().map(|c| c.id).collect();
+                assert_eq!(ids, [1, 2, 3], "v1 ids are positional");
+                assert!(schema.iter().all(|c| c.default.is_none()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Pre-7a variant: no trailing cluster flag at all.
+        let mut p = Vec::new();
+        w_str(&mut p, "t");
+        w_u32(&mut p, 1);
+        w_str(&mut p, "n");
+        p.push(type_tag(ColumnType::Long));
+        match decode_payload(KIND_CREATE_TABLE, &p).expect("v1 no-flag decode") {
+            RecordKind::CreateTable {
+                schema, cluster_by, ..
+            } => {
+                assert_eq!(cluster_by, None);
+                assert_eq!(schema[0].id, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_table_v2_decode_rejects_bad_defaults() {
+        // Symbol default tag on a LONG column.
+        let mut p = Vec::new();
+        w_str(&mut p, "t");
+        w_u32(&mut p, 1);
+        w_str(&mut p, "n");
+        p.push(type_tag(ColumnType::Long));
+        w_u32(&mut p, 1);
+        p.push(DEFAULT_TAG_SYMBOL);
+        w_str(&mut p, "X");
+        p.push(0); // cluster flag
+        assert!(decode_payload(KIND_CREATE_TABLE, &p).is_err());
+
+        // Unknown default tag.
+        let mut p = Vec::new();
+        w_str(&mut p, "t");
+        w_u32(&mut p, 1);
+        w_str(&mut p, "n");
+        p.push(type_tag(ColumnType::Long));
+        w_u32(&mut p, 1);
+        p.push(99);
+        p.push(0);
+        assert!(decode_payload(KIND_CREATE_TABLE, &p).is_err());
+
+        // Bool default byte > 1.
+        let mut p = Vec::new();
+        w_str(&mut p, "t");
+        w_u32(&mut p, 1);
+        w_str(&mut p, "b");
+        p.push(type_tag(ColumnType::Bool));
+        w_u32(&mut p, 1);
+        p.push(DEFAULT_TAG_BOOL);
+        p.push(7);
+        p.push(0);
+        assert!(decode_payload(KIND_CREATE_TABLE, &p).is_err());
+    }
+
+    #[test]
+    fn alter_rename_repair_roundtrip() {
+        let final_schema = vec![
+            v2col("ts", ColumnType::Timestamp, 1, None),
+            v2col(
+                "sym",
+                ColumnType::Symbol,
+                3,
+                Some(ColumnDefault::Symbol("DFLT".to_string())),
+            ),
+            v2col(
+                "px2",
+                ColumnType::Float,
+                7,
+                Some(ColumnDefault::Float(-0.25)),
+            ),
+        ];
+        let cases: Vec<(u8, RecordKind)> = vec![
+            (
+                KIND_ALTER_TABLE,
+                RecordKind::AlterTable {
+                    txid: 99,
+                    table: "trades".to_string(),
+                    expected_version: 2,
+                    final_schema,
+                    final_cluster_by: Some("sym".to_string()),
+                    ops: vec![
+                        AlterOp::AddColumn { id: 7 },
+                        AlterOp::DropColumn { id: 2 },
+                        AlterOp::CopyColumn {
+                            dst_id: 7,
+                            src_id: 3,
+                        },
+                        AlterOp::RetypeColumn {
+                            id: 3,
+                            using_sql: Some("upper(sym)".to_string()),
+                        },
+                        AlterOp::RetypeColumn {
+                            id: 7,
+                            using_sql: None,
+                        },
+                        AlterOp::SetClustered { col_id: Some(3) },
+                        AlterOp::SetClustered { col_id: None },
+                        AlterOp::SetSortedCol { id: 1 },
+                        AlterOp::ClearSortedCol { id: 1 },
+                        AlterOp::SetGrouped { id: 3 },
+                        AlterOp::ClearGrouped { id: 3 },
+                    ],
+                },
+            ),
+            (
+                KIND_RENAME_TABLE,
+                RecordKind::RenameTable {
+                    txid: 100,
+                    table_id: 6289731393552879725,
+                    old_name: "trades".to_string(),
+                    new_name: "trades2".to_string(),
+                },
+            ),
+            (
+                KIND_REPAIR_PARTITIONS,
+                RecordKind::RepairPartitions {
+                    txid: 101,
+                    table: "trades".to_string(),
+                    schema_version: 3,
+                },
+            ),
+        ];
+        for (byte, kind) in cases {
+            assert_eq!(kind_byte_of(&kind), byte);
+            let payload = encode_payload(&kind).expect("encode");
+            let back = decode_payload(byte, &payload).expect("decode");
+            assert_eq!(format!("{back:?}"), format!("{kind:?}"), "kind {byte}");
+        }
+    }
+
+    #[test]
+    fn alter_encode_and_decode_reject_bad_payloads() {
+        // Encode: mismatched default type in final_schema.
+        let bad = RecordKind::AlterTable {
+            txid: 1,
+            table: "t".to_string(),
+            expected_version: 1,
+            final_schema: vec![v2col(
+                "n",
+                ColumnType::Long,
+                1,
+                Some(ColumnDefault::Symbol("x".to_string())),
+            )],
+            final_cluster_by: None,
+            ops: vec![],
+        };
+        assert!(encode_payload(&bad).is_err(), "mismatched default");
+
+        // Encode: CLUSTER BY naming a non-symbol column.
+        let bad = RecordKind::AlterTable {
+            txid: 1,
+            table: "t".to_string(),
+            expected_version: 1,
+            final_schema: vec![v2col("n", ColumnType::Long, 1, None)],
+            final_cluster_by: Some("n".to_string()),
+            ops: vec![],
+        };
+        assert!(encode_payload(&bad).is_err(), "non-symbol cluster column");
+
+        // Decode: unknown AlterOp tag.
+        let ok_kind = RecordKind::AlterTable {
+            txid: 1,
+            table: "t".to_string(),
+            expected_version: 1,
+            final_schema: vec![v2col("n", ColumnType::Long, 1, None)],
+            final_cluster_by: None,
+            ops: vec![AlterOp::AddColumn { id: 1 }],
+        };
+        let mut p = encode_payload(&ok_kind).expect("encode ok");
+        // Last op is [tag 0][id u32]; flip the tag to an unknown op.
+        let tag_at = p.len() - 5;
+        p[tag_at] = 99;
+        assert!(decode_payload(KIND_ALTER_TABLE, &p).is_err());
+
+        // Decode: truncated payload.
+        let good = encode_payload(&ok_kind).expect("encode ok");
+        assert!(decode_payload(KIND_ALTER_TABLE, &good[..good.len() / 2]).is_err());
     }
 
     #[test]

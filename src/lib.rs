@@ -89,8 +89,9 @@ pub use table::{
     set_column_write_fault, set_partition_truncate_fault, set_sync_recording, take_synced_files,
 };
 pub use types::{
-    format_schema, parse_schema_text, Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date,
-    Schema, FLOAT_NULL, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    format_schema, format_schema_with_header, parse_schema_file_text, parse_schema_text, Batch,
+    ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, ParsedSchema, Schema,
+    FLOAT_NULL, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 /// Current soft `RLIMIT_NOFILE` (unix), or a conservative fallback

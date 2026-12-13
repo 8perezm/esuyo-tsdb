@@ -186,6 +186,17 @@ pub enum Error {
     /// as SQLSTATE `40001` (serialization_failure).
     #[error("schema changed: {0}")]
     SchemaChanged(String),
+
+    /// A schema change was refused because another object depends
+    /// on the column being dropped or retyped: the designated
+    /// timestamp column, or the `CLUSTER BY` column while the
+    /// table is clustered (design §4.7). Also used when adding a
+    /// `TIMESTAMP` column to a table that has no timestamp column
+    /// (the new column would become designated). Surfaced over
+    /// PostgreSQL as SQLSTATE `2BP01`
+    /// (dependent_objects_still_exist).
+    #[error("dependent column: {0}")]
+    DependentColumn(String),
 }
 
 /// Convenience alias used throughout the crate.

@@ -27,7 +27,8 @@ use crate::partition::{
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
 use crate::types::{
-    read_schema_file, schema_file_is_empty, validate_name, validate_schema, ColumnDef,
+    read_schema_file, read_schema_file_full, schema_file_is_empty, validate_name, validate_schema,
+    ColumnDef,
 };
 
 /// Identity of a lock file (device + inode / volume + file id),
@@ -650,7 +651,7 @@ impl Database {
             // creation carries no schema; skip it and let a complete
             // partition (or WAL replay of `CreateTable`) supply one.
             if schema_path.exists() && !schema_file_is_empty(&schema_path) {
-                let schema = match read_schema_file(&schema_path) {
+                let parsed = match read_schema_file_full(&schema_path) {
                     Ok(s) => s,
                     Err(e) => {
                         if first_schema_error.is_none() {
@@ -662,10 +663,14 @@ impl Database {
                 let mut table = Table::new(
                     self.root.clone(),
                     name.to_string(),
-                    schema,
+                    parsed.columns,
                     Arc::clone(&self.symbols),
                     Arc::clone(&self.read_only),
                 );
+                // Adopt the on-disk header identity when present
+                // (v2); a v1 file leaves the name-derived id and
+                // version 1 in place.
+                table.set_schema_header(parsed.table_id.unwrap_or(0), parsed.version);
                 // Restore a persisted CLUSTER BY config, if present.
                 if let Ok(col) = fs::read_to_string(self.cluster_config_path(name)) {
                     let col = col.trim().to_string();

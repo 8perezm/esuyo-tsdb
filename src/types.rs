@@ -224,83 +224,404 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// One column of a table schema: a name and a type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A column default value (design §4.1, schema v2). `DEFAULT NULL`
+/// is encoded as `None` on the column: every column is nullable with
+/// a type NULL sentinel, so there is no observable difference. Bool
+/// columns have no NULL encoding (values are 0/1 only).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnDefault {
+    /// Boolean default.
+    Bool(bool),
+    /// Long default.
+    Long(i64),
+    /// Float default.
+    Float(f64),
+    /// Symbol default (the symbol string, not a dictionary index).
+    Symbol(String),
+    /// Timestamp default (nanoseconds since the Unix epoch).
+    Timestamp(i64),
+}
+
+impl ColumnDefault {
+    /// The column type this default belongs to.
+    pub fn ty(&self) -> ColumnType {
+        match self {
+            ColumnDefault::Bool(_) => ColumnType::Bool,
+            ColumnDefault::Long(_) => ColumnType::Long,
+            ColumnDefault::Float(_) => ColumnType::Float,
+            ColumnDefault::Symbol(_) => ColumnType::Symbol,
+            ColumnDefault::Timestamp(_) => ColumnType::Timestamp,
+        }
+    }
+}
+
+/// One column of a table schema: a name, a type, a stable per-table
+/// column id, and an optional default (design §4.1).
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     /// Column name; also the name of its file inside the partition directory.
     pub name: String,
     /// Column type.
     pub ty: ColumnType,
+    /// Stable per-table column id, assigned at CREATE (`1..=n` in
+    /// creation order), never reused within a table's lifetime.
+    /// `0` = unset (v1 files and freshly constructed definitions
+    /// before normalization assigns positional ids).
+    pub id: u32,
+    /// Column default for future INSERT/COPY omissions and ADD COLUMN
+    /// fill. `None` = no default (omissions fill the type's NULL
+    /// sentinel, as before schema v2).
+    pub default: Option<ColumnDefault>,
 }
 
 impl ColumnDef {
-    /// Construct a column definition, validating the name.
+    /// Construct a column definition, validating the name. The id is
+    /// unset (`0`) and there is no default; schema entry points
+    /// (table creation, `.schema` parsing, WAL decode) normalize ids
+    /// positionally.
     pub fn new(name: impl Into<String>, ty: ColumnType) -> Result<Self> {
         let name = name.into();
         validate_name(&name)?;
-        Ok(ColumnDef { name, ty })
+        Ok(ColumnDef {
+            name,
+            ty,
+            id: 0,
+            default: None,
+        })
+    }
+
+    /// Construct a column definition with a stable id and no default,
+    /// validating the name.
+    pub fn with_id(name: impl Into<String>, ty: ColumnType, id: u32) -> Result<Self> {
+        let mut def = ColumnDef::new(name, ty)?;
+        def.id = id;
+        Ok(def)
+    }
+}
+
+/// Assign stable ids to columns whose id is unset (`0`): the first
+/// unused id at or after one past the largest set id, in schema
+/// order. An all-unset schema therefore gets `1..=n` positionally —
+/// the id assignment a v1 directory implicitly had. Idempotent for
+/// fully assigned schemas. (Duplicate *set* ids are left for
+/// [`validate_schema`] to reject.)
+pub(crate) fn normalize_column_ids(schema: &mut [ColumnDef]) {
+    let mut used: HashSet<u32> = schema.iter().map(|c| c.id).filter(|&id| id != 0).collect();
+    let mut next = used.iter().max().copied().unwrap_or(0) + 1;
+    for col in schema.iter_mut() {
+        if col.id == 0 {
+            while used.contains(&next) {
+                next += 1;
+            }
+            col.id = next;
+            used.insert(next);
+            next += 1;
+        }
+    }
+}
+
+/// Stable per-table id for a table name (design §4.1): FNV-1a over
+/// the lowercased name, so CREATE on every node (leader WAL replay,
+/// discovery, legacy-directory upgrade) derives the same id without
+/// a registry file. Advisory identity only — records carrying a
+/// table id also carry the name current at their log position.
+/// Never returns `0` (that means "unset").
+pub(crate) fn stable_table_id(name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.to_ascii_lowercase().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
     }
 }
 
 /// A table schema: an ordered list of columns. Batch vectors must match it exactly.
 pub type Schema = Vec<ColumnDef>;
 
-/// Validate a schema: non-empty, valid names, no duplicates.
+/// Validate a schema: non-empty, valid names, no duplicate names,
+/// no duplicate non-zero ids, and defaults typed for their column.
 pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
     if schema.is_empty() {
         return Err(Error::EmptySchema);
     }
     let mut seen = HashSet::with_capacity(schema.len());
+    let mut seen_ids: HashSet<u32> = HashSet::new();
     for column in schema {
         validate_name(&column.name)?;
         if !seen.insert(column.name.clone()) {
             return Err(Error::DuplicateColumn(column.name.clone()));
         }
+        if column.id != 0 && !seen_ids.insert(column.id) {
+            return Err(Error::InvalidSchemaFile(format!(
+                "duplicate column id {} for column {:?}",
+                column.id, column.name
+            )));
+        }
+        if let Some(default) = &column.default {
+            if default.ty() != column.ty {
+                return Err(Error::InvalidSchemaFile(format!(
+                    "default for column {:?} has type {}, expected {}",
+                    column.name,
+                    default.ty().as_str(),
+                    column.ty.as_str()
+                )));
+            }
+            if let ColumnDefault::Symbol(s) = default {
+                if s.contains('\n') || s.contains('\r') {
+                    return Err(Error::InvalidSchemaFile(format!(
+                        "symbol default for column {:?} contains a newline",
+                        column.name
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// Render a schema in `.schema` file format: one `name:type` per line.
-pub fn format_schema(schema: &[ColumnDef]) -> String {
-    let mut out = String::new();
-    for column in schema {
-        out.push_str(&column.name);
-        out.push(':');
-        out.push_str(column.ty.as_str());
-        out.push('\n');
+/// Percent-encode a symbol default for `.schema` v2: every byte
+/// outside `[A-Za-z0-9._-]` becomes `%XX` (uppercase hex).
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
     out
 }
 
-/// Parse `.schema` file contents (`name:type` per line).
-pub fn parse_schema_text(text: &str) -> Result<Vec<ColumnDef>> {
-    let mut columns = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+fn percent_decode(text: &str) -> Result<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text
+                .get(i + 1..i + 3)
+                .ok_or_else(|| Error::InvalidSchemaFile("truncated % escape".into()))?;
+            let v = u8::from_str_radix(hex, 16)
+                .map_err(|_| Error::InvalidSchemaFile(format!("bad % escape %{hex}")))?;
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        let (name, ty) = line.split_once(':').ok_or_else(|| {
-            Error::InvalidSchemaFile(format!(
-                "line {}: expected `name:type`, got {line:?}",
-                index + 1
-            ))
-        })?;
-        columns.push(ColumnDef::new(name.trim(), ColumnType::parse(ty.trim())?)?);
     }
-    validate_schema(&columns)?;
-    Ok(columns)
+    String::from_utf8(out).map_err(|e| Error::InvalidSchemaFile(format!("invalid utf8: {e}")))
 }
 
-/// Read and parse the `.schema` file at `path`.
-pub(crate) fn read_schema_file(path: &Path) -> Result<Vec<ColumnDef>> {
+/// Encode a column default in the `.schema` v2 `<enc>` grammar:
+/// `b0|b1 | l<i64> | f<f64 decimal> | t<ns i64> | s<percent-encoded>`.
+fn encode_default(default: &ColumnDefault) -> String {
+    match default {
+        ColumnDefault::Bool(b) => (if *b { "b1" } else { "b0" }).to_string(),
+        ColumnDefault::Long(n) => format!("l{n}"),
+        ColumnDefault::Float(f) => {
+            if f.is_nan() {
+                "fnan".to_string()
+            } else if f.is_infinite() {
+                if *f > 0.0 {
+                    "finf".to_string()
+                } else {
+                    "f-inf".to_string()
+                }
+            } else {
+                format!("f{f}")
+            }
+        }
+        ColumnDefault::Timestamp(ns) => format!("t{ns}"),
+        ColumnDefault::Symbol(s) => format!("s{}", percent_encode(s)),
+    }
+}
+
+fn decode_default(enc: &str) -> Result<ColumnDefault> {
+    let bad = || Error::InvalidSchemaFile(format!("bad default encoding {enc:?}"));
+    let (tag, rest) = enc.split_at(1.min(enc.len()));
+    // split_at above with len 0 is fine ("" -> tag ""), handled here.
+    match (tag, rest) {
+        ("b", "0") => Ok(ColumnDefault::Bool(false)),
+        ("b", "1") => Ok(ColumnDefault::Bool(true)),
+        ("l", digits) => digits
+            .parse::<i64>()
+            .map(ColumnDefault::Long)
+            .map_err(|_| bad()),
+        ("f", digits) => match digits {
+            "nan" => Ok(ColumnDefault::Float(f64::NAN)),
+            "inf" => Ok(ColumnDefault::Float(f64::INFINITY)),
+            "-inf" => Ok(ColumnDefault::Float(f64::NEG_INFINITY)),
+            _ => digits
+                .parse::<f64>()
+                .map(ColumnDefault::Float)
+                .map_err(|_| bad()),
+        },
+        ("t", digits) => digits
+            .parse::<i64>()
+            .map(ColumnDefault::Timestamp)
+            .map_err(|_| bad()),
+        ("s", encoded) => Ok(ColumnDefault::Symbol(percent_decode(encoded)?)),
+        _ => Err(bad()),
+    }
+}
+
+/// Render one column in v1 (`name:type`) or v2
+/// (`name:type#<id>[:default=<enc>]`) form.
+fn format_column(column: &ColumnDef, v2: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&column.name);
+    out.push(':');
+    out.push_str(column.ty.as_str());
+    if v2 {
+        if column.id != 0 {
+            out.push_str(&format!("#{}", column.id));
+        }
+        if let Some(default) = &column.default {
+            out.push_str(":default=");
+            out.push_str(&encode_default(default));
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// Render a schema in `.schema` file format: one column per line.
+/// Columns with unset ids and no defaults keep the exact v1 text;
+/// any schema carrying ids or defaults is rendered in v2 form
+/// (without header lines — see [`format_schema_with_header`]).
+pub fn format_schema(schema: &[ColumnDef]) -> String {
+    let v2 = schema.iter().any(|c| c.id != 0 || c.default.is_some());
+    let mut out = String::new();
+    for column in schema {
+        out.push_str(&format_column(column, v2));
+    }
+    out
+}
+
+/// Render a schema with `#table`/`#version` header lines followed by
+/// v2 column lines (design §4.1). `table_id == 0` omits the `#table`
+/// line (unset identity); the `#version` line is always written.
+pub fn format_schema_with_header(schema: &[ColumnDef], table_id: u64, version: u64) -> String {
+    let mut out = String::new();
+    if table_id != 0 {
+        out.push_str(&format!("#table {table_id}\n"));
+    }
+    out.push_str(&format!("#version {version}\n"));
+    for column in schema {
+        out.push_str(&format_column(column, true));
+    }
+    out
+}
+
+/// A `.schema` file's full contents: its columns plus the header
+/// identity (`#table` unset and version 1 for a v1 file).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSchema {
+    /// Column definitions, ids normalized (v1 positional assignment
+    /// when the file carries none).
+    pub columns: Vec<ColumnDef>,
+    /// Stable table id from the `#table` header, if present.
+    pub table_id: Option<u64>,
+    /// Schema version from the `#version` header (1 when absent).
+    pub version: u64,
+}
+
+/// Parse `.schema` file contents: v1 lines (`name:type`), v2 lines
+/// (`name:type#<id>[:default=<enc>]`), `#table`/`#version` headers,
+/// and comments (other `#` lines), freely mixed. Columns without an
+/// explicit id get positional ids (the v1 assignment).
+pub fn parse_schema_file_text(text: &str) -> Result<ParsedSchema> {
+    let mut columns: Vec<ColumnDef> = Vec::new();
+    let mut table_id: Option<u64> = None;
+    let mut version: u64 = 1;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lineno = index + 1;
+        if let Some(header) = line.strip_prefix('#') {
+            let header = header.trim();
+            if let Some(rest) = header.strip_prefix("table ") {
+                table_id = Some(rest.trim().parse::<u64>().map_err(|_| {
+                    Error::InvalidSchemaFile(format!("line {lineno}: bad #table header {line:?}"))
+                })?);
+            } else if let Some(rest) = header.strip_prefix("version ") {
+                version = rest.trim().parse::<u64>().map_err(|_| {
+                    Error::InvalidSchemaFile(format!("line {lineno}: bad #version header {line:?}"))
+                })?;
+            }
+            // Any other `#...` line is a comment.
+            continue;
+        }
+        let (name, rest) = line.split_once(':').ok_or_else(|| {
+            Error::InvalidSchemaFile(format!("line {lineno}: expected `name:type`, got {line:?}"))
+        })?;
+        // `rest` is `type[#<id>][:default=<enc>]`.
+        let (ty_id, default_enc) = match rest.split_once(':') {
+            Some((ty_id, after)) => {
+                let enc = after.strip_prefix("default=").ok_or_else(|| {
+                    Error::InvalidSchemaFile(format!(
+                        "line {lineno}: expected `:default=<enc>`, got {line:?}"
+                    ))
+                })?;
+                (ty_id, Some(enc))
+            }
+            None => (rest, None),
+        };
+        let (ty_text, id_text) = match ty_id.split_once('#') {
+            Some((t, i)) => (t, Some(i)),
+            None => (ty_id, None),
+        };
+        let ty = ColumnType::parse(ty_text.trim())?;
+        let mut def = ColumnDef::new(name.trim(), ty)?;
+        if let Some(id_text) = id_text {
+            def.id = id_text.trim().parse::<u32>().map_err(|_| {
+                Error::InvalidSchemaFile(format!("line {lineno}: bad column id {id_text:?}"))
+            })?;
+        }
+        if let Some(enc) = default_enc {
+            def.default = Some(decode_default(enc.trim())?);
+        }
+        columns.push(def);
+    }
+    normalize_column_ids(&mut columns);
+    validate_schema(&columns)?;
+    Ok(ParsedSchema {
+        columns,
+        table_id,
+        version,
+    })
+}
+
+/// Parse `.schema` file contents (`name:type` per line), accepting
+/// the v2 forms and headers of [`parse_schema_file_text`] and
+/// returning only the columns.
+pub fn parse_schema_text(text: &str) -> Result<Vec<ColumnDef>> {
+    Ok(parse_schema_file_text(text)?.columns)
+}
+
+/// Read and parse the `.schema` file at `path`, including headers.
+pub(crate) fn read_schema_file_full(path: &Path) -> Result<ParsedSchema> {
     let text = fs::read_to_string(path)
         .map_err(|e| Error::InvalidSchemaFile(format!("{}: {e}", path.display())))?;
-    parse_schema_text(&text).map_err(|e| match e {
+    parse_schema_file_text(&text).map_err(|e| match e {
         Error::InvalidSchemaFile(message) => {
             Error::InvalidSchemaFile(format!("{}: {message}", path.display()))
         }
         other => other,
     })
+}
+
+/// Read and parse the `.schema` file at `path`.
+pub(crate) fn read_schema_file(path: &Path) -> Result<Vec<ColumnDef>> {
+    Ok(read_schema_file_full(path)?.columns)
 }
 
 /// Whether the `.schema` file at `path` exists but is empty — the torn
@@ -314,10 +635,7 @@ pub(crate) fn schema_file_is_empty(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
-/// Write `schema` to the `.schema` file at `path` atomically (written
-/// to a temp file, fsynced, then renamed over), so a crash mid-write
-/// cannot leave a torn/empty schema file behind.
-pub(crate) fn write_schema_file(path: &Path, schema: &[ColumnDef]) -> Result<()> {
+fn write_schema_text(path: &Path, text: &str) -> Result<()> {
     let mut tmp_os = path.as_os_str().to_owned();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
@@ -327,7 +645,7 @@ pub(crate) fn write_schema_file(path: &Path, schema: &[ColumnDef]) -> Result<()>
             .write(true)
             .truncate(true)
             .open(&tmp)?;
-        f.write_all(format_schema(schema).as_bytes())?;
+        f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
@@ -340,6 +658,31 @@ pub(crate) fn write_schema_file(path: &Path, schema: &[ColumnDef]) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Write `schema` to the `.schema` file at `path` atomically (written
+/// to a temp file, fsynced, then renamed over), so a crash mid-write
+/// cannot leave a torn/empty schema file behind. The text is
+/// [`format_schema`] form (v1 for id-less schemas, v2 column lines
+/// otherwise, no headers).
+// Retained for the partition unit tests (which seed v1-shaped
+// schema files); production writers use the header form below.
+#[allow(dead_code)]
+pub(crate) fn write_schema_file(path: &Path, schema: &[ColumnDef]) -> Result<()> {
+    write_schema_text(path, &format_schema(schema))
+}
+
+/// Write `schema` to the `.schema` file at `path` atomically, in v2
+/// form with `#table`/`#version` headers (design §4.1). This is the
+/// writer the table handle uses on fresh partitions, so a v1
+/// directory is upgraded to v2 on its next schema write.
+pub(crate) fn write_schema_file_with_header(
+    path: &Path,
+    schema: &[ColumnDef],
+    table_id: u64,
+    version: u64,
+) -> Result<()> {
+    write_schema_text(path, &format_schema_with_header(schema, table_id, version))
 }
 
 /// A column-wise batch of typed vectors, supplied to [`crate::Table::append`].
@@ -559,9 +902,13 @@ mod tests {
             format_schema(&schema),
             "ts:timestamp\nsym:symbol\npx:float\n"
         );
+        // Parsing a v1 file assigns positional ids 1..=n, so the
+        // parsed schema differs from the unset-id original only there.
+        let mut expected = schema.clone();
+        normalize_column_ids(&mut expected);
         assert_eq!(
             parse_schema_text(&format_schema(&schema)).expect("parse"),
-            schema
+            expected
         );
         assert!(parse_schema_text("no-colon-here\n").is_err());
         assert!(parse_schema_text("").is_err(), "empty schema file");
@@ -570,5 +917,141 @@ mod tests {
             "duplicate column"
         );
         assert!(validate_schema(&[]).is_err());
+    }
+
+    fn col_with(name: &str, ty: ColumnType, id: u32, default: Option<ColumnDefault>) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            id,
+            default,
+        }
+    }
+
+    #[test]
+    fn schema_v2_all_default_kinds_round_trip() {
+        let schema = vec![
+            col_with("b", ColumnType::Bool, 10, Some(ColumnDefault::Bool(true))),
+            col_with("n", ColumnType::Long, 11, Some(ColumnDefault::Long(-42))),
+            col_with("x", ColumnType::Float, 12, Some(ColumnDefault::Float(1.5))),
+            col_with(
+                "inf",
+                ColumnType::Float,
+                13,
+                Some(ColumnDefault::Float(f64::INFINITY)),
+            ),
+            col_with(
+                "sym",
+                ColumnType::Symbol,
+                14,
+                Some(ColumnDefault::Symbol("AAPL".to_string())),
+            ),
+            col_with(
+                "ts",
+                ColumnType::Timestamp,
+                15,
+                Some(ColumnDefault::Timestamp(1_700_000_000_000_000_000)),
+            ),
+            col_with("plain", ColumnType::Long, 16, None),
+        ];
+        let text = format_schema_with_header(&schema, 6289731393552879725, 3);
+        assert!(
+            text.starts_with("#table 6289731393552879725\n#version 3\n"),
+            "{text:?}"
+        );
+        assert!(text.contains("b:bool#10:default=b1\n"), "{text:?}");
+        assert!(text.contains("n:long#11:default=l-42\n"), "{text:?}");
+        assert!(text.contains("x:float#12:default=f1.5\n"), "{text:?}");
+        assert!(text.contains("inf:float#13:default=finf\n"), "{text:?}");
+        assert!(text.contains("sym:symbol#14:default=sAAPL\n"), "{text:?}");
+        assert!(
+            text.contains("ts:timestamp#15:default=t1700000000000000000\n"),
+            "{text:?}"
+        );
+        assert!(text.contains("plain:long#16\n"), "{text:?}");
+        let parsed = parse_schema_file_text(&text).expect("parse v2");
+        assert_eq!(parsed.columns, schema);
+        assert_eq!(parsed.table_id, Some(6289731393552879725));
+        assert_eq!(parsed.version, 3);
+        // Bare v2 column lines (no headers) parse the same columns.
+        let bare = format_schema(&schema);
+        assert_eq!(parse_schema_text(&bare).expect("parse bare v2"), schema);
+    }
+
+    #[test]
+    fn schema_v2_percent_encoded_symbol_default() {
+        // Every byte outside [A-Za-z0-9._-] is %XX-encoded, so the
+        // delimiters `:`, `%`, `#`, `=` and spaces survive round-trip.
+        let special = "a:b%c#d=e f\\g";
+        let schema = vec![col_with(
+            "sym",
+            ColumnType::Symbol,
+            1,
+            Some(ColumnDefault::Symbol(special.to_string())),
+        )];
+        let text = format_schema(&schema);
+        assert_eq!(text, "sym:symbol#1:default=sa%3Ab%25c%23d%3De%20f%5Cg\n");
+        let parsed = parse_schema_text(&text).expect("parse encoded");
+        assert_eq!(parsed, schema);
+    }
+
+    #[test]
+    fn schema_v1_positional_ids_and_headers() {
+        let parsed =
+            parse_schema_file_text("ts:timestamp\nsym:symbol\npx:float\n").expect("v1 parse");
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.table_id, None);
+        let ids: Vec<u32> = parsed.columns.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(parsed.columns.iter().all(|c| c.default.is_none()));
+
+        let parsed = parse_schema_file_text(
+            "#table 42\n#version 7\n# a comment\nts:timestamp#5\npx:float\n",
+        )
+        .expect("header parse");
+        assert_eq!(parsed.table_id, Some(42));
+        assert_eq!(parsed.version, 7);
+        // Explicit id kept; unset column gets the next unused id.
+        assert_eq!(parsed.columns[0].id, 5);
+        assert_eq!(parsed.columns[1].id, 6);
+    }
+
+    #[test]
+    fn schema_v2_duplicate_id_rejected() {
+        assert!(
+            parse_schema_text("a:long#1\nb:float#1\n").is_err(),
+            "duplicate explicit id"
+        );
+        let schema = vec![
+            col_with("a", ColumnType::Long, 2, None),
+            col_with("b", ColumnType::Float, 2, None),
+        ];
+        assert!(validate_schema(&schema).is_err(), "validate duplicate id");
+    }
+
+    #[test]
+    fn schema_v2_mismatched_default_type_rejected() {
+        assert!(
+            parse_schema_text("n:long#1:default=sAAPL\n").is_err(),
+            "symbol default on long column"
+        );
+        assert!(parse_schema_text("b:bool#1:default=l3\n").is_err());
+        assert!(parse_schema_text("x:float#1:default=b1\n").is_err());
+        let schema = vec![col_with(
+            "n",
+            ColumnType::Long,
+            1,
+            Some(ColumnDefault::Symbol("AAPL".to_string())),
+        )];
+        assert!(validate_schema(&schema).is_err());
+    }
+
+    #[test]
+    fn schema_v2_bad_encodings_rejected() {
+        assert!(parse_schema_text("n:long#1:default=lxx\n").is_err());
+        assert!(parse_schema_text("s:symbol#1:default=s%zz\n").is_err());
+        assert!(parse_schema_text("s:symbol#1:default=s%2\n").is_err());
+        assert!(parse_schema_text("s:symbol#1:default=q1\n").is_err());
+        assert!(parse_schema_text("n:long#x\n").is_err(), "bad id");
     }
 }

@@ -2241,14 +2241,20 @@ mod tests {
             ColumnDef {
                 name: "ts".to_string(),
                 ty: ColumnType::Timestamp,
+                id: 0,
+                default: None,
             },
             ColumnDef {
                 name: "sym".to_string(),
                 ty: ColumnType::Symbol,
+                id: 0,
+                default: None,
             },
             ColumnDef {
                 name: "px".to_string(),
                 ty: ColumnType::Float,
+                id: 0,
+                default: None,
             },
         ]
     }

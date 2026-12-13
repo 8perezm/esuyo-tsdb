@@ -22,8 +22,8 @@ use crate::error::{Error, Result};
 use crate::partition::{recover_partition_dir, resolve_storage_dir, Partition, RecoveryReport};
 use crate::symbol::SymbolDictionary;
 use crate::types::{
-    read_schema_file, schema_file_is_empty, write_schema_file, ColumnData, ColumnDef, ColumnType,
-    Date, SYMBOL_NULL,
+    normalize_column_ids, read_schema_file, schema_file_is_empty, stable_table_id,
+    write_schema_file_with_header, ColumnData, ColumnDef, ColumnType, Date, SYMBOL_NULL,
 };
 
 /// Buffered append handles for one partition being written.
@@ -455,31 +455,70 @@ pub struct Table {
     schema: Vec<ColumnDef>,
     symbols: Arc<Mutex<SymbolDictionary>>,
     writers: Arc<Mutex<WritersState>>,
+    /// Partitions whose auto-seal is currently held off: an open
+    /// in-place tx tail, or a standalone statement that may roll
+    /// back by truncation. Sealing permutes physical rows, which
+    /// would scramble positional tails / statement rows; only the
+    /// `append`-triggered auto-seal consults this (explicit seals
+    /// defer via the tx registry / commit lock separately).
+    auto_seal_holds: Arc<Mutex<HashSet<Date>>>,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
     /// Shared with the owning [`crate::Database`]: true when the
     /// database was opened read-only (another process holds the
     /// writer lock). Every write path refuses before touching disk.
     read_only: Arc<AtomicBool>,
+    /// Stable table id (`.schema` `#table` header, design §4.1),
+    /// derived from the name unless a discovered header supplied one.
+    table_id: u64,
+    /// Schema version (`.schema` `#version` header; 1 until ALTER).
+    schema_version: u64,
 }
 
 impl Table {
     pub(crate) fn new(
         root: PathBuf,
         name: String,
-        schema: Vec<ColumnDef>,
+        mut schema: Vec<ColumnDef>,
         symbols: Arc<Mutex<SymbolDictionary>>,
         read_only: Arc<AtomicBool>,
     ) -> Self {
+        // Unset column ids are assigned positionally (§4.1) so an
+        // in-memory `ColumnDef::new` schema compares equal to the
+        // v1/v2 `.schema` text parsed back from disk.
+        normalize_column_ids(&mut schema);
+        let table_id = stable_table_id(&name);
         Table {
             root,
             name,
             schema,
             symbols,
             writers: Arc::new(Mutex::new(WritersState::new())),
+            auto_seal_holds: Arc::new(Mutex::new(HashSet::new())),
             cluster_by: None,
             read_only,
+            table_id,
+            schema_version: 1,
         }
+    }
+
+    /// Stable table id (design §4.1).
+    pub fn table_id(&self) -> u64 {
+        self.table_id
+    }
+
+    /// Schema version (design §4.1; 1 until ALTER lands).
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
+
+    /// Adopt the `#table`/`#version` header identity discovered in
+    /// a partition `.schema` file (discovery path only).
+    pub(crate) fn set_schema_header(&mut self, table_id: u64, version: u64) {
+        if table_id != 0 {
+            self.table_id = table_id;
+        }
+        self.schema_version = version;
     }
 
     /// Whether this table's database is read-only (see the field).
@@ -540,6 +579,18 @@ impl Table {
     /// if any. Unvalidated: callers check it names a symbol column.
     pub(crate) fn seal_column_for_date(&self, date: Date) -> Option<String> {
         self.seal_column_for(&self.partition_path(date))
+    }
+
+    /// Hold (or release) the `append`-triggered auto-seal of `date`
+    /// (see the `auto_seal_holds` field). Idempotent: holding an
+    /// already-held date or releasing an unheld one is a no-op.
+    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
+        let mut holds = crate::lock(&self.auto_seal_holds);
+        if held {
+            holds.insert(date);
+        } else {
+            holds.remove(&date);
+        }
     }
 
     /// Table name (its directory inside each date partition).
@@ -787,7 +838,12 @@ impl Table {
                 )));
             }
         } else {
-            write_schema_file(&schema_path, &self.schema)?;
+            write_schema_file_with_header(
+                &schema_path,
+                &self.schema,
+                self.table_id,
+                self.schema_version,
+            )?;
         }
         // Torn-append recovery: a crash mid-batch can leave column files
         // with different lengths. Truncate to the minimum common row
@@ -1141,15 +1197,19 @@ impl Table {
 
     /// Seal every unsealed, unclosed partition strictly older than
     /// `before` (best effort; see `append`).
-    fn maybe_auto_seal_older(&self, before: Date) {
+    pub(crate) fn maybe_auto_seal_older(&self, before: Date) {
         let Some(col) = self.cluster_by.clone() else {
             return;
         };
         let Ok(dates) = self.partitions() else {
             return;
         };
+        // Held partitions (open in-place tx tails, in-flight
+        // standalone statements) must not be permuted: abort /
+        // rollback truncation addresses rows positionally.
+        let holds = crate::lock(&self.auto_seal_holds).clone();
         for date in dates {
-            if date >= before {
+            if date >= before || holds.contains(&date) {
                 continue;
             }
             let root = self.partition_path(date);
@@ -1209,7 +1269,12 @@ impl Table {
         fs::create_dir_all(&root)?;
         let schema_file = root.join(".schema");
         if !schema_file.exists() || schema_file_is_empty(&schema_file) {
-            write_schema_file(&schema_file, &self.schema)?;
+            write_schema_file_with_header(
+                &schema_file,
+                &self.schema,
+                self.table_id,
+                self.schema_version,
+            )?;
         }
         let mut outcome = seal_partition_dir(&root, &self.schema, &col)?;
         outcome.date = Some(date);
@@ -1335,7 +1400,12 @@ impl Table {
         fs::create_dir_all(&path)?;
         let schema_file = path.join(".schema");
         if !schema_file.exists() || schema_file_is_empty(&schema_file) {
-            write_schema_file(&schema_file, &self.schema)?;
+            write_schema_file_with_header(
+                &schema_file,
+                &self.schema,
+                self.table_id,
+                self.schema_version,
+            )?;
         }
         // Phase 7a: closing a clustered table's partition seals it
         // clustered first (the seal writes `.attrs` itself, with the

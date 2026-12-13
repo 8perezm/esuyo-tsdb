@@ -1124,24 +1124,39 @@ pub(crate) fn format_timestamp_ns(ns: i64) -> String {
     )
 }
 
-/// `date_trunc(unit, ts)` for `second`/`minute`/`hour`/`day` (UTC).
+/// `date_trunc(unit, ts)` (UTC) with PostgreSQL semantics for
+/// `second`/`minute`/`hour`/`day`/`week`/`month`/`quarter`/`year`
+/// (plurals accepted, as in PG).  `week` truncates to Monday of the
+/// ISO week (PG `date_trunc('week', ...)`), `quarter` to the first
+/// day of the calendar quarter.
 pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
     let unit = unit.trim().to_ascii_lowercase();
-    if unit == "day" || unit == "days" {
-        return Ok(start_of_day_ns(ns));
-    }
-    let width = match unit.as_str() {
-        "second" | "seconds" => NS_PER_SECOND,
-        "minute" | "minutes" => 60 * NS_PER_SECOND,
-        "hour" | "hours" => 3600 * NS_PER_SECOND,
-        "day" | "days" => NS_PER_DAY,
-        other => {
-            return Err(Error::Unsupported(format!(
-                "date_trunc unit {other:?} (supported: second, minute, hour, day)"
-            )))
+    match unit.as_str() {
+        "second" | "seconds" => Ok(ns - ns.rem_euclid(NS_PER_SECOND)),
+        "minute" | "minutes" => Ok(ns - ns.rem_euclid(60 * NS_PER_SECOND)),
+        "hour" | "hours" => Ok(ns - ns.rem_euclid(3600 * NS_PER_SECOND)),
+        "day" | "days" => Ok(start_of_day_ns(ns)),
+        "week" | "weeks" => {
+            // ISO weeks start on Monday; epoch day 0 (1970-01-01) was
+            // a Thursday, i.e. 3 with Monday = 0.
+            let days = ns.div_euclid(NS_PER_DAY);
+            let dow = (days + 3).rem_euclid(7);
+            Ok(days.saturating_sub(dow).saturating_mul(NS_PER_DAY))
         }
-    };
-    Ok(ns - ns.rem_euclid(width))
+        "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
+            let (year, month, _) = civil_from_days(ns.div_euclid(NS_PER_DAY));
+            let (ty, tm) = match unit.as_str() {
+                "year" | "years" => (year, 1),
+                "quarter" | "quarters" => (year, (i64::from(month) - 1) / 3 * 3 + 1),
+                _ => (year, i64::from(month)),
+            };
+            Ok(days_from_civil(ty, tm, 1).saturating_mul(NS_PER_DAY))
+        }
+        other => Err(Error::Unsupported(format!(
+            "date_trunc unit {other:?} \
+             (supported: second, minute, hour, day, week, month, quarter, year)"
+        ))),
+    }
 }
 
 /// `extract(part FROM ts)` for year/month/day/hour/minute/second (UTC).
@@ -1281,7 +1296,69 @@ mod tests {
             format_timestamp_ns(date_trunc_ns("second", ns).expect("second")),
             "2026-12-11 10:20:30.000000"
         );
-        assert!(date_trunc_ns("week", ns).is_err());
+        // Calendar units (PostgreSQL semantics; 2026-12-11 is a
+        // Friday, so its ISO week starts Monday 2026-12-07).
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("week", ns).expect("week")),
+            "2026-12-07 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("month", ns).expect("month")),
+            "2026-12-01 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("quarter", ns).expect("quarter")),
+            "2026-10-01 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("year", ns).expect("year")),
+            "2026-01-01 00:00:00.000000"
+        );
+        // Leap day, month end, ISO-week Sunday, and pre-epoch cases
+        // (hand-computed):
+        // (input, unit, expected) — 2024-02-29 Thu (leap year),
+        // 2026-01-04 Sun (week starts 2025-12-29), 1969-12-31 Wed
+        // (pre-epoch), 1960-02-29 Mon (pre-epoch leap day),
+        // 1970-01-01 Thu (epoch; week starts 1969-12-29).
+        let cases: &[(&str, &str, &str)] = &[
+            ("2024-02-29 15:04:05", "week", "2024-02-26 00:00:00.000000"),
+            ("2024-02-29 15:04:05", "month", "2024-02-01 00:00:00.000000"),
+            (
+                "2024-02-29 15:04:05",
+                "quarter",
+                "2024-01-01 00:00:00.000000",
+            ),
+            ("2024-02-29 15:04:05", "year", "2024-01-01 00:00:00.000000"),
+            ("2026-01-04 23:59:59", "week", "2025-12-29 00:00:00.000000"),
+            ("2026-01-31 12:00:00", "week", "2026-01-26 00:00:00.000000"),
+            ("1969-12-31 23:59:59", "week", "1969-12-29 00:00:00.000000"),
+            ("1969-12-31 23:59:59", "month", "1969-12-01 00:00:00.000000"),
+            (
+                "1969-12-31 23:59:59",
+                "quarter",
+                "1969-10-01 00:00:00.000000",
+            ),
+            ("1969-12-31 23:59:59", "year", "1969-01-01 00:00:00.000000"),
+            ("1960-02-29 00:00:00", "week", "1960-02-29 00:00:00.000000"),
+            ("1960-02-29 00:00:00", "month", "1960-02-01 00:00:00.000000"),
+            ("1970-01-01 00:00:00", "week", "1969-12-29 00:00:00.000000"),
+            ("1970-01-01 00:00:00", "month", "1970-01-01 00:00:00.000000"),
+            ("2026-12-11 10:20:30", "weeks", "2026-12-07 00:00:00.000000"),
+            (
+                "2026-12-11 10:20:30",
+                "quarters",
+                "2026-10-01 00:00:00.000000",
+            ),
+        ];
+        for (input, unit, expected) in cases {
+            let v = parse_timestamp_ns(input).expect("ts");
+            assert_eq!(
+                format_timestamp_ns(date_trunc_ns(unit, v).expect("trunc")),
+                *expected,
+                "date_trunc({unit:?}, {input:?})"
+            );
+        }
+        assert!(date_trunc_ns("decade", ns).is_err());
         assert_eq!(extract_part_ns("year", ns).expect("year"), 2026);
         assert_eq!(extract_part_ns("month", ns).expect("month"), 12);
         assert_eq!(extract_part_ns("day", ns).expect("day"), 11);
