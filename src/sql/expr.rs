@@ -22,7 +22,8 @@ use crate::types::{ColumnSlice, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL};
 
 use super::catalog::SymSnapshot;
 use super::value::{
-    date_trunc_ns, extract_part_ns, float_to_i64_trunc, parse_timestamp_ns, SqlType, Value,
+    date_trunc_ns, extract_part_ns, float_to_i64_round, float_to_i64_trunc, parse_timestamp_ns,
+    SqlType, Value,
 };
 
 /// Unary operators in the typed expression tree.
@@ -838,7 +839,7 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         },
         SqlType::Long => match s {
             ScalarRef::Long(v) => Ok(Value::Long(v)),
-            ScalarRef::Float(f) => Ok(Value::Long(float_to_i64_trunc(f)?)),
+            ScalarRef::Float(f) => Ok(Value::Long(float_to_i64_round(f)?)),
             ScalarRef::Text(t) => {
                 let t = t.trim();
                 t.parse::<i64>()
@@ -987,7 +988,10 @@ pub fn apply_binary_scalar(
             } else {
                 a.checked_sub(b)
             };
+            // A result landing exactly on TIMESTAMP_NULL (i64::MIN)
+            // would read back as SQL NULL; reject it as out of range.
             return out
+                .filter(|v| *v != TIMESTAMP_NULL)
                 .map(Value::Timestamp)
                 .ok_or_else(|| overflow_err("timestamp arithmetic overflowed"));
         }
@@ -996,6 +1000,7 @@ pub fn apply_binary_scalar(
             let b = scalar_to_timestamp(r)?.unwrap_or(0);
             return a
                 .checked_add(b)
+                .filter(|v| *v != TIMESTAMP_NULL)
                 .map(Value::Timestamp)
                 .ok_or_else(|| overflow_err("timestamp arithmetic overflowed"));
         }
@@ -1434,7 +1439,9 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let ns_f = secs * 1_000_000_000.0;
-            if ns_f > i64::MAX as f64 || ns_f < i64::MIN as f64 {
+            // i64::MAX as f64 is 2^63 and i64::MIN as f64 is -2^63
+            // (the TIMESTAMP NULL sentinel), so both ends are exclusive.
+            if ns_f >= i64::MAX as f64 || ns_f <= i64::MIN as f64 {
                 return Err(Error::Overflow(format!(
                     "to_timestamp({secs}) is out of timestamp range"
                 )));
@@ -2216,7 +2223,7 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 .map(|v| -> Result<Option<i64>> {
                     Ok(match v {
                         Value::Long(x) => Some(x),
-                        Value::Float(f) => Some(float_to_i64_trunc(f)?),
+                        Value::Float(f) => Some(float_to_i64_round(f)?),
                         _ => None,
                     })
                 })
@@ -2911,15 +2918,20 @@ fn typed_arith(
                             } else {
                                 x.checked_sub(y)
                             };
-                            Some(v.ok_or_else(|| overflow_err("timestamp arithmetic overflowed"))?)
+                            let v =
+                                v.ok_or_else(|| overflow_err("timestamp arithmetic overflowed"))?;
+                            if v == TIMESTAMP_NULL {
+                                return Err(overflow_err("timestamp arithmetic overflowed"));
+                            }
+                            Some(v)
                         }
                         _ => None,
                     });
                 }
                 // Timestamp arithmetic yields a TimestampVec whose NULL
                 // sentinel semantics match storage (i64::MIN = NULL);
-                // values equal to the sentinel are only reachable via
-                // Const(LongVec MIN) inputs, mirroring the scalar path.
+                // a result landing on the sentinel is rejected above
+                // instead of silently reading back as NULL.
                 Ok(Vector::TimestampVec(out))
             })())
         }

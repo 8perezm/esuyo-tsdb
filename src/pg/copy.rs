@@ -60,6 +60,9 @@ pub(crate) struct CopySpec {
     pub quote: u8,
     pub escape: Option<u8>,
     pub header: bool,
+    /// `HEADER match`: the header line must exactly match the target
+    /// column names (in number and order), as in PostgreSQL.
+    pub header_match: bool,
 }
 
 #[derive(Debug)]
@@ -359,6 +362,7 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         quote: b'"',
         escape: None,
         header: false,
+        header_match: false,
     };
     let mut format_set = false;
 
@@ -423,6 +427,12 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
     if spec.format == CopyFormat::Binary && spec.header {
         return Err(spec_err("42601", "HEADER is not supported for binary COPY"));
     }
+    if spec.header_match && spec.direction != CopyDirection::In {
+        return Err(spec_err(
+            "0A000",
+            "HEADER MATCH is only supported for COPY FROM",
+        ));
+    }
     Ok(spec)
 }
 
@@ -457,6 +467,7 @@ fn parse_one_option(
         }
         "header" => {
             spec.header = true;
+            spec.header_match = false;
             // Optional boolean/match word; do not swallow the next option.
             let save = cur.pos;
             match cur.word() {
@@ -467,6 +478,7 @@ fn parse_one_option(
                     ) =>
                 {
                     spec.header = matches!(w.as_str(), "true" | "on" | "yes" | "1" | "match");
+                    spec.header_match = w.as_str() == "match";
                 }
                 _ => cur.pos = save,
             }
@@ -478,10 +490,13 @@ fn parse_one_option(
                 cur.pos += 1;
             }
             let v = option_single_char(cur, "DELIMITER")?;
-            if v.chars().count() != 1 {
+            // PostgreSQL requires a single *one-byte* character: a
+            // multibyte character (e.g. 'é') is rejected outright
+            // rather than being silently truncated to its first byte.
+            if v.len() != 1 {
                 return Err(spec_err(
                     "42601",
-                    format!("COPY DELIMITER must be a single character, got {v:?}"),
+                    format!("COPY DELIMITER must be a single byte, got {v:?}"),
                 ));
             }
             spec.delimiter = v;
@@ -812,6 +827,43 @@ impl CopyInState {
     }
 }
 
+/// Validate a `HEADER match` line against the target columns,
+/// mirroring PostgreSQL (`NextCopyFromRawFields`): the field count
+/// must equal the number of target columns and each field must be
+/// exactly that column's name, in order. `None` marks a field that
+/// matched the NULL string.
+fn check_header_fields(state: &CopyInState, fields: &[Option<String>]) -> Result<(), ErrorInfo> {
+    if fields.len() != state.target_defs.len() {
+        return Err(data_err(format!(
+            "wrong number of fields in header line: got {}, expected {}",
+            fields.len(),
+            state.target_defs.len()
+        )));
+    }
+    for (i, (field, def)) in fields.iter().zip(state.target_defs.iter()).enumerate() {
+        match field {
+            None => {
+                return Err(data_err(format!(
+                    "column name mismatch in header line field {}: got null value (\"{}\"), expected \"{}\"",
+                    i + 1,
+                    state.spec.null_str,
+                    def.name
+                )));
+            }
+            Some(name) if name != &def.name => {
+                return Err(data_err(format!(
+                    "column name mismatch in header line field {}: got {:?}, expected {:?}",
+                    i + 1,
+                    name,
+                    def.name
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<(), ErrorInfo> {
     if fields.len() != state.target_defs.len() {
         let msg = if fields.len() < state.target_defs.len() {
@@ -908,11 +960,41 @@ fn process_text_line<'a>(
     scratch: &mut Vec<RawScalar<'a>>,
 ) -> Result<(), ErrorInfo> {
     if line == b"\\." {
+        if *header_pending && state.spec.header_match {
+            // EOF where the header line should be: no header at all.
+            return check_header_fields(state, &[]);
+        }
         *finished = true;
         return Ok(());
     }
+    // Text-format values are C strings in PostgreSQL clients; an
+    // embedded NUL byte can never be stored faithfully, so reject it
+    // (PostgreSQL likewise refuses NUL bytes in text COPY data).
+    if line.contains(&0) {
+        return Err(data_err("invalid NUL byte in COPY data"));
+    }
     if *header_pending {
         *header_pending = false;
+        if state.spec.header_match {
+            let text = std::str::from_utf8(line).map_err(|_| utf8_err())?;
+            let delim = state.spec.delimiter.chars().next().unwrap_or('\t');
+            let null_str = state.spec.null_str.as_str();
+            let mut fields: Vec<Option<String>> = Vec::new();
+            for field in text.split(delim) {
+                if field == null_str {
+                    fields.push(None);
+                } else if field.contains('\\') {
+                    let unescaped = unescape_text_field(field);
+                    if unescaped.contains('\0') {
+                        return Err(data_err("invalid NUL byte in COPY data"));
+                    }
+                    fields.push(Some(unescaped));
+                } else {
+                    fields.push(Some(field.to_string()));
+                }
+            }
+            return check_header_fields(state, &fields);
+        }
         return Ok(());
     }
     let text = std::str::from_utf8(line).map_err(|_| utf8_err())?;
@@ -923,7 +1005,11 @@ fn process_text_line<'a>(
         if field == null_str {
             scratch.push(RawScalar::Null);
         } else if field.contains('\\') {
-            scratch.push(RawScalar::OwnedText(unescape_text_field(field)));
+            let unescaped = unescape_text_field(field);
+            if unescaped.contains('\0') {
+                return Err(data_err("invalid NUL byte in COPY data"));
+            }
+            scratch.push(RawScalar::OwnedText(unescaped));
         } else {
             scratch.push(RawScalar::Text(field));
         }
@@ -1005,8 +1091,16 @@ impl TextParser {
     }
 
     fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
-        if self.finished || self.pending.is_empty() {
+        if self.finished {
             return Ok(());
+        }
+        if self.pending.is_empty() {
+            // No header line was ever seen.
+            return if self.header_pending && state.spec.header_match {
+                check_header_fields(state, &[])
+            } else {
+                Ok(())
+            };
         }
         let mut line = std::mem::take(&mut self.pending);
         if line.last() == Some(&b'\r') {
@@ -1051,6 +1145,32 @@ impl CsvParser {
         self.end_field();
         if self.header_pending {
             self.header_pending = false;
+            if state.spec.header_match {
+                let null_bytes = state.spec.null_str.as_bytes();
+                let mut header: Vec<Option<String>> = Vec::with_capacity(self.row.len());
+                let mut result = Ok(());
+                for (bytes, quoted) in &self.row {
+                    if !quoted && bytes.as_slice() == null_bytes {
+                        header.push(None);
+                    } else if bytes.contains(&0) {
+                        result = Err(data_err("invalid NUL byte in COPY data"));
+                        break;
+                    } else {
+                        match std::str::from_utf8(bytes) {
+                            Ok(s) => header.push(Some(s.to_string())),
+                            Err(_) => {
+                                result = Err(utf8_err());
+                                break;
+                            }
+                        }
+                    }
+                }
+                if result.is_ok() {
+                    result = check_header_fields(state, &header);
+                }
+                self.clear_row_buffers();
+                return result;
+            }
             self.clear_row_buffers();
             return Ok(());
         }
@@ -1060,6 +1180,9 @@ impl CsvParser {
             if !quoted && bytes.as_slice() == null_bytes {
                 fields.push(RawScalar::Null);
             } else {
+                if bytes.contains(&0) {
+                    return Err(data_err("invalid NUL byte in COPY data"));
+                }
                 let s = std::str::from_utf8(bytes).map_err(|_| utf8_err())?;
                 fields.push(RawScalar::Text(s));
             }
@@ -1221,6 +1344,10 @@ impl CsvParser {
             || self.field_quoted
             || !self.row.is_empty()
             || self.state == CsvState::QuoteSeen;
+        if !has_pending && self.header_pending && state.spec.header_match {
+            // No header line was ever seen.
+            return check_header_fields(state, &[]);
+        }
         if has_pending {
             self.end_row(state)?;
         }
@@ -1241,7 +1368,14 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                     def.name
                 )));
             }
-            Ok(RawScalar::Bool(bytes[0] != 0))
+            match bytes[0] {
+                0 => Ok(RawScalar::Bool(false)),
+                1 => Ok(RawScalar::Bool(true)),
+                b => Err(data_err(format!(
+                    "invalid binary boolean for column {:?}: {b}",
+                    def.name
+                ))),
+            }
         }
         ColumnType::Long => {
             let v: i64 = match bytes.len() {
@@ -1288,10 +1422,14 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
             let ns = us
                 .checked_add(PG_EPOCH_US)
                 .and_then(|v| v.checked_mul(1_000))
+                .filter(|v| *v != i64::MIN)
                 .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?;
             Ok(RawScalar::Timestamp(ns))
         }
         ColumnType::Symbol => {
+            if bytes.contains(&0) {
+                return Err(data_err("invalid NUL byte in COPY binary data"));
+            }
             let s = std::str::from_utf8(bytes).map_err(|_| utf8_err())?;
             Ok(RawScalar::Text(s))
         }
@@ -1450,13 +1588,15 @@ impl BinaryParser {
     fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
         let _ = state;
         if !self.header_parsed {
-            if self.buffer.is_empty() {
-                // Completely empty binary stream: treat as zero rows
-                // only if nothing was ever sent; a truncated header is
-                // an error otherwise.
-                return Ok(());
-            }
-            return Err(data_err("truncated COPY binary header"));
+            // PostgreSQL reads the 11-byte signature unconditionally
+            // (`ReceiveCopyBinaryHeader`): an empty stream is a
+            // signature error, not a successful zero-row COPY. A
+            // partial signature/flags/length is likewise truncated.
+            return Err(data_err(if self.buffer.is_empty() {
+                "COPY file signature not recognized"
+            } else {
+                "truncated COPY binary header"
+            }));
         }
         if !self.finished && !self.buffer.is_empty() {
             return Err(data_err("truncated COPY binary row"));
@@ -1504,7 +1644,7 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
         ColumnType::Long => {
             let n = match value {
                 Value::Long(n) => *n,
-                Value::Float(f) => *f as i64,
+                Value::Float(f) => (*f).round_ties_even() as i64,
                 Value::Bool(b) => i64::from(*b),
                 _ => 0,
             };

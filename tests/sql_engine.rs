@@ -155,7 +155,8 @@ fn expressions_and_scalar_functions() {
             "SELECT CASE WHEN 1 > 2 THEN 'a' WHEN 2 > 1 THEN 'b' ELSE 'c' END",
             vec![vec![some("b")]],
         ),
-        ("SELECT CAST(1.9 AS LONG)", vec![vec![some("1")]]),
+        // PG float8->int8 cast rounds (ties to even); it does not truncate.
+        ("SELECT CAST(1.9 AS LONG)", vec![vec![some("2")]]),
         ("SELECT CAST('42' AS LONG)", vec![vec![some("42")]]),
         ("SELECT abs(-4)", vec![vec![some("4")]]),
         ("SELECT abs(-4.5)", vec![vec![some("4.5")]]),

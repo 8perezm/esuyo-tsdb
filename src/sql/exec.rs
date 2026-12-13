@@ -45,7 +45,7 @@ use super::plan::{
 };
 use super::ts_syntax::FillSpec;
 use super::value::{
-    date_of_timestamp_ns, day_start_ns, float_to_i64_trunc, format_float, format_timestamp_ns,
+    date_of_timestamp_ns, day_start_ns, float_to_i64_round, format_float, format_timestamp_ns,
     parse_timestamp_ns, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value,
 };
 
@@ -809,7 +809,7 @@ fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Resul
         (ColumnType::Long, ColumnData::Long(out)) => match v {
             RawScalar::Null => out.push(LONG_NULL),
             RawScalar::Long(n) => out.push(*n),
-            RawScalar::Float(f) => out.push(float_to_i64_trunc(*f)?),
+            RawScalar::Float(f) => out.push(float_to_i64_round(*f)?),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<i64>() {
@@ -1795,8 +1795,16 @@ impl<'a> FastCursor<'a> {
                 let lw = w.to_ascii_lowercase();
                 match lw.as_str() {
                     "null" => FastValue::Null,
-                    "true" | "t" | "yes" | "y" | "on" => FastValue::Bool(true),
-                    "false" | "f" | "no" | "n" | "off" => FastValue::Bool(false),
+                    // Only TRUE/FALSE are bare-word boolean literals,
+                    // matching the AST parser (and PostgreSQL, where
+                    // yes/on/y/t/... are column references). The
+                    // wider set remains valid as *text* boolean input
+                    // ('yes'::bool, 'yes' into a BOOLEAN column) via
+                    // `parse_bool_text`. Anything else falls through
+                    // to the typed-string check below and ultimately
+                    // to the AST path (returning None here).
+                    "true" => FastValue::Bool(true),
+                    "false" => FastValue::Bool(false),
                     _ => {
                         // Typed string literal: TYPE '...' (optional
                         // type params), represented as a cast of the
@@ -1990,7 +1998,7 @@ fn apply_fast_cast(raw: RawScalar<'_>, kind: &FastCast) -> Result<RawScalar<'sta
         },
         FastCast::Long => match &raw {
             RawScalar::Long(n) => Ok(RawScalar::Long(*n)),
-            RawScalar::Float(f) => Ok(RawScalar::Long(float_to_i64_trunc(*f)?)),
+            RawScalar::Float(f) => Ok(RawScalar::Long(float_to_i64_round(*f)?)),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = raw.as_str().unwrap_or_default().trim();
                 t.parse::<i64>()
@@ -2837,13 +2845,9 @@ fn conjunct_selection_exact(conjunct: &Expr, ti: usize, plan: &SelectPlan) -> bo
                     }
                 )
             };
-            if (*op == BinaryOp::Eq)
+            (*op == BinaryOp::Eq)
                 && ((is_sym(left) && expr_is_literal(right))
                     || (is_sym(right) && expr_is_literal(left)))
-            {
-                return true;
-            }
-            false
         }
         Expr::Between {
             expr,
@@ -11731,7 +11735,7 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Bool(v), Value::Bool(b)) => v.push(Some(b)),
                 (RelCol::Bool(v), _) => v.push(None),
                 (RelCol::Long(v), Value::Long(x)) => v.push(x),
-                (RelCol::Long(v), Value::Float(f)) => v.push(f as i64),
+                (RelCol::Long(v), Value::Float(f)) => v.push(f.round_ties_even() as i64),
                 (RelCol::Long(v), _) => v.push(LONG_NULL),
                 (RelCol::Float(v), Value::Float(f)) => v.push(f),
                 (RelCol::Float(v), Value::Long(x)) => v.push(x as f64),
@@ -14946,11 +14950,9 @@ fn try_asof_direct(
     // pass over assignments. The old per-partition rescan was
     // O(parts × left_rows) (365 right partitions at 1B scale).
     let mut positions_per_part: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
-    for a in &assignments {
-        if let Some((pidx, pos)) = a {
-            if let Some(bucket) = positions_per_part.get_mut(*pidx) {
-                bucket.push(*pos);
-            }
+    for (pidx, pos) in assignments.iter().flatten() {
+        if let Some(bucket) = positions_per_part.get_mut(*pidx) {
+            bucket.push(*pos);
         }
     }
     for (pidx, part) in parts.iter().enumerate() {
