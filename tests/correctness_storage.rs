@@ -1339,3 +1339,521 @@ fn server_refuses_start_when_data_dir_locked_by_other_process() {
     let db = Database::open(&root).expect("open after holder exit");
     assert!(!db.is_read_only(), "lock released with the holder process");
 }
+
+// ---------------------------------------------------------------------
+// Independent-review regressions (findings 1, 3, 6, 10) + differential.
+// ---------------------------------------------------------------------
+
+/// Format an offset in seconds from 2026-01-01 00:00:00 as a timestamp
+/// literal for the single-day partition used below.
+fn fmt_ts(offset_secs: i64) -> String {
+    format!(
+        "2026-01-01 {:02}:{:02}:{:02}",
+        (offset_secs / 3600) % 24,
+        (offset_secs / 60) % 60,
+        offset_secs % 60
+    )
+}
+
+/// Finding 1: recovery flipped a sealed partition's `sorted` flag back
+/// to true despite an out-of-order tail appended after the seal, so
+/// ts-range queries silently missed the tail row after restart.
+#[test]
+fn sealed_tail_recovery_sorted_flip() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = Engine::open(&root).expect("open");
+        engine
+            .execute(
+                "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) \
+                 CLUSTER BY (sym)",
+            )
+            .expect("create clustered");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-01-01 00:00:01', 'AAA', 10.0, 1), \
+                 ('2026-01-01 00:00:02', 'AAA', 20.0, 2), \
+                 ('2026-01-01 00:00:03', 'AAA', 30.0, 3)",
+            )
+            .expect("insert body");
+        engine
+            .execute("SEAL TABLE trades FOR DATE '2026-01-01'")
+            .expect("seal");
+        // Out-of-order tail row (earlier than the sealed body).
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-01-01 00:00:00', 'AAA', 5.0, 0)")
+            .expect("insert tail");
+        let rows = text_rows(
+            &engine,
+            "SELECT qty FROM trades WHERE ts < '2026-01-01 00:00:01'",
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Some("0".to_string())]],
+            "tail row visible before reopen"
+        );
+    }
+    // Reopen: recovery runs and must not resurrect `sorted ts 1`.
+    let engine = Engine::open(&root).expect("reopen");
+    let part = root.join("2026.01.01").join("trades");
+    let attrs = std::fs::read_to_string(part.join(".attrs")).expect(".attrs");
+    let rows = text_rows(
+        &engine,
+        "SELECT qty FROM trades WHERE ts < '2026-01-01 00:00:01'",
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Some("0".to_string())]],
+        "early tail row missed after reopen (attrs={attrs:?})"
+    );
+    assert!(
+        attrs.contains("sorted ts 0") || attrs.contains("ts 0"),
+        "expected sorted ts 0 after reopen, attrs={attrs:?}"
+    );
+}
+
+/// Child-process plumbing for the snapshot/lock regressions below:
+/// the parent re-execs this test binary filtered to the same test
+/// with `ESUYO_REVIEW_CHILD` set; the child branch runs instead.
+#[cfg(feature = "server")]
+fn review_child_role() -> Option<String> {
+    std::env::var("ESUYO_REVIEW_CHILD")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "server")]
+fn spawn_review_child(
+    test_name: &str,
+    role: &str,
+    dir: &std::path::Path,
+    out: &std::path::Path,
+) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().expect("current exe"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env("ESUYO_REVIEW_CHILD", role)
+        .env("ESUYO_REVIEW_DIR", dir)
+        .env("ESUYO_REVIEW_OUT", out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn review child")
+}
+
+#[cfg(feature = "server")]
+fn wait_ready_file(path: &std::path::Path, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    path.exists()
+}
+
+#[cfg(feature = "server")]
+fn review_seed(engine: &Engine, rows: &[(&str, &str, f64)]) {
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    for (ts, sym, px) in rows {
+        engine
+            .execute(&format!(
+                "INSERT INTO trades VALUES ('{ts}', '{sym}', {px})"
+            ))
+            .expect("insert");
+    }
+}
+
+/// Finding 3: snapshot install with an extra same-process lock guard
+/// held across the install left the NEW root unlocked (the reacquire
+/// aliased the renamed-aside lock by registry path), so a second
+/// process could open the installed root as writer.
+#[cfg(feature = "server")]
+#[test]
+fn snapshot_install_extra_guard_lock() {
+    let _serial = serial();
+    if review_child_role().as_deref() == Some("probe_lock") {
+        let dir = std::path::PathBuf::from(std::env::var("ESUYO_REVIEW_DIR").expect("dir"));
+        let out = std::path::PathBuf::from(std::env::var("ESUYO_REVIEW_OUT").expect("out"));
+        let db = Database::open(&dir).expect("probe open");
+        std::fs::write(&out, db.is_read_only().to_string()).expect("write result");
+        return;
+    }
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, leader_state) = repl_engine(ldir.path(), Role::Leader, "leader");
+    review_seed(
+        &leader,
+        &[
+            ("2026-12-11 10:00:01", "S0", 100.0),
+            ("2026-12-11 10:00:02", "S1", 101.0),
+            ("2026-12-11 10:00:03", "S2", 102.0),
+        ],
+    );
+    let snap_dir = ldir.path().join("mysnap");
+    let manifest = create_snapshot(&leader, &leader_state, &snap_dir).expect("create snapshot");
+    let (replica, replica_state) = repl_engine(rdir.path(), Role::Replica, "replica");
+    // Extra same-process guard held across the install (refcount > 1
+    // at release time, so the registry entry survives the swap).
+    let _extra = Database::lock_data_dir(rdir.path()).expect("extra guard");
+    install_snapshot(&replica, &replica_state, &snap_dir, &manifest, false)
+        .expect("install snapshot");
+    let lock_path = rdir.path().join(".lock");
+    assert!(
+        lock_path.exists(),
+        "installed root must have a .lock file held by this process"
+    );
+    // A second PROCESS must now be read-only.
+    let out = rdir.path().join("probe_result.txt");
+    let mut child = spawn_review_child(
+        "snapshot_install_extra_guard_lock",
+        "probe_lock",
+        rdir.path(),
+        &out,
+    );
+    assert!(wait_ready_file(&out, 30), "probe child never reported");
+    let _ = child.wait();
+    let reported = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(
+        reported.trim(),
+        "true",
+        "second process opened installed root as WRITER while replica alive"
+    );
+}
+
+/// Finding 6: a read-only (second-process) replicated open failed
+/// instead of serving reads — and it had already opened/truncated
+/// the live writer's WAL. A read-only open must not write anywhere.
+#[cfg(feature = "server")]
+#[test]
+fn readonly_replicated_open_with_unapplied_wal() {
+    let _serial = serial();
+    if review_child_role().as_deref() == Some("writer_repl") {
+        let dir = std::path::PathBuf::from(std::env::var("ESUYO_REVIEW_DIR").expect("dir"));
+        let out = std::path::PathBuf::from(std::env::var("ESUYO_REVIEW_OUT").expect("out"));
+        let (engine, state) = repl_engine(&dir, Role::Leader, "writer-node");
+        review_seed(
+            &engine,
+            &[
+                ("2026-12-11 10:00:01", "S0", 100.0),
+                ("2026-12-11 10:00:02", "S1", 101.0),
+            ],
+        );
+        // One more WAL record that is deliberately NOT applied
+        // (follower-lag window): replaying it would fail read-only.
+        let wal = state.wal().expect("wal");
+        wal.append(
+            RecordKind::Append {
+                table: "trades".to_string(),
+                date: Date::new(2026, 12, 11).expect("date"),
+                start_row: 2,
+                columns: vec![
+                    ColumnData::Timestamp(vec![1_765_475_000_000_000_000]),
+                    ColumnData::SymbolStr(vec![Some("S9".to_string())]),
+                    ColumnData::Float(vec![999.0]),
+                ],
+            },
+            1,
+        )
+        .expect("append unapplied record");
+        std::fs::write(&out, "ready").expect("ready marker");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).expect("mkdir data");
+    let ready = dir.path().join("ready.txt");
+    let mut child = spawn_review_child(
+        "readonly_replicated_open_with_unapplied_wal",
+        "writer_repl",
+        &data,
+        &ready,
+    );
+    assert!(wait_ready_file(&ready, 30), "writer child never ready");
+
+    let wal_tree = |root: &std::path::Path| -> Vec<(String, Vec<u8>)> {
+        let wal_dir = root.join("wal");
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&wal_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    files.push((
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(&p).expect("read wal file"),
+                    ));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let wal_before = wal_tree(&data);
+
+    // Probe: a read-only second-process replicated open.
+    let rcfg = ReplConfig {
+        node_id: "probe-node".to_string(),
+        initial_role: Some(Role::Replica),
+        ..Default::default()
+    };
+    let state = ReplState::new(data.clone(), rcfg).expect("probe state");
+    let _ = state.set_role(Role::Replica);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(&data, opts)
+        .expect("read-only replicated open must degrade to reads");
+    assert!(engine.is_read_only(), "probe must be read-only");
+    assert_eq!(
+        count(&engine, "trades"),
+        2,
+        "read-only open serves applied rows (unapplied record excluded)"
+    );
+    drop(engine);
+    drop(state);
+
+    // The probe must not have written anything into the live WAL.
+    let wal_after = wal_tree(&data);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        wal_after, wal_before,
+        "read-only open must not modify the writer's WAL"
+    );
+}
+
+/// Finding 10 (suspected): `install_snapshot` failure paths after the
+/// engine was closed left it closed/empty. Proven here by making the
+/// post-swap `Wal::open` fail deterministically (the incoming tree's
+/// `wal` entry is a plain file, so `create_dir_all` fails): after the
+/// error the engine must be reopened on the old root and keep
+/// serving its previous data with the WAL reattached.
+#[cfg(feature = "server")]
+#[test]
+fn snapshot_install_failure_reopens_engine() {
+    let _serial = serial();
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, leader_state) = repl_engine(ldir.path(), Role::Leader, "leader");
+    review_seed(
+        &leader,
+        &[
+            ("2026-12-12 10:00:01", "L0", 200.0),
+            ("2026-12-12 10:00:02", "L1", 201.0),
+            ("2026-12-12 10:00:03", "L2", 202.0),
+        ],
+    );
+    let snap_dir = ldir.path().join("mysnap");
+    let manifest = create_snapshot(&leader, &leader_state, &snap_dir).expect("create snapshot");
+    drop(leader);
+    drop(leader_state);
+
+    // Replica with its own pre-existing data, applied directly.
+    let (replica, replica_state) = repl_engine(rdir.path(), Role::Replica, "replica");
+    replica
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: trades_schema(),
+                cluster_by: None,
+            },
+        ))
+        .expect("replica create");
+    replica
+        .apply_log_record(&LogRecord::new(
+            2,
+            1,
+            RecordKind::Append {
+                table: "trades".to_string(),
+                date: Date::new(2026, 12, 11).expect("date"),
+                start_row: 0,
+                columns: vec![
+                    ColumnData::Timestamp(vec![ts(1), ts(2)]),
+                    ColumnData::SymbolStr(vec![Some("OLD".to_string()); 2]),
+                    ColumnData::Float(vec![1.0, 2.0]),
+                ],
+            },
+        ))
+        .expect("replica append");
+    assert_eq!(count(&replica, "trades"), 2);
+
+    // Corrupt the incoming tree so the post-swap WAL open fails.
+    std::fs::write(snap_dir.join("wal"), b"not a directory").expect("plant blocker");
+
+    let err = install_snapshot(&replica, &replica_state, &snap_dir, &manifest, false);
+    assert!(
+        err.is_err(),
+        "install must fail when WAL open fails, got {err:?}"
+    );
+
+    // The engine must NOT be left closed/empty: it serves the old
+    // root's data again, with the lock held and a WAL attached.
+    assert_eq!(
+        count(&replica, "trades"),
+        2,
+        "engine must be reopened on the old root after failed install"
+    );
+    assert!(
+        rdir.path().join(".lock").exists(),
+        "reopened engine holds the root lock"
+    );
+    assert!(
+        replica_state.wal().is_some(),
+        "WAL must be reattached after failed install"
+    );
+}
+
+/// Differential: random sequences of appends (in-order and
+/// out-of-order), seals, and reopens on a clustered table; ts-range
+/// queries must always match a brute-force model. This is the class
+/// of bug in Finding 1 (stale `sorted` metadata pruning rows) — the
+/// model knows nothing about attrs/seals/recovery.
+#[test]
+fn random_append_seal_reopen_range_differential() {
+    let _serial = serial();
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    // Model rows: (ts_offset_secs, qty).
+    let mut model: Vec<(i64, i64)> = Vec::new();
+    let syms = ["AAA", "BBB", "CCC"];
+    let mut rng = Rng(0x5eed_1234_5678_9abc);
+    let mut engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create clustered");
+
+    let check = |engine: &Engine, model: &[(i64, i64)], rng: &mut Rng, round: u32, op: u64| {
+        for _ in 0..3 {
+            let a = rng.below(86_400) as i64;
+            let b = rng.below(86_400) as i64;
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let queries: Vec<(String, Vec<i64>)> = vec![
+                (
+                    format!(
+                        "SELECT qty FROM trades WHERE ts < '{}' ORDER BY qty",
+                        fmt_ts(lo)
+                    ),
+                    model
+                        .iter()
+                        .filter(|(t, _)| *t < lo)
+                        .map(|(_, q)| *q)
+                        .collect(),
+                ),
+                (
+                    format!(
+                        "SELECT qty FROM trades WHERE ts >= '{}' ORDER BY qty",
+                        fmt_ts(hi)
+                    ),
+                    model
+                        .iter()
+                        .filter(|(t, _)| *t >= hi)
+                        .map(|(_, q)| *q)
+                        .collect(),
+                ),
+                (
+                    format!(
+                        "SELECT qty FROM trades WHERE ts >= '{}' AND ts < '{}' ORDER BY qty",
+                        fmt_ts(lo),
+                        fmt_ts(hi)
+                    ),
+                    model
+                        .iter()
+                        .filter(|(t, _)| *t >= lo && *t < hi)
+                        .map(|(_, q)| *q)
+                        .collect(),
+                ),
+            ];
+            for (sql, mut expected) in queries {
+                expected.sort_unstable();
+                let got: Vec<i64> = text_rows(engine, &sql)
+                    .iter()
+                    .map(|r| r[0].as_deref().expect("qty").parse().expect("qty i64"))
+                    .collect();
+                assert_eq!(
+                    got,
+                    expected,
+                    "range mismatch round={round} op={op} sql={sql} model_rows={}",
+                    model.len()
+                );
+            }
+        }
+        assert_eq!(
+            count(engine, "trades"),
+            model.len() as i64,
+            "count mismatch round={round} op={op}"
+        );
+    };
+
+    for round in 0..8u32 {
+        for op in 0..12u64 {
+            match rng.below(10) {
+                // Append a small batch (sometimes internally sorted,
+                // sometimes shuffled/out-of-order vs storage).
+                0..=6 => {
+                    let n = 1 + rng.below(4) as usize;
+                    let mut batch: Vec<(i64, &str, i64)> = Vec::new();
+                    for _ in 0..n {
+                        let off = rng.below(86_400) as i64;
+                        let sym = syms[rng.below(3) as usize];
+                        let qty = model.len() as i64 + batch.len() as i64;
+                        batch.push((off, sym, qty));
+                        model.push((off, qty));
+                    }
+                    if rng.below(2) == 0 {
+                        batch.sort_by_key(|(off, _, _)| *off);
+                    }
+                    let values: Vec<String> = batch
+                        .iter()
+                        .map(|(off, sym, qty)| format!("('{}', '{sym}', 1.5, {qty})", fmt_ts(*off)))
+                        .collect();
+                    engine
+                        .execute(&format!("INSERT INTO trades VALUES {}", values.join(",")))
+                        .expect("batch insert");
+                }
+                // Seal the day (idempotent; later appends become tail).
+                7..=8 => {
+                    engine
+                        .execute("SEAL TABLE trades FOR DATE '2026-01-01'")
+                        .expect("seal");
+                }
+                // Reopen: recovery runs over whatever metadata exists.
+                _ => {
+                    drop(engine);
+                    engine = Engine::open(&root).expect("reopen");
+                }
+            }
+            check(&engine, &model, &mut rng, round, op);
+        }
+    }
+    // Final reopen + full check.
+    drop(engine);
+    let engine = Engine::open(&root).expect("final reopen");
+    check(&engine, &model, &mut rng, 99, 0);
+}

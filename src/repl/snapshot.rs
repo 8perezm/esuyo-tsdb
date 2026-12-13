@@ -296,12 +296,29 @@ pub fn install_snapshot(
         .repl_write_lock()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    // Failure handling: everything after the engine is closed must
+    // leave it usable. Every failure path below rolls back to the
+    // pre-install root (when one existed) and reopens the engine +
+    // WAL on it, instead of bricking the node with an empty catalog
+    // until restart. Failures that cannot roll the roots back fall
+    // back to reopening on whatever tree currently sits at `root`.
+    let reopen_engine = |engine: &crate::Engine, state: &ReplState| {
+        let _ = engine.reopen_after_snapshot_swap();
+        if state.wal().is_none() {
+            if let Ok(wal) = Wal::open(state.wal_dir(), state.config().wal_config()) {
+                state.attach_wal(wal);
+            }
+        }
+    };
     // Close WAL writer + engine file handles before renames (Windows).
     if let Some(wal) = state.wal() {
         let _ = wal.close();
         state.detach_wal();
     }
-    engine.close_for_snapshot_swap()?;
+    if let Err(e) = engine.close_for_snapshot_swap() {
+        reopen_engine(engine, state);
+        return Err(e);
+    }
     let suffix = if preserve_diverged {
         format!(".diverged-{}", ts_suffix())
     } else {
@@ -310,24 +327,48 @@ pub fn install_snapshot(
     let aside = sibling_with_suffix(&root, &suffix);
     let root_existed = root.exists();
     if root_existed {
-        rename_with_retry(&root, &aside)?;
+        if let Err(e) = rename_with_retry(&root, &aside) {
+            reopen_engine(engine, state);
+            return Err(e);
+        }
     }
     if let Err(e) = rename_with_retry(incoming_dir, &root) {
         // Roll back.
         if root_existed {
             let _ = rename_with_retry(&aside, &root);
-            let _ = engine.reopen_after_snapshot_swap();
         }
+        reopen_engine(engine, state);
         return Err(e);
     }
     // Reopen the WAL reset to the snapshot base and rediscover tables.
     // applied_seq is advanced only after the catalog is whole again, so
     // waiters never observe the snapshot seq against an empty catalog.
-    state.set_term(manifest.term)?;
-    let wal = Wal::open(state.wal_dir(), state.config().wal_config())?;
-    wal.reset_to(manifest.seq)?;
-    state.attach_wal(wal);
-    engine.reopen_after_snapshot_swap()?;
+    let reopened = (|| -> Result<()> {
+        state.set_term(manifest.term)?;
+        let wal = Wal::open(state.wal_dir(), state.config().wal_config())?;
+        wal.reset_to(manifest.seq)?;
+        state.attach_wal(wal);
+        engine.reopen_after_snapshot_swap()
+    })();
+    if let Err(e) = reopened {
+        // Roll the roots back (the snapshot copy moves aside and is
+        // removed; the caller can re-download) and reopen on the old
+        // tree. `applied_seq` was not advanced yet, so replay state
+        // stays consistent with the restored root.
+        if root_existed && aside.exists() {
+            let rejected = sibling_with_suffix(&root, &format!(".rejected-{}", ts_suffix()));
+            if rename_with_retry(&root, &rejected).is_ok() {
+                let _ = rename_with_retry(&aside, &root);
+                let _ = fs::remove_dir_all(&rejected);
+            }
+        }
+        reopen_engine(engine, state);
+        return Err(e);
+    }
+    // The catalog is whole and the WAL is attached; a failure to
+    // persist the base seq leaves a usable engine on the new root
+    // (the in-memory applied seq already advanced — only its fsync
+    // failed), so no rollback from here.
     state.set_applied_persisted(manifest.seq)?;
     // Success: remove the old root unless preserving divergence.
     if root_existed && !preserve_diverged {

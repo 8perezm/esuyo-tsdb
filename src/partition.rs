@@ -339,7 +339,9 @@ pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<Recove
     //   flag is derivable from the parted offsets (sorted iff at most
     //   one nonempty slice) — this heals the seal crash window
     //   between the CURRENT flip and the final `.attrs` rewrite
-    //   without touching the column;
+    //   without touching the column. Only when the sealed body is
+    //   the whole partition (`body_rows == rows`): with a post-seal
+    //   tail the flag must be recomputed over the tail too;
     // * a `cluster` line naming a column with no valid live
     //   `.parted` is stale (seal never flipped): drop the line.
     // For clustered partitions the corrected file keeps (or regains)
@@ -376,9 +378,19 @@ pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<Recove
             };
             let mut new_flags = flags.clone();
             let mut changed = false;
-            if truncated_anything {
-                // Data changed under the flag: recompute by streaming
-                // the (truncated) ts column — constant memory.
+            // A post-seal tail (rows beyond `body_rows`) invalidates
+            // the offsets-only derivation: the sealed body may be a
+            // single sorted slice while the tail appends an earlier
+            // ts, making the whole column unsorted. Trust the parted
+            // offsets only when the body is the whole partition.
+            let sealed_tail = matches!(
+                &live_cluster_pi,
+                Some((_, pi)) if pi.body_rows() < min_rows
+            );
+            if truncated_anything || sealed_tail {
+                // Data changed under the flag (truncation) or rows
+                // exist beyond the sealed body: recompute by
+                // streaming the ts column — constant memory.
                 let computed = is_sorted_i64_file(&storage.join(&def.name));
                 if let Some(computed) = computed {
                     if stored != Some(computed) {
@@ -387,7 +399,8 @@ pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<Recove
                     }
                 }
             } else if let Some((_, pi)) = &live_cluster_pi {
-                // Untouched sealed partition: exact flag from offsets.
+                // Untouched sealed partition (body_rows == rows):
+                // exact flag from offsets.
                 let non_empty_slices = pi.offsets().windows(2).filter(|w| w[1] > w[0]).count();
                 let expected = non_empty_slices <= 1;
                 if stored != Some(expected) {

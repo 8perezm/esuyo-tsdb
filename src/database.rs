@@ -27,6 +27,38 @@ use crate::types::{
     read_schema_file, schema_file_is_empty, validate_name, validate_schema, ColumnDef,
 };
 
+/// Identity of a lock file (device + inode / volume + file index),
+/// used to detect that the directory at a root path was swapped
+/// (snapshot install renames a new tree over the same path): a
+/// registry entry keyed by path alone would alias the *old*,
+/// renamed-aside `.lock` file and leave the new root unlocked.
+/// `None` on platforms without a stable file identity (validation
+/// skipped there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockFileId(u64, u64);
+
+#[cfg(unix)]
+fn lock_file_id(path: &Path) -> Option<LockFileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some(LockFileId(meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn lock_file_id(path: &Path) -> Option<LockFileId> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some(LockFileId(
+        u64::from(meta.volume_serial_number()?),
+        meta.file_index()?,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_file_id(_path: &Path) -> Option<LockFileId> {
+    None
+}
+
 /// Locked `<root>/.lock` file held (exclusively) by a writer-mode
 /// [`Database`] (or an offline converter guard). The [`File`] itself
 /// carries the OS advisory lock (`File::try_lock`); dropping the last
@@ -37,6 +69,9 @@ struct RootLockState {
     /// releases the OS advisory lock. Never read.
     #[allow(dead_code)]
     file: File,
+    /// Identity of the locked file at acquisition time (see
+    /// [`LockFileId`]); validated on registry hits.
+    id: Option<LockFileId>,
 }
 
 /// In-process registry of held root locks, keyed by canonical root
@@ -46,7 +81,11 @@ struct RootLockState {
 /// readers) stay writers, while a second *process* gets the flock
 /// contention path. Entries are removed when the last guard drops;
 /// leaked handles (tests that never drop an engine) keep their entry
-/// and their lock, which is exactly the OS-level truth.
+/// and their lock, which is exactly the OS-level truth. A registry
+/// hit is shared only while the registered file still identifies
+/// the `<root>/.lock` currently at the path (see [`LockFileId`]);
+/// after a snapshot-install swap the entry is replaced by a fresh
+/// lock on the new root's file.
 type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize)>;
 
 fn root_lock_registry() -> &'static Mutex<RootLockRegistry> {
@@ -98,12 +137,16 @@ impl Drop for RootLockGuard {
             return;
         }
         let mut registry = crate::lock(root_lock_registry());
+        // Only decrement when the registry entry is still *this*
+        // guard's generation: after a root swap the entry may have
+        // been replaced by a fresh lock on the new root's `.lock`
+        // while stale guards of the old generation are still alive.
         let last = match registry.get_mut(&self.key) {
-            Some((_, count)) => {
+            Some((state, count)) if Arc::ptr_eq(state, self.state.as_ref().expect("state")) => {
                 *count = count.saturating_sub(1);
                 *count == 0
             }
-            None => false,
+            _ => false,
         };
         if last {
             registry.remove(&self.key);
@@ -123,18 +166,29 @@ impl Drop for RootLockGuard {
 /// (offline converter) cannot take it.
 fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard, bool)> {
     let key = root_lock_key(root);
+    let lock_path = root.join(".lock");
     let mut registry = crate::lock(root_lock_registry());
     if let Some((state, count)) = registry.get_mut(&key) {
-        *count += 1;
-        return Ok((
-            RootLockGuard {
-                key,
-                state: Some(Arc::clone(state)),
-            },
-            false,
-        ));
+        // Share only if the registered lock still identifies the
+        // file currently at `<root>/.lock`. After a snapshot-install
+        // root swap the path names a new tree: the registered state
+        // points at the renamed-aside file and sharing it would
+        // leave the new root's `.lock` unlocked (and absent). Fall
+        // through to a fresh acquisition on the new file; the stale
+        // entry is replaced on success (its surviving guards no-op
+        // in `Drop` via the identity check there).
+        let aliased = state.id.is_some() && state.id != lock_file_id(&lock_path);
+        if !aliased {
+            *count += 1;
+            return Ok((
+                RootLockGuard {
+                    key,
+                    state: Some(Arc::clone(state)),
+                },
+                false,
+            ));
+        }
     }
-    let lock_path = root.join(".lock");
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -143,7 +197,8 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
         .open(&lock_path)?;
     match file.try_lock() {
         Ok(()) => {
-            let state = Arc::new(RootLockState { file });
+            let id = lock_file_id(&lock_path);
+            let state = Arc::new(RootLockState { file, id });
             registry.insert(key.clone(), (Arc::clone(&state), 1));
             Ok((
                 RootLockGuard {
