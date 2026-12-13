@@ -398,6 +398,7 @@ pub fn execute_plan<'a>(
                     *if_not_exists,
                     *or_replace,
                     cluster_by.as_deref(),
+                    stats.cancel_token(),
                 )
             } else {
                 execute_create(
@@ -412,14 +413,14 @@ pub fn execute_plan<'a>(
         }
         LogicalPlan::Seal { table, date } => {
             if repl_wal_ready(engine)? {
-                repl_seal(engine, table, *date)
+                repl_seal(engine, table, *date, stats.cancel_token())
             } else {
                 execute_seal(engine, table, *date)
             }
         }
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
-                repl_drop(engine, names, *if_exists)
+                repl_drop(engine, names, *if_exists, stats.cancel_token())
             } else {
                 execute_drop(engine, names, *if_exists)
             }
@@ -442,6 +443,33 @@ fn repl_wal_ready(engine: &crate::Engine) -> Result<bool> {
     }
 }
 
+/// Acquire `repl_write_lock` cancellably: poll with `try_lock`,
+/// checking the token between attempts (mirrors the append path),
+/// plus a final check after acquisition — a statement cancelled
+/// while queued on the lock must error before anything is logged.
+fn lock_repl_write_cancellable<'a>(
+    engine: &'a crate::Engine,
+    cancel: Option<&CancelToken>,
+) -> Result<std::sync::MutexGuard<'a, ()>> {
+    loop {
+        match engine.repl_write_lock().try_lock() {
+            Ok(guard) => {
+                check_token(cancel)?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let guard = p.into_inner();
+                check_token(cancel)?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                check_token(cancel)?;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 fn repl_create(
     engine: &crate::Engine,
     name: &str,
@@ -449,6 +477,7 @@ fn repl_create(
     if_not_exists: bool,
     or_replace: bool,
     cluster_by: Option<&str>,
+    cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let state = engine
         .replication()
@@ -484,6 +513,7 @@ fn repl_create(
             schema: schema.to_vec(),
             cluster_by: cluster_by.map(str::to_string),
         });
+        check_token(cancel)?;
         rt.propose_blocking(entries)?;
         return Ok(QueryResult::Command {
             tag: "CREATE TABLE".to_string(),
@@ -493,10 +523,7 @@ fn repl_create(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
-    let _lock = engine
-        .repl_write_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // One statement = one log record: OR REPLACE is Drop+Create in a
     // single Batch frame so a crash cannot leave the table dropped
     // without its replacement (or vice versa).
@@ -561,6 +588,7 @@ fn repl_seal(
     engine: &crate::Engine,
     table: &str,
     date: Option<crate::types::Date>,
+    cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let state = engine
         .replication()
@@ -596,16 +624,14 @@ fn repl_seal(
                 rows_affected: 0,
             });
         }
+        check_token(cancel)?;
         rt.propose_blocking(seal_entries(&tname, &dates))?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
             rows_affected: dates.len() as u64,
         });
     }
-    let _lock = engine
-        .repl_write_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
     if dates.is_empty() {
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
@@ -660,7 +686,12 @@ fn execute_seal(
     })
 }
 
-fn repl_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Result<QueryResult> {
+fn repl_drop(
+    engine: &crate::Engine,
+    names: &[String],
+    if_exists: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -681,6 +712,7 @@ fn repl_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Resul
             }
         }
         if !entries.is_empty() {
+            check_token(cancel)?;
             rt.propose_blocking(entries)?;
         }
         return Ok(QueryResult::Command {
@@ -691,10 +723,7 @@ fn repl_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Resul
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
-    let _lock = engine
-        .repl_write_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // Collect every drop first, then log the whole statement as one
     // Batch record (atomic: all tables or none after a crash).
     let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
@@ -7957,7 +7986,9 @@ fn try_plain_relation_result(
     rel: &Relation,
     dict: &SymSnapshot,
     now_ns: i64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<ResultSet>> {
+    check_token(cancel)?;
     if plan.is_aggregate || plan.distinct || plan.having.is_some() || plan.projection.is_empty() {
         return Ok(None);
     }
@@ -7995,6 +8026,7 @@ fn try_plain_relation_result(
     if plan.where_expr.is_some() {
         let mut start = 0;
         while start < rel.len {
+            check_token(cancel)?;
             let end = (start + CHUNK_ROWS).min(rel.len);
             let chunk = relation_chunk(rel, start..end, dict, now_ns);
             let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
@@ -8007,6 +8039,9 @@ fn try_plain_relation_result(
     // Already-ordered check over typed values (identity perm).
     if !order_idx.is_empty() && rel.len > 1 {
         for pair in 0..rel.len - 1 {
+            if pair % CHUNK_ROWS == 0 {
+                check_token(cancel)?;
+            }
             for (oi, &idx) in order_idx.iter().enumerate() {
                 let ord = relcol_key_cmp(&rel.cols[idx], pair, pair + 1, &plan.order_by[oi], dict);
                 if ord == std::cmp::Ordering::Greater {
@@ -8036,6 +8071,10 @@ fn try_plain_relation_result(
     if plan.offset > 0 || plan.limit.is_some() {
         slice_result_columns(&mut cols, plan.offset, plan.limit);
     }
+    // Never report success once the deadline/cancel has fired, even
+    // if every in-loop check above passed before it expired during
+    // the conversion itself.
+    check_token(cancel)?;
     Ok(Some(ResultSet {
         column_names: plan.output_names(),
         columns: cols,
@@ -8051,7 +8090,7 @@ fn run_plan_over_relation(
 ) -> Result<ResultSet> {
     check_token(cancel)?;
     let dict_ref: &SymSnapshot = dict.as_ref();
-    if let Some(rs) = try_plain_relation_result(plan, rel, dict_ref, now_ns)? {
+    if let Some(rs) = try_plain_relation_result(plan, rel, dict_ref, now_ns, cancel)? {
         return Ok(rs);
     }
     let mode = if plan.is_aggregate {
@@ -17457,7 +17496,8 @@ fn execute_select_complex(
     }
     let rel = execute_source(engine, source, &needed, &preds, dict, now_ns, stats)?;
 
-    if let Some(rs) = try_plain_relation_result(plan, &rel, dict_ref, now_ns)? {
+    if let Some(rs) = try_plain_relation_result(plan, &rel, dict_ref, now_ns, stats.cancel_token())?
+    {
         return Ok(rs);
     }
     let mode = if plan.is_aggregate {
@@ -17571,4 +17611,109 @@ fn execute_union(
     let entries = apply_offset_limit(entries, union.offset, union.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
     ResultSet::from_rows(names, &types, out_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn repl_test_engine(root: &std::path::Path) -> Arc<crate::Engine> {
+        let rcfg = crate::repl::ReplConfig {
+            node_id: "ddl-cancel-test".to_string(),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            ..Default::default()
+        };
+        let state =
+            crate::repl::state::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+        let _ = state.set_role(crate::repl::state::Role::Leader);
+        let opts = crate::EngineOptions {
+            replication: Some(state),
+            ..crate::EngineOptions::default()
+        };
+        Arc::new(crate::Engine::open_with_options(root, opts).expect("open engine"))
+    }
+
+    /// Finding 7 (review2): replicated DDL checks the cancel token
+    /// once (in `execute_plan`) and then blocks on
+    /// `repl_write_lock` with no token, so a statement cancelled
+    /// while queued on the lock still logs and applies once the
+    /// lock frees. A cancelled queued CREATE must apply nothing;
+    /// a cancelled queued DROP must drop nothing.
+    #[test]
+    fn ddl_cancelled_while_queued_on_write_lock_applies_nothing() {
+        let stamp = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "esuyo-ddl-cancel-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let engine = repl_test_engine(&root);
+        // Warm up (initialises replication/WAL) and seed a victim.
+        engine
+            .execute("CREATE TABLE victim (ts TIMESTAMP, px DOUBLE)")
+            .expect("warmup create");
+
+        // CREATE queued behind a held write lock.
+        let guard = engine
+            .repl_write_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let token = Arc::new(CancelToken::new());
+        let worker = {
+            let engine = engine.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                engine.execute_with_cancel("CREATE TABLE queued (ts TIMESTAMP, px DOUBLE)", token)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        token.cancel();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(guard);
+        let res = worker.join().expect("worker");
+        assert!(
+            matches!(res, Err(Error::Cancelled(_))),
+            "queued CREATE cancelled while waiting must err Cancelled, got {res:?}"
+        );
+        assert!(
+            !engine.table_exists("queued"),
+            "cancelled queued CREATE applied"
+        );
+
+        // DROP queued behind a held write lock.
+        let guard = engine
+            .repl_write_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let token = Arc::new(CancelToken::new());
+        let worker = {
+            let engine = engine.clone();
+            let token = token.clone();
+            std::thread::spawn(move || engine.execute_with_cancel("DROP TABLE victim", token))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        token.cancel();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(guard);
+        let res = worker.join().expect("worker");
+        assert!(
+            matches!(res, Err(Error::Cancelled(_))),
+            "queued DROP cancelled while waiting must err Cancelled, got {res:?}"
+        );
+        assert!(
+            engine.table_exists("victim"),
+            "cancelled queued DROP applied"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

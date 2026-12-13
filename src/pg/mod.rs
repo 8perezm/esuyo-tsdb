@@ -771,6 +771,10 @@ struct DeferredExecutes {
     binds_sent: usize,
     /// `deferred_execute_seq` of `sets[0]` (see `SessionState`).
     first_seq: usize,
+    /// When the batch was created (first execute queued). The
+    /// flush arms its token with the remaining statement-timeout
+    /// budget so queueing time counts against the deadline.
+    queued_at: std::time::Instant,
 }
 
 /// Env-gated (`ESUYO_WIRE_LOG=1`) frontend-message trace for
@@ -1859,7 +1863,13 @@ fn resolve_statement_timeout(
 /// COPY IN, whose cycle bookkeeping ends early) always cancels
 /// that token regardless of `in_flight`.
 struct CancelShared {
-    handle: Arc<ConnectionHandle>,
+    /// Weak on purpose: the watcher task owns `Arc<CancelShared>`,
+    /// so a strong handle here would be a self-sustaining cycle
+    /// (task → shared → handle → sender → receiver in task) that
+    /// leaks the task forever when a client disconnects mid-cycle.
+    /// When every strong `ConnectionHandle` ref is gone (manager +
+    /// session extensions dropped) the watcher exits.
+    handle: std::sync::Weak<ConnectionHandle>,
     current: std::sync::Mutex<Option<Arc<CancelToken>>>,
     /// A cancel latched while a cycle was in flight but before its
     /// statement armed a token (Parse/Bind gap, pipeline interleave).
@@ -1896,7 +1906,7 @@ fn cancel_watcher_idle() -> Duration {
 impl CancelShared {
     fn new(handle: Arc<ConnectionHandle>) -> Self {
         CancelShared {
-            handle,
+            handle: Arc::downgrade(&handle),
             current: std::sync::Mutex::new(None),
             pending: AtomicBool::new(false),
             in_flight: AtomicBool::new(false),
@@ -1952,7 +1962,16 @@ impl CancelShared {
 
     async fn watch_loop(self: Arc<Self>) {
         loop {
-            let mut rx = self.handle.start_query().await;
+            // Upgrade per iteration and drop the strong temp right
+            // after `start_query`: if the manager/extensions have
+            // dropped their refs (disconnect), the sender dies with
+            // the temp and the receiver errors out below; the tick
+            // branch also exits on a failed upgrade.
+            let Some(handle) = self.handle.upgrade() else {
+                return;
+            };
+            let mut rx = handle.start_query().await;
+            drop(handle);
             'wait: loop {
                 tokio::select! {
                     r = &mut rx => {
@@ -1988,6 +2007,14 @@ impl CancelShared {
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        // Disconnected mid-cycle: no strong handle
+                        // ref remains, so this task is the only thing
+                        // keeping CancelShared alive — exit now
+                        // rather than waiting for an idle window that
+                        // (in_flight) may never satisfy.
+                        if self.handle.upgrade().is_none() {
+                            return;
+                        }
                         // Exit only when fully idle: no registered
                         // statement, no cycle in flight, no latch,
                         // and no activity for the idle window. The
@@ -2075,10 +2102,29 @@ async fn arm_query_cancel<C>(client: &C, timeout_ms: u64) -> QueryCancel
 where
     C: ClientInfo,
 {
-    let token = Arc::new(if timeout_ms > 0 {
-        CancelToken::with_timeout(Duration::from_millis(timeout_ms))
-    } else {
-        CancelToken::new()
+    arm_query_cancel_with_timeout(
+        client,
+        if timeout_ms > 0 {
+            Some(Duration::from_millis(timeout_ms))
+        } else {
+            None
+        },
+    )
+    .await
+}
+
+/// [`arm_query_cancel`] with an explicit remaining budget.
+/// `Some(Duration::ZERO)` arms an already-expired token (deadline
+/// exhausted while queueing — see `flush_deferred`); `None` arms a
+/// deadline-less token. Note `arm_query_cancel(.., 0)` means "no
+/// timeout", which is why the flush path needs this helper.
+async fn arm_query_cancel_with_timeout<C>(client: &C, timeout: Option<Duration>) -> QueryCancel
+where
+    C: ClientInfo,
+{
+    let token = Arc::new(match timeout {
+        Some(d) => CancelToken::with_timeout(d),
+        None => CancelToken::new(),
     });
     // Arm on the real handle kept by `install_cancel_routing`, NOT
     // on the `Arc<ConnectionHandle>` extension pgwire reads: calling
@@ -2936,7 +2982,16 @@ where
     let trailing = binds.saturating_sub(sets_len);
     let binds_sent = d.binds_sent;
     let timeout_ms = resolve_statement_timeout(inner, &session);
-    let arming = arm_query_cancel(client, timeout_ms).await;
+    // The statement deadline starts when the execute entered the
+    // pipeline, not at flush: arm with the remaining budget
+    // (ZERO once exhausted, which fails the batch before it
+    // applies anything instead of granting a fresh full timeout).
+    let remaining = if timeout_ms > 0 {
+        Some(Duration::from_millis(timeout_ms).saturating_sub(d.queued_at.elapsed()))
+    } else {
+        None
+    };
+    let arming = arm_query_cancel_with_timeout(client, remaining).await;
     let token = arming.token.clone();
 
     // Pre-validate coalescing eligibility; anything unexpected falls
@@ -2987,6 +3042,7 @@ where
         let hints_owned = d.param_oids.clone();
         let sets_owned = d.sets.clone();
         let tok = token.clone();
+        let started = std::time::Instant::now();
         let handle = tokio::task::spawn_blocking(move || {
             crate::sql::exec::try_execute_insert_many(
                 &engine,
@@ -2996,7 +3052,7 @@ where
                 Some(tok.as_ref()),
             )
         });
-        match await_blocking_with_grace(handle, &token).await {
+        let outcome = match await_blocking_with_grace(handle, &token).await {
             Ok(Some(Ok(out))) => Outcome::Done(out.per_execute_rows),
             Ok(Some(Err(f))) => {
                 let mut rows = f.per_execute_rows;
@@ -3011,7 +3067,44 @@ where
                 ),
             ),
             Err(info) => Outcome::Failed(Vec::new(), info),
+        };
+        // Metrics: the coalesced path bypasses engine-level
+        // recording, so record here — one success per committed
+        // execute plus one error for the failing execute,
+        // mirroring the sequential fallback's per-set accounting.
+        let elapsed = started.elapsed();
+        let per_set = if sets_len > 0 {
+            elapsed
+                .checked_div(u32::try_from(sets_len).unwrap_or(u32::MAX))
+                .unwrap_or(elapsed)
+        } else {
+            elapsed
+        };
+        let registry = inner.engine.metrics_registry();
+        match &outcome {
+            Outcome::Done(rows) => {
+                for rows_affected in rows {
+                    registry.record_statement(
+                        crate::ops::StatementKind::Insert,
+                        false,
+                        per_set,
+                        *rows_affected,
+                    );
+                }
+            }
+            Outcome::Failed(rows, _) => {
+                for rows_affected in rows {
+                    registry.record_statement(
+                        crate::ops::StatementKind::Insert,
+                        false,
+                        per_set,
+                        *rows_affected,
+                    );
+                }
+                registry.record_statement(crate::ops::StatementKind::Insert, true, elapsed, 0);
+            }
         }
+        outcome
     };
 
     arming.abort();
@@ -3359,6 +3452,7 @@ impl ExtendedQueryHandler for Backend {
                                     sets: Vec::new(),
                                     binds_sent,
                                     first_seq,
+                                    queued_at: std::time::Instant::now(),
                                 });
                                 d.sets.push(values);
                                 g.deferred_execute_seq += 1;
@@ -3811,5 +3905,39 @@ mod tests {
         ));
         assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
         assert!(decode_text(Some(23), "nope").is_err());
+    }
+
+    /// Finding 9 (review2): a client that disconnects mid-cycle
+    /// (Parse/Bind seen, no Sync → `in_flight` stays set, so the
+    /// idle-exit path never fires) must not leak its cancel watcher
+    /// task. The watcher task owns `Arc<CancelShared>`; the leak
+    /// keeps that `Arc` alive forever. Dropping every external
+    /// strong reference (session extensions + the simulated
+    /// manager registration) must let the task die promptly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watcher_task_exits_when_connection_refs_dropped_mid_cycle() {
+        // `handle` simulates the manager/extension strong refs to
+        // the real connection handle.
+        let handle = Arc::new(ConnectionHandle::new());
+        let shared = Arc::new(CancelShared::new(handle.clone()));
+        let weak = Arc::downgrade(&shared);
+        shared.begin_cycle();
+        // Give the watcher a tick to install its sender.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(weak.upgrade().is_some(), "watcher should be alive");
+
+        // Disconnect: extensions and manager registration drop
+        // their strong references mid-cycle (no cycle end).
+        drop(shared);
+        drop(handle);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while weak.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancel watcher leaked after mid-cycle disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
