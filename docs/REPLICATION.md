@@ -81,7 +81,11 @@ payload shape mirrors `ClosePartition`). Two Phase 7a payload notes:
   clustered table (see `docs/CLUSTERING.md`). The seal permutation is
   a total order, so apply is deterministic, idempotent and
   byte-identical across nodes, and is a no-op for a missing
-  table/partition. `SEAL TABLE t` without `FOR DATE` is logged as one
+  table/partition. The leader validates sealability (table-level
+  `CLUSTER BY`, or a disk partition's own persisted cluster line)
+  **before** logging/proposing; a `SealPartition` record logged by
+  older builds that is still invalid applies as a warned no-op, so
+  replay can no longer wedge on it. `SEAL TABLE t` without `FOR DATE` is logged as one
   `SealPartition` entry per partition date present on the leader.
   Apply is synchronous: the rewrite cost (~6.5–7.8M rows/s measured
   on the development laptop) is paid on each node's apply path. A `Batch` payload is
@@ -255,7 +259,10 @@ Over SQL (engine and PostgreSQL wire):
   (see `docs/RAFT.md`).
 - `SHOW esuyo_applied_seq`.
 - `SELECT esuyo_wait_for_seq(seq, timeout_ms)` — blocks until
-  `applied_seq >= seq` (returns the applied seq, or NULL on timeout).
+  `applied_seq >= seq` and returns BOOLEAN `true`, or `false` on
+  timeout. Only the sole-projection form is supported (optional
+  alias); mixing it with other select columns is rejected rather
+  than silently dropped.
 - `esuyo_last_write_seq` is reported in the PG startup `ParameterStatus`
   (`esuyo_role`, `esuyo_term`, `esuyo_applied_seq` too) and sent again
   after each write; also visible via `SHOW esuyo_last_write_seq`.

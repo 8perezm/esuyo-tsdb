@@ -778,6 +778,46 @@ impl TableHandle {
         }
     }
 
+    /// Effective `CLUSTER BY` column for sealing `date`: the table
+    /// config, else (disk only) the partition's persisted `.attrs`
+    /// cluster line. `None` = not sealable. Unvalidated.
+    pub(crate) fn seal_column_for_date(&self, date: Date) -> Option<String> {
+        match &self.kind {
+            TableKind::Mem(_) => self.cluster_by.clone(),
+            TableKind::Disk(disk) => disk.lock().seal_column_for_date(date),
+        }
+    }
+
+    /// Check that `col` names an existing `SYMBOL` column: the same
+    /// requirement `seal_partition_date` apply enforces.
+    pub(crate) fn validate_seal_column(&self, col: &str) -> Result<()> {
+        match self.schema.iter().find(|c| c.name == col) {
+            Some(def) if def.ty == ColumnType::Symbol => Ok(()),
+            Some(def) => Err(Error::ColumnTypeMismatch {
+                column: col.to_string(),
+                expected: ColumnType::Symbol,
+                found: def.ty,
+            }),
+            None => Err(Error::UnknownColumn(col.to_string())),
+        }
+    }
+
+    /// Validate that sealing `date` can succeed cluster-wise,
+    /// mirroring exactly what [`Self::seal_partition_date`] needs
+    /// (a configured column, or a disk partition's own persisted
+    /// cluster line, naming a symbol column). Leader paths run this
+    /// BEFORE logging/proposing a `SealPartition`, and apply runs it
+    /// to turn already-logged invalid records into warned no-ops.
+    pub(crate) fn validate_sealable(&self, date: Date) -> Result<()> {
+        let col = self.seal_column_for_date(date).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "table {:?} has no CLUSTER BY column configured",
+                self.name
+            ))
+        })?;
+        self.validate_seal_column(&col)
+    }
+
     /// Seal one partition clustered by the table's `CLUSTER BY`
     /// column (no-op outcome on in-memory tables without one).
     pub fn seal_partition_date(&self, date: Date) -> Result<crate::cluster::SealOutcome> {

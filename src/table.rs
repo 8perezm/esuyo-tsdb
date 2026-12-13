@@ -188,6 +188,13 @@ impl Table {
             .or_else(|| crate::attributes::read_cluster(root))
     }
 
+    /// Effective cluster column for sealing `date` (table config
+    /// first, then the partition's persisted `.attrs` cluster line),
+    /// if any. Unvalidated: callers check it names a symbol column.
+    pub(crate) fn seal_column_for_date(&self, date: Date) -> Option<String> {
+        self.seal_column_for(&self.partition_path(date))
+    }
+
     /// Table name (its directory inside each date partition).
     pub fn name(&self) -> &str {
         &self.name

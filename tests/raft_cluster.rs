@@ -672,6 +672,43 @@ async fn single_node_raft_and_restart() {
     cluster.stop_all().await;
 }
 
+/// A failed `SEAL TABLE` (unclustered table) must be validated
+/// before proposing: no Raft entry is appended for it, the leader
+/// keeps accepting writes, and a cold restart re-elects and serves
+/// the pre-error state (previously the invalid `SealPartition`
+/// entry wedged apply on every restart).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_failed_seal_unclustered_neither_proposed_nor_bricks() {
+    let mut cluster = Cluster::start(1, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    assert_eq!(leader, 0);
+    let engine = cluster.nodes[0].eng();
+    create_table(&engine); // trades(ts, n): no CLUSTER BY
+    insert_batch(&engine, 0, 3).expect("insert");
+    let applied_before = cluster.nodes[0].applied();
+
+    let err = engine
+        .execute("SEAL TABLE trades")
+        .expect_err("sealing an unclustered table must fail");
+    assert!(
+        matches!(err, Error::Unsupported(ref m) if m.contains("CLUSTER BY")),
+        "expected Unsupported CLUSTER BY, got {err:?}"
+    );
+    assert_eq!(
+        cluster.nodes[0].applied(),
+        applied_before,
+        "failed seal must not append a Raft entry"
+    );
+
+    cluster.restart_cold(0).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[0].eng();
+    assert_eq!(count(&engine), 3);
+    insert_batch(&engine, 3, 2).expect("insert after restart");
+    assert_eq!(count(&engine), 5);
+    cluster.stop_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn election_write_path_byte_identical_and_follower_reject() {
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;

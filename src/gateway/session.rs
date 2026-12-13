@@ -2082,7 +2082,7 @@ mod tests {
         );
         // Empty and truncated payloads: no SQLSTATE, never a panic.
         assert_eq!(proto::parse_error_sqlstate(&[]), None);
-        assert_eq!(proto::parse_error_sqlstate(&[b'C', b'2']), None);
+        assert_eq!(proto::parse_error_sqlstate(b"C2"), None);
         assert_eq!(proto::parse_error_sqlstate(&[0]), None);
     }
 
