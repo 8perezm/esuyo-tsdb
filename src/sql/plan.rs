@@ -813,10 +813,10 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
     let head = head.rsplit('.').next().unwrap_or(head).trim();
     Ok(match head {
         "BOOL" | "BOOLEAN" => SqlType::Bool,
-        "SMALLINT" | "INT2" => SqlType::Short,
-        "INT" | "INTEGER" | "INT4" => SqlType::Int,
+        "SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2" => SqlType::Short,
+        "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => SqlType::Int,
         "TINYINT" | "MEDIUMINT" | "BIGINT" | "INT8" | "INT16" | "INT32" | "INT64" | "LONG"
-        | "SIGNED" | "SIGNEDINTEGER" | "HUGEINT" => SqlType::Long,
+        | "SIGNED" | "SIGNEDINTEGER" | "HUGEINT" | "BIGSERIAL" | "SERIAL8" => SqlType::Long,
         "REAL" | "FLOAT4" => SqlType::Real,
         "FLOAT" if !params.is_empty() => {
             let p: i64 = params.parse().map_err(|_| {
@@ -906,6 +906,41 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
         }
         _ => return unsupported(format!("column type {dt}")),
     })
+}
+
+/// Whether a `CREATE TABLE` column type is one of the serial pseudo-types
+/// (`smallserial`/`serial`/`bigserial` and their `serial2/4/8` aliases).
+/// Serial types are ordinary type names to the parser; the expansion into
+/// an integer column plus a `NextVal` default happens in `plan_create`
+/// (design §10.1).
+pub(crate) fn is_serial_type(dt: &sast::DataType) -> bool {
+    let printed = dt.to_string().to_ascii_uppercase();
+    let head_raw = match printed.find('(') {
+        Some(pos) => printed[..pos].trim_end().to_string(),
+        None => printed,
+    };
+    let head = head_raw.trim();
+    let head = head
+        .strip_suffix(" UNSIGNED")
+        .or_else(|| head.strip_suffix(" ZEROFILL"))
+        .unwrap_or(head)
+        .trim();
+    let head = head.rsplit('.').next().unwrap_or(head).trim();
+    matches!(
+        head,
+        "SMALLSERIAL" | "SERIAL2" | "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8"
+    )
+}
+
+/// Stable per-sequence id derived from the table's stable id and the
+/// column id (both survive table rename). Unique across tables and columns,
+/// so a sequence's identity never depends on the current table name
+/// (design §10.2, decision D13).
+fn serial_seq_id(table: &str, col_id: u32) -> u64 {
+    crate::types::stable_table_id(table)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(col_id))
+        .max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,13 +1839,25 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
             .ok_or_else(|| Error::Unsupported(format!("column type {}", col.data_type)))?;
         let typmod =
             checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
+        // Serial pseudo-types (design §10.1): the column is the integer
+        // storage type plus an owned sequence default. The seq id is
+        // derived from the stable table id + column id, so it survives
+        // rename and is unique across tables/columns.
+        let default = if is_serial_type(&col.data_type) {
+            Some(ColumnDefault::NextVal(serial_seq_id(
+                &name,
+                schema.len() as u32 + 1,
+            )))
+        } else {
+            None
+        };
         schema.push(ColumnDef {
             name: norm_ident(&col.name),
             ty: storage_ty,
             // CREATE assigns ids 1..=n in order (design §4.1/§7);
             // later entry points normalize again idempotently.
             id: schema.len() as u32 + 1,
-            default: None,
+            default,
             typmod,
         });
     }
@@ -2047,6 +2094,15 @@ fn alter_storage_ty(dt: &sast::DataType) -> Result<(ColumnType, i32)> {
 /// Convert one ADD COLUMN column definition: only a `DEFAULT` option
 /// is supported (design §4.4); everything else is Unsupported.
 fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlterAction> {
+    // Serial pseudo-types expand only in CREATE (design §10.7). ACCEPTING
+    // them here would silently create a plain INTEGER column with no
+    // sequence, which is especially misleading in Raft mode where serial
+    // is refused outright (review issue 1). Refuse with 0A000 (`Unsupported`).
+    if is_serial_type(&def.data_type) {
+        return Err(Error::Unsupported(
+            "ADD COLUMN with a serial type is not supported".to_string(),
+        ));
+    }
     let mut default_expr = None;
     for opt in &def.options {
         match &opt.option {
@@ -2124,6 +2180,11 @@ fn convert_alter_operations(
                                 None => None,
                             },
                         };
+                        if is_serial_type(data_type) {
+                            return Err(Error::Unsupported(
+                                "retyping a column to a serial type is not supported".to_string(),
+                            ));
+                        }
                         let (new_ty, new_typmod) = alter_storage_ty(data_type)?;
                         raw.push(RawAlterAction::RetypeColumn {
                             name,

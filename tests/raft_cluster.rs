@@ -4302,3 +4302,47 @@ async fn raft_node_reapplies_copy_over_newer_data() {
     assert_no_failed_nodes(&cluster);
     assert_byte_identical(&cluster).await;
 }
+
+/// Review issue 1: serial columns are refused with 0A000 on a real Raft
+/// cluster, both at CREATE/CREATE OR REPLACE/ALTER and after a leader
+/// change — so there is no serial state for a new leader to reissue.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_refuses_serial_ddl_before_and_after_leader_change() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, None).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[leader].eng();
+
+    // Plain DDL/ingest still works (the refusal is serial-specific).
+    engine
+        .execute("CREATE TABLE p (ts TIMESTAMP, px DOUBLE)")
+        .expect("plain create");
+    engine
+        .execute("INSERT INTO p VALUES ('2026-12-11 10:00:00', 1.0)")
+        .expect("plain insert");
+
+    for sql in [
+        "CREATE TABLE s (ts TIMESTAMP, id SERIAL)",
+        "CREATE OR REPLACE TABLE p (ts TIMESTAMP, id SERIAL, px DOUBLE)",
+        "ALTER TABLE p ADD COLUMN id SERIAL",
+    ] {
+        let err = engine.execute(sql).expect_err("serial DDL must be refused");
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected 0A000 for {sql:?}, got {err:?}"
+        );
+    }
+
+    // Leader change: the new leader refuses serial too.
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    let engine2 = cluster.nodes[new_leader].eng();
+    let err = engine2
+        .execute("CREATE TABLE s2 (ts TIMESTAMP, id SERIAL)")
+        .expect_err("serial DDL must be refused by the new leader");
+    assert!(
+        matches!(err, Error::Unsupported(_)),
+        "expected 0A000 after leader change, got {err:?}"
+    );
+}

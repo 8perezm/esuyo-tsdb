@@ -11,8 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
+use esuyo_tsdb::repl::net::{start_node, NodeConfig};
 use esuyo_tsdb::repl::state::Role;
-use esuyo_tsdb::{Database, Engine, EngineOptions, QueryResult, ReplConfig, ReplState};
+use esuyo_tsdb::AckMode;
+use esuyo_tsdb::{Database, Engine, EngineOptions, QueryResult, ReplConfig, ReplState, Value};
 use futures::SinkExt;
 
 enum Step {
@@ -668,3 +670,301 @@ scenario!(
         Sql("INSERT INTO t VALUES ('2026-12-12 09:00:00', 'IBM', 5.00, 8, 1)"),
     ]
 );
+
+// --- Serial types / sequences (task N4) ---------------------------------
+//
+// A server-like engine always runs a WAL and replays it on restart. The
+// serial allocator writes a `SeqAlloc` record at every block reservation
+// and persists `<root>/.seq` before handing out values; replay is max-set.
+// These scenarios prove the concrete ids ride through restarts, COPY with
+// an omitted serial column, and DROP/RENAME/CREATE OR REPLACE of the table.
+
+const CREATE_SERIAL: &str = "CREATE TABLE t (id SERIAL, ts TIMESTAMP, sym SYMBOL, px DOUBLE)";
+const INSERT_SERIAL: &str =
+    "INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 09:30:00', 'AAPL', 100.0)";
+
+scenario!(
+    serial_appends_survive_restart,
+    ["t"],
+    [
+        Sql(CREATE_SERIAL),
+        Sql(INSERT_SERIAL),
+        Restart,
+        Sql("INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 10:30:00', 'MSFT', 200.0)"),
+        Restart,
+        Sql("INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 11:30:00', 'IBM', 300.0)"),
+    ]
+);
+
+scenario!(
+    serial_copy_omitting_column,
+    ["t"],
+    [
+        Sql(CREATE_SERIAL),
+        Copy("t (ts, sym, px)", ROWS_A),
+        Restart,
+        Sql(INSERT_SERIAL),
+        Copy("t (ts, sym, px)", ROWS_B),
+    ]
+);
+
+scenario!(
+    serial_drop_and_recreate,
+    ["t"],
+    [
+        Sql(CREATE_SERIAL),
+        Sql(INSERT_SERIAL),
+        Restart,
+        Sql("DROP TABLE t"),
+        Sql(CREATE_SERIAL),
+        Sql(INSERT_SERIAL),
+    ]
+);
+
+scenario!(
+    serial_rename_then_reuse_name,
+    ["t", "u"],
+    [
+        Sql(CREATE_SERIAL),
+        Sql(INSERT_SERIAL),
+        Sql("ALTER TABLE t RENAME TO u"),
+        Sql("INSERT INTO u (ts, sym, px) VALUES ('2026-12-11 10:30:00', 'MSFT', 200.0)"),
+        Restart,
+        Sql(CREATE_SERIAL),
+        Sql(INSERT_SERIAL),
+    ]
+);
+
+scenario!(
+    serial_create_or_replace,
+    ["t"],
+    [
+        Sql(CREATE_SERIAL),
+        Sql(INSERT_SERIAL),
+        Sql("CREATE OR REPLACE TABLE t (id SERIAL, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        Sql(INSERT_SERIAL),
+        Restart,
+    ]
+);
+
+/// The concrete serial ids are the thing that must survive a restart: the
+/// `contents()` helper only checks stability, not that a value was never
+/// handed out twice. This test asserts the actual sequence: after a restart
+/// the live 1024-block is discarded (a gap is expected), so ids must jump
+/// rather than continue at the pre-restart value.
+#[tokio::test(flavor = "multi_thread")]
+async fn serial_restart_never_reuses_values() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = open(dir.path());
+    engine.execute(CREATE_SERIAL).expect("create");
+
+    fn ids(engine: &Engine) -> Vec<i64> {
+        match engine
+            .execute("SELECT id FROM t ORDER BY ts")
+            .expect("select ids")
+        {
+            QueryResult::Rows(rs) => rs
+                .rows()
+                .iter()
+                .map(|r| match &r[0] {
+                    Value::Long(v) => *v,
+                    other => panic!("serial id is not a long: {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    engine.execute(INSERT_SERIAL).expect("insert 1");
+    engine
+        .execute("INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 10:30:00', 'MSFT', 200.0)")
+        .expect("insert 2");
+    assert_eq!(ids(&engine), vec![1, 2]);
+
+    drop(state);
+    drop(engine);
+    let (engine, state) = open(dir.path());
+    // WAL replay must reconstruct the sequence high-water; the first
+    // post-restart allocation reserves a fresh block (gap, never reuse).
+    engine
+        .execute("INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 11:30:00', 'IBM', 300.0)")
+        .expect("insert after restart");
+    let after = ids(&engine);
+    assert_eq!(after.len(), 3);
+    assert_eq!(&after[..2], &[1, 2]);
+    assert!(
+        after[2] > 2,
+        "post-restart id {} reuses a handed-out value",
+        after[2]
+    );
+
+    drop(state);
+    drop(engine);
+    let (engine, _state) = open(dir.path());
+    engine
+        .execute("INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 12:30:00', 'ORCL', 400.0)")
+        .expect("insert after second restart");
+    let final_ids = ids(&engine);
+    assert_eq!(&final_ids[..3], &after);
+    assert!(
+        final_ids[3] > after[2],
+        "second-restart id {} reuses a handed-out value",
+        final_ids[3]
+    );
+}
+
+/// Task N4 (design §10.4): a manual WAL follower derives identical
+/// serial ids from `SeqAlloc` records. The leader materialises the values;
+/// apply never re-allocates, so leader and replica rows match exactly.
+#[tokio::test(flavor = "multi_thread")]
+async fn serial_replicates_to_manual_follower() {
+    fn node(root: &Path, role: Role, id: &str) -> (Arc<Engine>, Arc<ReplState>) {
+        let rcfg = ReplConfig {
+            node_id: id.to_string(),
+            initial_role: Some(role),
+            ack_mode: AckMode::Local,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+        let _ = state.set_role(role);
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..EngineOptions::default()
+        };
+        (
+            Arc::new(Engine::open_with_options(root, opts).expect("engine")),
+            state,
+        )
+    }
+
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let secret = b"serial-follower-secret".to_vec();
+    let (leader, lstate) = node(ldir.path(), Role::Leader, "leader");
+    let (replica, rstate) = node(rdir.path(), Role::Replica, "replica");
+
+    let lnode = start_node(
+        Arc::clone(&leader),
+        Arc::clone(&lstate),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: None,
+        },
+    )
+    .await
+    .expect("leader node");
+    let laddr = lnode.repl_addr().expect("leader addr").to_string();
+    rstate
+        .set_leader_addr(Some(laddr.clone()))
+        .expect("leader addr");
+    let _rnode = start_node(
+        Arc::clone(&replica),
+        Arc::clone(&rstate),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: Some(laddr),
+        },
+    )
+    .await
+    .expect("replica node");
+
+    leader.execute(CREATE_SERIAL).expect("create");
+    leader.execute(INSERT_SERIAL).expect("insert 1");
+    leader
+        .execute("INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 10:30:00', 'MSFT', 200.0)")
+        .expect("insert 2");
+
+    let seq = lstate.applied_seq();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while rstate.applied_seq() < seq {
+        assert!(
+            Instant::now() < deadline,
+            "replica did not catch up to {seq}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    fn ids(engine: &Engine) -> Vec<i64> {
+        match engine
+            .execute("SELECT id FROM t ORDER BY ts")
+            .expect("select ids")
+        {
+            QueryResult::Rows(rs) => rs
+                .rows()
+                .iter()
+                .map(|r| match &r[0] {
+                    Value::Long(v) => *v,
+                    other => panic!("serial id is not a long: {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+    assert_eq!(ids(&leader), vec![1, 2]);
+    assert_eq!(ids(&replica), ids(&leader), "follower ids diverged");
+}
+
+/// Task N4 (design §10.4 / §18): a whole-root backup carries `.seq`, so an
+/// engine restored from it continues the sequence and never reuses an id
+/// that was handed out before the backup point.
+#[tokio::test(flavor = "multi_thread")]
+async fn serial_backup_restore_continues_sequence() {
+    fn copy_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).expect("mkdir");
+        for entry in std::fs::read_dir(src).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let to = dst.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), &to).expect("copy file");
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let backup = tempfile::tempdir().expect("backup");
+    {
+        let (engine, state) = open(dir.path());
+        engine.execute(CREATE_SERIAL).expect("create");
+        engine.execute(INSERT_SERIAL).expect("insert");
+        // Drop first so all WAL/`.seq`/data writers release their files
+        // before the whole-root copy.
+        drop(state);
+        drop(engine);
+    }
+    copy_tree(dir.path(), backup.path());
+
+    fn id(engine: &Engine) -> i64 {
+        match engine.execute("SELECT id FROM t").expect("select") {
+            QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                Value::Long(v) => *v,
+                other => panic!("not a long: {other:?}"),
+            },
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+    let (engine, _state) = open(backup.path());
+    assert_eq!(id(&engine), 1, "backup must carry the committed row");
+    engine.execute(INSERT_SERIAL).expect("insert after restore");
+    match engine
+        .execute("SELECT id FROM t ORDER BY ts")
+        .expect("select")
+    {
+        QueryResult::Rows(rs) => {
+            let ids: Vec<i64> = rs
+                .rows()
+                .iter()
+                .map(|r| match &r[0] {
+                    Value::Long(v) => *v,
+                    other => panic!("not a long: {other:?}"),
+                })
+                .collect();
+            assert_eq!(ids[0], 1);
+            assert!(ids[1] > 1, "restore reused the pre-backup id");
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+}

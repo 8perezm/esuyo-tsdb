@@ -1,0 +1,281 @@
+//! Leader-side serial sequence allocation (design `NUMERIC-TYPES.md` §10).
+//!
+//! A serial column's `ColumnDefault::NextVal(seq_id)` is materialised into a
+//! concrete value on the leader *before* rows are built. The allocator keeps
+//! one durable high-water mark per sequence — the next value never handed
+//! out — and a live in-memory block of `SEQ_BLOCK` values. Reserving a block
+//! advances the high-water, persists it to `<root>/.seq` (temp + fsync +
+//! rename) before the first value is returned, and records it as pending.
+//! The leader's locked log+apply path drains the pending high-water into the
+//! *same* batch as the rows that consume the block: no direct `wal.append`
+//! from here (which would sit outside the repl write lock and could
+//! interleave with a failed write's tail truncation). Apply/replay is
+//! absolute max-set and persists `.seq` on every observer, so a replica
+//! promoted after a restart cannot reissue ids; gaps are expected (D7/D8).
+//!
+//! The durable file is engine-global (`<root>/.seq`) rather than per-table:
+//! this engine stores a table across many date-partition directories, so a
+//! single atomically-rewritten file is the faithful adaptation of the
+//! design's "`<table_root>/.seq`". It is a plain file at the root (like
+//! `<table>.cluster`), so whole-root snapshots carry it and table discovery
+//! (which only scans subdirectories) never treats it as a table.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::error::{Error, Result};
+use crate::types::ColumnType;
+
+/// Block size for leader-side sequence allocation (decision D7).
+pub(crate) const SEQ_BLOCK: i64 = 1024;
+
+/// Per-sequence allocator state. `next` is the durable high-water (the next
+/// never-allocated value); `blocks` is the leader's live `[cursor, hi)` range.
+#[derive(Default)]
+struct SequenceState {
+    next: BTreeMap<u64, i64>,
+    blocks: BTreeMap<u64, (i64, i64)>,
+    /// Highest water reserved by `next_value` but not yet carried by a
+    /// logged `SeqAlloc` record. Drained by the leader's locked log+apply
+    /// path into the same batch as the rows that consume the block, so a
+    /// direct `wal.append` outside the lock is never needed (review #4).
+    /// One entry per sequence, so it cannot grow unbounded.
+    pending: BTreeMap<u64, i64>,
+}
+
+/// The engine's sequence allocator. Shared by the ingest builder (which
+/// materialises defaults) and by WAL apply/replay (which observes committed
+/// high-water marks with max-set semantics).
+pub(crate) struct SequenceAllocator {
+    state: Mutex<SequenceState>,
+    /// Data root for `.seq` persistence. `None` for in-memory engines.
+    root: Option<PathBuf>,
+    /// Test-only diagnostics: number of `wal.append` calls made directly
+    /// by `next_value` (outside the leader's locked log+apply path). Always
+    /// zero now; kept to pin the invariant (review issue 4).
+    #[cfg(any(test, feature = "fault-inject"))]
+    direct_wal_appends: std::sync::atomic::AtomicU64,
+}
+
+impl SequenceAllocator {
+    pub(crate) fn new(root: Option<PathBuf>) -> Self {
+        SequenceAllocator {
+            state: Mutex::new(SequenceState::default()),
+            root,
+            #[cfg(any(test, feature = "fault-inject"))]
+            direct_wal_appends: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Load durable high-water marks from `<root>/.seq` at open. Missing or
+    /// empty file means no sequence has allocated yet. A malformed line is a
+    /// hard error at open (never silently reset to 1, which could reuse).
+    pub(crate) fn load(&self) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let path = seq_file_path(root);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (id, hi) = line.split_once('\t').ok_or_else(|| {
+                Error::InvalidSchemaFile(format!(".seq: malformed line {line:?}"))
+            })?;
+            let id: u64 = id
+                .parse()
+                .map_err(|_| Error::InvalidSchemaFile(format!(".seq: bad id in {line:?}")))?;
+            let hi: i64 = hi.parse().map_err(|_| {
+                Error::InvalidSchemaFile(format!(".seq: bad high-water in {line:?}"))
+            })?;
+            guard
+                .next
+                .entry(id)
+                .and_modify(|v| *v = (*v).max(hi))
+                .or_insert(hi);
+        }
+        // A reload (notably after a snapshot root swap) must not keep
+        // handing out values from a block reserved against the old tree:
+        // every live block's ceiling is at or below its durable high-water.
+        let SequenceState {
+            next,
+            blocks,
+            pending,
+            ..
+        } = &mut *guard;
+        pending.clear();
+        blocks.retain(|id, v| next.get(id).is_none_or(|&n| v.1 > n));
+        Ok(())
+    }
+
+    /// Type-specific maximum value for a serial column (design §10.5).
+    fn type_max(ty: ColumnType) -> Result<i64> {
+        match ty {
+            ColumnType::Short => Ok(i16::MAX as i64),
+            ColumnType::Int => Ok(i32::MAX as i64),
+            ColumnType::Long => Ok(i64::MAX),
+            other => Err(Error::Unsupported(format!(
+                "serial default on non-integer column type {other}"
+            ))),
+        }
+    }
+
+    /// Allocate the next value for `seq_id`. On a fresh block: advance the
+    /// durable high-water, persist `.seq`, and record the high-water as
+    /// pending — the leader's locked log+apply path drains it into the same
+    /// batch as the rows that consume the block (review issue 4). No WAL
+    /// append happens here: a direct append would be outside the repl write
+    /// lock, could interleave with a failed write's tail truncation, and
+    /// would leave a record `applied_seq` does not yet cover.
+    pub(crate) fn next_value(&self, seq_id: u64, ty: ColumnType) -> Result<i64> {
+        let max = Self::type_max(ty)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let hi_now = guard.next.get(&seq_id).copied().unwrap_or(1);
+        if hi_now > max {
+            return Err(Error::Overflow(format!(
+                "nextval: reached maximum value for sequence {seq_id}"
+            )));
+        }
+        let cursor_now = guard.blocks.get(&seq_id).map(|(c, _)| *c).unwrap_or(hi_now);
+        let block_hi = guard.blocks.get(&seq_id).map(|(_, h)| *h).unwrap_or(hi_now);
+        if cursor_now >= block_hi {
+            // Reserve [hi_now, hi_now + SEQ_BLOCK), clamped to the type's
+            // maximum. A block never hands out a value above `max`.
+            let new_hi = hi_now.saturating_add(SEQ_BLOCK).min(max.saturating_add(1));
+            guard.next.insert(seq_id, new_hi);
+            guard.blocks.insert(seq_id, (hi_now, new_hi));
+            // Durability before hand-out: persist `.seq` so a crash before
+            // the batch is logged still cannot reissue a handed-out value
+            // (review issue 5). The WAL record is logged later, under the
+            // same lock as the rows that use this block.
+            self.persist_locked(&guard.next)?;
+            guard
+                .pending
+                .entry(seq_id)
+                .and_modify(|v| *v = (*v).max(new_hi))
+                .or_insert(new_hi);
+        }
+        let (cursor, _) = guard.blocks.get_mut(&seq_id).expect("block reserved above");
+        let value = *cursor;
+        *cursor += 1;
+        Ok(value)
+    }
+
+    /// Pending high-water reservations for the locked leader log+apply
+    /// path, at most one per sequence. They stay pending until
+    /// [`Self::mark_logged`]: a statement that fails must not lose a mark
+    /// that later rows of the same block depend on.
+    pub(crate) fn pending(&self) -> Vec<(u64, i64)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.iter().map(|(id, hi)| (*id, *hi)).collect()
+    }
+
+    /// These marks are now in the log.
+    pub(crate) fn mark_logged(&self, marks: &[(u64, i64)]) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, hi) in marks {
+            if guard.pending.get(id).is_some_and(|p| p <= hi) {
+                guard.pending.remove(id);
+            }
+        }
+    }
+
+    /// Absolute max-set observation of a committed high-water mark, used by
+    /// WAL apply and replay (leaders and followers alike). Never decreases.
+    ///
+    /// The durable `.seq` is written **before the caller counts the record
+    /// as applied** (apply calls this from `apply_kind_locked`, ahead of
+    /// `set_applied`). Replay does not revisit records below the on-disk
+    /// replay floor — `ReplState::is_on_disk` skips every non-transaction
+    /// record there — so a replica that only kept the mark in memory would
+    /// lose it on restart and could reissue ids after promotion. Persisting
+    /// here makes `.seq` the authority on every node, not just the allocator.
+    pub(crate) fn observe(&self, seq_id: u64, high_water: i64) -> Result<()> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.next.entry(seq_id).or_insert(1);
+        if high_water > *entry {
+            *entry = high_water;
+            // Durable before `set_applied`; on a follower this is the only
+            // write of `.seq` (it never allocates a block itself).
+            self.persist_locked(&guard.next)?;
+        }
+        // An observed high-water invalidates a live block only when it
+        // reaches *beyond* the block's ceiling. An observation equal to the
+        // ceiling is our own just-logged reservation (the SeqAlloc is in the
+        // same batch as its rows): the block is still valid and must keep
+        // handing out its remaining values, not skip a whole block.
+        if guard
+            .blocks
+            .get(&seq_id)
+            .is_some_and(|&(_, hi)| hi < high_water)
+        {
+            guard.blocks.remove(&seq_id);
+        }
+        Ok(())
+    }
+
+    /// Whole-file rewrite of `.seq`, temp + fsync + rename + parent dir sync
+    /// (the `.schema` writing discipline), so a crash mid-write leaves either
+    /// the old file or the new one, never a torn line.
+    fn persist_locked(&self, next: &BTreeMap<u64, i64>) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let path = seq_file_path(root);
+        let mut text = String::new();
+        for (id, hi) in next {
+            text.push_str(&format!("{id}\t{hi}\n"));
+        }
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                crate::partition::sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Test hook: force a sequence's durable high-water (used to exercise
+    /// exhaustion without inserting thousands of rows). Only available with
+    /// the fault-injection feature / in unit tests.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn set_next_for_test(&self, seq_id: u64, high_water: i64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next.insert(seq_id, high_water);
+        guard.blocks.remove(&seq_id);
+    }
+
+    /// Test hook: number of `wal.append` calls `next_value` made directly,
+    /// bypassing the locked leader log+apply path. Must stay at zero once
+    /// `SeqAlloc` records are emitted from the locked commit path.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub(crate) fn direct_wal_appends(&self) -> u64 {
+        self.direct_wal_appends
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn seq_file_path(root: &Path) -> PathBuf {
+    root.join(".seq")
+}

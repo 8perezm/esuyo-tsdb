@@ -4889,6 +4889,7 @@ fn render_column_default(default: &ColumnDefault) -> String {
         }
         ColumnDefault::Symbol(s) => format!("'{}'", s.replace('\'', "''")),
         ColumnDefault::Timestamp(ns) => format!("'{}'", format_timestamp_ns(*ns)),
+        ColumnDefault::NextVal(id) => format!("nextval('sequence_{id}')"),
     }
 }
 
@@ -5226,7 +5227,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 lng(rel.oid),
                 txt(&cdef.name),
                 lng(i as i64 + 1),
-                boolean(false),
+                // Serial columns carry an implied NOT NULL (decision D9);
+                // every other column keeps today's `false`.
+                boolean(matches!(cdef.default, Some(ColumnDefault::NextVal(_)))),
                 lng(pg_type_oid(cdef.ty)),
                 lng(typlen(cdef.ty)),
                 txt(if cdef.ty == ColumnType::Symbol {
@@ -5808,7 +5811,12 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     Some(dflt) => txt(&render_column_default(dflt)),
                     None => nul(),
                 },
-                txt("YES"),
+                // Serial columns are NOT NULL (decision D9).
+                txt(if matches!(cdef.default, Some(ColumnDefault::NextVal(_))) {
+                    "NO"
+                } else {
+                    "YES"
+                }),
                 txt(pg_data_type(cdef.ty)),
                 nul(),
                 nul(),

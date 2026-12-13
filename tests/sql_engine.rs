@@ -1980,13 +1980,17 @@ fn numeric_aliases_float_precision_and_catalog_rows() {
             assert!(engine.execute(sql).is_err(), "expected error for {sql:?}");
         }
         ok(engine, "CREATE TABLE ok53 (ts TIMESTAMP, x FLOAT(53))");
-        // Serial types are deliberately unsupported for now: an
-        // error, never a silently-plain column.
-        assert!(
-            engine
-                .execute("CREATE TABLE ser (ts TIMESTAMP, id SERIAL)")
-                .is_err(),
-            "SERIAL must error, not silently create a plain column"
+        // Task N4: SERIAL is now a real pseudo-type that expands to an
+        // INTEGER column backed by a sequence default, not an error and
+        // never a silently-plain column. It is implicitly NOT NULL (D9).
+        ok(engine, "CREATE TABLE ser (ts TIMESTAMP, id SERIAL)");
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT data_type, is_nullable FROM information_schema.columns \
+                 WHERE table_name = 'ser' AND column_name = 'id'"
+            ),
+            vec![vec![some("integer"), some("NO")]]
         );
     });
 }

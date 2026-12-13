@@ -419,6 +419,11 @@ pub enum ColumnDefault {
     Timestamp(i64),
     /// Numeric default (exact decimal; typmod-applied when stored).
     Numeric(crate::decimal::Decimal),
+    /// Serial sequence default: allocate the next value from sequence
+    /// `seq_id` on the leader (design §10). Legal on integer-family
+    /// columns only; the concrete column type is validated by
+    /// [`validate_schema`] because the default itself carries no type.
+    NextVal(u64),
 }
 
 impl ColumnDefault {
@@ -434,6 +439,10 @@ impl ColumnDefault {
             ColumnDefault::Symbol(_) => ColumnType::Symbol,
             ColumnDefault::Timestamp(_) => ColumnType::Timestamp,
             ColumnDefault::Numeric(_) => ColumnType::Numeric,
+            // `NextVal` is type-polymorphic (Short/Int/Long). `Long` is a
+            // placeholder here; [`validate_schema`] checks the real column
+            // type. Callers that must distinguish use a direct match.
+            ColumnDefault::NextVal(_) => ColumnType::Long,
         }
     }
 }
@@ -639,7 +648,19 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
             _ => {}
         }
         if let Some(default) = &column.default {
-            if default.ty() != column.ty {
+            // `NextVal` is the one type-polymorphic default: legal on any
+            // integer-family column, with the sequence id as its payload.
+            if matches!(default, ColumnDefault::NextVal(_)) {
+                if !matches!(
+                    column.ty,
+                    ColumnType::Short | ColumnType::Int | ColumnType::Long
+                ) {
+                    return Err(Error::InvalidSchemaFile(format!(
+                        "nextval default on non-integer column {:?}",
+                        column.name
+                    )));
+                }
+            } else if default.ty() != column.ty {
                 return Err(Error::InvalidSchemaFile(format!(
                     "default for column {:?} has type {}, expected {}",
                     column.name,
@@ -727,7 +748,8 @@ fn percent_decode(text: &str) -> Result<String> {
 
 /// Encode a column default in the `.schema` v2 `<enc>` grammar:
 /// `b0|b1 | h<i16> | i<i32> | l<i64> | r<f32 decimal> |
-/// f<f64 decimal> | t<ns i64> | s<percent-encoded>`.
+/// f<f64 decimal> | t<ns i64> | s<percent-encoded> |
+/// n<decimal> | q<seq_id u64>`.
 fn encode_default(default: &ColumnDefault) -> String {
     match default {
         ColumnDefault::Bool(b) => (if *b { "b1" } else { "b0" }).to_string(),
@@ -763,6 +785,7 @@ fn encode_default(default: &ColumnDefault) -> String {
         ColumnDefault::Timestamp(ns) => format!("t{ns}"),
         ColumnDefault::Symbol(s) => format!("s{}", percent_encode(s)),
         ColumnDefault::Numeric(v) => format!("n{}", v.to_display_string()),
+        ColumnDefault::NextVal(id) => format!("q{id}"),
     }
 }
 
@@ -810,6 +833,10 @@ fn decode_default(enc: &str) -> Result<ColumnDefault> {
         ("s", encoded) => Ok(ColumnDefault::Symbol(percent_decode(encoded)?)),
         ("n", text) => crate::decimal::Decimal::parse(text)
             .map(ColumnDefault::Numeric)
+            .map_err(|_| bad()),
+        ("q", digits) => digits
+            .parse::<u64>()
+            .map(ColumnDefault::NextVal)
             .map_err(|_| bad()),
         _ => Err(bad()),
     }

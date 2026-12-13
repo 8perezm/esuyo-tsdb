@@ -2287,7 +2287,8 @@ mod tests {
         let target_defs: Vec<ColumnDef> =
             target_indexes.iter().map(|&i| schema[i].clone()).collect();
         let designated = handle.designated_ts_index();
-        let builder = PartitionedColumns::new(schema, &target_indexes, designated);
+        let builder =
+            PartitionedColumns::new_with_sequences(schema, &target_indexes, designated, None);
         CopyInState::new(
             engine,
             spec,
