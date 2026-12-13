@@ -266,7 +266,7 @@ fn compute_perm_streaming(
     ts_def: Option<&ColumnDef>,
     rows: usize,
 ) -> Result<(Vec<u32>, Vec<u64>, usize)> {
-    let sym_mmap = map_column(storage, &cluster_def.name, cluster_def.ty.width())?;
+    let sym_mmap = map_column(storage, &cluster_def.name, cluster_def.width())?;
     let symbols: &[u32] = match &sym_mmap {
         Some(m) => cast_mmap_slice(m, &cluster_def.name)?,
         None => &[],
@@ -328,7 +328,7 @@ fn compute_perm_streaming(
     // ts-ascending (the usual day-partition case needs nothing:
     // stable counting sort already yields ts-ascending slices).
     if let Some(def) = ts_def {
-        if let Some(ts_mmap) = map_column(storage, &def.name, def.ty.width())? {
+        if let Some(ts_mmap) = map_column(storage, &def.name, def.width())? {
             let ts_all: &[i64] = cast_mmap_slice(&ts_mmap, &def.name)?;
             if !attributes::is_sorted(ts_all) {
                 for slot in 0..=num_symbols {
@@ -360,7 +360,7 @@ fn write_permuted_column(
     perm: &[u32],
     out_path: &Path,
 ) -> Result<()> {
-    let width = def.ty.width();
+    let width = def.require_fixed_width()?;
     let mmap = map_column(storage, &def.name, width)?;
     let file = std::fs::File::create(out_path)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file.try_clone()?);
@@ -476,7 +476,7 @@ pub fn seal_partition_dir(
 
     // Row count from the cluster column file (recovery equalised all
     // columns; a missing file means an empty partition).
-    let sym_width = cluster_def.ty.width();
+    let sym_width = cluster_def.width();
     let rows = match std::fs::metadata(storage.join(&cluster_def.name)) {
         Ok(meta) => (meta.len() / sym_width as u64) as usize,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,

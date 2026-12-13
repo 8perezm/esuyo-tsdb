@@ -3328,8 +3328,19 @@ async fn raft_live_copy_survives_leader_reelection() {
     let interim = cluster
         .wait_leader_excluding(leader, Duration::from_secs(30))
         .await;
+    let interim_term = cluster.nodes[interim].st().term();
     cluster.heal_all();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The healed original still calls itself leader of the old term
+    // until it hears from the interim leader.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while cluster.nodes[leader].is_leader() || cluster.nodes[leader].st().term() < interim_term {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original leader never stepped down: {}",
+            cluster.nodes[leader].diag()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     for (i, node) in cluster.nodes.iter().enumerate() {
         if i != leader {
             let rt = node.runtime.as_ref().expect("node runtime");

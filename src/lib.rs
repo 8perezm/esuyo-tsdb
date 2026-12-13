@@ -92,7 +92,8 @@ pub use table::{
 pub use types::{
     format_schema, format_schema_with_header, parse_schema_file_text, parse_schema_text, Batch,
     ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, ParsedSchema, Schema,
-    FLOAT_NULL, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, REAL_NULL_BITS, SHORT_NULL, SYMBOL_NULL,
+    TIMESTAMP_NULL,
 };
 
 /// Current soft `RLIMIT_NOFILE` (unix), or a conservative fallback

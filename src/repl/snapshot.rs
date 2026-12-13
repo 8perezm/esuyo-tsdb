@@ -169,7 +169,7 @@ pub fn create_snapshot(
                 for def in handle.schema() {
                     trunc_limits.insert(
                         format!("{storage_rel_s}/{}", def.name),
-                        visible * def.ty.width() as u64,
+                        visible * def.require_fixed_width()? as u64,
                     );
                 }
             }

@@ -6,8 +6,8 @@ use std::fs;
 
 use common::{col, date, trades_schema};
 use esuyo_tsdb::{
-    Batch, ColumnData, ColumnType, Database, Error, Result, FLOAT_NULL, LONG_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    Batch, ColumnData, ColumnType, Database, Error, Result, FLOAT_NULL, INT_NULL, LONG_NULL,
+    REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 /// 1. Round trip every type incl. nulls, across reopen of the database.
@@ -299,6 +299,117 @@ fn torn_empty_schema_file_is_tolerated_and_rewritten() -> Result<()> {
             fs::read_to_string(bad_dir.join(".schema"))?,
             "not-a-schema-line\n",
             "skipped partition must be left untouched"
+        );
+    }
+    Ok(())
+}
+
+/// Storage round-trip for the new fixed-width types (design §15
+/// task N1): `smallint` 2 B, `integer`/`real` 4 B, NULL sentinels
+/// in-band, across reopen; then recovery after torn trailing
+/// partial bytes drops only the partial tail.
+#[test]
+fn round_trip_short_int_real_and_torn_tail_recovery() -> Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let day = date();
+    {
+        let db = Database::open(&root)?;
+        let mut table = db.create_table(
+            "nums",
+            vec![
+                col("s", ColumnType::Short),
+                col("i", ColumnType::Int),
+                col("r", ColumnType::Real),
+                col("ts", ColumnType::Timestamp),
+            ],
+        )?;
+        let rows = table.append(
+            day,
+            Batch::new(vec![
+                ColumnData::Short(vec![7, SHORT_NULL, -32767, 32767]),
+                ColumnData::Int(vec![42, INT_NULL, -2147483647, 2147483647]),
+                ColumnData::Real(vec![1.5, REAL_NULL, -0.25, 123.5]),
+                ColumnData::Timestamp(vec![100, 200, 300, 400]),
+            ]),
+        )?;
+        assert_eq!(rows, 4);
+        table.flush()?;
+        drop(table);
+        drop(db);
+    }
+    let tdir = root.join("2026.12.11").join("nums");
+    assert_eq!(
+        fs::metadata(tdir.join("s"))?.len(),
+        4 * 2,
+        "smallint is 2 B/row"
+    );
+    assert_eq!(
+        fs::metadata(tdir.join("i"))?.len(),
+        4 * 4,
+        "integer is 4 B/row"
+    );
+    assert_eq!(
+        fs::metadata(tdir.join("r"))?.len(),
+        4 * 4,
+        "real is 4 B/row"
+    );
+    assert_eq!(fs::metadata(tdir.join("ts"))?.len(), 4 * 8);
+
+    {
+        let db = Database::open(&root)?;
+        let table = db.table("nums")?;
+        let partition = table.partition(day)?;
+        assert_eq!(partition.row_count()?, 4);
+        assert_eq!(
+            partition.short_column("s")?,
+            &[7, SHORT_NULL, -32767, 32767]
+        );
+        assert_eq!(
+            partition.int_column("i")?,
+            &[42, INT_NULL, -2147483647, 2147483647]
+        );
+        let reals = partition.real_column("r")?;
+        assert_eq!(reals[0], 1.5);
+        assert!(reals[1].is_nan(), "real null is NaN sentinel");
+        assert_eq!(reals[2], -0.25);
+        assert_eq!(reals[3], 123.5);
+        drop(partition);
+        drop(table);
+        // Torn append: partial trailing bytes on two columns (a
+        // crash mid-flush), torn while the database is open but no
+        // partition/writer handle is alive, so the explicit
+        // recovery pass below is the one that must drop only the
+        // partial tails and keep all 4 whole rows intact.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(tdir.join("s"))?;
+            f.write_all(&[0xAB])?;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(tdir.join("i"))?;
+            f.write_all(&[1, 2, 3])?;
+        }
+        let report = db.recover_partition("nums", day)?;
+        assert_eq!(report.row_count, 4, "whole rows survive: {report:?}");
+        assert!(
+            report.partial_bytes_dropped > 0,
+            "partial tail bytes reported dropped: {report:?}"
+        );
+        assert_eq!(fs::metadata(tdir.join("s"))?.len(), 4 * 2);
+        assert_eq!(fs::metadata(tdir.join("i"))?.len(), 4 * 4);
+        let table = db.table("nums")?;
+        let partition = table.partition(day)?;
+        assert_eq!(partition.row_count()?, 4);
+        assert_eq!(
+            partition.short_column("s")?,
+            &[7, SHORT_NULL, -32767, 32767]
+        );
+        assert_eq!(
+            partition.int_column("i")?,
+            &[42, INT_NULL, -2147483647, 2147483647]
         );
     }
     Ok(())

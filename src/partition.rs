@@ -885,9 +885,14 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
     let storage = resolve_storage_dir(partition_root);
     let mut min = usize::MAX;
     for def in schema {
+        // Variable-tier numeric (width 0, task N6): no fixed-width
+        // row derivation exists yet; report 0 rows.
+        if def.width() == 0 {
+            return 0;
+        }
         match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
-                min = min.min((meta.len() / def.ty.width() as u64) as usize);
+                min = min.min((meta.len() / def.width() as u64) as usize);
             }
             Err(_) => return 0,
         }
@@ -916,11 +921,14 @@ pub fn truncate_partition_tail(
     if !partition_root.is_dir() {
         return Ok(0);
     }
+    for def in schema {
+        def.require_fixed_width()?;
+    }
     let storage = resolve_storage_dir(partition_root);
     let mut actual = usize::MAX;
     for def in schema {
         match fs::metadata(storage.join(&def.name)) {
-            Ok(meta) => actual = actual.min((meta.len() / def.ty.width() as u64) as usize),
+            Ok(meta) => actual = actual.min((meta.len() / def.width() as u64) as usize),
             Err(_) => actual = 0,
         }
     }
@@ -928,7 +936,7 @@ pub fn truncate_partition_tail(
     let keep = (keep_rows as usize).min(actual);
     for def in schema {
         let file_path = storage.join(&def.name);
-        let desired = keep_rows.saturating_mul(def.ty.width() as u64);
+        let desired = keep_rows.saturating_mul(def.width() as u64);
         if let Ok(meta) = fs::metadata(&file_path) {
             if meta.len() > desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
@@ -999,6 +1007,9 @@ pub(crate) fn publish_new_partition(
     schema: &[ColumnDef],
     expected_rows: u64,
 ) -> Result<usize> {
+    for def in schema {
+        def.require_fixed_width()?;
+    }
     let staging = partition_root.join(copy_tmp_dir_name(txid));
     if staging.is_dir() {
         // fsync staging files + dir before the rename (followers
@@ -1043,7 +1054,7 @@ pub(crate) fn publish_new_partition(
                 let mut rows = usize::MAX;
                 for def in schema {
                     match fs::metadata(path.join(&def.name)) {
-                        Ok(meta) => rows = rows.min((meta.len() / def.ty.width() as u64) as usize),
+                        Ok(meta) => rows = rows.min((meta.len() / def.width() as u64) as usize),
                         Err(_) => {
                             rows = 0;
                             break;
@@ -1221,7 +1232,7 @@ pub(crate) fn rollback_segment_rename(
         if seg.exists() {
             continue;
         }
-        let want = row_count.saturating_mul(def.ty.width() as u64);
+        let want = row_count.saturating_mul(def.require_fixed_width()? as u64);
         let live_len = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
         if live_len == want && want > 0 {
             rename_replace(&live, &seg)?;
@@ -1331,7 +1342,7 @@ pub(crate) fn merge_segment_into_live(
     if start_row == 0 && row_count > 0 {
         let mut zero_ok = true;
         for def in schema {
-            let want = row_count.saturating_mul(def.ty.width() as u64);
+            let want = row_count.saturating_mul(def.require_fixed_width()? as u64);
             let seg = partition_root.join(seg_file_name(txid, &def.name));
             let seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
             let live_len = fs::metadata(storage.join(&def.name))
@@ -1361,8 +1372,9 @@ pub(crate) fn merge_segment_into_live(
         }
     }
     for def in schema {
+        def.require_fixed_width()?;
         let seg = partition_root.join(seg_file_name(txid, &def.name));
-        let want = row_count.saturating_mul(def.ty.width() as u64);
+        let want = row_count.saturating_mul(def.width() as u64);
         match fs::metadata(&seg) {
             Ok(meta) if meta.len() == want => {}
             Ok(meta) => {
@@ -1389,7 +1401,7 @@ pub(crate) fn merge_segment_into_live(
     for def in schema {
         let seg_path = partition_root.join(seg_file_name(txid, &def.name));
         let live_path = storage.join(&def.name);
-        let width = def.ty.width() as u64;
+        let width = def.require_fixed_width()? as u64;
         let mut src = File::open(&seg_path)?;
         let mut dst = OpenOptions::new()
             .create(true)
@@ -1951,7 +1963,7 @@ pub fn cleanup_partition_generations(
         let mut rows: Option<usize> = None;
         for def in schema {
             let meta = fs::metadata(dir.join(&def.name)).ok()?;
-            let width = def.ty.width() as u64;
+            let width = def.width() as u64;
             if width == 0 || meta.len() % width != 0 {
                 return None;
             }
@@ -2266,6 +2278,11 @@ fn recover_partition_dir_inner(
     if !path.is_dir() {
         return Ok(report);
     }
+    // Variable-tier numeric columns have no fixed width to derive
+    // rows from (task N6); fail cleanly rather than dividing by 0.
+    for column in schema {
+        column.require_fixed_width()?;
+    }
     let mut storage = resolve_storage_dir(path);
     // Phase A (read-only): snapshot column metadata. The missing-file
     // check runs before ANY modification (including generation
@@ -2280,7 +2297,7 @@ fn recover_partition_dir_inner(
                 if meta.len() > 0 {
                     any_nonempty_present = true;
                 }
-                let width = column.ty.width() as u64;
+                let width = column.width() as u64;
                 let partial = (meta.len() % width) as usize;
                 report.partial_bytes_dropped = report.partial_bytes_dropped.saturating_add(partial);
                 row_counts.push((meta.len() / width) as usize);
@@ -2324,7 +2341,7 @@ fn recover_partition_dir_inner(
                         if meta.len() > 0 {
                             any_nonempty_present = true;
                         }
-                        let width = column.ty.width() as u64;
+                        let width = column.width() as u64;
                         let partial = (meta.len() % width) as usize;
                         report.partial_bytes_dropped =
                             report.partial_bytes_dropped.saturating_add(partial);
@@ -2358,7 +2375,7 @@ fn recover_partition_dir_inner(
     if implausible {
         for (column, &rows) in schema.iter().zip(row_counts.iter()) {
             if rows > min_rows {
-                let desired = (min_rows as u64).saturating_mul(column.ty.width() as u64);
+                let desired = (min_rows as u64).saturating_mul(column.width() as u64);
                 let q = quarantine_suffix(&storage.join(&column.name), desired)?;
                 report.quarantined_files.push(q);
             }
@@ -2367,7 +2384,7 @@ fn recover_partition_dir_inner(
     for column in schema.iter() {
         let file_path = storage.join(&column.name);
         if let Ok(meta) = fs::metadata(&file_path) {
-            let desired = (min_rows as u64).saturating_mul(column.ty.width() as u64);
+            let desired = (min_rows as u64).saturating_mul(column.width() as u64);
             if meta.len() != desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
                 file.set_len(desired)?;
@@ -2946,7 +2963,7 @@ impl Partition {
     pub(crate) fn physical_min_row_count(&self) -> usize {
         let mut min_rows: Option<usize> = None;
         for column in &self.schema {
-            let width = column.ty.width() as u64;
+            let width = column.width() as u64;
             let count = match fs::metadata(self.storage_dir.join(&column.name)) {
                 Ok(metadata) => metadata.len().checked_div(width).map_or(0, |n| n as usize),
                 Err(_) => 0,
@@ -2991,7 +3008,7 @@ impl Partition {
             // check below instead of silently reading as fewer rows.
             let count = match fs::metadata(&path) {
                 Ok(metadata) => {
-                    let width = column.ty.width() as u64;
+                    let width = column.require_fixed_width()? as u64;
                     if !metadata.len().is_multiple_of(width) {
                         return Err(Error::CorruptColumnFile(format!(
                             "{}: length {} is not a multiple of width {width}",
@@ -3106,7 +3123,7 @@ impl Partition {
                 if len == 0 {
                     None
                 } else {
-                    let width = column.ty.width() as u64;
+                    let width = column.require_fixed_width()? as u64;
                     if !len.is_multiple_of(width) {
                         return Err(Error::CorruptColumnFile(format!(
                             "{}: length {len} is not a multiple of width {width}",
@@ -3151,8 +3168,8 @@ impl Partition {
     /// Reinterpret mmap bytes as a fixed-width typed slice.
     ///
     /// # Safety
-    /// `T` must be one of the engine's plain-old-data column types (`u8`, `u32`,
-    /// `i64`, `f64`). Mmap bases are page-aligned, far stricter than the
+    /// `T` must be one of the engine's plain-old-data column types (`u8`, `i16`,
+    /// `i32`, `u32`, `f32`, `i64`, `f64`). Mmap bases are page-aligned, far stricter than the
     /// alignment of any column type, and the byte length is checked to be a
     /// multiple of `size_of::<T>()` before casting.
     unsafe fn cast_slice<'a, T>(bytes: &'a [u8], column: &str) -> Result<&'a [T]> {
@@ -3200,9 +3217,27 @@ impl Partition {
         self.typed_slice(idx)
     }
 
+    /// Short column borrowed from the mmap. [`crate::SHORT_NULL`] marks nulls.
+    pub fn short_column(&self, name: &str) -> Result<&[i16]> {
+        let idx = self.typed_index(name, ColumnType::Short)?;
+        self.typed_slice(idx)
+    }
+
+    /// Int column borrowed from the mmap. [`crate::INT_NULL`] marks nulls.
+    pub fn int_column(&self, name: &str) -> Result<&[i32]> {
+        let idx = self.typed_index(name, ColumnType::Int)?;
+        self.typed_slice(idx)
+    }
+
     /// Long column borrowed from the mmap. [`crate::LONG_NULL`] marks nulls.
     pub fn long_column(&self, name: &str) -> Result<&[i64]> {
         let idx = self.typed_index(name, ColumnType::Long)?;
+        self.typed_slice(idx)
+    }
+
+    /// Real column borrowed from the mmap. NaN marks nulls.
+    pub fn real_column(&self, name: &str) -> Result<&[f32]> {
+        let idx = self.typed_index(name, ColumnType::Real)?;
         self.typed_slice(idx)
     }
 
@@ -3235,10 +3270,21 @@ impl Partition {
         };
         Ok(match ty {
             ColumnType::Bool => ColumnSlice::Bool(self.bool_column(name)?),
+            ColumnType::Short => ColumnSlice::Short(self.short_column(name)?),
+            ColumnType::Int => ColumnSlice::Int(self.int_column(name)?),
             ColumnType::Long => ColumnSlice::Long(self.long_column(name)?),
+            ColumnType::Real => ColumnSlice::Real(self.real_column(name)?),
             ColumnType::Float => ColumnSlice::Float(self.float_column(name)?),
             ColumnType::Symbol => ColumnSlice::Symbol(self.symbol_column(name)?),
             ColumnType::Timestamp => ColumnSlice::Timestamp(self.timestamp_column(name)?),
+            // Numeric storage (fixed tiers and variable tier) lands
+            // in tasks N3/N6; the schema representation is already
+            // plumbed (typmod), so fail cleanly here.
+            ColumnType::Numeric => {
+                return Err(Error::Unsupported(format!(
+                    "numeric column {name:?} has no storage slice until task N3"
+                )))
+            }
         })
     }
 
@@ -3283,18 +3329,21 @@ mod tests {
                 ty: ColumnType::Timestamp,
                 id: 0,
                 default: None,
+                typmod: -1,
             },
             ColumnDef {
                 name: "sym".to_string(),
                 ty: ColumnType::Symbol,
                 id: 0,
                 default: None,
+                typmod: -1,
             },
             ColumnDef {
                 name: "px".to_string(),
                 ty: ColumnType::Float,
                 id: 0,
                 default: None,
+                typmod: -1,
             },
         ]
     }
@@ -3365,7 +3414,7 @@ mod tests {
         fs::create_dir_all(&part).expect("partition dir");
         crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
         for def in schema() {
-            write_file(&part, &def.name, rows * def.ty.width());
+            write_file(&part, &def.name, rows * def.width());
         }
         part
     }
@@ -3498,14 +3547,14 @@ mod tests {
         fs::create_dir_all(&staging).expect("staging");
         crate::types::write_schema_file(&part_new.join(".schema"), &schema()).expect("schema");
         for def in schema() {
-            write_file(&staging, &def.name, 3 * def.ty.width());
+            write_file(&staging, &def.name, 3 * def.width());
         }
         // Segment: 2 live rows + 2 segment rows.
         let part_seg = journal_root(dir.path(), date, 2);
         for def in schema() {
             fs::write(
                 part_seg.join(seg_file_name(12, &def.name)),
-                vec![0u8; 2 * def.ty.width()],
+                vec![0u8; 2 * def.width()],
             )
             .expect("segment file");
         }
@@ -3568,8 +3617,8 @@ mod tests {
         fs::create_dir_all(&gen1).expect("gen1");
         fs::create_dir_all(&gen2).expect("gen2");
         for def in schema() {
-            write_file(&gen1, &def.name, 2 * def.ty.width());
-            write_file(&gen2, &def.name, 3 * def.ty.width());
+            write_file(&gen1, &def.name, 2 * def.width());
+            write_file(&gen2, &def.name, 3 * def.width());
         }
         fs::write(part.join(CURRENT_FILE), "gen-000001\n").expect("CURRENT");
         // Stale flags describing the superseded generation must be
@@ -3615,7 +3664,7 @@ mod tests {
         fs::create_dir_all(&staging).expect("staging");
         crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
         for def in schema() {
-            write_file(&staging, &def.name, 3 * def.ty.width());
+            write_file(&staging, &def.name, 3 * def.width());
         }
         set_staging_sync_fault(true);
         let res = publish_new_partition(&part, 77, &schema(), 3);
@@ -3668,7 +3717,7 @@ mod tests {
         let part_dir = dir.path().join("part");
         fs::create_dir_all(&part_dir).expect("part dir");
         for def in schema() {
-            write_file(&part_dir, &def.name, def.ty.width());
+            write_file(&part_dir, &def.name, def.width());
         }
         let mut part = Partition::new(
             part_dir,
