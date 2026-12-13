@@ -188,6 +188,12 @@ struct Inner {
     node_id: String,
     applied_seq: u64,
     last_write_seq: u64,
+    /// Earliest log seq of a still-open transaction, `0` if none.
+    /// The in-memory `applied_seq` keeps advancing (reads, acks and
+    /// replica lag depend on it); the persisted value and WAL
+    /// compaction stay below this seq. In memory only, rebuilt by
+    /// WAL replay / the Raft startup scan.
+    blocked_before_seq: u64,
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
     wal: Option<Arc<Wal>>,
@@ -242,6 +248,7 @@ impl ReplState {
             node_id: config.node_id.clone(),
             applied_seq: 0,
             last_write_seq: 0,
+            blocked_before_seq: 0,
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
             wal: None,
@@ -382,7 +389,7 @@ impl ReplState {
             g.role.as_str(),
             g.term,
             g.node_id,
-            g.applied_seq,
+            Self::durable(g),
             g.last_write_seq,
             g.leader_addr.clone().unwrap_or_default()
         );
@@ -574,6 +581,40 @@ impl ReplState {
         }
         Ok(())
     }
+    /// `applied_seq` as it may be persisted or compacted up to: below
+    /// the earliest record of any open transaction (design §5.2), so a
+    /// restart replays that transaction from the log.
+    fn durable(g: &Inner) -> u64 {
+        if g.blocked_before_seq > 0 {
+            g.applied_seq.min(g.blocked_before_seq - 1)
+        } else {
+            g.applied_seq
+        }
+    }
+
+    /// See [`Self::durable`]. Use this, not [`Self::applied_seq`], to
+    /// decide what the WAL may drop.
+    pub fn durable_applied_seq(&self) -> u64 {
+        Self::durable(&self.lock_inner())
+    }
+
+    /// Current blocked watermark (`0` = no open transaction; see
+    /// the `Inner::blocked_before_seq` field docs).
+    pub fn blocked_before_seq(&self) -> u64 {
+        self.lock_inner().blocked_before_seq
+    }
+
+    /// Set the blocked watermark from the apply layer's tx
+    /// registry (earliest still-open tx first seq, or `0`). Called
+    /// by TX apply/recovery paths whenever the open-tx set changes.
+    pub fn set_blocked_before(&self, seq: u64) {
+        {
+            let mut g = self.lock_inner();
+            g.blocked_before_seq = seq;
+        }
+        self.changed.notify_all();
+    }
+
     /// Advance `applied_seq` in memory only. The persisted value is
     /// written lazily (role/term changes, snapshot install, replay
     /// completion, explicit [`Self::persist_state`]): the WAL is the
@@ -612,10 +653,14 @@ impl ReplState {
     /// where local state is discarded wholesale and the persisted
     /// watermark must not keep claiming entries the log no longer
     /// has; the node then re-syncs from the leader's snapshot.
+    /// Also clears the blocked watermark: the log it referred to is
+    /// gone, and the engine-side tx registry is reset on the same
+    /// wholesale-restart paths (snapshot swap / process restart).
     pub fn force_set_applied_persisted(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
             g.applied_seq = seq;
+            g.blocked_before_seq = 0;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -764,7 +809,15 @@ impl ReplState {
             None => return Ok(()),
         };
         let retain_bytes = self.config.wal_retain_bytes;
-        let applied = self.applied_seq();
+        let applied = self.durable_applied_seq();
+        let blocked = self.blocked_before_seq();
+        let keep = |before: u64| {
+            if blocked > 0 {
+                before.min(blocked)
+            } else {
+                before
+            }
+        };
         if retain_bytes == 0 {
             // Segment-count retention only.
             if self.config.wal_retain_segments > 0 {
@@ -774,7 +827,7 @@ impl ReplState {
                     if let Some(&(_, last, _)) = infos.get(cut_idx.saturating_sub(1)) {
                         // Compact before first retained segment's first seq.
                         let before = infos.get(cut_idx).map(|(f, _, _)| *f).unwrap_or(last + 1);
-                        wal.compact_before(before)?;
+                        wal.compact_before(keep(before))?;
                     }
                 }
             }
@@ -807,7 +860,7 @@ impl ReplState {
             let _ = first;
         }
         if let Some(b) = before {
-            wal.compact_before(b)?;
+            wal.compact_before(keep(b))?;
         }
         let _ = applied;
         Ok(())

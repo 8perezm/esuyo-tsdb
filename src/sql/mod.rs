@@ -32,11 +32,18 @@ pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
 pub(crate) mod ts_syntax;
+pub(crate) mod tx;
 pub mod value;
 
 pub use cancel::CancelToken;
 pub use catalog::{SymSnapshot, TableHandle};
 pub use pg_compat::{Prepared, ResultColumnDesc};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use tx::set_tx_fault;
+pub use tx::{
+    TxOutcome, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH,
+};
 pub use value::{ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value};
 
 use std::collections::BTreeMap;
@@ -107,6 +114,10 @@ pub struct Engine {
     /// `execute_params_typed`, plus connection guards in the pg
     /// frontend accept loop.
     metrics: Arc<crate::ops::MetricsRegistry>,
+    /// Open atomic-COPY transactions (design §5.2).
+    pub(crate) tx_registry: std::sync::Mutex<tx::TxRegistry>,
+    /// Resolved-tx outcomes (design §5.3), pruned on take.
+    pub(crate) tx_outcomes: std::sync::Mutex<tx::TxOutcomes>,
 }
 
 impl Engine {
@@ -128,6 +139,8 @@ impl Engine {
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
             metrics: Arc::new(crate::ops::MetricsRegistry::new()),
+            tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
+            tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
         }
     }
 
@@ -151,6 +164,8 @@ impl Engine {
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
             metrics: Arc::new(crate::ops::MetricsRegistry::new()),
+            tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
+            tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
         };
         engine.discover_disk_tables()?;
         if engine.replication().is_some() {
@@ -312,6 +327,7 @@ impl Engine {
     /// rediscover tables after the swap. Catalog handles are dropped so
     /// mmaps/writers release the old files (required on Windows).
     pub(crate) fn close_for_snapshot_swap(&self) -> Result<()> {
+        self.clear_tx_registry();
         {
             let mut catalog = match self.catalog.write() {
                 Ok(g) => g,

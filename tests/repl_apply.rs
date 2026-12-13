@@ -427,3 +427,1039 @@ fn randomized_kill_points_replay_exactly() {
         "expected >=5 kill points, got {kill_points}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Atomic-COPY transaction substrate (design §§2,3,5; task A2)
+// ---------------------------------------------------------------------------
+
+use esuyo_tsdb::repl::record::{TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPurpose};
+use esuyo_tsdb::TxOutcome;
+#[cfg(feature = "fault-inject")]
+use esuyo_tsdb::{
+    set_tx_fault, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH,
+};
+
+/// Serialize TX tests: fault injection is a process-global one-shot,
+/// so a chunk landing in a concurrent test could steal an armed
+/// fault. Holding this lock for every TX test keeps fault windows
+/// exclusive (other test binaries are separate processes).
+static TX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tx_lock() -> std::sync::MutexGuard<'static, ()> {
+    match TX_TEST_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+fn d11() -> esuyo_tsdb::Date {
+    esuyo_tsdb::Date::new(2026, 12, 11).expect("date")
+}
+fn d12() -> esuyo_tsdb::Date {
+    esuyo_tsdb::Date::new(2026, 12, 12).expect("date")
+}
+
+fn tx_cols(rows: &[(i64, &str, f64)]) -> Vec<ColumnData> {
+    vec![
+        ColumnData::Timestamp(rows.iter().map(|r| r.0).collect()),
+        ColumnData::SymbolStr(rows.iter().map(|r| Some(r.1.to_string())).collect()),
+        ColumnData::Float(rows.iter().map(|r| r.2).collect()),
+    ]
+}
+
+fn tx_cols5(rows: &[(i64, &str, f64, bool, i64)]) -> Vec<ColumnData> {
+    vec![
+        ColumnData::Timestamp(rows.iter().map(|r| r.0).collect()),
+        ColumnData::SymbolStr(rows.iter().map(|r| Some(r.1.to_string())).collect()),
+        ColumnData::Float(rows.iter().map(|r| r.2).collect()),
+        ColumnData::Bool(rows.iter().map(|r| r.3 as u8).collect()),
+        ColumnData::Long(rows.iter().map(|r| r.4).collect()),
+    ]
+}
+
+fn tx_part(
+    date: esuyo_tsdb::Date,
+    placement: TxPlacement,
+    start_row: u64,
+    rows: &[(i64, &str, f64)],
+) -> TxPartitionChunk {
+    TxPartitionChunk {
+        date,
+        placement,
+        start_row,
+        columns: tx_cols(rows),
+    }
+}
+
+fn tx_begin(seq: u64, txid: u64) -> LogRecord {
+    tx_begin_v(seq, txid, 1)
+}
+
+fn tx_begin_v(seq: u64, txid: u64, schema_version: u64) -> LogRecord {
+    LogRecord::new(
+        seq,
+        1,
+        RecordKind::TxBegin {
+            txid,
+            table: "trades".to_string(),
+            schema_version,
+            purpose: TxPurpose::Copy,
+        },
+    )
+}
+
+fn tx_chunk(seq: u64, txid: u64, chunk_seq: u64, partitions: Vec<TxPartitionChunk>) -> LogRecord {
+    LogRecord::new(
+        seq,
+        1,
+        RecordKind::TxChunk {
+            txid,
+            chunk_seq,
+            partitions,
+        },
+    )
+}
+
+fn tx_commit(
+    seq: u64,
+    txid: u64,
+    partitions: &[(esuyo_tsdb::Date, TxPlacement, u64, u64)],
+) -> LogRecord {
+    tx_commit_v(seq, txid, 1, partitions)
+}
+
+fn tx_commit_v(
+    seq: u64,
+    txid: u64,
+    schema_version: u64,
+    partitions: &[(esuyo_tsdb::Date, TxPlacement, u64, u64)],
+) -> LogRecord {
+    LogRecord::new(
+        seq,
+        1,
+        RecordKind::TxCommit {
+            txid,
+            table: "trades".to_string(),
+            schema_version,
+            partitions: partitions
+                .iter()
+                .map(
+                    |(date, placement, start_row, row_count)| TxPartitionCommit {
+                        date: *date,
+                        placement: *placement,
+                        start_row: *start_row,
+                        row_count: *row_count,
+                    },
+                )
+                .collect(),
+        },
+    )
+}
+
+fn tx_abort(seq: u64, txid: u64) -> LogRecord {
+    LogRecord::new(seq, 1, RecordKind::TxAbort { txid })
+}
+
+/// Replica engine with the 3-column `trades` table created (seq 1).
+fn tx_engine(
+    node: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<Engine>,
+    Arc<ReplState>,
+    std::path::PathBuf,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(dir.path(), Role::Replica, node);
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+        },
+    );
+    engine.apply_log_record(&create).expect("create");
+    (dir, engine, state, root)
+}
+
+fn seed_append(engine: &Engine, seq: u64, rows: &[(i64, &str, f64)]) {
+    let rec = LogRecord::new(
+        seq,
+        1,
+        RecordKind::Append {
+            table: "trades".to_string(),
+            date: d11(),
+            start_row: 0,
+            columns: tx_cols(rows),
+        },
+    );
+    engine.apply_log_record(&rec).expect("seed append");
+}
+
+#[test]
+fn tx_inplace_invisible_until_commit_and_blocked_applied() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-inplace");
+    engine.apply_log_record(&tx_begin(2, 100)).expect("begin");
+    // Blocked: applied_seq must not reach the BEGIN seq while open.
+    assert_eq!(state.durable_applied_seq(), 1);
+    assert_eq!(state.blocked_before_seq(), 2);
+
+    engine
+        .apply_log_record(&tx_chunk(
+            3,
+            100,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                0,
+                &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+            )],
+        ))
+        .expect("chunk0");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            100,
+            1,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                2,
+                &[(ts(2), "AAPL", 3.0)],
+            )],
+        ))
+        .expect("chunk1");
+    // Landed bytes are invisible and the watermark is still blocked.
+    assert_eq!(count(&engine, "trades"), 0);
+    assert_eq!(state.durable_applied_seq(), 1);
+
+    engine
+        .apply_log_record(&tx_commit(5, 100, &[(d11(), TxPlacement::InPlace, 0, 3)]))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), 3);
+    assert_eq!(state.durable_applied_seq(), 5);
+    assert_eq!(state.blocked_before_seq(), 0);
+    assert_eq!(engine.take_tx_outcome(100), Some(TxOutcome::Committed));
+}
+
+#[test]
+fn tx_abort_truncates_tail_and_releases() {
+    let _g = tx_lock();
+    let (_dir, engine, state, root) = tx_engine("tx-abort");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    assert_eq!(count(&engine, "trades"), 2);
+
+    engine.apply_log_record(&tx_begin(3, 101)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            101,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                2,
+                &[(ts(2), "NVDA", 3.0), (ts(3), "NVDA", 4.0)],
+            )],
+        ))
+        .expect("chunk");
+    assert_eq!(count(&engine, "trades"), 2, "tail invisible before abort");
+
+    engine.apply_log_record(&tx_abort(5, 101)).expect("abort");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(state.durable_applied_seq(), 5);
+    assert_eq!(engine.take_tx_outcome(101), Some(TxOutcome::Aborted));
+    // Physical tail truncated back to the recorded start (2 rows).
+    let ts_len = std::fs::metadata(root.join("2026.12.11").join("trades").join("ts"))
+        .expect("ts file")
+        .len();
+    assert_eq!(ts_len, 16, "in-place tail physically truncated on abort");
+}
+
+#[test]
+fn tx_chunk_gap_is_loggap_and_duplicate_skips() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-gap");
+    engine.apply_log_record(&tx_begin(2, 102)).expect("begin");
+
+    // chunk_seq=1 before 0 is a gap: fail-stop, nothing landed.
+    let gap = tx_chunk(
+        3,
+        102,
+        1,
+        vec![tx_part(
+            d11(),
+            TxPlacement::InPlace,
+            0,
+            &[(ts(0), "AAPL", 1.0)],
+        )],
+    );
+    let err = engine.apply_log_record(&gap);
+    assert!(
+        matches!(err, Err(Error::LogGap(_))),
+        "gap must LogGap, got {err:?}"
+    );
+    assert_eq!(count(&engine, "trades"), 0);
+
+    let c0 = tx_chunk(
+        4,
+        102,
+        0,
+        vec![tx_part(
+            d11(),
+            TxPlacement::InPlace,
+            0,
+            &[(ts(0), "AAPL", 1.0)],
+        )],
+    );
+    engine.apply_log_record(&c0).expect("chunk0");
+    // Duplicate chunk_seq (redo) skips the bytes.
+    let dup = tx_chunk(
+        5,
+        102,
+        0,
+        vec![tx_part(
+            d11(),
+            TxPlacement::InPlace,
+            0,
+            &[(ts(0), "AAPL", 1.0)],
+        )],
+    );
+    engine
+        .apply_log_record(&dup)
+        .expect("duplicate chunk skipped");
+    assert_eq!(state.durable_applied_seq(), 1, "still blocked at BEGIN-1");
+
+    engine
+        .apply_log_record(&tx_commit(6, 102, &[(d11(), TxPlacement::InPlace, 0, 1)]))
+        .expect("commit");
+    assert_eq!(
+        count(&engine, "trades"),
+        1,
+        "duplicate must not double-land"
+    );
+}
+
+#[test]
+fn tx_newpartition_commit_and_redo() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-newpart");
+    engine.apply_log_record(&tx_begin(2, 103)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            3,
+            103,
+            0,
+            vec![tx_part(
+                d12(),
+                TxPlacement::NewPartition,
+                0,
+                &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+            )],
+        ))
+        .expect("chunk");
+    assert_eq!(count(&engine, "trades"), 0, "staging generation invisible");
+
+    let commit = tx_commit(4, 103, &[(d12(), TxPlacement::NewPartition, 0, 2)]);
+    engine.apply_log_record(&commit).expect("commit");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(state.durable_applied_seq(), 4);
+
+    // Redo (same commit record again, and a late chunk): no-ops via
+    // the cached outcome.
+    engine.apply_log_record(&commit).expect("commit redo");
+    let late = tx_chunk(
+        5,
+        103,
+        0,
+        vec![tx_part(
+            d12(),
+            TxPlacement::NewPartition,
+            0,
+            &[(ts(0), "AAPL", 1.0)],
+        )],
+    );
+    engine
+        .apply_log_record(&late)
+        .expect("chunk after resolve skipped");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(engine.take_tx_outcome(103), Some(TxOutcome::Committed));
+}
+
+#[test]
+fn tx_segment_merge_at_visible_end_and_redo() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-segment");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    engine.apply_log_record(&tx_begin(3, 104)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            104,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                2,
+                &[(ts(2), "NVDA", 3.0), (ts(3), "NVDA", 4.0)],
+            )],
+        ))
+        .expect("chunk");
+    assert_eq!(count(&engine, "trades"), 2, "segment invisible until merge");
+
+    let commit = tx_commit(5, 104, &[(d11(), TxPlacement::Segment, 2, 2)]);
+    engine.apply_log_record(&commit).expect("commit");
+    assert_eq!(count(&engine, "trades"), 4);
+    assert_eq!(state.durable_applied_seq(), 5);
+
+    engine.apply_log_record(&commit).expect("commit redo no-op");
+    assert_eq!(count(&engine, "trades"), 4, "redo must not re-merge");
+    assert_eq!(engine.take_tx_outcome(104), Some(TxOutcome::Committed));
+}
+
+#[test]
+fn tx_stale_schema_commit_discards_whole() {
+    let _g = tx_lock();
+    let (_dir, engine, state, root) = tx_engine("tx-stale");
+    engine.apply_log_record(&tx_begin(2, 105)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            3,
+            105,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                0,
+                &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+            )],
+        ))
+        .expect("chunk");
+
+    // Stale schema_version at COMMIT: whole tx discarded, outcome
+    // recorded, watermark advances (never wedged).
+    engine
+        .apply_log_record(&tx_commit_v(
+            4,
+            105,
+            999,
+            &[(d11(), TxPlacement::InPlace, 0, 2)],
+        ))
+        .expect("stale commit discards, does not fail-stop");
+    assert_eq!(count(&engine, "trades"), 0);
+    assert_eq!(state.durable_applied_seq(), 4);
+    assert!(matches!(
+        engine.take_tx_outcome(105),
+        Some(TxOutcome::SchemaChanged(_))
+    ));
+    let ts_len = std::fs::metadata(root.join("2026.12.11").join("trades").join("ts"))
+        .expect("ts file")
+        .len();
+    assert_eq!(ts_len, 0, "stale-schema tail physically discarded");
+}
+
+#[test]
+fn tx_duplicate_begin_and_unknown_abort_are_noops() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-dupbegin");
+    engine.apply_log_record(&tx_begin(2, 106)).expect("begin");
+    engine
+        .apply_log_record(&tx_begin(3, 106))
+        .expect("duplicate begin no-op");
+    assert_eq!(state.blocked_before_seq(), 2, "anchor stays at first BEGIN");
+
+    // Same txid, different schema_version: discard + LogGap.
+    let err = engine.apply_log_record(&tx_begin_v(4, 106, 2));
+    assert!(
+        matches!(err, Err(Error::LogGap(_))),
+        "txid reuse must LogGap, got {err:?}"
+    );
+    assert_eq!(state.blocked_before_seq(), 0, "old staging discarded");
+
+    // Abort of an unknown tx: no-op success, outcome recorded.
+    engine
+        .apply_log_record(&tx_abort(5, 9999))
+        .expect("unknown abort");
+    assert_eq!(state.durable_applied_seq(), 5);
+    assert_eq!(engine.take_tx_outcome(9999), Some(TxOutcome::Aborted));
+}
+
+#[test]
+fn tx_seal_deferred_while_inplace_open_then_drained_on_abort() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(dir.path(), Role::Replica, "tx-seal");
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: Some("sym".to_string()),
+        },
+    );
+    engine.apply_log_record(&create).expect("create clustered");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+
+    engine.apply_log_record(&tx_begin(3, 107)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            107,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                2,
+                &[(ts(2), "NVDA", 3.0)],
+            )],
+        ))
+        .expect("chunk");
+    let seal = LogRecord::new(
+        5,
+        1,
+        RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date: d11(),
+        },
+    );
+    engine.apply_log_record(&seal).expect("seal record defers");
+    let current = root.join("2026.12.11").join("trades").join("CURRENT");
+    assert!(
+        !current.exists(),
+        "seal must defer while the in-place tail is open"
+    );
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(
+        state.durable_applied_seq(),
+        2,
+        "watermark still blocked at BEGIN-1"
+    );
+
+    engine.apply_log_record(&tx_abort(6, 107)).expect("abort");
+    assert!(current.exists(), "deferred seal drains after abort");
+    assert_eq!(
+        count(&engine, "trades"),
+        2,
+        "seal must not resurrect the tail"
+    );
+    assert_eq!(state.durable_applied_seq(), 6);
+}
+
+#[test]
+fn tx_batch_chunk_packing_and_nested_batch_rejected() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-batch");
+    let batch = LogRecord::new(
+        2,
+        1,
+        RecordKind::Batch {
+            entries: vec![
+                RecordKind::TxBegin {
+                    txid: 108,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    purpose: TxPurpose::Copy,
+                },
+                RecordKind::TxChunk {
+                    txid: 108,
+                    chunk_seq: 0,
+                    partitions: vec![tx_part(
+                        d11(),
+                        TxPlacement::InPlace,
+                        0,
+                        &[(ts(0), "AAPL", 1.0)],
+                    )],
+                },
+            ],
+        },
+    );
+    engine.apply_log_record(&batch).expect("batch begin+chunk");
+    assert_eq!(count(&engine, "trades"), 0);
+    assert_eq!(
+        state.durable_applied_seq(),
+        1,
+        "batch seq blocked by its BEGIN"
+    );
+    engine
+        .apply_log_record(&tx_commit(3, 108, &[(d11(), TxPlacement::InPlace, 0, 1)]))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), 1);
+
+    let nested = LogRecord::new(
+        4,
+        1,
+        RecordKind::Batch {
+            entries: vec![RecordKind::Batch {
+                entries: vec![RecordKind::Noop],
+            }],
+        },
+    );
+    let err = engine.apply_log_record(&nested);
+    assert!(
+        matches!(err, Err(Error::CorruptLog(_))),
+        "nested Batch must be rejected, got {err:?}"
+    );
+}
+
+#[test]
+fn tx_wal_restart_abandons_open_tx() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let wal_last;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-txrestart");
+        seed(&engine); // seq1 create(5col) + seq2 insert batch; 3 rows total
+        let wal = state.wal().expect("wal");
+        let term = state.term();
+        let begin = wal
+            .append(
+                RecordKind::TxBegin {
+                    txid: 777,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    purpose: TxPurpose::Copy,
+                },
+                term,
+            )
+            .expect("wal begin");
+        let chunk = wal
+            .append(
+                RecordKind::TxChunk {
+                    txid: 777,
+                    chunk_seq: 0,
+                    partitions: vec![TxPartitionChunk {
+                        date: d11(),
+                        placement: TxPlacement::InPlace,
+                        start_row: 2,
+                        columns: tx_cols5(&[
+                            (ts(9), "NVDA", 9.0, true, 9),
+                            (ts(10), "NVDA", 10.0, true, 10),
+                        ]),
+                    }],
+                },
+                term,
+            )
+            .expect("wal chunk");
+        wal_last = chunk.seq;
+        // Leader applied both, then "crashed" (scope drop, no abort).
+        engine.apply_log_record(&begin).expect("apply begin");
+        engine.apply_log_record(&chunk).expect("apply chunk");
+        assert_eq!(count(&engine, "trades"), 3, "tail invisible pre-crash");
+        assert_eq!(begin.seq, 3);
+    }
+    // Restart: replay rebuilds the registry, abandons the open tx,
+    // truncates the tail, and advances applied to the log tail.
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-txrestart");
+    assert_eq!(count(&engine2, "trades"), 3, "abandoned tail must not leak");
+    // The abort is logged, so followers discard the tx too.
+    assert_eq!(state2.durable_applied_seq(), wal_last + 1);
+    let abort = state2
+        .wal()
+        .expect("wal")
+        .read_at(wal_last + 1)
+        .expect("read")
+        .expect("abort record");
+    assert!(matches!(abort.kind, RecordKind::TxAbort { txid: 777 }));
+    assert_eq!(state2.blocked_before_seq(), 0);
+    let ts_len = std::fs::metadata(root.join("2026.12.11").join("trades").join("ts"))
+        .expect("ts file")
+        .len();
+    assert_eq!(ts_len, 16, "2026.12.11 partition back to its 2 seeded rows");
+}
+
+/// Reads, acks and replica lag follow `applied_seq`; only the
+/// persisted value waits for the open tx. A restarted replica keeps the
+/// tx, because its leader is still streaming it.
+#[test]
+fn tx_replica_restart_keeps_open_tx() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let chunk = |seq, chunk_seq, start_row, when| {
+        tx_chunk(
+            seq,
+            55,
+            chunk_seq,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                start_row,
+                &[(ts(when), "AAPL", 1.0)],
+            )],
+        )
+    };
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+        },
+    );
+    {
+        let (engine, state) = repl_engine(&root, Role::Replica, "tx-replica-restart");
+        let wal = state.wal().expect("wal");
+        for record in [create, tx_begin(2, 55), chunk(3, 0, 0, 0)] {
+            wal.append_at(&record).expect("log");
+            engine.apply_log_record(&record).expect("apply");
+        }
+        assert_eq!(state.applied_seq(), 3, "in memory: not held back");
+        assert_eq!(state.durable_applied_seq(), 1);
+        state.persist_state().expect("persist");
+    }
+    let (engine, state) = repl_engine(&root, Role::Replica, "tx-replica-restart");
+    assert_eq!(state.durable_applied_seq(), 1, "tx still open");
+    assert_eq!(count(&engine, "trades"), 0);
+    engine
+        .apply_log_record(&chunk(4, 1, 1, 1))
+        .expect("next chunk");
+    engine
+        .apply_log_record(&tx_commit(5, 55, &[(d11(), TxPlacement::InPlace, 0, 2)]))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(state.durable_applied_seq(), 5);
+}
+
+#[test]
+fn tx_mem_table_commit_and_abort() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rcfg = ReplConfig {
+        node_id: "mem-tx".to_string(),
+        initial_role: Some(Role::Replica),
+        wal_dir: Some(dir.path().join("wal")),
+        ..Default::default()
+    };
+    let state = ReplState::new(dir.path().to_path_buf(), rcfg).expect("state");
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..Default::default()
+    };
+    let engine = Engine::in_memory_with_options(opts);
+    engine.init_replication().expect("init");
+    let engine = Arc::new(engine);
+    engine
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: trades_schema(),
+                cluster_by: None,
+            },
+        ))
+        .expect("create");
+
+    // Commit path.
+    engine.apply_log_record(&tx_begin(2, 500)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            3,
+            500,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                0,
+                &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+            )],
+        ))
+        .expect("chunk");
+    assert_eq!(count(&engine, "trades"), 0, "mem staging invisible");
+    engine
+        .apply_log_record(&tx_commit(4, 500, &[(d11(), TxPlacement::InPlace, 0, 2)]))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(engine.take_tx_outcome(500), Some(TxOutcome::Committed));
+
+    // Abort path.
+    engine.apply_log_record(&tx_begin(5, 501)).expect("begin2");
+    engine
+        .apply_log_record(&tx_chunk(
+            6,
+            501,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                2,
+                &[(ts(2), "NVDA", 3.0)],
+            )],
+        ))
+        .expect("chunk2");
+    engine.apply_log_record(&tx_abort(7, 501)).expect("abort");
+    assert_eq!(count(&engine, "trades"), 2, "aborted mem staging discarded");
+    assert_eq!(engine.take_tx_outcome(501), Some(TxOutcome::Aborted));
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault1_inplace_chunk_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-f1-inplace");
+    engine.apply_log_record(&tx_begin(2, 200)).expect("begin");
+    let chunk = tx_chunk(
+        3,
+        200,
+        0,
+        vec![tx_part(
+            d11(),
+            TxPlacement::InPlace,
+            0,
+            &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+        )],
+    );
+    set_tx_fault(TX_FAULT_AFTER_CHUNK_LAND);
+    let err = engine.apply_log_record(&chunk);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault1 must fire, got {err:?}"
+    );
+    assert_eq!(count(&engine, "trades"), 0);
+    // Redo of the same chunk lands exactly once (overlap-verify).
+    engine.apply_log_record(&chunk).expect("chunk redo");
+    engine
+        .apply_log_record(&tx_commit(4, 200, &[(d11(), TxPlacement::InPlace, 0, 2)]))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), 2);
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault1_segment_chunk_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-f1-segment");
+    engine.apply_log_record(&tx_begin(2, 201)).expect("begin");
+    let chunk = tx_chunk(
+        3,
+        201,
+        0,
+        vec![tx_part(
+            d11(),
+            TxPlacement::Segment,
+            0,
+            &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+        )],
+    );
+    set_tx_fault(TX_FAULT_AFTER_CHUNK_LAND);
+    let err = engine.apply_log_record(&chunk);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault1 must fire, got {err:?}"
+    );
+    engine
+        .apply_log_record(&chunk)
+        .expect("chunk redo truncates segment");
+    engine
+        .apply_log_record(&tx_commit(4, 201, &[(d11(), TxPlacement::Segment, 0, 2)]))
+        .expect("commit");
+    assert_eq!(
+        count(&engine, "trades"),
+        2,
+        "segment redo must not duplicate"
+    );
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault1_newpartition_chunk_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-f1-newpart");
+    engine.apply_log_record(&tx_begin(2, 202)).expect("begin");
+    let chunk = tx_chunk(
+        3,
+        202,
+        0,
+        vec![tx_part(
+            d12(),
+            TxPlacement::NewPartition,
+            0,
+            &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)],
+        )],
+    );
+    set_tx_fault(TX_FAULT_AFTER_CHUNK_LAND);
+    let err = engine.apply_log_record(&chunk);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault1 must fire, got {err:?}"
+    );
+    engine.apply_log_record(&chunk).expect("chunk redo");
+    engine
+        .apply_log_record(&tx_commit(
+            4,
+            202,
+            &[(d12(), TxPlacement::NewPartition, 0, 2)],
+        ))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), 2);
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault2_after_commit_verify_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-f2");
+    engine.apply_log_record(&tx_begin(2, 203)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            3,
+            203,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                0,
+                &[(ts(0), "AAPL", 1.0)],
+            )],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(4, 203, &[(d11(), TxPlacement::InPlace, 0, 1)]);
+    set_tx_fault(TX_FAULT_AFTER_COMMIT_VERIFY);
+    let err = engine.apply_log_record(&commit);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault2 must fire, got {err:?}"
+    );
+    assert_eq!(count(&engine, "trades"), 0, "nothing published at fault2");
+    assert_eq!(engine.take_tx_outcome(203), None, "no outcome at fault2");
+    engine.apply_log_record(&commit).expect("commit redo");
+    assert_eq!(count(&engine, "trades"), 1);
+    assert_eq!(engine.take_tx_outcome(203), Some(TxOutcome::Committed));
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault3_mid_publish_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-f3");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0)]);
+    engine.apply_log_record(&tx_begin(3, 204)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            204,
+            0,
+            vec![
+                tx_part(
+                    d11(),
+                    TxPlacement::Segment,
+                    1,
+                    &[(ts(1), "MSFT", 2.0), (ts(2), "MSFT", 3.0)],
+                ),
+                tx_part(
+                    d12(),
+                    TxPlacement::Segment,
+                    0,
+                    &[
+                        (ts(0), "AAPL", 1.0),
+                        (ts(1), "AAPL", 2.0),
+                        (ts(2), "AAPL", 3.0),
+                    ],
+                ),
+            ],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(
+        5,
+        204,
+        &[
+            (d11(), TxPlacement::Segment, 1, 2),
+            (d12(), TxPlacement::Segment, 0, 3),
+        ],
+    );
+    set_tx_fault(TX_FAULT_MID_PUBLISH);
+    let err = engine.apply_log_record(&commit);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault3 must fire, got {err:?}"
+    );
+    assert_eq!(
+        count(&engine, "trades"),
+        1,
+        "deferred publish: first merge landed physically but stays invisible"
+    );
+    // Redo: first segment truncates to its meta start and re-merges,
+    // second segment merges for the first time.
+    engine.apply_log_record(&commit).expect("commit redo");
+    assert_eq!(count(&engine, "trades"), 6, "1 seed + 2 + 3 segment rows");
+    assert_eq!(engine.take_tx_outcome(204), Some(TxOutcome::Committed));
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault4_after_publish_moves_redo() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-f4");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0)]);
+    engine.apply_log_record(&tx_begin(3, 205)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            205,
+            0,
+            vec![
+                tx_part(
+                    d11(),
+                    TxPlacement::InPlace,
+                    1,
+                    &[(ts(1), "MSFT", 2.0), (ts(2), "MSFT", 3.0)],
+                ),
+                tx_part(
+                    d12(),
+                    TxPlacement::Segment,
+                    0,
+                    &[(ts(0), "AAPL", 1.0), (ts(1), "AAPL", 2.0)],
+                ),
+            ],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(
+        5,
+        205,
+        &[
+            (d11(), TxPlacement::InPlace, 1, 2),
+            (d12(), TxPlacement::Segment, 0, 2),
+        ],
+    );
+    set_tx_fault(TX_FAULT_AFTER_PUBLISH_MOVES);
+    let err = engine.apply_log_record(&commit);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault4 must fire, got {err:?}"
+    );
+    assert_eq!(
+        count(&engine, "trades"),
+        1,
+        "moves done, publish deferred/dropped"
+    );
+    assert_eq!(
+        engine.take_tx_outcome(205),
+        None,
+        "outcome not yet recorded"
+    );
+    // Redo is idempotent-complete: InPlace verifies at end state,
+    // Segment recognises its meta start and re-merges exactly.
+    engine.apply_log_record(&commit).expect("commit redo");
+    assert_eq!(
+        count(&engine, "trades"),
+        5,
+        "1 seed + 2 in-place + 2 segment"
+    );
+    assert_eq!(engine.take_tx_outcome(205), Some(TxOutcome::Committed));
+}

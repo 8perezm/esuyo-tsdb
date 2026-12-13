@@ -59,6 +59,749 @@ pub fn is_generation_name(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// fsync a directory best-effort (checkpoint durability of renames /
+/// CURRENT flips / staging creation; unsupported on some platforms,
+/// where the rename is still atomic).
+pub(crate) fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+/// Next unused generation directory name (`gen-%06d`) for a partition
+/// root: one past the max of the `CURRENT` target and every existing
+/// `gen-*` directory (a renamed-but-unflipped generation from a
+/// crashed commit must never be reused as another tx's target).
+pub(crate) fn next_generation_name(partition_root: &Path) -> String {
+    let mut max = 0u64;
+    if let Ok(name) = fs::read_to_string(partition_root.join(CURRENT_FILE)) {
+        if let Some(d) = name.trim().strip_prefix("gen-") {
+            if let Ok(n) = d.parse::<u64>() {
+                max = max.max(n);
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(partition_root) {
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str() {
+                if let Some(d) = s.strip_prefix("gen-") {
+                    if let Ok(n) = d.parse::<u64>() {
+                        max = max.max(n);
+                    }
+                }
+            }
+        }
+    }
+    generation_name(max.saturating_add(1))
+}
+
+/// Atomically point `CURRENT` at `generation` (temp file + fsync +
+/// rename + dir fsync), mirroring `cluster::atomic_write_current`.
+/// Callers serialize flips (commit lock / single-threaded recovery).
+pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()> {
+    use std::io::Write;
+    let tmp = partition_root.join("CURRENT.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(generation.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, partition_root.join(CURRENT_FILE))?;
+    sync_dir_best_effort(partition_root);
+    Ok(())
+}
+
+/// Live row count of a partition directory (min over column files in
+/// the live generation; missing directory/file counts as 0).
+pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -> usize {
+    if !partition_root.is_dir() {
+        return 0;
+    }
+    let storage = resolve_storage_dir(partition_root);
+    let mut min = usize::MAX;
+    for def in schema {
+        match fs::metadata(storage.join(&def.name)) {
+            Ok(meta) => {
+                min = min.min((meta.len() / def.ty.width() as u64) as usize);
+            }
+            Err(_) => return 0,
+        }
+    }
+    if min == usize::MAX {
+        0
+    } else {
+        min
+    }
+}
+
+/// Truncate every live-generation column file of a partition to at
+/// most `keep_rows` rows (`set_len` + fsync per shortened file).
+/// Returns the row count actually present afterwards (the min
+/// across columns, capped at `keep_rows`; a missing partition is a
+/// no-op returning 0). File-level abort/redo primitive for atomic
+/// COPY tails (design §2.4/§3.2): the journal/WAL record that
+/// justifies the cut is durable before this runs, and the cut is
+/// bounded by token exclusivity so it can never remove committed
+/// rows (§2.3 rule (b)).
+pub fn truncate_partition_tail(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+) -> Result<usize> {
+    if !partition_root.is_dir() {
+        return Ok(0);
+    }
+    let storage = resolve_storage_dir(partition_root);
+    let mut actual = usize::MAX;
+    for def in schema {
+        match fs::metadata(storage.join(&def.name)) {
+            Ok(meta) => actual = actual.min((meta.len() / def.ty.width() as u64) as usize),
+            Err(_) => actual = 0,
+        }
+    }
+    let actual = if actual == usize::MAX { 0 } else { actual };
+    let keep = (keep_rows as usize).min(actual);
+    for def in schema {
+        let file_path = storage.join(&def.name);
+        let desired = keep_rows.saturating_mul(def.ty.width() as u64);
+        if let Ok(meta) = fs::metadata(&file_path) {
+            if meta.len() > desired {
+                let file = OpenOptions::new().write(true).open(&file_path)?;
+                file.set_len(desired)?;
+                file.sync_all()?;
+            }
+        }
+    }
+    Ok(keep)
+}
+
+/// File name of one segment file (`.seg-<txid>--<column>`, design
+/// §2.1) inside a partition root.
+pub(crate) fn seg_file_name(txid: u64, column: &str) -> String {
+    format!(".seg-{txid}--{column}")
+}
+
+/// File name of a segment transaction's allocated-start meta file
+/// (`.seg-<txid>--start`): the durable record of the start row the
+/// commit merge allocated, so crash-mid-merge redo truncates to
+/// the same start (§3.2 Segment redo).
+pub(crate) fn seg_start_file_name(txid: u64) -> String {
+    format!(".seg-{txid}--start")
+}
+
+/// Directory name of a new-partition transaction's staging
+/// generation (`.copy-tmp-<txid>`, design §2.1).
+pub(crate) fn copy_tmp_dir_name(txid: u64) -> String {
+    format!(".copy-tmp-{txid}")
+}
+
+/// Parse the txid out of a tx staging entry name
+/// (`.seg-<txid>--…` file or `.copy-tmp-<txid>` directory).
+pub(crate) fn tx_staging_txid(name: &str) -> Option<u64> {
+    let rest = name
+        .strip_prefix(".seg-")
+        .or_else(|| name.strip_prefix(".copy-tmp-"))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    // Segment names continue with `--`; copy-tmp names end at the
+    // txid. Anything else is not ours.
+    let tail = &rest[digits.len()..];
+    if name.starts_with(".seg-") && !tail.starts_with("--") {
+        return None;
+    }
+    if name.starts_with(".copy-tmp-") && !tail.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Roll a `NewPartition` commit forward (design §3.2): rename the
+/// `.copy-tmp-<txid>` staging generation to the next `gen-%06d`,
+/// fsync, and flip `CURRENT`. Idempotent redo states, checked in
+/// order: staging still present (rename + flip); `CURRENT` already
+/// names a generation with `expected_rows` rows (flip done);
+/// a stray renamed-but-unflipped generation with `expected_rows`
+/// rows (flip it). Returns the live row count after the call;
+/// anything else is corruption (the staging was fsynced before the
+/// commit marker, so a shortfall is external damage).
+pub(crate) fn publish_new_partition(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+    expected_rows: u64,
+) -> Result<usize> {
+    let staging = partition_root.join(copy_tmp_dir_name(txid));
+    if staging.is_dir() {
+        // fsync staging files + dir before the rename (followers
+        // fsync their own staging bytes at this point, §3.2).
+        for def in schema {
+            if let Ok(f) = File::open(staging.join(&def.name)) {
+                let _ = f.sync_all();
+            }
+        }
+        sync_dir_best_effort(&staging);
+        let generation = next_generation_name(partition_root);
+        let target = partition_root.join(&generation);
+        if target.exists() {
+            let _ = fs::remove_dir_all(&target);
+        }
+        fs::rename(&staging, &target)?;
+        sync_dir_best_effort(partition_root);
+        flip_current(partition_root, &generation)?;
+    } else if live_partition_rows(partition_root, schema) as u64 != expected_rows {
+        // Staging gone and live generation short: look for the
+        // renamed-but-unflipped generation (crash between rename
+        // and flip).
+        let mut best: Option<(u64, String)> = None;
+        if let Ok(entries) = fs::read_dir(partition_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().into_string().ok() else {
+                    continue;
+                };
+                let Some(d) = name.strip_prefix("gen-") else {
+                    continue;
+                };
+                let Ok(n) = d.parse::<u64>() else {
+                    continue;
+                };
+                let mut rows = usize::MAX;
+                for def in schema {
+                    match fs::metadata(path.join(&def.name)) {
+                        Ok(meta) => rows = rows.min((meta.len() / def.ty.width() as u64) as usize),
+                        Err(_) => {
+                            rows = 0;
+                            break;
+                        }
+                    }
+                }
+                if rows as u64 == expected_rows && best.as_ref().is_none_or(|(bn, _)| n > *bn) {
+                    best = Some((n, name));
+                }
+            }
+        }
+        match best {
+            Some((_, generation)) => flip_current(partition_root, &generation)?,
+            None => {
+                return Err(Error::CorruptColumnFile(format!(
+                    "NewPartition commit for tx {txid} in {}: staging missing and live \
+                     generation holds {} rows, expected {expected_rows} (fsynced staging \
+                     lost — external damage, not a crash window)",
+                    partition_root.display(),
+                    live_partition_rows(partition_root, schema)
+                )));
+            }
+        }
+    }
+    Ok(live_partition_rows(partition_root, schema))
+}
+
+/// Merge a `Segment` transaction's segment files into the live
+/// generation at `start_row` (design §3.2): truncate live column
+/// files to `start_row`, stream-copy each segment (64 KiB buffer),
+/// fsync live files + partition dir. Redo-safe: re-running
+/// truncates to the same start and re-copies from the retained
+/// segments. Segment byte lengths must be exactly
+/// `row_count × width` per column (fsynced before the marker).
+pub(crate) fn merge_segment_into_live(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    start_row: u64,
+    row_count: u64,
+) -> Result<()> {
+    use std::io::{Read, Write};
+    for def in schema {
+        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        let want = row_count.saturating_mul(def.ty.width() as u64);
+        match fs::metadata(&seg) {
+            Ok(meta) if meta.len() == want => {}
+            Ok(meta) => {
+                return Err(Error::CorruptColumnFile(format!(
+                    "segment file {} has {} bytes, expected {want} \
+                     (fsynced before the commit marker — external damage)",
+                    seg.display(),
+                    meta.len()
+                )));
+            }
+            Err(e) => {
+                return Err(Error::CorruptColumnFile(format!(
+                    "segment file {} missing for committed tx {txid}: {e}",
+                    seg.display()
+                )));
+            }
+        }
+    }
+    truncate_partition_tail(partition_root, schema, start_row)?;
+    let storage = resolve_storage_dir(partition_root);
+    fs::create_dir_all(&storage)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    for def in schema {
+        let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+        let live_path = storage.join(&def.name);
+        let mut src = File::open(&seg_path)?;
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&live_path)?;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.sync_all()?;
+    }
+    sync_dir_best_effort(partition_root);
+    Ok(())
+}
+
+/// Delete one transaction's segment files and staging generation
+/// directory inside a partition root (best-effort; missing is fine).
+pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
+    let Ok(entries) = fs::read_dir(partition_root) else {
+        return;
+    };
+    let seg_prefix = format!(".seg-{txid}--");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(&seg_prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir_all(partition_root.join(copy_tmp_dir_name(txid)));
+}
+
+/// Orphan staging GC (design §2.4 step 5): delete `.seg-<txid>--*`
+/// files and `.copy-tmp-<txid>` directories under every partition
+/// root whose txid is not in `keep_txids`. Callers pass the live
+/// open-tx set (empty after recovery truncation).
+pub fn cleanup_tx_staging(root: &Path, keep_txids: &std::collections::HashSet<u64>) -> Result<()> {
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return Ok(());
+    };
+    for date_dir in date_dirs.flatten() {
+        if !date_dir.path().is_dir() {
+            continue;
+        }
+        let Ok(tables) = fs::read_dir(date_dir.path()) else {
+            continue;
+        };
+        for table in tables.flatten() {
+            if !table.path().is_dir() {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(table.path()) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let Some(name) = child.file_name().into_string().ok() else {
+                    continue;
+                };
+                if let Some(txid) = tx_staging_txid(&name) {
+                    if !keep_txids.contains(&txid) {
+                        let path = child.path();
+                        if path.is_dir() {
+                            let _ = fs::remove_dir_all(&path);
+                        } else {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Standalone COPY journals (design §2.2/§2.4 step 3): `<root>/.tx/copy-<txid>`,
+// length+CRC framed append records. A torn tail (short frame or CRC
+// mismatch) parses as absent — the whole record is the atomic unit.
+// ---------------------------------------------------------------------------
+
+const JOURNAL_FRAME_MAX: usize = 16 * 1024 * 1024;
+
+#[allow(dead_code)] // journal writers are driven by the A3 frontend / tx::CopyJournal
+fn jw_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+#[allow(dead_code)]
+fn jw_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+#[allow(dead_code)]
+fn jw_str(out: &mut Vec<u8>, s: &str) {
+    jw_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+struct JournalReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+impl<'a> JournalReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.buf.len().saturating_sub(self.pos) < n {
+            return None;
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+    fn done(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+}
+
+/// One parsed standalone COPY journal record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CopyJournalRecord {
+    Begin {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+    },
+    Touch {
+        txid: u64,
+        date: crate::types::Date,
+        /// Placement tag (0=InPlace, 1=NewPartition, 2=Segment).
+        placement: u8,
+        start_row: u64,
+    },
+    Commit {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        /// (date, placement tag, start_row, row_count)
+        partitions: Vec<(crate::types::Date, u8, u64, u64)>,
+    },
+}
+
+#[allow(dead_code)] // used by `tx::CopyJournal` (A3 frontend)
+pub(crate) fn journal_encode_begin(txid: u64, table: &str, schema_version: u64) -> Vec<u8> {
+    let mut out = vec![1u8];
+    jw_u64(&mut out, txid);
+    jw_str(&mut out, table);
+    jw_u64(&mut out, schema_version);
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn journal_encode_touch(
+    txid: u64,
+    date: crate::types::Date,
+    placement: u8,
+    start_row: u64,
+) -> Vec<u8> {
+    let mut out = vec![2u8];
+    jw_u64(&mut out, txid);
+    jw_str(&mut out, &date.to_string());
+    out.push(placement);
+    jw_u64(&mut out, start_row);
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn journal_encode_commit(
+    txid: u64,
+    table: &str,
+    schema_version: u64,
+    partitions: &[(crate::types::Date, u8, u64, u64)],
+) -> Vec<u8> {
+    let mut out = vec![3u8];
+    jw_u64(&mut out, txid);
+    jw_str(&mut out, table);
+    jw_u64(&mut out, schema_version);
+    jw_u32(&mut out, partitions.len() as u32);
+    for (date, placement, start_row, row_count) in partitions {
+        jw_str(&mut out, &date.to_string());
+        out.push(*placement);
+        jw_u64(&mut out, *start_row);
+        jw_u64(&mut out, *row_count);
+    }
+    out
+}
+
+fn journal_decode_record(payload: &[u8]) -> Option<CopyJournalRecord> {
+    let mut r = JournalReader {
+        buf: payload,
+        pos: 0,
+    };
+    let rec = match r.u8()? {
+        1 => CopyJournalRecord::Begin {
+            txid: r.u64()?,
+            table: r.string()?,
+            schema_version: r.u64()?,
+        },
+        2 => {
+            let txid = r.u64()?;
+            let date_s = r.string()?;
+            let date = crate::types::Date::parse(&date_s).ok()?;
+            let placement = r.u8()?;
+            if placement > 2 {
+                return None;
+            }
+            let start_row = r.u64()?;
+            CopyJournalRecord::Touch {
+                txid,
+                date,
+                placement,
+                start_row,
+            }
+        }
+        3 => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            let schema_version = r.u64()?;
+            let count = r.u32()? as usize;
+            if count > 100_000
+                || count
+                    .checked_mul(21)
+                    .is_none_or(|need| need > payload.len())
+            {
+                return None;
+            }
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let date_s = r.string()?;
+                let date = crate::types::Date::parse(&date_s).ok()?;
+                let placement = r.u8()?;
+                if placement > 2 {
+                    return None;
+                }
+                let start_row = r.u64()?;
+                let row_count = r.u64()?;
+                partitions.push((date, placement, start_row, row_count));
+            }
+            CopyJournalRecord::Commit {
+                txid,
+                table,
+                schema_version,
+                partitions,
+            }
+        }
+        _ => return None,
+    };
+    if r.done() {
+        Some(rec)
+    } else {
+        None
+    }
+}
+
+/// Append one framed journal record (`[len u32][crc32c u32][payload]`)
+/// without syncing — callers fsync per the durability cadence
+/// (BEGIN before first touch chunk, COMMIT after column fsyncs).
+#[allow(dead_code)]
+pub(crate) fn journal_append_record(file: &mut File, payload: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut frame = Vec::with_capacity(payload.len() + 8);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&crate::repl::log::crc32c(payload).to_le_bytes());
+    frame.extend_from_slice(payload);
+    file.write_all(&frame)?;
+    Ok(())
+}
+
+/// Parse framed journal bytes, stopping at the first torn/bad frame
+/// (a torn COMMIT parses as absent — design §2.2 rule).
+pub(crate) fn journal_parse(bytes: &[u8]) -> Vec<CopyJournalRecord> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let crc = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        pos += 8;
+        if len > JOURNAL_FRAME_MAX || pos + len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos..pos + len];
+        if crate::repl::log::crc32c(payload) != crc {
+            break;
+        }
+        let Some(rec) = journal_decode_record(payload) else {
+            break;
+        };
+        out.push(rec);
+        pos += len;
+    }
+    out
+}
+
+fn journal_partition_schema(
+    root: &Path,
+    table: &str,
+    date: crate::types::Date,
+) -> Result<Vec<ColumnDef>> {
+    let path = root.join(date.to_string()).join(table).join(".schema");
+    crate::types::read_schema_file(&path)
+}
+
+/// Standalone COPY journal recovery (design §2.4 step 3), run by
+/// `Database::recover_all` after per-partition min-length recovery
+/// and before generation cleanup: journals are processed in txid
+/// (creation) order. `COMMIT` journals roll forward per placement
+/// (a short fsynced staging is a hard open error); `BEGIN`-only
+/// journals truncate in-place tails to their recorded starts and
+/// delete staging. Every processed journal file is deleted last.
+pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
+    let tx_dir = root.join(".tx");
+    let Ok(entries) = fs::read_dir(&tx_dir) else {
+        return Ok(());
+    };
+    let mut journals: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("copy-") else {
+            continue;
+        };
+        if let Ok(txid) = rest.parse::<u64>() {
+            journals.push((txid, entry.path()));
+        }
+    }
+    journals.sort_by_key(|(txid, _)| *txid);
+    for (txid, path) in journals {
+        let bytes = fs::read(&path)?;
+        let records = journal_parse(&bytes);
+        let mine: Vec<&CopyJournalRecord> = records
+            .iter()
+            .filter(|r| match r {
+                CopyJournalRecord::Begin { txid: t, .. }
+                | CopyJournalRecord::Touch { txid: t, .. }
+                | CopyJournalRecord::Commit { txid: t, .. } => *t == txid,
+            })
+            .collect();
+        let begin = mine.iter().find_map(|r| match r {
+            CopyJournalRecord::Begin {
+                table,
+                schema_version,
+                ..
+            } => Some((table.clone(), *schema_version)),
+            _ => None,
+        });
+        let commit = mine.iter().find_map(|r| match r {
+            CopyJournalRecord::Commit { partitions, .. } => Some(partitions.clone()),
+            _ => None,
+        });
+        if let (Some((table, _ver)), Some(parts)) = (begin.clone(), commit.clone()) {
+            // Roll forward (design §2.4 step 3, COMMIT).
+            for (date, placement, start_row, row_count) in &parts {
+                let part_root = root.join(date.to_string()).join(&table);
+                let schema = journal_partition_schema(root, &table, *date).map_err(|e| {
+                    Error::CorruptColumnFile(format!(
+                        "COPY journal commit for tx {txid} ({table} {date}): \
+                         cannot roll forward, partition schema unreadable: {e}"
+                    ))
+                })?;
+                match placement {
+                    0 => {
+                        // InPlace: columns were fsynced before the
+                        // COMMIT record; verify lengths, then the
+                        // map derives from physical at open.
+                        let end = start_row.saturating_add(*row_count);
+                        let phys = live_partition_rows(&part_root, &schema) as u64;
+                        if phys < end {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "COPY journal commit for tx {txid} ({table} {date} InPlace): \
+                                 physical rows {phys} < committed end {end} \
+                                 (fsynced columns short — external damage)"
+                            )));
+                        }
+                        if phys > end {
+                            truncate_partition_tail(&part_root, &schema, end)?;
+                        }
+                    }
+                    1 => {
+                        let rows = publish_new_partition(&part_root, txid, &schema, *row_count)?;
+                        if rows as u64 != *row_count {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "COPY journal commit for tx {txid} ({table} {date} \
+                                 NewPartition): live rows {rows} != committed {row_count}"
+                            )));
+                        }
+                    }
+                    _ => {
+                        // Segment: merge-append at the recorded
+                        // start (redo truncates + re-copies).
+                        let phys = live_partition_rows(&part_root, &schema) as u64;
+                        if phys < *start_row {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "COPY journal commit for tx {txid} ({table} {date} Segment): \
+                                 physical rows {phys} < merge start {start_row}"
+                            )));
+                        }
+                        merge_segment_into_live(&part_root, &schema, txid, *start_row, *row_count)?;
+                    }
+                }
+                delete_tx_staging_in_partition(&part_root, txid);
+            }
+        } else if let Some((table, _ver)) = begin {
+            // BEGIN only: truncate in-place tails to recorded
+            // starts (token exclusivity bounds the cut, §2.3
+            // rule (b)), delete staging.
+            for rec in &mine {
+                if let CopyJournalRecord::Touch {
+                    date,
+                    placement: 0,
+                    start_row,
+                    ..
+                } = rec
+                {
+                    let part_root = root.join(date.to_string()).join(&table);
+                    if part_root.is_dir() {
+                        if let Ok(schema) = journal_partition_schema(root, &table, *date) {
+                            truncate_partition_tail(&part_root, &schema, *start_row)?;
+                        }
+                    }
+                }
+            }
+            for rec in &mine {
+                if let CopyJournalRecord::Touch { date, .. } = rec {
+                    let part_root = root.join(date.to_string()).join(&table);
+                    delete_tx_staging_in_partition(&part_root, txid);
+                }
+            }
+        }
+        // Journal deleted last (after its roll-forward/truncation),
+        // so a crash mid-recovery replays the same steps idempotently.
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
 /// Best-effort removal of superseded generation directories and
 /// leftover seal temp directories under a partition root. Called by
 /// recovery only (no live mmaps are held then by contract); failures
@@ -261,6 +1004,27 @@ fn is_sorted_i64_file(path: &Path) -> Option<bool> {
 /// drops its writer first). The data-dir writer lock (see
 /// `Database::open`) keeps a second process from racing this.
 pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<RecoveryReport> {
+    recover_partition_dir_inner(path, schema, true)
+}
+
+/// Like [`recover_partition_dir`] but defers superseded-generation
+/// cleanup to the caller: `Database::recover_all` runs this form
+/// first so a renamed-but-unflipped `NewPartition` generation from
+/// a crashed COPY commit is still on disk when journal roll-forward
+/// (design §2.4 step 3) looks for it; the caller then runs
+/// [`cleanup_partition_generations`] per partition root.
+pub(crate) fn recover_partition_dir_deferred_cleanup(
+    path: &Path,
+    schema: &[ColumnDef],
+) -> Result<RecoveryReport> {
+    recover_partition_dir_inner(path, schema, false)
+}
+
+fn recover_partition_dir_inner(
+    path: &Path,
+    schema: &[ColumnDef],
+    cleanup_gens: bool,
+) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::empty(path.to_path_buf());
     if !path.is_dir() {
         return Ok(report);
@@ -302,7 +1066,11 @@ pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<Recove
     // Phase 7a: drop leftover seal temp dirs / superseded generations,
     // then recover the live generation's column files. `CURRENT`
     // survived (or not) atomically, so the live generation is whole.
-    cleanup_partition_generations(path);
+    // (Deferred by recover_all until after COPY journal roll-forward;
+    // see recover_partition_dir_deferred_cleanup.)
+    if cleanup_gens {
+        cleanup_partition_generations(path);
+    }
     let min_rows = row_counts.iter().copied().min().unwrap_or(0);
     report.row_count = min_rows;
     let mut rows_dropped_total: usize = 0;
@@ -1274,5 +2042,201 @@ mod tests {
             matches!(part.row_count(), Err(Error::CorruptColumnFile(_))),
             "persistent mismatch must error"
         );
+    }
+
+    // --- Standalone COPY journal recovery (design §2.4 step 3) ---
+
+    fn journal_root(dir: &std::path::Path, date: Date, rows: usize) -> PathBuf {
+        let part = dir.join(date.to_string()).join("trades");
+        fs::create_dir_all(&part).expect("partition dir");
+        crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+        for def in schema() {
+            write_file(&part, &def.name, rows * def.ty.width());
+        }
+        part
+    }
+
+    fn write_journal(root: &std::path::Path, txid: u64, frames: &[Vec<u8>]) -> PathBuf {
+        let tx_dir = root.join(".tx");
+        fs::create_dir_all(&tx_dir).expect("tx dir");
+        let path = tx_dir.join(format!("copy-{txid}"));
+        let mut f = File::create(&path).expect("journal file");
+        for frame in frames {
+            journal_append_record(&mut f, frame).expect("append frame");
+        }
+        f.sync_all().expect("sync journal");
+        path
+    }
+
+    fn col_rows(part: &std::path::Path, col: &str, width: usize) -> usize {
+        fs::metadata(part.join(col)).expect("column file").len() as usize / width
+    }
+
+    #[test]
+    fn journal_begin_only_truncates_tail_and_removes_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        // 5 live rows = 2 committed + 3 invisible in-place tail bytes.
+        let part = journal_root(dir.path(), date, 5);
+        let seg = part.join(seg_file_name(7, "ts"));
+        fs::write(&seg, vec![0u8; 16]).expect("seg file");
+        let journal = write_journal(
+            dir.path(),
+            7,
+            &[
+                journal_encode_begin(7, "trades", 1),
+                journal_encode_touch(7, date, 0, 2),
+            ],
+        );
+        recover_copy_journals(dir.path()).expect("recovery");
+        assert_eq!(col_rows(&part, "ts", 8), 2, "tail truncated to touch start");
+        assert_eq!(col_rows(&part, "sym", 4), 2);
+        assert_eq!(col_rows(&part, "px", 8), 2);
+        assert!(!seg.exists(), "staging deleted");
+        assert!(!journal.exists(), "journal deleted after recovery");
+    }
+
+    #[test]
+    fn journal_commit_inplace_rollforward_and_overlong_truncate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part = journal_root(dir.path(), date, 7);
+        // COMMIT end = 2 + 3 = 5; one extra row of garbage beyond it.
+        write_journal(
+            dir.path(),
+            8,
+            &[
+                journal_encode_begin(8, "trades", 1),
+                journal_encode_touch(8, date, 0, 2),
+                journal_encode_commit(8, "trades", 1, &[(date, 0, 2, 3)]),
+            ],
+        );
+        recover_copy_journals(dir.path()).expect("recovery");
+        assert_eq!(col_rows(&part, "ts", 8), 5);
+        assert_eq!(col_rows(&part, "sym", 4), 5);
+    }
+
+    #[test]
+    fn journal_commit_short_staging_is_hard_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        // Only 3 physical rows but COMMIT promises end=5: the marker
+        // was fsynced, so this is external damage, not a crash window.
+        let _part = journal_root(dir.path(), date, 3);
+        write_journal(
+            dir.path(),
+            9,
+            &[
+                journal_encode_begin(9, "trades", 1),
+                journal_encode_touch(9, date, 0, 2),
+                journal_encode_commit(9, "trades", 1, &[(date, 0, 2, 3)]),
+            ],
+        );
+        let err = recover_copy_journals(dir.path());
+        assert!(
+            matches!(err, Err(Error::CorruptColumnFile(_))),
+            "expected hard open error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn journal_torn_commit_parses_as_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part = journal_root(dir.path(), date, 5);
+        let tx_dir = dir.path().join(".tx");
+        fs::create_dir_all(&tx_dir).expect("tx dir");
+        let path = tx_dir.join("copy-10");
+        {
+            let mut f = File::create(&path).expect("journal");
+            journal_append_record(&mut f, &journal_encode_begin(10, "trades", 1)).expect("begin");
+            journal_append_record(&mut f, &journal_encode_touch(10, date, 0, 2)).expect("touch");
+            f.sync_all().expect("sync");
+            // Torn COMMIT: only half the framed record reached disk.
+            let mut frame = Vec::new();
+            let payload = journal_encode_commit(10, "trades", 1, &[(date, 0, 2, 3)]);
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&crate::repl::log::crc32c(&payload).to_le_bytes());
+            frame.extend_from_slice(&payload);
+            use std::io::Write as _;
+            f.write_all(&frame[..frame.len() / 2]).expect("torn write");
+            f.sync_all().expect("sync torn");
+        }
+        let parsed = journal_parse(&fs::read(&path).expect("read journal"));
+        assert_eq!(
+            parsed.len(),
+            2,
+            "torn COMMIT must parse as absent: {parsed:?}"
+        );
+        recover_copy_journals(dir.path()).expect("recovery");
+        // BEGIN-only path: tail truncated to the touch start.
+        assert_eq!(col_rows(&part, "ts", 8), 2);
+    }
+
+    #[test]
+    fn journal_commit_newpartition_and_segment_rollforward() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let date2 = Date::new(2026, 12, 12).expect("date2");
+        // NewPartition: staging generation with 3 rows, no live files.
+        let part_new = dir.path().join(date2.to_string()).join("trades");
+        let staging = part_new.join(copy_tmp_dir_name(11));
+        fs::create_dir_all(&staging).expect("staging");
+        crate::types::write_schema_file(&part_new.join(".schema"), &schema()).expect("schema");
+        for def in schema() {
+            write_file(&staging, &def.name, 3 * def.ty.width());
+        }
+        // Segment: 2 live rows + 2 segment rows.
+        let part_seg = journal_root(dir.path(), date, 2);
+        for def in schema() {
+            fs::write(
+                part_seg.join(seg_file_name(12, &def.name)),
+                vec![0u8; 2 * def.ty.width()],
+            )
+            .expect("segment file");
+        }
+        write_journal(
+            dir.path(),
+            11,
+            &[
+                journal_encode_begin(11, "trades", 1),
+                journal_encode_commit(11, "trades", 1, &[(date2, 1, 0, 3)]),
+            ],
+        );
+        write_journal(
+            dir.path(),
+            12,
+            &[
+                journal_encode_begin(12, "trades", 1),
+                journal_encode_commit(12, "trades", 1, &[(date, 2, 2, 2)]),
+            ],
+        );
+        recover_copy_journals(dir.path()).expect("recovery");
+        assert_eq!(
+            live_partition_rows(&part_new, &schema()),
+            3,
+            "new partition flipped into place"
+        );
+        assert!(!staging.exists(), "staging renamed away");
+        assert_eq!(col_rows(&part_seg, "ts", 8), 4, "segment merged at start");
+        assert!(
+            fs::metadata(part_seg.join(seg_file_name(12, "ts"))).is_err(),
+            "segment files deleted after merge"
+        );
+    }
+
+    #[test]
+    fn cleanup_tx_staging_keeps_live_txids_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part = journal_root(dir.path(), date, 1);
+        let dead = part.join(seg_file_name(20, "ts"));
+        let live = part.join(seg_file_name(21, "ts"));
+        fs::write(&dead, vec![0u8; 8]).expect("dead seg");
+        fs::write(&live, vec![0u8; 8]).expect("live seg");
+        let keep: std::collections::HashSet<u64> = [21].into_iter().collect();
+        cleanup_tx_staging(dir.path(), &keep).expect("gc");
+        assert!(!dead.exists(), "orphan staging collected");
+        assert!(live.exists(), "live tx staging kept");
     }
 }

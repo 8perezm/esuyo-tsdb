@@ -1,0 +1,1449 @@
+//! Atomic-COPY transaction substrate (design §§2–3, 5; task A2).
+//!
+//! A [`StagingTx`] lands row bytes *invisibly* per placement
+//! ([`TxPlacement::InPlace`] beyond the visible watermark,
+//! [`TxPlacement::NewPartition`] in a `.copy-tmp-<txid>` staging
+//! generation, [`TxPlacement::Segment`] in `.seg-<txid>--*` files,
+//! or a staging map for in-memory tables), and exactly one durable
+//! commit marker (`TX_COMMIT` in WAL/Raft modes, the standalone
+//! journal `COMMIT` record) decides publish-vs-discard at apply:
+//! publish per §3.2, or truncate/delete everything and record the
+//! client outcome. Apply is positional and redo-safe (§5.2):
+//! duplicate chunks skip, gaps fail-stop with `LogGap`, commit redo
+//! re-derives state from physical lengths / flips / the segment
+//! start meta file.
+//!
+//! The replicated dispatch (`apply_tx_*`) is driven from
+//! `repl::apply` under the engine repl write lock; the standalone
+//! COPY frontend (task A3) drives the `*_local` entry points after
+//! fsyncing its journal records.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::partition;
+use crate::repl::record::{TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPurpose};
+use crate::sql::catalog::TableHandle;
+use crate::types::{ColumnData, ColumnType, Date};
+
+/// Current schema version stamped into TX records. Phase B (task
+/// B1) adds per-handle `schema_version` fields; until then every
+/// table is version 1 and any other version in a commit payload is
+/// a stale discard (§5.2).
+pub const CURRENT_SCHEMA_VERSION: u64 = 1;
+
+/// Client-visible outcome of a resolved transaction (design §5.3),
+/// recorded by apply into `Engine`'s outcome map and collected by
+/// the leader thread that proposed the commit. Pruned on take,
+/// capped with oldest-evict for dead clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxOutcome {
+    /// Published (§3.2 per placement).
+    Committed,
+    /// Discarded by `TX_ABORT` / local abort.
+    Aborted,
+    /// Discarded: schema changed between BEGIN and COMMIT (§3.5).
+    SchemaChanged(String),
+    /// Discarded: a touched partition was closed/sealed (§3.5).
+    PartitionClosed(Date),
+    /// Discarded: the commit could not be applied (e.g. table
+    /// dropped mid-transaction).
+    Failed(String),
+}
+
+// ---------------------------------------------------------------------------
+// Fault-injection hooks (design §9; mirrors `cluster::set_seal_fault`)
+// ---------------------------------------------------------------------------
+
+/// Arm point 1: after a chunk's bytes landed, before the registry
+/// acknowledges the chunk (crash-mid-land redo).
+pub const TX_FAULT_AFTER_CHUNK_LAND: u32 = 1;
+/// Arm point 2: after commit verification, before any byte move.
+pub const TX_FAULT_AFTER_COMMIT_VERIFY: u32 = 2;
+/// Arm point 3: mid-publish, after the first partition's byte move
+/// (segment merge / generation flip), before the remaining ones.
+pub const TX_FAULT_MID_PUBLISH: u32 = 3;
+/// Arm point 4: after all byte moves, before staging cleanup and
+/// the outcome record (crash-after-publish redo, §3.3 A8).
+pub const TX_FAULT_AFTER_PUBLISH_MOVES: u32 = 4;
+
+#[cfg(any(test, feature = "fault-inject"))]
+static TX_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
+
+/// Arm a one-shot TX fault (0 = disarm). Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_tx_fault(point: u32) {
+    TX_FAULT_POINT.store(point, Ordering::SeqCst);
+}
+
+/// Whether a TX fault is currently armed (test-only).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn tx_fault_armed() -> bool {
+    TX_FAULT_POINT.load(Ordering::SeqCst) != 0
+}
+
+fn tx_fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if TX_FAULT_POINT.load(Ordering::SeqCst) == point {
+            TX_FAULT_POINT.store(0, Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::other(format!(
+                "injected tx fault at checkpoint {point}"
+            ))));
+        }
+    }
+    let _ = point;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Registry state
+// ---------------------------------------------------------------------------
+
+/// Per-partition staging state inside a [`StagingTx`].
+pub(crate) struct TxPartitionState {
+    placement: TxPlacement,
+    /// Leader-recorded start (authoritative anchor for `InPlace`;
+    /// first-touch value kept for abort truncation).
+    start_row: u64,
+    /// Logical rows this tx has landed here so far (chunk payloads,
+    /// whether or not a redo overlap skipped the bytes).
+    rows_so_far: u64,
+    /// Segment merge allocation chosen at commit apply (also
+    /// persisted in the segment start meta file so crash-mid-merge
+    /// redo truncates to the same start, §3.2).
+    allocated_start: Option<u64>,
+    /// In-memory staging columns (in-memory tables only).
+    mem_columns: Vec<ColumnData>,
+}
+
+/// One open transaction's staging state (design §5.2).
+pub(crate) struct StagingTx {
+    txid: u64,
+    table: String,
+    schema_version: u64,
+    #[allow(dead_code)] // only Copy until Phase B; recorded for §5.1 completeness
+    purpose: TxPurpose,
+    /// Seq of the record that opened the tx (`TX_BEGIN`, or the
+    /// first chunk for payload-only rebuilds): the blocked
+    /// watermark's anchor (§5.2).
+    first_seq: u64,
+    next_chunk_seq: u64,
+    partitions: BTreeMap<Date, TxPartitionState>,
+}
+
+/// Open-transaction registry plus seals/closes deferred while an
+/// in-place tx is open on their partition (see
+/// `Engine::tx_drain_pending`).
+#[derive(Default)]
+pub(crate) struct TxRegistry {
+    txs: HashMap<u64, StagingTx>,
+    pending_seals: Vec<(String, Date)>,
+    pending_closes: Vec<(String, Date)>,
+}
+
+impl TxRegistry {
+    fn blocked_before(&self) -> u64 {
+        self.txs.values().map(|tx| tx.first_seq).min().unwrap_or(0)
+    }
+
+    fn inplace_open_on(&self, table: &str, date: Date) -> bool {
+        self.txs.values().any(|tx| {
+            tx.table == table
+                && tx
+                    .partitions
+                    .get(&date)
+                    .is_some_and(|p| p.placement == TxPlacement::InPlace)
+        })
+    }
+}
+
+/// Resolved-transaction outcomes with bounded retention (design
+/// §5.3): pruned when the waiting client collects, oldest-evict
+/// beyond the cap for dead clients. Doubles as the resolved-tx
+/// cache that makes commit/abort/chunk re-applies no-ops (§5.2).
+#[derive(Default)]
+pub(crate) struct TxOutcomes {
+    map: HashMap<u64, TxOutcome>,
+    order: VecDeque<u64>,
+}
+
+impl TxOutcomes {
+    const CAP: usize = 4096;
+
+    fn record(&mut self, txid: u64, outcome: TxOutcome) {
+        if self.map.insert(txid, outcome).is_none() {
+            self.order.push_back(txid);
+        }
+        while self.map.len() > Self::CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest != txid {
+                self.map.remove(&oldest);
+            }
+        }
+    }
+
+    fn peek(&self, txid: u64) -> Option<TxOutcome> {
+        self.map.get(&txid).cloned()
+    }
+}
+
+pub(crate) type PublishTarget = (Arc<TableHandle>, Date, usize);
+
+/// Per-partition chunk plan from Phase A: `(date, placement,
+/// start_row, prior_rows, chunk_rows)`.
+type ChunkPlan = Vec<(Date, TxPlacement, u64, u64, u64)>;
+
+/// One still-open tx found by the Raft startup WAL scan.
+struct WalScanOpenTx {
+    table: String,
+    dates: Vec<Date>,
+    inplace: Vec<(Date, u64)>,
+}
+
+impl crate::Engine {
+    fn tx_registry_lock(&self) -> std::sync::MutexGuard<'_, TxRegistry> {
+        crate::lock(&self.tx_registry)
+    }
+
+    fn tx_outcomes_lock(&self) -> std::sync::MutexGuard<'_, TxOutcomes> {
+        crate::lock(&self.tx_outcomes)
+    }
+
+    /// Take (and prune) the recorded outcome of a resolved tx.
+    pub fn take_tx_outcome(&self, txid: u64) -> Option<TxOutcome> {
+        self.tx_outcomes_lock().map.remove(&txid)
+    }
+
+    fn tx_outcome_peek(&self, txid: u64) -> Option<TxOutcome> {
+        self.tx_outcomes_lock().peek(txid)
+    }
+
+    fn tx_record_outcome(&self, txid: u64, outcome: TxOutcome) {
+        self.tx_outcomes_lock().record(txid, outcome);
+    }
+
+    /// Recompute the blocked watermark from the open-tx set and
+    /// push it into `ReplState` (no-op without replication state).
+    fn tx_rebuild_blocked(&self) {
+        let blocked = self.tx_registry_lock().blocked_before();
+        if let Some(s) = self.replication() {
+            s.set_blocked_before(blocked);
+        }
+    }
+
+    /// Drop all staging state (snapshot swap: the WAL/catalog are
+    /// rebuilt from the installed tree; replay re-derives the
+    /// registry from the log). Outcomes are kept (bounded, pruned
+    /// on take) — a redo whose commit re-applies payload-only does
+    /// not need them.
+    pub(crate) fn clear_tx_registry(&self) {
+        self.tx_registry_lock().txs.clear();
+        if let Some(s) = self.replication() {
+            s.set_blocked_before(0);
+        }
+    }
+
+    fn tx_partition_root(&self, table: &str, date: Date) -> Option<PathBuf> {
+        self.root().map(|r| r.join(date.to_string()).join(table))
+    }
+
+    // -----------------------------------------------------------------------
+    // TX_BEGIN
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn apply_tx_begin(
+        &self,
+        first_seq: u64,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        purpose: TxPurpose,
+    ) -> Result<()> {
+        if self.tx_outcome_peek(txid).is_some() {
+            // Already resolved; a re-applied BEGIN is a no-op.
+            return Ok(());
+        }
+        let discard_existing = {
+            let reg = self.tx_registry_lock();
+            if let Some(existing) = reg.txs.get(&txid) {
+                if existing.table == table && existing.schema_version == schema_version {
+                    return Ok(()); // duplicate BEGIN (replay): no-op
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if discard_existing {
+            // Same txid reused with a different table/version:
+            // discard the old staging, then fail loud (§5.2).
+            self.tx_discard_registered(txid)?;
+            return Err(Error::LogGap(format!(
+                "TX_BEGIN reuses txid {txid} against a different table/schema_version"
+            )));
+        }
+        if schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(Error::LogGap(format!(
+                "TX_BEGIN schema_version {schema_version} != current {CURRENT_SCHEMA_VERSION}"
+            )));
+        }
+        self.tx_registry_lock().txs.insert(
+            txid,
+            StagingTx {
+                txid,
+                table: table.to_string(),
+                schema_version,
+                purpose,
+                first_seq,
+                next_chunk_seq: 0,
+                partitions: BTreeMap::new(),
+            },
+        );
+        self.tx_rebuild_blocked();
+        Ok(())
+    }
+
+    /// Standalone (journal-mode) BEGIN: same registry creation,
+    /// anchored at `u64::MAX` so the blocked watermark (a
+    /// replicated-mode concept) is never engaged by local txs.
+    #[allow(dead_code)] // driven by the A3 standalone COPY frontend
+    pub(crate) fn tx_begin_local(&self, txid: u64, table: &str, schema_version: u64) -> Result<()> {
+        self.apply_tx_begin(u64::MAX, txid, table, schema_version, TxPurpose::Copy)
+    }
+
+    // -----------------------------------------------------------------------
+    // TX_CHUNK landing
+    // -----------------------------------------------------------------------
+
+    fn validate_tx_columns(handle: &TableHandle, columns: &[ColumnData]) -> Result<usize> {
+        if columns.len() != handle.schema().len() {
+            return Err(Error::CorruptLog(format!(
+                "TxChunk has {} columns, schema has {}",
+                columns.len(),
+                handle.schema().len()
+            )));
+        }
+        for (def, col) in handle.schema().iter().zip(columns.iter()) {
+            if col.column_type() != def.ty {
+                return Err(Error::CorruptLog(format!(
+                    "TxChunk column {:?} type {:?} != schema {:?}",
+                    def.name,
+                    col.column_type(),
+                    def.ty
+                )));
+            }
+            if matches!(col, ColumnData::Symbol(_)) {
+                return Err(Error::CorruptLog(
+                    "TxChunk carries raw symbol indexes; refusing".into(),
+                ));
+            }
+        }
+        Ok(crate::repl::record::row_count_of(columns))
+    }
+
+    /// Intern symbol strings (dictionary order per §2.1: intern →
+    /// flush dictionary → write bytes) and return typed columns
+    /// with `Symbol` index vectors for staging-file writes.
+    fn intern_typed_columns(&self, columns: &[ColumnData]) -> Result<Vec<ColumnData>> {
+        let interned = self.intern_record_symbols(columns)?;
+        self.flush_replayed_symbols()?;
+        let mut out = Vec::with_capacity(columns.len());
+        for (col, idx) in columns.iter().zip(interned) {
+            match (col, idx) {
+                (ColumnData::SymbolStr(_), Some(idxs)) => out.push(ColumnData::Symbol(idxs)),
+                _ => out.push(col.clone()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Append one chunk's typed bytes to a staging/segment file,
+    /// redo-truncating to `prior_rows × width` first (§3.2 redo:
+    /// a crash mid-append leaves a longer file; the next land of
+    /// the same chunk cuts it back before appending). A shorter
+    /// file is a gap.
+    fn append_typed_file(
+        path: &Path,
+        width: usize,
+        prior_rows: u64,
+        col: &ColumnData,
+        sync: bool,
+    ) -> Result<()> {
+        let want = prior_rows.saturating_mul(width as u64);
+        {
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(path)?;
+            let len = f.metadata()?.len();
+            if len < want {
+                return Err(Error::LogGap(format!(
+                    "staging file {} short: {len} bytes < {want} for {prior_rows} prior rows",
+                    path.display()
+                )));
+            }
+            if len > want {
+                f.set_len(want)?;
+            }
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        match col {
+            ColumnData::Bool(v) => bytes.extend_from_slice(v.as_slice()),
+            ColumnData::Long(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ColumnData::Float(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
+            ColumnData::Symbol(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ColumnData::Timestamp(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ColumnData::SymbolStr(_) => {
+                return Err(Error::CorruptLog(
+                    "uninterned symbol strings reached a staging write".into(),
+                ));
+            }
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        f.write_all(&bytes)?;
+        if sync {
+            f.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_schema_file(&self, dir: &Path, schema: &[crate::types::ColumnDef]) -> Result<()> {
+        let path = dir.join(".schema");
+        if !path.exists() || crate::types::schema_file_is_empty(&path) {
+            std::fs::create_dir_all(dir)?;
+            crate::types::write_schema_file(&path, schema)?;
+        }
+        Ok(())
+    }
+
+    fn truncate_mem_columns(state: &mut TxPartitionState, to: usize) {
+        for col in state.mem_columns.iter_mut() {
+            match col {
+                ColumnData::Bool(v) => v.truncate(to),
+                ColumnData::Long(v) => v.truncate(to),
+                ColumnData::Float(v) => v.truncate(to),
+                ColumnData::Symbol(v) => v.truncate(to),
+                ColumnData::SymbolStr(v) => v.truncate(to),
+                ColumnData::Timestamp(v) => v.truncate(to),
+            }
+        }
+    }
+
+    fn land_mem_partition_chunk(
+        state: &mut TxPartitionState,
+        handle: &TableHandle,
+        columns: &[ColumnData],
+        prior_rows: u64,
+    ) -> Result<()> {
+        if state.mem_columns.is_empty() {
+            state.mem_columns = handle
+                .schema()
+                .iter()
+                .map(|def| match def.ty {
+                    ColumnType::Bool => ColumnData::Bool(Vec::new()),
+                    ColumnType::Long => ColumnData::Long(Vec::new()),
+                    ColumnType::Float => ColumnData::Float(Vec::new()),
+                    ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
+                    ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
+                })
+                .collect();
+        }
+        if state.mem_columns.len() != columns.len() {
+            return Err(Error::CorruptLog(
+                "TxChunk mem staging column count mismatch".into(),
+            ));
+        }
+        // Redo-truncate to the acknowledged prior length: a prior
+        // land that faulted before Phase C acknowledgement may have
+        // extended these vectors; cutting back makes re-land exact.
+        Self::truncate_mem_columns(state, prior_rows as usize);
+        for (dst, src) in state.mem_columns.iter_mut().zip(columns.iter()) {
+            match (dst, src) {
+                (ColumnData::Bool(a), ColumnData::Bool(b)) => a.extend_from_slice(b),
+                (ColumnData::Long(a), ColumnData::Long(b)) => a.extend_from_slice(b),
+                (ColumnData::Float(a), ColumnData::Float(b)) => a.extend_from_slice(b),
+                (ColumnData::SymbolStr(a), ColumnData::SymbolStr(b)) => a.extend_from_slice(b),
+                (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a.extend_from_slice(b),
+                _ => {
+                    return Err(Error::CorruptLog(
+                        "TxChunk mem staging column type mismatch".into(),
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn land_disk_partition_chunk(
+        &self,
+        handle: &TableHandle,
+        txid: u64,
+        date: Date,
+        part: &TxPartitionChunk,
+        prior_rows: u64,
+    ) -> Result<()> {
+        let part_root = self
+            .tx_partition_root(handle.name(), date)
+            .ok_or_else(|| Error::Repl("tx landing on a disk table without a root".into()))?;
+        match part.placement {
+            TxPlacement::InPlace => {
+                // Positional land beyond the watermark, reusing the
+                // legacy Append overlap/verify machinery; the
+                // publish target is deliberately dropped (invisible
+                // until TX_COMMIT, §3.2).
+                self.apply_append(handle.name(), date, part.start_row, &part.columns)?;
+                Ok(())
+            }
+            TxPlacement::NewPartition => {
+                let staging = part_root.join(partition::copy_tmp_dir_name(txid));
+                std::fs::create_dir_all(&staging)?;
+                self.ensure_schema_file(&part_root, handle.schema())?;
+                self.ensure_schema_file(&staging, handle.schema())?;
+                let typed = self.intern_typed_columns(&part.columns)?;
+                for (def, col) in handle.schema().iter().zip(typed.iter()) {
+                    Self::append_typed_file(
+                        &staging.join(&def.name),
+                        def.ty.width(),
+                        prior_rows,
+                        col,
+                        false,
+                    )?;
+                }
+                Ok(())
+            }
+            TxPlacement::Segment => {
+                std::fs::create_dir_all(&part_root)?;
+                self.ensure_schema_file(&part_root, handle.schema())?;
+                let typed = self.intern_typed_columns(&part.columns)?;
+                for (def, col) in handle.schema().iter().zip(typed.iter()) {
+                    // Segment applies fsync segment files per chunk
+                    // (§2.1): a WAL commit must never reference
+                    // non-durable segment bytes on a follower.
+                    Self::append_typed_file(
+                        &part_root.join(partition::seg_file_name(txid, &def.name)),
+                        def.ty.width(),
+                        prior_rows,
+                        col,
+                        true,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn apply_tx_chunk(
+        &self,
+        txid: u64,
+        chunk_seq: u64,
+        partitions: &[TxPartitionChunk],
+    ) -> Result<()> {
+        if self.tx_outcome_peek(txid).is_some() {
+            // Resolved tx: chunk re-apply (tiered-commit replay /
+            // restart redo) skips the bytes (§5.2).
+            return Ok(());
+        }
+        // Phase A: validate + plan under the registry lock. No bytes
+        // land here; `prior_rows` snapshots are the redo-truncate
+        // anchors for Phase B.
+        let (handle, plan): (Arc<TableHandle>, ChunkPlan) = {
+            let reg = self.tx_registry_lock();
+            let tx = reg.txs.get(&txid).ok_or_else(|| {
+                Error::LogGap(format!(
+                    "TxChunk for unknown tx {txid} (chunk_seq={chunk_seq})"
+                ))
+            })?;
+            if chunk_seq < tx.next_chunk_seq {
+                return Ok(()); // duplicate: skip the bytes
+            }
+            if chunk_seq > tx.next_chunk_seq {
+                return Err(Error::LogGap(format!(
+                    "TxChunk gap for tx {txid}: chunk_seq={chunk_seq}, next expected {}",
+                    tx.next_chunk_seq
+                )));
+            }
+            let handle = self.lookup_table(&tx.table).map_err(|_| {
+                Error::LogGap(format!(
+                    "TxChunk for tx {txid} against unknown table {:?}",
+                    tx.table
+                ))
+            })?;
+            // Token discipline (§5.2): an InPlace placement for a date
+            // whose token is held by a different open tx is corrupt.
+            for part in partitions {
+                if part.placement == TxPlacement::InPlace {
+                    for other in reg.txs.values() {
+                        if other.txid != txid && other.table == tx.table {
+                            if let Some(st) = other.partitions.get(&part.date) {
+                                if st.placement == TxPlacement::InPlace {
+                                    return Err(Error::CorruptLog(format!(
+                                        "TxChunk tx {txid} claims InPlace on {} already \
+                                         token-held by open tx {}",
+                                        part.date, other.txid
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(st) = tx.partitions.get(&part.date) {
+                    if st.placement != part.placement {
+                        return Err(Error::CorruptLog(format!(
+                            "TxChunk tx {txid} partition {} placement changed mid-tx",
+                            part.date
+                        )));
+                    }
+                }
+            }
+            let mut plan = Vec::with_capacity(partitions.len());
+            for part in partitions {
+                let rows = Self::validate_tx_columns(&handle, &part.columns)?;
+                if !handle.is_in_memory() && handle.is_closed(part.date) {
+                    return Err(Error::PartitionClosed(part.date));
+                }
+                let prior = tx
+                    .partitions
+                    .get(&part.date)
+                    .map(|st| st.rows_so_far)
+                    .unwrap_or(0);
+                plan.push((
+                    part.date,
+                    part.placement,
+                    part.start_row,
+                    prior,
+                    rows as u64,
+                ));
+            }
+            (handle, plan)
+        };
+        // Phase B: land bytes unlocked (disk) / under lock (mem
+        // vectors live in the registry). Redo-safe: InPlace lands
+        // positionally via apply_append overlap-verify; staging /
+        // segment files are truncated to `prior_rows × width`
+        // before appending; mem vectors truncate to `prior_rows`.
+        if handle.is_in_memory() {
+            let mut reg = self.tx_registry_lock();
+            let tx = reg
+                .txs
+                .get_mut(&txid)
+                .ok_or_else(|| Error::LogGap(format!("tx {txid} vanished mid-chunk-land")))?;
+            for (part, &(date, _pl, _start, prior, _rows)) in partitions.iter().zip(plan.iter()) {
+                let st = tx
+                    .partitions
+                    .entry(date)
+                    .or_insert_with(|| TxPartitionState {
+                        placement: part.placement,
+                        start_row: part.start_row,
+                        rows_so_far: 0,
+                        allocated_start: None,
+                        mem_columns: Vec::new(),
+                    });
+                Self::land_mem_partition_chunk(st, &handle, &part.columns, prior)?;
+            }
+        } else {
+            for (part, &(_date, _pl, _start, prior, _rows)) in partitions.iter().zip(plan.iter()) {
+                self.land_disk_partition_chunk(&handle, txid, part.date, part, prior)?;
+            }
+        }
+        // Fault point 1 sits between land and acknowledgement: a
+        // crash here replays this chunk; Phase B redo-truncation /
+        // overlap-verify makes the re-land exact.
+        tx_fault_checkpoint(TX_FAULT_AFTER_CHUNK_LAND)?;
+        // Phase C: acknowledge under the lock.
+        {
+            let mut reg = self.tx_registry_lock();
+            let tx = reg
+                .txs
+                .get_mut(&txid)
+                .ok_or_else(|| Error::LogGap(format!("tx {txid} vanished mid-chunk-land")))?;
+            // A concurrent abort during the unlocked disk land is a
+            // gap; a duplicate acknowledgement (redo after fault)
+            // re-checks sequence here.
+            if chunk_seq < tx.next_chunk_seq {
+                return Ok(());
+            }
+            if chunk_seq > tx.next_chunk_seq {
+                return Err(Error::LogGap(format!(
+                    "TxChunk tx {txid} acknowledgement gap: chunk_seq={chunk_seq}, next {}",
+                    tx.next_chunk_seq
+                )));
+            }
+            for &(date, placement, start_row, _prior, rows) in plan.iter() {
+                let st = tx
+                    .partitions
+                    .entry(date)
+                    .or_insert_with(|| TxPartitionState {
+                        placement,
+                        start_row,
+                        rows_so_far: 0,
+                        allocated_start: None,
+                        mem_columns: Vec::new(),
+                    });
+                st.rows_so_far += rows;
+            }
+            tx.next_chunk_seq += 1;
+        }
+        Ok(())
+    }
+
+    /// Standalone (journal-mode) chunk landing: same path as
+    /// replicated apply minus the WAL record.
+    #[allow(dead_code)] // driven by the A3 standalone COPY frontend
+    pub(crate) fn tx_land_local_chunk(
+        &self,
+        txid: u64,
+        chunk_seq: u64,
+        partitions: &[TxPartitionChunk],
+    ) -> Result<()> {
+        self.apply_tx_chunk(txid, chunk_seq, partitions)
+    }
+
+    // -----------------------------------------------------------------------
+    // Discard / abort cleanup
+    // -----------------------------------------------------------------------
+
+    fn delete_staging_files_for(&self, handle: &TableHandle, txid: u64, date: Date) {
+        if let Some(root) = self.tx_partition_root(handle.name(), date) {
+            partition::delete_tx_staging_in_partition(&root, txid);
+        }
+    }
+
+    /// Remove a registered tx's staging: truncate in-place tails to
+    /// their recorded starts, delete segment/staging files, drop
+    /// registry state. Caller holds NO registry lock.
+    fn tx_discard_registered(&self, txid: u64) -> Result<()> {
+        let removed = self.tx_registry_lock().txs.remove(&txid);
+        let Some(tx) = removed else {
+            return Ok(());
+        };
+        if let Ok(handle) = self.lookup_table(&tx.table) {
+            let _commit = handle.commit_guard();
+            for (date, st) in &tx.partitions {
+                match st.placement {
+                    TxPlacement::InPlace if !handle.is_in_memory() => {
+                        handle.truncate_partition_date(*date, st.start_row)?;
+                    }
+                    _ => {}
+                }
+                self.delete_staging_files_for(&handle, txid, *date);
+            }
+        } else if let Some(root) = self.root() {
+            for date in tx.partitions.keys() {
+                let part_root = root.join(date.to_string()).join(&tx.table);
+                partition::delete_tx_staging_in_partition(&part_root, txid);
+            }
+        }
+        self.tx_rebuild_blocked();
+        Ok(())
+    }
+
+    /// Best-effort removal of same-txid staging files anywhere under
+    /// the root (abort of an unknown tx, §5.2).
+    fn tx_delete_staging_anywhere(&self, txid: u64) {
+        let Some(root) = self.root() else { return };
+        let Ok(dates) = std::fs::read_dir(root) else {
+            return;
+        };
+        for date_dir in dates.flatten() {
+            let Ok(tables) = std::fs::read_dir(date_dir.path()) else {
+                continue;
+            };
+            for table in tables.flatten() {
+                if table.path().is_dir() {
+                    partition::delete_tx_staging_in_partition(&table.path(), txid);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_tx_abort(&self, txid: u64) -> Result<()> {
+        if self.tx_outcome_peek(txid).is_some() {
+            return Ok(());
+        }
+        let known = self.tx_registry_lock().txs.contains_key(&txid);
+        if known {
+            self.tx_discard_registered(txid)?;
+        } else {
+            self.tx_delete_staging_anywhere(txid);
+        }
+        self.tx_record_outcome(txid, TxOutcome::Aborted);
+        self.tx_rebuild_blocked();
+        self.tx_drain_pending()?;
+        Ok(())
+    }
+
+    /// Standalone (journal-mode) abort.
+    #[allow(dead_code)] // driven by the A3 standalone COPY frontend
+    pub(crate) fn tx_abort_local(&self, txid: u64) -> Result<()> {
+        self.apply_tx_abort(txid)
+    }
+
+    // -----------------------------------------------------------------------
+    // TX_COMMIT publish (§3.2)
+    // -----------------------------------------------------------------------
+
+    fn seg_start_read(&self, part_root: &Path, txid: u64) -> Option<u64> {
+        let path = part_root.join(partition::seg_start_file_name(txid));
+        let text = std::fs::read_to_string(path).ok()?;
+        text.trim().parse().ok()
+    }
+
+    fn seg_start_write(&self, part_root: &Path, txid: u64, start: u64) -> Result<()> {
+        let path = part_root.join(partition::seg_start_file_name(txid));
+        {
+            let mut f = File::create(&path)?;
+            f.write_all(start.to_string().as_bytes())?;
+            f.sync_all()?;
+        }
+        partition::sync_dir_best_effort(part_root);
+        Ok(())
+    }
+
+    pub(crate) fn apply_tx_commit(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[TxPartitionCommit],
+    ) -> Result<Vec<PublishTarget>> {
+        if self.tx_outcome_peek(txid).is_some() {
+            // Already resolved (redo): physical state / flips are
+            // at end; nothing to re-publish (§5.2 idempotent-complete).
+            return Ok(Vec::new());
+        }
+        let handle = match self.lookup_table(table) {
+            Ok(h) => h,
+            Err(_) => {
+                // Table dropped mid-tx: discard staging state,
+                // record the outcome, poison-skip (never fail-stop
+                // the SM on a legitimate log sequence).
+                let _ = self.tx_discard_registered(txid);
+                self.tx_record_outcome(
+                    txid,
+                    TxOutcome::Failed(format!("table {table:?} not found at commit")),
+                );
+                self.tx_rebuild_blocked();
+                return Ok(Vec::new());
+            }
+        };
+        if schema_version != CURRENT_SCHEMA_VERSION {
+            self.tx_discard_registered(txid)?;
+            self.tx_record_outcome(
+                txid,
+                TxOutcome::SchemaChanged(format!(
+                    "tx {txid} committed at schema_version {schema_version}, \
+                     current is {CURRENT_SCHEMA_VERSION}"
+                )),
+            );
+            self.tx_rebuild_blocked();
+            self.tx_drain_pending()?;
+            return Ok(Vec::new());
+        }
+        if !handle.is_in_memory() {
+            for part in partitions {
+                if handle.is_closed(part.date) {
+                    self.tx_discard_registered(txid)?;
+                    self.tx_record_outcome(txid, TxOutcome::PartitionClosed(part.date));
+                    self.tx_rebuild_blocked();
+                    self.tx_drain_pending()?;
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let is_mem = handle.is_in_memory();
+        let mut targets: Vec<PublishTarget> = Vec::new();
+        {
+            let _commit = handle.commit_guard();
+            let mut reg = self.tx_registry_lock();
+            // Verification pass (§3.2): every partition must be in a
+            // publishable or already-published state before any byte
+            // moves.
+            for part in partitions {
+                let st = reg
+                    .txs
+                    .get(&txid)
+                    .and_then(|tx| tx.partitions.get(&part.date));
+                if let Some(st) = st {
+                    if st.placement != part.placement {
+                        return Err(Error::CorruptLog(format!(
+                            "TxCommit tx {txid} partition {} placement {:?} != landed {:?}",
+                            part.date, part.placement, st.placement
+                        )));
+                    }
+                    if st.rows_so_far != part.row_count {
+                        return Err(Error::CorruptLog(format!(
+                            "TxCommit tx {txid} partition {} row_count {} != landed {}",
+                            part.date, part.row_count, st.rows_so_far
+                        )));
+                    }
+                }
+                if !is_mem && part.placement == TxPlacement::InPlace {
+                    let visible = handle.row_count_for_date(part.date)? as u64;
+                    let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                    let end = part.start_row.saturating_add(part.row_count);
+                    let ok = (visible == part.start_row && physical == end)
+                        || (visible == end && physical == end);
+                    if !ok {
+                        return Err(Error::LogGap(format!(
+                            "TxCommit InPlace tx {txid} partition {}: visible={visible} \
+                             physical={physical}, expected start={} end={end}",
+                            part.date, part.start_row
+                        )));
+                    }
+                }
+                if !is_mem && part.placement == TxPlacement::Segment {
+                    let part_root = self
+                        .tx_partition_root(handle.name(), part.date)
+                        .ok_or_else(|| {
+                            Error::Repl("tx commit on a disk table without a root".into())
+                        })?;
+                    for def in handle.schema() {
+                        let seg = part_root.join(partition::seg_file_name(txid, &def.name));
+                        let want = part.row_count.saturating_mul(def.ty.width() as u64);
+                        match std::fs::metadata(&seg) {
+                            Ok(m) if m.len() == want => {}
+                            Ok(m) => {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "TxCommit tx {txid} segment {} has {} bytes, expected {want}",
+                                    seg.display(),
+                                    m.len()
+                                )));
+                            }
+                            Err(e) => {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "TxCommit tx {txid} segment {} missing: {e}",
+                                    seg.display()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            tx_fault_checkpoint(TX_FAULT_AFTER_COMMIT_VERIFY)?;
+            // Byte-move + target pass.
+            let mem_symbols = self.mem_symbols();
+            for (idx, part) in partitions.iter().enumerate() {
+                let end_visible: usize = match (is_mem, part.placement) {
+                    (true, _) => {
+                        // Append the staged columns now (mem
+                        // visibility is physical until B5).
+                        let staged = {
+                            let tx = reg.txs.get(&txid).ok_or_else(|| {
+                                Error::LogGap(format!(
+                                    "TxCommit tx {txid} on mem table without staging state \
+                                     (chunk records not replayed)"
+                                ))
+                            })?;
+                            let st = tx.partitions.get(&part.date).ok_or_else(|| {
+                                Error::LogGap(format!(
+                                    "TxCommit tx {txid} partition {} has no mem staging",
+                                    part.date
+                                ))
+                            })?;
+                            if st.mem_columns.is_empty() {
+                                Vec::new()
+                            } else {
+                                st.mem_columns.clone()
+                            }
+                        };
+                        if !staged.is_empty() {
+                            handle.append_columns_data(
+                                part.date,
+                                staged,
+                                mem_symbols.as_deref(),
+                            )?;
+                        }
+                        handle.row_count_for_date(part.date)?
+                    }
+                    (false, TxPlacement::InPlace) => {
+                        (part.start_row.saturating_add(part.row_count)) as usize
+                    }
+                    (false, TxPlacement::Segment) => {
+                        let part_root = self
+                            .tx_partition_root(handle.name(), part.date)
+                            .ok_or_else(|| {
+                                Error::Repl("tx commit on a disk table without a root".into())
+                            })?;
+                        let known_start = reg
+                            .txs
+                            .get(&txid)
+                            .and_then(|tx| tx.partitions.get(&part.date))
+                            .and_then(|st| st.allocated_start)
+                            .or_else(|| self.seg_start_read(&part_root, txid));
+                        let visible = handle.row_count_for_date(part.date)? as u64;
+                        let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                        let start = match known_start {
+                            Some(s) => s,
+                            None => {
+                                // Allocate, then persist the
+                                // allocation BEFORE the merge so
+                                // crash-mid-merge redo truncates to
+                                // the same start (§3.2).
+                                self.seg_start_write(&part_root, txid, visible)?;
+                                if let Some(tx) = reg.txs.get_mut(&txid) {
+                                    if let Some(st) = tx.partitions.get_mut(&part.date) {
+                                        st.allocated_start = Some(visible);
+                                    }
+                                }
+                                visible
+                            }
+                        };
+                        let end = start.saturating_add(part.row_count);
+                        let already = visible == end && physical == end;
+                        if !already {
+                            if visible != start {
+                                return Err(Error::LogGap(format!(
+                                    "TxCommit Segment tx {txid} partition {}: visible={visible} \
+                                     != allocated start={start} (predecessor commit missing?)",
+                                    part.date
+                                )));
+                            }
+                            partition::merge_segment_into_live(
+                                &part_root,
+                                handle.schema(),
+                                txid,
+                                start,
+                                part.row_count,
+                            )?;
+                        }
+                        end as usize
+                    }
+                    (false, TxPlacement::NewPartition) => {
+                        let part_root = self
+                            .tx_partition_root(handle.name(), part.date)
+                            .ok_or_else(|| {
+                                Error::Repl("tx commit on a disk table without a root".into())
+                            })?;
+                        let rows = partition::publish_new_partition(
+                            &part_root,
+                            txid,
+                            handle.schema(),
+                            part.row_count,
+                        )?;
+                        if rows as u64 != part.row_count {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "TxCommit NewPartition tx {txid} partition {}: \
+                                 live rows {rows} != committed {}",
+                                part.date, part.row_count
+                            )));
+                        }
+                        part.row_count as usize
+                    }
+                };
+                targets.push((Arc::clone(&handle), part.date, end_visible));
+                if idx == 0 {
+                    tx_fault_checkpoint(TX_FAULT_MID_PUBLISH)?;
+                }
+            }
+            tx_fault_checkpoint(TX_FAULT_AFTER_PUBLISH_MOVES)?;
+            // Cleanup: staging retained until publish completes
+            // (above), deleted now; registry entry dropped.
+            for part in partitions {
+                self.delete_staging_files_for(&handle, txid, part.date);
+            }
+            reg.txs.remove(&txid);
+        }
+        self.tx_record_outcome(txid, TxOutcome::Committed);
+        self.tx_rebuild_blocked();
+        self.tx_drain_pending()?;
+        Ok(targets)
+    }
+
+    /// Standalone (journal-mode) commit: the caller fsynced the
+    /// journal COMMIT record first, then publishes the returned
+    /// targets under one publish hold.
+    #[allow(dead_code)] // driven by the A3 standalone COPY frontend
+    pub(crate) fn tx_commit_local(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[TxPartitionCommit],
+    ) -> Result<Vec<PublishTarget>> {
+        self.apply_tx_commit(txid, table, schema_version, partitions)
+    }
+
+    // -----------------------------------------------------------------------
+    // Deferred seals/closes (in-place tail vs seal permutation)
+    // -----------------------------------------------------------------------
+
+    /// Whether a disk seal/close of `(table, date)` must defer: an
+    /// open tx holds an `InPlace` tail on that partition, and a seal
+    /// permuting physical rows would scramble the invisible tail
+    /// (abort-truncate would then cut the wrong rows). Mem tables
+    /// never defer (staging is separate from live vectors).
+    pub(crate) fn tx_must_defer_seal(&self, handle: &TableHandle, date: Date) -> bool {
+        !handle.is_in_memory() && self.tx_registry_lock().inplace_open_on(handle.name(), date)
+    }
+
+    pub(crate) fn tx_defer_seal(&self, table: &str, date: Date) {
+        self.tx_registry_lock()
+            .pending_seals
+            .push((table.to_string(), date));
+    }
+
+    pub(crate) fn tx_defer_close(&self, table: &str, date: Date) {
+        self.tx_registry_lock()
+            .pending_closes
+            .push((table.to_string(), date));
+    }
+
+    /// Execute deferred seals/closes whose partition no longer has
+    /// an open in-place tx. Seals run first (a close may itself
+    /// seal), then closes, repeating until no progress. Errors
+    /// propagate (fail-stop: a seal IO error mid-drain is damage,
+    /// and the records are durable in the log for redo).
+    pub(crate) fn tx_drain_pending(&self) -> Result<()> {
+        loop {
+            let next = {
+                let mut reg = self.tx_registry_lock();
+                let seal = reg.pending_seals.iter().position(|(t, d)| {
+                    !reg.txs.values().any(|tx| {
+                        tx.table == *t
+                            && tx
+                                .partitions
+                                .get(d)
+                                .is_some_and(|p| p.placement == TxPlacement::InPlace)
+                    })
+                });
+                match seal {
+                    Some(i) => Some((true, reg.pending_seals.remove(i))),
+                    None => {
+                        let close =
+                            reg.pending_closes
+                                .iter()
+                                .position(|(t, d)| {
+                                    !reg.txs.values().any(|tx| {
+                                        tx.table == *t
+                                            && tx.partitions.get(d).is_some_and(|p| {
+                                                p.placement == TxPlacement::InPlace
+                                            })
+                                    })
+                                })
+                                .map(|i| (false, reg.pending_closes.remove(i)));
+                        close
+                    }
+                }
+            };
+            let Some((is_seal, (table, date))) = next else {
+                return Ok(());
+            };
+            let Ok(handle) = self.lookup_table(&table) else {
+                continue; // table dropped meanwhile: seal/close is moot
+            };
+            if is_seal {
+                match handle.validate_sealable(date) {
+                    Ok(()) => {
+                        handle.seal_partition_date(date)?;
+                    }
+                    Err(e) => eprintln!(
+                        "[repl] skipping deferred SealPartition for {table:?} at {date}: {e}"
+                    ),
+                }
+            } else {
+                let invalid_seal = !handle.is_in_memory()
+                    && handle
+                        .seal_column_for_date(date)
+                        .is_some_and(|col| handle.validate_seal_column(&col).is_err());
+                if invalid_seal {
+                    eprintln!(
+                        "[repl] skipping deferred ClosePartition for {table:?} at {date}: \
+                         invalid cluster column"
+                    );
+                } else {
+                    handle.close_partition_date(date)?;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Recovery: open txs after restart or promotion (§2.4 step 4)
+    // -----------------------------------------------------------------------
+
+    /// Log `TX_ABORT` for every open transaction, so this node and its
+    /// followers discard them. Only for a node that takes writes and
+    /// whose clients for those transactions are gone (restart,
+    /// promotion). The caller holds the replication write lock.
+    pub(crate) fn abort_open_txs(&self) -> Result<()> {
+        let mut open: Vec<u64> = self.tx_registry_lock().txs.keys().copied().collect();
+        open.sort_unstable();
+        for txid in open {
+            self.log_and_apply_locked(crate::repl::record::RecordKind::TxAbort { txid })?;
+        }
+        if let Some(root) = self.root() {
+            partition::cleanup_tx_staging(root, &self.open_tx_ids())?;
+        }
+        Ok(())
+    }
+
+    fn open_tx_ids(&self) -> HashSet<u64> {
+        self.tx_registry_lock().txs.keys().copied().collect()
+    }
+
+    /// Startup scan, before replay (design §2.4 step 4): decode
+    /// (but do not apply) TX records above the persisted blocked
+    /// `applied_seq`, truncate still-open txs' in-place tails and
+    /// delete their staging so visible seeding cannot leak them,
+    /// then pin the blocked watermark at `applied_seq + 1` until
+    /// the state machine's re-apply rebuilds the registry.
+    /// Resolved-by-commit/abort txs are left entirely to SM
+    /// re-apply (chunk redo re-lands bytes positionally).
+    pub(crate) fn recover_open_txs_from_wal(&self) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let Some(wal) = state.wal() else {
+            return Ok(());
+        };
+        let from = state.applied_seq().saturating_add(1);
+        let last = wal.last_seq();
+        if from > last {
+            return Ok(());
+        }
+        // txid → scan state (table, touched dates, in-place first-touch starts)
+        let mut open: HashMap<u64, WalScanOpenTx> = HashMap::new();
+        let mut saw_tx = false;
+        let mut seq = from;
+        while seq <= last {
+            let Some(record) = wal.read_at(seq)? else {
+                return Err(Error::LogGap(format!(
+                    "raft startup tx scan missing seq {seq} (first={}, last={last})",
+                    wal.first_seq()
+                )));
+            };
+            let mut kinds: Vec<&crate::repl::record::RecordKind> = Vec::new();
+            match &record.kind {
+                crate::repl::record::RecordKind::Batch { entries } => {
+                    kinds.extend(entries.iter());
+                }
+                other => kinds.push(other),
+            }
+            for kind in kinds {
+                match kind {
+                    crate::repl::record::RecordKind::TxBegin { txid, table, .. } => {
+                        saw_tx = true;
+                        open.entry(*txid).or_insert_with(|| WalScanOpenTx {
+                            table: table.clone(),
+                            dates: Vec::new(),
+                            inplace: Vec::new(),
+                        });
+                    }
+                    crate::repl::record::RecordKind::TxChunk {
+                        txid, partitions, ..
+                    } => {
+                        saw_tx = true;
+                        if let Some(entry) = open.get_mut(txid) {
+                            for part in partitions {
+                                if !entry.dates.contains(&part.date) {
+                                    entry.dates.push(part.date);
+                                }
+                                if part.placement == TxPlacement::InPlace
+                                    && !entry.inplace.iter().any(|(d, _)| *d == part.date)
+                                {
+                                    entry.inplace.push((part.date, part.start_row));
+                                }
+                            }
+                        }
+                    }
+                    crate::repl::record::RecordKind::TxCommit { txid, .. }
+                    | crate::repl::record::RecordKind::TxAbort { txid } => {
+                        saw_tx = true;
+                        open.remove(txid);
+                    }
+                    _ => {}
+                }
+            }
+            seq += 1;
+        }
+        for (txid, scan) in &open {
+            if let Ok(handle) = self.lookup_table(&scan.table) {
+                let _commit = handle.commit_guard();
+                for (date, start) in &scan.inplace {
+                    if !handle.is_in_memory() {
+                        handle.truncate_partition_date(*date, *start)?;
+                    }
+                }
+                for date in &scan.dates {
+                    self.delete_staging_files_for(&handle, *txid, *date);
+                }
+            } else {
+                self.tx_delete_staging_anywhere(*txid);
+            }
+        }
+        if saw_tx {
+            // Pin: nothing may advance applied_seq until SM
+            // re-apply rebuilds the registry and recomputes the
+            // watermark from live open txs.
+            state.set_blocked_before(state.applied_seq().saturating_add(1));
+        }
+        if let Some(root) = self.root() {
+            partition::cleanup_tx_staging(root, &HashSet::new())?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone COPY journal writer (design §2.2; recovery lives in
+// `partition::recover_copy_journals`, run by `Database::recover_all`)
+// ---------------------------------------------------------------------------
+
+/// Path of a standalone COPY journal: `<root>/.tx/copy-<txid>`.
+#[allow(dead_code)] // used by the A3 standalone COPY frontend
+pub(crate) fn copy_journal_path(root: &Path, txid: u64) -> PathBuf {
+    root.join(".tx").join(format!("copy-{txid}"))
+}
+
+/// Append-mode writer for one standalone COPY journal. `BEGIN` is
+/// fsynced at creation; per-partition `Touch` records are appended
+/// and fsynced before the first in-place chunk to a newly touched
+/// partition; `COMMIT` is appended and fsynced after column
+/// fsyncs. Abort deletes the file (a crash between truncate and
+/// delete replays the same truncation idempotently, §2.6).
+#[allow(dead_code)] // constructed by the A3 standalone COPY frontend
+pub struct CopyJournal {
+    file: File,
+    path: PathBuf,
+    txid: u64,
+}
+
+#[allow(dead_code)] // driven by the A3 standalone COPY frontend
+impl CopyJournal {
+    pub fn create(root: &Path, txid: u64, table: &str, schema_version: u64) -> Result<Self> {
+        let dir = root.join(".tx");
+        std::fs::create_dir_all(&dir)?;
+        let path = copy_journal_path(root, txid);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        partition::journal_append_record(
+            &mut file,
+            &partition::journal_encode_begin(txid, table, schema_version),
+        )?;
+        file.sync_all()?;
+        partition::sync_dir_best_effort(&dir);
+        Ok(CopyJournal { file, path, txid })
+    }
+
+    pub fn touch(&mut self, date: Date, placement: TxPlacement, start_row: u64) -> Result<()> {
+        partition::journal_append_record(
+            &mut self.file,
+            &partition::journal_encode_touch(self.txid, date, placement.tag(), start_row),
+        )?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn commit(
+        &mut self,
+        table: &str,
+        schema_version: u64,
+        partitions: &[TxPartitionCommit],
+    ) -> Result<()> {
+        let parts: Vec<(Date, u8, u64, u64)> = partitions
+            .iter()
+            .map(|p| (p.date, p.placement.tag(), p.start_row, p.row_count))
+            .collect();
+        partition::journal_append_record(
+            &mut self.file,
+            &partition::journal_encode_commit(self.txid, table, schema_version, &parts),
+        )?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Abort: delete the journal file (staging/tail cleanup is the
+    /// caller's `tx_abort_local` job).
+    pub fn discard(self) -> Result<()> {
+        let CopyJournal { file, path, .. } = self;
+        drop(file);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition::{journal_parse, CopyJournalRecord};
+
+    #[test]
+    fn copy_journal_writer_roundtrip_and_discard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::parse("2026.12.11").expect("date");
+        let mut journal = CopyJournal::create(dir.path(), 42, "trades", 1).expect("create");
+        journal.touch(date, TxPlacement::InPlace, 5).expect("touch");
+        journal
+            .commit(
+                "trades",
+                1,
+                &[TxPartitionCommit {
+                    date,
+                    placement: TxPlacement::InPlace,
+                    start_row: 5,
+                    row_count: 3,
+                }],
+            )
+            .expect("commit");
+
+        let bytes = std::fs::read(copy_journal_path(dir.path(), 42)).expect("read journal");
+        let records = journal_parse(&bytes);
+        assert_eq!(
+            records,
+            vec![
+                CopyJournalRecord::Begin {
+                    txid: 42,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                },
+                CopyJournalRecord::Touch {
+                    txid: 42,
+                    date,
+                    placement: 0,
+                    start_row: 5,
+                },
+                CopyJournalRecord::Commit {
+                    txid: 42,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    partitions: vec![(date, 0, 5, 3)],
+                },
+            ]
+        );
+
+        journal.discard().expect("discard");
+        assert!(
+            !copy_journal_path(dir.path(), 42).exists(),
+            "discard deletes the journal file"
+        );
+    }
+}

@@ -1184,6 +1184,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::NotLeader(_) => "25006",
         EngineError::Cancelled(_) => "57014",
         EngineError::OutcomeUnknown(_) => "40001",
+        EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
         _ => "XX000",
     };

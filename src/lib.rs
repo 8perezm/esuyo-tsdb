@@ -73,9 +73,12 @@ pub use repl::{
     AckMode, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode, ReplState, Role, Wal,
     WalConfig, WalSync,
 };
+#[cfg(any(test, feature = "fault-inject"))]
+pub use sql::set_tx_fault;
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
-    SymSnapshot, Value,
+    SymSnapshot, TxOutcome, Value, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH,
 };
 pub use symbol::{SharedSymbols, SymbolDictionary};
 pub use table::Table;
