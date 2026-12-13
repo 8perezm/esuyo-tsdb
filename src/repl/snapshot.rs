@@ -848,6 +848,11 @@ pub fn install_snapshot(
     }
     state.forget_synced();
     state.set_applied_persisted(manifest.seq)?;
+    // A layout fence is satisfied only by a snapshot at or past the
+    // offending record: the installed tree then carries the leader's
+    // exact layout AND that record's effects. A snapshot taken before
+    // it leaves the fence in place so the follower keeps asking.
+    state.clear_layout_fence(manifest.seq)?;
     // Success: remove the old root unless preserving divergence.
     if root_existed && !preserve_diverged {
         let _ = fs::remove_dir_all(&aside);

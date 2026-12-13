@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::record::{
     row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
 };
+use super::state::Role;
 use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
@@ -617,7 +618,7 @@ impl crate::Engine {
                 now_ns: _,
                 partitions,
             } => {
-                self.apply_delete_commit(*txid, table, *schema_version, partitions)?;
+                self.apply_delete_commit(*txid, table, *schema_version, partitions, record_seq)?;
             }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
@@ -628,6 +629,21 @@ impl crate::Engine {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Fence a replica that cannot apply a record because its local
+    /// physical layout differs from the one the record's positions were
+    /// computed under (design §1.7/§8.4.5). The reason is persisted, so
+    /// a restart skips replay and resyncs from a snapshot instead of
+    /// wedging on the same record. We still return `CorruptLog`: apply
+    /// stops at this record and nothing from it is published.
+    fn layout_mismatch(&self, record_seq: u64, reason: &str) -> Error {
+        if let Some(state) = self.replication() {
+            if state.role() == Role::Replica {
+                let _ = state.note_layout_fence(record_seq, reason.to_string());
+            }
+        }
+        Error::CorruptLog(reason.to_string())
     }
 
     /// Apply one `DeleteCommit` (DELETE design §8.3). The WAL record is
@@ -644,6 +660,7 @@ impl crate::Engine {
         table: &str,
         schema_version: u64,
         partitions: &[DeletePartitionCommit],
+        record_seq: u64,
     ) -> Result<()> {
         use crate::partition::{
             current_layout_desc, deleted_bitmap_file_name, live_generation_name,
@@ -675,22 +692,30 @@ impl crate::Engine {
             Error::CorruptLog("DeleteCommit on an engine without a data directory".into())
         })?;
 
-        // Build every partition's files BEFORE the single in-memory
-        // publish, so a reader never observes a prefix (§2.3). Collect
-        // the superseded bitmap files and GC them after the publish.
-        let mut targets: Vec<(crate::types::Date, std::sync::Arc<DeletedState>)> =
-            Vec::with_capacity(partitions.len());
-        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        // Validate EVERY partition before writing ANY file. The bitmap
+        // bits are node-local physical positions, so a mismatch on one
+        // partition must never leave a prefix of this commit on disk or
+        // published (§2.3/§8.4.5). A mismatch fences this replica (the
+        // reason is persisted) and applies nothing.
+        type ApplyPlan = (
+            crate::types::Date,
+            std::path::PathBuf,
+            DeletedPointer,
+            Vec<u8>,
+            Option<DeletedPointer>,
+        );
+        let mut plans: Vec<ApplyPlan> = Vec::with_capacity(partitions.len());
         for part in partitions {
             let part_root = root.join(part.date.to_string()).join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
-                return Err(Error::CorruptLog(format!(
+                let reason = format!(
                     "DeleteCommit layout mismatch on table {table:?} date {}: \
                      expected {:?}, found {:?}; refusing to apply positions from a \
                      different layout (snapshot resync required)",
                     part.date, part.layout, live_layout
-                )));
+                );
+                return Err(self.layout_mismatch(record_seq, &reason));
             }
             if part.deleted_count > part.snapshot_end {
                 return Err(Error::CorruptLog(format!(
@@ -709,12 +734,13 @@ impl crate::Engine {
             // Duplicate/replay of this exact commit is a no-op — do not
             // rewrite the pointer (it may name a later tx on a node whose
             // log overlaps; seq order still makes the last apply win).
-            if DeletedPointer::read_from(&part_root)?
+            let previous = DeletedPointer::read_from(&part_root)?;
+            if previous
+                .as_ref()
                 .is_some_and(|p| p.txid == txid && p.layout == part.layout)
             {
                 continue;
             }
-            let previous = DeletedPointer::read_from(&part_root)?;
 
             let gen = live_generation_name(&part_root);
             let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
@@ -735,15 +761,25 @@ impl crate::Engine {
                     part.bitmap.clone(),
                 )
             };
+            plans.push((part.date, part_root, pointer, bitmap_bytes, previous));
+        }
+
+        // All checks passed: write bitmaps/pointers, then publish once.
+        let mut targets: Vec<(crate::types::Date, std::sync::Arc<DeletedState>)> =
+            Vec::with_capacity(plans.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for (date, part_root, pointer, bitmap_bytes, previous) in plans {
             if !bitmap_bytes.is_empty() {
                 write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
             }
             pointer.write_atomic(&part_root)?;
-            let state = DeletedState::from_validated(&pointer, bitmap_bytes);
-            targets.push((part.date, std::sync::Arc::new(state)));
+            targets.push((
+                date,
+                std::sync::Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
+            ));
             if let Some(prev) = previous {
                 if prev.txid != txid && prev.bitmap_len > 0 {
-                    superseded.push((part_root.clone(), prev.txid));
+                    superseded.push((part_root, prev.txid));
                 }
             }
         }
@@ -1394,6 +1430,13 @@ impl crate::Engine {
             None => return Ok(0),
         };
         let _lock = self.repl_write_lock().lock();
+        // A fenced replica must not replay the record it could not
+        // apply: the tree will be replaced wholesale by a snapshot at
+        // a seq >= the fence, so replaying here would either wedge
+        // startup again or apply positions against the wrong layout.
+        if state.needs_snapshot() {
+            return Ok(0);
+        }
         // Cut the landed rows of unresolved txs first: visible counts
         // load from file lengths, and the replay below re-lands them.
         self.recover_open_txs_from_wal()?;
@@ -1424,7 +1467,18 @@ impl crate::Engine {
                     )))
                 }
             };
-            self.apply_log_record_locked(&record)?;
+            match self.apply_log_record_locked(&record) {
+                Ok(()) => {}
+                Err(_) if state.needs_snapshot() => {
+                    // A layout mismatch fenced this node during replay.
+                    // Stop here (applied_seq stays below the offending
+                    // record); startup succeeds and the follower asks
+                    // the leader for a snapshot instead of failing on
+                    // every restart (design §8.4.5).
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
             applied = record.seq;
             count += 1;
             if count > 10_000_000 {
@@ -1885,6 +1939,11 @@ impl crate::Engine {
         if state.is_raft_mode() {
             return Err(Error::Repl(
                 "manual promote is disabled in raft mode; leader election is automatic".into(),
+            ));
+        }
+        if state.needs_snapshot() {
+            return Err(Error::Repl(
+                "cannot promote while a layout fence requires a snapshot resync".into(),
             ));
         }
         let _lock = self.repl_write_lock().lock();

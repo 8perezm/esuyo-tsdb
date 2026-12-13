@@ -217,6 +217,14 @@ struct Inner {
     /// client's outcome-unknown answer stays truthful.
     apply_poisoned: bool,
     apply_poison_reason: Option<String>,
+    /// A replica whose physical layout diverged from the log (e.g. a
+    /// DELETE commit whose row positions were computed under a different
+    /// seal state) must resync from a snapshot before applying anything
+    /// else. `0` means no fence; otherwise this is the seq of the record
+    /// that could not be applied. Persisted so a restart never replays
+    /// the offending record and fails startup (design §1.7/§8.4.5).
+    needs_snapshot_seq: u64,
+    needs_snapshot_reason: Option<String>,
 }
 
 impl std::fmt::Debug for ReplState {
@@ -269,6 +277,8 @@ impl ReplState {
             wal: None,
             apply_poisoned: false,
             apply_poison_reason: None,
+            needs_snapshot_seq: 0,
+            needs_snapshot_reason: None,
         };
         if !config.node_id.trim().is_empty() {
             inner.node_id = config.node_id.clone();
@@ -393,6 +403,17 @@ impl ReplState {
                         g.leader_addr = Some(t.to_string());
                     }
                 }
+                "needs_snapshot_seq" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.needs_snapshot_seq = n;
+                    }
+                }
+                "needs_snapshot_reason" => {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        g.needs_snapshot_reason = Some(t.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -406,7 +427,7 @@ impl ReplState {
         fs::create_dir_all(&self.root)?;
         let tmp = self.root.join(".repl_state.tmp");
         let body = format!(
-            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nlast_write_seq={}\nleader={}\n",
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nlast_write_seq={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n",
             g.mode.as_str(),
             g.role.as_str(),
             g.term,
@@ -414,7 +435,9 @@ impl ReplState {
             Self::durable(g),
             g.synced_seq,
             g.last_write_seq,
-            g.leader_addr.clone().unwrap_or_default()
+            g.leader_addr.clone().unwrap_or_default(),
+            g.needs_snapshot_seq,
+            g.needs_snapshot_reason.clone().unwrap_or_default()
         );
         {
             let mut f = OpenOptions::new()
@@ -516,7 +539,9 @@ impl ReplState {
     }
     pub fn is_write_allowed(&self) -> bool {
         let g = self.lock_inner();
-        matches!(g.role, Role::Leader | Role::Standalone) && !g.apply_poisoned
+        matches!(g.role, Role::Leader | Role::Standalone)
+            && !g.apply_poisoned
+            && g.needs_snapshot_seq == 0
     }
 
     /// Mark the node apply-poisoned (see the `Inner` field docs):
@@ -541,6 +566,11 @@ impl ReplState {
             return Error::ReadOnlyReplica(format!(
                 "writes rejected: apply state poisoned ({reason}); restart required"
             ));
+        }
+        if self.needs_snapshot() {
+            return Error::ReadOnlyReplica(
+                "writes rejected: layout diverged; waiting for a snapshot resync".into(),
+            );
         }
         match self.leader_addr() {
             Some(a) => Error::ReadOnlyReplica(format!(
@@ -691,6 +721,8 @@ impl ReplState {
             g.synced_seq = 0;
             g.replay_floor = 0;
             g.settled_txs.clear();
+            g.needs_snapshot_seq = 0;
+            g.needs_snapshot_reason = None;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -790,6 +822,47 @@ impl ReplState {
     }
     pub fn unfence(&self, role: Role) -> Result<()> {
         self.set_role(role)
+    }
+
+    /// Record that this node cannot apply record `seq` because the local
+    /// physical layout does not match the layout the record's positions
+    /// were computed under. Durable: a restart skips replay and asks the
+    /// leader for a snapshot instead of wedging on the same record
+    /// (design §8.4.5). Keep the highest offending seq: the fence only
+    /// clears once a snapshot covers every record that could not apply.
+    pub(crate) fn note_layout_fence(&self, seq: u64, reason: String) -> Result<()> {
+        let mut g = self.lock_inner();
+        if seq > g.needs_snapshot_seq {
+            g.needs_snapshot_seq = seq;
+            let flat = reason.replace(['\n', '\r'], " ");
+            g.needs_snapshot_reason = Some(flat);
+            self.persist_locked(&g)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a snapshot resync is required before more records apply.
+    pub fn needs_snapshot(&self) -> bool {
+        self.lock_inner().needs_snapshot_seq > 0
+    }
+
+    /// The seq of the record that triggered the layout fence (0 = none).
+    pub fn needs_snapshot_seq(&self) -> u64 {
+        self.lock_inner().needs_snapshot_seq
+    }
+
+    /// Clear the fence once a snapshot at/after the offending record has
+    /// been installed (the tree now carries the leader's exact layout and
+    /// the record's effects). A snapshot taken before that seq leaves the
+    /// fence in place — the follower keeps asking until it converges.
+    pub(crate) fn clear_layout_fence(&self, through_seq: u64) -> Result<()> {
+        let mut g = self.lock_inner();
+        if g.needs_snapshot_seq > 0 && through_seq >= g.needs_snapshot_seq {
+            g.needs_snapshot_seq = 0;
+            g.needs_snapshot_reason = None;
+            self.persist_locked(&g)?;
+        }
+        Ok(())
     }
 
     /// Wait until applied_seq >= seq or timeout. Returns whether reached.
@@ -974,6 +1047,14 @@ impl ReplState {
             ),
             ("ack_mode".to_string(), self.config.ack_mode.as_str()),
             ("replica_count".to_string(), g.replicas.len().to_string()),
+            (
+                "serves_replicas".to_string(),
+                self.serves_replicas().to_string(),
+            ),
+            (
+                "needs_snapshot".to_string(),
+                (g.needs_snapshot_seq > 0).to_string(),
+            ),
         ];
         for r in g.replicas.values() {
             rows.push((
@@ -1046,5 +1127,41 @@ mod tests {
         state
             .set_applied_persisted(5)
             .expect("persist after disarm");
+    }
+
+    /// A layout fence must survive a restart, and must only clear once
+    /// a snapshot at or past the offending record is installed.
+    #[test]
+    fn layout_fence_survives_restart_and_only_clears_at_or_past_its_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        assert!(!state.needs_snapshot());
+        state
+            .note_layout_fence(19, "layout mismatch on t 2026.12.11".into())
+            .expect("record fence");
+        // A lower seq cannot weaken an existing fence.
+        state.note_layout_fence(17, "older".into()).expect("older");
+        assert_eq!(state.needs_snapshot_seq(), 19);
+        // A snapshot before the offending seq leaves it in place.
+        state.clear_layout_fence(18).expect("pre-snapshot clear");
+        assert!(state.needs_snapshot());
+        drop(state);
+
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen state");
+        assert!(reopened.needs_snapshot(), "fence lost across restart");
+        assert_eq!(reopened.needs_snapshot_seq(), 19);
+        reopened
+            .clear_layout_fence(19)
+            .expect("post-snapshot clear");
+        assert!(!reopened.needs_snapshot());
+        reopened.persist_state().expect("persist cleared fence");
+        drop(reopened);
+
+        let again = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("again");
+        assert!(
+            !again.needs_snapshot(),
+            "cleared fence came back after restart"
+        );
     }
 }
