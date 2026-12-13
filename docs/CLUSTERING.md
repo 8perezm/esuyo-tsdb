@@ -37,8 +37,10 @@ SEAL TABLE trades FOR DATE '2026-01-02';        -- one partition
   on the table; see Limitations):
 
   ```sh
-  esuyo-server admin cluster <data-dir> --table trades [--column sym]
+  ./target/release/esuyo-server admin cluster <data-dir> --table trades [--column sym]
   ```
+
+  (after `cargo build --release --bin esuyo-server`)
 
   Without `--column` it uses the persisted `<table>.cluster` config,
   else `sym`. Library equivalent:
