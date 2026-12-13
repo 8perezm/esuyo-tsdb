@@ -314,6 +314,11 @@ single writer per database root.
 
 ## Documentation
 
+- [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) — start here if you have
+  never seen this project: install on Linux from source, run the server,
+  connect with psql/Python, load data, the time-series query features
+  (each with an example), replication/Raft/gateway setup, backup, and
+  limits/differences from PostgreSQL
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — PostgreSQL wire protocol,
   configuration flags, type mapping, catalog stubs, deviations
 - [`docs/REPLICATION.md`](docs/REPLICATION.md) — WAL, manual
