@@ -14,9 +14,13 @@
 //!   ([`backup_data_dir`] / [`restore_backup`] /
 //!   [`verify_backup`]): a plain tree copy under a
 //!   `<dest>/data/` + manifest layout, where the manifest lists
-//!   every file with its size and CRC32C. Restore verifies the
-//!   whole backup before touching the target and refuses to
-//!   overwrite a non-empty target.
+//!   every file with its size and CRC32C. Backup holds the source
+//!   data-dir lock and restore holds the target's for the whole
+//!   run, so both refuse while a server holds the directory; the
+//!   root `.lock` file is never backed up or counted as data.
+//!   Restore verifies the whole backup before touching the target
+//!   and refuses to overwrite a non-empty target; a failed restore
+//!   removes everything it created.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1469,6 +1473,11 @@ pub fn crc32c(data: &[u8]) -> u32 {
 // Backup / restore (stopped data directory)
 // ---------------------------------------------------------------------------
 
+/// File name of the data-directory advisory lock at a data root
+/// (`<root>/.lock`, see [`crate::Database::lock_data_dir`]). It is
+/// lock state, not data: backups neither copy it nor count it.
+const DATA_DIR_LOCK_NAME: &str = ".lock";
+
 /// Manifest file name at the root of a backup directory.
 pub const BACKUP_MANIFEST_NAME: &str = ".esuyo-backup-manifest";
 /// Subdirectory of a backup directory holding the copied tree.
@@ -1580,7 +1589,20 @@ fn check_no_overlap(a: &Path, b: &Path, what_a: &str, what_b: &str) -> OpsResult
     Ok(())
 }
 
-/// Refuse a target that exists and is not an empty directory.
+/// Whether `path` is the data-directory lock file at the root of
+/// the tree being walked (`<root>/.lock`).
+fn is_root_lock_file(path: &Path) -> bool {
+    path.file_name()
+        .map(|n| n == DATA_DIR_LOCK_NAME)
+        .unwrap_or(false)
+        && path.is_file()
+}
+
+/// Refuse a target that exists and is not an empty directory. A
+/// lone root `.lock` file does not count as data, so a directory
+/// holding only the lock file is still an empty target (this also
+/// lets the post-lock re-check pass over the lock file the offline
+/// run itself just created).
 fn ensure_target_available(dest: &Path) -> OpsResult<()> {
     match fs::metadata(dest) {
         Ok(m) => {
@@ -1590,18 +1612,38 @@ fn ensure_target_available(dest: &Path) -> OpsResult<()> {
                     dest.display()
                 )));
             }
-            let mut entries = fs::read_dir(dest)?;
-            match entries.next() {
-                Some(_) => Err(invalid(format!(
+            for entry in fs::read_dir(dest)? {
+                let path = entry?.path();
+                if is_root_lock_file(&path) {
+                    continue;
+                }
+                return Err(invalid(format!(
                     "refusing to overwrite non-empty target {}",
                     dest.display()
-                ))),
-                None => Ok(()),
+                )));
             }
+            Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(OpsError::Io(e)),
     }
+}
+
+/// Take the data-directory writer lock for an offline run
+/// ([`crate::Database::lock_data_dir`]), mapping contention to a
+/// clear refusal: a server holding the lock must be stopped first.
+fn lock_for_offline(op: &str, dir: &Path) -> OpsResult<crate::RootLockGuard> {
+    crate::Database::lock_data_dir(dir).map_err(|e| match e {
+        crate::Error::ReadOnly(msg) => invalid(format!(
+            "refusing to {op} data directory {}: {msg}",
+            dir.display()
+        )),
+        crate::Error::Io(ioe) => OpsError::Io(ioe),
+        other => invalid(format!(
+            "cannot lock data directory {} to {op}: {other}",
+            dir.display()
+        )),
+    })
 }
 
 fn rel_slash_string(root: &Path, path: &Path) -> OpsResult<String> {
@@ -1669,6 +1711,13 @@ fn collect_tree(root: &Path) -> OpsResult<(Vec<String>, Vec<String>)> {
                     "symlink {} is not supported in a backup source",
                     path.display()
                 )));
+            }
+            // The root lock file is lock state, not data: it is
+            // neither backed up nor counted (or flagged as an
+            // unexpected extra when verifying a restored tree that
+            // carries the lock file taken for the restore).
+            if dir == root && ft.is_file() && is_root_lock_file(&path) {
+                continue;
             }
             let rel = rel_slash_string(root, &path)?;
             if ft.is_dir() {
@@ -1787,6 +1836,12 @@ fn create_parent_dirs(path: &Path) -> OpsResult<()> {
 /// all preceding lines. The copy is verified against the manifest
 /// before this returns. `dest` must not exist or must be an empty
 /// directory; a non-empty target is refused.
+///
+/// The source data-directory lock ([`crate::Database::lock_data_dir`])
+/// is held for the whole run, so a backup against a directory a
+/// server currently holds is refused up front instead of copying a
+/// torn mix of live files. The root `.lock` file itself is lock
+/// state and is never backed up.
 pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     let src_meta = fs::metadata(src).map_err(|e| {
         invalid(format!(
@@ -1802,6 +1857,10 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     }
     check_no_overlap(src, dest, "backup source", "backup destination")?;
     ensure_target_available(dest)?;
+    // Hold the source lock for the whole run (refuses while a
+    // server holds it); taken only after the cheap refusals above
+    // so a doomed run does not create `<src>/.lock` needlessly.
+    let _lock_guard = lock_for_offline("back up", src)?;
 
     let (dirs, files) = collect_tree(src)?;
     let data_root = dest.join(BACKUP_DATA_DIR);
@@ -1914,6 +1973,11 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                     .map_err(|_| corrupt(format!("bad size in manifest line {line:?}")))?;
                 let rel = unescape_rel(fields[3])?;
                 rel_path_from_slash(&rel)?;
+                if rel == DATA_DIR_LOCK_NAME {
+                    return Err(corrupt(format!(
+                        "manifest lists the data-directory lock file {rel:?} as data"
+                    )));
+                }
                 if !seen_files.insert(rel.clone()) {
                     return Err(corrupt(format!("duplicate file entry {rel:?}")));
                 }
@@ -2022,6 +2086,11 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
 /// Verify a backup directory: manifest well-formed (including its
 /// CRC), every listed file present with matching size and CRC32C,
 /// and no unexpected extra files.
+///
+/// This is a pure read — it takes no data-directory lock (a backup
+/// directory is not a live data directory) and writes nothing, not
+/// even a `.lock` file. It is therefore safe to run at any time,
+/// including while a server runs on the original data directory.
 pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
     let manifest = read_manifest(backup_dir)?;
     let data_root = backup_dir.join(BACKUP_DATA_DIR);
@@ -2038,21 +2107,65 @@ pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
 /// touched; `dest` must not exist or must be an empty directory —
 /// a non-empty target is refused. After copying, the restored tree
 /// is verified again against the manifest.
+///
+/// The target data-directory lock is held for the whole run, so a
+/// restore into a directory a server currently holds is refused.
+/// On any failure after the target was touched, everything the
+/// restore created is removed — a target created by the restore is
+/// deleted outright, and a pre-existing empty directory is emptied
+/// again — so no half-restored tree a server could open as valid
+/// is left behind.
 pub fn restore_backup(src_backup: &Path, dest: &Path) -> OpsResult<RestoreReport> {
+    restore_backup_inner(src_backup, dest, None)
+}
+
+/// Restore implementation. `fail_after` is a test hook: when set,
+/// fail with an injected error immediately after copying the file
+/// at that index, to exercise the midway-failure cleanup.
+fn restore_backup_inner(
+    src_backup: &Path,
+    dest: &Path,
+    fail_after: Option<usize>,
+) -> OpsResult<RestoreReport> {
     check_no_overlap(src_backup, dest, "backup source", "restore destination")?;
-    ensure_target_available(dest)?;
     // Verify first: a corrupt backup must not create/modify the target.
     let manifest = read_manifest(src_backup)?;
     let data_root = src_backup.join(BACKUP_DATA_DIR);
     verify_tree(&data_root, &manifest)?;
 
-    let created_dest = !dest.exists();
+    match fs::metadata(dest) {
+        Ok(m) if !m.is_dir() => {
+            return Err(invalid(format!(
+                "target {} exists and is not a directory",
+                dest.display()
+            )));
+        }
+        _ => {}
+    }
+    let dest_existed = dest.exists();
+    let lock_preexisted = dest.join(DATA_DIR_LOCK_NAME).exists();
+    // Hold the target lock for the whole run (refuses while a
+    // server holds it), then re-check emptiness under the lock:
+    // a server that started on an empty target after the backup
+    // was verified is caught here, and the lock file just created
+    // does not count as target content.
+    let lock_guard = lock_for_offline("restore into", dest)?;
+    if let Err(e) = ensure_target_available(dest) {
+        // Refused non-empty target: put it back exactly as found
+        // (drop the lock first so the lock file can be removed).
+        drop(lock_guard);
+        if !lock_preexisted {
+            let _ = fs::remove_file(dest.join(DATA_DIR_LOCK_NAME));
+        }
+        return Err(e);
+    }
+
     let result = (|| -> OpsResult<()> {
         fs::create_dir_all(dest)?;
         for rel in &manifest.dirs {
             fs::create_dir_all(dest.join(rel_path_from_slash(rel)?))?;
         }
-        for f in &manifest.files {
+        for (idx, f) in manifest.files.iter().enumerate() {
             let from = data_root.join(rel_path_from_slash(&f.rel)?);
             let to = dest.join(rel_path_from_slash(&f.rel)?);
             create_parent_dirs(&to)?;
@@ -2063,12 +2176,23 @@ pub fn restore_backup(src_backup: &Path, dest: &Path) -> OpsResult<RestoreReport
                     f.rel
                 )));
             }
+            if fail_after == Some(idx) {
+                return Err(corrupt("injected restore failure (test hook)"));
+            }
         }
         verify_tree(dest, &manifest)
     })();
     if let Err(e) = result {
-        if created_dest {
-            // Do not leave a partial tree that looks like a data dir.
+        // Remove everything the restore created. The lock guard is
+        // dropped first so its `.lock` file can be removed too
+        // (required on Windows).
+        drop(lock_guard);
+        if dest_existed {
+            cleanup_failed_restore(dest);
+            if !lock_preexisted {
+                let _ = fs::remove_file(dest.join(DATA_DIR_LOCK_NAME));
+            }
+        } else {
             let _ = fs::remove_dir_all(dest);
         }
         return Err(e);
@@ -2078,6 +2202,27 @@ pub fn restore_backup(src_backup: &Path, dest: &Path) -> OpsResult<RestoreReport
         files: manifest.files.len(),
         bytes: manifest.total_bytes,
     })
+}
+
+/// Remove every entry a restore created under `dest` except the
+/// root `.lock` file (handled by the caller, after releasing the
+/// lock). Best-effort: the original restore error is what matters.
+fn cleanup_failed_restore(dest: &Path) {
+    let Ok(entries) = fs::read_dir(dest) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_root_lock_file(&path) {
+            continue;
+        }
+        let is_dir = path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
+        if is_dir {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2246,13 +2391,15 @@ mod tests {
                 if p.is_dir() {
                     walk(root, &p, out);
                 } else {
-                    out.insert(
-                        p.strip_prefix(root)
-                            .unwrap()
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                        fs::read(&p).unwrap(),
-                    );
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    // The data-dir lock file is not data.
+                    if rel != ".lock" {
+                        out.insert(rel, fs::read(&p).unwrap());
+                    }
                 }
             }
         }
@@ -2331,5 +2478,138 @@ mod tests {
         assert!(backup_data_dir(&src, &link).is_err());
         // Nothing was written into the source tree through the link.
         assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
+    }
+
+    /// Hold the OS advisory lock on `<dir>/.lock` through a fresh
+    /// handle in this process (a second open file description
+    /// conflicts even in-process, unlike `Database`'s refcounted
+    /// same-process sharing).
+    fn hold_data_dir_lock(dir: &Path) -> fs::File {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(DATA_DIR_LOCK_NAME))
+            .unwrap();
+        file.try_lock().unwrap();
+        file
+    }
+
+    #[test]
+    fn backup_and_restore_refuse_when_data_dir_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        let report = backup_data_dir(&src, &backup).unwrap();
+        // The lock file the backup took on the source is not data:
+        // backup created `<src>/.lock`, but it was not copied.
+        assert!(src.join(DATA_DIR_LOCK_NAME).is_file());
+        assert!(!backup
+            .join(BACKUP_DATA_DIR)
+            .join(DATA_DIR_LOCK_NAME)
+            .exists());
+        assert_eq!(report.files, tree_map(&src).len());
+
+        // Backup of a locked source refuses and creates nothing.
+        let source_lock = hold_data_dir_lock(&src);
+        let dest = tmp.path().join("backup2");
+        let err = backup_data_dir(&src, &dest).unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        assert!(err.to_string().contains("stop"), "{err}");
+        assert!(!dest.exists());
+        drop(source_lock);
+
+        // Restore into a locked (empty) target refuses and leaves
+        // the target with only the lock file the holder created.
+        let target = tmp.path().join("locked-target");
+        fs::create_dir_all(&target).unwrap();
+        let target_lock = hold_data_dir_lock(&target);
+        let err = restore_backup(&backup, &target).unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        let names: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "target must be untouched: {names:?}");
+        drop(target_lock);
+
+        // Once released, both operations work again.
+        assert!(backup_data_dir(&src, &dest).is_ok());
+        assert!(restore_backup(&backup, &target).is_ok());
+    }
+
+    #[test]
+    fn failed_restore_midway_removes_partial_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        backup_data_dir(&src, &backup).unwrap();
+
+        // Success into a pre-existing empty directory.
+        let empty_ok = tmp.path().join("empty-ok");
+        fs::create_dir_all(&empty_ok).unwrap();
+        restore_backup(&backup, &empty_ok).unwrap();
+        assert_eq!(tree_map(&empty_ok), tree_map(&src));
+
+        // Failure after the first copied file, into a pre-existing
+        // empty directory: the partial tree (and the lock file the
+        // restore created) must be gone, leaving the directory
+        // empty as found — not a half-restored tree.
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let err = restore_backup_inner(&backup, &empty, Some(0)).unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+        assert!(empty.is_dir());
+        assert_eq!(
+            fs::read_dir(&empty).unwrap().count(),
+            0,
+            "partial restore must be removed from a pre-existing empty dir"
+        );
+
+        // Failure into a not-yet-existing target removes it entirely.
+        let missing = tmp.path().join("missing-target");
+        assert!(restore_backup_inner(&backup, &missing, Some(0)).is_err());
+        assert!(!missing.exists());
+
+        // The emptied directory is reusable for a full restore.
+        assert!(restore_backup(&backup, &empty).is_ok());
+        assert_eq!(tree_map(&empty), tree_map(&src));
+    }
+
+    #[test]
+    fn verify_backup_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        backup_data_dir(&src, &backup).unwrap();
+
+        let listing = |dir: &Path| -> BTreeSet<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let root_before = listing(&backup);
+        let data_before = listing(&backup.join(BACKUP_DATA_DIR));
+        let tree_before = tree_map(&backup.join(BACKUP_DATA_DIR));
+
+        verify_backup(&backup).unwrap();
+
+        assert_eq!(listing(&backup), root_before);
+        assert_eq!(listing(&backup.join(BACKUP_DATA_DIR)), data_before);
+        assert_eq!(tree_map(&backup.join(BACKUP_DATA_DIR)), tree_before);
+        // In particular, verify creates no lock file anywhere.
+        assert!(!backup.join(DATA_DIR_LOCK_NAME).exists());
+        assert!(!backup
+            .join(BACKUP_DATA_DIR)
+            .join(DATA_DIR_LOCK_NAME)
+            .exists());
     }
 }
