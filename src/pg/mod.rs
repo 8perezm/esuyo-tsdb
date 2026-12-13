@@ -53,6 +53,7 @@ use pgwire::error::{
 };
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{NoticeResponse, ReadyForQuery, TransactionStatus};
+use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::ParameterStatus;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::server::{negotiate_tls, process_error, process_message};
@@ -461,6 +462,50 @@ struct CancelHandle(Arc<ConnectionHandle>);
 /// wrapper is present. Called from `server_parameters`, which
 /// pgwire invokes (via `finish_authentication`) after it has
 /// registered the real handle, for every auth mode.
+///
+/// This depends on the following pgwire 0.43.0 internals — if a
+/// pgwire upgrade changes any of them, the swap silently stops
+/// happening (every statement then spuriously fails
+/// `QueryCanceled`, or cancels stop working) and the per-auth-mode
+/// tests in `tests/cancel.rs` (`auth_modes_plain_query_and_cancel`)
+/// fail loudly:
+///
+/// 1. `AuthDriver::complete_authentication` (`api/auth/driver.rs`)
+///    calls `register_connection(client, manager)` *before*
+///    `finish_authentication(client, parameter_provider)`, for
+///    every auth mode (Trust, Cleartext, Md5 and SCRAM startup
+///    handlers all funnel through it).
+/// 2. `register_connection` (`api/auth/mod.rs`) inserts
+///    `Arc<ConnectionHandle>` (plus the `ConnectionGuard`) into the
+///    client's session extensions; `ConnectionManager::register`
+///    (`api/mod.rs`) also keeps its own `Arc` clone of the same
+///    handle in the manager map keyed by `(pid, secret_key)`, so
+///    replacing the extension does not affect
+///    `manager.cancel(pid, secret)`.
+/// 3. `finish_authentication0` (`api/auth/mod.rs`) invokes
+///    `server_parameter_provider.server_parameters(client)` after
+///    registration and before `BackendKeyData`/`ReadyForQuery` —
+///    this is our hook point, reached exactly once per connection
+///    before the first query, with session extensions that persist
+///    for the connection's lifetime.
+/// 4. `get_cancel_receiver` (`api/query.rs`, used by both
+///    `_on_query` and `_on_execute`) reads the handle via
+///    `session_extensions().get::<Arc<ConnectionHandle>>()` and
+///    calls `start_query()` on it (returning `None` — no race — if
+///    the extension is absent); the stored type must stay
+///    `Arc<ConnectionHandle>` and `insert` must replace the
+///    previous value of that type, or the `get` above finds
+///    nothing / the dummy is never seen.
+/// 5. `ConnectionHandle::start_query` (`api/mod.rs`) installs a
+///    fresh oneshot sender, dropping any previous one (its
+///    receiver resolves `Err`), and `cancel()` takes the current
+///    sender and sends `()`. Our watchers rely on `Ok` meaning
+///    "a CancelRequest fired" and `Err` meaning "replaced".
+/// 6. `DefaultCancelHandler` (`api/cancel.rs`) delegates to
+///    `manager.cancel(pid, secret_key)`, i.e. it fires the
+///    manager-registered (real) handle — never the session
+///    extension — so a never-registered dummy can never be fired
+///    by a `CancelRequest`.
 fn install_cancel_routing<C>(client: &C)
 where
     C: ClientInfo,
@@ -1791,17 +1836,53 @@ fn resolve_statement_timeout(
 /// still aborts that execution. The watcher reinstalls a fresh
 /// sender after each fire and exits after 30s idle so a
 /// disconnected client's watcher does not linger.
+///
+/// The latch is scoped to an in-flight protocol cycle: `in_flight`
+/// is set by the first Parse/Bind/Describe/Execute/Query of a cycle
+/// ([`cancel_cycle_start`]) and cleared — together with `pending` —
+/// at ReadyForQuery ([`cancel_cycle_end`]: after a simple query's
+/// `_on_query`, at extended Sync, and at CopyDone/CopyFail). A
+/// cancel that fires while the connection is idle (no cycle in
+/// flight, no statement registered) is ignored, exactly as
+/// PostgreSQL ignores a cancel arriving while the backend waits
+/// for the next command; it must never abort a later statement.
+/// A cancel against a *registered* token (including an active
+/// COPY IN, whose cycle bookkeeping ends early) always cancels
+/// that token regardless of `in_flight`.
 struct CancelShared {
     handle: Arc<ConnectionHandle>,
     current: std::sync::Mutex<Option<Arc<CancelToken>>>,
+    /// A cancel latched while a cycle was in flight but before its
+    /// statement armed a token (Parse/Bind gap, pipeline interleave).
     pending: AtomicBool,
+    /// A protocol cycle is in flight (first Parse/Bind/Query of the
+    /// cycle seen, ReadyForQuery/Sync not yet reached).
+    in_flight: AtomicBool,
     last_active: std::sync::Mutex<std::time::Instant>,
     watcher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// Idle lifetime of a connection's cancel watcher (see
+/// Default idle lifetime of a connection's cancel watcher (see
 /// [`CancelShared`]).
 const CANCEL_WATCHER_IDLE: Duration = Duration::from_secs(30);
+
+/// Effective watcher idle lifetime: `ESUYO_CANCEL_IDLE_SECS`
+/// (fractional seconds allowed) overrides the 30s default. The
+/// variable exists so tests can shrink the idle window with a sane
+/// sleep instead of waiting 30s (a `cfg(test)` constant would not
+/// reach the library build linked into integration tests); it is
+/// read on every watcher tick, so changing it takes effect on
+/// already-connected clients. Invalid/negative values fall back to
+/// the default.
+fn cancel_watcher_idle() -> Duration {
+    match std::env::var("ESUYO_CANCEL_IDLE_SECS") {
+        Ok(v) => match v.trim().parse::<f64>() {
+            Ok(s) if s.is_finite() && s >= 0.0 => Duration::from_secs_f64(s),
+            _ => CANCEL_WATCHER_IDLE,
+        },
+        Err(_) => CANCEL_WATCHER_IDLE,
+    }
+}
 
 impl CancelShared {
     fn new(handle: Arc<ConnectionHandle>) -> Self {
@@ -1809,6 +1890,7 @@ impl CancelShared {
             handle,
             current: std::sync::Mutex::new(None),
             pending: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
             last_active: std::sync::Mutex::new(std::time::Instant::now()),
             watcher: std::sync::Mutex::new(None),
         }
@@ -1825,6 +1907,26 @@ impl CancelShared {
     /// Clear the registered current token (statement finished).
     fn clear(&self) {
         Self::lock(&self.current).take();
+    }
+
+    /// Mark a protocol cycle in flight and make sure a watcher is
+    /// running to observe cancels during it. Restarting the watcher
+    /// here (not only at arm time) covers a connection whose watcher
+    /// idle-exited before this cycle, and a cancel landing in the
+    /// Parse/Bind gap before any statement arms a token.
+    fn begin_cycle(self: &Arc<Self>) {
+        self.in_flight.store(true, Ordering::SeqCst);
+        self.touch();
+        self.ensure_watcher();
+    }
+
+    /// End the protocol cycle at ReadyForQuery: drop the latch so a
+    /// cancel observed from now on belongs to the idle connection
+    /// and is ignored, never carried into the next statement.
+    fn end_cycle(&self) {
+        self.in_flight.store(false, Ordering::SeqCst);
+        self.pending.store(false, Ordering::SeqCst);
+        self.touch();
     }
 
     /// Spawn the watcher task unless a live one exists.
@@ -1854,10 +1956,22 @@ impl CancelShared {
                                 self.touch();
                                 let cur = Self::lock(&self.current).clone();
                                 match cur {
+                                    // A registered statement (or an
+                                    // active COPY IN) is cancelled
+                                    // unconditionally.
                                     Some(t) => t.cancel(),
-                                    None => {
+                                    // No statement registered yet:
+                                    // latch only while a protocol
+                                    // cycle is in flight (cancel in
+                                    // the Parse/Bind gap or between
+                                    // pipeline statements). While
+                                    // idle, PostgreSQL ignores the
+                                    // cancel — do not latch it into
+                                    // the next statement.
+                                    None if self.in_flight.load(Ordering::SeqCst) => {
                                         self.pending.store(true, Ordering::SeqCst);
                                     }
+                                    None => {}
                                 }
                                 break 'wait;
                             }
@@ -1865,9 +1979,17 @@ impl CancelShared {
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        // Exit only when fully idle: no registered
+                        // statement, no cycle in flight, no latch,
+                        // and no activity for the idle window. The
+                        // next cycle/arm respawns the watcher (see
+                        // `begin_cycle`/`arm_query_cancel`), so a
+                        // statement started after the exit is still
+                        // cancellable.
                         let idle = Self::lock(&self.current).is_none()
+                            && !self.in_flight.load(Ordering::SeqCst)
                             && !self.pending.load(Ordering::SeqCst)
-                            && Self::lock(&self.last_active).elapsed() > CANCEL_WATCHER_IDLE;
+                            && Self::lock(&self.last_active).elapsed() > cancel_watcher_idle();
                         if idle {
                             return;
                         }
@@ -1875,6 +1997,46 @@ impl CancelShared {
                 }
             }
         }
+    }
+}
+
+/// The connection's shared cancel-routing state, created on first
+/// use. `None` when cancel routing was never installed (see
+/// [`install_cancel_routing`]) — callers then arm nothing.
+fn cancel_shared<C>(client: &C) -> Option<Arc<CancelShared>>
+where
+    C: ClientInfo,
+{
+    let handle = client.session_extensions().get::<CancelHandle>()?;
+    Some(
+        client
+            .session_extensions()
+            .get_or_insert_with(|| CancelShared::new(handle.0.clone())),
+    )
+}
+
+/// Mark the start of a protocol cycle (first Parse/Bind/Describe/
+/// Execute/Query): from here a cancel may latch until
+/// [`cancel_cycle_end`]. Also (re)spawns the watcher so a cancel
+/// landing before the first statement arms a token is observed.
+fn cancel_cycle_start<C>(client: &C)
+where
+    C: ClientInfo,
+{
+    if let Some(s) = cancel_shared(client) {
+        s.begin_cycle();
+    }
+}
+
+/// Mark the end of a protocol cycle at ReadyForQuery (simple query
+/// completion, extended Sync, CopyDone/CopyFail): clears the latch
+/// so an idle-time cancel cannot abort the next statement.
+fn cancel_cycle_end<C>(client: &C)
+where
+    C: ClientInfo,
+{
+    if let Some(s) = cancel_shared(client) {
+        s.end_cycle();
     }
 }
 
@@ -1887,8 +2049,9 @@ struct QueryCancel {
 
 impl QueryCancel {
     /// Disarm this statement (finished; a later CancelRequest must
-    /// not cancel this statement's token — it latches for the next
-    /// statement on the connection instead).
+    /// not cancel this statement's token — while the cycle is still
+    /// in flight it latches for the next statement of the cycle,
+    /// and at ReadyForQuery the latch is cleared).
     fn abort(mut self) {
         if let Some(s) = self.shared.take() {
             let mut g = CancelShared::lock(&s.current);
@@ -1915,15 +2078,13 @@ where
     // statement. If routing was never installed (should not happen
     // post-startup), arm nothing rather than reintroduce that race;
     // the token deadline and pgwire's own cancel path still apply.
-    let shared = client.session_extensions().get::<CancelHandle>().map(|h| {
-        client
-            .session_extensions()
-            .get_or_insert_with(|| CancelShared::new(h.0.clone()))
-    });
+    let shared = cancel_shared(client);
     if let Some(s) = &shared {
         s.touch();
         *CancelShared::lock(&s.current) = Some(token.clone());
-        // Consume a cancel latched before this statement registered.
+        // Consume a cancel latched before this statement registered
+        // (only ever latched while a cycle is in flight; cleared at
+        // ReadyForQuery — see `CancelShared`).
         if s.pending.swap(false, Ordering::SeqCst) {
             token.cancel();
         }
@@ -2439,6 +2600,11 @@ impl CopyHandler for EsuyoCopyHandler {
         if let Some(s) = lock_session(&session).copy_shared.take() {
             s.clear();
         }
+        // COPY IN ends the cancel cycle here (pgwire sends
+        // ReadyForQuery after a simple-protocol CopyDone, or routes
+        // the following Sync to `on_sync` for extended protocol —
+        // ending again there is a no-op).
+        cancel_cycle_end(client);
         let error = state.error;
         if committed > 0 {
             if client.transaction_status() == TransactionStatus::Transaction {
@@ -2480,6 +2646,7 @@ impl CopyHandler for EsuyoCopyHandler {
         if let Some(s) = lock_session(&session).copy_shared.take() {
             s.clear();
         }
+        cancel_cycle_end(client);
         PgWireError::UserError(Box::new(err_info(
             "XX000",
             format!("COPY IN mode terminated by the user: {}", fail.message),
@@ -2489,6 +2656,29 @@ impl CopyHandler for EsuyoCopyHandler {
 
 #[async_trait]
 impl SimpleQueryHandler for Backend {
+    /// Wrap pgwire's `_on_query` (which runs `do_query` and sends
+    /// ReadyForQuery) with cancel-cycle bookkeeping: the cycle is
+    /// in flight from here until `_on_query` returns, so a cancel
+    /// in the gap before `do_query` arms its token latches for this
+    /// query, while a cancel after ReadyForQuery is idle-time and
+    /// ignored. The end marker runs on every path, including
+    /// errors (pgwire then sends ReadyForQuery itself). For
+    /// COPY IN, `_on_query` returns before CopyData arrives; the
+    /// token stays registered as `current` and CopyDone/CopyFail
+    /// end the cycle there.
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        cancel_cycle_start(client);
+        let result = self._on_query(client, query).await;
+        cancel_cycle_end(client);
+        result
+    }
+
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -2858,6 +3048,7 @@ impl ExtendedQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        cancel_cycle_start(client);
         wire_log(format_args!(
             "Parse name={:?} sql={:?} oids={:?}",
             message.name, message.query, message.type_oids
@@ -2890,6 +3081,7 @@ impl ExtendedQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        cancel_cycle_start(client);
         wire_log(format_args!(
             "Bind portal={:?} stmt={:?} nparams={} param_fmts={:?} result_fmts={:?}",
             message.portal_name,
@@ -2993,6 +3185,7 @@ impl ExtendedQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        cancel_cycle_start(client);
         wire_log(format_args!(
             "Execute name={:?} max_rows={}",
             message.name, message.max_rows
@@ -3116,6 +3309,7 @@ impl ExtendedQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        cancel_cycle_start(client);
         wire_log(format_args!(
             "Describe target_type={} name={:?}",
             message.target_type, message.name
@@ -3189,7 +3383,13 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         wire_log(format_args!("Sync"));
-        flush_deferred(&self.inner, client).await?;
+        // The deferred flush executes under a cancel token, so the
+        // cycle stays in flight until it completes; only then does
+        // ReadyForQuery end it (clearing any latched cancel). The
+        // marker runs even if the flush errors.
+        let flush_result = flush_deferred(&self.inner, client).await;
+        cancel_cycle_end(client);
+        flush_result?;
         {
             let session = session_state(client, &self.inner.config.user);
             let mut g = lock_session(&session);
