@@ -2353,4 +2353,25 @@ mod tests {
         assert!(!dead.exists(), "orphan staging collected");
         assert!(live.exists(), "live tx staging kept");
     }
+
+    /// Review item 7: stale `.txbound` entries hide committed rows
+    /// forever, so the orphan GC must delete bounds whose txid is
+    /// not kept, and keep bounds of live transactions.
+    #[test]
+    fn cleanup_tx_staging_removes_stale_txbounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 12, 11).expect("date");
+        tx_bound_write(dir.path(), 30, "trades", date, 5).expect("live bound");
+        tx_bound_write(dir.path(), 31, "trades", date, 0).expect("stale bound");
+        let keep: std::collections::HashSet<u64> = [30].into_iter().collect();
+        cleanup_tx_staging(dir.path(), &keep).expect("gc");
+        assert!(
+            tx_bound_path(dir.path(), 30, "trades", date).exists(),
+            "live tx bound kept"
+        );
+        assert!(
+            !tx_bound_path(dir.path(), 31, "trades", date).exists(),
+            "stale tx bound collected"
+        );
+    }
 }

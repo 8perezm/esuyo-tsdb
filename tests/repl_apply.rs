@@ -1228,6 +1228,34 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
     );
 }
 
+/// Review item 7 (snapshot half): install swaps the whole root
+/// tree, so stale local `.txbound` files from the previous tree
+/// cannot survive at the new root (they would hide committed
+/// rows forever).
+#[test]
+fn tx_snapshot_install_drops_stale_local_txbounds() {
+    let _g = tx_lock();
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let ldir = tempfile::tempdir().expect("ldir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "snap-stale-leader");
+    seed(&leader);
+    let snap_dir = ldir.path().join("snap-stale");
+    let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
+
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "snap-stale-replica");
+    let stale = rdir.path().join(".txbound").join("424242-2026-12-11-trades");
+    std::fs::create_dir_all(stale.parent().expect("parent")).expect("bound dir");
+    std::fs::write(&stale, "0").expect("stale bound");
+
+    install_snapshot(&replica, &rstate, &snap_dir, &manifest, false).expect("install snapshot");
+    assert!(
+        !stale.exists(),
+        "snapshot install left a stale local .txbound file behind"
+    );
+    assert_eq!(count(&replica, "trades"), 3);
+}
+
 /// Gap 3 (A3): a read-only open (root locked by the writer) serves
 /// only published rows even though an unresolved COPY tail is
 /// physically present — the persisted visibility bound caps seeding.
@@ -1283,6 +1311,91 @@ fn tx_readonly_open_hides_unresolved_tail() {
     );
     drop(ro);
     drop(lock_file);
+}
+
+/// Review item 1: an open in-place transaction inherited through
+/// apply (no COPY frontend, hence no frontend append token on this
+/// node) must still exclude INSERTs from its tail. The hold comes
+/// from the transaction registry, which every node maintains
+/// through apply. The INSERT waits (cancellable) while the tail is
+/// open, and after the abort it lands with exact counts — the
+/// invisible tail is discarded, never published by the INSERT.
+#[test]
+fn tx_registry_hold_blocks_insert_without_frontend_token() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _state) = repl_engine(dir.path(), Role::Leader, "tx-reghold");
+    seed(&engine); // seq1 create + seq2 insert; 3 rows (2 on d11)
+    engine
+        .log_and_apply(RecordKind::TxBegin {
+            txid: 1000,
+            table: "trades".to_string(),
+            schema_version: 1,
+            purpose: TxPurpose::Copy,
+        })
+        .expect("begin");
+    engine
+        .log_and_apply(RecordKind::TxChunk {
+            txid: 1000,
+            chunk_seq: 0,
+            partitions: vec![TxPartitionChunk {
+                date: d11(),
+                placement: TxPlacement::InPlace,
+                start_row: 2,
+                columns: tx_cols5(&[
+                    (ts(9), "NVDA", 9.0, true, 9),
+                    (ts(10), "NVDA", 10.0, true, 10),
+                ]),
+            }],
+        })
+        .expect("chunk");
+    assert_eq!(count(&engine, "trades"), 3, "tail invisible while open");
+
+    // No frontend ever claimed a token for tx 1000 on this node.
+    let token = Arc::new(esuyo_tsdb::CancelToken::new());
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    {
+        let eng = Arc::clone(&engine);
+        let tok = Arc::clone(&token);
+        std::thread::spawn(move || {
+            let res = eng.execute_with_cancel(
+                "INSERT INTO trades VALUES ('2026-12-11 10:00:09', 'IBM', 1.0, true, 1)",
+                tok,
+            );
+            let _ = tx.send(match res {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("{e:?}"),
+            });
+        });
+    }
+    match rx.recv_timeout(std::time::Duration::from_millis(700)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        other => panic!(
+            "INSERT into registry-held partition must wait for the open tx, \
+             but completed early: {other:?}"
+        ),
+    }
+    token.cancel();
+    let cancelled = rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("cancelled INSERT returns");
+    assert!(
+        cancelled.contains("Cancelled"),
+        "expected cancellation, got {cancelled}"
+    );
+    assert_eq!(count(&engine, "trades"), 3, "cancelled INSERT applied nothing");
+
+    engine
+        .log_and_apply(RecordKind::TxAbort { txid: 1000 })
+        .expect("abort");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:09', 'IBM', 1.0, true, 1)")
+        .expect("INSERT after abort");
+    assert_eq!(
+        count(&engine, "trades"),
+        4,
+        "abort discarded the tail; only the INSERT landed"
+    );
 }
 
 /// Gap 2 (manual mode, A3): promotion aborts transactions inherited

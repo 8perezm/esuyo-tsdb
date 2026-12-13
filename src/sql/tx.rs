@@ -1602,4 +1602,112 @@ mod tests {
             "discard deletes the journal file"
         );
     }
+
+    fn tx_test_engine(dir: &Path) -> Arc<crate::Engine> {
+        let engine = Arc::new(crate::Engine::open(dir).expect("engine"));
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 1.0), \
+                 ('2026-12-11 10:00:01', 'MSFT', 2.0)",
+            )
+            .expect("seed");
+        engine
+    }
+
+    fn tx_test_chunk(date: Date, start_row: u64, rows: usize) -> TxPartitionChunk {
+        TxPartitionChunk {
+            date,
+            placement: TxPlacement::InPlace,
+            start_row,
+            columns: vec![
+                ColumnData::Timestamp((0..rows).map(|i| 1_765_440_000_000_000_000 + i as i64).collect()),
+                ColumnData::SymbolStr(vec![Some("NVDA".to_string()); rows]),
+                ColumnData::Float(vec![9.0; rows]),
+            ],
+        }
+    }
+
+    /// Review item 2: discard must truncate the in-place tail (under
+    /// `commit_guard`) BEFORE removing the tx from the registry, so
+    /// a concurrent rebuild can never drop the registry hold while
+    /// the tail is still physically present. With the commit lock
+    /// held externally, the abort thread must block and the tx must
+    /// stay registered until truncation happens.
+    #[test]
+    fn tx_discard_truncates_before_deregistering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine.tx_begin_local(7001, "trades", 1).expect("begin");
+        engine
+            .tx_land_local_chunk(7001, 0, &[tx_test_chunk(date, 2, 2)])
+            .expect("land");
+        let handle = engine.lookup_table("trades").expect("handle");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            4,
+            "seed 2 + invisible tail 2"
+        );
+
+        let held = handle.commit_guard();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        {
+            let eng = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let _ = eng.tx_abort_local(7001);
+                let _ = tx.send(());
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let still_registered = engine.open_tx_ids_snapshot().contains(&7001);
+        let abort_blocked = rx.try_recv().is_err();
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(15))
+            .expect("abort completes after commit lock release");
+        assert!(
+            still_registered,
+            "tx deregistered before its tail was truncated"
+        );
+        assert!(
+            abort_blocked,
+            "discard did not wait for the commit lock to truncate"
+        );
+        assert!(!engine.open_tx_ids_snapshot().contains(&7001));
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            2,
+            "tail truncated back to seed"
+        );
+        let bound_dir = root.join(".txbound");
+        let bounds_left = std::fs::read_dir(&bound_dir).map(|rd| rd.count()).unwrap_or(0);
+        assert_eq!(bounds_left, 0, "visibility bound deleted with the tail");
+    }
+
+    /// Review item 2 (table-gone branch): discarding a tx whose
+    /// table was dropped must also delete its `.txbound` files,
+    /// or a stale bound would hide committed rows forever.
+    #[test]
+    fn tx_discard_table_gone_deletes_txbounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine.tx_begin_local(7002, "trades", 1).expect("begin");
+        engine
+            .tx_land_local_chunk(7002, 0, &[tx_test_chunk(date, 2, 1)])
+            .expect("land");
+        let bound_dir = root.join(".txbound");
+        let bounds_before = std::fs::read_dir(&bound_dir).map(|rd| rd.count()).unwrap_or(0);
+        assert_eq!(bounds_before, 1, "bound recorded at first touch");
+
+        engine.execute("DROP TABLE trades").expect("drop");
+        engine.tx_abort_local(7002).expect("abort table-gone tx");
+        let bounds_left = std::fs::read_dir(&bound_dir).map(|rd| rd.count()).unwrap_or(0);
+        assert_eq!(bounds_left, 0, "table-gone discard must delete .txbound files");
+    }
 }

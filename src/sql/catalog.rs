@@ -2428,6 +2428,48 @@ mod tests {
         assert_eq!(handle.row_count_for_date(absent).expect("absent ok"), 0);
     }
 
+    /// Review item 8: `append_rows` waits for the partition append
+    /// token with a loop (it previously recursed into itself when
+    /// the holder reappeared under the commit lock). The token
+    /// holder is another tx; once it releases, the append lands
+    /// exactly once and publishes.
+    #[test]
+    fn append_rows_waits_for_token_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        let handle = engine.lookup_table("t").expect("lookup");
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 0)")
+            .expect("seed");
+        handle.set_append_token(date, 999);
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        {
+            let h = Arc::clone(&handle);
+            std::thread::spawn(move || {
+                let rows = vec![vec![
+                    Value::Timestamp(1_765_440_000_000_000_000),
+                    Value::Long(7),
+                ]];
+                let _ = tx.send(h.append_rows(date, &rows, None).map(|n| n == 1).unwrap_or(false));
+            });
+        }
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "append_rows must wait while the token is held"
+        );
+        handle.release_append_tokens_for(999);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(15))
+                .expect("append completes after release"),
+            "append_rows failed after token release"
+        );
+        assert_eq!(handle.row_count_for_date(date).expect("count"), 2);
+    }
+
     /// Public write-path audit (A1 continuation): every catalog write
     /// path must leave readers seeing correct data.
     /// `append_rows` publishes its single partition immediately;

@@ -956,3 +956,171 @@ async fn copy_disconnect_without_done_discards_rows() {
     assert_eq!(count(&client, "trades").await, 1);
     server.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Review item 5: crossing COPYs must not deadlock forever at commit.
+// ---------------------------------------------------------------------------
+
+fn seg_file_count(root: &std::path::Path) -> usize {
+    let mut total = 0usize;
+    let Ok(dates) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    for date_dir in dates.flatten() {
+        let Ok(entries) = std::fs::read_dir(date_dir.path().join("trades")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(".seg-") && !name.ends_with("--start") {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+async fn wait_for_bound_count(root: &std::path::Path, want: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if bound_file_count(root) >= want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bound files never reached {want}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_seg_files(root: &std::path::Path, want: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if seg_file_count(root) >= want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "segment files never reached {want} (saw {})",
+            seg_file_count(root)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn finish_raw_copy(raw: &mut RawConn) -> Vec<(u8, Vec<u8>)> {
+    raw.send_frontend(b'c', &[]).await;
+    let mut out = Vec::new();
+    loop {
+        let (tag, payload) = raw.read_msg().await;
+        let done = tag == b'Z';
+        out.push((tag, payload));
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+fn copy_outcome(msgs: &[(u8, Vec<u8>)]) -> &'static str {
+    let mut ok = false;
+    for (tag, payload) in msgs {
+        if *tag == b'E'
+            && error_fields(payload)
+                .iter()
+                .any(|(f, v)| *f == b'S' && v == "40P01")
+        {
+            return "deadlock";
+        }
+        if *tag == b'C' {
+            ok = true;
+        }
+    }
+    if ok {
+        "ok"
+    } else {
+        "other"
+    }
+}
+
+/// Review item 5: COPY A holds InPlace on d1 and lands Segment on
+/// d2 (held by B); COPY B is the mirror image. At commit both must
+/// wait on each other's token. That cross-wait must be detected:
+/// exactly one COPY fails with SQLSTATE 40P01 (its rows discarded)
+/// and the other commits — or both succeed — but neither hangs.
+#[tokio::test]
+async fn copy_crossing_segment_commits_deadlock_detected_not_hang() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (addr, server, _engine) = start_disk_server(&root, 2).await;
+    let client = connect(addr).await;
+
+    let mut raw_a = RawConn::connect(addr).await;
+    raw_a.send_frontend(b'Q', b"COPY trades FROM STDIN\0").await;
+    let (tag, _) = raw_a.read_msg().await;
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+    raw_a
+        .send_frontend(
+            b'd',
+            b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
+        )
+        .await;
+    wait_for_bound_count(&root, 1).await;
+
+    let mut raw_b = RawConn::connect(addr).await;
+    raw_b.send_frontend(b'Q', b"COPY trades FROM STDIN\0").await;
+    let (tag, _) = raw_b.read_msg().await;
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+    raw_b
+        .send_frontend(
+            b'd',
+            b"2026-12-12 10:00:00\tGOOG\t1.0\t1\n2026-12-12 10:00:01\tIBM\t1.0\t1\n",
+        )
+        .await;
+    wait_for_bound_count(&root, 2).await;
+
+    // Cross: A lands Segment on B's date, B lands Segment on A's.
+    raw_a
+        .send_frontend(
+            b'd',
+            b"2026-12-12 10:00:02\tGOOG\t1.0\t2\n2026-12-12 10:00:03\tIBM\t1.0\t2\n",
+        )
+        .await;
+    raw_b
+        .send_frontend(
+            b'd',
+            b"2026-12-11 10:00:02\tAAPL\t1.5\t5\n2026-12-11 10:00:03\tMSFT\t2.5\t6\n",
+        )
+        .await;
+    // 4 columns x 2 segment partitions landed.
+    wait_for_seg_files(&root, 8).await;
+
+    let fa = tokio::spawn(async move {
+        let mut raw = raw_a;
+        finish_raw_copy(&mut raw).await
+    });
+    let fb = tokio::spawn(async move {
+        let mut raw = raw_b;
+        finish_raw_copy(&mut raw).await
+    });
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+        (fa.await.expect("copy A task"), fb.await.expect("copy B task"))
+    })
+    .await;
+    let (msgs_a, msgs_b) = match joined {
+        Ok(pair) => pair,
+        Err(_) => panic!("crossing COPYs hung at commit (deadlock not detected)"),
+    };
+    let oa = copy_outcome(&msgs_a);
+    let ob = copy_outcome(&msgs_b);
+    let total = count(&client, "trades").await;
+    assert!(
+        (oa == "deadlock" && ob == "ok" && total == 4)
+            || (ob == "deadlock" && oa == "ok" && total == 4)
+            || (oa == "ok" && ob == "ok" && total == 8),
+        "crossing COPY outcomes inconsistent: oa={oa} ob={ob} total={total}"
+    );
+    server.shutdown().await;
+}
