@@ -39,13 +39,17 @@ pub const KIND_TX_COMMIT: u8 = 12;
 pub const KIND_TX_ABORT: u8 = 13;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
-/// bound). Raft AppendEntries batches are bounded (≤32 entries /
-/// 256 KiB, base64 on the wire in `RaftData`), so a TX chunk must
-/// stay comfortably below that; the COPY frontend (task A3) splits
-/// builder flushes to respect this cap. Enforced at encode *and*
+/// bound). The COPY frontend (task A3) splits builder flushes to
+/// respect this cap. `limited_get_log_entries` already ships at
+/// least one entry per AppendEntries RPC regardless of size (the
+/// production norm for large INSERT batches today), so a multi-MiB
+/// chunk is transport-safe; the cap exists to bound single-frame
+/// memory and to keep the 100k-row COPY chunk cadence (≈3.5 MiB of
+/// payload) at one WAL/Raft entry per flush instead of ~55 (which
+/// would blow the §12 throughput gate). Enforced at encode *and*
 /// decode (a forged/oversized chunk is log corruption, never a
 /// guess).
-pub const TX_CHUNK_MAX_PAYLOAD: usize = 64 * 1024;
+pub const TX_CHUNK_MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
 /// Where a transaction's invisible bytes for one partition land
 /// (design §2.1). Recorded per partition in `TX_CHUNK`/`TX_COMMIT`

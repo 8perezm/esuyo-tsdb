@@ -233,11 +233,111 @@ impl crate::Engine {
 
     /// Recompute the blocked watermark from the open-tx set and
     /// push it into `ReplState` (no-op without replication state).
+    /// Also refreshes each disk table's auto-seal deferral: while
+    /// any open transaction lands `InPlace` on a table, sealing an
+    /// older partition would permute its invisible tail.
     fn tx_rebuild_blocked(&self) {
-        let blocked = self.tx_registry_lock().blocked_before();
+        let (blocked, inplace_tables): (u64, HashSet<String>) = {
+            let reg = self.tx_registry_lock();
+            let tables = reg
+                .txs
+                .values()
+                .filter(|tx| {
+                    tx.partitions
+                        .values()
+                        .any(|p| p.placement == TxPlacement::InPlace)
+                })
+                .map(|tx| tx.table.clone())
+                .collect();
+            (reg.blocked_before(), tables)
+        };
         if let Some(s) = self.replication() {
             s.set_blocked_before(blocked);
         }
+        if let Ok(catalog) = self.catalog().read() {
+            for handle in catalog.values() {
+                let name = handle.name().to_string();
+                handle.set_auto_seal_deferred(inplace_tables.contains(&name));
+            }
+        }
+    }
+
+    /// Allocate the next transaction id for a COPY frontend
+    /// transaction. Process-unique and seeded from time+pid so ids
+    /// do not collide across restarts (standalone journal files
+    /// are named by txid).
+    pub(crate) fn new_tx_id() -> u64 {
+        static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+        let counter = NEXT.get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            let seed = nanos ^ ((std::process::id() as u64) << 32) ^ 0xa076_1d64_78bd_642f;
+            std::sync::atomic::AtomicU64::new(seed | 1)
+        });
+        counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sorted ids of currently open transactions (orphan abort on
+    /// Raft leadership change).
+    pub(crate) fn open_tx_ids_snapshot(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.tx_registry_lock().txs.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Drop every frontend append token on every table (orphan
+    /// abort path: after the abort records are proposed/applied,
+    /// stale claims from a previous leadership term must not block
+    /// INSERTs on the new leader).
+    pub(crate) fn clear_all_append_tokens(&self) {
+        if let Ok(catalog) = self.catalog().read() {
+            for handle in catalog.values() {
+                handle.clear_append_tokens();
+            }
+        }
+    }
+
+    /// Standalone Segment commit allocation: takeover the
+    /// partition token (verifying it free under `commit_lock`),
+    /// allocate `start = visible`, and persist the allocation in
+    /// the segment start meta file BEFORE the journal COMMIT
+    /// record is written (journal recovery merges at the recorded
+    /// start; apply-time redo reuses the meta file). The token is
+    /// held by the caller until after publish, which excludes
+    /// in-place claims and INSERT appends from the merge range.
+    /// Returns the allocated start; the caller must have waited
+    /// for any previous holder to release (poll) — a holder found
+    /// here is reported so the caller can wait and retry.
+    pub(crate) fn tx_allocate_segment_start(
+        &self,
+        handle: &TableHandle,
+        txid: u64,
+        date: Date,
+    ) -> Result<std::result::Result<u64, u64>> {
+        let _commit = handle.commit_guard();
+        if let Some(other) = handle.append_token_holder(date) {
+            if other != txid {
+                return Ok(Err(other));
+            }
+        }
+        handle.set_append_token(date, txid);
+        let visible = handle.row_count_for_date(date)? as u64;
+        let part_root = self.tx_partition_root(handle.name(), date).ok_or_else(|| {
+            Error::Repl("segment allocation on a disk table without a root".into())
+        })?;
+        std::fs::create_dir_all(&part_root)?;
+        self.seg_start_write(&part_root, txid, visible)?;
+        {
+            let mut reg = self.tx_registry_lock();
+            if let Some(tx) = reg.txs.get_mut(&txid) {
+                if let Some(st) = tx.partitions.get_mut(&date) {
+                    st.allocated_start = Some(visible);
+                }
+            }
+        }
+        Ok(Ok(visible))
     }
 
     /// Drop all staging state (snapshot swap: the WAL/catalog are
@@ -513,6 +613,15 @@ impl crate::Engine {
             .ok_or_else(|| Error::Repl("tx landing on a disk table without a root".into()))?;
         match part.placement {
             TxPlacement::InPlace => {
+                // Record the cross-process visibility bound before
+                // the first bytes land (see `partition::tx_bound_*`):
+                // a read-only open of this root caps its visible
+                // count at `start_row` while the tail is in flight.
+                if prior_rows == 0 {
+                    if let Some(root) = self.root() {
+                        partition::tx_bound_write(root, txid, handle.name(), date, part.start_row)?;
+                    }
+                }
                 // Positional land beyond the watermark, reusing the
                 // legacy Append overlap/verify machinery; the
                 // publish target is deliberately dropped (invisible
@@ -709,6 +818,9 @@ impl crate::Engine {
             }
             tx.next_chunk_seq += 1;
         }
+        // Refresh blocked watermark + auto-seal deferral now that
+        // this chunk's placements are registered.
+        self.tx_rebuild_blocked();
         Ok(())
     }
 
@@ -752,6 +864,14 @@ impl crate::Engine {
                     _ => {}
                 }
                 self.delete_staging_files_for(&handle, txid, *date);
+                // Bound file goes only after the tail is cut back:
+                // a read-only open must never observe rows beyond
+                // the bound while they are still physically present.
+                if st.placement == TxPlacement::InPlace {
+                    if let Some(root) = self.root() {
+                        partition::tx_bound_delete(root, txid, &tx.table, *date);
+                    }
+                }
             }
         } else if let Some(root) = self.root() {
             for date in tx.partitions.keys() {
@@ -917,6 +1037,33 @@ impl crate::Engine {
                         )));
                     }
                 }
+                if !is_mem && part.placement == TxPlacement::NewPartition {
+                    // The staging generation must still be staged
+                    // (redo after a completed flip has no staging
+                    // dir and passes via the row-count check in the
+                    // byte-move pass). Staged + already-visible rows
+                    // means a concurrent writer (or a second
+                    // NewPartition transaction) owns this partition:
+                    // flip-replacing them would lose committed rows.
+                    let part_root = self
+                        .tx_partition_root(handle.name(), part.date)
+                        .ok_or_else(|| {
+                            Error::Repl("tx commit on a disk table without a root".into())
+                        })?;
+                    let staging_exists =
+                        part_root.join(partition::copy_tmp_dir_name(txid)).is_dir();
+                    if staging_exists {
+                        let visible = handle.row_count_for_date(part.date)? as u64;
+                        if visible != 0 {
+                            return Err(Error::LogGap(format!(
+                                "TxCommit NewPartition tx {txid} partition {}: \
+                                 staging present but visible rows = {visible} \
+                                 (concurrent writer owns this partition)",
+                                part.date
+                            )));
+                        }
+                    }
+                }
                 if !is_mem && part.placement == TxPlacement::Segment {
                     let part_root = self
                         .tx_partition_root(handle.name(), part.date)
@@ -1066,6 +1213,15 @@ impl crate::Engine {
             // (above), deleted now; registry entry dropped.
             for part in partitions {
                 self.delete_staging_files_for(&handle, txid, part.date);
+                // The commit marker is durable and the bytes are
+                // in place: the cross-process visibility bound has
+                // served its purpose. Callers publish the returned
+                // targets immediately after this apply returns.
+                if part.placement == TxPlacement::InPlace {
+                    if let Some(root) = self.root() {
+                        partition::tx_bound_delete(root, txid, table, part.date);
+                    }
+                }
             }
             reg.txs.remove(&txid);
         }

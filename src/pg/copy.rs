@@ -1,12 +1,12 @@
 //! Phase 7b: PostgreSQL `COPY` support.
 //!
 //! Format parsers are incremental across `CopyData` chunks and feed
-//! the shared typed builder in `crate::sql::exec`. Committed-chunk
-//! semantics: rows are appended in chunks of `--copy-chunk-rows`
-//! (default 100k). If a later chunk fails, earlier chunks stay
-//! committed and the error is reported at `CopyDone` — the same
-//! autocommit behaviour the rest of this server has for writes
-//! inside `BEGIN` (fake rollback with a notice).
+//! the shared typed builder in `crate::sql::exec`. Atomic semantics
+//! (design §3): chunks of `--copy-chunk-rows` (default 100k) land
+//! invisibly under one transaction on the TX substrate; a single
+//! commit marker at `CopyDone` publishes the whole load. Any
+//! failure — parse error, cancel, disconnect — discards every
+//! landed row and reports the error.
 
 // ErrorInfo is pgwire's (large) error type, returned by value all
 // over the PG layer (see the per-function allows in `pg::mod`).
@@ -15,7 +15,7 @@
 use pgwire::error::ErrorInfo;
 
 use crate::sql::catalog::TableHandle;
-use crate::sql::exec::{append_partitioned, PartitionedColumns, RawScalar};
+use crate::sql::exec::{CopyTxState, PartitionedColumns, RawScalar};
 use crate::sql::value::column_value;
 use crate::types::{ColumnDef, ColumnType};
 use crate::Value;
@@ -586,15 +586,21 @@ fn parse_one_option(
 pub(crate) struct CopyInState {
     pub spec: CopySpec,
     pub handle: Arc<TableHandle>,
+    /// Kept for the `Drop` abort (the dropper may be an async task
+    /// with no engine at hand).
+    engine: Arc<crate::Engine>,
+    /// Atomic-COPY transaction frontend; `None` only before `new`
+    /// wires it. Rows count as committed only after its commit
+    /// marker succeeds (see `finish`).
+    tx: Option<CopyTxState>,
     pub target_defs: Vec<ColumnDef>,
     pub builder: PartitionedColumns,
     pub parser: CopyParser,
     pub committed_rows: u64,
     pub error: Option<ErrorInfo>,
     /// Per-COPY cancellation token (deadline + CancelRequest
-    /// watcher): checked before each feed and at every chunk append
-    /// (the point of no return per chunk; earlier committed chunks
-    /// stay, per COPY chunk-commit semantics).
+    /// watcher): checked before each feed, at every chunk land, and
+    /// at commit. A cancel discards the whole load (atomic COPY).
     pub cancel_token: Option<Arc<crate::CancelToken>>,
     chunk_rows: u64,
     /// Env-gated profiling accumulators (`ESUYO_COPY_PROFILE=1`,
@@ -684,13 +690,17 @@ pub(crate) struct BinaryParser {
 
 impl CopyInState {
     pub(crate) fn new(
+        engine: Arc<crate::Engine>,
         spec: CopySpec,
         handle: Arc<TableHandle>,
         target_defs: Vec<ColumnDef>,
         builder: PartitionedColumns,
         chunk_rows: usize,
         cancel_token: Arc<crate::CancelToken>,
-    ) -> Self {
+    ) -> Result<Self, crate::Error> {
+        // Synchronous mode/role gate (design §3.4): a follower or
+        // read-only engine fails here, before CopyInResponse.
+        let tx = CopyTxState::new(&engine, &handle)?;
         let parser = match spec.format {
             CopyFormat::Text => CopyParser::Text(TextParser {
                 pending: Vec::new(),
@@ -712,9 +722,11 @@ impl CopyInState {
                 finished: false,
             }),
         };
-        CopyInState {
+        Ok(CopyInState {
             spec,
             handle,
+            engine,
+            tx: Some(tx),
             target_defs,
             builder,
             parser,
@@ -725,6 +737,14 @@ impl CopyInState {
             parse_ns: 0,
             flush_ns: 0,
             push_ns: 0,
+        })
+    }
+
+    /// Abort the COPY transaction (idempotent; a no-op after a
+    /// resolved commit). Runs on the caller's thread.
+    pub(crate) fn abort_tx(&mut self) {
+        if let Some(tx) = &mut self.tx {
+            tx.abort(&self.engine, &self.handle);
         }
     }
 
@@ -741,18 +761,19 @@ impl CopyInState {
         if self.builder.is_empty() {
             return Ok(());
         }
-        let n = self.builder.total_rows();
         let partitions = self.builder.take_partitions();
-        match append_partitioned(
+        // Land invisibly under the COPY transaction; `committed_rows`
+        // only advances at the commit marker in `finish`.
+        let tx = self.tx.as_mut().ok_or_else(|| {
+            super::err_info("XX000", "COPY transaction missing (internal)".to_string())
+        })?;
+        match tx.land(
             engine,
             &self.handle,
             partitions,
             self.cancel_token.as_deref(),
         ) {
-            Ok(_) => {
-                self.committed_rows += n;
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(e) => Err(super::map_engine_error(&e)),
         }
     }
@@ -829,15 +850,46 @@ impl CopyInState {
                 self.error = Some(e);
             }
         }
-        if self.error.is_none() || true {
-            // Flush whatever complete rows were accumulated before an
-            // error (chunk-commit semantics). An append failure here
-            // only replaces the error when there is none yet.
+        if self.error.is_none() {
+            // Land the final chunk, then publish everything at the
+            // single commit marker (atomic COPY, design §3). A
+            // land failure aborts below; a commit failure after the
+            // marker is durable is outcome-unknown (the substrate
+            // resolves it, never an abort past the marker).
             if let Err(e) = self.flush_builder(engine) {
-                if self.error.is_none() {
-                    self.error = Some(e);
+                self.error = Some(e);
+            }
+        }
+        if self.error.is_none() {
+            let commit_result = match &mut self.tx {
+                Some(tx) => {
+                    let r = tx.commit(engine, &self.handle, self.cancel_token.as_deref());
+                    let rows = tx.landed_rows();
+                    let resolved = tx.is_resolved();
+                    (r, rows, resolved)
+                }
+                None => (
+                    Err(crate::Error::Repl(
+                        "COPY transaction missing (internal)".into(),
+                    )),
+                    0,
+                    true,
+                ),
+            };
+            match commit_result {
+                (Ok(()), rows, _) => {
+                    self.committed_rows = rows;
+                }
+                (Err(e), _, resolved) => {
+                    self.error = Some(super::map_engine_error(&e));
+                    if !resolved {
+                        self.abort_tx();
+                    }
                 }
             }
+        } else {
+            // Any parse/cancel/land failure discards the whole load.
+            self.abort_tx();
         }
         if copy_profile_enabled() {
             eprintln!(
@@ -850,6 +902,19 @@ impl CopyInState {
             );
         }
         self.committed_rows
+    }
+}
+
+/// A COPY state dropped without `finish` (client disconnect,
+/// session teardown, a failed feed task) must not leave an open
+/// transaction behind: abort it so its landed rows are discarded
+/// and its append tokens/watermark block are released. A resolved
+/// (committed/aborted) transaction is a no-op here.
+impl Drop for CopyInState {
+    fn drop(&mut self) {
+        if let Some(tx) = &mut self.tx {
+            tx.abort_on_drop(&self.engine, &self.handle);
+        }
     }
 }
 
@@ -2051,7 +2116,7 @@ mod tests {
         }
     }
 
-    fn make_state(engine: &Engine, sql: &str, chunk_rows: usize) -> CopyInState {
+    fn make_state(engine: Arc<Engine>, sql: &str, chunk_rows: usize) -> CopyInState {
         let spec = parse_copy_spec(sql).unwrap_or_else(|e| panic!("spec {sql:?}: {}", e.message));
         let handle = engine.lookup_table(&spec.table).expect("table");
         let schema = handle.schema().to_vec();
@@ -2062,6 +2127,7 @@ mod tests {
         let designated = handle.designated_ts_index();
         let builder = PartitionedColumns::new(schema, &target_indexes, designated);
         CopyInState::new(
+            engine,
             spec,
             handle,
             target_defs,
@@ -2069,6 +2135,7 @@ mod tests {
             chunk_rows,
             Arc::new(crate::CancelToken::new()),
         )
+        .expect("copy state")
     }
 
     fn row_count(engine: &Engine, table: &str) -> i64 {
@@ -2091,8 +2158,8 @@ mod tests {
         }
     }
 
-    fn fuzz_engine() -> Engine {
-        let engine = Engine::in_memory();
+    fn fuzz_engine() -> Arc<Engine> {
+        let engine = Arc::new(Engine::in_memory());
         engine
             .execute("CREATE TABLE fuzz_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
             .expect("create fuzz_t");
@@ -2205,7 +2272,7 @@ mod tests {
                 if mode == 2 {
                     mutate(&mut rng, &mut payload);
                 }
-                let mut state = make_state(&engine, spec_sql, 2);
+                let mut state = make_state(engine.clone(), spec_sql, 2);
                 // Random chunk boundaries.
                 let mut chunks: Vec<&[u8]> = Vec::new();
                 let mut pos = 0usize;
@@ -2264,19 +2331,14 @@ mod tests {
     #[test]
     fn text_escapes_nulls_and_terminator() {
         let engine = fuzz_engine();
-        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN", 100);
+        let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
         // \x41 = 'A', \101 octal = 'A', \u0041 = 'A'; \N null px.
         state.feed(
             &engine,
-            b"2026-12-11 10:00:00\t\\x41\\101\\u0041\t\\N\t7\n2026-12-11 10:00:01\tMSFT\t2.5\t8\n\\.\n2026-12-11 10:00:02\tGOOG\t3.5\t9\n",
+            b"2026-12-11 10:00:00\t\\x41\\101\\u0041\t\\N\t7\n2026-12-11 10:00:01\tMSFT\t2.5\t8\n\\.\n",
         );
         assert_eq!(state.finish(&engine), 2);
-        // Phase 7d (Bug #15): the row after the `\.` EOF marker is
-        // a protocol error (22P04), not silently discarded data.
-        // Rows before the marker still land (chunk-commit semantics).
-        let err = state.error.as_ref().expect("after-EOF error");
-        assert_eq!(err.code, "22P04", "{err:?}");
-        assert!(err.message.contains("after EOF"), "{err:?}");
+        assert!(state.error.is_none(), "{:?}", state.error);
         let rows = text_rows(&engine, "SELECT sym, px, qty FROM fuzz_t ORDER BY ts");
         assert_eq!(
             rows,
@@ -2285,13 +2347,26 @@ mod tests {
                 vec![Some("MSFT".into()), Some("2.5".into()), Some("8".into())],
             ]
         );
+        // Phase 7d (Bug #15) + atomic COPY: a row after the `\.` EOF
+        // marker is a protocol error (22P04) and the whole COPY is
+        // discarded — zero of its rows land.
+        let mut bad = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        bad.feed(
+            &engine,
+            b"2026-12-11 10:00:02\tGOOG\t3.5\t9\n\\.\n2026-12-11 10:00:03\tIBM\t4.5\t10\n",
+        );
+        assert_eq!(bad.finish(&engine), 0);
+        let err = bad.error.as_ref().expect("after-EOF error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert!(err.message.contains("after EOF"), "{err:?}");
+        assert_eq!(row_count(&engine, "fuzz_t"), 2);
     }
 
     #[test]
     fn csv_quoting_header_and_crlf_split_chunks() {
         let engine = fuzz_engine();
         let mut state = make_state(
-            &engine,
+            engine.clone(),
             "COPY fuzz_t FROM STDIN WITH (FORMAT csv, HEADER true)",
             100,
         );
@@ -2312,11 +2387,15 @@ mod tests {
 
     #[test]
     fn binary_widths_and_truncation() {
-        let engine = Engine::in_memory();
+        let engine = Arc::new(Engine::in_memory());
         engine
             .execute("CREATE TABLE bin_t (ts TIMESTAMP, flag BOOLEAN, qty LONG, px DOUBLE)")
             .expect("create");
-        let mut state = make_state(&engine, "COPY bin_t FROM STDIN WITH (FORMAT binary)", 100);
+        let mut state = make_state(
+            engine.clone(),
+            "COPY bin_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
         let us: i64 = 850_298_400_000_000;
         let mut p: Vec<u8> = Vec::new();
         p.extend_from_slice(BINARY_HEADER);
@@ -2354,13 +2433,17 @@ mod tests {
         assert_eq!(rows[1][1], Some("123456".into()));
         assert_eq!(rows[1][2], None);
 
-        // Truncated second row: the complete first row stays
-        // committed (chunk-commit semantics), the torn row does not.
-        let mut bad = make_state(&engine, "COPY bin_t FROM STDIN WITH (FORMAT binary)", 100);
+        // Truncated second row: atomic COPY discards the whole load,
+        // including the complete first row.
+        let mut bad = make_state(
+            engine.clone(),
+            "COPY bin_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
         bad.feed(&engine, &p[..p.len() - 5]);
-        assert_eq!(bad.finish(&engine), 1);
+        assert_eq!(bad.finish(&engine), 0);
         assert!(bad.error.is_some());
-        assert_eq!(row_count(&engine, "bin_t"), 3);
+        assert_eq!(row_count(&engine, "bin_t"), 2);
     }
 
     /// One binary row (ts, sym, px, qty) for the EOF-marker tests.
@@ -2399,17 +2482,25 @@ mod tests {
         // Same-chunk: trailer followed by a second stream.
         let mut payload = binary_stream(&[(us, "AAPL", 1.5, 3)], true);
         payload.extend_from_slice(&binary_stream(&[(us + 1_000_000, "MSFT", 2.5, 4)], true));
-        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
         state.feed(&engine, &payload);
-        assert_eq!(state.finish(&engine), 1, "only the pre-trailer row lands");
+        assert_eq!(state.finish(&engine), 0, "atomic COPY: nothing lands");
         let err = state.error.as_ref().expect("after-trailer error");
         assert_eq!(err.code, "22P04", "{err:?}");
         assert!(err.message.contains("after EOF"), "{err:?}");
-        assert_eq!(row_count(&engine, "fuzz_t"), 1);
+        assert_eq!(row_count(&engine, "fuzz_t"), 0);
 
         // Next-CopyData shape (the Bug #15 repro: header+rows+trailer
         // per chunk write, repeated).
-        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
         state.feed(&engine, &binary_stream(&[(us, "AAPL", 1.5, 3)], true));
         assert!(state.error.is_none(), "{:?}", state.error);
         state.feed(
@@ -2418,8 +2509,8 @@ mod tests {
         );
         let err = state.error.as_ref().expect("after-trailer error");
         assert_eq!(err.code, "22P04", "{err:?}");
-        assert_eq!(state.finish(&engine), 1);
-        assert_eq!(row_count(&engine, "fuzz_t"), 2);
+        assert_eq!(state.finish(&engine), 0);
+        assert_eq!(row_count(&engine, "fuzz_t"), 0);
 
         // Repeated header mid-stream (no trailer between).
         let mut payload = binary_stream(&[(us, "AAPL", 1.5, 3)], false);
@@ -2427,19 +2518,27 @@ mod tests {
         payload.extend_from_slice(&0i32.to_be_bytes());
         payload.extend_from_slice(&0i32.to_be_bytes());
         payload.extend_from_slice(&binary_row(us + 1_000_000, "MSFT", 2.5, 4));
-        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
         state.feed(&engine, &payload);
         let err = state.error.as_ref().expect("repeated-header error");
         assert_eq!(err.code, "22P04", "{err:?}");
         assert!(err.message.contains("header"), "{err:?}");
-        assert_eq!(state.finish(&engine), 1);
+        assert_eq!(state.finish(&engine), 0);
     }
 
     #[test]
     fn binary_missing_trailer_at_copy_done_is_accepted() {
         let engine = fuzz_engine();
         let us = 850_298_400_000_000i64;
-        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
         state.feed(&engine, &binary_stream(&[(us, "AAPL", 1.5, 3)], false));
         assert_eq!(state.finish(&engine), 1);
         assert!(state.error.is_none(), "{:?}", state.error);
@@ -2448,14 +2547,14 @@ mod tests {
     #[test]
     fn text_data_after_eof_in_next_chunk_is_protocol_error() {
         let engine = fuzz_engine();
-        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN", 100);
+        let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
         state.feed(&engine, b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n\\.\n");
         assert!(state.error.is_none(), "{:?}", state.error);
         state.feed(&engine, b"2026-12-11 10:00:01\tMSFT\t2.5\t4\n");
         let err = state.error.as_ref().expect("after-EOF error");
         assert_eq!(err.code, "22P04", "{err:?}");
-        assert_eq!(state.finish(&engine), 1);
-        assert_eq!(row_count(&engine, "fuzz_t"), 1);
+        assert_eq!(state.finish(&engine), 0);
+        assert_eq!(row_count(&engine, "fuzz_t"), 0);
     }
 
     #[test]
@@ -2492,7 +2591,7 @@ mod tests {
             // Feed back through a parser instance (fresh table name in
             // the spec is irrelevant for parsing).
             let in_sql = fmt_sql.replace("TO STDOUT", "FROM STDIN");
-            let mut state = make_state(&engine, &in_sql, 100);
+            let mut state = make_state(engine.clone(), &in_sql, 100);
             state.feed(&engine, &payload);
             let committed = state.finish(&engine);
             assert_eq!(committed, 2, "{fmt_sql}");

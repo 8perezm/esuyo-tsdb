@@ -2962,6 +2962,43 @@ async fn admin_once(raft: &RaftHandle, op: &str, arg: &str) -> std::result::Resu
     }
 }
 
+/// Abort every still-open COPY transaction on this (new) leader
+/// (design §3.4 / gap 2): a client that vanished without
+/// `CopyDone`/`CopyFail`, or an old leader's transaction this node
+/// inherited via the log, would otherwise pin the durable
+/// watermark forever and block log purge. Proposals go through the
+/// Raft pipeline under a DDL-style barrier (never a direct WAL
+/// append — followers would never see it and the open tx would
+/// stay pinned there), then local append tokens clear so no stale
+/// token from a never-replicated transaction survives the term.
+fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state: &ReplState) {
+    let open = engine.open_tx_ids_snapshot();
+    if open.is_empty() {
+        engine.clear_all_append_tokens();
+        return;
+    }
+    let _gate = rt.lock_write_gate();
+    let barrier = match rt.pipeline_barrier_begin(state) {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    for txid in open {
+        if rt.ensure_leader_for_write().is_err() {
+            return;
+        }
+        let rx = match rt.pipeline_submit(vec![RecordKind::TxAbort { txid }]) {
+            Ok(rx) => rx,
+            Err(_) => continue,
+        };
+        if let Ok(idx) = rt.await_pipeline_reply(rx) {
+            let _ = state.wait_for_seq(idx + 1, Duration::from_secs(65));
+        }
+    }
+    drop(barrier);
+    engine.clear_all_append_tokens();
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn watcher_loop(
     raft: RaftHandle,
     state: Arc<ReplState>,
@@ -2970,6 +3007,8 @@ async fn watcher_loop(
     read_mode_str: String,
     failed: Arc<AtomicBool>,
     failed_reason: Arc<RwLock<Option<String>>>,
+    engine: Arc<crate::Engine>,
+    runtime: Arc<RaftRuntime>,
 ) {
     let mut rx = raft.metrics();
     let mut elections: u64 = 0;
@@ -3008,6 +3047,16 @@ async fn watcher_loop(
         {
             last_leader_term = m.current_term;
             elections += 1;
+            // Orphan COPY abort (gap 2): transactions left open by
+            // the previous term (vanished client, dead leader) must
+            // be aborted by this leader or the durable watermark
+            // stays pinned and the log can never purge past them.
+            let abort_engine = Arc::clone(&engine);
+            let abort_rt = Arc::clone(&runtime);
+            let abort_state = Arc::clone(&state);
+            let _abort_handle = tokio::task::spawn_blocking(move || {
+                abort_open_txs_on_leader(&abort_engine, &abort_rt, &abort_state)
+            });
         }
         // Role mirror for gateway/PG.
         let role = if is_failed {
@@ -3419,6 +3468,8 @@ pub async fn start_raft_node(
         read_mode_str,
         watcher_failed,
         watcher_reason,
+        Arc::clone(&engine),
+        Arc::clone(&runtime),
     ));
     // Bootstrap: initialize a pristine cluster with the full peer set.
     // ONLY the smallest-id peer calls initialize(): openraft's

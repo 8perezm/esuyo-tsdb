@@ -37,7 +37,7 @@ Options:
   --idle-timeout-secs <n>  Close connections idle this long; 0 disables (default 0)
   --statement-timeout-ms <n> Per-statement timeout in ms (cooperative; SQLSTATE 57014), overridable per session via SET statement_timeout; 0 disables (default 0)
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
-  --copy-chunk-rows <n>    Rows per atomic chunk during COPY FROM STDIN (default 100000; earlier chunks stay committed if a later row fails)
+  --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
   --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
   --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)

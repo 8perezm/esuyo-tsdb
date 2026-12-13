@@ -105,7 +105,17 @@ pub fn create_snapshot(
         .to_path_buf();
     let _wlock = engine.repl_write_lock().lock();
     let _gate = state.snapshot_gate_write();
-    let seq = state.applied_seq();
+    // Blocked-seq manifest (design §5.4 / A3): while a COPY
+    // transaction is open, its `TX_CHUNK` records sit at/after
+    // `blocked_before_seq`. Reporting `applied_seq` would claim
+    // those records included while their rows are (correctly)
+    // unpublished in the copied files, and a follower installing
+    // this snapshot would skip their replay and lose the commit.
+    // Report the durable (blocked-clamped) seq instead: the copied
+    // files may physically contain the open transaction's bytes
+    // (invisible via persisted bounds), and replay after install
+    // redoes the chunks idempotently and publishes at TX_COMMIT.
+    let seq = state.durable_applied_seq();
     let term = state.term();
     // Flush writers + symbol dictionary so files are complete. A
     // flush failure must abort the snapshot: copying partially

@@ -448,6 +448,13 @@ pub struct Table {
     /// database was opened read-only (another process holds the
     /// writer lock). Every write path refuses before touching disk.
     read_only: Arc<AtomicBool>,
+    /// While true, `maybe_auto_seal_older` is deferred: an open
+    /// atomic-COPY transaction holds an invisible in-place tail on
+    /// some partition of this table, and sealing (which permutes
+    /// physical rows) would scramble that tail and break
+    /// abort-truncate. The engine flips this from its tx registry;
+    /// the next append after the transaction resolves seals then.
+    defer_auto_seal: Arc<AtomicBool>,
 }
 
 impl Table {
@@ -466,12 +473,24 @@ impl Table {
             writers: Arc::new(Mutex::new(WritersState::new())),
             cluster_by: None,
             read_only,
+            defer_auto_seal: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Whether this table's database is read-only (see the field).
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Defer (or re-enable) auto-seal of older partitions; see the
+    /// `defer_auto_seal` field. Engine-driven from the tx registry.
+    pub(crate) fn set_auto_seal_deferred(&self, deferred: bool) {
+        self.defer_auto_seal.store(deferred, Ordering::SeqCst);
+    }
+
+    /// This table's database root directory.
+    pub(crate) fn root_dir(&self) -> &Path {
+        &self.root
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -1036,6 +1055,12 @@ impl Table {
     /// Seal every unsealed, unclosed partition strictly older than
     /// `before` (best effort; see `append`).
     fn maybe_auto_seal_older(&self, before: Date) {
+        // An open in-place COPY tail on any older partition would be
+        // permuted by sealing (breaking abort-truncate to its
+        // start_row); defer until the transaction resolves.
+        if self.defer_auto_seal.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(col) = self.cluster_by.clone() else {
             return;
         };

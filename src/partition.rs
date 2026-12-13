@@ -380,6 +380,104 @@ pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
     let _ = fs::remove_dir_all(partition_root.join(copy_tmp_dir_name(txid)));
 }
 
+/// --- Cross-process visibility bounds for in-place TX tails ---
+///
+/// A writer process landing an `InPlace` transaction writes real
+/// bytes beyond the visible watermark into the live column files.
+/// A second process opened read-only cannot see the writer's
+/// in-memory visible map (and refreshes its own from physical
+/// lengths, which would expose the uncommitted tail). To bound
+/// read-only visibility, the writer records one small bound file
+/// per in-place partition at first touch:
+/// `<root>/.txbound/<txid>-<date>-<table>` containing the
+/// transaction's `start_row`. The file is created before the first
+/// chunk lands and deleted after the tail is truncated (abort) or
+/// published (commit). Read-only opens take
+/// `visible = min(physical, bound)`; recovery deletes bound files
+/// for every journal it processes, and WAL replay re-derives them
+/// (chunk re-land rewrites them, commit/abort apply deletes them),
+/// so a stale bound cannot hide committed rows after recovery.
+fn tx_bound_dir(root: &Path) -> PathBuf {
+    root.join(".txbound")
+}
+
+fn tx_bound_path(root: &Path, txid: u64, table: &str, date: crate::types::Date) -> PathBuf {
+    tx_bound_dir(root).join(format!("{txid}-{date}-{table}"))
+}
+
+/// Record the visibility bound for one in-place partition of an
+/// open transaction (created at first touch, before bytes land).
+pub(crate) fn tx_bound_write(
+    root: &Path,
+    txid: u64,
+    table: &str,
+    date: crate::types::Date,
+    start_row: u64,
+) -> Result<()> {
+    let dir = tx_bound_dir(root);
+    fs::create_dir_all(&dir)?;
+    let path = tx_bound_path(root, txid, table, date);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
+    use std::io::Write as _;
+    f.write_all(start_row.to_string().as_bytes())?;
+    Ok(())
+}
+
+/// Delete one partition's visibility bound file (best-effort).
+pub(crate) fn tx_bound_delete(root: &Path, txid: u64, table: &str, date: crate::types::Date) {
+    let _ = fs::remove_file(tx_bound_path(root, txid, table, date));
+}
+
+/// Delete every visibility bound file of one transaction
+/// (best-effort; journal recovery and orphan GC call this).
+pub(crate) fn tx_bound_delete_tx(root: &Path, txid: u64) {
+    let Ok(entries) = fs::read_dir(tx_bound_dir(root)) else {
+        return;
+    };
+    let prefix = format!("{txid}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The smallest visibility bound recorded for `(table, date)`
+/// across all open transactions, if any. Used by read-only opens
+/// and by visible-map seeding to keep uncommitted in-place tails
+/// invisible across processes.
+pub(crate) fn tx_bound_start(root: &Path, table: &str, date: crate::types::Date) -> Option<u64> {
+    let Ok(entries) = fs::read_dir(tx_bound_dir(root)) else {
+        return None;
+    };
+    let suffix = format!("-{date}-{table}");
+    let mut best: Option<u64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // `<txid>-<date>-<table>`: strip the txid segment, then the
+        // remainder must be exactly `<date>-<table>`.
+        let Some(rest) = name.split_once('-').map(|(_, r)| r) else {
+            continue;
+        };
+        if !rest.starts_with(&format!("{date}-")) || !name.ends_with(&suffix) {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(entry.path()) {
+            if let Ok(start) = text.trim().parse::<u64>() {
+                best = Some(best.map_or(start, |b| b.min(start)));
+            }
+        }
+    }
+    best
+}
+
 /// Orphan staging GC (design §2.4 step 5): delete `.seg-<txid>--*`
 /// files and `.copy-tmp-<txid>` directories under every partition
 /// root whose txid is not in `keep_txids`. Callers pass the live
@@ -763,7 +861,19 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                                  physical rows {phys} < merge start {start_row}"
                             )));
                         }
-                        merge_segment_into_live(&part_root, &schema, txid, *start_row, *row_count)?;
+                        // Idempotent-complete: physical rows already
+                        // at the merged end mean the merge finished
+                        // and staging was deleted before the crash
+                        // (journal deletion is last) — re-merging
+                        // would demand segment files that no longer
+                        // exist. Token/commit-lock discipline means
+                        // phys == end is reachable only via this
+                        // transaction's own merge.
+                        if phys != start_row.saturating_add(*row_count) {
+                            merge_segment_into_live(
+                                &part_root, &schema, txid, *start_row, *row_count,
+                            )?;
+                        }
                     }
                 }
                 delete_tx_staging_in_partition(&part_root, txid);
@@ -795,6 +905,10 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 }
             }
         }
+        // The transaction is resolved by recovery either way:
+        // drop its cross-process visibility bounds now that the
+        // physical state matches the outcome above.
+        tx_bound_delete_tx(root, txid);
         // Journal deleted last (after its roll-forward/truncation),
         // so a crash mid-recovery replays the same steps idempotently.
         let _ = fs::remove_file(&path);

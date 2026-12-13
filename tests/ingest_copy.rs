@@ -167,8 +167,10 @@ async fn copy_binary_from() {
 }
 
 #[tokio::test]
-async fn copy_mid_error_keeps_committed_chunks() {
-    // chunk_rows = 2: rows 1-4 commit in two chunks; row 5 is bad.
+async fn copy_mid_error_discards_all_rows() {
+    // Atomic COPY: chunk_rows = 2 lands rows invisibly in chunks,
+    // but row 5 is bad, so the whole load is discarded — zero rows
+    // become visible (design §3; formerly chunk-commit kept 4).
     let (addr, server, _engine) = start_server(2).await;
     let client = connect(addr).await;
     let mut payload = String::new();
@@ -185,7 +187,19 @@ async fn copy_mid_error_keeps_committed_chunks() {
         .map(|e| e.message().to_string())
         .unwrap_or_else(|| err.to_string());
     assert!(msg.contains("not-a-number"), "{msg}");
-    assert_eq!(count(&client, "trades").await, 4);
+    assert_eq!(count(&client, "trades").await, 0);
+    // The aborted COPY released its append tokens: a follow-up COPY
+    // on the same partition succeeds and lands exactly its rows.
+    let n = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN",
+        b"2026-12-11 10:00:20\tAAPL\t1.5\t7\n",
+        1000,
+    )
+    .await
+    .expect("follow-up copy");
+    assert_eq!(n, 1);
+    assert_eq!(count(&client, "trades").await, 1);
     server.shutdown().await;
 }
 
@@ -399,9 +413,10 @@ async fn copy_binary_data_after_trailer_errors_over_raw_socket() {
         message.is_some_and(|m| m.contains("after EOF")),
         "{fields:?}"
     );
-    // Only the pre-trailer row landed; the connection stays usable.
+    // Atomic COPY: the protocol error discards the whole load —
+    // not even the pre-trailer row lands. Connection stays usable.
     let client = connect(addr).await;
-    assert_eq!(count(&client, "trades").await, 1);
+    assert_eq!(count(&client, "trades").await, 0);
 
     // Missing trailer at CopyDone is accepted (PostgreSQL behaviour):
     // strip the `0xFFFF` trailer from a one-row stream.
@@ -415,7 +430,7 @@ async fn copy_binary_data_after_trailer_errors_over_raw_socket() {
         tags.contains(&b'C'),
         "missing-trailer COPY should succeed: {tags:?} {msgs:?}"
     );
-    assert_eq!(count(&client, "trades").await, 2);
+    assert_eq!(count(&client, "trades").await, 1);
 
     server.shutdown().await;
 }
@@ -771,5 +786,173 @@ async fn copy_ts_out_of_range_errors_all_formats() {
     .expect_err("binary COPY out-of-range timestamp must error");
     assert!(err_message(&err).contains("range"), "{err:?}");
     assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Atomic COPY gaps (A3): open COPYs must not stall unrelated work
+// (gap 4) and a vanished client must abort its transaction (gap 2).
+// These need a disk engine (append tokens/bounds are disk state).
+// ---------------------------------------------------------------------------
+
+async fn start_disk_server(
+    root: &std::path::Path,
+    copy_chunk_rows: usize,
+) -> (SocketAddr, ServerHandle, Arc<Engine>) {
+    let engine = Arc::new(Engine::open(root).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create trades");
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        copy_chunk_rows,
+        ..Default::default()
+    };
+    let server = start(engine.clone(), cfg).await.expect("start");
+    let addr = server.local_addr();
+    (addr, server, engine)
+}
+
+fn bound_file_count(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root.join(".txbound"))
+        .map(|rd| rd.count())
+        .unwrap_or(0)
+}
+
+async fn wait_for_bound(root: &std::path::Path, nonempty: bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if (bound_file_count(root) > 0) == nonempty {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bound files never became nonempty={nonempty}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Spawn an INSERT on a thread (engine.execute is the same path the
+/// pgwire layer runs) and report success over a channel.
+fn spawn_insert(engine: Arc<Engine>, sql: &'static str) -> std::sync::mpsc::Receiver<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(engine.execute(sql).is_ok());
+    });
+    rx
+}
+
+#[tokio::test]
+async fn copy_open_blocks_only_its_partition() {
+    // Gap 4: while a COPY holds its partition's append token, an
+    // INSERT on a different partition proceeds immediately, reads
+    // see none of the COPY rows, and a same-partition INSERT waits
+    // only until the COPY commits (then lands after them).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (addr, server, engine) = start_disk_server(&root, 2).await;
+    let client = connect(addr).await;
+    let mut raw = RawConn::connect(addr).await;
+    raw.send_frontend(b'Q', b"COPY trades FROM STDIN\0").await;
+    let (tag, _) = raw.read_msg().await;
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+    raw.send_frontend(
+        b'd',
+        b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
+    )
+    .await;
+    // chunk_rows=2: the flush landed invisibly (bound recorded).
+    wait_for_bound(&root, true).await;
+    assert_eq!(
+        count(&client, "trades").await,
+        0,
+        "COPY rows invisible while open"
+    );
+
+    let rx_other = spawn_insert(
+        engine.clone(),
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'GOOG', 1.0, 1)",
+    );
+    assert!(
+        rx_other
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("other-partition INSERT must not wait for the COPY"),
+        "other-partition INSERT failed"
+    );
+
+    let rx_same = spawn_insert(
+        engine.clone(),
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'IBM', 1.0, 1)",
+    );
+    assert!(
+        rx_same
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "same-partition INSERT must wait for the append token"
+    );
+
+    // Commit the COPY; the waiting INSERT then lands after its rows.
+    raw.send_frontend(b'c', &[]).await;
+    let mut saw_done_tag = false;
+    loop {
+        let (tag, _) = raw.read_msg().await;
+        if tag == b'C' {
+            saw_done_tag = true;
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    assert!(saw_done_tag, "COPY must succeed at CopyDone");
+    assert!(
+        rx_same
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("waiting INSERT completes after COPY commit"),
+        "waiting INSERT failed"
+    );
+    assert_eq!(count(&client, "trades").await, 4);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_disconnect_without_done_discards_rows() {
+    // Gap 2: the client vanishes mid-COPY (socket drop, no
+    // CopyDone/CopyFail). The server must abort the transaction:
+    // bound/tail discarded and append token released so the next
+    // writer to the partition is not stuck behind a ghost.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (addr, server, engine) = start_disk_server(&root, 2).await;
+    let client = connect(addr).await;
+    let mut raw = RawConn::connect(addr).await;
+    raw.send_frontend(b'Q', b"COPY trades FROM STDIN\0").await;
+    let (tag, _) = raw.read_msg().await;
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+    raw.send_frontend(
+        b'd',
+        b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
+    )
+    .await;
+    wait_for_bound(&root, true).await;
+    drop(raw); // abrupt disconnect: no CopyDone, no CopyFail
+
+    wait_for_bound(&root, false).await;
+    assert_eq!(
+        count(&client, "trades").await,
+        0,
+        "vanished COPY left no rows"
+    );
+    let rx = spawn_insert(
+        engine.clone(),
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:05', 'IBM', 1.0, 1)",
+    );
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(15))
+            .expect("INSERT must not stall behind the vanished COPY"),
+        "follow-up INSERT failed"
+    );
+    assert_eq!(count(&client, "trades").await, 1);
     server.shutdown().await;
 }

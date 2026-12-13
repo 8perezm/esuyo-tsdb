@@ -646,23 +646,49 @@ impl DiskTable {
     /// propagate: a lazy load against a corrupt partition must not
     /// silently publish a guessed count.
     fn visible_count(&self, date: Date) -> Result<usize> {
+        // Cross-process bound: an open in-place COPY transaction in
+        // the writer process records its start_row in
+        // `<root>/.txbound/`; physical lengths include its invisible
+        // tail, so visibility is capped at the bound. This matters
+        // most for read-only handles (which refresh from physical on
+        // every call and would otherwise expose the tail), and for
+        // the lazy-seed path after a snapshot install that carried
+        // an open transaction's tail (and its bound file) along.
+        let bounded = |physical: usize, root: &Path, name: &str| -> usize {
+            match crate::partition::tx_bound_start(root, name, date) {
+                Some(start) => physical.min(start as usize),
+                None => physical,
+            }
+        };
         if self.read_only {
-            let physical = {
+            let (physical, root, name) = {
                 let table = self.lock();
-                table.partition(date)?.live_row_count()?
+                let physical = table.partition(date)?.live_row_count()?;
+                (
+                    physical,
+                    table.root_dir().to_path_buf(),
+                    table.name().to_string(),
+                )
             };
-            crate::lock(&self.visible).insert(date, physical);
-            return Ok(physical);
+            let visible = bounded(physical, &root, &name);
+            crate::lock(&self.visible).insert(date, visible);
+            return Ok(visible);
         }
         if let Some(v) = crate::lock(&self.visible).get(&date).copied() {
             return Ok(v);
         }
-        let physical = {
+        let (physical, root, name) = {
             let table = self.lock();
-            table.partition(date)?.live_row_count()?
+            let physical = table.partition(date)?.live_row_count()?;
+            (
+                physical,
+                table.root_dir().to_path_buf(),
+                table.name().to_string(),
+            )
         };
+        let seeded = bounded(physical, &root, &name);
         let mut visible = crate::lock(&self.visible);
-        Ok(*visible.entry(date).or_insert(physical))
+        Ok(*visible.entry(date).or_insert(seeded))
     }
 
     /// Pre-insert the visible entry for `date` (lazy-loading the
@@ -1252,6 +1278,85 @@ impl TableHandle {
         }
     }
 
+    // --- Append tokens (design §2.5; COPY frontend, task A3) ---
+    //
+    // The token registry maps a partition date to the txid of the
+    // open transaction landing `InPlace` there. It is a registry
+    // entry, not a held lock: claims are atomic under the registry
+    // mutex (callers additionally serialise claims against INSERT
+    // reservation per mode — standalone `commit_lock`, manual
+    // `repl_write_lock`, Raft pipeline submit lock — so a claim and
+    // a positional reservation can never interleave). INSERT
+    // writers that find a touched partition token-held by another
+    // transaction wait (holding no locks) until release.
+
+    /// Current append-token holder for `date` (`None` = free or
+    /// in-memory table).
+    pub(crate) fn append_token_holder(&self, date: Date) -> Option<u64> {
+        match &self.kind {
+            TableKind::Disk(disk) => crate::lock(&disk.append_tokens).get(&date).copied(),
+            TableKind::Mem(_) => None,
+        }
+    }
+
+    /// Claim the append token for `date` for `txid` if free.
+    /// Returns `true` when this call claimed it. The caller must
+    /// serialise against INSERT reservation for the mode (see the
+    /// section comment) — this method alone only makes the
+    /// check-and-insert atomic against other claims.
+    pub(crate) fn try_claim_append_token(&self, date: Date, txid: u64) -> bool {
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                let mut tokens = crate::lock(&disk.append_tokens);
+                match tokens.get(&date) {
+                    None => {
+                        tokens.insert(date, txid);
+                        true
+                    }
+                    Some(holder) => *holder == txid,
+                }
+            }
+            TableKind::Mem(_) => true,
+        }
+    }
+
+    /// Insert (or overwrite) the append token for `date`. Used by
+    /// the standalone Segment-commit allocation, which takes the
+    /// token under `commit_lock` after verifying it is free.
+    pub(crate) fn set_append_token(&self, date: Date, txid: u64) {
+        if let TableKind::Disk(disk) = &self.kind {
+            crate::lock(&disk.append_tokens).insert(date, txid);
+        }
+    }
+
+    /// Release every append token held by `txid` on this table
+    /// (abort/commit cleanup where the caller did not track the
+    /// exact dates, e.g. standalone Segment allocation).
+    pub(crate) fn release_append_tokens_for(&self, txid: u64) {
+        if let TableKind::Disk(disk) = &self.kind {
+            let mut tokens = crate::lock(&disk.append_tokens);
+            tokens.retain(|_, holder| *holder != txid);
+        }
+    }
+
+    /// Drop every append token of this table (leadership change /
+    /// orphan abort: stale claims from a previous term must not
+    /// block INSERTs on the new leader).
+    pub(crate) fn clear_append_tokens(&self) {
+        if let TableKind::Disk(disk) = &self.kind {
+            crate::lock(&disk.append_tokens).clear();
+        }
+    }
+
+    /// Defer (or re-enable) auto-seal of older partitions while an
+    /// in-place COPY tail is open on this table (see
+    /// `Table::set_auto_seal_deferred`).
+    pub(crate) fn set_auto_seal_deferred(&self, deferred: bool) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().set_auto_seal_deferred(deferred);
+        }
+    }
+
     /// Open a consistent snapshot [`Partition`] for `date` (on-disk
     /// tables only), via the per-table partition cache when enabled.
     /// The table mutex is held only for the call itself (which flushes
@@ -1437,8 +1542,24 @@ impl TableHandle {
                 // Single-partition direct append: serialize against
                 // whole-statement writers, pre-insert the watermark,
                 // then publish immediately (one partition = atomic
-                // by itself).
+                // by itself). An open in-place COPY transaction on
+                // this partition owns its tail: wait (holding no
+                // locks) for its token to release rather than
+                // appending into the invisible range.
+                while self.append_token_holder(date).is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let _commit = self.commit_guard();
+                // Re-check under the commit lock: a COPY claim also
+                // takes it (standalone), so the token set is stable
+                // here; if a holder appeared in the gap, wait again.
+                if self.append_token_holder(date).is_some() {
+                    drop(_commit);
+                    while self.append_token_holder(date).is_some() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    return self.append_rows(date, rows, mem_symbols);
+                }
                 let visible_before = disk.ensure_visible_entry(date)?;
                 let columns = build_disk_columns(&self.schema, rows)?;
                 let appended = {
@@ -2151,7 +2272,23 @@ impl crate::Engine {
                         for date in dates {
                             match table.partition(date) {
                                 Ok(partition) => {
-                                    visible.insert(date, partition.physical_min_row_count());
+                                    // Cap the seed at any open
+                                    // transaction's recorded bound
+                                    // (`<root>/.txbound/`): physical
+                                    // lengths include uncommitted
+                                    // in-place COPY tails carried by
+                                    // a snapshot install or a
+                                    // read-only open, and those rows
+                                    // must stay invisible until the
+                                    // transaction resolves.
+                                    let physical = partition.physical_min_row_count();
+                                    let seeded = match self.root().and_then(|root| {
+                                        crate::partition::tx_bound_start(root, &name, date)
+                                    }) {
+                                        Some(start) => physical.min(start as usize),
+                                        None => physical,
+                                    };
+                                    visible.insert(date, seeded);
                                 }
                                 Err(e) => {
                                     eprintln!(

@@ -443,6 +443,35 @@ fn repl_wal_ready(engine: &crate::Engine) -> Result<bool> {
     }
 }
 
+/// Whether any of `dates` currently has an append token held on
+/// `handle` (open in-place COPY transaction; design §2.5).
+fn tokens_held(handle: &TableHandle, dates: &[Date]) -> bool {
+    dates
+        .iter()
+        .any(|d| handle.append_token_holder(*d).is_some())
+}
+
+/// Wait until no touched partition has an append token held,
+/// polling without holding any lock (the token holder's commit /
+/// abort needs the standalone `commit_lock` / manual
+/// `repl_write_lock` / Raft submit lock to land and release).
+/// Cancellation is honoured between polls; it is only checked
+/// *before* the statement logs/proposes/appends (point of no
+/// return), so a cancel here applies nothing.
+fn wait_tokens_free(
+    handle: &TableHandle,
+    dates: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    loop {
+        check_token(cancel)?;
+        if !tokens_held(handle, dates) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Acquire `repl_write_lock` cancellably: wait for the lock in 1 ms
 /// slices, checking the token between slices, plus a final check
 /// after acquisition: a statement cancelled while queued on the lock
@@ -1282,6 +1311,7 @@ pub(crate) fn append_partitioned(
     if total_rows == 0 {
         return Ok(0);
     }
+    let touched_dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
 
     if repl_wal_ready(engine)? {
         let state = engine
@@ -1293,16 +1323,26 @@ pub(crate) fn append_partitioned(
             // after `pipeline_submit` the write is committed to the
             // Raft log and no longer cancellable.
             check_token(cancel)?;
-            return raft_append_partitioned(engine, &rt, &state, handle, partitions)
+            return raft_append_partitioned(engine, &rt, &state, handle, partitions, cancel)
                 .map(|_| total_rows);
         }
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
-        // Cancellable lock wait: still before the log point, so a
-        // cancel here applies nothing.
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        check_token(cancel)?;
+        // Token discipline (§2.5/§3.5): an open in-place COPY owns
+        // its partition tails. Wait (holding no locks) for release,
+        // then take the repl write lock and re-check under it: COPY
+        // claims are atomic under the same lock, so the token set
+        // is stable once held. Still before the log point, so a
+        // cancel at any of these checks applies nothing.
+        let _lock = loop {
+            wait_tokens_free(handle, &touched_dates, cancel)?;
+            let lock = lock_repl_write_cancellable(engine, cancel)?;
+            check_token(cancel)?;
+            if !tokens_held(handle, &touched_dates) {
+                break lock;
+            }
+        };
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             // Positional reservation reads the PHYSICAL count: under
@@ -1324,10 +1364,6 @@ pub(crate) fn append_partitioned(
         return Ok(total_rows);
     }
 
-    // Past the point of no return: the standalone append runs to
-    // completion across all partitions (no cancellation checks in
-    // this loop), so a statement is never partially applied.
-    //
     // Atomic visibility (§3.6): hold the table commit lock for the
     // whole statement, capture each partition's pre-statement
     // visible count, append every partition WITHOUT publishing,
@@ -1338,7 +1374,20 @@ pub(crate) fn append_partitioned(
     // touched partition back to its pre-statement visible count
     // (physical rollback, watermark untouched) and reports the
     // original error; a failed rollback is outcome-unknown.
-    let _commit = handle.commit_guard();
+    //
+    // Token discipline (§2.5/§3.5): wait (holding no locks) while
+    // an open in-place COPY holds a touched partition, then take
+    // `commit_lock` and re-check under it — standalone COPY claims
+    // and Segment allocations are atomic under the same lock, so
+    // the token set is stable once held. Cancellation is honoured
+    // only in the wait (before the point of no return).
+    let _commit = loop {
+        wait_tokens_free(handle, &touched_dates, cancel)?;
+        let guard = handle.commit_guard();
+        if !tokens_held(handle, &touched_dates) {
+            break guard;
+        }
+    };
     let mut pre_visible: std::collections::HashMap<Date, usize> = std::collections::HashMap::new();
     for (date, _) in &partitions {
         if !pre_visible.contains_key(date) {
@@ -1400,9 +1449,9 @@ fn raft_append_partitioned(
     state: &crate::repl::state::ReplState,
     handle: &TableHandle,
     partitions: Vec<(Date, Vec<ColumnData>)>,
+    cancel: Option<&CancelToken>,
 ) -> Result<u64> {
     let _ = engine;
-    rt.ensure_leader_for_write()?;
     let table_name = handle.name().to_string();
     let mut keys_spec: Vec<(String, Date, u64)> = Vec::with_capacity(partitions.len());
     let mut total: u64 = 0;
@@ -1412,8 +1461,20 @@ fn raft_append_partitioned(
         keys_spec.push((table_name.clone(), *date, rows));
     }
     let keys: Vec<(String, Date)> = keys_spec.iter().map(|(t, d, _)| (t.clone(), *d)).collect();
-    let rx = {
+    let dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
+    // Token discipline (§2.5/§3.5): wait (holding no locks) while
+    // an open in-place COPY holds a touched partition, then take
+    // the pipeline submit lock and re-check under it — COPY claims
+    // are atomic under the same lock, so reservation order and the
+    // token set are stable together.
+    let rx = 'submit: loop {
+        wait_tokens_free(handle, &dates, cancel)?;
+        rt.ensure_leader_for_write()?;
+        check_token(cancel)?;
         let _submit = rt.lock_pipeline_submit();
+        if tokens_held(handle, &dates) {
+            continue 'submit;
+        }
         let starts = rt.pipeline_reserve(state, &keys_spec, &|_t, d| {
             // Positional reservation is physical (see the manual
             // branch in `append_partitioned`).
@@ -1429,7 +1490,7 @@ fn raft_append_partitioned(
             });
         }
         match rt.pipeline_submit(entries) {
-            Ok(rx) => rx,
+            Ok(rx) => break 'submit rx,
             Err(e) => {
                 rt.pipeline_complete(&keys, false);
                 return Err(e);
@@ -1458,6 +1519,963 @@ fn raft_append_partitioned(
     }
     rt.pipeline_complete(&keys, true);
     Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Atomic COPY frontend (design §3, task A3): `CopyTxState` drives the
+// TX substrate (`crate::sql::tx`) invisibly per chunk and publishes
+// only at the single commit marker. Placement is decided at first
+// touch of each partition: free append token → `InPlace` (claimed
+// atomically against INSERT reservation per mode), held token →
+// `Segment`. `NewPartition` is never emitted by the frontend (an
+// empty partition lands in place identically; the substrate guard
+// covers concurrent writers to staged generations).
+// ---------------------------------------------------------------------------
+
+use crate::repl::record::{
+    RecordKind, TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPurpose, TX_CHUNK_MAX_PAYLOAD,
+};
+use crate::sql::tx::{CopyJournal, TxOutcome, CURRENT_SCHEMA_VERSION};
+
+/// Which commit-marker transport a COPY transaction uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyTxMode {
+    Standalone,
+    Manual,
+    Raft,
+}
+
+/// Synchronous mode + role gate for a new COPY transaction (design
+/// §3.4: fail before `CopyInResponse`, not at the first chunk).
+pub(crate) fn copy_tx_mode(engine: &crate::Engine) -> Result<CopyTxMode> {
+    if engine.is_read_only() {
+        return Err(Error::ReadOnlyReplica(
+            "writes rejected: engine opened read-only".into(),
+        ));
+    }
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            rt.ensure_leader_for_write()?;
+            return Ok(CopyTxMode::Raft);
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        Ok(CopyTxMode::Manual)
+    } else {
+        Ok(CopyTxMode::Standalone)
+    }
+}
+
+struct CopyTxTrack {
+    placement: TxPlacement,
+    start_row: u64,
+    rows: u64,
+}
+
+/// Frontend state for one atomic COPY transaction. Owned by
+/// `CopyInState`; every method runs on the COPY feed thread except
+/// `abort_on_drop`'s detached replicated abort.
+pub(crate) struct CopyTxState {
+    txid: u64,
+    mode: CopyTxMode,
+    table: String,
+    chunk_seq: u64,
+    begun: bool,
+    resolved: bool,
+    journal: Option<CopyJournal>,
+    tracks: BTreeMap<Date, CopyTxTrack>,
+    landed_rows: u64,
+}
+
+#[cfg(feature = "server")]
+fn raft_propose_one(
+    rt: &crate::repl::raft::RaftRuntime,
+    state: &crate::repl::state::ReplState,
+    entries: Vec<RecordKind>,
+) -> Result<u64> {
+    let rx = rt.pipeline_submit(entries)?;
+    let idx = rt.await_pipeline_reply(rx)?;
+    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+        return Err(Error::OutcomeUnknown(format!(
+            "raft entry {idx} committed but not yet applied on this leader; \
+             outcome unknown — re-read the row count before retrying"
+        )));
+    }
+    Ok(idx)
+}
+
+/// Exact encoded size of one value in a `TX_CHUNK` column block
+/// (mirrors `record::encode_columns`).
+fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
+    let mut total = 0usize;
+    for col in columns {
+        total += match col {
+            ColumnData::Bool(_) => 1,
+            ColumnData::Long(_) | ColumnData::Float(_) | ColumnData::Timestamp(_) => 8,
+            ColumnData::Symbol(_) => 4,
+            ColumnData::SymbolStr(v) => match v.get(row) {
+                Some(Some(s)) => 5 + s.len(),
+                _ => 1,
+            },
+        };
+    }
+    total
+}
+
+fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<ColumnData> {
+    columns
+        .iter()
+        .map(|c| match c {
+            ColumnData::Bool(v) => ColumnData::Bool(v.get(start..end).unwrap_or(&[]).to_vec()),
+            ColumnData::Long(v) => ColumnData::Long(v.get(start..end).unwrap_or(&[]).to_vec()),
+            ColumnData::Float(v) => ColumnData::Float(v.get(start..end).unwrap_or(&[]).to_vec()),
+            ColumnData::Symbol(v) => ColumnData::Symbol(v.get(start..end).unwrap_or(&[]).to_vec()),
+            ColumnData::SymbolStr(v) => {
+                ColumnData::SymbolStr(v.get(start..end).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::Timestamp(v) => {
+                ColumnData::Timestamp(v.get(start..end).unwrap_or(&[]).to_vec())
+            }
+        })
+        .collect()
+}
+
+struct CopyLandWork {
+    date: Date,
+    columns: Vec<ColumnData>,
+    offset: usize,
+    rows: usize,
+}
+
+impl CopyTxState {
+    pub(crate) fn new(engine: &crate::Engine, handle: &TableHandle) -> Result<Self> {
+        Ok(CopyTxState {
+            txid: crate::Engine::new_tx_id(),
+            mode: copy_tx_mode(engine)?,
+            table: handle.name().to_string(),
+            chunk_seq: 0,
+            begun: false,
+            resolved: false,
+            journal: None,
+            tracks: BTreeMap::new(),
+            landed_rows: 0,
+        })
+    }
+
+    pub(crate) fn landed_rows(&self) -> u64 {
+        self.landed_rows
+    }
+
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.resolved
+    }
+
+    fn release_tokens(&self, handle: &TableHandle) {
+        handle.release_append_tokens_for(self.txid);
+    }
+
+    /// Propose/create the transaction's BEGIN marker once, lazily at
+    /// the first landed chunk (the synchronous leader check already
+    /// ran in `new`). `begun` is set up front: a failed proposal may
+    /// still have logged, and aborting an unknown txid is a safe
+    /// no-op, so `abort` stays correct on every error path.
+    fn ensure_begun(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        if self.begun {
+            return Ok(());
+        }
+        self.begun = true;
+        match self.mode {
+            CopyTxMode::Standalone => {
+                if !handle.is_in_memory() {
+                    if let Some(root) = engine.root() {
+                        self.journal = Some(CopyJournal::create(
+                            root,
+                            self.txid,
+                            &self.table,
+                            CURRENT_SCHEMA_VERSION,
+                        )?);
+                    }
+                }
+                engine.tx_begin_local(self.txid, &self.table, CURRENT_SCHEMA_VERSION)
+            }
+            CopyTxMode::Manual => {
+                let state = engine
+                    .replication()
+                    .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                let _lock = lock_repl_write_cancellable(engine, cancel)?;
+                check_token(cancel)?;
+                if !state.is_write_allowed() {
+                    return Err(state.read_only_error());
+                }
+                let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxBegin {
+                    txid: self.txid,
+                    table: self.table.clone(),
+                    schema_version: CURRENT_SCHEMA_VERSION,
+                    purpose: TxPurpose::Copy,
+                }])?;
+                engine.wait_ack_mode(rec.seq)
+            }
+            CopyTxMode::Raft => {
+                #[cfg(feature = "server")]
+                {
+                    let state = engine
+                        .replication()
+                        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                    let rt = engine
+                        .raft_runtime()
+                        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+                    raft_propose_one(
+                        &rt,
+                        &state,
+                        vec![RecordKind::TxBegin {
+                            txid: self.txid,
+                            table: self.table.clone(),
+                            schema_version: CURRENT_SCHEMA_VERSION,
+                            purpose: TxPurpose::Copy,
+                        }],
+                    )?;
+                    Ok(())
+                }
+                #[cfg(not(feature = "server"))]
+                {
+                    let _ = (engine, handle, cancel);
+                    Err(Error::Repl("raft mode unavailable".into()))
+                }
+            }
+        }
+    }
+
+    /// Land one builder flush invisibly, splitting into `TX_CHUNK`
+    /// payloads within `TX_CHUNK_MAX_PAYLOAD`. Returns rows landed.
+    pub(crate) fn land(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        partitions: Vec<(Date, Vec<ColumnData>)>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64> {
+        let total: usize = partitions
+            .iter()
+            .map(|(_, cols)| cols.first().map_or(0, ColumnData::len))
+            .sum();
+        if total == 0 {
+            return Ok(0);
+        }
+        // Early validation exactly as `append_partitioned` does
+        // today (authoritative re-checks run at commit apply).
+        for (date, _) in &partitions {
+            if handle.is_closed(*date) {
+                return Err(Error::PartitionClosed(*date));
+            }
+        }
+        for (_, columns) in &partitions {
+            for col in columns {
+                if let ColumnData::SymbolStr(values) = col {
+                    if let Some(bad) = values
+                        .iter()
+                        .flatten()
+                        .find(|s| s.contains('\n') || s.contains('\r'))
+                    {
+                        return Err(Error::InvalidSymbol(bad.clone()));
+                    }
+                }
+            }
+        }
+        self.ensure_begun(engine, handle, cancel)?;
+        let mut queue: std::collections::VecDeque<CopyLandWork> = partitions
+            .into_iter()
+            .filter_map(|(date, columns)| {
+                let rows = columns.first().map_or(0, ColumnData::len);
+                (rows > 0).then_some(CopyLandWork {
+                    date,
+                    columns,
+                    offset: 0,
+                    rows,
+                })
+            })
+            .collect();
+        let mut landed_this: u64 = 0;
+        while !queue.is_empty() {
+            // Greedy pack: exact encoded sizes (20 B chunk header;
+            // per partition 23 B + 8 B column-block header + 1 B
+            // per column tag + value bytes).
+            let mut slices: Vec<(Date, Vec<ColumnData>)> = Vec::new();
+            let mut est: usize = 20;
+            while let Some(mut item) = queue.pop_front() {
+                let remaining = item.rows - item.offset;
+                if remaining == 0 {
+                    continue;
+                }
+                let overhead = 23 + 8 + item.columns.len();
+                if !slices.is_empty() && est.saturating_add(overhead) >= TX_CHUNK_MAX_PAYLOAD {
+                    queue.push_front(item);
+                    break;
+                }
+                let budget = TX_CHUNK_MAX_PAYLOAD
+                    .saturating_sub(est)
+                    .saturating_sub(overhead);
+                let mut take = 0usize;
+                let mut acc = 0usize;
+                while take < remaining {
+                    let c = copy_row_bytes(&item.columns, item.offset + take);
+                    if take > 0 && acc.saturating_add(c) > budget {
+                        break;
+                    }
+                    acc += c;
+                    take += 1;
+                }
+                // Fast path: a whole-item slice moves the columns
+                // instead of cloning every value (symbol strings
+                // included) — the common case for one builder flush.
+                let sliced = if item.offset == 0 && take == remaining {
+                    std::mem::take(&mut item.columns)
+                } else {
+                    slice_columns_range(&item.columns, item.offset, item.offset + take)
+                };
+                slices.push((item.date, sliced));
+                est += overhead + acc;
+                item.offset += take;
+                if item.offset < item.rows {
+                    queue.push_front(item);
+                    break;
+                }
+            }
+            if slices.is_empty() {
+                return Err(Error::Repl(
+                    "COPY land produced an empty chunk (internal)".into(),
+                ));
+            }
+            check_token(cancel)?;
+            landed_this += self.land_subchunk(engine, handle, slices, cancel)?;
+        }
+        Ok(landed_this)
+    }
+
+    fn land_subchunk(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        slices: Vec<(Date, Vec<ColumnData>)>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64> {
+        match self.mode {
+            CopyTxMode::Standalone => self.land_subchunk_standalone(engine, handle, slices, cancel),
+            CopyTxMode::Manual => self.land_subchunk_manual(engine, handle, slices, cancel),
+            CopyTxMode::Raft => self.land_subchunk_raft(engine, handle, slices, cancel),
+        }
+    }
+
+    fn slice_rows(slices: &[(Date, Vec<ColumnData>)]) -> Vec<(Date, u64)> {
+        slices
+            .iter()
+            .map(|(d, cols)| (*d, cols.first().map_or(0, ColumnData::len) as u64))
+            .collect()
+    }
+
+    fn apply_landed(&mut self, slice_rows: &[(Date, u64)]) {
+        let total: u64 = slice_rows.iter().map(|(_, n)| *n).sum();
+        for (date, n) in slice_rows {
+            if let Some(track) = self.tracks.get_mut(date) {
+                track.rows += n;
+            }
+        }
+        self.landed_rows += total;
+        self.chunk_seq += 1;
+    }
+
+    fn land_subchunk_standalone(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        slices: Vec<(Date, Vec<ColumnData>)>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64> {
+        let slice_rows = Self::slice_rows(&slices);
+        let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
+        for (date, columns) in slices {
+            if !self.tracks.contains_key(&date) {
+                let (placement, start_row) = if handle.is_in_memory() {
+                    (
+                        TxPlacement::InPlace,
+                        handle.physical_row_count_for_date(date)? as u64,
+                    )
+                } else {
+                    // Brief commit_lock: claim + start allocation are
+                    // atomic against standalone INSERTs and Segment
+                    // allocations, which serialise on the same lock.
+                    let _commit = handle.commit_guard();
+                    if handle.try_claim_append_token(date, self.txid) {
+                        (
+                            TxPlacement::InPlace,
+                            handle.physical_row_count_for_date(date)? as u64,
+                        )
+                    } else {
+                        (TxPlacement::Segment, 0)
+                    }
+                };
+                self.tracks.insert(
+                    date,
+                    CopyTxTrack {
+                        placement,
+                        start_row,
+                        rows: 0,
+                    },
+                );
+                // Journal Touch (with fsync) before the first chunk
+                // lands on a newly touched partition.
+                if let Some(journal) = &mut self.journal {
+                    journal.touch(date, placement, start_row)?;
+                }
+            }
+            let track = self.tracks.get(&date).expect("track just inserted");
+            parts.push(TxPartitionChunk {
+                date,
+                placement: track.placement,
+                start_row: track.start_row + track.rows,
+                columns,
+            });
+        }
+        check_token(cancel)?;
+        engine.tx_land_local_chunk(self.txid, self.chunk_seq, &parts)?;
+        self.apply_landed(&slice_rows);
+        Ok(slice_rows.iter().map(|(_, n)| *n).sum())
+    }
+
+    fn land_subchunk_manual(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        slices: Vec<(Date, Vec<ColumnData>)>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64> {
+        let slice_rows = Self::slice_rows(&slices);
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        check_token(cancel)?;
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
+        for (date, columns) in slices {
+            if !self.tracks.contains_key(&date) {
+                // Claim + start under the repl write lock held here:
+                // manual INSERT reservation takes the same lock, so
+                // claim and reservation cannot interleave.
+                let (placement, start_row) = if handle.try_claim_append_token(date, self.txid) {
+                    (
+                        TxPlacement::InPlace,
+                        handle.physical_row_count_for_date(date)? as u64,
+                    )
+                } else {
+                    (TxPlacement::Segment, 0)
+                };
+                self.tracks.insert(
+                    date,
+                    CopyTxTrack {
+                        placement,
+                        start_row,
+                        rows: 0,
+                    },
+                );
+            }
+            let track = self.tracks.get(&date).expect("track just inserted");
+            parts.push(TxPartitionChunk {
+                date,
+                placement: track.placement,
+                start_row: track.start_row + track.rows,
+                columns,
+            });
+        }
+        let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxChunk {
+            txid: self.txid,
+            chunk_seq: self.chunk_seq,
+            partitions: parts,
+        }])?;
+        engine.wait_ack_mode(rec.seq)?;
+        self.apply_landed(&slice_rows);
+        Ok(slice_rows.iter().map(|(_, n)| *n).sum())
+    }
+
+    fn land_subchunk_raft(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        slices: Vec<(Date, Vec<ColumnData>)>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64> {
+        #[cfg(feature = "server")]
+        {
+            let slice_rows = Self::slice_rows(&slices);
+            let state = engine
+                .replication()
+                .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+            let rt = engine
+                .raft_runtime()
+                .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+            rt.ensure_leader_for_write()?;
+            let mut reserved_keys: Vec<(String, Date)> = Vec::new();
+            let rx = {
+                let _submit = rt.lock_pipeline_submit();
+                check_token(cancel)?;
+                rt.ensure_leader_for_write()?;
+                // Claim + reserve + submit are atomic under the
+                // submit lock: Raft INSERT reservation takes the
+                // same lock, so no INSERT can reserve into a range
+                // this claim just allocated (and token-waiting
+                // INSERTs re-check under the lock before reserving).
+                let mut reserve_spec: Vec<(String, Date, u64)> = Vec::new();
+                let mut reserve_dates: Vec<Date> = Vec::new();
+                for (date, _) in &slices {
+                    if self.tracks.contains_key(date) {
+                        continue;
+                    }
+                    if handle.is_in_memory() {
+                        let start = handle.physical_row_count_for_date(*date)? as u64;
+                        self.tracks.insert(
+                            *date,
+                            CopyTxTrack {
+                                placement: TxPlacement::InPlace,
+                                start_row: start,
+                                rows: 0,
+                            },
+                        );
+                    } else {
+                        match handle.append_token_holder(*date) {
+                            None => {
+                                handle.try_claim_append_token(*date, self.txid);
+                                self.tracks.insert(
+                                    *date,
+                                    CopyTxTrack {
+                                        placement: TxPlacement::InPlace,
+                                        start_row: 0,
+                                        rows: 0,
+                                    },
+                                );
+                                reserve_spec.push((self.table.clone(), *date, 0));
+                                reserve_dates.push(*date);
+                            }
+                            Some(h) if h == self.txid => {
+                                handle.try_claim_append_token(*date, self.txid);
+                                self.tracks.insert(
+                                    *date,
+                                    CopyTxTrack {
+                                        placement: TxPlacement::InPlace,
+                                        start_row: 0,
+                                        rows: 0,
+                                    },
+                                );
+                                reserve_spec.push((self.table.clone(), *date, 0));
+                                reserve_dates.push(*date);
+                            }
+                            _ => {
+                                self.tracks.insert(
+                                    *date,
+                                    CopyTxTrack {
+                                        placement: TxPlacement::Segment,
+                                        start_row: 0,
+                                        rows: 0,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if !reserve_spec.is_empty() {
+                    let starts = rt.pipeline_reserve(&state, &reserve_spec, &|_t, d| {
+                        handle.physical_row_count_for_date(d).map(|n| n as u64)
+                    })?;
+                    reserved_keys = reserve_spec
+                        .iter()
+                        .map(|(t, d, _)| (t.clone(), *d))
+                        .collect();
+                    for (date, reserved) in reserve_dates.iter().zip(starts) {
+                        // Reserve counter may run ahead of physical
+                        // (a pipelined INSERT reserved but not yet
+                        // applied); the start must clear both.
+                        let physical = handle.physical_row_count_for_date(*date)? as u64;
+                        if let Some(track) = self.tracks.get_mut(date) {
+                            track.start_row = reserved.max(physical);
+                        }
+                    }
+                }
+                let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
+                for (date, columns) in slices {
+                    let track = self.tracks.get(&date).expect("track just inserted");
+                    parts.push(TxPartitionChunk {
+                        date,
+                        placement: track.placement,
+                        start_row: track.start_row + track.rows,
+                        columns,
+                    });
+                }
+                match rt.pipeline_submit(vec![RecordKind::TxChunk {
+                    txid: self.txid,
+                    chunk_seq: self.chunk_seq,
+                    partitions: parts,
+                }]) {
+                    Ok(rx) => rx,
+                    Err(e) => {
+                        if !reserved_keys.is_empty() {
+                            rt.pipeline_complete(&reserved_keys, false);
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+            let log_idx = match rt.await_pipeline_reply(rx) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    if !reserved_keys.is_empty() {
+                        rt.pipeline_complete(&reserved_keys, false);
+                    }
+                    return Err(e);
+                }
+            };
+            if !state.wait_for_seq(log_idx + 1, std::time::Duration::from_secs(65)) {
+                if !reserved_keys.is_empty() {
+                    rt.pipeline_complete(&reserved_keys, false);
+                }
+                return Err(Error::OutcomeUnknown(format!(
+                    "raft entry {log_idx} committed but not yet applied on this leader; \
+                     COPY outcome unknown — re-read the row count before retrying"
+                )));
+            }
+            if !reserved_keys.is_empty() {
+                rt.pipeline_complete(&reserved_keys, true);
+            }
+            self.apply_landed(&slice_rows);
+            Ok(slice_rows.iter().map(|(_, n)| *n).sum())
+        }
+        #[cfg(not(feature = "server"))]
+        {
+            let _ = (engine, handle, slices, cancel);
+            Err(Error::Repl("raft mode unavailable".into()))
+        }
+    }
+
+    fn commit_parts(&self) -> Vec<TxPartitionCommit> {
+        self.tracks
+            .iter()
+            .map(|(date, track)| TxPartitionCommit {
+                date: *date,
+                placement: track.placement,
+                start_row: track.start_row,
+                row_count: track.rows,
+            })
+            .collect()
+    }
+
+    /// Replicated Segment commits merge into the live files at
+    /// apply time, truncating to the allocated start — merging
+    /// while another transaction's in-place tail is open on the
+    /// same partition would cut that tail. Wait (holding no locks)
+    /// until every Segment-touched partition's token is free.
+    fn wait_segment_tokens_free(
+        &self,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        for (date, track) in &self.tracks {
+            if track.placement != TxPlacement::Segment {
+                continue;
+            }
+            loop {
+                check_token(cancel)?;
+                match handle.append_token_holder(*date) {
+                    None => break,
+                    Some(h) if h == self.txid => break,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn map_outcome(outcome: Option<TxOutcome>) -> Result<()> {
+        match outcome {
+            Some(TxOutcome::Committed) => Ok(()),
+            Some(TxOutcome::SchemaChanged(msg)) => Err(Error::SchemaChanged(msg)),
+            Some(TxOutcome::PartitionClosed(date)) => Err(Error::PartitionClosed(date)),
+            Some(TxOutcome::Failed(msg)) => {
+                Err(Error::Repl(format!("COPY transaction discarded: {msg}")))
+            }
+            Some(TxOutcome::Aborted) => Err(Error::Repl("COPY transaction aborted".into())),
+            None => Err(Error::OutcomeUnknown(
+                "COPY commit applied but no outcome was recorded; outcome unknown \
+                 — re-read the row count before retrying"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Publish the whole transaction at its single commit marker.
+    /// On success `landed_rows` becomes the client's committed
+    /// count. Post-marker failures set `resolved` (recovery owns
+    /// roll-forward; aborting would contradict the durable marker).
+    pub(crate) fn commit(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        if self.resolved {
+            return Ok(());
+        }
+        if self.tracks.is_empty() && !self.begun {
+            self.resolved = true;
+            return Ok(());
+        }
+        match self.mode {
+            CopyTxMode::Standalone => self.commit_standalone(engine, handle, cancel),
+            CopyTxMode::Manual => self.commit_manual(engine, handle, cancel),
+            CopyTxMode::Raft => self.commit_raft(engine, handle, cancel),
+        }
+    }
+
+    fn commit_standalone(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        check_token(cancel)?;
+        handle.flush_disk()?;
+        // Segment starts allocate (and persist their meta) BEFORE
+        // the journal COMMIT record; allocation takes the partition
+        // token under commit_lock, held until after publish.
+        let mut parts: Vec<TxPartitionCommit> = Vec::with_capacity(self.tracks.len());
+        let segment_dates: Vec<Date> = self
+            .tracks
+            .iter()
+            .filter(|(_, t)| t.placement == TxPlacement::Segment)
+            .map(|(d, _)| *d)
+            .collect();
+        for date in &segment_dates {
+            let allocated = loop {
+                check_token(cancel)?;
+                match engine.tx_allocate_segment_start(handle, self.txid, *date)? {
+                    Ok(start) => break start,
+                    Err(_holder) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            };
+            let track = self.tracks.get(date).expect("segment track");
+            parts.push(TxPartitionCommit {
+                date: *date,
+                placement: TxPlacement::Segment,
+                start_row: allocated,
+                row_count: track.rows,
+            });
+        }
+        for (date, track) in &self.tracks {
+            if track.placement == TxPlacement::Segment {
+                continue;
+            }
+            parts.push(TxPartitionCommit {
+                date: *date,
+                placement: track.placement,
+                start_row: track.start_row,
+                row_count: track.rows,
+            });
+        }
+        parts.sort_by_key(|p| p.date);
+        let journaled = self.journal.is_some();
+        if let Some(journal) = &mut self.journal {
+            journal.commit(&self.table, CURRENT_SCHEMA_VERSION, &parts)?;
+        }
+        let targets =
+            match engine.tx_commit_local(self.txid, &self.table, CURRENT_SCHEMA_VERSION, &parts) {
+                Ok(t) => t,
+                Err(e) => {
+                    if journaled {
+                        // The COMMIT marker is durable; recovery will
+                        // roll forward (or surface the same damage).
+                        // Tokens stay held: releasing them would let an
+                        // INSERT append into a half-merged range.
+                        self.resolved = true;
+                    }
+                    return Err(e);
+                }
+            };
+        let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
+        if !batch.is_empty() {
+            handle.publish_visible_batch(&batch);
+        }
+        let _ = engine.take_tx_outcome(self.txid);
+        self.release_tokens(handle);
+        if let Some(journal) = self.journal.take() {
+            let _ = journal.discard();
+        }
+        self.resolved = true;
+        Ok(())
+    }
+
+    fn commit_manual(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        self.wait_segment_tokens_free(handle, cancel)?;
+        check_token(cancel)?;
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        check_token(cancel)?;
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
+            txid: self.txid,
+            table: self.table.clone(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            partitions: self.commit_parts(),
+        }])?;
+        // The record is logged and applied locally; an ack-mode
+        // timeout leaves the COPY committed locally (outcome
+        // unknown to the client, exactly like a statement ack
+        // timeout today) — tokens release with the resolution.
+        let ack = engine.wait_ack_mode(rec.seq);
+        let outcome = engine.take_tx_outcome(self.txid);
+        self.release_tokens(handle);
+        self.resolved = true;
+        ack?;
+        Self::map_outcome(outcome)
+    }
+
+    fn commit_raft(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        #[cfg(feature = "server")]
+        {
+            self.wait_segment_tokens_free(handle, cancel)?;
+            check_token(cancel)?;
+            let state = engine
+                .replication()
+                .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+            let rt = engine
+                .raft_runtime()
+                .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+            raft_propose_one(
+                &rt,
+                &state,
+                vec![RecordKind::TxCommit {
+                    txid: self.txid,
+                    table: self.table.clone(),
+                    schema_version: CURRENT_SCHEMA_VERSION,
+                    partitions: self.commit_parts(),
+                }],
+            )?;
+            let outcome = engine.take_tx_outcome(self.txid);
+            self.release_tokens(handle);
+            self.resolved = true;
+            Self::map_outcome(outcome)
+        }
+        #[cfg(not(feature = "server"))]
+        {
+            let _ = (engine, handle, cancel);
+            Err(Error::Repl("raft mode unavailable".into()))
+        }
+    }
+
+    /// Best-effort synchronous abort: discard landed bytes (locally
+    /// in standalone mode, via a `TX_ABORT` record in replicated
+    /// modes), delete the standalone journal, release tokens.
+    /// Idempotent and safe for never-begun transactions.
+    pub(crate) fn abort(&mut self, engine: &crate::Engine, handle: &TableHandle) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        if self.begun {
+            match self.mode {
+                CopyTxMode::Standalone => {
+                    let _ = engine.tx_abort_local(self.txid);
+                }
+                CopyTxMode::Manual => {
+                    let _ = engine.log_and_apply(RecordKind::TxAbort { txid: self.txid });
+                }
+                CopyTxMode::Raft => {
+                    #[cfg(feature = "server")]
+                    if let (Some(rt), Some(state)) = (engine.raft_runtime(), engine.replication()) {
+                        let _ = raft_propose_one(
+                            &rt,
+                            &state,
+                            vec![RecordKind::TxAbort { txid: self.txid }],
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(journal) = self.journal.take() {
+            let _ = journal.discard();
+        }
+        self.release_tokens(handle);
+    }
+
+    /// `CopyInState::drop` cleanup: standalone aborts are local and
+    /// fast (truncate + journal delete inline); replicated aborts
+    /// propose `TX_ABORT` from a detached thread so the dropper
+    /// (possibly an async task) never blocks on the log. Tokens
+    /// release immediately either way. A crash before the detached
+    /// abort lands is covered by recovery/orphan-abort.
+    pub(crate) fn abort_on_drop(&mut self, engine: &Arc<crate::Engine>, handle: &TableHandle) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        self.release_tokens(handle);
+        match self.mode {
+            CopyTxMode::Standalone => {
+                if self.begun {
+                    let _ = engine.tx_abort_local(self.txid);
+                }
+                if let Some(journal) = self.journal.take() {
+                    let _ = journal.discard();
+                }
+            }
+            CopyTxMode::Manual | CopyTxMode::Raft => {
+                if self.begun {
+                    let engine = Arc::clone(engine);
+                    let txid = self.txid;
+                    let mode = self.mode;
+                    let _ = std::thread::spawn(move || match mode {
+                        CopyTxMode::Manual => {
+                            let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+                        }
+                        #[cfg(feature = "server")]
+                        CopyTxMode::Raft => {
+                            if let (Some(rt), Some(state)) =
+                                (engine.raft_runtime(), engine.replication())
+                            {
+                                let _ = raft_propose_one(
+                                    &rt,
+                                    &state,
+                                    vec![RecordKind::TxAbort { txid }],
+                                );
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn execute_insert<'a>(

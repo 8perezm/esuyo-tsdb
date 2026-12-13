@@ -1130,6 +1130,203 @@ fn tx_replica_restart_keeps_open_tx() {
     assert_eq!(state.durable_applied_seq(), 5);
 }
 
+/// Gap 1 (A3): a snapshot created while a COPY transaction is open
+/// must report the blocked-clamped seq in its manifest, expose none
+/// of the uncommitted rows on install, and let WAL replay after
+/// install redo the chunks and publish at TX_COMMIT — no LogGap on
+/// the next chunk.
+#[test]
+fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
+    let _g = tx_lock();
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "snap-leader");
+    seed(&leader); // seq1 create + seq2 insert; 3 rows (2 on d11, 1 on d12)
+    let base_seq = lstate.applied_seq();
+    assert_eq!(base_seq, 2);
+    let cols = |rows: &[(i64, &str, f64, bool, i64)]| tx_cols5(rows);
+    let begin = leader
+        .log_and_apply(RecordKind::TxBegin {
+            txid: 900,
+            table: "trades".to_string(),
+            schema_version: 1,
+            purpose: TxPurpose::Copy,
+        })
+        .expect("begin");
+    let chunk0 = leader
+        .log_and_apply(RecordKind::TxChunk {
+            txid: 900,
+            chunk_seq: 0,
+            partitions: vec![TxPartitionChunk {
+                date: d11(),
+                placement: TxPlacement::InPlace,
+                start_row: 2,
+                columns: cols(&[
+                    (ts(9), "NVDA", 9.0, true, 9),
+                    (ts(10), "NVDA", 10.0, true, 10),
+                ]),
+            }],
+        })
+        .expect("chunk0");
+    assert_eq!(count(&leader, "trades"), 3, "open TX tail invisible");
+    assert_eq!(lstate.blocked_before_seq(), begin.seq);
+
+    // Snapshot mid-COPY: manifest seq must clamp below the BEGIN.
+    let snap_dir = ldir.path().join("snap");
+    let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
+    assert_eq!(
+        manifest.seq, base_seq,
+        "snapshot seq must be the durable (blocked-clamped) seq, not applied_seq"
+    );
+
+    // Leader keeps streaming after the snapshot.
+    let chunk1 = leader
+        .log_and_apply(RecordKind::TxChunk {
+            txid: 900,
+            chunk_seq: 1,
+            partitions: vec![TxPartitionChunk {
+                date: d11(),
+                placement: TxPlacement::InPlace,
+                start_row: 4,
+                columns: cols(&[(ts(11), "NVDA", 11.0, true, 11)]),
+            }],
+        })
+        .expect("chunk1");
+    let commit = leader
+        .log_and_apply(RecordKind::TxCommit {
+            txid: 900,
+            table: "trades".to_string(),
+            schema_version: 1,
+            partitions: vec![TxPartitionCommit {
+                date: d11(),
+                placement: TxPlacement::InPlace,
+                start_row: 2,
+                row_count: 3,
+            }],
+        })
+        .expect("commit");
+    assert_eq!(count(&leader, "trades"), 6);
+
+    // Install on a fresh replica: uncommitted rows stay invisible...
+    let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "snap-replica");
+    install_snapshot(&replica, &rstate, &snap_dir, &manifest, false).expect("install snapshot");
+    assert_eq!(
+        count(&replica, "trades"),
+        3,
+        "install must not expose the open tail"
+    );
+    // ...and replay from manifest.seq + 1 redoes every chunk without
+    // a gap, publishing all rows at the commit.
+    for rec in [begin, chunk0, chunk1, commit] {
+        replica.apply_log_record(&rec).expect("replay chunk/commit");
+    }
+    assert_eq!(
+        count(&replica, "trades"),
+        6,
+        "replayed TX publishes atomically"
+    );
+}
+
+/// Gap 3 (A3): a read-only open (root locked by the writer) serves
+/// only published rows even though an unresolved COPY tail is
+/// physically present — the persisted visibility bound caps seeding.
+#[test]
+fn tx_readonly_open_hides_unresolved_tail() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let (engine, _state) = repl_engine(&root, Role::Leader, "ro-leader");
+        seed(&engine);
+        engine
+            .log_and_apply(RecordKind::TxBegin {
+                txid: 901,
+                table: "trades".to_string(),
+                schema_version: 1,
+                purpose: TxPurpose::Copy,
+            })
+            .expect("begin");
+        engine
+            .log_and_apply(RecordKind::TxChunk {
+                txid: 901,
+                chunk_seq: 0,
+                partitions: vec![TxPartitionChunk {
+                    date: d11(),
+                    placement: TxPlacement::InPlace,
+                    start_row: 2,
+                    columns: tx_cols5(&[
+                        (ts(9), "NVDA", 9.0, true, 9),
+                        (ts(10), "NVDA", 10.0, true, 10),
+                    ]),
+                }],
+            })
+            .expect("chunk");
+        assert_eq!(count(&engine, "trades"), 3, "tail invisible pre-restart");
+        // Bound file written at first in-place touch (mechanism under test).
+        let bound_dir = root.join(".txbound");
+        let bound_count = std::fs::read_dir(&bound_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(bound_count, 1, "one visibility bound for the open tail");
+    }
+    // Writer process gone; hold the OS writer lock so the next open
+    // is read-only (the atomic_insert_visibility pattern).
+    let lock_file = std::fs::File::create(root.join(".lock")).expect("create .lock");
+    lock_file.try_lock().expect("test holds the writer lock");
+    let ro = Engine::open(&root).expect("read-only open");
+    assert!(ro.is_read_only(), "locked root must open read-only");
+    assert_eq!(
+        count(&ro, "trades"),
+        3,
+        "read-only open must cap at the bound, hiding the unresolved tail"
+    );
+    drop(ro);
+    drop(lock_file);
+}
+
+/// Gap 2 (manual mode, A3): promotion aborts transactions inherited
+/// from the old leader, logging TX_ABORT, unpinning the durable
+/// watermark and discarding the tail.
+#[test]
+fn tx_promote_aborts_inherited_open_tx() {
+    let _g = tx_lock();
+    let (_dir, engine, state, _root) = tx_engine("tx-promote");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    engine.apply_log_record(&tx_begin(3, 902)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            902,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                2,
+                &[(ts(9), "NVDA", 9.0)],
+            )],
+        ))
+        .expect("chunk");
+    assert!(
+        state.blocked_before_seq() > 0,
+        "watermark pinned while open"
+    );
+    assert_eq!(count(&engine, "trades"), 2);
+
+    engine.promote().expect("promote");
+    assert_eq!(
+        state.blocked_before_seq(),
+        0,
+        "promote unpins the watermark"
+    );
+    assert_eq!(
+        state.durable_applied_seq(),
+        state.applied_seq(),
+        "durable watermark catches up after abort"
+    );
+    assert_eq!(count(&engine, "trades"), 2, "inherited tail discarded");
+}
+
 #[test]
 fn tx_mem_table_commit_and_abort() {
     let _g = tx_lock();

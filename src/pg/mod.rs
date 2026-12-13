@@ -140,8 +140,8 @@ pub struct PgConfig {
     /// Replication state advertised via `ParameterStatus`/`SHOW`
     /// (`esuyo_*`); falls back to the engine's state when `None`.
     pub replication: Option<Arc<crate::repl::ReplState>>,
-    /// COPY FROM appends (and reports) in chunks of this many rows;
-    /// earlier chunks stay committed if a later chunk fails.
+    /// COPY FROM lands invisibly in chunks of this many rows and
+    /// publishes atomically at CopyDone; any failure discards all.
     pub copy_chunk_rows: usize,
 }
 
@@ -2617,14 +2617,18 @@ fn start_copy_in(
     let builder = crate::sql::exec::PartitionedColumns::new(schema, &target_indexes, designated);
     let ncols = target_defs.len();
     let format_code = spec.format.wire_code();
-    let state = CopyInState::new(
+    let state = match CopyInState::new(
+        inner.engine.clone(),
         spec,
         handle,
         target_defs,
         builder,
         inner.config.copy_chunk_rows,
         cancel_token,
-    );
+    ) {
+        Ok(s) => s,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
     {
         let mut guard = lock_session(session);
         guard.copy_in = Some(state);
@@ -2772,7 +2776,7 @@ impl CopyHandler for EsuyoCopyHandler {
             (state, committed)
         })
         .await;
-        let (state, committed) = match joined {
+        let (mut state, committed) = match joined {
             Ok(v) => v,
             Err(_) => {
                 return Err(PgWireError::UserError(Box::new(err_info(
@@ -2789,7 +2793,7 @@ impl CopyHandler for EsuyoCopyHandler {
         // the following Sync to `on_sync` for extended protocol —
         // ending again there is a no-op).
         cancel_cycle_end(client);
-        let error = state.error;
+        let error = state.error.take();
         let copy_duration = lock_session(&session)
             .copy_started_at
             .take()
@@ -2842,7 +2846,14 @@ impl CopyHandler for EsuyoCopyHandler {
             .take()
             .map(|t| t.elapsed())
             .unwrap_or_default();
-        lock_session(&session).copy_in = None;
+        // Abort the COPY transaction off-thread (a replicated abort
+        // proposes TX_ABORT; dropping the state alone would also
+        // abort via `CopyInState::drop`, but do it explicitly here
+        // so the abort is ordered before the error reply).
+        let state = lock_session(&session).copy_in.take();
+        if let Some(mut state) = state {
+            let _ = tokio::task::spawn_blocking(move || state.abort_tx()).await;
+        }
         if let Some(s) = lock_session(&session).copy_shared.take() {
             s.clear();
         }

@@ -2912,3 +2912,107 @@ async fn insert_statement_never_partially_visible_on_raft_follower() {
     }
     cluster.stop_all().await;
 }
+
+/// Gap 2 (A3): a COPY transaction left open by a dead/divorced
+/// leader (client never sends CopyDone) must be aborted by the next
+/// leader — otherwise the durable watermark stays pinned below its
+/// BEGIN forever and the log can never purge past it. The old
+/// leader is partitioned first so its own frontend abort (on pg
+/// shutdown) cannot commit and mask the watcher path.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_copy_orphan_aborted_by_new_leader() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+
+    // pgwire on the leader with a tiny COPY chunk so two rows are
+    // enough to land (and replicate) an open transaction.
+    let pg_addr = {
+        let node = &mut cluster.nodes[leader];
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            user: "esuyo".to_string(),
+            password: None,
+            auth: AuthMode::Trust,
+            max_connections: 50,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: Some(node.st()),
+            copy_chunk_rows: 2,
+        };
+        let server = pg_start(node.eng(), cfg).await.expect("pg start");
+        let addr = server.local_addr();
+        cluster.nodes[leader].pg_addr = Some(addr);
+        cluster.nodes[leader].pg = Some(server);
+        addr
+    };
+    let client = gw_connect(pg_addr.port())
+        .await
+        .expect("connect to leader pg");
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:00:00\t1\n2026-12-11 10:00:01\t2\n",
+        ))
+        .await
+        .expect("send copy rows");
+
+    // The open transaction pins the watermark on the leader and,
+    // once replicated, on at least one follower.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let leader_blocked = cluster.nodes[leader].st().blocked_before_seq() > 0;
+        let follower_blocked = cluster
+            .nodes
+            .iter()
+            .enumerate()
+            .any(|(i, n)| i != leader && n.st().blocked_before_seq() > 0);
+        if leader_blocked && follower_blocked {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "open COPY never replicated: leader_blocked={leader_blocked} follower_blocked={follower_blocked}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Divorce the old leader (its frontend abort cannot reach a
+    // quorum), then kill it with the COPY still open.
+    cluster.partition(leader);
+    cluster.kill(leader).await;
+
+    // The new leader's watcher must abort the orphan transaction.
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(30))
+        .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if cluster.nodes[new_leader].st().blocked_before_seq() == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "orphan COPY tx never aborted by new leader: {}",
+            cluster.nodes[new_leader].diag()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let new_eng = cluster.nodes[new_leader].eng();
+    assert_eq!(count(&new_eng), 0, "orphaned COPY rows must not appear");
+    insert_batch(&new_eng, 0, 5).expect("insert after orphan abort");
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_count(node, 5, Duration::from_secs(25)).await;
+        }
+    }
+    drop(client);
+    cluster.stop_all().await;
+}
