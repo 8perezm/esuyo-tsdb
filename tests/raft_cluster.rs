@@ -43,19 +43,25 @@ const SECRET: &[u8] = b"raft-cluster-test-secret";
 /// A listener address below the usual ephemeral range, distinct per
 /// call. Nodes are restarted on the same port, and a port the OS also
 /// hands to outgoing connections (which is what binding port 0 returns)
-/// can be taken while the node is down.
+/// can be taken while the node is down. Each test process gets its own
+/// loopback address: every cluster here uses the same secret and node
+/// ids, so a port shared with a concurrent run would join the two.
 fn free_addr() -> String {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    // 10_000 + 19_900 + 1_999 stays below Linux's 32_768.
-    let base = 10_000 + (std::process::id() % 200) * 100;
-    for _ in 0..2_000 {
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let host = if cfg!(target_os = "linux") {
+        format!("127.{a}.{b}.{c}")
+    } else {
+        "127.0.0.1".to_string()
+    };
+    for _ in 0..20_000 {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let port = (base + n % 2_000) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return format!("127.0.0.1:{port}");
+        let port = (10_000 + n % 20_000) as u16;
+        if std::net::TcpListener::bind((host.as_str(), port)).is_ok() {
+            return format!("{host}:{port}");
         }
     }
-    panic!("no free test port from {base}");
+    panic!("no free test port on {host}");
 }
 
 fn make_engine(root: &Path, id: u64) -> (Arc<Engine>, Arc<ReplState>) {
@@ -3350,9 +3356,27 @@ async fn raft_live_copy_survives_leader_reelection() {
         .await
         .expect("send copy rows");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    // The transaction's begin record and its data chunk are written
+    // separately. Cutting the leader off before the chunk commits would
+    // rightly fail the COPY, so wait until every node has both.
     loop {
-        if cluster.nodes[leader].st().blocked_before_seq() > 0 {
-            break;
+        let st = cluster.nodes[leader].st();
+        let begin = st.blocked_before_seq();
+        if begin > 0 && st.applied_seq() > begin {
+            let rt = cluster.nodes[leader]
+                .runtime
+                .as_ref()
+                .expect("node runtime");
+            let rx = rt.raft_handle().metrics();
+            let metrics = rx.borrow().clone();
+            if metrics.replication.as_ref().is_some_and(|peers| {
+                peers.len() == cluster.nodes.len()
+                    && peers
+                        .values()
+                        .all(|log| log.as_ref().map(|l| l.index) == metrics.last_log_index)
+            }) {
+                break;
+            }
         }
         assert!(
             std::time::Instant::now() < deadline,
