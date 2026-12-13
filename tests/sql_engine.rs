@@ -2388,15 +2388,11 @@ fn numeric_insert_returning() {
     });
 }
 
-/// ALTER TABLE planning with the narrow types (execution lands in
-/// task B5, so valid ALTERs report `Unsupported` after planning —
-/// see `alter_execute_unsupported_until_b5`): an out-of-range
-/// ADD COLUMN default is rejected at plan time with `22003`, a
-/// LONG -> SMALLINT retype requires USING (not in the implicit
-/// matrix), and in-range narrow ALTERs plan cleanly. Nothing is
-/// applied by any of these statements yet.
+/// ALTER TABLE with the narrow types: out-of-range defaults and
+/// values are `22003` and change nothing, a LONG -> SMALLINT retype
+/// requires USING, and in-range ADD COLUMN / retypes rewrite the data.
 #[test]
-fn numeric_alter_add_column_and_retype_planning() {
+fn numeric_alter_add_column_and_retype() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
         ok(
@@ -2404,24 +2400,6 @@ fn numeric_alter_add_column_and_retype_planning() {
             "INSERT INTO t VALUES \
              ('2026-12-11 10:00:00', 5), ('2026-12-11 10:01:00', 40000)",
         );
-        let unsupported_b5 = |sql: &str| match engine.execute(sql) {
-            Err(Error::Unsupported(msg)) => {
-                assert!(msg.contains("B5"), "{sql}: {msg}");
-            }
-            other => panic!("expected Unsupported(B5) for {sql:?}, got {other:?}"),
-        };
-        // Valid narrow ALTERs plan fine (execution is B5).
-        unsupported_b5("ALTER TABLE t ADD COLUMN s SMALLINT DEFAULT 7");
-        unsupported_b5("ALTER TABLE t ADD COLUMN i INTEGER DEFAULT 2147483647");
-        unsupported_b5(
-            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT \
-             USING CAST(n AS smallint)",
-        );
-        unsupported_b5(
-            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE REAL \
-             USING CAST(n AS real)",
-        );
-        // Out-of-range defaults are rejected at plan time (22003).
         assert_numeric_overflow(
             engine,
             "ALTER TABLE t ADD COLUMN bad SMALLINT DEFAULT 40000",
@@ -2434,25 +2412,21 @@ fn numeric_alter_add_column_and_retype_planning() {
             engine,
             "ALTER TABLE t ADD COLUMN bad3 SMALLINT DEFAULT -32768",
         );
-        // LONG -> SMALLINT without USING is not an implicit retype.
         match engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT") {
             Err(Error::TypeError(msg)) => {
                 assert!(msg.contains("without USING"), "{msg}");
             }
             other => panic!("expected TypeError(without USING), got {other:?}"),
         }
-        // Nothing was applied: schema and data are untouched.
+        // 40000 does not fit: the retype fails as a whole.
+        assert_numeric_overflow(
+            engine,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT \
+             USING CAST(n AS smallint)",
+        );
         assert_eq!(
             value_rows(engine, "SELECT n FROM t ORDER BY ts"),
             vec![vec![Value::Long(5)], vec![Value::Long(40000)]]
-        );
-        assert_eq!(
-            text_rows(
-                engine,
-                "SELECT data_type FROM information_schema.columns \
-                 WHERE table_name = 't' AND column_name = 'n'",
-            ),
-            vec![vec![some("bigint")]]
         );
         assert_eq!(
             value_rows(
@@ -2460,7 +2434,40 @@ fn numeric_alter_add_column_and_retype_planning() {
                 "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 't'",
             ),
             vec![vec![Value::Long(2)]],
-            "no column was added by the unexecuted ALTERs"
+            "a failed ALTER added a column"
+        );
+
+        ok(engine, "ALTER TABLE t ADD COLUMN s SMALLINT DEFAULT 7");
+        ok(
+            engine,
+            "ALTER TABLE t ADD COLUMN i INTEGER DEFAULT 2147483647",
+        );
+        ok(
+            engine,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE REAL USING CAST(n AS real)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT n, s, i FROM t ORDER BY ts"),
+            vec![
+                vec![
+                    Value::Float(5.0),
+                    Value::Long(7),
+                    Value::Long(2_147_483_647)
+                ],
+                vec![
+                    Value::Float(40000.0),
+                    Value::Long(7),
+                    Value::Long(2_147_483_647)
+                ],
+            ]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT data_type FROM information_schema.columns \
+                 WHERE table_name = 't' AND column_name = 'n'",
+            ),
+            vec![vec![some("real")]]
         );
     });
 }
