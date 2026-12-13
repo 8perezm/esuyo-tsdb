@@ -17,16 +17,17 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::types::{
-    checked_int, checked_short, ColumnSlice, INT_NULL, LONG_NULL, SHORT_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    checked_int, checked_short, ColumnSlice, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL,
+    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 use super::catalog::SymSnapshot;
 use super::value::{
-    date_trunc_ns, extract_part_ns, float_to_i64_round, float_to_i64_trunc, parse_timestamp_ns,
-    SqlType, Value,
+    date_trunc_ns, decimal_to_i64_round, extract_part_ns, float_to_i64_round, float_to_i64_trunc,
+    parse_timestamp_ns, SqlType, Value,
 };
 
 /// Unary operators in the typed expression tree.
@@ -323,6 +324,7 @@ impl Expr {
                 Value::Float(_) => SqlType::Float,
                 Value::Text(_) => SqlType::Text,
                 Value::Timestamp(_) => SqlType::Timestamp,
+                Value::Numeric(_) => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
             },
             Expr::Column { ty, .. } => *ty,
             Expr::Unary { ty, .. } => *ty,
@@ -581,6 +583,13 @@ pub enum ScalarRef<'a> {
     Symbol(u32),
     /// Text.
     Text(&'a str),
+    /// 8-byte-tier numeric coefficient at `scale` (never the NULL
+    /// sentinel; extraction maps it to `Null`).
+    Numeric8(i64, i32),
+    /// 16-byte-tier numeric coefficient at `scale`.
+    Numeric16(i128, i32),
+    /// Borrowed exact decimal (expression intermediates).
+    Decimal(&'a Decimal),
 }
 
 impl<'a> ScalarRef<'a> {
@@ -609,6 +618,21 @@ impl<'a> ScalarRef<'a> {
                 None => Value::Null,
             },
             ScalarRef::Text(s) => Value::Text((*s).to_string()),
+            ScalarRef::Numeric8(c, scale) => {
+                if c == NUMERIC8_NULL {
+                    Value::Null
+                } else {
+                    Value::Numeric(Decimal::from_coeff8(c, scale))
+                }
+            }
+            ScalarRef::Numeric16(c, scale) => {
+                if c == NUMERIC16_NULL {
+                    Value::Null
+                } else {
+                    Value::Numeric(Decimal::from_coeff16(c, scale))
+                }
+            }
+            ScalarRef::Decimal(d) => Value::Numeric(d.clone()),
         }
     }
 }
@@ -628,6 +652,7 @@ pub fn value_scalar<'a>(v: &'a Value) -> ScalarRef<'a> {
         }
         Value::Text(s) => ScalarRef::Text(s),
         Value::Timestamp(ns) => ScalarRef::Timestamp(*ns),
+        Value::Numeric(d) => ScalarRef::Decimal(d),
     }
 }
 
@@ -635,8 +660,43 @@ fn scalar_as_f64(s: ScalarRef<'_>) -> Option<f64> {
     match s {
         ScalarRef::Long(v) => Some(v as f64),
         ScalarRef::Float(v) => Some(v),
+        ScalarRef::Numeric8(c, scale) => Some(Decimal::from_coeff8(c, scale).to_f64()),
+        ScalarRef::Numeric16(c, scale) => Some(Decimal::from_coeff16(c, scale).to_f64()),
+        ScalarRef::Decimal(d) => Some(d.to_f64()),
         _ => None,
     }
+}
+
+/// Exact decimal view of a numeric-family scalar (text parses like a
+/// PG unknown literal). `Ok(None)` for non-numeric scalars.
+pub(crate) fn scalar_to_decimal(s: ScalarRef<'_>) -> Result<Option<Decimal>> {
+    Ok(match s {
+        ScalarRef::Long(v) => Some(Decimal::from_i64(v)),
+        ScalarRef::Float(f) => Some(Decimal::from_f64(f)),
+        ScalarRef::Numeric8(c, scale) => {
+            (c != NUMERIC8_NULL).then(|| Decimal::from_coeff8(c, scale))
+        }
+        ScalarRef::Numeric16(c, scale) => {
+            (c != NUMERIC16_NULL).then(|| Decimal::from_coeff16(c, scale))
+        }
+        ScalarRef::Decimal(d) => Some(d.clone()),
+        ScalarRef::Text(t) => Some(Decimal::parse(t)?),
+        _ => None,
+    })
+}
+
+/// Decimal view of a numeric-family scalar, erroring otherwise.
+pub(crate) fn scalar_decimal_required(s: ScalarRef<'_>) -> Result<Decimal> {
+    scalar_to_decimal(s)?.ok_or_else(|| Error::TypeError("expected a numeric operand".into()))
+}
+
+/// Whether this scalar is in the exact-decimal family (fixed tiers
+/// or a borrowed `Decimal`), as opposed to int/float scalars.
+fn scalar_is_decimal_family(s: ScalarRef<'_>) -> bool {
+    matches!(
+        s,
+        ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_)
+    )
 }
 
 fn scalar_as_i64(s: ScalarRef<'_>) -> Option<i64> {
@@ -690,6 +750,7 @@ fn scalar_kind(s: ScalarRef<'_>) -> &'static str {
         ScalarRef::Timestamp(_) => "timestamp",
         ScalarRef::Symbol(_) => "symbol",
         ScalarRef::Text(_) => "text",
+        ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => "numeric",
     }
 }
 
@@ -741,8 +802,36 @@ pub fn compare_scalars(
     {
         return Ok(None);
     }
-    let numeric = |s: ScalarRef<'_>| matches!(s, ScalarRef::Long(_) | ScalarRef::Float(_));
+    let numeric = |s: ScalarRef<'_>| {
+        matches!(
+            s,
+            ScalarRef::Long(_)
+                | ScalarRef::Float(_)
+                | ScalarRef::Numeric8(..)
+                | ScalarRef::Numeric16(..)
+                | ScalarRef::Decimal(_)
+        )
+    };
     if numeric(a) && numeric(b) {
+        // Exact decimal path whenever either side is decimal-family
+        // (PG compares numeric exactly; never through f64).
+        if scalar_is_decimal_family(a) || scalar_is_decimal_family(b) {
+            // Same-scale fixed-tier fast path (§9.3): coefficient
+            // order is value order at a shared scale.
+            match (a, b) {
+                (ScalarRef::Numeric8(x, sa), ScalarRef::Numeric8(y, sb)) if sa == sb => {
+                    return Ok(Some(x.cmp(&y)));
+                }
+                (ScalarRef::Numeric16(x, sa), ScalarRef::Numeric16(y, sb)) if sa == sb => {
+                    return Ok(Some(x.cmp(&y)));
+                }
+                _ => {}
+            }
+            return Ok(Some(match (scalar_to_decimal(a)?, scalar_to_decimal(b)?) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                _ => Ordering::Equal,
+            }));
+        }
         return Ok(Some(match (a, b) {
             (ScalarRef::Long(x), ScalarRef::Long(y)) => x.cmp(&y),
             (ScalarRef::Long(x), ScalarRef::Float(y)) => {
@@ -831,6 +920,27 @@ pub fn compare_scalars(
             })?;
             Ok(Some(x.cmp(&y)))
         }
+        // Decimal-family vs text safety net (PG unknown-literal parse).
+        (x, ScalarRef::Text(t))
+            if matches!(
+                x,
+                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_)
+            ) =>
+        {
+            let dx = scalar_to_decimal(x)?.unwrap_or_else(|| Decimal::zero(0));
+            let dy = Decimal::parse(t)?;
+            Ok(Some(dx.cmp(&dy)))
+        }
+        (ScalarRef::Text(t), y)
+            if matches!(
+                y,
+                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_)
+            ) =>
+        {
+            let dx = Decimal::parse(t)?;
+            let dy = scalar_to_decimal(y)?.unwrap_or_else(|| Decimal::zero(0));
+            Ok(Some(dx.cmp(&dy)))
+        }
         _ => Err(Error::TypeError(format!(
             "cannot compare {} with {}",
             scalar_kind(a),
@@ -847,6 +957,7 @@ fn value_kind_rank(v: &Value) -> u8 {
         Value::Float(_) => 3,
         Value::Text(_) => 4,
         Value::Timestamp(_) => 5,
+        Value::Numeric(_) => 6,
     }
 }
 
@@ -912,6 +1023,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 })?;
                 Ok(Value::Long(i64::from(checked_short(n)?)))
             }
+            s if scalar_is_decimal_family(s) => Ok(Value::Long(i64::from(checked_short(
+                decimal_to_i64_round(&scalar_decimal_required(s)?)?,
+            )?))),
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to smallint",
                 scalar_kind(s)
@@ -927,6 +1041,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 })?;
                 Ok(Value::Long(i64::from(checked_int(n)?)))
             }
+            s if scalar_is_decimal_family(s) => Ok(Value::Long(i64::from(checked_int(
+                decimal_to_i64_round(&scalar_decimal_required(s)?)?,
+            )?))),
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to integer",
                 scalar_kind(s)
@@ -941,6 +1058,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                     .map(Value::Long)
                     .map_err(|_| Error::TypeError(format!("invalid long literal: {t:?}")))
             }
+            s if scalar_is_decimal_family(s) => Ok(Value::Long(decimal_to_i64_round(
+                &scalar_decimal_required(s)?,
+            )?)),
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to long",
                 scalar_kind(s)
@@ -967,6 +1087,14 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                     })
                     .map_err(|_| Error::TypeError(format!("invalid real literal: {t:?}")))
             }
+            s if scalar_is_decimal_family(s) => {
+                let f = scalar_decimal_required(s)?.to_f64() as f32;
+                Ok(if f.is_nan() {
+                    Value::Null
+                } else {
+                    Value::Float(f64::from(f))
+                })
+            }
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to real",
                 scalar_kind(s)
@@ -981,11 +1109,27 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                     .map(Value::Float)
                     .map_err(|_| Error::TypeError(format!("invalid double literal: {t:?}")))
             }
+            s if scalar_is_decimal_family(s) => {
+                Ok(Value::Float(scalar_decimal_required(s)?.to_f64()))
+            }
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to double",
                 scalar_kind(s)
             ))),
         },
+        SqlType::Numeric(tm) => {
+            // §8.4: convert, then round half-away to the typmod scale
+            // and range-check the precision (22003 "numeric field
+            // overflow"). Unconstrained (-1) is the identity;
+            // specials pass through here and are rejected only by
+            // fixed-tier storage writers.
+            let d = scalar_decimal_required(s)?;
+            let applied = d.apply_precision_scale(
+                crate::types::numeric_precision(tm),
+                crate::types::numeric_scale(tm),
+            )?;
+            Ok(Value::Numeric(applied))
+        }
         SqlType::Text | SqlType::Symbol => match scalar_to_text_string(s, dict) {
             Some(text) => Ok(Value::Text(text)),
             None => Ok(Value::Null),
@@ -1129,6 +1273,31 @@ pub fn apply_binary_scalar(
             "operator {op:?} is not defined for timestamp operands"
         )));
     }
+    if let SqlType::Numeric(tm) = result_ty {
+        // Exact decimal arithmetic (§8.3): PG scale rules live in
+        // `Decimal` (add/sub/rem dscale = max, mul dscale = sum,
+        // div = `select_div_scale`); the result typmod computed by
+        // the planner is then applied (round + precision check).
+        let a = scalar_decimal_required(l)?;
+        let b = scalar_decimal_required(r)?;
+        let out = match op {
+            BinaryOp::Plus => a.add(&b)?,
+            BinaryOp::Minus => a.sub(&b)?,
+            BinaryOp::Multiply => a.mul(&b)?,
+            BinaryOp::Divide => a.div(&b)?,
+            BinaryOp::Modulo => a.rem(&b)?,
+            _ => {
+                return Err(Error::TypeError(
+                    "internal: non-arithmetic operator in arithmetic".into(),
+                ))
+            }
+        };
+        let applied = out.apply_precision_scale(
+            crate::types::numeric_precision(tm),
+            crate::types::numeric_scale(tm),
+        )?;
+        return Ok(Value::Numeric(applied));
+    }
     if result_ty == SqlType::Real {
         // Real arithmetic: compute in f64, round the result to f32
         // once (identical rounding in the typed kernel avoids
@@ -1226,6 +1395,7 @@ pub fn apply_unary_scalar(op: UnaryOp, s: ScalarRef<'_>) -> Result<Value> {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Long(v) => Ok(Value::Long(v)),
             ScalarRef::Float(f) => Ok(float_value(f)),
+            s if scalar_is_decimal_family(s) => Ok(Value::Numeric(scalar_decimal_required(s)?)),
             _ => Err(Error::TypeError(format!(
                 "unary + requires a numeric operand, got {}",
                 scalar_kind(s)
@@ -1238,6 +1408,9 @@ pub fn apply_unary_scalar(op: UnaryOp, s: ScalarRef<'_>) -> Result<Value> {
                 .map(Value::Long)
                 .ok_or_else(|| overflow_err("negation of the minimum long overflowed")),
             ScalarRef::Float(f) => Ok(float_value(-f)),
+            s if scalar_is_decimal_family(s) => {
+                Ok(Value::Numeric(scalar_decimal_required(s)?.negated()))
+            }
             _ => Err(Error::TypeError(format!(
                 "unary - requires a numeric operand, got {}",
                 scalar_kind(s)
@@ -2276,6 +2449,16 @@ pub enum Vector<'a> {
     BoolOptSlice(&'a [Option<bool>]),
     /// Text values borrowed from a materialised relation.
     TextSlice(&'a [Option<String>]),
+    /// 8-byte-tier numeric coefficients borrowed from storage at
+    /// `scale` ([`NUMERIC8_NULL`] is NULL).
+    Numeric8Slice { coeff: &'a [i64], scale: i32 },
+    /// 16-byte-tier numeric coefficients borrowed from storage at
+    /// `scale` ([`NUMERIC16_NULL`] is NULL).
+    Numeric16Slice { coeff: &'a [i128], scale: i32 },
+    /// Exact decimal values from an expression.
+    NumericVec(Vec<Option<Decimal>>),
+    /// Exact decimal values borrowed from a materialised relation.
+    NumericOptSlice(&'a [Option<Decimal>]),
 }
 
 impl<'a> Vector<'a> {
@@ -2360,6 +2543,22 @@ impl<'a> Vector<'a> {
                 Some(Some(s)) => ScalarRef::Text(s),
                 _ => ScalarRef::Null,
             },
+            Vector::Numeric8Slice { coeff, scale } => match coeff.get(i) {
+                Some(c) if *c != NUMERIC8_NULL => ScalarRef::Numeric8(*c, *scale),
+                _ => ScalarRef::Null,
+            },
+            Vector::Numeric16Slice { coeff, scale } => match coeff.get(i) {
+                Some(c) if *c != NUMERIC16_NULL => ScalarRef::Numeric16(*c, *scale),
+                _ => ScalarRef::Null,
+            },
+            Vector::NumericVec(v) => match v.get(i) {
+                Some(Some(d)) => ScalarRef::Decimal(d),
+                _ => ScalarRef::Null,
+            },
+            Vector::NumericOptSlice(v) => match v.get(i) {
+                Some(Some(d)) => ScalarRef::Decimal(d),
+                _ => ScalarRef::Null,
+            },
         }
     }
 
@@ -2380,6 +2579,8 @@ pub enum ChunkCol<'a> {
     BoolOpt(&'a [Option<bool>]),
     /// Optional text borrowed from a materialised relation.
     Text(&'a [Option<String>]),
+    /// Optional exact decimals borrowed from a materialised relation.
+    Numeric(&'a [Option<Decimal>]),
 }
 
 /// A view of one chunk (≤64Ki rows) of one partition: the referenced
@@ -2442,8 +2643,17 @@ impl<'a> ChunkView<'a> {
             ChunkCol::Storage(ColumnSlice::Float(v)) => Vector::FloatSlice(v),
             ChunkCol::Storage(ColumnSlice::Symbol(v)) => Vector::SymbolSlice(v),
             ChunkCol::Storage(ColumnSlice::Timestamp(v)) => Vector::TimestampSlice(v),
+            ChunkCol::Storage(ColumnSlice::Numeric8 { coeff, scale }) => Vector::Numeric8Slice {
+                coeff,
+                scale: *scale,
+            },
+            ChunkCol::Storage(ColumnSlice::Numeric16 { coeff, scale }) => Vector::Numeric16Slice {
+                coeff,
+                scale: *scale,
+            },
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
             ChunkCol::Text(v) => Vector::TextSlice(v),
+            ChunkCol::Numeric(v) => Vector::NumericOptSlice(v),
         })
     }
 }
@@ -2466,6 +2676,14 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
         ColumnSlice::Float(v) => ColumnSlice::Float(clamp(v, &range)),
         ColumnSlice::Symbol(v) => ColumnSlice::Symbol(clamp(v, &range)),
         ColumnSlice::Timestamp(v) => ColumnSlice::Timestamp(clamp(v, &range)),
+        ColumnSlice::Numeric8 { coeff, scale } => ColumnSlice::Numeric8 {
+            coeff: clamp(coeff, &range),
+            scale,
+        },
+        ColumnSlice::Numeric16 { coeff, scale } => ColumnSlice::Numeric16 {
+            coeff: clamp(coeff, &range),
+            scale,
+        },
     }
 }
 
@@ -2548,6 +2766,29 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                     _ => None,
                 })
                 .collect(),
+        ),
+        SqlType::Numeric(tm) => Vector::NumericVec(
+            values
+                .into_iter()
+                .map(|v| -> Result<Option<Decimal>> {
+                    Ok(match v {
+                        Value::Null => None,
+                        Value::Numeric(d) => Some(d.apply_precision_scale(
+                            crate::types::numeric_precision(tm),
+                            crate::types::numeric_scale(tm),
+                        )?),
+                        Value::Long(x) => Some(Decimal::from_i64(x).apply_precision_scale(
+                            crate::types::numeric_precision(tm),
+                            crate::types::numeric_scale(tm),
+                        )?),
+                        Value::Float(f) => Some(Decimal::from_f64(f).apply_precision_scale(
+                            crate::types::numeric_precision(tm),
+                            crate::types::numeric_scale(tm),
+                        )?),
+                        _ => None,
+                    })
+                })
+                .collect::<Result<Vec<Option<Decimal>>>>()?,
         ),
         SqlType::Timestamp => Vector::TimestampVec(
             values
@@ -2742,6 +2983,68 @@ pub(crate) fn num_col<'a>(v: &'a Vector<'a>) -> Option<NumCol<'a>> {
         .or_else(|| f64_col(v).map(NumCol::F))
 }
 
+/// Exact decimal at row `i` of a numeric-family vector (`None` for
+/// SQL NULL and for non-numeric vectors; callers gate on
+/// [`vector_decimal_capable`] when falling back matters).
+pub(crate) fn vector_decimal_at(v: &Vector<'_>, i: usize) -> Option<Decimal> {
+    match v {
+        Vector::Const(value) => scalar_to_decimal(value_scalar(value)).ok().flatten(),
+        Vector::Numeric8Slice { coeff, scale } => coeff
+            .get(i)
+            .and_then(|c| (*c != NUMERIC8_NULL).then(|| Decimal::from_coeff8(*c, *scale))),
+        Vector::Numeric16Slice { coeff, scale } => coeff
+            .get(i)
+            .and_then(|c| (*c != NUMERIC16_NULL).then(|| Decimal::from_coeff16(*c, *scale))),
+        Vector::NumericVec(v) => v.get(i).cloned().flatten(),
+        Vector::NumericOptSlice(v) => v.get(i).cloned().flatten(),
+        Vector::LongSlice(s) => s
+            .get(i)
+            .and_then(|x| (*x != LONG_NULL).then(|| Decimal::from_i64(*x))),
+        Vector::ShortSlice(s) => s
+            .get(i)
+            .and_then(|x| (*x != SHORT_NULL).then(|| Decimal::from_i64(i64::from(*x)))),
+        Vector::IntSlice(s) => s
+            .get(i)
+            .and_then(|x| (*x != INT_NULL).then(|| Decimal::from_i64(i64::from(*x)))),
+        Vector::LongVec(s) => s.get(i).copied().flatten().map(Decimal::from_i64),
+        Vector::FloatSlice(s) => s
+            .get(i)
+            .filter(|x| !x.is_nan())
+            .map(|x| Decimal::from_f64(*x)),
+        Vector::RealSlice(s) => s
+            .get(i)
+            .filter(|x| !x.is_nan())
+            .map(|x| Decimal::from_f32(*x)),
+        Vector::FloatVec(s) => s
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|x| !x.is_nan())
+            .map(Decimal::from_f64),
+        _ => None,
+    }
+}
+
+/// Whether [`vector_decimal_at`] can read every flavour of this
+/// vector (used to decide typed-kernel applicability).
+pub(crate) fn vector_decimal_capable(v: &Vector<'_>) -> bool {
+    match v {
+        Vector::Const(value) => scalar_to_decimal(value_scalar(value)).is_ok(),
+        Vector::Numeric8Slice { .. }
+        | Vector::Numeric16Slice { .. }
+        | Vector::NumericVec(_)
+        | Vector::NumericOptSlice(_)
+        | Vector::LongSlice(_)
+        | Vector::ShortSlice(_)
+        | Vector::IntSlice(_)
+        | Vector::LongVec(_)
+        | Vector::FloatSlice(_)
+        | Vector::RealSlice(_)
+        | Vector::FloatVec(_) => true,
+        _ => false,
+    }
+}
+
 fn cmp_hit(op: BinaryOp, ord: Ordering) -> bool {
     match op {
         BinaryOp::Eq => ord == Ordering::Equal,
@@ -2920,6 +3223,126 @@ fn cmp_i64_slice_const(s: &[i64], c: i64, op: BinaryOp) -> Vec<i8> {
     }
 }
 
+/// Same-scale fixed-tier comparison kernel (§9.3): at a shared
+/// scale, coefficient order is value order, so the typed loop is a
+/// plain integer compare (the NULL sentinel reads as NULL).
+fn cmp_num_slice_tri<T: Ord + Copy>(
+    op: BinaryOp,
+    a: &[T],
+    b: &[T],
+    null: T,
+    len: usize,
+) -> Vec<i8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(match (a.get(i), b.get(i)) {
+            (Some(&x), Some(&y)) if x != null && y != null => tri_hit(cmp_hit(op, x.cmp(&y))),
+            _ => -1,
+        });
+    }
+    out
+}
+
+/// 16-byte-tier slice vs constant comparison kernel (operator
+/// matched once).
+#[inline]
+fn cmp_i128_slice_const(s: &[i128], c: i128, op: BinaryOp) -> Vec<i8> {
+    match op {
+        BinaryOp::Eq => s
+            .iter()
+            .map(|&v| {
+                if v != NUMERIC16_NULL {
+                    tri_hit(v == c)
+                } else {
+                    -1
+                }
+            })
+            .collect(),
+        BinaryOp::NotEq => s
+            .iter()
+            .map(|&v| {
+                if v != NUMERIC16_NULL {
+                    tri_hit(v != c)
+                } else {
+                    -1
+                }
+            })
+            .collect(),
+        BinaryOp::Lt => s
+            .iter()
+            .map(|&v| {
+                if v != NUMERIC16_NULL {
+                    tri_hit(v < c)
+                } else {
+                    -1
+                }
+            })
+            .collect(),
+        BinaryOp::LtEq => s
+            .iter()
+            .map(|&v| {
+                if v != NUMERIC16_NULL {
+                    tri_hit(v <= c)
+                } else {
+                    -1
+                }
+            })
+            .collect(),
+        BinaryOp::Gt => s
+            .iter()
+            .map(|&v| {
+                if v != NUMERIC16_NULL {
+                    tri_hit(v > c)
+                } else {
+                    -1
+                }
+            })
+            .collect(),
+        BinaryOp::GtEq => s
+            .iter()
+            .map(|&v| {
+                if v != NUMERIC16_NULL {
+                    tri_hit(v >= c)
+                } else {
+                    -1
+                }
+            })
+            .collect(),
+        _ => s
+            .iter()
+            .map(|&v| if v != NUMERIC16_NULL { 0 } else { -1 })
+            .collect(),
+    }
+}
+
+/// A constant's coefficient at `scale` for the same-scale kernels:
+/// `Null` is an SQL NULL constant, `Exact` fits exactly, `Fallback`
+/// defers to the generic scalar path.
+enum ConstCoeff {
+    Null,
+    Exact(i128),
+    Fallback,
+}
+
+fn const_coeff_at_scale(v: &Value, scale: i32) -> ConstCoeff {
+    match v {
+        Value::Null => ConstCoeff::Null,
+        Value::Numeric(d) => match d.coeff_i128_at_scale(scale) {
+            Some(c) => ConstCoeff::Exact(c),
+            None => ConstCoeff::Fallback,
+        },
+        Value::Long(x) => match Decimal::from_i64(*x).coeff_i128_at_scale(scale) {
+            Some(c) => ConstCoeff::Exact(c),
+            None => ConstCoeff::Fallback,
+        },
+        Value::Float(f) if !f.is_nan() => match Decimal::from_f64(*f).coeff_i128_at_scale(scale) {
+            Some(c) => ConstCoeff::Exact(c),
+            None => ConstCoeff::Fallback,
+        },
+        _ => ConstCoeff::Fallback,
+    }
+}
+
 /// Typed comparison producing a tri-state mask (1 = true, 0 = false,
 /// -1 = NULL). Returns `Ok(None)` when no typed kernel applies and the
 /// caller should use the generic scalar path (mixed column-vs-column
@@ -3025,6 +3448,74 @@ pub(crate) fn cmp_tri(
                             .collect(),
                     }));
                 }
+            }
+        }
+        _ => {}
+    }
+    // Same-scale fixed-tier numeric kernels (§9.3).
+    match (lv, rv) {
+        (
+            Vector::Numeric8Slice {
+                coeff: a,
+                scale: sa,
+            },
+            Vector::Numeric8Slice {
+                coeff: b,
+                scale: sb,
+            },
+        ) if sa == sb => {
+            return Ok(Some(cmp_num_slice_tri(op, a, b, NUMERIC8_NULL, len)));
+        }
+        (
+            Vector::Numeric16Slice {
+                coeff: a,
+                scale: sa,
+            },
+            Vector::Numeric16Slice {
+                coeff: b,
+                scale: sb,
+            },
+        ) if sa == sb => {
+            return Ok(Some(cmp_num_slice_tri(op, a, b, NUMERIC16_NULL, len)));
+        }
+        (Vector::Numeric8Slice { coeff: a, scale }, Vector::Const(cv)) => {
+            match const_coeff_at_scale(cv, *scale) {
+                ConstCoeff::Null => return Ok(Some(vec![-1; len])),
+                ConstCoeff::Exact(c) => {
+                    if let Ok(c) = i64::try_from(c) {
+                        return Ok(Some(cmp_i64_slice_const(a, c, op)));
+                    }
+                }
+                ConstCoeff::Fallback => {}
+            }
+        }
+        (Vector::Const(cv), Vector::Numeric8Slice { coeff: a, scale }) => {
+            match const_coeff_at_scale(cv, *scale) {
+                ConstCoeff::Null => return Ok(Some(vec![-1; len])),
+                ConstCoeff::Exact(c) => {
+                    if let Ok(c) = i64::try_from(c) {
+                        return Ok(Some(cmp_i64_slice_const(a, c, rev_cmp(op))));
+                    }
+                }
+                ConstCoeff::Fallback => {}
+            }
+        }
+        (Vector::Numeric16Slice { coeff: a, scale }, Vector::Const(cv)) => {
+            match const_coeff_at_scale(cv, *scale) {
+                ConstCoeff::Null => return Ok(Some(vec![-1; len])),
+                ConstCoeff::Exact(c) => {
+                    return Ok(Some(cmp_i128_slice_const(a, c, op)));
+                }
+                ConstCoeff::Fallback => {}
+            }
+        }
+        (Vector::Const(cv), Vector::Numeric16Slice { coeff: a, scale }) => {
+            match const_coeff_at_scale(cv, *scale) {
+                ConstCoeff::Null => return Ok(Some(vec![-1; len])),
+                ConstCoeff::Exact(c) => {
+                    return Ok(Some(cmp_i128_slice_const(a, c, rev_cmp(op))));
+                }
+                ConstCoeff::Fallback => {}
             }
         }
         _ => {}
@@ -3341,6 +3832,40 @@ fn typed_arith(
                 Ok(Vector::TimestampVec(out))
             })())
         }
+        SqlType::Numeric(tm) => {
+            // Exact decimal kernel: per-row `Decimal` ops (§8.3
+            // scale rules), then the planner's result typmod.
+            if !vector_decimal_capable(lv) || !vector_decimal_capable(rv) {
+                return None;
+            }
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match (vector_decimal_at(lv, i), vector_decimal_at(rv, i)) {
+                        (Some(a), Some(b)) => {
+                            let v = match op {
+                                BinaryOp::Plus => a.add(&b)?,
+                                BinaryOp::Minus => a.sub(&b)?,
+                                BinaryOp::Multiply => a.mul(&b)?,
+                                BinaryOp::Divide => a.div(&b)?,
+                                BinaryOp::Modulo => a.rem(&b)?,
+                                _ => {
+                                    return Err(Error::TypeError(
+                                        "internal: non-arithmetic operator in arithmetic".into(),
+                                    ))
+                                }
+                            };
+                            Some(v.apply_precision_scale(
+                                crate::types::numeric_precision(tm),
+                                crate::types::numeric_scale(tm),
+                            )?)
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(Vector::NumericVec(out))
+            })())
+        }
         _ => None,
     }
 }
@@ -3433,6 +3958,26 @@ fn typed_unary(
             }
             Some(Ok(Vector::LongVec(out)))
         }
+        UnaryOp::Minus if matches!(ty, SqlType::Numeric(_)) => {
+            if !vector_decimal_capable(arg) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(vector_decimal_at(arg, i).map(|d| d.negated()));
+            }
+            Some(Ok(Vector::NumericVec(out)))
+        }
+        UnaryOp::Plus if matches!(ty, SqlType::Numeric(_)) => {
+            if !vector_decimal_capable(arg) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(vector_decimal_at(arg, i));
+            }
+            Some(Ok(Vector::NumericVec(out)))
+        }
         UnaryOp::Not => {
             let c = bool_col(arg)?;
             let mut out = Vec::with_capacity(len);
@@ -3502,6 +4047,14 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
         Vector::TextVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::BoolOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::TextSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::Numeric8Slice { coeff, .. } => {
+            coeff.iter().map(|&x| hit(x == NUMERIC8_NULL)).collect()
+        }
+        Vector::Numeric16Slice { coeff, .. } => {
+            coeff.iter().map(|&x| hit(x == NUMERIC16_NULL)).collect()
+        }
+        Vector::NumericVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::NumericOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
     }
 }
 

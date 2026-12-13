@@ -66,8 +66,12 @@ CREATE TABLE big (ts TIMESTAMP, v LONG)
 statement ok
 INSERT INTO big VALUES ('2026-12-11 10:00:00', 9223372036854775807), ('2026-12-11 10:01:00', 9223372036854775807)
 
-statement error
+# Task N3 (§11.4): sum(bigint) widens to exact numeric (PG
+# semantics) instead of overflowing — 2 * i64::MAX exactly.
+query I
 SELECT SUM(v) FROM big
+----
+18446744073709551614
 
 statement ok
 DROP TABLE big

@@ -643,3 +643,28 @@ async fn delete_and_seal_while_a_copy_is_open() {
     )
     .await;
 }
+
+const CREATE_DECIMAL: &str = "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px NUMERIC(10,2), \
+     big NUMERIC(38,4)) CLUSTER BY (sym)";
+const DECIMALS: &str = "2026-12-11 11:00:00\tTSLA\t1.25\t123456789012345678.5\n\
+                        2026-12-11 11:00:01\tAAPL\t2.50\t\\N\n\
+                        2026-12-11 11:00:02\tMSFT\t3.75\t-0.0001\n";
+
+scenario!(
+    decimals_deleted_sealed_and_retyped,
+    ["t"],
+    [
+        Sql(CREATE_DECIMAL),
+        Copy("t", DECIMALS),
+        Sql("INSERT INTO t VALUES ('2026-12-11 12:00:00', 'IBM', 4.00, 7)"),
+        Sql("DELETE FROM t WHERE px = 2.50"),
+        Restart,
+        Sql(SEAL),
+        Restart,
+        Sql("DELETE FROM t WHERE big < 0"),
+        Restart,
+        Sql(SEAL),
+        Sql("ALTER TABLE t ADD COLUMN fee NUMERIC(12,3) DEFAULT 0.125"),
+        Sql("INSERT INTO t VALUES ('2026-12-12 09:00:00', 'IBM', 5.00, 8, 1)"),
+    ]
+);

@@ -313,6 +313,16 @@ fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
                 buffer.extend_from_slice(&value.to_le_bytes());
             }
         }
+        ColumnData::Numeric8(values) => {
+            for value in values {
+                buffer.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        ColumnData::Numeric16(values) => {
+            for value in values {
+                buffer.extend_from_slice(&value.to_le_bytes());
+            }
+        }
         ColumnData::SymbolStr(_) => {
             return Err(Error::InvalidSymbol(
                 "unmaterialized symbol-strings column reached the writer".to_string(),

@@ -33,7 +33,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use esuyo_tsdb::{Engine, QueryResult, Value};
+use esuyo_tsdb::{Decimal, Engine, QueryResult, Value};
 
 // ---------------------------------------------------------------------
 // Deterministic RNG (xorshift64*)
@@ -642,17 +642,25 @@ impl Aggs {
         }
     }
     fn sum_qty(&self) -> Value {
+        // sum(bigint) is exact numeric (design §11.4).
         if self.qty_vals.is_empty() {
             Value::Null
         } else {
-            Value::Long(self.qty_vals.iter().sum())
+            Value::Numeric(Decimal::from_i128(
+                self.qty_vals.iter().map(|q| i128::from(*q)).sum(),
+            ))
         }
     }
     fn avg_qty(&self) -> Value {
+        // avg(bigint) is exact numeric division (design §11.4).
         if self.qty_vals.is_empty() {
             Value::Null
         } else {
-            Value::Float(self.qty_vals.iter().sum::<i64>() as f64 / self.qty_vals.len() as f64)
+            Value::Numeric(
+                Decimal::from_i128(self.qty_vals.iter().map(|q| i128::from(*q)).sum())
+                    .div(&Decimal::from_i64(self.qty_vals.len() as i64))
+                    .expect("avg division by count"),
+            )
         }
     }
     fn min_px(&self) -> Value {
@@ -1257,6 +1265,25 @@ fn div_round_half_away(num: i128, den: i128) -> i128 {
     }
 }
 
+/// Mirror of the engine's `interp_decimal_fill` (exec.rs): exact
+/// i128 coefficient arithmetic at the common anchor scale when it
+/// fits, else exact `Decimal` arithmetic rounded to that scale.
+fn interp_decimal_oracle(a: &Decimal, b: &Decimal, step: i128, total: i128) -> Option<Decimal> {
+    let s = a.scale().max(b.scale());
+    if let (Some(ai), Some(bi)) = (a.coeff_i128_at_scale(s), b.coeff_i128_at_scale(s)) {
+        let adj = div_round_half_away(bi.checked_sub(ai)?.checked_mul(step)?, total);
+        return Some(Decimal::from_coeff16(ai.checked_add(adj)?, s));
+    }
+    let delta = b
+        .sub(a)
+        .ok()?
+        .mul(&Decimal::from_i128(step))
+        .ok()?
+        .div(&Decimal::from_i128(total))
+        .ok()?;
+    Some(a.add(&delta).ok()?.round(s))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FillKind {
     Null,
@@ -1297,6 +1324,27 @@ fn linear_fill_values(
                     let step = (i128::from(bucket) - i128::from(*pb)) / i128::from(interval);
                     let total = (i128::from(*nb) - i128::from(*pb)) / i128::from(interval);
                     match (pvv, nvv) {
+                        (Value::Numeric(a), Value::Numeric(b)) => {
+                            interp_decimal_oracle(a, b, step, total)
+                                .map(Value::Numeric)
+                                .unwrap_or_else(|| pvv.clone())
+                        }
+                        (Value::Long(a), Value::Numeric(b)) => {
+                            interp_decimal_oracle(&Decimal::from_i64(*a), b, step, total)
+                                .map(Value::Numeric)
+                                .unwrap_or_else(|| pvv.clone())
+                        }
+                        (Value::Numeric(a), Value::Long(b)) => {
+                            interp_decimal_oracle(a, &Decimal::from_i64(*b), step, total)
+                                .map(Value::Numeric)
+                                .unwrap_or_else(|| pvv.clone())
+                        }
+                        (Value::Float(a), Value::Numeric(b)) => {
+                            Value::Float(a + (b.to_f64() - a) * step as f64 / total as f64)
+                        }
+                        (Value::Numeric(a), Value::Float(b)) => {
+                            Value::Float(a.to_f64() + (b - a.to_f64()) * step as f64 / total as f64)
+                        }
                         (Value::Long(a), Value::Long(b)) => Value::Long(
                             (*a as i128
                                 + div_round_half_away((*b as i128 - *a as i128) * step, total))
@@ -1342,7 +1390,16 @@ fn fill_values(
                 }
             })
             .collect(),
-        FillKind::Const0 => prev.iter().map(|_| Value::Long(0)).collect(),
+        FillKind::Const0 => prev
+            .iter()
+            .map(|pv| match pv {
+                // Engine fills with a zero of the column's result
+                // type (sum(qty) is numeric since task N3).
+                Value::Float(_) => Value::Float(0.0),
+                Value::Numeric(_) => Value::Numeric(Decimal::from_i64(0)),
+                _ => Value::Long(0),
+            })
+            .collect(),
         FillKind::Prev => prev.to_vec(),
         FillKind::Linear => prev
             .iter()
@@ -1420,7 +1477,12 @@ fn template_sample_fill(ds: &Dataset, rng: &mut Rng) -> Query {
                     .iter()
                     .filter_map(|(b, vals)| {
                         let v = vals.get(j)?.clone();
-                        matches!(v, Value::Long(_) | Value::Float(_)).then_some((*b, v))
+                        let numeric = match &v {
+                            Value::Long(_) | Value::Float(_) => true,
+                            Value::Numeric(d) => !d.is_special(),
+                            _ => false,
+                        };
+                        numeric.then_some((*b, v))
                     })
                     .collect()
             })
@@ -3286,6 +3348,7 @@ fn fmt_val(v: &Value) -> String {
         }
         Value::Text(s) => s.clone(),
         Value::Timestamp(ns) => fmt_ts(*ns),
+        Value::Numeric(d) => d.to_display_string(),
     }
 }
 
@@ -3312,6 +3375,9 @@ fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Float(x), Value::Long(y)) => close(*x, *y as f64),
         (Value::Text(x), Value::Text(y)) => x == y,
         (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
+        (Value::Numeric(x), Value::Numeric(y)) => x == y,
+        (Value::Long(x), Value::Numeric(y)) => *y == Decimal::from_i64(*x),
+        (Value::Numeric(x), Value::Long(y)) => *x == Decimal::from_i64(*y),
         _ => false,
     }
 }
@@ -3341,6 +3407,7 @@ fn sort_rows_for_compare(rows: &mut [Vec<Value>]) {
                     p.partial_cmp(&(*q as f64)).unwrap_or(Ordering::Equal)
                 }
                 (Value::Bool(p), Value::Bool(q)) => p.cmp(q),
+                (Value::Numeric(p), Value::Numeric(q)) => p.cmp(q),
                 _ => Ordering::Equal,
             };
             if o != Ordering::Equal {
@@ -3774,13 +3841,15 @@ fn fill_linear_null_endpoint() {
         let bbb = Value::Text("BBB".to_string());
         let iv = |x: f64| Value::Float(x);
         let il = |x: i64| Value::Long(x);
+        // sum(qty) column: exact numeric since task N3 (§11.4).
+        let iq = |x: i64| Value::Numeric(Decimal::from_i64(x));
         let expected: Vec<Vec<Value>> = vec![
             vec![
                 t(0),
                 aaa.clone(),
                 il(1),
                 il(1),
-                il(1),
+                iq(1),
                 iv(10.0),
                 iv(10.0),
                 iv(10.0),
@@ -3790,7 +3859,7 @@ fn fill_linear_null_endpoint() {
                 bbb.clone(),
                 il(1),
                 il(0),
-                il(2),
+                iq(2),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -3800,7 +3869,7 @@ fn fill_linear_null_endpoint() {
                 aaa.clone(),
                 il(1),
                 il(0),
-                il(1),
+                iq(1),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -3811,7 +3880,7 @@ fn fill_linear_null_endpoint() {
                 bbb.clone(),
                 il(1),
                 il(1),
-                il(2),
+                iq(2),
                 iv(20.0),
                 iv(20.0),
                 iv(20.0),
@@ -3823,7 +3892,7 @@ fn fill_linear_null_endpoint() {
                 aaa.clone(),
                 il(1),
                 il(1),
-                il(1),
+                iq(1),
                 iv(30.0),
                 iv(30.0),
                 iv(30.0),
@@ -3833,7 +3902,7 @@ fn fill_linear_null_endpoint() {
                 bbb.clone(),
                 il(1),
                 il(1),
-                il(2),
+                iq(2),
                 iv(20.0),
                 iv(20.0),
                 iv(20.0),
@@ -3843,7 +3912,7 @@ fn fill_linear_null_endpoint() {
                 aaa,
                 il(1),
                 il(1),
-                il(1),
+                iq(1),
                 iv(40.0),
                 iv(40.0),
                 iv(40.0),
@@ -3879,7 +3948,6 @@ fn arithmetic_overflow_divzero_errors() {
         "SELECT 9223372036854775807 * 2",
         "SELECT qty + qty FROM t WHERE id = 1",
         "SELECT qty * 2 FROM t WHERE id = 1",
-        "SELECT sum(qty) FROM t WHERE id IN (1, 2)",
         "SELECT qty % 0 FROM t WHERE id = 3",
     ];
     for sql in err_cases {
@@ -3889,6 +3957,18 @@ fn arithmetic_overflow_divzero_errors() {
             "expected div0/overflow error for {sql:?}, got: {err}"
         );
     }
+    // sum(bigint) no longer overflows: it is exact numeric
+    // (design §11.4) — 2 * i64::MAX exactly.
+    let rows = run_query(&engine, "SELECT sum(qty) FROM t WHERE id IN (1, 2)").expect("sum qty");
+    assert!(
+        rows_eq(
+            &rows,
+            &[vec![Value::Numeric(
+                Decimal::parse("18446744073709551614").unwrap()
+            )]]
+        ),
+        "sum(bigint) mismatch: {rows:?}"
+    );
     let rows =
         run_query(&engine, "SELECT 1.0/0.0, -1.0/0.0, 7/2, -7/2, 7%3, -7%3").expect("float div0");
     // values_eq compares floats by tolerance (inf - inf is NaN), so

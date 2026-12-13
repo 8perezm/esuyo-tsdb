@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use esuyo_tsdb::{Engine, QueryResult, ResultColumn, ResultSet};
+use esuyo_tsdb::{Decimal, Engine, QueryResult, ResultColumn, ResultSet};
 
 fn ok(engine: &Engine, sql: &str) -> ResultSet {
     match engine
@@ -28,6 +28,7 @@ fn ok(engine: &Engine, sql: &str) -> ResultSet {
         QueryResult::Command { .. } => ResultSet {
             column_names: Vec::new(),
             columns: Vec::new(),
+            column_types: Vec::new(),
         },
     }
 }
@@ -35,7 +36,24 @@ fn ok(engine: &Engine, sql: &str) -> ResultSet {
 fn long_col(rs: &ResultSet, idx: usize) -> Vec<Option<i64>> {
     match &rs.columns[idx] {
         ResultColumn::Long(v) => v.clone(),
+        // sum(bigint) is exact numeric since task N3 (design
+        // §11.4); the sums in these tests are integral.
+        ResultColumn::Numeric(v) => v
+            .iter()
+            .map(|o| {
+                o.as_ref().map(|d| {
+                    i64::try_from(d.coeff_i128_at_scale(0).expect("integral numeric sum"))
+                        .expect("numeric sum fits i64 in test data")
+                })
+            })
+            .collect(),
         other => panic!("column {idx} is not Long: {other:?}"),
+    }
+}
+fn numeric_col(rs: &ResultSet, idx: usize) -> Vec<Option<Decimal>> {
+    match &rs.columns[idx] {
+        ResultColumn::Numeric(v) => v.clone(),
+        other => panic!("column {idx} is not Numeric: {other:?}"),
     }
 }
 fn float_col(rs: &ResultSet, idx: usize) -> Vec<Option<f64>> {
@@ -229,7 +247,8 @@ struct Agg {
     min_qty: Option<i64>,
     max_qty: Option<i64>,
     count_qty: i64,
-    avg_qty: Option<f64>,
+    // avg(bigint) is exact numeric since task N3 (design §11.4).
+    avg_qty: Option<Decimal>,
 }
 
 fn brute(rows: &[Row]) -> Agg {
@@ -258,7 +277,11 @@ fn brute(rows: &[Row]) -> Agg {
         avg_qty: if qty.is_empty() {
             None
         } else {
-            Some(qty.iter().sum::<i64>() as f64 / qty.len() as f64)
+            Some(
+                Decimal::from_i128(qty.iter().map(|q| i128::from(*q)).sum())
+                    .div(&Decimal::from_i64(qty.len() as i64))
+                    .expect("avg division by count"),
+            )
         },
     }
 }
@@ -290,7 +313,11 @@ fn check_agg_at(rs: &ResultSet, row: usize, base: usize, exp: &Agg, ctx: &str) {
         Some(exp.count_qty),
         "count(qty) {ctx}"
     );
-    assert_eq!(float_col(rs, base + 10)[row], exp.avg_qty, "avg(qty) {ctx}");
+    assert_eq!(
+        numeric_col(rs, base + 10)[row],
+        exp.avg_qty,
+        "avg(qty) {ctx}"
+    );
 }
 
 const AGG_COLS: &str = "count(*), sum(px), avg(px), min(px), max(px), count(px), \

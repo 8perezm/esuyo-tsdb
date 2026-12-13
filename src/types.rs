@@ -12,6 +12,8 @@
 //! | `Float`   | [`FLOAT_NULL`] (`f64::NAN`, q's `0n`) |
 //! | `Symbol`  | [`SYMBOL_NULL`] (`u32::MAX` index) |
 //! | `Timestamp` | [`TIMESTAMP_NULL`] (`i64::MIN`, nanoseconds since the Unix epoch) |
+//! | `Numeric` (p≤18) | [`NUMERIC8_NULL`] (`i64::MIN` coefficient) |
+//! | `Numeric` (p≤38) | [`NUMERIC16_NULL`] (`i128::MIN` coefficient) |
 //!
 //! Writing a type's minimum *value* is an error (`22003`) on every
 //! value-bearing write path (design §5.1, settled 13 Dec 2026): the
@@ -39,6 +41,13 @@ pub const FLOAT_NULL: f64 = f64::NAN;
 pub const SHORT_NULL: i16 = i16::MIN;
 /// Null sentinel for `Int` columns (`i32::MIN`).
 pub const INT_NULL: i32 = i32::MIN;
+/// Null sentinel for fixed-tier `Numeric` (precision ≤ 18) columns:
+/// the `i64::MIN` coefficient (unreachable by the §5.3 invariant
+/// `|coeff| < 10^18`).
+pub const NUMERIC8_NULL: i64 = i64::MIN;
+/// Null sentinel for fixed-tier `Numeric` (19..=38) columns: the
+/// `i128::MIN` coefficient (unreachable since `|coeff| < 10^38`).
+pub const NUMERIC16_NULL: i128 = i128::MIN;
 /// Canonical NaN bit pattern written for `Real` NULLs.
 pub const REAL_NULL_BITS: u32 = 0x7fc0_0000;
 /// Null sentinel for `Real` columns (canonical NaN; any NaN bit
@@ -408,6 +417,8 @@ pub enum ColumnDefault {
     Symbol(String),
     /// Timestamp default (nanoseconds since the Unix epoch).
     Timestamp(i64),
+    /// Numeric default (exact decimal; typmod-applied when stored).
+    Numeric(crate::decimal::Decimal),
 }
 
 impl ColumnDefault {
@@ -422,6 +433,7 @@ impl ColumnDefault {
             ColumnDefault::Float(_) => ColumnType::Float,
             ColumnDefault::Symbol(_) => ColumnType::Symbol,
             ColumnDefault::Timestamp(_) => ColumnType::Timestamp,
+            ColumnDefault::Numeric(_) => ColumnType::Numeric,
         }
     }
 }
@@ -651,6 +663,20 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                     column.name
                 )));
             }
+            if let ColumnDefault::Numeric(v) = default {
+                // A fixed-tier numeric default must convert under the
+                // column typmod (overflow/specials rejected here so a
+                // bad default fails schema validation, not later
+                // inserts that omit the column).
+                if column.ty == ColumnType::Numeric && column.fixed_width().is_some() {
+                    v.to_fixed_coeff(column.typmod).map_err(|_| {
+                        Error::InvalidSchemaFile(format!(
+                            "numeric default for column {:?} does not fit its typmod",
+                            column.name
+                        ))
+                    })?;
+                }
+            }
             if let ColumnDefault::Symbol(s) = default {
                 if s.contains('\n') || s.contains('\r') {
                     return Err(Error::InvalidSchemaFile(format!(
@@ -736,6 +762,7 @@ fn encode_default(default: &ColumnDefault) -> String {
         }
         ColumnDefault::Timestamp(ns) => format!("t{ns}"),
         ColumnDefault::Symbol(s) => format!("s{}", percent_encode(s)),
+        ColumnDefault::Numeric(v) => format!("n{}", v.to_display_string()),
     }
 }
 
@@ -781,6 +808,9 @@ fn decode_default(enc: &str) -> Result<ColumnDefault> {
             .map(ColumnDefault::Timestamp)
             .map_err(|_| bad()),
         ("s", encoded) => Ok(ColumnDefault::Symbol(percent_decode(encoded)?)),
+        ("n", text) => crate::decimal::Decimal::parse(text)
+            .map(ColumnDefault::Numeric)
+            .map_err(|_| bad()),
         _ => Err(bad()),
     }
 }
@@ -1035,6 +1065,12 @@ pub enum ColumnData {
     SymbolStr(Vec<Option<String>>),
     /// Timestamp values (ns since epoch); [`TIMESTAMP_NULL`] is null.
     Timestamp(Vec<i64>),
+    /// Fixed-tier numeric coefficients (precision ≤ 18), scaled by
+    /// the column typmod; [`NUMERIC8_NULL`] is null.
+    Numeric8(Vec<i64>),
+    /// Fixed-tier numeric coefficients (precision 19..=38), scaled
+    /// by the column typmod; [`NUMERIC16_NULL`] is null.
+    Numeric16(Vec<i128>),
 }
 
 impl ColumnData {
@@ -1054,6 +1090,7 @@ impl ColumnData {
             ColumnData::Float(_) => ColumnType::Float,
             ColumnData::Symbol(_) | ColumnData::SymbolStr(_) => ColumnType::Symbol,
             ColumnData::Timestamp(_) => ColumnType::Timestamp,
+            ColumnData::Numeric8(_) | ColumnData::Numeric16(_) => ColumnType::Numeric,
         }
     }
 
@@ -1068,6 +1105,8 @@ impl ColumnData {
             | ColumnData::Symbol(_)
             | ColumnData::SymbolStr(_) => 4,
             ColumnData::Long(_) | ColumnData::Float(_) | ColumnData::Timestamp(_) => 8,
+            ColumnData::Numeric8(_) => 8,
+            ColumnData::Numeric16(_) => 16,
         }
     }
 
@@ -1083,6 +1122,8 @@ impl ColumnData {
             ColumnData::Symbol(v) => v.len(),
             ColumnData::SymbolStr(v) => v.len(),
             ColumnData::Timestamp(v) => v.len(),
+            ColumnData::Numeric8(v) => v.len(),
+            ColumnData::Numeric16(v) => v.len(),
         }
     }
 
@@ -1154,6 +1195,12 @@ pub enum ColumnSlice<'a> {
     Symbol(&'a [u32]),
     /// Timestamp values (ns since epoch).
     Timestamp(&'a [i64]),
+    /// Fixed-tier numeric coefficients (8-byte tier) at `scale`
+    /// (from the column typmod; [`NUMERIC8_NULL`] is null).
+    Numeric8 { coeff: &'a [i64], scale: i32 },
+    /// Fixed-tier numeric coefficients (16-byte tier) at `scale`
+    /// ([`NUMERIC16_NULL`] is null).
+    Numeric16 { coeff: &'a [i128], scale: i32 },
 }
 
 impl<'a> ColumnSlice<'a> {
@@ -1168,6 +1215,16 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Float(_) => ColumnType::Float,
             ColumnSlice::Symbol(_) => ColumnType::Symbol,
             ColumnSlice::Timestamp(_) => ColumnType::Timestamp,
+            ColumnSlice::Numeric8 { .. } | ColumnSlice::Numeric16 { .. } => ColumnType::Numeric,
+        }
+    }
+
+    /// Arithmetic scale of a numeric slice (typmod scale); `0` for
+    /// non-numeric slices.
+    pub fn scale(&self) -> i32 {
+        match self {
+            ColumnSlice::Numeric8 { scale, .. } | ColumnSlice::Numeric16 { scale, .. } => *scale,
+            _ => 0,
         }
     }
 
@@ -1182,6 +1239,8 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Float(v) => v.len(),
             ColumnSlice::Symbol(v) => v.len(),
             ColumnSlice::Timestamp(v) => v.len(),
+            ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
+            ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
         }
     }
 

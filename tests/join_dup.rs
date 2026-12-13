@@ -46,6 +46,7 @@ fn ok(engine: &Engine, sql: &str) -> ResultSet {
         Ok(QueryResult::Command { .. }) => ResultSet {
             column_names: Vec::new(),
             columns: Vec::new(),
+            column_types: Vec::new(),
         },
         Err(e) => panic!("statement failed: {sql}\nerror: {e}"),
     }

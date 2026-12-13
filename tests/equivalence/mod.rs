@@ -1,7 +1,7 @@
 //! Shared query shapes for differential tests: two tables that must hold
 //! the same logical rows have to answer all of them alike.
 
-use esuyo_tsdb::{Engine, QueryResult};
+use esuyo_tsdb::{Engine, QueryResult, Value};
 
 /// `$t` is the table and `$r` its join partner. Queries without ORDER BY
 /// are compared as multisets.
@@ -58,13 +58,28 @@ pub const QUERIES: &[&str] = &[
     "SELECT ts, count(*), sum(b) FROM $t SAMPLE BY 1d ORDER BY ts",
 ];
 
+/// As in PostgreSQL, `sum` over BIGINT is `numeric` while over the
+/// narrower integers it is `bigint`; whole numbers compare by value.
+fn whole_as_long(value: &Value) -> Value {
+    if let Value::Numeric(d) = value {
+        if let Ok(n) = d.to_string().parse::<i64>() {
+            return Value::Long(n);
+        }
+    }
+    value.clone()
+}
+
 fn answer(engine: &Engine, query: &str, table: &str) -> Result<Vec<String>, String> {
     let sql = query
         .replace("$t", table)
         .replace("$r", &format!("{table}_r"));
     match engine.execute(&sql) {
         Ok(QueryResult::Rows(rs)) => {
-            let mut rows: Vec<String> = rs.rows().iter().map(|r| format!("{r:?}")).collect();
+            let mut rows: Vec<String> = rs
+                .rows()
+                .iter()
+                .map(|r| format!("{:?}", r.iter().map(whole_as_long).collect::<Vec<_>>()))
+                .collect();
             if !query.contains(" ORDER BY ") {
                 rows.sort();
             }

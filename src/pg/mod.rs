@@ -1284,6 +1284,7 @@ fn pg_type_of(ty: SqlType) -> Type {
         // Same OID as result rows report for string columns.
         SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
+        SqlType::Numeric(_) => Type::NUMERIC,
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -1298,7 +1299,7 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Long => 8,
         SqlType::Real => 4,
         SqlType::Float => 8,
-        SqlType::Symbol | SqlType::Text | SqlType::Null => -1,
+        SqlType::Symbol | SqlType::Text | SqlType::Null | SqlType::Numeric(_) => -1,
         SqlType::Timestamp => 8,
     }
 }
@@ -1330,6 +1331,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 crate::ResultColumn::Long(_) => (Type::INT8, 8),
                 crate::ResultColumn::Real(_) => (Type::FLOAT4, 4),
                 crate::ResultColumn::Float(_) => (Type::FLOAT8, 8),
+                crate::ResultColumn::Numeric(_) => (Type::NUMERIC, -1),
                 crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
                 crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
                 crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
@@ -1339,7 +1341,13 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| format!("column{i}"));
-            FieldInfo::new(name, None, None, ty, field_format(format, i)).with_type_size(typlen)
+            let typmod = match rs.column_types.get(i) {
+                Some(&SqlType::Numeric(tm)) => tm,
+                _ => -1,
+            };
+            FieldInfo::new(name, None, None, ty, field_format(format, i))
+                .with_type_size(typlen)
+                .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -1559,6 +1567,7 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                 buf.put_i64(us);
             }
+            Value::Numeric(d) => buf.put_slice(&d.to_pg_binary()),
         }
     } else {
         // Byte-identical to the old `value.to_text()` route (NaN float
@@ -1571,6 +1580,7 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
             Value::Float(v) => put_f64_text(buf, *v),
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns),
+            Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
         }
     }
     if !is_null {
@@ -1740,6 +1750,10 @@ fn encode_field_from_column(
                 }
                 None => is_null = true,
             },
+            crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
+                Some(Some(d)) => buf.put_slice(&d.to_pg_binary()),
+                _ => is_null = true,
+            },
             crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
                 match col.as_text_at(row_idx) {
                     Some(Some(s)) => buf.put_slice(s.as_bytes()),
@@ -1785,6 +1799,10 @@ fn encode_field_from_column(
             crate::ResultColumn::Timestamp(v) => match v.get(row_idx).copied().flatten() {
                 Some(ns) => put_timestamp_text(buf, ns),
                 None => is_null = true,
+            },
+            crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
+                Some(Some(d)) => buf.put_slice(d.to_display_string().as_bytes()),
+                _ => is_null = true,
             },
         }
     }
@@ -1988,6 +2006,9 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
                 .ok_or_else(|| param_error("date out of range".to_string()))?;
             Ok(Value::Timestamp(ns))
         }
+        1700 => Ok(Value::Numeric(
+            crate::Decimal::from_pg_binary(bytes).map_err(|e| param_error(e.to_string()))?,
+        )),
         _ => {
             let text = String::from_utf8(bytes.to_vec())
                 .map_err(|_| param_error("invalid UTF-8 in text parameter".to_string()))?;
@@ -2029,6 +2050,9 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
             text.trim()
                 .parse::<f64>()
                 .map_err(|_| bad("double precision"))?,
+        ),
+        Some(1700) => Value::Numeric(
+            crate::Decimal::parse(text.trim()).map_err(|e| err_info("22P02", e.to_string()))?,
         ),
         Some(1114) | Some(1184) | Some(1082) => Value::Timestamp(
             crate::sql::value::parse_timestamp_ns(text).map_err(|_| bad("timestamp"))?,
@@ -2259,6 +2283,10 @@ impl QueryParser for PgQueryParser {
                             field_format(column_format, i),
                         )
                         .with_type_size(pg_type_size(col.ty))
+                        .with_type_modifier(match col.ty {
+                            SqlType::Numeric(tm) => tm,
+                            _ => -1,
+                        })
                     })
                     .collect())
             }
@@ -5179,6 +5207,62 @@ mod tests {
     }
 
     #[test]
+    fn numeric_row_description_oid_and_typmod() {
+        // Task N3 (§12.3/§14.1): RowDescription for numeric columns
+        // reports PG type OID 1700 with the declared typmod, so
+        // clients deriving display scale see the column's scale.
+        let engine = Engine::in_memory();
+        engine
+            .execute(
+                "CREATE TABLE num_desc (ts TIMESTAMP, \
+                 amount NUMERIC(10,2), big NUMERIC(38,4), qty LONG)",
+            )
+            .expect("create numeric table");
+        engine
+            .execute(
+                "INSERT INTO num_desc VALUES \
+                 ('2026-12-11 10:00:00', 1.01, 2.5000, 7)",
+            )
+            .expect("insert numeric row");
+        let rs = match engine
+            .execute("SELECT amount, big, qty FROM num_desc")
+            .expect("select")
+        {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        let fields = fields_from_result_set(&rs, None);
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].datatype().oid(), 1700, "numeric(10,2) oid");
+        assert_eq!(*fields[0].datatype(), Type::NUMERIC);
+        assert_eq!(
+            fields[0].type_modifier(),
+            crate::types::encode_numeric_typmod(10, 2),
+            "numeric(10,2) typmod"
+        );
+        assert_eq!(fields[0].type_size(), -1, "numeric is variable-width");
+        assert_eq!(fields[1].datatype().oid(), 1700, "numeric(38,4) oid");
+        assert_eq!(
+            fields[1].type_modifier(),
+            crate::types::encode_numeric_typmod(38, 4),
+            "numeric(38,4) typmod"
+        );
+        assert_eq!(fields[2].datatype().oid(), 20, "bigint stays INT8");
+        assert_eq!(fields[2].type_modifier(), -1);
+        // Binary param decode for OID 1700 round-trips through Decimal.
+        let bin = crate::Decimal::parse("12.3400")
+            .expect("decimal")
+            .to_pg_binary();
+        assert_eq!(
+            decode_binary(1700, &bin).ok(),
+            Some(Value::Numeric(
+                crate::Decimal::parse("12.3400").expect("decimal")
+            ))
+        );
+        assert!(decode_binary(1700, &[0x7f, 0xff]).is_err());
+    }
+
+    #[test]
     fn text_param_inference() {
         assert_eq!(infer_text_value("AAPL"), Value::Text("AAPL".into()));
         assert_eq!(infer_text_value("42"), Value::Long(42));
@@ -5449,6 +5533,7 @@ mod tests {
                 crate::ResultColumn::Long(x.clone()),
                 crate::ResultColumn::Long(y.clone()),
             ],
+            column_types: Vec::new(),
         };
         let t0 = std::time::Instant::now();
         let mut sink: usize = 0;
@@ -5553,6 +5638,10 @@ mod tests {
                         _ => is_null = true,
                     }
                 }
+                crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
+                    Some(Some(d)) => buf.put_slice(&d.to_pg_binary()),
+                    _ => is_null = true,
+                },
             }
         } else if let crate::ResultColumn::Real(v) = col {
             match v.get(row_idx).copied().flatten() {
@@ -5588,6 +5677,7 @@ mod tests {
                 Value::Long(v) => buf.put_i64(*v),
                 Value::Float(v) => buf.put_f64(*v),
                 Value::Text(s) => buf.put_slice(s.as_bytes()),
+                Value::Numeric(d) => buf.put_slice(&d.to_pg_binary()),
                 Value::Timestamp(ns) => {
                     let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                     buf.put_i64(us);
@@ -5806,6 +5896,7 @@ mod tests {
                 let rs = ResultSet {
                     column_names: vec!["c".to_string()],
                     columns: vec![col.clone()],
+                    column_types: Vec::new(),
                 };
                 let fields = fields_from_result_set(&rs, fmt.as_ref());
                 for i in 0..col.len() {
@@ -5910,6 +6001,7 @@ mod tests {
                 crate::ResultColumn::Float(a.clone()),
                 crate::ResultColumn::Long(x.clone()),
             ],
+            column_types: Vec::new(),
         };
         for fmt in [None, Some(Format::UnifiedBinary)] {
             let rs = mk_rs();
@@ -5935,6 +6027,7 @@ mod tests {
         let rs = ResultSet {
             column_names: vec!["c".to_string()],
             columns: vec![crate::ResultColumn::Long(Vec::new())],
+            column_types: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, None);
         let mut stream = Box::pin(row_stream(rs, fields));

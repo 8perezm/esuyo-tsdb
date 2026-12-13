@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,9 +20,9 @@ use esuyo_tsdb::{
     ALTER_FAULT_MID_SCHEMA, ALTER_FAULT_PRE_FLIP,
 };
 use esuyo_tsdb::{
-    Batch, ColumnData, ColumnDef, ColumnDefault, ColumnType, Database, Date, Engine, EngineOptions,
-    Error, LogRecord, QueryResult, RecordKind, ReplConfig, ReplState, Value, FLOAT_NULL, INT_NULL,
-    LONG_NULL, REAL_NULL, SHORT_NULL,
+    Batch, ColumnData, ColumnDef, ColumnDefault, ColumnType, Database, Date, Decimal, Engine,
+    EngineOptions, Error, LogRecord, QueryResult, RecordKind, ReplConfig, ReplState, Value,
+    FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, SHORT_NULL,
 };
 
 /// Serializes every ALTER-executing test in this file: the ALTER
@@ -1748,11 +1748,18 @@ fn alter_record(
     final_schema: Vec<ColumnDef>,
     ops: Vec<AlterOp>,
 ) -> LogRecord {
+    // Real ALTER txids are unique per record; reuse across two
+    // alters on one engine would let the second publish mistake
+    // the first alter's `.alter-complete` marker (txid-keyed) for
+    // its own flipped generation. Allocate a fresh txid per
+    // constructed record (applying the same record twice keeps it).
+    static NEXT_TXID: AtomicU64 = AtomicU64::new(77);
+    let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed);
     LogRecord::new(
         1,
         1,
         RecordKind::AlterTable {
-            txid: 77,
+            txid,
             table: "t".to_string(),
             expected_version,
             final_schema,
@@ -2516,26 +2523,84 @@ fn alter_variable_numeric_fails_unsupported() {
             vec![vec![Value::Long(1)]]
         );
     }
-    // Disk: retype to a fixed-tier numeric also cannot materialise
-    // yet (numeric storage lands in N3/N6): clean Unsupported.
+    // Disk: retype to a fixed-tier numeric materialises (task N3):
+    // LONG -> numeric(10,2) converts in place, and ADD COLUMN on
+    // the F16 tier fills its numeric default over existing rows.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("db");
         let engine = Engine::open(&root).expect("open");
         ok(&engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
         ok(&engine, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)");
-        let res = apply(
+        apply(
             &engine,
             two_col(col_numeric("n", "numeric(10,2)")),
             vec![retype_op(2, None)],
-        );
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "numeric(10,2) retype: {res:?}"
-        );
+        )
+        .expect("fixed-tier numeric retype applies");
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
-            vec![vec![Value::Long(1)]]
+            vec![vec![Value::Numeric(Decimal::parse("1.00").unwrap())]]
+        );
+        let mut final_schema = two_col(col_numeric("n", "numeric(10,2)"));
+        let mut amount = col_numeric("amount", "numeric(20,2)");
+        amount.default = Some(ColumnDefault::Numeric(
+            Decimal::parse("2.50").expect("default decimal"),
+        ));
+        final_schema.push(amount);
+        engine
+            .apply_log_record(&alter_record(
+                2,
+                final_schema,
+                vec![AlterOp::AddColumn { id: 3 }],
+            ))
+            .expect("add F16 numeric column with default");
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t"),
+            vec![vec![Value::Numeric(Decimal::parse("2.50").unwrap())]]
+        );
+        // Omission-fill on the mem/disk insert path takes the default.
+        ok(
+            &engine,
+            "INSERT INTO t (ts, n) VALUES ('2026-12-11 11:00:00', 5)",
+        );
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t ORDER BY ts DESC LIMIT 1"),
+            vec![vec![Value::Numeric(Decimal::parse("2.50").unwrap())]]
+        );
+    }
+    // Mem: fixed-tier numeric retype + ADD COLUMN execute too.
+    {
+        let engine = Engine::in_memory();
+        ok(&engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
+        ok(&engine, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 7)");
+        engine
+            .apply_log_record(&alter_record(
+                1,
+                two_col(col_numeric("n", "numeric(10,2)")),
+                vec![retype_op(2, None)],
+            ))
+            .expect("mem fixed-tier numeric retype applies");
+        assert_eq!(
+            value_rows(&engine, "SELECT n FROM t"),
+            vec![vec![Value::Numeric(Decimal::parse("7.00").unwrap())]]
+        );
+        let mut final_schema = two_col(col_numeric("n", "numeric(10,2)"));
+        let mut amount = col_numeric("amount", "numeric(20,2)");
+        amount.default = Some(ColumnDefault::Numeric(
+            Decimal::parse("3.25").expect("default decimal"),
+        ));
+        final_schema.push(amount);
+        engine
+            .apply_log_record(&alter_record(
+                2,
+                final_schema,
+                vec![AlterOp::AddColumn { id: 3 }],
+            ))
+            .expect("mem add F16 numeric column with default");
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t"),
+            vec![vec![Value::Numeric(Decimal::parse("3.25").unwrap())]]
         );
     }
     // Mem: retype to unconstrained numeric, and ADD numeric(39,0).

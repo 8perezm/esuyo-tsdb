@@ -608,6 +608,16 @@ impl crate::Engine {
                     bytes.extend_from_slice(&x.to_le_bytes());
                 }
             }
+            ColumnData::Numeric8(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ColumnData::Numeric16(v) => {
+                for x in v {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
             ColumnData::SymbolStr(_) => {
                 return Err(Error::CorruptLog(
                     "uninterned symbol strings reached a staging write".into(),
@@ -648,6 +658,8 @@ impl crate::Engine {
                 ColumnData::Symbol(v) => v.truncate(to),
                 ColumnData::SymbolStr(v) => v.truncate(to),
                 ColumnData::Timestamp(v) => v.truncate(to),
+                ColumnData::Numeric8(v) => v.truncate(to),
+                ColumnData::Numeric16(v) => v.truncate(to),
             }
         }
     }
@@ -671,8 +683,10 @@ impl crate::Engine {
                     ColumnType::Float => ColumnData::Float(Vec::new()),
                     ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
                     ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
-                    // Numeric storage lands in task N3.
-                    ColumnType::Numeric => ColumnData::Long(Vec::new()),
+                    ColumnType::Numeric => match def.precision() {
+                        Some(p) if p >= 19 => ColumnData::Numeric16(Vec::new()),
+                        _ => ColumnData::Numeric8(Vec::new()),
+                    },
                 })
                 .collect();
         }
@@ -695,6 +709,8 @@ impl crate::Engine {
                 (ColumnData::Float(a), ColumnData::Float(b)) => a.extend_from_slice(b),
                 (ColumnData::SymbolStr(a), ColumnData::SymbolStr(b)) => a.extend_from_slice(b),
                 (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a.extend_from_slice(b),
+                (ColumnData::Numeric8(a), ColumnData::Numeric8(b)) => a.extend_from_slice(b),
+                (ColumnData::Numeric16(a), ColumnData::Numeric16(b)) => a.extend_from_slice(b),
                 _ => {
                     return Err(Error::CorruptLog(
                         "TxChunk mem staging column type mismatch".into(),

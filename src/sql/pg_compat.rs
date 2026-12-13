@@ -59,6 +59,7 @@ const OID_BPCHAR: u32 = 1042;
 const OID_TIMESTAMP: u32 = 1114;
 const OID_TIMESTAMPTZ: u32 = 1184;
 const OID_DATE: u32 = 1082;
+const OID_NUMERIC: u32 = 1700;
 
 fn is_int_oid(oid: Option<u32>) -> bool {
     matches!(
@@ -495,6 +496,17 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
                 number_value(&format_float(*f))
             }
         }
+        Value::Numeric(d) => {
+            let text = d.to_display_string();
+            if is_text_oid(hint) {
+                string_value(&text)
+            } else {
+                cast_expr(
+                    string_value(&text),
+                    sast::DataType::Numeric(sast::ExactNumberInfo::None),
+                )
+            }
+        }
         Value::Text(s) => {
             if is_ts_oid(hint) {
                 sast::Expr::TypedString(sast::TypedString {
@@ -511,6 +523,11 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
                 )
             } else if hint == Some(OID_BOOL) {
                 cast_expr(string_value(s), sast::DataType::Boolean)
+            } else if hint == Some(OID_NUMERIC) {
+                cast_expr(
+                    string_value(s),
+                    sast::DataType::Numeric(sast::ExactNumberInfo::None),
+                )
             } else {
                 string_value(s)
             }
@@ -737,7 +754,11 @@ fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
     // 10,000 `UNION ALL` legs would build a left-deep SetOperation
     // tree 10,000 deep, whose planner recursion and drop overflow
     // small stacks. UNION ALL is associative, so the balanced tree
-    // is equivalent, and each chunk parse stays shallow.
+    // is equivalent, and each chunk parse stays shallow. Chunks
+    // stay small (32 legs): a chunk's UNION tree is left-deep, and
+    // planner/drop recursion over the combined tree must stay far
+    // inside a 2 MiB stack (task N3 frame growth pushed the old
+    // 256-leg chunk depth over it).
     let dialect = sqlparser::dialect::GenericDialect {};
     let mut outer = match sqlparser::parser::Parser::parse_sql(&dialect, "SELECT 1")
         .ok()?
@@ -749,7 +770,7 @@ fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
     };
     let mut bodies: std::collections::VecDeque<Box<sast::SetExpr>> =
         std::collections::VecDeque::new();
-    for chunk in rows.chunks(256) {
+    for chunk in rows.chunks(32) {
         let sql = chunk.join(" UNION ALL ");
         let parsed = sqlparser::parser::Parser::parse_sql(&dialect, &sql).ok()?;
         match parsed.into_iter().next()? {
@@ -4858,6 +4879,14 @@ fn render_column_default(default: &ColumnDefault) -> String {
                 s
             }
         }
+        ColumnDefault::Numeric(d) => {
+            let s = d.to_display_string();
+            if s == "Infinity" || s == "-Infinity" || s == "NaN" {
+                format!("'{s}'")
+            } else {
+                s
+            }
+        }
         ColumnDefault::Symbol(s) => format!("'{}'", s.replace('\'', "''")),
         ColumnDefault::Timestamp(ns) => format!("'{}'", format_timestamp_ns(*ns)),
     }
@@ -5217,7 +5246,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     Some(dflt) => txt(&render_column_default(dflt)),
                     None => nul(),
                 },
-                lng(-1),
+                lng(i64::from(cdef.typmod)),
                 lng(0),
                 txt(""),
                 txt(""),
@@ -5262,7 +5291,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_type ---
-    let builtin_types: [(i64, &str, i64, &str); 14] = [
+    let builtin_types: [(i64, &str, i64, &str); 15] = [
         (16, "bool", 1, "B"),
         (20, "int8", 8, "N"),
         (21, "int2", 2, "N"),
@@ -5277,6 +5306,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (19, "name", 64, "S"),
         (26, "oid", 4, "N"),
         (2205, "regclass", 4, "N"),
+        (1700, "numeric", -1, "N"),
     ];
     defs.push((
         "pg_type".into(),

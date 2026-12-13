@@ -91,7 +91,8 @@ fn empty_table_all_types_cluster_survive_restart() {
         ok(
             &engine,
             "CREATE TABLE t (b BOOLEAN, s SMALLINT, i INTEGER, l LONG, r REAL, \
-             f DOUBLE, sym SYMBOL, ts TIMESTAMP) CLUSTER BY (sym)",
+             f DOUBLE, sym SYMBOL, ts TIMESTAMP, n8 NUMERIC(10,2), n16 NUMERIC(38,4)) \
+             CLUSTER BY (sym)",
         );
         assert_eq!(count(&engine, "t"), 0);
     }
@@ -117,8 +118,16 @@ fn empty_table_all_types_cluster_survive_restart() {
             ColumnType::Float,
             ColumnType::Symbol,
             ColumnType::Timestamp,
+            ColumnType::Numeric,
+            ColumnType::Numeric,
         ]
     );
+    let precisions: Vec<Option<u32>> = disk_schema(&root, "t")
+        .iter()
+        .skip(8)
+        .map(|c| c.precision().map(u32::from))
+        .collect();
+    assert_eq!(precisions, [Some(10), Some(38)]);
     let db = Database::open(&root).expect("db");
     assert_eq!(db.table("t").expect("t").cluster_by(), Some("sym"));
     assert!(root.join("t.cluster").exists(), "cluster config persisted");
