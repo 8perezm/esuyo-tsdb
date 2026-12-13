@@ -291,12 +291,20 @@ fn newest_snapshot_sibling(root: &Path) -> Result<Option<PathBuf>> {
     let name = name.to_string_lossy();
     let old_prefix = format!("{name}.old-");
     let diverged_prefix = format!("{name}.diverged-");
+    let incoming_prefix = format!("{name}.incoming-");
     let parent = root
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    // A `.diverged-` copy is KEPT after a successful install (it holds
+    // the node's set-aside data), so on its own it must neither be
+    // restored as live data nor block an empty root. It is the live
+    // data only if an install was interrupted, which leaves the
+    // `.incoming-` tree behind. `.old-` copies are removed on success.
+    let mut best_diverged: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut interrupted = false;
     let rd = match fs::read_dir(&parent) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -310,22 +318,35 @@ fn newest_snapshot_sibling(root: &Path) -> Result<Option<PathBuf>> {
         }
         let fname = entry.file_name();
         let fname = fname.to_string_lossy();
-        if !fname.starts_with(&old_prefix) && !fname.starts_with(&diverged_prefix) {
+        if fname.starts_with(&incoming_prefix) {
+            interrupted = true;
             continue;
         }
+        let diverged = fname.starts_with(&diverged_prefix);
+        if !diverged && !fname.starts_with(&old_prefix) {
+            continue;
+        }
+        let slot = if diverged {
+            &mut best_diverged
+        } else {
+            &mut best
+        };
         let modified = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        let replace = match &best {
+        let replace = match slot {
             None => true,
             Some((best_time, best_path)) => {
                 modified > *best_time || (modified == *best_time && path > *best_path)
             }
         };
         if replace {
-            best = Some((modified, path));
+            *slot = Some((modified, path));
         }
+    }
+    if interrupted {
+        best = best.max(best_diverged);
     }
     Ok(best.map(|(_, p)| p))
 }
@@ -933,6 +954,29 @@ mod tests {
     /// must refuse to boot empty (the sibling is the only copy of
     /// the live data; booting empty would diverge under the same
     /// identity).
+    #[test]
+    fn f03_kept_diverged_copy_is_never_restored_on_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let kept = dir.path().join("db.diverged-999-1");
+        seed_db(&kept);
+        // The operator wiped the data directory to rebuild the node.
+        let db = Database::open(&root).expect("fresh open");
+        assert!(db.table("t").is_err(), "divergent data must stay aside");
+        assert!(kept.is_dir(), "the kept copy is left alone");
+    }
+
+    #[test]
+    fn f03_interrupted_diverged_install_is_restored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let aside = dir.path().join("db.diverged-999-1");
+        seed_db(&aside);
+        fs::create_dir_all(dir.path().join("db.incoming-999-2")).expect("incoming");
+        let db = Database::open(&root).expect("open must restore the sibling");
+        db.table("t").expect("table restored");
+    }
+
     #[test]
     fn f03_open_refuses_empty_root_with_old_sibling() {
         let dir = tempfile::tempdir().expect("tempdir");
