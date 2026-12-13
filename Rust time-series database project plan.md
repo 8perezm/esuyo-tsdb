@@ -151,3 +151,11 @@ Match the types and storage sizes of [PostgreSQL Table 8.2](https://www.postgres
 | `bigserial` | 8 bytes | 1 to 9223372036854775807 | missing |
 
 NULL is currently a reserved value inside the column (as in kdb+), so the lowest value of each signed integer type cannot be stored unless that changes.
+
+#### Decisions (13 Dec 2026, settled; do not reopen without the owner)
+
+The owner left these to the lead.
+
+1. **NULL stays a reserved value inside the column**, as in kdb+. No separate NULL map. So `smallint` holds -32767 to 32767, `integer` -2147483647 to 2147483647 and `bigint` -9223372036854775807 to 9223372036854775807: one value fewer than PostgreSQL at the bottom of each range. Storing that value is an out-of-range error, never a silent NULL.
+2. **`numeric(p,s)` with p up to 38 is stored fixed-width:** 8 bytes for p up to 18, 16 bytes for p up to 38. Larger or unspecified precision uses variable-length storage.
+3. **Each declared type gets its own width** (`smallint` 2 bytes, `integer` and `real` 4 bytes) and its range is enforced. Today `SMALLINT` and `INTEGER` are stored as 64-bit and `REAL` as `DOUBLE`, without range checks. Existing tables keep their current types.
