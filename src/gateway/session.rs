@@ -263,6 +263,19 @@ struct Session {
     /// `ErrorResponse` during the current attempt; consumed (and
     /// reset) by `attempt_on_node`'s metrics wrapper.
     attempt_saw_error: bool,
+    /// Node whose backend connection is in extended-protocol
+    /// error-skip state (waiting for a `Sync`) because a
+    /// Flush-terminated batch errored there and no `Sync` has been
+    /// forwarded to it since. The next Sync-only client batch is
+    /// pinned to this node; any other batch first resyncs it with
+    /// a synthesized `Sync` (drained internally) so later batches
+    /// routed there are not silently skipped by the backend.
+    awaiting_sync: Option<usize>,
+    /// A gateway-virtual Flush-terminated batch was answered
+    /// without a `Sync`: the client's next Sync-only batch is
+    /// answered by the gateway itself (its `ReadyForQuery` carries
+    /// the gateway's tx status), not forwarded to a backend.
+    pending_sync_virtual: bool,
 }
 
 impl Session {
@@ -392,6 +405,46 @@ impl Session {
             }
             Err(_) => false,
         }
+    }
+
+    /// Drain a backend connection that a Flush-terminated batch
+    /// left in extended-protocol error-skip state: send it a
+    /// `Sync` and consume the answering `ReadyForQuery` here, so
+    /// the connection is clean for whichever batch lands on it
+    /// next. The `ReadyForQuery` is not forwarded (the client
+    /// never sees a second one for the batch it already got its
+    /// error from); its tx-status byte is still tracked.
+    async fn resync_node(&mut self, node: usize) {
+        let Ok(mut conn) = self.get_backend(node).await else {
+            self.awaiting_sync = None;
+            return;
+        };
+        let sync = proto::frame_bytes(b'S', &[]);
+        let mut ok = conn.write_raw(&sync).await.is_ok();
+        if ok {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), conn.read_message()).await {
+                    Ok(Ok(Some((b'Z', payload)))) => {
+                        if !payload.is_empty() {
+                            self.tx_status = payload[0];
+                        }
+                        break;
+                    }
+                    Ok(Ok(Some(_))) => continue,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            self.put_backend(node, conn);
+        } else {
+            self.cluster.mark_unhealthy(node).await;
+            self.discard_backend(node, conn).await;
+        }
+        self.awaiting_sync = None;
     }
 }
 
@@ -832,6 +885,8 @@ pub async fn handle_connection(
         pid,
         spread_counter: 0x2545_F491_4F6C_DD1D,
         attempt_saw_error: false,
+        awaiting_sync: None,
+        pending_sync_virtual: false,
     };
 
     // ---- batch loop ----
@@ -871,40 +926,37 @@ where
 // Batch reading
 // ---------------------------------------------------------------------
 
-/// Heuristic for `read_batch`: does this frontend message carry a
-/// COPY statement (Parse query or simple Query text)?
-fn batch_msg_is_copy(msg: &FrontendMsg) -> bool {
-    let sql = match msg.tag {
-        b'P' => parse_parse(&msg.payload).map(|(_, q)| q),
-        b'Q' => parse_query(&msg.payload),
-        _ => None,
-    };
-    sql.is_some_and(|q| looks_like_copy(&q))
+/// Number of terminal backend responses a Flush-terminated batch
+/// (`Parse|Bind|Describe|Execute|Close … Flush`, no `Sync`)
+/// produces: one per Parse (`ParseComplete`), Bind
+/// (`BindComplete`), Describe (the `RowDescription`/`NoData`, not
+/// the preceding `ParameterDescription`), Execute
+/// (`CommandComplete`/`PortalSuspended`) and Close
+/// (`CloseComplete`). An `ErrorResponse` also terminates its
+/// message — and, extended-protocol error recovery being what it
+/// is, ends the batch there (the backend sends nothing more until
+/// the client's `Sync`).
+fn expected_terminals(msgs: &[FrontendMsg]) -> usize {
+    msgs.iter()
+        .filter(|m| matches!(m.tag, b'P' | b'B' | b'D' | b'E' | b'C'))
+        .count()
 }
 
-fn looks_like_copy(sql: &str) -> bool {
-    let mut s = sql.trim_start();
-    loop {
-        if let Some(rest) = s.strip_prefix("--") {
-            s = match rest.find('\n') {
-                Some(i) => rest[i + 1..].trim_start(),
-                None => return false,
-            };
-        } else if let Some(rest) = s.strip_prefix("/*") {
-            s = match rest.find("*/") {
-                Some(i) => rest[i + 2..].trim_start(),
-                None => return false,
-            };
-        } else {
-            break;
-        }
-    }
-    let lower = s.to_ascii_lowercase();
-    lower.starts_with("copy")
-        && !lower[4..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+fn is_terminal_tag(tag: u8) -> bool {
+    matches!(tag, b'1' | b'2' | b'3' | b'T' | b'n' | b's' | b'C')
+}
+
+/// Whether a batch closes with a `Sync` (or is a simple `Query`),
+/// so the backend answers it with `ReadyForQuery`.
+fn batch_sync_terminated(msgs: &[FrontendMsg]) -> bool {
+    msgs.iter().any(|m| matches!(m.tag, b'S' | b'Q'))
+}
+
+/// Whether every message is a mere `Flush`/`Sync` (nothing that
+/// executes): such batches only make sense on the backend whose
+/// error-skip state (or virtual unsynced state) they close.
+fn batch_sync_only(msgs: &[FrontendMsg]) -> bool {
+    !msgs.is_empty() && msgs.iter().all(|m| matches!(m.tag, b'S' | b'H'))
 }
 
 async fn read_batch<R>(
@@ -946,11 +998,19 @@ where
         if terminate || tag == b'Q' || tag == b'S' {
             return Ok(Some(msgs));
         }
-        // pgjdbc flushes (instead of syncing) after Execute for COPY,
-        // then waits for CopyInResponse before sending CopyData:
-        // a batch carrying a COPY statement must end at Flush or the
-        // copy-in pump (in attempt_on_node) can never start.
-        if tag == b'H' && msgs.iter().any(batch_msg_is_copy) {
+        // A Flush ends the batch too. Pipelined clients (psycopg
+        // pipeline mode, pgjdbc) Flush after each execute and then
+        // wait for that execute's responses *without* a Sync: a
+        // batch that only ends at Sync deadlocks against them (the
+        // gateway waits for more client frames, the client waits
+        // for responses). This also covers pgjdbc's COPY shape
+        // (Flush after Execute, then CopyData once CopyInResponse
+        // arrives), which the copy-in pump in attempt_on_node
+        // needs. Further client frames stay buffered for the next
+        // batch; the relay ends a Flush-terminated batch when
+        // every executed message has produced its terminal
+        // response (see expected_terminals).
+        if tag == b'H' {
             return Ok(Some(msgs));
         }
     }
@@ -1793,7 +1853,19 @@ impl Session {
             let mut copy_phase = false;
             let extended = !msgs.iter().any(|m| m.tag == b'Q');
             let mut pump = CopyPump::new(extended);
+            // Flush-terminated batches (no Sync, not a simple Query)
+            // get no ReadyForQuery: the relay ends when every
+            // message's terminal response arrived (or at the first
+            // ErrorResponse, after which the backend waits for the
+            // client's Sync). Sync-terminated batches keep the
+            // classic end-at-ReadyForQuery relay.
+            let sync_terminated = batch_sync_terminated(msgs);
+            let expected = expected_terminals(msgs);
+            let mut terminals = 0usize;
             loop {
+                if expected == 0 && !sync_terminated {
+                    break; // bare Flush: the backend answers nothing
+                }
                 let next = if copy_phase {
                     match conn
                         .read_message_pumping_client(read, self.cfg.max_frame_bytes, &mut pump)
@@ -1897,6 +1969,33 @@ impl Session {
                             }
                             out.clear();
                             forwarded = true;
+                        }
+                        if is_terminal_tag(tag) {
+                            terminals += 1;
+                        }
+                        // ReadyForQuery is still coming when the
+                        // batch was Sync-terminated, or when the
+                        // COPY pump already forwarded the client's
+                        // Sync to the backend.
+                        let z_expected = sync_terminated || (copy_phase && pump.client_done());
+                        if !z_expected && expected > 0 && terminals >= expected {
+                            if proto::write_raw(write, &out).await.is_err() {
+                                outcome = AttemptOutcome::ClientGone;
+                            }
+                            break;
+                        }
+                        if tag == b'E' && !z_expected {
+                            // The backend discards everything until
+                            // the client's Sync: nothing more is
+                            // coming for this batch. A not-yet-
+                            // forwarded 25006 keeps the retry-on-
+                            // leader semantics of the Z path.
+                            if suppress_not_leader && saw_not_leader && !forwarded {
+                                outcome = AttemptOutcome::RefusedNotLeader;
+                            } else if proto::write_raw(write, &out).await.is_err() {
+                                outcome = AttemptOutcome::ClientGone;
+                            }
+                            break;
                         }
                     }
                     Ok(None) | Err(_) => {
@@ -2110,6 +2209,8 @@ impl Session {
         W: tokio::io::AsyncWrite + Unpin,
     {
         let plan = self.plan_batch(msgs);
+        let sync_only = batch_sync_only(msgs);
+        let sync_terminated = batch_sync_terminated(msgs);
 
         // --- gateway-virtual batches ---
         if plan.virtual_batch {
@@ -2124,14 +2225,39 @@ impl Session {
                 }
             } else {
                 let _ = self.answer_extended_virtual(write, msgs).await;
+                if !sync_terminated {
+                    // Answered at Flush: the client's Sync, when it
+                    // comes, is answered here too (see below).
+                    self.pending_sync_virtual = true;
+                }
                 return;
+            }
+        }
+
+        // A Flush-terminated batch that errored left its backend in
+        // error-skip state. A Sync-only batch closes that state on
+        // the same node; any other batch first resyncs the node
+        // with a synthesized Sync so its queued work is not lost.
+        if sync_only && self.pending_sync_virtual {
+            let _ = self.answer_extended_virtual(write, msgs).await;
+            if msgs.iter().any(|m| m.tag == b'S') {
+                self.pending_sync_virtual = false;
+            }
+            return;
+        }
+        if let Some(pnode) = self.awaiting_sync {
+            if !sync_only {
+                self.resync_node(pnode).await;
             }
         }
 
         let infos = self.cluster.snapshot().await;
         let leader = self.leader(&infos);
         let consistency = self.effective_consistency(&plan);
-        let pinned = self.tx_pin.or(plan.portal_pin);
+        let pinned =
+            self.tx_pin
+                .or(plan.portal_pin)
+                .or(if sync_only { self.awaiting_sync } else { None });
         let retryable = plan.decision == RouteDecision::ReadRoute && pinned.is_none();
         // Phase 7f Bug #23: an unpinned leader-bound (write) batch is
         // retried across a leader change — on a transport failure
@@ -2191,6 +2317,18 @@ impl Session {
                     } else if self.tx_pin.is_none() {
                         self.tx_pin = Some(node);
                     }
+                    // Track extended-protocol error-skip state for
+                    // Flush-terminated batches: an errored one
+                    // leaves its backend waiting for a Sync; a
+                    // Sync-terminated batch (in particular the
+                    // pinned Sync-only batch) clears it.
+                    if sync_terminated {
+                        if self.awaiting_sync == Some(node) {
+                            self.awaiting_sync = None;
+                        }
+                    } else if self.attempt_saw_error {
+                        self.awaiting_sync = Some(node);
+                    }
                     return;
                 }
                 AttemptOutcome::ClientGone => return,
@@ -2224,6 +2362,11 @@ impl Session {
                     self.log(&format!(
                         "batch refused 25006 by node {node}; leader_wait={leader_wait}"
                     ));
+                    if !sync_terminated && self.attempt_saw_error {
+                        // That backend is in error-skip state now;
+                        // resync it before any later batch reuses it.
+                        self.awaiting_sync = Some(node);
+                    }
                     if leader_wait {
                         if let Some(next) =
                             self.wait_for_leader(Some(node), &mut leader_deadline).await

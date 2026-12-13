@@ -911,3 +911,58 @@ async fn describe_c_main_listing_queries_replay() {
 
     server.shutdown().await;
 }
+
+/// pgjdbc savepoint cycle + transaction-isolation GUCs over the wire:
+/// SAVEPOINT/RELEASE are accepted no-ops inside a transaction block
+/// (25P01 outside), ROLLBACK TO clears the aborted state exactly like
+/// PostgreSQL, and SHOW/SET TRANSACTION ISOLATION LEVEL round-trip
+/// (pgjdbc `getTransactionIsolation` issues the SHOW).
+#[tokio::test(flavor = "multi_thread")]
+async fn savepoint_cycle_and_isolation_level() {
+    let (client, server) = connect().await;
+
+    // Outside a transaction block: 25P01, as in PostgreSQL.
+    let err = try_simple(&client, "SAVEPOINT s1")
+        .await
+        .err()
+        .expect("must error");
+    assert!(err.contains("25P01"), "savepoint outside tx: {err}");
+
+    must_run(&client, "BEGIN").await;
+    must_run(&client, "SAVEPOINT s1").await;
+    let run = must_run(&client, "SHOW TRANSACTION ISOLATION LEVEL").await;
+    assert_eq!(
+        run.rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref()),
+        Some("read committed")
+    );
+    must_run(&client, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE").await;
+    let run = must_run(&client, "SHOW TRANSACTION ISOLATION LEVEL").await;
+    assert_eq!(
+        run.rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref()),
+        Some("serializable")
+    );
+
+    // Force the aborted state; further commands get 25P02 until
+    // ROLLBACK TO SAVEPOINT clears it.
+    let _ = try_simple(&client, "SELECT nosuchcol FROM trades").await;
+    let err = try_simple(&client, "SELECT 1")
+        .await
+        .err()
+        .expect("aborted tx keeps erroring");
+    assert!(
+        err.contains("25P02"),
+        "aborted tx must reject SELECT: {err}"
+    );
+    must_run(&client, "ROLLBACK TO SAVEPOINT s1").await;
+    must_run(&client, "SELECT 1").await;
+    must_run(&client, "RELEASE SAVEPOINT s1").await;
+    must_run(&client, "COMMIT").await;
+
+    server.shutdown().await;
+}

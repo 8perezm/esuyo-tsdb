@@ -1225,6 +1225,10 @@ fn session_setting_value(key: &str) -> String {
         "standard_conforming_strings" => "on".into(),
         "search_path" => "\"$user\", public".into(),
         "is_superuser" => "on".into(),
+        "transaction_isolation" | "default_transaction_isolation" => "read committed".into(),
+        "bytea_output" => "hex".into(),
+        "server_version_num" => "160000".into(),
+        "max_index_keys" => "32".into(),
         _ => String::new(),
     }
 }
@@ -1622,6 +1626,52 @@ pub fn apply_function_scalar(
                     let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
                     if inner.trim().is_empty() {
                         return Ok(Value::Long(0));
+                    }
+                    let mut depth = 0i32;
+                    let mut in_quotes = false;
+                    let mut count = 1i64;
+                    let mut prev = '\0';
+                    for c in inner.chars() {
+                        if in_quotes {
+                            if c == '"' && prev != '\\' {
+                                in_quotes = false;
+                            }
+                        } else {
+                            match c {
+                                '"' => in_quotes = true,
+                                '{' => depth += 1,
+                                '}' => depth -= 1,
+                                ',' if depth == 0 => count += 1,
+                                _ => {}
+                            }
+                        }
+                        prev = c;
+                    }
+                    Ok(Value::Long(count))
+                }
+            }
+        }
+        "array_length" => {
+            // Dimension 1 only, over the PG array-literal text form.
+            // Unlike array_upper (whose empty-array 0 the psql
+            // describe rewrites rely on), array_length follows
+            // PostgreSQL: NULL for a NULL or empty array. psql 17+
+            // \l and \dp test `array_length(acl, 1) = 0` to print
+            // '(none)' for an empty-but-present acl.
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            let dim = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() || dim.is_null() {
+                return Ok(Value::Null);
+            }
+            if scalar_as_i64(dim) != Some(1) {
+                return Ok(Value::Null);
+            }
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(s) => {
+                    let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
+                    if inner.trim().is_empty() {
+                        return Ok(Value::Null);
                     }
                     let mut depth = 0i32;
                     let mut in_quotes = false;

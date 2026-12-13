@@ -2168,3 +2168,154 @@ async fn copy_then_pipelined_request_through_gateway() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// Pipelined clients (psycopg pipeline mode) Flush after each
+/// execute and consume its responses before sending any Sync. The
+/// gateway used to read batches only up to Sync, deadlocking
+/// against such clients: it waited for client frames while the
+/// client waited for the flushed responses. Flush now terminates
+/// a batch (relayed until every message's terminal response), a
+/// following Sync-only batch closes the exchange, and an errored
+/// Flush batch's backend is resynced before reuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipeline_flush_batches_through_gateway() {
+    async fn read_until(raw: &mut RawClient, stop: u8) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        loop {
+            let (tag, payload) =
+                tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+                    .await
+                    .expect("read timeout (gateway deadlock?)")
+                    .expect("raw connection closed");
+            let done = tag == stop;
+            out.push((tag, payload));
+            if done {
+                return out;
+            }
+        }
+    }
+    async fn write_frames(raw: &mut RawClient, frames: &[Vec<u8>]) {
+        let mut blob: Vec<u8> = Vec::new();
+        for f in frames {
+            blob.extend_from_slice(f);
+        }
+        raw.write.write_all(&blob).await.expect("raw write");
+        raw.write.flush().await.expect("raw flush");
+    }
+
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE pipe_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create: {msgs:?}");
+
+    // Flush-pipelined INSERT: responses arrive with no Sync sent.
+    write_frames(
+        &mut raw,
+        &[
+            parse_frame(
+                "ins",
+                "INSERT INTO pipe_t VALUES ('2026-12-11 10:00:00','P',1.0,1)",
+                &[],
+            ),
+            bind_frame("", "ins", &[], &[], &[]),
+            execute_frame("", 0),
+            frame(b'H', &[]),
+        ],
+    )
+    .await;
+    let got = read_until(&mut raw, b'C').await;
+    let tags: Vec<u8> = got.iter().map(|(t, _)| *t).collect();
+    assert_eq!(tags, vec![b'1', b'2', b'C'], "flush insert: {got:?}");
+
+    // A second flushed execute (still no Sync) sees the first row.
+    write_frames(
+        &mut raw,
+        &[
+            parse_frame("cnt", "SELECT COUNT(*) FROM pipe_t", &[]),
+            bind_frame("", "cnt", &[], &[], &[]),
+            execute_frame("", 0),
+            frame(b'H', &[]),
+        ],
+    )
+    .await;
+    let got = read_until(&mut raw, b'C').await;
+    assert_eq!(
+        data_rows(&got),
+        vec![vec![Some("1".to_string())]],
+        "{got:?}"
+    );
+
+    // Sync closes the pipeline with ReadyForQuery. A backend may emit a
+    // trailing asynchronous ParameterStatus (e.g. esuyo_last_write_seq)
+    // after the flushed INSERT's CommandComplete; real clients tolerate
+    // those interleaved, so only require an error-free exchange that ends
+    // with ReadyForQuery.
+    write_frames(&mut raw, &[sync_frame()]).await;
+    let got = read_until(&mut raw, b'Z').await;
+    assert!(error_code(&got).is_none(), "sync: {got:?}");
+    assert_eq!(got.last().map(|(t, _)| *t), Some(b'Z'), "{got:?}");
+
+    // Errored Flush batch: ErrorResponse arrives, then a Sync-only
+    // batch resyncs the (possibly different) backend, and the
+    // connection keeps working.
+    write_frames(
+        &mut raw,
+        &[
+            parse_frame("bad", "SELECT * FROM no_such_table_xyz", &[]),
+            bind_frame("", "bad", &[], &[], &[]),
+            execute_frame("", 0),
+            frame(b'H', &[]),
+        ],
+    )
+    .await;
+    let got = read_until(&mut raw, b'E').await;
+    assert_eq!(error_code(&got).as_deref(), Some("42P01"), "{got:?}");
+    write_frames(&mut raw, &[sync_frame()]).await;
+    let _ = read_until(&mut raw, b'Z').await;
+
+    // Errored Flush batch followed by more work with no Sync in
+    // between: the gateway resyncs the errored backend itself.
+    write_frames(
+        &mut raw,
+        &[
+            parse_frame("bad2", "SELECT * FROM no_such_table_xyz", &[]),
+            bind_frame("", "bad2", &[], &[], &[]),
+            execute_frame("", 0),
+            frame(b'H', &[]),
+        ],
+    )
+    .await;
+    let _ = read_until(&mut raw, b'E').await;
+    write_frames(
+        &mut raw,
+        &[
+            parse_frame("cnt2", "SELECT COUNT(*) FROM pipe_t", &[]),
+            bind_frame("", "cnt2", &[], &[], &[]),
+            execute_frame("", 0),
+            frame(b'H', &[]),
+        ],
+    )
+    .await;
+    let got = read_until(&mut raw, b'C').await;
+    assert_eq!(
+        data_rows(&got),
+        vec![vec![Some("1".to_string())]],
+        "after error resync: {got:?}"
+    );
+    write_frames(&mut raw, &[sync_frame()]).await;
+    let _ = read_until(&mut raw, b'Z').await;
+
+    let msgs = raw.roundtrip(&[query_frame("SELECT 1")]).await;
+    assert_eq!(data_rows(&msgs), vec![vec![Some("1".to_string())]]);
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
