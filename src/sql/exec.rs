@@ -11467,6 +11467,15 @@ fn try_sample_by_parted(
     if sample.key_cols.len() != 1 {
         return None;
     }
+    // This kernel emits one finished row per (partition, symbol)
+    // slice.  A bucket that is not contained in a single day —
+    // any interval that does not divide a day, e.g. 1w — can span
+    // several day partitions and would be emitted once per
+    // partition instead of merged.  Decline those shapes and let
+    // the generic path handle them.
+    if sample.interval_ns <= 0 || crate::sql::value::NS_PER_DAY % sample.interval_ns != 0 {
+        return None;
+    }
     let key_idx = sample.key_cols[0];
     // Fused-kernel shape: Count/Sum/Avg/Min/Max over plain columns.
     let fused_shape = plan.aggregates.iter().all(|d| {
