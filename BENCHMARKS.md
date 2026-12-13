@@ -1318,3 +1318,37 @@ both failures are `tests/raft_membership.rs` admin-RPC timeouts
 the cluster replicates its prefix fine and fails at the first
 membership admin command, in repl/gateway code this change does
 not touch).
+
+## Raft small-batch write throughput follow-up (raftwrites, dev-02)
+
+Measured on `miguel@192.168.5.40` with three real loopback server
+processes, psycopg autocommit client threads, and the table shape
+`trades(ts TIMESTAMP, n LONG)`. Old and new release binaries were
+alternated under the same exclusive bench lock; each value below is
+the median of three runs. The changes removed fixed per-commit-round
+work without weakening quorum fsync or ack-after-apply visibility:
+bridge collection now stops after a 0.5 ms quiet gap (hard cap stays
+2 ms), Batch coalescing splices encoded frames instead of
+decode/re-encode, the Raft log store waits on the group-commit
+flusher rather than taking a second lock-held WAL sync, periodic
+snapshots trigger every 5000 logs instead of 500, and bounded
+replication fetches stop after 32 entries with payload-length size
+estimates.
+
+| shape | old median | new median | change |
+|---|---:|---:|---:|
+| 8 clients × 100-row statements | 143,497 rows/s | **171,873 rows/s** | **+20%** |
+| 8 clients × 10-row statements | 16,061 rows/s | **20,121 rows/s** | **+25%** |
+| 16 clients × 100-row statements | 225,111 rows/s | **251,268 rows/s** | **+12%** |
+| sequential 1-row p50 latency | 1.769 ms | **1.691 ms** | no regression |
+
+Raw 8×100 runs were old 144,806 / 143,497 / 131,661 rows/s and new
+181,013 / 171,873 / 133,067 rows/s. A separate knob-tuning session
+was noisy: a 3 ms hard window looked better there, but by less than
+the inter-session variance seen between tuning sessions, so the
+shipped 0.5 ms quiet gap / 2 ms hard cap defaults were retained.
+Short A/B runs contain fewer than 5000
+log entries, so they do not measure the snapshot-policy benefit;
+that change targets sustained writes, where snapshots previously
+copied the whole data directory under the repl write lock every 500
+entries.

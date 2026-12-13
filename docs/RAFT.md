@@ -248,6 +248,32 @@ Max coalesced writes per entry: 64 (`ESUYO_RAFT_WRITE_BATCH=0`
 disables batching entirely; any decode failure falls back to
 singles in order).
 
+Follow-up (raftwrites): collection also stops after a quiet gap
+(default 0.5 ms, `ESUYO_RAFT_WRITE_BATCH_QUIET_MS`) with no new
+write arrival — concurrent writers arrive as a burst (one
+outstanding write each), so once the burst goes quiet the round
+is complete and idling out the rest of the fixed 2 ms window was
+pure latency on every round. The hard window still caps total
+collection time when arrivals keep coming, and a straggler after
+the quiet gap simply starts the next batch (order preserved).
+Coalescing splices the already-encoded payload bytes (the
+`Batch` frame format is `[kind][len][payload]` per entry) instead
+of decoding and re-encoding every statement's columns on the
+bridge's async worker. The log store no longer takes a second,
+lock-held `wal.sync()` after `append_at` — the group-commit
+flusher already fsyncs off-lock on append notification, so the
+store now waits on `synced_seq` through the flusher: exactly one
+fsync wave per batch, coalescing with concurrent appends, with
+fsync faults still surfacing as fail-stop errors. Periodic
+snapshots trigger every 5000 logs since the last one (openraft's
+default; was 500): building a snapshot copies the whole data
+directory under the repl write lock, so at 500 a write-heavy
+leader stalled apply — hence every ack — for the full copy every
+500 entries. Finally, `limited_get_log_entries` fetches at most
+one bounded batch (32 entries / ~256 KiB estimated from payload
+lengths) instead of reading up to 500 WAL entries and
+JSON-serializing each just to measure it.
+
 Measured on the contended laptop (`raft_bench`, in-process:
 3 cluster nodes + 8 client threads share 4 cores):
 
