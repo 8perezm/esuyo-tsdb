@@ -23,7 +23,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::backend::{filter_options, BackendConn, BackendStartParams, PumpError, ReplayError};
+use super::backend::{
+    filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
+};
 use super::classify::{
     classify_one, detect_virtual, extract_hint, split_statements, strip_leading_comments, Class,
     Consistency, Hint, VirtualQuery,
@@ -1789,10 +1791,12 @@ impl Session {
             // ('G'); from then on the client pump forwards CopyData/
             // CopyDone/Sync concurrently (see BackendConn).
             let mut copy_phase = false;
+            let extended = !msgs.iter().any(|m| m.tag == b'Q');
+            let mut pump = CopyPump::new(extended);
             loop {
                 let next = if copy_phase {
                     match conn
-                        .read_message_pumping_client(read, self.cfg.max_frame_bytes)
+                        .read_message_pumping_client(read, self.cfg.max_frame_bytes, &mut pump)
                         .await
                     {
                         Ok(frame) => Ok(Some(frame)),
@@ -1876,6 +1880,8 @@ impl Session {
                             // (incl. BindComplete) so the client starts
                             // streaming CopyData, then pump.
                             copy_phase = true;
+                            // A multi-statement query may COPY again.
+                            pump = CopyPump::new(extended);
                         }
                         // Flush at CommandComplete during copy-in too:
                         // extended-protocol clients may wait for it

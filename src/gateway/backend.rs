@@ -121,6 +121,43 @@ pub struct BackendConn {
     max_frame: usize,
 }
 
+/// Client-side progress of one relayed `COPY ... FROM STDIN`: which of
+/// the client's frames still belong to the COPY. `CommandComplete`
+/// reaches the client before the backend's `ReadyForQuery`, so it may
+/// pipeline its next request while the pump is still running.
+#[derive(Debug)]
+pub struct CopyPump {
+    /// Extended protocol: a `Sync` closes the exchange after
+    /// `CopyDone`/`CopyFail`. Simple protocol: nothing follows them.
+    extended: bool,
+    data_done: bool,
+    client_done: bool,
+}
+
+impl CopyPump {
+    pub fn new(extended: bool) -> Self {
+        CopyPump {
+            extended,
+            data_done: false,
+            client_done: false,
+        }
+    }
+
+    /// Record a frame forwarded to the backend. A `Sync` before
+    /// `CopyDone` (tokio-postgres sends one with `Execute`) is ignored
+    /// by the backend and does not end the COPY.
+    fn forwarded(&mut self, tag: u8) {
+        match tag {
+            b'c' | b'f' => {
+                self.data_done = true;
+                self.client_done = !self.extended;
+            }
+            b'S' if self.data_done => self.client_done = true,
+            _ => {}
+        }
+    }
+}
+
 impl BackendConn {
     pub async fn connect(
         _node_idx: usize,
@@ -336,6 +373,7 @@ impl BackendConn {
         &mut self,
         client: &mut R,
         client_max_frame: usize,
+        pump: &mut CopyPump,
     ) -> Result<(u8, Vec<u8>), PumpError>
     where
         R: tokio::io::AsyncBufRead + Unpin,
@@ -343,6 +381,14 @@ impl BackendConn {
         use tokio::io::AsyncBufReadExt as _;
         let max_frame = self.max_frame;
         loop {
+            // The client's part of this COPY is over: whatever it has
+            // sent since belongs to its next request. Leave it unread.
+            if pump.client_done {
+                return match proto::read_frame(&mut self.read, max_frame).await {
+                    Ok(Some(frame)) => Ok(frame),
+                    _ => Err(PumpError::TransportFailed),
+                };
+            }
             // `read_frame` is not cancel-safe (several `read_exact`s):
             // a `select!` over two of them drops the loser with bytes
             // already consumed, desynchronising that stream. Select on
@@ -374,6 +420,7 @@ impl BackendConn {
                 proto::write_frame(&mut self.write, tag, &payload)
                     .await
                     .map_err(|_| PumpError::TransportFailed)?;
+                pump.forwarded(tag);
             }
             // Other frontend tags are swallowed during copy-in
             // (PostgreSQL likewise ignores them mid-COPY).
