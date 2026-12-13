@@ -92,6 +92,24 @@ pub enum StatementKind {
 pub const STATEMENT_KIND_COUNT: usize = 19;
 
 impl StatementKind {
+    /// Whether statements of this kind mutate stored data (used to
+    /// enforce the engine write ban after an unrecoverable COPY
+    /// commit rollback failure; reads stay available).
+    pub fn is_write(self) -> bool {
+        matches!(
+            self,
+            StatementKind::Insert
+                | StatementKind::Create
+                | StatementKind::Drop
+                | StatementKind::Update
+                | StatementKind::Delete
+                | StatementKind::Copy
+                | StatementKind::Alter
+                | StatementKind::Truncate
+                | StatementKind::With
+        )
+    }
+
     pub const ALL: [StatementKind; STATEMENT_KIND_COUNT] = [
         StatementKind::Select,
         StatementKind::Insert,

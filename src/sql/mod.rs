@@ -42,7 +42,8 @@ pub use pg_compat::{Prepared, ResultColumnDesc};
 pub use tx::set_tx_fault;
 pub use tx::{
     TxOutcome, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
-    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH,
+    TX_FAULT_MID_SEGMENT_RENAME,
 };
 pub use value::{ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value};
 
@@ -121,6 +122,13 @@ pub struct Engine {
     pub(crate) tx_rebuild_lock: std::sync::Mutex<()>,
     /// Resolved-tx outcomes (design §5.3), pruned on take.
     pub(crate) tx_outcomes: std::sync::Mutex<tx::TxOutcomes>,
+    /// Write ban (atomic-COPY commit rollback failure): when a
+    /// commit byte-move fails AND rolling touched partitions back
+    /// to their allocated starts also fails, the physical state is
+    /// uncertain — all writes are refused until restart (reads keep
+    /// working) instead of risking further divergence.
+    write_ban: std::sync::atomic::AtomicBool,
+    write_ban_reason: std::sync::Mutex<Option<String>>,
 }
 
 impl Engine {
@@ -145,6 +153,8 @@ impl Engine {
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
             tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
+            write_ban: std::sync::atomic::AtomicBool::new(false),
+            write_ban_reason: std::sync::Mutex::new(None),
         }
     }
 
@@ -171,6 +181,8 @@ impl Engine {
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
             tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
+            write_ban: std::sync::atomic::AtomicBool::new(false),
+            write_ban_reason: std::sync::Mutex::new(None),
         };
         engine.discover_disk_tables()?;
         if engine.replication().is_some() {
@@ -389,6 +401,42 @@ impl Engine {
         }
     }
 
+    /// Ban all writes until restart (see `write_ban` field): set when
+    /// an atomic-COPY commit failed after partial byte moves and the
+    /// rollback to allocated starts also failed, so physical state
+    /// cannot be trusted. Idempotent; the first reason wins.
+    pub(crate) fn ban_writes(&self, reason: String) {
+        let mut slot = crate::lock(&self.write_ban_reason);
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+        self.write_ban
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether writes are currently banned (see [`Self::ban_writes`]).
+    pub fn writes_banned(&self) -> bool {
+        self.write_ban.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn write_ban_error(&self) -> Error {
+        let reason = crate::lock(&self.write_ban_reason)
+            .clone()
+            .unwrap_or_else(|| "unspecified".to_string());
+        Error::Repl(format!(
+            "writes disabled until restart: COPY commit rollback failed ({reason}); \
+             reads remain available"
+        ))
+    }
+
+    pub(crate) fn check_writes_allowed(&self) -> Result<()> {
+        if self.writes_banned() {
+            Err(self.write_ban_error())
+        } else {
+            Ok(())
+        }
+    }
+
     /// The on-disk root, if this is an on-disk engine.
     pub fn root(&self) -> Option<&Path> {
         self.backend.root()
@@ -460,6 +508,9 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
+        if crate::ops::StatementKind::from_sql(sql).is_write() {
+            self.check_writes_allowed()?;
+        }
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }

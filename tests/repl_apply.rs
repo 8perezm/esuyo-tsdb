@@ -577,8 +577,9 @@ use esuyo_tsdb::repl::record::{TxPartitionChunk, TxPartitionCommit, TxPlacement,
 use esuyo_tsdb::TxOutcome;
 #[cfg(feature = "fault-inject")]
 use esuyo_tsdb::{
-    set_tx_fault, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
-    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
+    set_partition_truncate_fault, set_tx_fault, TX_FAULT_AFTER_CHUNK_LAND,
+    TX_FAULT_AFTER_COMMIT_VERIFY, TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN,
+    TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
 };
 
 /// Serialize TX tests: fault injection is a process-global one-shot,
@@ -1869,27 +1870,26 @@ fn tx_fault4_after_publish_moves_redo() {
     let (_dir, engine, _state, _root) = tx_engine("tx-f4");
     seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0)]);
     engine.apply_log_record(&tx_begin(3, 205)).expect("begin");
-    engine
-        .apply_log_record(&tx_chunk(
-            4,
-            205,
-            0,
-            vec![
-                tx_part(
-                    d11(),
-                    TxPlacement::InPlace,
-                    1,
-                    &[(ts(1), "MSFT", 2.0), (ts(2), "MSFT", 3.0)],
-                ),
-                tx_part(
-                    d12(),
-                    TxPlacement::Segment,
-                    0,
-                    &[(ts(0), "AAPL", 1.0), (ts(1), "AAPL", 2.0)],
-                ),
-            ],
-        ))
-        .expect("chunk");
+    let chunk = tx_chunk(
+        4,
+        205,
+        0,
+        vec![
+            tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                1,
+                &[(ts(1), "MSFT", 2.0), (ts(2), "MSFT", 3.0)],
+            ),
+            tx_part(
+                d12(),
+                TxPlacement::Segment,
+                0,
+                &[(ts(0), "AAPL", 1.0), (ts(1), "AAPL", 2.0)],
+            ),
+        ],
+    );
+    engine.apply_log_record(&chunk).expect("chunk");
     let commit = tx_commit(
         5,
         205,
@@ -1907,15 +1907,18 @@ fn tx_fault4_after_publish_moves_redo() {
     assert_eq!(
         count(&engine, "trades"),
         1,
-        "moves done, publish deferred/dropped"
+        "moves rolled back, publish never happened"
     );
     assert_eq!(
         engine.take_tx_outcome(205),
         None,
         "outcome not yet recorded"
     );
-    // Redo is idempotent-complete: InPlace verifies at end state,
-    // Segment recognises its meta start and re-merges exactly.
+    // Redo after the rollback: WAL replay re-sends the chunk first
+    // (duplicate-skipped: in-place tail bytes stayed invisible
+    // beyond the watermark, segment bytes survived in their
+    // segment files), then the commit re-applies exactly.
+    engine.apply_log_record(&chunk).expect("chunk replay");
     engine.apply_log_record(&commit).expect("commit redo");
     assert_eq!(
         count(&engine, "trades"),
@@ -1958,15 +1961,20 @@ fn tx_fault5_mid_segment_rename_redo() {
         matches!(err, Err(Error::Io(_))),
         "fault5 must fire, got {err:?}"
     );
-    // Torn mid-rename state (a real crash stops here; recovery
-    // redoes the commit before serving reads): the first column
-    // is already renamed into the live generation at full width,
-    // the remaining columns are still segment files.
+    // Rolled-back state: the failed commit renames the already
+    // renamed column back to its segment name before returning,
+    // so the live generation is empty again and every segment is
+    // intact for a redo (a real crash would stop mid-rename; the
+    // in-process rollback is the P1 fix this test now pins).
     let part_root = root.join("2026.12.12").join("trades");
     let ts_len = std::fs::metadata(part_root.join("ts"))
         .map(|m| m.len())
         .unwrap_or(0);
-    assert_eq!(ts_len, 16, "first column renamed live (2 rows x 8 B)");
+    assert_eq!(ts_len, 0, "renamed column rolled back to its segment name");
+    assert!(
+        part_root.join(".seg-206--ts").exists(),
+        "first column restored as a segment file"
+    );
     assert!(
         part_root.join(".seg-206--sym").exists(),
         "remaining columns still segment files"
@@ -1997,4 +2005,254 @@ fn tx_fault5_mid_segment_rename_redo() {
         seg_left, 0,
         "every segment renamed into the live generation"
     );
+}
+
+/// P1 (reviewer): a failure mid-merge (after the first column's
+/// bytes landed in the live file, before the rest) must roll the
+/// partition back to its allocated start — the failed COPY leaves
+/// zero rows — and a following INSERT must land aligned right
+/// after the pre-existing rows (never interleaved with the torn
+/// merge). Redo of the same commit after the rollback also works.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_fault6_mid_merge_column_rolls_back() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, root) = tx_engine("tx-f6-merge");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0)]);
+    engine.apply_log_record(&tx_begin(3, 207)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            207,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                1,
+                &[(ts(1), "MSFT", 2.0), (ts(2), "MSFT", 3.0)],
+            )],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(5, 207, &[(d11(), TxPlacement::Segment, 1, 2)]);
+    set_tx_fault(TX_FAULT_MID_MERGE_COLUMN);
+    let err = engine.apply_log_record(&commit);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault6 must fire, got {err:?}"
+    );
+    // Rolled back: only the seed row is physically present, every
+    // column file cut to the allocated start (1 row).
+    assert_eq!(count(&engine, "trades"), 1, "seed only after rollback");
+    let part_root = root.join("2026.12.11").join("trades");
+    assert_eq!(
+        std::fs::metadata(part_root.join("ts"))
+            .expect("ts file")
+            .len(),
+        8,
+        "ts column truncated back to the seed row"
+    );
+    assert_eq!(
+        std::fs::metadata(part_root.join("px"))
+            .expect("px file")
+            .len(),
+        8,
+        "px column truncated back to the seed row"
+    );
+    // Segments retained for redo.
+    assert!(
+        part_root.join(".seg-207--ts").exists(),
+        "segment retained for redo after rollback"
+    );
+    // Redo of the same commit now succeeds and lands exactly the
+    // segment rows, aligned after the seed.
+    engine.apply_log_record(&commit).expect("commit redo");
+    assert_eq!(count(&engine, "trades"), 3, "seed + 2 segment rows");
+    let rows = match engine
+        .execute("SELECT sym, px FROM trades ORDER BY ts")
+        .expect("select")
+    {
+        QueryResult::Rows(rs) => rs
+            .rows()
+            .iter()
+            .map(|r| (format!("{:?}", r[0]), format!("{:?}", r[1])))
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].0.contains("AAPL"), "seed row first: {rows:?}");
+    assert!(rows[1].0.contains("MSFT"), "segment rows aligned: {rows:?}");
+    assert!(rows[2].0.contains("MSFT"), "segment rows aligned: {rows:?}");
+    assert_eq!(engine.take_tx_outcome(207), Some(TxOutcome::Committed));
+}
+
+/// P1 (reviewer), failure-of-rollback branch: when the rollback
+/// truncate itself fails, writes are banned engine-wide until
+/// restart (reads keep working) instead of serving uncertain
+/// physical state.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn tx_failed_rollback_bans_writes() {
+    let _g = tx_lock();
+    set_tx_fault(0);
+    let (_dir, engine, _state, _root) = tx_engine("tx-rb-ban");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0)]);
+    engine.apply_log_record(&tx_begin(3, 208)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            208,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                1,
+                &[(ts(1), "MSFT", 2.0), (ts(2), "MSFT", 3.0)],
+            )],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(5, 208, &[(d11(), TxPlacement::Segment, 1, 2)]);
+    set_tx_fault(TX_FAULT_MID_MERGE_COLUMN);
+    set_partition_truncate_fault();
+    let err = engine.apply_log_record(&commit);
+    assert!(
+        matches!(err, Err(Error::Io(_))),
+        "fault6 must fire, got {err:?}"
+    );
+    set_tx_fault(0);
+    assert!(
+        engine.writes_banned(),
+        "failed rollback must ban writes until restart"
+    );
+    // Reads stay available at the SQL layer (SHOW), but a table
+    // SELECT hits the torn column state left by the failed
+    // rollback — that uncertainty is exactly why writes are banned.
+    assert!(engine.execute("SHOW esuyo_status").is_ok());
+    // Writes are refused at the SQL entry point...
+    let ins = engine.execute("INSERT INTO trades VALUES ('2026-12-11 10:00:09', 'MSFT', 9.0)");
+    assert!(
+        matches!(ins, Err(Error::Repl(_))),
+        "INSERT must be refused under the ban, got {ins:?}"
+    );
+    // ...and at log apply.
+    let append = LogRecord::new(
+        6,
+        1,
+        RecordKind::Append {
+            table: "trades".to_string(),
+            date: d11(),
+            start_row: 1,
+            columns: tx_cols(&[(ts(9), "MSFT", 9.0)]),
+        },
+    );
+    assert!(
+        matches!(engine.apply_log_record(&append), Err(Error::Repl(_))),
+        "log Append must be refused under the ban"
+    );
+}
+
+/// P2 (reviewer): a Segment backfill COPY of OLDER timestamps into
+/// a partition whose `.attrs` says `sorted ts 1` must clear the
+/// flag (prefix + segment boundary breaks monotonicity), so
+/// ORDER BY ... LIMIT and LATEST ON stay correct — in-session and
+/// after reopen.
+#[test]
+fn tx_segment_backfill_clears_sorted_flag() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let part_root = root.join("2026.12.11").join("trades");
+    let attrs_path = part_root.join(".attrs");
+    {
+        let (engine, _state) = tx_engine_in(&dir, "tx-sorted-backfill");
+        seed_append(&engine, 2, &[(ts(10), "AAPL", 1.0), (ts(11), "AAPL", 2.0)]);
+        // Persist the sorted flag exactly as a flushed writer would.
+        std::fs::create_dir_all(&part_root).expect("part dir");
+        std::fs::write(&attrs_path, "sorted ts 1\n").expect("write attrs");
+        engine.apply_log_record(&tx_begin(3, 209)).expect("begin");
+        engine
+            .apply_log_record(&tx_chunk(
+                4,
+                209,
+                0,
+                vec![tx_part(
+                    d11(),
+                    TxPlacement::Segment,
+                    2,
+                    &[(ts(5), "AAPL", 99.0), (ts(6), "MSFT", 98.0)],
+                )],
+            ))
+            .expect("chunk");
+        engine
+            .apply_log_record(&tx_commit(5, 209, &[(d11(), TxPlacement::Segment, 2, 2)]))
+            .expect("commit");
+        assert_eq!(count(&engine, "trades"), 4);
+        // The flag must now record unsorted.
+        let attrs = std::fs::read_to_string(&attrs_path).expect("attrs after merge");
+        assert!(
+            attrs.contains("sorted ts 0"),
+            "backfill of older ts must clear the sorted flag, got: {attrs}"
+        );
+        // ORDER BY ts LIMIT 2 must return the backfilled (oldest) rows.
+        let first_two = ts_values(&engine, "SELECT ts FROM trades ORDER BY ts LIMIT 2");
+        assert_eq!(
+            first_two,
+            vec![ts(5), ts(6)],
+            "ORDER BY ts LIMIT uses true order"
+        );
+        // LATEST ON must return the true latest AAPL row (ts(11), px 2),
+        // not the physically-last backfilled row.
+        let latest = match engine
+            .execute("SELECT ts, px FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym")
+            .expect("latest")
+        {
+            QueryResult::Rows(rs) => rs
+                .rows()
+                .iter()
+                .map(|r| (format!("{:?}", r[0]), format!("{:?}", r[1])))
+                .collect::<Vec<_>>(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(
+            latest.iter().any(|(_, px)| px.contains('2')),
+            "LATEST ON AAPL must be the ts(11) row: {latest:?}"
+        );
+    }
+    // Reopen: the cleared flag is durable, results stay correct.
+    let engine = Engine::open(&root).expect("reopen");
+    let attrs = std::fs::read_to_string(&attrs_path).expect("attrs after reopen");
+    assert!(attrs.contains("sorted ts 0"), "flag stays cleared: {attrs}");
+    let first_two = ts_values(&engine, "SELECT ts FROM trades ORDER BY ts LIMIT 2");
+    assert_eq!(first_two, vec![ts(5), ts(6)]);
+}
+
+/// Minimal `tx_engine` variant over a caller-provided tempdir root
+/// (so the test above can reopen the same root afterwards).
+fn tx_engine_in(dir: &tempfile::TempDir, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+    let (engine, state) = repl_engine(dir.path(), Role::Replica, node);
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+        },
+    );
+    engine.apply_log_record(&create).expect("create");
+    (engine, state)
+}
+
+fn ts_values(engine: &Engine, sql: &str) -> Vec<i64> {
+    match engine.execute(sql).expect("query") {
+        QueryResult::Rows(rs) => rs
+            .rows()
+            .iter()
+            .map(|r| match &r[0] {
+                Value::Timestamp(v) => *v,
+                other => panic!("expected timestamp, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("unexpected {other:?}"),
+    }
 }

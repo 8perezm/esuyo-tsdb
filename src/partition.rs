@@ -318,13 +318,217 @@ fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
+/// Bounded streaming scan of a little-endian i64 file: returns
+/// `(internally_sorted, first, last)` over at most `max_rows`
+/// values. `None` sorted=false conservative on any I/O error.
+fn scan_ts_sorted_prefix(path: &Path, max_rows: u64) -> (bool, Option<i64>, Option<i64>) {
+    use std::io::Read;
+    let Ok(mut file) = File::open(path) else {
+        return (false, None, None);
+    };
+    let mut remaining = max_rows.saturating_mul(8) as usize;
+    let mut prev: Option<i64> = None;
+    let mut first: Option<i64> = None;
+    let mut sorted = true;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let Ok(n) = file.read(&mut buf[..want]) else {
+            return (false, first, prev);
+        };
+        if n == 0 {
+            break;
+        }
+        remaining -= n;
+        carry.extend_from_slice(&buf[..n]);
+        let whole = carry.len() / 8 * 8;
+        for chunk in carry[..whole].as_chunks::<8>().0 {
+            let v = i64::from_le_bytes(*chunk);
+            if first.is_none() {
+                first = Some(v);
+            }
+            if prev.is_some_and(|p| v < p) {
+                sorted = false;
+            }
+            prev = Some(v);
+        }
+        carry.drain(..whole);
+    }
+    (sorted, first, prev)
+}
+
+/// Timestamp value at row `idx` of an i64 column file (O(1) seek).
+fn ts_value_at(path: &Path, idx: u64) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(idx.saturating_mul(8))).ok()?;
+    let mut buf = [0u8; 8];
+    file.read_exact(&mut buf).ok()?;
+    Some(i64::from_le_bytes(buf))
+}
+
+/// Compute the final `sorted` flag for the designated timestamp
+/// column after merging `row_count` segment rows at `start_row`:
+/// prefix flag (trusted when recorded, scanned when absent,
+/// sticky-false when recorded false) AND segment-internal order
+/// AND the prefix/segment boundary. `None` when the schema has no
+/// timestamp column. Conservative false on any doubt.
+fn merged_ts_sorted(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    start_row: u64,
+    row_count: u64,
+) -> Option<bool> {
+    let def = schema.iter().find(|c| c.ty == ColumnType::Timestamp)?;
+    if row_count == 0 {
+        // Nothing appended: the prefix flag (if any) stands.
+        return attributes::read_attrs(partition_root)
+            .and_then(|f| f.get(&def.name).copied())
+            .or(Some(true));
+    }
+    let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+    let (seg_sorted, seg_first, _) = scan_ts_sorted_prefix(&seg_path, row_count);
+    if !seg_sorted {
+        return Some(false);
+    }
+    if start_row == 0 {
+        return Some(true);
+    }
+    let storage = resolve_storage_dir(partition_root);
+    let live_path = storage.join(&def.name);
+    let flags = attributes::read_attrs(partition_root);
+    let recorded = flags.as_ref().and_then(|f| f.get(&def.name).copied());
+    let (prefix_sorted, prefix_last) = match recorded {
+        Some(false) => return Some(false),
+        Some(true) => (
+            ts_value_at(&live_path, start_row - 1).is_some(),
+            ts_value_at(&live_path, start_row - 1),
+        ),
+        None => {
+            let (s, _, last) = scan_ts_sorted_prefix(&live_path, start_row);
+            (s, last)
+        }
+    };
+    if !prefix_sorted {
+        return Some(false);
+    }
+    match (prefix_last, seg_first) {
+        (Some(last), Some(first)) if last > first => Some(false),
+        _ => Some(true),
+    }
+}
+
+/// Persist the merged timestamp `sorted` flag into `.attrs`
+/// (preserving the cluster line). Errors propagate so the caller
+/// rolls the merge back instead of publishing rows under a stale
+/// flag (a wrong-true flag corrupts ORDER BY/LATEST results).
+fn write_merged_ts_sorted(partition_root: &Path, schema: &[ColumnDef], sorted: bool) -> Result<()> {
+    let Some(def) = schema.iter().find(|c| c.ty == ColumnType::Timestamp) else {
+        return Ok(());
+    };
+    let mut flags = attributes::read_attrs(partition_root).unwrap_or_default();
+    flags.insert(def.name.clone(), sorted);
+    attributes::write_attrs_atomic(partition_root, &flags)
+}
+
+/// Undo a zero-copy segment publish (commit rollback): columns
+/// already renamed into the live generation move back to their
+/// segment names (the redo source), restoring an empty live file;
+/// columns not yet renamed stay untouched. Restores the exact
+/// pre-publish shape the merge's zero-copy check accepts.
+pub(crate) fn rollback_segment_rename(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    row_count: u64,
+) -> Result<()> {
+    let storage = resolve_storage_dir(partition_root);
+    for def in schema {
+        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        let live = storage.join(&def.name);
+        if seg.exists() {
+            continue;
+        }
+        let want = row_count.saturating_mul(def.ty.width() as u64);
+        let live_len = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
+        if live_len == want && want > 0 {
+            rename_replace(&live, &seg)?;
+            // Restore the empty live placeholder the rename replaced.
+            let _ = OpenOptions::new().create(true).append(true).open(&live);
+        }
+    }
+    sync_dir_best_effort(&storage);
+    sync_dir_best_effort(partition_root);
+    Ok(())
+}
+
+/// Undo a `NewPartition` publish (commit rollback): move the
+/// published generation directory back to the staging name and
+/// flip `CURRENT` back to `prev_current` (or remove it when the
+/// partition had no prior generation). A staging dir still present
+/// means the flip never happened — nothing to do.
+pub(crate) fn rollback_new_partition_publish(
+    partition_root: &Path,
+    txid: u64,
+    prev_current: Option<&str>,
+) -> Result<()> {
+    let staging = partition_root.join(copy_tmp_dir_name(txid));
+    if staging.is_dir() {
+        return Ok(());
+    }
+    let current = fs::read_to_string(partition_root.join(CURRENT_FILE))
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| is_generation_name(t));
+    if let Some(gen) = current {
+        let gen_dir = partition_root.join(&gen);
+        if gen_dir.is_dir() {
+            fs::rename(&gen_dir, &staging)?;
+        }
+    }
+    match prev_current {
+        Some(prev) if is_generation_name(prev) => {
+            flip_current(partition_root, prev)?;
+        }
+        _ => {
+            let _ = fs::remove_file(partition_root.join(CURRENT_FILE));
+            sync_dir_best_effort(partition_root);
+        }
+    }
+    Ok(())
+}
+
+/// Fsync every live column file of a partition (by path) plus its
+/// directories. Used by the standalone commit's deferred sync
+/// after publish (segments + journal retained until this returns).
+pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    let storage = resolve_storage_dir(partition_root);
+    if storage.is_dir() {
+        for def in schema {
+            let path = storage.join(&def.name);
+            if path.exists() {
+                let f = OpenOptions::new().read(true).write(true).open(&path)?;
+                f.sync_all()?;
+            }
+        }
+    }
+    sync_dir_best_effort(&storage);
+    sync_dir_best_effort(partition_root);
+    Ok(())
+}
+
 /// Merge a `Segment` transaction's segment files into the live
-/// generation at `start_row` (design §3.2): truncate live column
-/// files to `start_row`, stream-copy each segment (64 KiB buffer),
-/// fsync live files + partition dir. Redo-safe: re-running
-/// truncates to the same start and re-copies from the retained
-/// segments. Segment byte lengths must be exactly
-/// `row_count × width` per column (fsynced before the marker).
+/// generation at `start_row` (design §3.2): overwrite live column
+/// bytes at `[start_row, start_row+row_count)` in place (pwrite),
+/// fsync live files + partition dir unless `sync_live` is false
+/// (standalone deferred sync after publish, segments retained).
+/// Redo-safe: re-running overwrites the same range from the
+/// retained segments and preserves any rows beyond the merged
+/// end (post-publish INSERT tail). Segment byte lengths must be
+/// exactly `row_count × width` per column (fsynced before the
+/// marker).
 ///
 /// Zero-copy publish (owner decision): when `start_row == 0` and
 /// every live column file is either empty or already holds exactly
@@ -344,10 +548,16 @@ pub(crate) fn merge_segment_into_live(
     txid: u64,
     start_row: u64,
     row_count: u64,
+    sync_live: bool,
     on_renamed: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     let storage = resolve_storage_dir(partition_root);
+    // Final timestamp sorted flag, computed BEFORE any byte moves
+    // (prefix still intact, segment still in place). Persisted
+    // after the merge succeeds; a stale-true flag would corrupt
+    // sorted-shortcut query results after a backfill COPY.
+    let final_sorted = merged_ts_sorted(partition_root, schema, txid, start_row, row_count);
     if start_row == 0 && row_count > 0 {
         let mut zero_ok = true;
         for def in schema {
@@ -371,6 +581,9 @@ pub(crate) fn merge_segment_into_live(
                     rename_replace(&seg, &storage.join(&def.name))?;
                     on_renamed()?;
                 }
+            }
+            if let Some(sorted) = final_sorted {
+                write_merged_ts_sorted(partition_root, schema, sorted)?;
             }
             sync_dir_best_effort(&storage);
             sync_dir_best_effort(partition_root);
@@ -398,25 +611,57 @@ pub(crate) fn merge_segment_into_live(
             }
         }
     }
-    truncate_partition_tail(partition_root, schema, start_row)?;
+    // Overwrite-in-place at `[start_row, end)`: no truncate pass
+    // (and its per-file syncs) under the commit lock, and a redo
+    // preserves any post-publish INSERT tail beyond `end`.
     fs::create_dir_all(&storage)?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     for def in schema {
         let seg_path = partition_root.join(seg_file_name(txid, &def.name));
         let live_path = storage.join(&def.name);
+        let width = def.ty.width() as u64;
         let mut src = File::open(&seg_path)?;
         let mut dst = OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(&live_path)?;
+        dst.seek(SeekFrom::Start(start_row.saturating_mul(width)))?;
+        let mut copied: u64 = 0;
         loop {
             let n = src.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             dst.write_all(&buf[..n])?;
+            copied += n as u64;
         }
-        dst.sync_all()?;
+        let want = row_count.saturating_mul(width);
+        if copied != want {
+            return Err(Error::CorruptColumnFile(format!(
+                "segment file {} short during merge: copied {copied} of {want} bytes \
+                 (fsynced before the commit marker — external damage)",
+                seg_path.display()
+            )));
+        }
+        // A fresh/short live file must reach exactly the merged
+        // end (writes above already extend it when starting at
+        // or before EOF; set_len only matters for a hole).
+        let end_bytes = start_row.saturating_add(row_count).saturating_mul(width);
+        if dst.metadata()?.len() < end_bytes {
+            dst.set_len(end_bytes)?;
+        }
+        if sync_live {
+            dst.sync_all()?;
+        }
+        // Fault-injection join point (also used after each rename
+        // above): a failure here leaves earlier columns merged and
+        // later columns still at the merged start.
+        on_renamed()?;
+    }
+    if let Some(sorted) = final_sorted {
+        write_merged_ts_sorted(partition_root, schema, sorted)?;
     }
     sync_dir_best_effort(partition_root);
     Ok(())
@@ -828,20 +1073,29 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                             )));
                         }
                         // Idempotent-complete: physical rows already
-                        // at the merged end mean the merge finished
+                        // at the merged end AND no segment files left
+                        // mean the merge finished, its sync completed
                         // and staging was deleted before the crash
                         // (journal deletion is last) — re-merging
                         // would demand segment files that no longer
                         // exist. Token/commit-lock discipline means
                         // phys == end is reachable only via this
-                        // transaction's own merge.
-                        if phys != start_row.saturating_add(*row_count) {
+                        // transaction's own merge. When segments
+                        // remain (standalone deferred sync had not
+                        // finished), re-merge in place: overwrites
+                        // `[start, end)` idempotently, preserves any
+                        // INSERT tail beyond `end`, and syncs.
+                        let segments_remain = schema
+                            .iter()
+                            .any(|def| part_root.join(seg_file_name(txid, &def.name)).exists());
+                        if phys != start_row.saturating_add(*row_count) || segments_remain {
                             merge_segment_into_live(
                                 &part_root,
                                 &schema,
                                 txid,
                                 *start_row,
                                 *row_count,
+                                true,
                                 &mut || Ok(()),
                             )?;
                         }

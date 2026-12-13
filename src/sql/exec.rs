@@ -1663,6 +1663,7 @@ struct CopyLandWork {
 
 impl CopyTxState {
     pub(crate) fn new(engine: &crate::Engine, handle: &TableHandle) -> Result<Self> {
+        engine.check_writes_allowed()?;
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -1948,6 +1949,31 @@ impl CopyTxState {
         }
         check_token(cancel)?;
         engine.tx_land_local_chunk(self.txid, self.chunk_seq, &parts)?;
+        // Fdatasync the just-landed segment files NOW, while
+        // streaming holds no lock INSERTs wait on: the commit-time
+        // fsync then finds clean pages instead of flushing the
+        // whole COPY under the commit lock (commit-pause budget,
+        // design §10). Still outside any lock — INSERT latency is
+        // unaffected; throughput pays one fdatasync per chunk.
+        if !handle.is_in_memory() {
+            if let Some(root) = engine.root() {
+                for part in &parts {
+                    if part.placement != TxPlacement::Segment {
+                        continue;
+                    }
+                    let part_root = root.join(part.date.to_string()).join(&self.table);
+                    for def in handle.schema() {
+                        let path =
+                            part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
+                        let file = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&path)?;
+                        file.sync_data()?;
+                    }
+                }
+            }
+        }
         self.apply_landed(&slice_rows);
         Ok(slice_rows.iter().map(|(_, n)| *n).sum())
     }
@@ -2105,10 +2131,11 @@ impl CopyTxState {
             .collect()
     }
 
-    /// Fsync every landed segment file (and its partition dir)
-    /// exactly once, at commit — never per chunk. Runs BEFORE any
-    /// commit lock/gate is taken so the INSERT pause stays down to
-    /// the merge+publish window itself. In replicated modes the
+    /// Fsync every landed segment file (and its partition dir) at
+    /// commit. Runs BEFORE any commit lock/gate is taken so the
+    /// INSERT pause stays down to the merge+publish window itself;
+    /// per-chunk fdatasyncs during streaming mean this pass finds
+    /// clean pages. In replicated modes the
     /// durable WAL chunk records re-create the segment files on
     /// replay, so this is belt-and-braces there; in standalone
     /// mode the journal COMMIT written right after is the marker
@@ -2192,12 +2219,23 @@ impl CopyTxState {
         handle: &TableHandle,
         cancel: Option<&CancelToken>,
     ) -> Result<()> {
+        let timing = crate::sql::tx::commit_timing_enabled();
+        let t_all = std::time::Instant::now();
         check_token(cancel)?;
         handle.flush_disk()?;
-        // Segment bytes durable BEFORE any lock is taken (once at
-        // commit, not per chunk), so the INSERT pause below is
-        // only allocation + journal + merge + publish.
+        // Segment bytes durable BEFORE any lock is taken (per-chunk
+        // fdatasyncs during streaming already flushed them; this
+        // pass is then a cheap belt-and-braces), so the INSERT
+        // pause below is only allocation + journal + merge +
+        // publish — live-file fsyncs are deferred past unlock.
         self.fsync_segment_files(engine, handle)?;
+        if timing {
+            eprintln!(
+                "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
+                self.txid,
+                t_all.elapsed()
+            );
+        }
         check_token(cancel)?;
         // Hold the (reentrant) commit lock across allocation,
         // journal COMMIT, merge and publish: standalone INSERTs
@@ -2206,7 +2244,17 @@ impl CopyTxState {
         // INSERT publishing over unmerged-but-allocated rows would
         // hide them). INSERTs wait out only this window — never
         // streaming, which held no token at all.
+        let t_lock_wait = std::time::Instant::now();
         let _commit = handle.commit_guard();
+        if timing {
+            eprintln!(
+                "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
+                self.txid,
+                t_lock_wait.elapsed(),
+                t_all.elapsed()
+            );
+        }
+        let t_alloc = std::time::Instant::now();
         let mut parts: Vec<TxPartitionCommit> = Vec::with_capacity(self.tracks.len());
         for (date, track) in &self.tracks {
             // Segment starts allocate (and persist their meta)
@@ -2225,29 +2273,80 @@ impl CopyTxState {
             });
         }
         parts.sort_by_key(|p| p.date);
-        let journaled = self.journal.is_some();
         if let Some(journal) = &mut self.journal {
             journal.commit(&self.table, CURRENT_SCHEMA_VERSION, &parts)?;
         }
+        if timing {
+            eprintln!(
+                "[commit-timing] standalone tx {} allocate+journal {:?}, {} partitions",
+                self.txid,
+                t_alloc.elapsed(),
+                parts.len()
+            );
+        }
+        let t_apply = std::time::Instant::now();
         let targets =
             match engine.tx_commit_local(self.txid, &self.table, CURRENT_SCHEMA_VERSION, &parts) {
                 Ok(t) => t,
                 Err(e) => {
-                    if journaled {
-                        // The COMMIT marker is durable; recovery will
-                        // roll forward (or surface the same damage).
-                        // Resolved: aborting would contradict it.
+                    if engine.writes_banned() {
+                        // Rollback failed inside apply: physical
+                        // state is uncertain and writes are banned.
+                        // Keep the journal COMMIT durable — restart
+                        // recovery redoes the merge from segments
+                        // (or surfaces the damage); never abort over
+                        // possibly-published bytes.
                         self.resolved = true;
+                        return Err(e);
                     }
+                    // Rollback succeeded (or nothing moved): the
+                    // COPY fails cleanly. Durably delete the journal
+                    // COMMIT and discard the tx NOW, still holding
+                    // the commit lock, so no INSERT can interleave
+                    // and a restart can never redo rows the client
+                    // was told failed. INSERTs continue normally.
+                    if let Some(journal) = self.journal.take() {
+                        let _ = journal.discard();
+                    }
+                    let _ = engine.tx_abort_local(self.txid);
+                    self.resolved = true;
                     return Err(e);
                 }
             };
+        if timing {
+            eprintln!(
+                "[commit-timing] standalone tx {} apply (merge, deferred sync) {:?}",
+                self.txid,
+                t_apply.elapsed()
+            );
+        }
         let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
         if !batch.is_empty() {
             handle.publish_visible_batch(&batch);
         }
         drop(_commit);
         let _ = engine.take_tx_outcome(self.txid);
+        // Deferred live fsync AFTER unlock: INSERTs are free again;
+        // segments + journal stay on disk until this completes, so
+        // a crash here redoes the merge from the journal at restart.
+        // Failure bans writes (journal retained for recovery redo).
+        let t_sync = std::time::Instant::now();
+        if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
+            engine.ban_writes(format!(
+                "deferred live fsync for tx {} failed: {e}",
+                self.txid
+            ));
+            self.resolved = true;
+            return Err(e);
+        }
+        if timing {
+            eprintln!(
+                "[commit-timing] standalone tx {} deferred live fsync+staging-delete {:?}, total {:?}",
+                self.txid,
+                t_sync.elapsed(),
+                t_all.elapsed()
+            );
+        }
         if let Some(journal) = self.journal.take() {
             let _ = journal.discard();
         }

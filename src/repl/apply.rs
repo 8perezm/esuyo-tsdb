@@ -45,6 +45,17 @@ impl crate::Engine {
         leader_write: bool,
     ) -> Result<()> {
         let state = self.replication();
+        // Write ban (failed COPY commit rollback): refuse further
+        // log writes until restart rather than diverge physical
+        // state further. Bookkeeping-only records still apply.
+        if self.writes_banned()
+            && !matches!(
+                &record.kind,
+                RecordKind::Noop | RecordKind::TermStart { .. } | RecordKind::TxAbort { .. }
+            )
+        {
+            return Err(self.write_ban_error());
+        }
         let _gate = state.as_ref().map(|s| s.snapshot_gate_read());
         // One statement, one log record: entries apply in order
         // under the caller's write lock, collecting publish targets
