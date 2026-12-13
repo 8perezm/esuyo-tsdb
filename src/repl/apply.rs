@@ -202,6 +202,20 @@ impl crate::Engine {
                         self.remove_table(name);
                         drop(handle);
                         needs_create = true;
+                    } else if !mismatch
+                        && !handle.is_in_memory()
+                        && handle
+                            .list_dates()
+                            .map(|dates| dates.is_empty())
+                            .unwrap_or(false)
+                    {
+                        // Idempotent re-apply of a CREATE whose table
+                        // is registered (e.g. discovered in-memory or
+                        // restored without partitions) but has no
+                        // on-disk partition yet: materialise the
+                        // epoch partition so the acknowledged CREATE
+                        // stays discoverable after reopen.
+                        handle.ensure_epoch_partition()?;
                     }
                     // Same schema/cluster: idempotent re-apply, no-op.
                 } else {

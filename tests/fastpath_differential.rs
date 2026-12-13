@@ -2775,8 +2775,11 @@ fn parallel_partition_snapshot_selection_differential() {
         "SELECT id, sym, px FROM p WHERE sym IN ('AAA', 'CCC') \
          AND ts >= '2026-01-10 00:00:00' AND ts < '2026-02-03 00:00:00' ORDER BY id",
     );
+    // NDATES data dates + the empty epoch partition materialised at
+    // CREATE (zero-row durability) on this disk engine.
     assert_eq!(
-        stats.partitions_total, NDATES,
+        stats.partitions_total,
+        NDATES + 1,
         "all dates exist for the parallel snapshot pass"
     );
     assert!(

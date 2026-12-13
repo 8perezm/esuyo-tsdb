@@ -357,7 +357,9 @@ fn partition_pruning_stats() {
         let query = "SELECT COUNT(*) FROM m \
                      WHERE ts >= '2026-12-09 00:00:00' AND ts < '2026-12-11 00:00:00'";
         let (result, stats) = engine.execute_with_stats(query).expect("range query");
-        assert_eq!(stats.partitions_total, 5);
+        // 5 data partitions + (disk only) the empty epoch partition
+        // materialised at CREATE for zero-row durability.
+        assert!(stats.partitions_total >= 5, "stats: {stats:?}");
         assert_eq!(stats.partitions_scanned, 2, "stats: {stats:?}");
         assert_eq!(stats.rows_scanned, 4);
         match result {
@@ -374,7 +376,7 @@ fn partition_pruning_stats() {
                  AND ts < '2027-01-02 00:00:00'",
             )
             .expect("out of range");
-        assert_eq!(stats.partitions_total, 5);
+        assert!(stats.partitions_total >= 5, "stats: {stats:?}");
         assert_eq!(stats.partitions_scanned, 0);
         assert_eq!(stats.rows_scanned, 0);
 
@@ -382,7 +384,7 @@ fn partition_pruning_stats() {
         let (_, stats) = engine
             .execute_with_stats("SELECT COUNT(*) FROM m")
             .expect("full scan");
-        assert_eq!(stats.partitions_scanned, 5);
+        assert_eq!(stats.partitions_scanned, stats.partitions_total);
         assert_eq!(stats.rows_scanned, 10);
     });
 }
@@ -414,11 +416,12 @@ fn unknown_symbol_short_circuits_scan() {
             other => panic!("expected rows, got {other:?}"),
         }
 
-        // A known symbol scans normally.
+        // A known symbol scans normally (every partition: 5 data
+        // days, plus the disk-only empty epoch partition).
         let (_, stats) = engine
             .execute_with_stats("SELECT * FROM m WHERE sym = 'AAPL'")
             .expect("known symbol");
-        assert_eq!(stats.partitions_scanned, 5);
+        assert!(stats.partitions_scanned >= 5, "stats: {stats:?}");
     });
 }
 
