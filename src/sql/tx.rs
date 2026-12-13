@@ -262,6 +262,14 @@ impl crate::Engine {
         self.tx_outcomes_lock().peek(txid)
     }
 
+    /// Later records of this transaction are ignored.
+    pub(crate) fn discard_tx_of_removed_table(&self, txid: u64, table: &str) {
+        self.tx_record_outcome(
+            txid,
+            TxOutcome::SchemaChanged(format!("table {table:?} was dropped or renamed")),
+        );
+    }
+
     fn tx_record_outcome(&self, txid: u64, outcome: TxOutcome) {
         self.tx_outcomes_lock().record(txid, outcome);
     }
@@ -1856,6 +1864,14 @@ impl crate::Engine {
                 other => kinds.push(other),
             }
             for kind in kinds {
+                // A table dropped or renamed away before the on-disk
+                // floor took its transactions' rows with it; the name
+                // may now be another table's.
+                if record.seq <= state.replay_floor() {
+                    if let Some(name) = crate::repl::apply::removed_table_name(kind) {
+                        open.retain(|_, tx| tx.table != name);
+                    }
+                }
                 match kind {
                     crate::repl::record::RecordKind::TxBegin { txid, table, .. } => {
                         saw_tx = true;

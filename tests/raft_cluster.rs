@@ -4281,6 +4281,9 @@ async fn raft_node_reapplies_copy_over_newer_data() {
             .map(|l| {
                 if l.starts_with("applied_seq=") {
                     "applied_seq=0"
+                } else if l.starts_with("synced_seq=") {
+                    // As after a crash before anything was checkpointed.
+                    "synced_seq=0"
                 } else {
                     l
                 }

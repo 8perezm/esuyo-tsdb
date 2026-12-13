@@ -1,7 +1,8 @@
 //! Replication node state: role, term, applied/last-write seqs, replica
 //! ack tracking, snapshot gate, and the persisted `<root>/.repl_state`.
 
-use std::collections::BTreeMap;
+use super::record::RecordKind;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -194,6 +195,15 @@ struct Inner {
     /// compaction stay below this seq. In memory only, rebuilt by
     /// WAL replay / the Raft startup scan.
     blocked_before_seq: u64,
+    /// Every record up to here is known to be on disk (see
+    /// [`ReplState::mark_synced`]). Unlike the persisted
+    /// `applied_seq`, an open transaction does not hold it back.
+    synced_seq: u64,
+    /// `synced_seq` as it was when this process started: records up
+    /// to here are not applied to disk again.
+    replay_floor: u64,
+    /// Transactions that had ended by `replay_floor`.
+    settled_txs: HashSet<u64>,
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
     wal: Option<Arc<Wal>>,
@@ -249,6 +259,9 @@ impl ReplState {
             applied_seq: 0,
             last_write_seq: 0,
             blocked_before_seq: 0,
+            synced_seq: 0,
+            replay_floor: 0,
+            settled_txs: HashSet::new(),
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
             wal: None,
@@ -360,6 +373,12 @@ impl ReplState {
                         g.applied_seq = n;
                     }
                 }
+                "synced_seq" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.synced_seq = n;
+                        g.replay_floor = n;
+                    }
+                }
                 "last_write_seq" => {
                     if let Ok(n) = v.trim().parse() {
                         g.last_write_seq = n;
@@ -384,12 +403,13 @@ impl ReplState {
         fs::create_dir_all(&self.root)?;
         let tmp = self.root.join(".repl_state.tmp");
         let body = format!(
-            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nlast_write_seq={}\nleader={}\n",
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nlast_write_seq={}\nleader={}\n",
             g.mode.as_str(),
             g.role.as_str(),
             g.term,
             g.node_id,
             Self::durable(g),
+            g.synced_seq,
             g.last_write_seq,
             g.leader_addr.clone().unwrap_or_default()
         );
@@ -665,6 +685,9 @@ impl ReplState {
             let mut g = self.lock_inner();
             g.applied_seq = seq;
             g.blocked_before_seq = 0;
+            g.synced_seq = 0;
+            g.replay_floor = 0;
+            g.settled_txs.clear();
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -684,6 +707,53 @@ impl ReplState {
         }
         self.changed.notify_all();
         Ok(())
+    }
+
+    /// Record that everything applied so far is on disk. The caller
+    /// has synced the data directory and holds the repl write lock.
+    pub(crate) fn mark_synced(&self) -> Result<()> {
+        let mut g = self.lock_inner();
+        g.synced_seq = g.synced_seq.max(g.applied_seq);
+        self.persist_locked(&g)
+    }
+
+    /// The data directory or the log was replaced: nothing is known
+    /// about what is on disk at any log position.
+    pub(crate) fn forget_synced(&self) {
+        let mut g = self.lock_inner();
+        g.synced_seq = 0;
+        g.replay_floor = 0;
+        g.settled_txs.clear();
+    }
+
+    /// Up to which record the data was already on disk at startup.
+    pub(crate) fn replay_floor(&self) -> u64 {
+        self.lock_inner().replay_floor
+    }
+
+    /// Set what [`Self::is_on_disk`] skips. `floor` never exceeds the
+    /// end of the log, so records written from now on always apply.
+    pub(crate) fn set_replay_scope(&self, floor: u64, settled_txs: HashSet<u64>) {
+        let mut g = self.lock_inner();
+        g.replay_floor = floor;
+        g.settled_txs = settled_txs;
+    }
+
+    /// Whether applying this record again would repeat work that is
+    /// already on disk. Transactions still open at the floor are not:
+    /// replaying them rebuilds the in-memory registry.
+    pub(crate) fn is_on_disk(&self, seq: u64, kind: &RecordKind) -> bool {
+        let g = self.lock_inner();
+        if seq > g.replay_floor {
+            return false;
+        }
+        match kind {
+            RecordKind::TxBegin { txid, .. }
+            | RecordKind::TxChunk { txid, .. }
+            | RecordKind::TxCommit { txid, .. }
+            | RecordKind::TxAbort { txid } => g.settled_txs.contains(txid),
+            _ => true,
+        }
     }
 
     /// Fsync the current in-memory state to `.repl_state`.

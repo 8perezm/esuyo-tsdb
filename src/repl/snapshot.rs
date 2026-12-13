@@ -846,6 +846,7 @@ pub fn install_snapshot(
             }
         }
     }
+    state.forget_synced();
     state.set_applied_persisted(manifest.seq)?;
     // Success: remove the old root unless preserving divergence.
     if root_existed && !preserve_diverged {

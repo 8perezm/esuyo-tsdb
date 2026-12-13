@@ -336,6 +336,7 @@ impl Engine {
             let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
             state.attach_wal(wal);
         }
+        self.load_replay_scope()?;
         if state.is_raft_mode() {
             // Raft mode: never replay the WAL wholesale at startup —
             // an uncommitted tail must not be applied. Openraft's

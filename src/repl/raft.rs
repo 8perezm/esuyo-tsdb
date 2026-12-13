@@ -1725,6 +1725,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             // entries (see `purge`). `purge` re-persists as a
             // second line of defence, and `applied_state` clamps
             // to the coverage as a third.
+            self.state.forget_synced();
             let _ = self.state.set_applied_persisted(manifest.seq);
             let _ = self.meta.update(|m| m.snapshot = Some(l));
         }

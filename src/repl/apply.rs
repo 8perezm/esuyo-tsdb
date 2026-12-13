@@ -72,7 +72,21 @@ impl crate::Engine {
         // physical partials stay invisible and a replay/rollback
         // reconciles them positionally.
         let mut publishes: Vec<PublishTarget> = Vec::new();
+        let floor = state.as_ref().map_or(0, |s| s.replay_floor());
         match &record.kind {
+            // Re-applying history that is already on disk: only
+            // what rebuilds a still-open transaction runs.
+            kind if record.seq <= floor => {
+                let entries = match kind {
+                    RecordKind::Batch { entries } => entries.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                for entry in entries {
+                    if state.as_ref().is_some_and(|s| !s.is_on_disk(record.seq, entry)) {
+                        publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
+                    }
+                }
+            }
             RecordKind::Batch { entries } => {
                 self.apply_batch_entries_locked(entries, record.term, record.seq, &mut publishes)?;
             }
@@ -135,7 +149,58 @@ impl crate::Engine {
         if let Some(root) = self.root() {
             sync_filesystem(root)?;
         }
-        state.persist_state()
+        state.mark_synced()
+    }
+
+    /// Work out, before anything is replayed or re-applied, which
+    /// transaction records below the on-disk floor to skip. One
+    /// whose table was dropped or renamed away is discarded: the
+    /// name may since belong to another table.
+    pub(crate) fn load_replay_scope(&self) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let Some(wal) = state.wal() else {
+            return Ok(());
+        };
+        let floor = state.replay_floor().min(wal.last_seq());
+        let mut open: std::collections::HashMap<u64, String> = Default::default();
+        let mut settled: std::collections::HashSet<u64> = Default::default();
+        for seq in wal.first_seq().max(1)..=floor {
+            let Some(record) = wal.read_at(seq)? else {
+                return Err(Error::LogGap(format!("replay scan missing seq {seq}")));
+            };
+            let entries = match &record.kind {
+                RecordKind::Batch { entries } => entries.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            for entry in entries {
+                match entry {
+                    RecordKind::TxBegin { txid, table, .. } => {
+                        open.insert(*txid, table.clone());
+                    }
+                    RecordKind::TxCommit { txid, .. } | RecordKind::TxAbort { txid } => {
+                        open.remove(txid);
+                        settled.insert(*txid);
+                    }
+                    other => {
+                        let Some(name) = removed_table_name(other) else {
+                            continue;
+                        };
+                        open.retain(|txid, table| {
+                            let gone = table == name;
+                            if gone {
+                                settled.insert(*txid);
+                                self.discard_tx_of_removed_table(*txid, name);
+                            }
+                            !gone
+                        });
+                    }
+                }
+            }
+        }
+        state.set_replay_scope(floor, settled);
+        Ok(())
     }
 
     /// Apply a `Batch` record's entries in order, coalescing runs of
@@ -1903,9 +1968,17 @@ impl crate::Engine {
 
 fn removes_a_table_name(kind: &RecordKind) -> bool {
     match kind {
-        RecordKind::DropTable { .. } | RecordKind::RenameTable { .. } => true,
         RecordKind::Batch { entries } => entries.iter().any(removes_a_table_name),
-        _ => false,
+        other => removed_table_name(other).is_some(),
+    }
+}
+
+/// The name a record takes away from its table, if it does.
+pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
+    match kind {
+        RecordKind::DropTable { name } => Some(name),
+        RecordKind::RenameTable { old_name, .. } => Some(old_name),
+        _ => None,
     }
 }
 

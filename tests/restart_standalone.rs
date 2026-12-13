@@ -532,3 +532,114 @@ scenario!(
         Sql(INSERT_C),
     ]
 );
+
+/// The recorded replay position is held back while a COPY is open, so
+/// protection for a dropped and reused name cannot depend on it alone.
+async fn restarts_after_changes_during_a_copy(into: &str, statements: &[&str]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = open(dir.path());
+    engine.execute(CREATE).expect("create");
+    engine
+        .execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create other");
+
+    let server = pg_start(
+        Arc::clone(&engine),
+        PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            user: "esuyo".to_string(),
+            password: None,
+            auth: AuthMode::Trust,
+            max_connections: 5,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: Some(Arc::clone(&state)),
+            copy_chunk_rows: 2,
+        },
+    )
+    .await
+    .expect("pg start");
+    let port = server.local_addr().port();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=esuyo dbname=esuyo"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("connect");
+    let connection = tokio::spawn(connection);
+    let sink = client
+        .copy_in::<_, bytes::Bytes>(&format!("COPY {into} FROM STDIN"))
+        .await
+        .expect("copy");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(ROWS_A.as_bytes()))
+        .await
+        .expect("send");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state.blocked_before_seq() == 0 {
+        assert!(Instant::now() < deadline, "the COPY never began");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for &sql in statements {
+        engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A COPY whose table was dropped meanwhile fails; that is fine.
+    let _ = sink.finish().await;
+    drop(client);
+    let _ = connection.await;
+    server.shutdown().await;
+
+    let tables: Vec<&str> = ["t", "other", "moved"]
+        .into_iter()
+        .filter(|t| engine.execute(&format!("SELECT * FROM {t}")).is_ok())
+        .collect();
+    let before = contents(&engine, &tables);
+    drop(state);
+    drop(engine);
+    for _ in 0..2 {
+        let (engine, state) = open(dir.path());
+        assert_eq!(contents(&engine, &tables), before);
+        drop(state);
+        drop(engine);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn name_reused_while_a_copy_is_open() {
+    restarts_after_changes_during_a_copy("other", &[INSERT_A, "DROP TABLE t", CREATE, INSERT_B])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_name_reused_while_a_copy_is_open() {
+    restarts_after_changes_during_a_copy(
+        "other",
+        &[INSERT_A, "ALTER TABLE t RENAME TO moved", CREATE, INSERT_B],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_target_dropped_and_recreated() {
+    restarts_after_changes_during_a_copy("t", &["DROP TABLE t", CREATE, INSERT_B]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_and_seal_while_a_copy_is_open() {
+    restarts_after_changes_during_a_copy(
+        "other",
+        &[
+            "DROP TABLE t",
+            CREATE_CLUSTERED,
+            INSERT_A,
+            INSERT_B,
+            INSERT_C,
+            "DELETE FROM t WHERE sym = 'a'",
+            "SEAL TABLE t",
+        ],
+    )
+    .await;
+}
