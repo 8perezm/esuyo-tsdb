@@ -254,12 +254,19 @@ impl MemColumn {
     pub(crate) fn filled(ty: ColumnType, n: usize, symbol_idx: Option<u32>) -> Self {
         match ty {
             ColumnType::Bool => MemColumn::Bool(vec![0; n]),
+            ColumnType::Short => MemColumn::Short(vec![crate::types::SHORT_NULL; n]),
+            ColumnType::Int => MemColumn::Int(vec![crate::types::INT_NULL; n]),
             ColumnType::Long => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
+            ColumnType::Real => MemColumn::Real(vec![crate::types::REAL_NULL; n]),
             ColumnType::Float => MemColumn::Float(vec![crate::types::FLOAT_NULL; n]),
             ColumnType::Symbol => {
                 MemColumn::Symbol(vec![symbol_idx.unwrap_or(crate::types::SYMBOL_NULL); n])
             }
             ColumnType::Timestamp => MemColumn::Timestamp(vec![crate::types::TIMESTAMP_NULL; n]),
+            // Numeric storage lands in task N3 (mirrors
+            // `empty_for`); ALTER's mem fill rejects numeric
+            // targets before ever reaching this arm.
+            ColumnType::Numeric => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
         }
     }
 }
@@ -2644,7 +2651,16 @@ impl crate::Engine {
                 // same contract as recovery/discovery skipping.
                 let mut visible: HashMap<Date, usize> = HashMap::new();
                 let read_only = db.is_read_only();
-                match table.partitions() {
+                // Replacement handles (ALTER/RENAME: the unpersisted
+                // callers) copy the old handle's counts, and until publish
+                // the partitions do not match the new schema: scanning
+                // them would only log false "damaged partition" warnings.
+                let listed = if persist_cluster {
+                    table.partitions()
+                } else {
+                    Ok(Vec::new())
+                };
+                match listed {
                     Ok(dates) => {
                         for date in dates {
                             match table.partition(date) {

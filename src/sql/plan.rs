@@ -2077,22 +2077,36 @@ fn resolve_working(schema: &[ColumnDef], name: &str) -> Result<usize> {
 }
 
 /// Implicit (no-USING) retype conversions, exactly as design §4.4
-/// lists them: identity, long<->float, long<->timestamp,
-/// bool->long/float, long->bool, float->bool.
+/// lists them, extended to the narrow numeric types: identity,
+/// conversions among the integer family (smallint/integer/bigint)
+/// and among real/double, integer<->float-family conversions in
+/// either direction, bool<->any numeric, and long<->timestamp.
+/// Every pair is listed explicitly (no catch-all) so a future
+/// `ColumnType` variant must be classified here deliberately;
+/// range checking itself happens in the conversion
+/// (`schema_alter` scalar matrix / `push_typed`), never at plan
+/// time. Conversions to/from symbol and to/from timestamp (other
+/// than long) and every NUMERIC conversion require USING.
 fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
     use ColumnType::*;
-    from == to
-        || matches!(
-            (from, to),
-            (Long, Float)
-                | (Float, Long)
-                | (Long, Timestamp)
-                | (Timestamp, Long)
-                | (Bool, Long)
-                | (Bool, Float)
-                | (Long, Bool)
-                | (Float, Bool)
-        )
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (Bool, Short | Int | Long | Real | Float) => true,
+        (Short | Int | Long | Real | Float, Bool) => true,
+        (Short | Int | Long, Short | Int | Long | Real | Float) => true,
+        (Real | Float, Short | Int | Long | Real | Float) => true,
+        (Long, Timestamp) | (Timestamp, Long) => true,
+        (Bool, Bool | Symbol | Timestamp | Numeric)
+        | (Short | Int | Real | Float, Symbol | Timestamp | Numeric)
+        | (Long, Symbol | Numeric)
+        | (Symbol, Bool | Short | Int | Long | Real | Float | Symbol | Timestamp | Numeric)
+        | (Timestamp, Bool | Short | Int | Real | Float | Symbol | Timestamp | Numeric)
+        | (Numeric, Bool | Short | Int | Long | Real | Float | Symbol | Timestamp | Numeric) => {
+            false
+        }
+    }
 }
 
 /// Sequentially resolve raw ALTER actions against the handle's
@@ -2200,11 +2214,21 @@ fn plan_alter_actions(
                     )));
                 }
                 validate_name(&dst)?;
-                let (src_id, src_ty, src_name) = (
+                let (src_id, src_ty, src_name, src_typmod) = (
                     working[src_idx].id,
                     working[src_idx].ty,
                     working[src_idx].name.clone(),
+                    working[src_idx].typmod,
                 );
+                if working[src_idx].is_variable_numeric() {
+                    // No fixed width exists to copy (task N6);
+                    // fail cleanly at plan time (`Unsupported`),
+                    // never a width-0 copy at build time.
+                    return Err(Error::Unsupported(format!(
+                        "COPY COLUMN from variable-tier numeric column {src_name:?} \
+                         is not supported until task N6"
+                    )));
+                }
                 let dst_id = next_id;
                 next_id += 1;
                 working.push(ColumnDef {
@@ -2212,6 +2236,7 @@ fn plan_alter_actions(
                     ty: src_ty,
                     id: dst_id,
                     default: None,
+                    typmod: src_typmod,
                 });
                 ops.push(AlterOp::CopyColumn { dst_id, src_id });
                 actions.push(AlterAction::CopyColumn {
@@ -2294,6 +2319,12 @@ fn plan_alter_actions(
                     }
                 };
                 working[idx].ty = new_ty;
+                if new_ty != ColumnType::Numeric {
+                    // Only numeric columns carry a typmod
+                    // (`validate_schema` rejects it elsewhere);
+                    // a retype away from numeric drops it.
+                    working[idx].typmod = -1;
+                }
                 if old_ty != new_ty {
                     // Defaults are typed values and no cast rule is
                     // specified for them: a type change drops the

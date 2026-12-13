@@ -52,10 +52,10 @@ use crate::sql::catalog::{Backend, MemColumn, MemSymbols, MemTable, SymSnapshot,
 use crate::sql::exec::{empty_column, push_typed, RawScalar};
 use crate::sql::expr::{eval_expr, ChunkCol, ChunkView};
 use crate::types::{
-    format_schema, format_schema_with_header, parse_schema_text, read_schema_file_full,
-    stable_table_id, write_schema_file_with_header, ColumnData, ColumnDef, ColumnDefault,
-    ColumnSlice, ColumnType, Date, ParsedSchema, FLOAT_NULL, LONG_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    checked_int, checked_short, format_schema, format_schema_with_header, parse_schema_text,
+    read_schema_file_full, stable_table_id, write_schema_file_with_header, ColumnData, ColumnDef,
+    ColumnDefault, ColumnSlice, ColumnType, Date, ParsedSchema, FLOAT_NULL, INT_NULL, LONG_NULL,
+    REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 /// Rows streamed per chunk in builds/conversions (§4.3 uses 64k).
@@ -245,8 +245,15 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
         .map(|f| {
             if let Some(old_idx) = old.iter().position(|c| c.id == f.id) {
                 if let Some(using_sql) = retype.get(&f.id) {
-                    if using_sql.is_none() && old[old_idx].ty == f.ty {
+                    if using_sql.is_none()
+                        && old[old_idx].ty == f.ty
+                        && old[old_idx].typmod == f.typmod
+                    {
                         // Identity retype: no rewrite (design §4.4).
+                        // The typmod is part of identity: a
+                        // numeric tier change (same type, new
+                        // typmod) changes the on-disk width and
+                        // must convert, never hardlink.
                         ColAction::Link { old_idx }
                     } else {
                         ColAction::Convert {
@@ -254,7 +261,7 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
                             using_sql: using_sql.clone(),
                         }
                     }
-                } else if old[old_idx].ty != f.ty {
+                } else if old[old_idx].ty != f.ty || old[old_idx].typmod != f.typmod {
                     ColAction::Convert {
                         old_idx,
                         using_sql: None,
@@ -351,20 +358,54 @@ fn build_using_plans(
 // Typed chunk readers + scalar conversion (implicit matrix, §4.4)
 // ---------------------------------------------------------------------------
 
-/// One owned typed chunk read from a column file range.
+/// One owned typed chunk read from a column file range. There is
+/// deliberately no NUMERIC variant: numeric coefficients are never
+/// materialised by ALTER (storage lands in tasks N3/N6), so reads of
+/// numeric columns fail cleanly with `Unsupported` instead.
 enum TypedChunk {
     Bool(Vec<u8>),
+    Short(Vec<i16>),
+    Int(Vec<i32>),
     Long(Vec<i64>),
+    Real(Vec<f32>),
     Float(Vec<f64>),
     Symbol(Vec<u32>),
     Timestamp(Vec<i64>),
+}
+
+/// Clean `Unsupported` for an ALTER that would have to materialise
+/// (read, convert, fill or write values of) a NUMERIC column. The
+/// variable tier (precision > 38 or unconstrained) is rejected by
+/// [`ColumnDef::require_fixed_width`] before this helper is reached;
+/// the fixed tiers reach it because `push_typed`/slices have no
+/// numeric storage yet.
+fn numeric_alter_unsupported(def: &ColumnDef) -> Error {
+    Error::Unsupported(format!(
+        "ALTER TABLE cannot materialise NUMERIC column {:?} until numeric storage lands (tasks N3/N6)",
+        def.name
+    ))
+}
+
+/// Fixed width of a column ALTER may materialise values for: the
+/// variable numeric tier fails via `require_fixed_width` (never a
+/// width of 0, so callers can never divide by it), and every
+/// NUMERIC column fails cleanly with `Unsupported`.
+fn require_materialisable_width(def: &ColumnDef) -> Result<usize> {
+    let width = def.require_fixed_width()?;
+    if def.ty == ColumnType::Numeric {
+        return Err(numeric_alter_unsupported(def));
+    }
+    Ok(width)
 }
 
 impl TypedChunk {
     fn len(&self) -> usize {
         match self {
             TypedChunk::Bool(v) => v.len(),
+            TypedChunk::Short(v) => v.len(),
+            TypedChunk::Int(v) => v.len(),
             TypedChunk::Long(v) => v.len(),
+            TypedChunk::Real(v) => v.len(),
             TypedChunk::Float(v) => v.len(),
             TypedChunk::Symbol(v) => v.len(),
             TypedChunk::Timestamp(v) => v.len(),
@@ -374,7 +415,10 @@ impl TypedChunk {
     fn as_slice(&self) -> ColumnSlice<'_> {
         match self {
             TypedChunk::Bool(v) => ColumnSlice::Bool(v),
+            TypedChunk::Short(v) => ColumnSlice::Short(v),
+            TypedChunk::Int(v) => ColumnSlice::Int(v),
             TypedChunk::Long(v) => ColumnSlice::Long(v),
+            TypedChunk::Real(v) => ColumnSlice::Real(v),
             TypedChunk::Float(v) => ColumnSlice::Float(v),
             TypedChunk::Symbol(v) => ColumnSlice::Symbol(v),
             TypedChunk::Timestamp(v) => ColumnSlice::Timestamp(v),
@@ -382,14 +426,18 @@ impl TypedChunk {
     }
 
     /// `n` NULL sentinels (missing-file fill).
-    fn filled(ty: ColumnType, n: usize) -> TypedChunk {
-        match ty {
+    fn filled(def: &ColumnDef, n: usize) -> Result<TypedChunk> {
+        Ok(match def.ty {
             ColumnType::Bool => TypedChunk::Bool(vec![0; n]),
+            ColumnType::Short => TypedChunk::Short(vec![SHORT_NULL; n]),
+            ColumnType::Int => TypedChunk::Int(vec![INT_NULL; n]),
             ColumnType::Long => TypedChunk::Long(vec![LONG_NULL; n]),
+            ColumnType::Real => TypedChunk::Real(vec![REAL_NULL; n]),
             ColumnType::Float => TypedChunk::Float(vec![FLOAT_NULL; n]),
             ColumnType::Symbol => TypedChunk::Symbol(vec![SYMBOL_NULL; n]),
             ColumnType::Timestamp => TypedChunk::Timestamp(vec![TIMESTAMP_NULL; n]),
-        }
+            ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+        })
     }
 }
 
@@ -397,26 +445,59 @@ impl TypedChunk {
 /// chunk. A short/missing tail pads with NULL sentinels (torn or
 /// partially-written column files must never panic a build), a
 /// missing file reads as all-NULL.
-fn read_typed_range(path: &Path, ty: ColumnType, start: usize, count: usize) -> Result<TypedChunk> {
+fn read_typed_range(
+    path: &Path,
+    def: &ColumnDef,
+    start: usize,
+    count: usize,
+) -> Result<TypedChunk> {
+    // Variable-tier numeric fails here (`Unsupported` via
+    // `require_fixed_width`, never a width-0 division); every
+    // NUMERIC column fails cleanly until numeric storage lands.
+    let width = require_materialisable_width(def)?;
     if count == 0 {
-        return Ok(TypedChunk::filled(ty, 0));
+        return TypedChunk::filled(def, 0);
     }
-    let mut bytes = vec![0u8; count * ty.width()];
+    let mut bytes = vec![0u8; count * width];
     let mut got = 0usize;
     if let Ok(mut f) = File::open(path) {
-        if f.seek(SeekFrom::Start((start * ty.width()) as u64)).is_ok() {
+        if f.seek(SeekFrom::Start((start * width) as u64)).is_ok() {
             got = f.read(&mut bytes).unwrap_or(0);
         }
     }
-    let rows = got / ty.width();
-    let mut tc = match ty {
+    let rows = got / width;
+    let mut tc = match def.ty {
         ColumnType::Bool => TypedChunk::Bool(bytes[..rows].to_vec()),
+        ColumnType::Short => TypedChunk::Short(
+            bytes[..rows * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect(),
+        ),
+        ColumnType::Int => TypedChunk::Int(
+            bytes[..rows * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .collect(),
+        ),
         ColumnType::Long => TypedChunk::Long(
             bytes[..rows * 8]
                 .as_chunks::<8>()
                 .0
                 .iter()
                 .map(|c| i64::from_le_bytes(*c))
+                .collect(),
+        ),
+        ColumnType::Real => TypedChunk::Real(
+            bytes[..rows * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
                 .collect(),
         ),
         ColumnType::Float => TypedChunk::Float(
@@ -443,12 +524,16 @@ fn read_typed_range(path: &Path, ty: ColumnType, start: usize, count: usize) -> 
                 .map(|c| i64::from_le_bytes(*c))
                 .collect(),
         ),
+        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
     };
     if rows < count {
         let pad = count - rows;
         match &mut tc {
             TypedChunk::Bool(v) => v.extend(std::iter::repeat_n(0, pad)),
+            TypedChunk::Short(v) => v.extend(std::iter::repeat_n(SHORT_NULL, pad)),
+            TypedChunk::Int(v) => v.extend(std::iter::repeat_n(INT_NULL, pad)),
             TypedChunk::Long(v) => v.extend(std::iter::repeat_n(LONG_NULL, pad)),
+            TypedChunk::Real(v) => v.extend(std::iter::repeat_n(REAL_NULL, pad)),
             TypedChunk::Float(v) => v.extend(std::iter::repeat_n(FLOAT_NULL, pad)),
             TypedChunk::Symbol(v) => v.extend(std::iter::repeat_n(SYMBOL_NULL, pad)),
             TypedChunk::Timestamp(v) => v.extend(std::iter::repeat_n(TIMESTAMP_NULL, pad)),
@@ -458,9 +543,18 @@ fn read_typed_range(path: &Path, ty: ColumnType, start: usize, count: usize) -> 
 }
 
 /// One scalar value lifted out of a typed chunk / mem column.
+/// Storage sentinels in these payloads mean SQL NULL (they were
+/// read back from a column file / mem vector), never genuine
+/// minimum values: conversions below pass them through as the
+/// target type's NULL sentinel, while a genuine value equal to the
+/// target's minimum (e.g. `-32768` read from a `Long` column and
+/// converted to `Short`) is a `22003` overflow via `checked_*`.
 enum Scalar {
     Bool(u8),
+    Short(i16),
+    Int(i32),
     Long(i64),
+    Real(f32),
     Float(f64),
     /// Payload kept for diagnostics (`scalar_kind`); implicit
     /// conversions never consume symbol values.
@@ -472,7 +566,10 @@ enum Scalar {
 fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
     match tc {
         TypedChunk::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        TypedChunk::Short(v) => Scalar::Short(v.get(i).copied().unwrap_or(SHORT_NULL)),
+        TypedChunk::Int(v) => Scalar::Int(v.get(i).copied().unwrap_or(INT_NULL)),
         TypedChunk::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
+        TypedChunk::Real(v) => Scalar::Real(v.get(i).copied().unwrap_or(REAL_NULL)),
         TypedChunk::Float(v) => Scalar::Float(v.get(i).copied().unwrap_or(FLOAT_NULL)),
         TypedChunk::Symbol(v) => Scalar::Symbol(v.get(i).copied().unwrap_or(SYMBOL_NULL)),
         TypedChunk::Timestamp(v) => Scalar::Timestamp(v.get(i).copied().unwrap_or(TIMESTAMP_NULL)),
@@ -482,7 +579,10 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
 fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
     match mc {
         MemColumn::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        MemColumn::Short(v) => Scalar::Short(v.get(i).copied().unwrap_or(SHORT_NULL)),
+        MemColumn::Int(v) => Scalar::Int(v.get(i).copied().unwrap_or(INT_NULL)),
         MemColumn::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
+        MemColumn::Real(v) => Scalar::Real(v.get(i).copied().unwrap_or(REAL_NULL)),
         MemColumn::Float(v) => Scalar::Float(v.get(i).copied().unwrap_or(FLOAT_NULL)),
         MemColumn::Symbol(v) => Scalar::Symbol(v.get(i).copied().unwrap_or(SYMBOL_NULL)),
         MemColumn::Timestamp(v) => Scalar::Timestamp(v.get(i).copied().unwrap_or(TIMESTAMP_NULL)),
@@ -493,50 +593,225 @@ fn type_err(msg: String) -> Error {
     Error::TypeError(msg)
 }
 
+/// Float/real → smallint implicit conversion: trunc-toward-zero
+/// (the §4.4 matrix's float→long rule), NaN→NULL sentinel, and a
+/// range check on the truncated value — the type minimum itself
+/// (`-32768.0`, the NULL sentinel) and anything beyond the maximum
+/// is `22003`, never a silent NULL or wrap.
+fn trunc_checked_short(f: f64) -> Result<i16> {
+    if f.is_nan() {
+        return Ok(SHORT_NULL);
+    }
+    let t = f.trunc();
+    if t <= -32_768.0 || t >= 32_768.0 {
+        return Err(Error::Overflow("smallint out of range".to_string()));
+    }
+    Ok(t as i16)
+}
+
+/// [`trunc_checked_short`] for `Int` targets.
+fn trunc_checked_int(f: f64) -> Result<i32> {
+    if f.is_nan() {
+        return Ok(INT_NULL);
+    }
+    let t = f.trunc();
+    if t <= -2_147_483_648.0 || t >= 2_147_483_648.0 {
+        return Err(Error::Overflow("integer out of range".to_string()));
+    }
+    Ok(t as i32)
+}
+
+/// [`trunc_checked_short`] for `Long` targets: the truncated value
+/// must not be the `LONG_NULL` sentinel nor beyond `i64::MAX`
+/// (no saturating cast — overflow is `22003`).
+fn trunc_checked_long(f: f64) -> Result<i64> {
+    if f.is_nan() {
+        return Ok(LONG_NULL);
+    }
+    let t = f.trunc();
+    if t <= -9_223_372_036_854_775_808.0 || t >= 9_223_372_036_854_775_808.0 {
+        return Err(Error::Overflow("bigint out of range".to_string()));
+    }
+    Ok(t as i64)
+}
+
 /// Implicit-matrix conversion of one scalar to bool (§4.4):
-/// NULL→false (bool has no NULL), long→bool 0=false else true,
-/// float→bool likewise (NaN→false).
+/// NULL→false (bool has no NULL), integer→bool 0=false else true,
+/// float/real→bool likewise (NaN→false).
 fn scalar_to_bool(s: &Scalar) -> Result<u8> {
     Ok(match s {
         Scalar::Bool(b) => *b,
+        Scalar::Short(n) => u8::from(*n != SHORT_NULL && *n != 0),
+        Scalar::Int(n) => u8::from(*n != INT_NULL && *n != 0),
         Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
+        Scalar::Real(f) => u8::from(!f.is_nan() && *f != 0.0),
         Scalar::Float(f) => u8::from(!f.is_nan() && *f != 0.0),
-        other => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to BOOLEAN from {} requires USING",
-                scalar_kind(other)
+                scalar_kind(s)
             )))
         }
     })
 }
 
-/// To long: float trunc-toward-zero saturating (NaN→NULL via the
-/// `as` saturation after the explicit NaN check), bool 0/1,
+/// To smallint: NULL stays NULL; genuine values are range-checked
+/// (`checked_short` rejects the minimum and out-of-range `22003`).
+fn scalar_to_short(s: &Scalar) -> Result<i16> {
+    Ok(match s {
+        Scalar::Bool(b) => checked_short(i64::from(*b))?,
+        Scalar::Short(n) => *n,
+        Scalar::Int(n) => {
+            if *n == INT_NULL {
+                SHORT_NULL
+            } else {
+                checked_short(i64::from(*n))?
+            }
+        }
+        Scalar::Long(n) => {
+            if *n == LONG_NULL {
+                SHORT_NULL
+            } else {
+                checked_short(*n)?
+            }
+        }
+        Scalar::Real(f) => trunc_checked_short(f64::from(*f))?,
+        Scalar::Float(f) => trunc_checked_short(*f)?,
+        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+            return Err(type_err(format!(
+                "implicit conversion to SMALLINT from {} requires USING",
+                scalar_kind(s)
+            )))
+        }
+    })
+}
+
+/// To integer: [`scalar_to_short`] at 4-byte width.
+fn scalar_to_int(s: &Scalar) -> Result<i32> {
+    Ok(match s {
+        Scalar::Bool(b) => checked_int(i64::from(*b))?,
+        Scalar::Short(n) => {
+            if *n == SHORT_NULL {
+                INT_NULL
+            } else {
+                checked_int(i64::from(*n))?
+            }
+        }
+        Scalar::Int(n) => *n,
+        Scalar::Long(n) => {
+            if *n == LONG_NULL {
+                INT_NULL
+            } else {
+                checked_int(*n)?
+            }
+        }
+        Scalar::Real(f) => trunc_checked_int(f64::from(*f))?,
+        Scalar::Float(f) => trunc_checked_int(*f)?,
+        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+            return Err(type_err(format!(
+                "implicit conversion to INTEGER from {} requires USING",
+                scalar_kind(s)
+            )))
+        }
+    })
+}
+
+/// To long: float/real trunc-toward-zero with a range check
+/// (NaN→NULL; the minimum and overflow are `22003`, never a silent
+/// NULL from a saturating cast), bool 0/1, integer widening,
 /// timestamp/long identity bits.
 fn scalar_to_long(s: &Scalar) -> Result<i64> {
     Ok(match s {
         Scalar::Bool(b) => i64::from(*b),
-        Scalar::Long(n) => *n,
-        Scalar::Float(f) => {
-            if f.is_nan() {
-                return Ok(LONG_NULL);
+        Scalar::Short(n) => {
+            if *n == SHORT_NULL {
+                LONG_NULL
+            } else {
+                i64::from(*n)
             }
-            *f as i64
         }
+        Scalar::Int(n) => {
+            if *n == INT_NULL {
+                LONG_NULL
+            } else {
+                i64::from(*n)
+            }
+        }
+        Scalar::Long(n) => *n,
+        Scalar::Real(f) => trunc_checked_long(f64::from(*f))?,
+        Scalar::Float(f) => trunc_checked_long(*f)?,
         Scalar::Timestamp(n) => *n,
-        other => {
+        Scalar::Symbol(_) => {
             return Err(type_err(format!(
                 "implicit conversion to LONG from {} requires USING",
-                scalar_kind(other)
+                scalar_kind(s)
             )))
         }
     })
 }
 
-/// To float: long→float `as f64` (NULL→NaN null), bool 0.0/1.0.
+/// To real: integer→float `as f32` (NULL→NaN null), float→real
+/// `as f32` mirroring `push_typed` (NaN→NULL), bool 0.0/1.0.
+fn scalar_to_real(s: &Scalar) -> Result<f32> {
+    Ok(match s {
+        Scalar::Bool(b) => f32::from(*b),
+        Scalar::Short(n) => {
+            if *n == SHORT_NULL {
+                REAL_NULL
+            } else {
+                *n as f32
+            }
+        }
+        Scalar::Int(n) => {
+            if *n == INT_NULL {
+                REAL_NULL
+            } else {
+                *n as f32
+            }
+        }
+        Scalar::Long(n) => {
+            if *n == LONG_NULL {
+                REAL_NULL
+            } else {
+                *n as f32
+            }
+        }
+        Scalar::Real(f) => *f,
+        Scalar::Float(f) => {
+            if f.is_nan() {
+                REAL_NULL
+            } else {
+                *f as f32
+            }
+        }
+        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+            return Err(type_err(format!(
+                "implicit conversion to REAL from {} requires USING",
+                scalar_kind(s)
+            )))
+        }
+    })
+}
+
+/// To float: integer→float `as f64` (NULL→NaN null), real widening
+/// to f64, bool 0.0/1.0.
 fn scalar_to_float(s: &Scalar) -> Result<f64> {
     Ok(match s {
         Scalar::Bool(b) => f64::from(*b),
+        Scalar::Short(n) => {
+            if *n == SHORT_NULL {
+                FLOAT_NULL
+            } else {
+                f64::from(*n)
+            }
+        }
+        Scalar::Int(n) => {
+            if *n == INT_NULL {
+                FLOAT_NULL
+            } else {
+                f64::from(*n)
+            }
+        }
         Scalar::Long(n) => {
             if *n == LONG_NULL {
                 FLOAT_NULL
@@ -544,25 +819,37 @@ fn scalar_to_float(s: &Scalar) -> Result<f64> {
                 *n as f64
             }
         }
+        Scalar::Real(f) => {
+            if f.is_nan() {
+                FLOAT_NULL
+            } else {
+                f64::from(*f)
+            }
+        }
         Scalar::Float(f) => *f,
-        other => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to DOUBLE from {} requires USING",
-                scalar_kind(other)
+                scalar_kind(s)
             )))
         }
     })
 }
 
-/// To timestamp: long↔timestamp identity bits.
+/// To timestamp: long↔timestamp identity bits only.
 fn scalar_to_timestamp(s: &Scalar) -> Result<i64> {
     Ok(match s {
         Scalar::Long(n) => *n,
         Scalar::Timestamp(n) => *n,
-        other => {
+        Scalar::Bool(_)
+        | Scalar::Short(_)
+        | Scalar::Int(_)
+        | Scalar::Real(_)
+        | Scalar::Float(_)
+        | Scalar::Symbol(_) => {
             return Err(type_err(format!(
                 "implicit conversion to TIMESTAMP from {} requires USING",
-                scalar_kind(other)
+                scalar_kind(s)
             )))
         }
     })
@@ -571,7 +858,10 @@ fn scalar_to_timestamp(s: &Scalar) -> Result<i64> {
 fn scalar_kind(s: &Scalar) -> &'static str {
     match s {
         Scalar::Bool(_) => "BOOLEAN",
+        Scalar::Short(_) => "SMALLINT",
+        Scalar::Int(_) => "INTEGER",
         Scalar::Long(_) => "LONG",
+        Scalar::Real(_) => "REAL",
         Scalar::Float(_) => "DOUBLE",
         Scalar::Symbol(_) => "SYMBOL",
         Scalar::Timestamp(_) => "TIMESTAMP",
@@ -579,10 +869,13 @@ fn scalar_kind(s: &Scalar) -> &'static str {
 }
 
 /// Append one implicit-converted scalar's file bytes.
-fn emit_scalar(new_ty: ColumnType, s: &Scalar, out: &mut Vec<u8>) -> Result<()> {
-    match new_ty {
+fn emit_scalar(def: &ColumnDef, s: &Scalar, out: &mut Vec<u8>) -> Result<()> {
+    match def.ty {
         ColumnType::Bool => out.push(scalar_to_bool(s)?),
+        ColumnType::Short => out.extend_from_slice(&scalar_to_short(s)?.to_le_bytes()),
+        ColumnType::Int => out.extend_from_slice(&scalar_to_int(s)?.to_le_bytes()),
         ColumnType::Long => out.extend_from_slice(&scalar_to_long(s)?.to_le_bytes()),
+        ColumnType::Real => out.extend_from_slice(&scalar_to_real(s)?.to_bits().to_le_bytes()),
         ColumnType::Float => out.extend_from_slice(&scalar_to_float(s)?.to_bits().to_le_bytes()),
         ColumnType::Timestamp => out.extend_from_slice(&scalar_to_timestamp(s)?.to_le_bytes()),
         ColumnType::Symbol => {
@@ -590,23 +883,42 @@ fn emit_scalar(new_ty: ColumnType, s: &Scalar, out: &mut Vec<u8>) -> Result<()> 
                 "implicit conversion to SYMBOL requires USING".to_string(),
             ))
         }
+        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
     }
     Ok(())
 }
 
 /// Materialise converted scalars as a mem column (implicit path).
-fn mem_column_from_scalars(new_ty: ColumnType, scalars: &[Scalar]) -> Result<MemColumn> {
-    Ok(match new_ty {
+fn mem_column_from_scalars(def: &ColumnDef, scalars: &[Scalar]) -> Result<MemColumn> {
+    Ok(match def.ty {
         ColumnType::Bool => MemColumn::Bool(
             scalars
                 .iter()
                 .map(scalar_to_bool)
                 .collect::<Result<Vec<_>>>()?,
         ),
+        ColumnType::Short => MemColumn::Short(
+            scalars
+                .iter()
+                .map(scalar_to_short)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ColumnType::Int => MemColumn::Int(
+            scalars
+                .iter()
+                .map(scalar_to_int)
+                .collect::<Result<Vec<_>>>()?,
+        ),
         ColumnType::Long => MemColumn::Long(
             scalars
                 .iter()
                 .map(scalar_to_long)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ColumnType::Real => MemColumn::Real(
+            scalars
+                .iter()
+                .map(scalar_to_real)
                 .collect::<Result<Vec<_>>>()?,
         ),
         ColumnType::Float => MemColumn::Float(
@@ -626,32 +938,74 @@ fn mem_column_from_scalars(new_ty: ColumnType, scalars: &[Scalar]) -> Result<Mem
                 "implicit conversion to SYMBOL requires USING".to_string(),
             ))
         }
+        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
     })
 }
 
-/// NULL-sentinel bytes of one value of `ty`.
-fn null_bytes(ty: ColumnType) -> Vec<u8> {
-    match ty {
+/// NULL-sentinel bytes of one value of `def`'s type.
+fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
+    Ok(match def.ty {
         ColumnType::Bool => vec![0],
+        ColumnType::Short => SHORT_NULL.to_le_bytes().to_vec(),
+        ColumnType::Int => INT_NULL.to_le_bytes().to_vec(),
         ColumnType::Long => LONG_NULL.to_le_bytes().to_vec(),
+        ColumnType::Real => REAL_NULL.to_bits().to_le_bytes().to_vec(),
         ColumnType::Float => FLOAT_NULL.to_bits().to_le_bytes().to_vec(),
         ColumnType::Symbol => SYMBOL_NULL.to_le_bytes().to_vec(),
         ColumnType::Timestamp => TIMESTAMP_NULL.to_le_bytes().to_vec(),
-    }
+        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+    })
 }
 
 /// File bytes of one default value (interning symbol defaults).
+/// A default whose type does not match the column, or that equals
+/// the type's NULL sentinel (a genuine minimum value, `22003`
+/// never a silent NULL — design §5.1), is an error; `validate_schema`
+/// already rejects these on the planner path, and this keeps
+/// hand-built WAL schemas honest too. NaN real/float defaults keep
+/// their accepted fills-as-NULL behaviour (see `validate_schema`).
 fn default_row_bytes(
-    ty: ColumnType,
+    def: &ColumnDef,
     default: &Option<ColumnDefault>,
     interner: &Interner,
 ) -> Result<Vec<u8>> {
     let Some(d) = default else {
-        return Ok(null_bytes(ty));
+        return null_bytes(def);
     };
+    require_materialisable_width(def)?;
+    if d.ty() != def.ty {
+        return Err(type_err(format!(
+            "default for column {:?} has type {}, expected {}",
+            def.name,
+            d.ty().as_str(),
+            def.ty.as_str()
+        )));
+    }
+    match d {
+        ColumnDefault::Short(n) if *n == SHORT_NULL => {
+            return Err(Error::Overflow("smallint out of range".to_string()));
+        }
+        ColumnDefault::Short(_) => {}
+        ColumnDefault::Int(n) if *n == INT_NULL => {
+            return Err(Error::Overflow("integer out of range".to_string()));
+        }
+        ColumnDefault::Int(_) => {}
+        ColumnDefault::Long(n) if *n == LONG_NULL => {
+            return Err(Error::Overflow("bigint out of range".to_string()));
+        }
+        ColumnDefault::Long(_) => {}
+        ColumnDefault::Bool(_)
+        | ColumnDefault::Real(_)
+        | ColumnDefault::Float(_)
+        | ColumnDefault::Symbol(_)
+        | ColumnDefault::Timestamp(_) => {}
+    }
     Ok(match d {
         ColumnDefault::Bool(b) => vec![u8::from(*b)],
+        ColumnDefault::Short(n) => n.to_le_bytes().to_vec(),
+        ColumnDefault::Int(n) => n.to_le_bytes().to_vec(),
         ColumnDefault::Long(n) => n.to_le_bytes().to_vec(),
+        ColumnDefault::Real(f) => f.to_bits().to_le_bytes().to_vec(),
         ColumnDefault::Float(f) => f.to_bits().to_le_bytes().to_vec(),
         ColumnDefault::Symbol(s) => interner.intern(s)?.to_le_bytes().to_vec(),
         ColumnDefault::Timestamp(n) => n.to_le_bytes().to_vec(),
@@ -682,9 +1036,24 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
     let mut out = Vec::new();
     match col {
         ColumnData::Bool(v) => out.extend_from_slice(v),
+        ColumnData::Short(v) => {
+            for n in v {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        ColumnData::Int(v) => {
+            for n in v {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
         ColumnData::Long(v) => {
             for n in v {
                 out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        ColumnData::Real(v) => {
+            for f in v {
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
             }
         }
         ColumnData::Float(v) => {
@@ -749,19 +1118,22 @@ fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
 
 /// Row count of a storage dir: min over the schema files present
 /// (a missing file contributes nothing here — builds treat it as
-/// implicit repair; a fully absent partition reads 0).
-fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> usize {
+/// implicit repair; a fully absent partition reads 0). Widths come
+/// from the definitions via `require_fixed_width`, so a
+/// variable-tier numeric column fails cleanly with `Unsupported`
+/// instead of dividing by a width of 0; fixed-tier numeric widths
+/// still derive a row count for byte-preserving (hardlink) paths,
+/// while materialising paths reject numeric via
+/// [`require_materialisable_width`].
+fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
     let mut min = usize::MAX;
     for def in schema {
+        let width = def.require_fixed_width()? as u64;
         if let Ok(meta) = fs::metadata(dir.join(&def.name)) {
-            min = min.min((meta.len() / def.ty.width() as u64) as usize);
+            min = min.min((meta.len() / width) as usize);
         }
     }
-    if min == usize::MAX {
-        0
-    } else {
-        min
-    }
+    Ok(if min == usize::MAX { 0 } else { min })
 }
 
 /// Name of the generation `CURRENT` points at (`""` for a legacy
@@ -799,9 +1171,24 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
 /// Read the symbol values of a finished column file (SET GROUPED
 /// `.gidx` builds).
 fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
-    match read_typed_range(path, ColumnType::Symbol, 0, rows)? {
+    let def = ColumnDef {
+        name: "sym".to_string(),
+        ty: ColumnType::Symbol,
+        id: 0,
+        default: None,
+        typmod: -1,
+    };
+    match read_typed_range(path, &def, 0, rows)? {
         TypedChunk::Symbol(v) => Ok(v),
-        _ => unreachable!("symbol-typed read"),
+        TypedChunk::Bool(_)
+        | TypedChunk::Short(_)
+        | TypedChunk::Int(_)
+        | TypedChunk::Long(_)
+        | TypedChunk::Real(_)
+        | TypedChunk::Float(_)
+        | TypedChunk::Timestamp(_) => {
+            Err(Error::TypeError("expected symbol-typed read".to_string()))
+        }
     }
 }
 
@@ -989,22 +1376,35 @@ fn append_converted_range(
 ) -> Result<()> {
     match action {
         ColAction::Fill { default } => {
-            let row = default_row_bytes(final_def.ty, default, &ctx.interner)?;
+            let row = default_row_bytes(final_def, default, &ctx.interner)?;
             write_repeated(out, &row, count)
         }
         ColAction::Link { .. } => {
             // Only reached for a delta whose hardlink fell back to a
             // NULL fill at build time (missing source file): the
             // delta rows are NULLs of the final type.
-            write_repeated(out, &null_bytes(final_def.ty), count)
+            write_repeated(out, &null_bytes(final_def)?, count)
         }
         ColAction::Copy { src_old_idx } => {
             let src_def = &old_schema[*src_old_idx];
+            // Raw byte copy is only sound when source and COPY
+            // destination share type and typmod (the planner
+            // guarantees this; hand-built WAL schemas might not).
+            // The width comes from `require_fixed_width`, so a
+            // variable-tier source fails cleanly instead of
+            // dividing by a width of 0 below.
+            if src_def.ty != final_def.ty || src_def.typmod != final_def.typmod {
+                return Err(type_err(format!(
+                    "implicit conversion from {} to {} requires USING",
+                    src_def.ty.as_str(),
+                    final_def.ty.as_str()
+                )));
+            }
+            let width = src_def.require_fixed_width()?;
             let path = live_dir.join(&src_def.name);
             if !path.exists() {
-                return write_repeated(out, &null_bytes(final_def.ty), count);
+                return write_repeated(out, &null_bytes(final_def)?, count);
             }
-            let width = src_def.ty.width();
             let mut f = File::open(&path)?;
             f.seek(SeekFrom::Start((start * width) as u64))?;
             let mut buf = vec![0u8; count * width];
@@ -1019,7 +1419,7 @@ fn append_converted_range(
             out.write_all(&buf[..got])?;
             let missing = (count * width).saturating_sub(got) / width;
             if missing > 0 {
-                write_repeated(out, &null_bytes(final_def.ty), missing)?;
+                write_repeated(out, &null_bytes(final_def)?, missing)?;
             }
             Ok(())
         }
@@ -1035,13 +1435,14 @@ fn append_converted_range(
                 let end = start + count;
                 while pos < end {
                     let n = CHUNK_ROWS.min(end - pos);
-                    let chunks: Vec<TypedChunk> = old_schema
-                        .iter()
-                        .map(|c| {
-                            read_typed_range(&live_dir.join(&c.name), c.ty, pos, n)
-                                .unwrap_or_else(|_| TypedChunk::filled(c.ty, n))
-                        })
-                        .collect();
+                    // Missing files still pad with NULL sentinels
+                    // inside `read_typed_range`; errors (e.g. a
+                    // NUMERIC basis column) propagate instead of
+                    // being masked as a fill.
+                    let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
+                    for c in old_schema {
+                        chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                    }
                     let slices: Vec<Option<ChunkCol<'_>>> = chunks
                         .iter()
                         .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
@@ -1065,20 +1466,23 @@ fn append_converted_range(
                 }
                 Ok(())
             } else {
-                // Implicit matrix conversion.
+                // Implicit matrix conversion. The destination
+                // width is required up front so a NUMERIC target
+                // fails cleanly even for an empty range.
+                let out_width = require_materialisable_width(final_def)?;
                 if !src_path.exists() {
-                    return write_repeated(out, &null_bytes(final_def.ty), count);
+                    return write_repeated(out, &null_bytes(final_def)?, count);
                 }
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
                     let n = CHUNK_ROWS.min(end - pos);
-                    let tc = read_typed_range(&src_path, old_def.ty, pos, n)?;
+                    let tc = read_typed_range(&src_path, old_def, pos, n)?;
                     debug_assert_eq!(tc.len(), n);
-                    let mut bytes = Vec::with_capacity(n * final_def.ty.width());
+                    let mut bytes = Vec::with_capacity(n * out_width);
                     for i in 0..n {
                         let s = scalar_at(&tc, i);
-                        emit_scalar(final_def.ty, &s, &mut bytes)?;
+                        emit_scalar(final_def, &s, &mut bytes)?;
                     }
                     out.write_all(&bytes)?;
                     pos += n;
@@ -1118,7 +1522,7 @@ fn build_partition(
     }
     let live_dir = resolve_storage_dir(part_root);
     let live_gen = current_gen_name(part_root);
-    let live_rows = rows_in_storage(&live_dir, basis_schema);
+    let live_rows = rows_in_storage(&live_dir, basis_schema)?;
     let tmp = alter_tmp_dir(part_root, spec.txid);
     let final_text = format_schema_with_header(final_schema, table_id, spec.final_version());
 
@@ -1161,7 +1565,7 @@ fn build_partition(
                     linked[i] = true;
                 } else {
                     let mut f = File::create(&dst)?;
-                    write_repeated(&mut f, &null_bytes(fdef.ty), rows0)?;
+                    write_repeated(&mut f, &null_bytes(fdef)?, rows0)?;
                     f.sync_all()?;
                 }
             }
@@ -1403,7 +1807,7 @@ fn publish_partition(
         // live generation first so a crash before the schema write
         // simply rebuilds it on roll-forward.
         let storage = resolve_storage_dir(part_root);
-        let rows = rows_in_storage(&storage, &spec.final_schema);
+        let rows = rows_in_storage(&storage, &spec.final_schema)?;
         for id in set_grouped_ids(&spec.ops) {
             if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
                 if fdef.ty == ColumnType::Symbol && storage.join(&fdef.name).exists() {
@@ -1453,7 +1857,7 @@ fn publish_partition(
         handle,
     )?;
     let live_dir = resolve_storage_dir(part_root);
-    let mut r1 = rows_in_storage(&live_dir, &basis);
+    let mut r1 = rows_in_storage(&live_dir, &basis)?;
     if r1 < built.rows0 {
         // Live generation shrank under the build (seal permutation
         // or a truncate): the snapshot prefix is not a prefix of
@@ -2022,6 +2426,13 @@ pub(crate) fn leader_prebuild_alter(
     }
 
     let actions = classify(handle.schema(), final_schema, ops);
+    // A variable-tier numeric column in the final schema must
+    // fail here, before any WAL/journal marker, even for a
+    // metadata-only ALTER whose build would otherwise be skipped
+    // (and even on a table with no partitions yet).
+    for def in final_schema {
+        def.require_fixed_width()?;
+    }
     if handle.is_in_memory() {
         // Dry transform: USING/conversion errors surface here.
         let mem = handle.mem_table_arc().expect("mem handle");
@@ -2118,15 +2529,26 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
         if !path.exists() {
             continue;
         }
-        let total = (fs::metadata(&path)?.len() / col.ty.width() as u64) as usize;
+        let width = col.require_fixed_width()? as u64;
+        let total = (fs::metadata(&path)?.len() / width) as usize;
         let mut prev: Option<i64> = None;
         let mut pos = 0usize;
         while pos < total {
             let n = CHUNK_ROWS.min(total - pos);
-            let tc = read_typed_range(&path, col.ty, pos, n)?;
+            let tc = read_typed_range(&path, col, pos, n)?;
             let vals: &[i64] = match &tc {
                 TypedChunk::Timestamp(v) | TypedChunk::Long(v) => v,
-                _ => &[],
+                TypedChunk::Bool(_)
+                | TypedChunk::Short(_)
+                | TypedChunk::Int(_)
+                | TypedChunk::Real(_)
+                | TypedChunk::Float(_)
+                | TypedChunk::Symbol(_) => {
+                    return Err(Error::Unsupported(format!(
+                        "SET SORTED validation is only supported on the designated timestamp column, not {:?}",
+                        col.name
+                    )))
+                }
             };
             for &v in vals {
                 if let Some(p) = prev {
@@ -2152,13 +2574,46 @@ fn mem_fill(
     interner: &Interner,
     n: usize,
 ) -> Result<MemColumn> {
+    // NUMERIC fills cannot be materialised (no mem storage yet);
+    // the variable tier fails in `require_fixed_width` first.
+    require_materialisable_width(def)?;
     Ok(match default {
         None => MemColumn::filled(def.ty, n, None),
-        Some(ColumnDefault::Bool(b)) => MemColumn::Bool(vec![u8::from(*b); n]),
-        Some(ColumnDefault::Long(v)) => MemColumn::Long(vec![*v; n]),
-        Some(ColumnDefault::Float(v)) => MemColumn::Float(vec![*v; n]),
-        Some(ColumnDefault::Timestamp(v)) => MemColumn::Timestamp(vec![*v; n]),
-        Some(ColumnDefault::Symbol(s)) => MemColumn::Symbol(vec![interner.intern(s)?; n]),
+        Some(d) => {
+            if d.ty() != def.ty {
+                return Err(type_err(format!(
+                    "default for column {:?} has type {}, expected {}",
+                    def.name,
+                    d.ty().as_str(),
+                    def.ty.as_str()
+                )));
+            }
+            match d {
+                ColumnDefault::Bool(b) => MemColumn::Bool(vec![u8::from(*b); n]),
+                ColumnDefault::Short(v) => {
+                    if *v == SHORT_NULL {
+                        return Err(Error::Overflow("smallint out of range".to_string()));
+                    }
+                    MemColumn::Short(vec![*v; n])
+                }
+                ColumnDefault::Int(v) => {
+                    if *v == INT_NULL {
+                        return Err(Error::Overflow("integer out of range".to_string()));
+                    }
+                    MemColumn::Int(vec![*v; n])
+                }
+                ColumnDefault::Long(v) => {
+                    if *v == LONG_NULL {
+                        return Err(Error::Overflow("bigint out of range".to_string()));
+                    }
+                    MemColumn::Long(vec![*v; n])
+                }
+                ColumnDefault::Real(v) => MemColumn::Real(vec![*v; n]),
+                ColumnDefault::Float(v) => MemColumn::Float(vec![*v; n]),
+                ColumnDefault::Symbol(s) => MemColumn::Symbol(vec![interner.intern(s)?; n]),
+                ColumnDefault::Timestamp(v) => MemColumn::Timestamp(vec![*v; n]),
+            }
+        }
     })
 }
 
@@ -2173,6 +2628,12 @@ fn transform_mem_partitions(
     partitions: &BTreeMap<Date, Vec<MemColumn>>,
     mem_symbols: &MemSymbols,
 ) -> Result<BTreeMap<Date, Vec<MemColumn>>> {
+    // Variable-tier numeric anywhere in the final schema fails
+    // cleanly here (never a width-0 path); materialising a
+    // NUMERIC column on the mem side is unsupported below.
+    for def in final_schema {
+        def.require_fixed_width()?;
+    }
     let actions = classify(old_schema, final_schema, ops);
     let using_plans = build_using_plans(ctx.planner, old_schema, ops)?;
     let mut out: BTreeMap<Date, Vec<MemColumn>> = BTreeMap::new();
@@ -2181,10 +2642,35 @@ fn transform_mem_partitions(
         let mut new_cols: Vec<MemColumn> = Vec::with_capacity(final_schema.len());
         for (fdef, action) in final_schema.iter().zip(actions.iter()) {
             let col = match action {
-                ColAction::Link { old_idx } => cols[*old_idx].clone(),
+                ColAction::Link { old_idx } => {
+                    if fdef.ty == ColumnType::Numeric {
+                        return Err(numeric_alter_unsupported(fdef));
+                    }
+                    cols[*old_idx].clone()
+                }
                 ColAction::Fill { default } => mem_fill(fdef, default, &ctx.interner, n)?,
-                ColAction::Copy { src_old_idx } => cols[*src_old_idx].clone(),
+                ColAction::Copy { src_old_idx } => {
+                    let src_def = &old_schema[*src_old_idx];
+                    if src_def.ty == ColumnType::Numeric {
+                        return Err(numeric_alter_unsupported(src_def));
+                    }
+                    if src_def.ty != fdef.ty || src_def.typmod != fdef.typmod {
+                        return Err(type_err(format!(
+                            "implicit conversion from {} to {} requires USING",
+                            src_def.ty.as_str(),
+                            fdef.ty.as_str()
+                        )));
+                    }
+                    cols[*src_old_idx].clone()
+                }
                 ColAction::Convert { old_idx, using_sql } => {
+                    let src_def = &old_schema[*old_idx];
+                    if src_def.ty == ColumnType::Numeric {
+                        return Err(numeric_alter_unsupported(src_def));
+                    }
+                    if fdef.ty == ColumnType::Numeric {
+                        return Err(numeric_alter_unsupported(fdef));
+                    }
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
                         let mut accumulated = empty_column(fdef.ty);
                         let mut pos = 0usize;
@@ -2225,7 +2711,7 @@ fn transform_mem_partitions(
                     } else {
                         let scalars: Vec<Scalar> =
                             (0..n).map(|i| scalar_at_mem(&cols[*old_idx], i)).collect();
-                        mem_column_from_scalars(fdef.ty, &scalars)?
+                        mem_column_from_scalars(fdef, &scalars)?
                     }
                 }
             };
@@ -2285,7 +2771,12 @@ pub(crate) fn apply_alter_table_record(
             "ALTER_TABLE for {table:?} expected version {expected_version}, catalog is at {cur}"
         )));
     }
-    // cur == expected_version: build + publish.
+    // cur == expected_version: build + publish. A variable-tier
+    // numeric column in the final schema fails cleanly here
+    // (`Unsupported`, never a width-0 division downstream).
+    for def in final_schema {
+        def.require_fixed_width()?;
+    }
     let spec = AlterSpec {
         txid: _txid,
         table: table.to_string(),
@@ -2636,7 +3127,7 @@ pub(crate) fn repair_partitions_fs(
             }
         }
         let storage = resolve_storage_dir(&part_root);
-        let existing_rows = rows_in_storage(&storage, &parsed.columns);
+        let existing_rows = rows_in_storage(&storage, &parsed.columns)?;
         let mut filled_any = false;
         for cdef in catalog_schema {
             let file = storage.join(&cdef.name);
@@ -2648,7 +3139,7 @@ pub(crate) fn repair_partitions_fs(
             // from the catalog default via temp+rename. In an
             // empty partition this creates an empty file, which
             // reads identically and keeps later appends uniform.
-            let row = default_row_bytes(cdef.ty, &cdef.default, interner)?;
+            let row = default_row_bytes(cdef, &cdef.default, interner)?;
             let tmp = storage.join(format!(".repair-{}.tmp", cdef.name));
             {
                 let mut f = File::create(&tmp)?;
