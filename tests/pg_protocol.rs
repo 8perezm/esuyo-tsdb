@@ -1923,3 +1923,204 @@ async fn pipelined_describe_between_bind_and_execute_coalesces() {
 
     handle.shutdown().await;
 }
+
+/// Bug #22 regression: the *unnamed* statement pipeline shape
+/// (`Parse("")/Bind("","")/Execute("")` repeated, one Sync per N)
+/// must coalesce like the named-statement pipeline instead of
+/// flushing the deferred batch at every Parse (which made each
+/// row its own append — one WAL group-commit fsync per row on a
+/// disk store, ~1k rows/s). Wire order per row is exactly
+/// ParseComplete/BindComplete/CommandComplete; an error at row
+/// `s` commits the prefix, emits the failing row's preceding
+/// ParseComplete/BindComplete, then the ErrorResponse, and
+/// skips the rest of the pipeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_unnamed_parse_per_row_coalesces_and_prefix_on_error() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    let sql = "INSERT INTO trades (ts, sym, px, qty, flag) VALUES ($1,$2,$3,$4,$5)";
+    let oids = [
+        Type::TIMESTAMP.oid(),
+        Type::VARCHAR.oid(),
+        Type::FLOAT8.oid(),
+        Type::INT8.oid(),
+        Type::BOOL.oid(),
+    ];
+    let row = |qty: &str| -> Vec<u8> {
+        let params: Vec<Option<Vec<u8>>> = vec![
+            Some(b"2026-12-11 12:00:00".to_vec()),
+            Some(b"TSLA".to_vec()),
+            Some(b"1.5".to_vec()),
+            Some(qty.as_bytes().to_vec()),
+            Some(b"t".to_vec()),
+        ];
+        let mut w = parse_msg("", sql, &oids);
+        w.extend(bind_msg("", "", &[0], &params, &[]));
+        w.extend(execute_msg("", 0));
+        w
+    };
+
+    // 25 unnamed Parse/Bind/Execute triples, one Sync.
+    let mut wire: Vec<u8> = Vec::new();
+    for _ in 0..25 {
+        wire.extend(row("7"));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("pipeline");
+    let msgs = read_until_ready(&mut stream).await;
+    let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+    let mut expected: Vec<u8> = Vec::new();
+    for _ in 0..25 {
+        expected.extend_from_slice(b"12C");
+    }
+    expected.push(b'Z');
+    assert_eq!(
+        kinds, expected,
+        "interleaved ParseComplete/BindComplete/CommandComplete triples: {msgs:?}"
+    );
+    assert_eq!(count_kind(&msgs, b'E'), 0, "no error expected: {msgs:?}");
+
+    let client = connect_ok(addr, "esuyo", None).await;
+    let n: i64 = client
+        .query_one("SELECT COUNT(*) FROM trades", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(n, 29, "seeded 4 + coalesced 25");
+
+    // Error prefix in the unnamed shape: row 2 bad, rows 3-4 skipped.
+    let mut wire: Vec<u8> = Vec::new();
+    for i in 0..5 {
+        wire.extend(row(if i == 2 { "not-a-number" } else { "9" }));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("pipeline2");
+    let msgs = read_until_ready(&mut stream).await;
+    let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![b'1', b'2', b'C', b'1', b'2', b'C', b'1', b'2', b'E', b'Z'],
+        "prefix triples, failing ParseComplete/BindComplete/Error, Ready: {msgs:?}"
+    );
+    let n: i64 = client
+        .query_one("SELECT COUNT(*) FROM trades", &[])
+        .await
+        .expect("count2")
+        .get(0);
+    assert_eq!(n, 31, "only the 2 good prefix executes committed");
+
+    // A following pipeline still coalesces (sequence reset at Sync).
+    let mut wire: Vec<u8> = Vec::new();
+    for _ in 0..3 {
+        wire.extend(row("5"));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("pipeline3");
+    let msgs = read_until_ready(&mut stream).await;
+    let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![b'1', b'2', b'C', b'1', b'2', b'C', b'1', b'2', b'C', b'Z'],
+        "post-error unnamed pipeline coalesces again: {msgs:?}"
+    );
+
+    // Unnamed Parse + Bind/Describe(portal)/Execute per row: the
+    // deferred NoData and ParseComplete markers interleave.
+    let row_d = |qty: &str| -> Vec<u8> {
+        let params: Vec<Option<Vec<u8>>> = vec![
+            Some(b"2026-12-11 12:00:00".to_vec()),
+            Some(b"TSLA".to_vec()),
+            Some(b"1.5".to_vec()),
+            Some(qty.as_bytes().to_vec()),
+            Some(b"t".to_vec()),
+        ];
+        let mut w = parse_msg("", sql, &oids);
+        w.extend(bind_msg("", "", &[0], &params, &[]));
+        w.extend(describe_msg(b'P', ""));
+        w.extend(execute_msg("", 0));
+        w
+    };
+    let mut wire: Vec<u8> = Vec::new();
+    for _ in 0..4 {
+        wire.extend(row_d("3"));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("pipeline4");
+    let msgs = read_until_ready(&mut stream).await;
+    let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            b'1', b'2', b'n', b'C', b'1', b'2', b'n', b'C', b'1', b'2', b'n', b'C', b'1', b'2',
+            b'n', b'C', b'Z'
+        ],
+        "ParseComplete/BindComplete/NoData/CommandComplete quads: {msgs:?}"
+    );
+    let n: i64 = client
+        .query_one("SELECT COUNT(*) FROM trades", &[])
+        .await
+        .expect("count4")
+        .get(0);
+    assert_eq!(n, 38, "31 + post-error 3 + describe-pipeline 4");
+
+    handle.shutdown().await;
+}
+
+/// Bug #22 durability: rows coalesced from an unnamed
+/// Parse-per-row pipeline are durable after a server restart on
+/// a disk store (the batch lands in one append whose flush
+/// completes before the Syncs ReadyForQuery acknowledgement).
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_unnamed_parse_durable_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, flag BOOLEAN)",
+        )
+        .expect("create");
+    let (addr, handle) = start_server(engine.clone(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    let sql = "INSERT INTO trades (ts, sym, px, qty, flag) VALUES ($1,$2,$3,$4,$5)";
+    let oids = [
+        Type::TIMESTAMP.oid(),
+        Type::VARCHAR.oid(),
+        Type::FLOAT8.oid(),
+        Type::INT8.oid(),
+        Type::BOOL.oid(),
+    ];
+    let mut wire: Vec<u8> = Vec::new();
+    for i in 0..10 {
+        let params: Vec<Option<Vec<u8>>> = vec![
+            Some(b"2026-12-11 12:00:00".to_vec()),
+            Some(format!("SYM{i}").into_bytes()),
+            Some(b"1.5".to_vec()),
+            Some(b"7".to_vec()),
+            Some(b"t".to_vec()),
+        ];
+        wire.extend(parse_msg("", sql, &oids));
+        wire.extend(bind_msg("", "", &[0], &params, &[]));
+        wire.extend(execute_msg("", 0));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("pipeline");
+    let msgs = read_until_ready(&mut stream).await;
+    assert_eq!(count_kind(&msgs, b'1'), 10, "ParseCompletes: {msgs:?}");
+    assert_eq!(count_kind(&msgs, b'C'), 10, "CommandCompletes: {msgs:?}");
+    assert_eq!(count_kind(&msgs, b'E'), 0, "no error expected: {msgs:?}");
+
+    handle.shutdown().await;
+    drop(engine);
+
+    let reopened = Engine::open(dir.path()).expect("reopen disk engine");
+    let rows = engine_value_rows(&reopened, "SELECT COUNT(*) FROM trades");
+    assert_eq!(
+        rows[0][0],
+        Value::Long(10),
+        "coalesced rows survive restart"
+    );
+    let rows = engine_value_rows(&reopened, "SELECT sym FROM trades WHERE qty = 7");
+    assert_eq!(rows.len(), 10, "distinct symbols persisted: {rows:?}");
+}

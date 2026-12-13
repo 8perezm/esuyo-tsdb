@@ -1124,3 +1124,56 @@ shared runners made anything tighter a flake generator. Smaller
 regressions are intentionally left to human review of the printed
 numbers; the gate exists to catch gross (>75%) ones. Full rationale
 is in the workflow header.
+
+## Bug #22: unnamed-statement pipeline ingest (dev-02, disk store)
+
+Measured by `scripts/insert_path_bench.py` against a real
+`esuyo-server` (release, trust auth, loopback, disk store with the
+default standalone WAL `--wal-sync batch`; the server host is
+shared, so fsync-path absolutes move ±20% between repeats — the
+pipeline ratios are the reliable part). 20,000 rows per case into
+its own table, 200-row warmup excluded. Before = pre-fix binary
+(deferral/shortcut disabled), after = fixed binary, back-to-back:
+
+| case | shape | before | after |
+|---|---|---:|---:|
+| (a) | psycopg3 `executemany` (pipelined, prepared) | 166,207 rows/s | 154,790 rows/s |
+| (b) | psycopg3 `execute()` loop, autocommit, unprepared | 1,154 rows/s | 1,163 rows/s |
+| (c) | raw unnamed Parse/Bind/Execute, Sync per 1000 | **1,288 rows/s** | **107,523 rows/s** |
+| (d) | raw unnamed Parse/Bind/Execute/Sync per row | 989 rows/s | 1,204 rows/s |
+| (e) | multi-row VALUES, 100 rows/stmt | 52,681 rows/s | 79,714 rows/s |
+| diag | (c) with a distinct symbol per row | 604 rows/s | 87,215 rows/s |
+| diag | named statement pipeline (raw) | 167,354 rows/s | 120,120 rows/s |
+| diag | named statement, Sync per row (raw) | 1,091 rows/s | 888 rows/s |
+| diag | Parse-only, unnamed (no rows) | 93,276 rows/s | 204,801 rows/s |
+
+Diagnosis (instrumented build: per-phase timers in the deferred
+flush / append path, since reverted): a single-row deferred flush
+costs ~0.71 ms, of which `Table::append` is ~8 µs and its buffer +
+symbol-dictionary flush ~11 µs; the remainder is the WAL append
+waiting for its group-commit fsync (raw `fsync` on this host:
+p50 0.538 ms). Disk servers always run the WAL in standalone mode
+(`--wal-sync batch`: a statement's append returns only once
+synced). The unnamed pipeline flushed the deferred batch at every
+Parse, so each row paid a full append + fsync; the named pipeline
+amortised one fsync over the whole batch. Parsing itself is not
+the gap (Parse-only ran at ~50-90k/s pre-fix; the identical-unnamed
+re-Parse shortcut in the fix roughly doubles it), and TCP_NODELAY
+was already set on accepted sockets.
+
+Fix (`src/pg/mod.rs`): a Parse arriving while a deferred batch is
+pending queues its ParseComplete after the last deferred execute
+instead of flushing (emitted interleaved by the flush — identical
+wire order), and a byte-identical unnamed re-Parse skips the
+re-parse. Durability is unchanged: everything between two Syncs
+now lands in ONE append whose WAL fsync completes before any of
+its CommandCompletes / the ReadyForQuery is sent (the same
+fsync-then-ack ordering as per-execute execution, coalesced).
+Cases (b)/(d) stay at the fsync floor (~1 fsync + round trip per
+acknowledged row) by design — that is the documented
+`--wal-sync batch` durability; a sequential Sync-per-row client
+cannot be batched without weakening it. Error semantics remain
+PostgreSQL-like (committed prefix, error at the failing execute,
+rest of the pipeline skipped until Sync); covered by
+`tests/pg_protocol.rs::pipelined_unnamed_parse_per_row_coalesces_and_prefix_on_error`
+and `::pipelined_unnamed_parse_durable_across_restart`.
