@@ -1200,7 +1200,8 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Long => Type::INT8,
         SqlType::Float => Type::FLOAT8,
         SqlType::Symbol => Type::VARCHAR,
-        SqlType::Text => Type::TEXT,
+        // Same OID as result rows report for string columns.
+        SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Null => Type::UNKNOWN,
     }
