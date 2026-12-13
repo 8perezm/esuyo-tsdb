@@ -427,6 +427,14 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Insert(insert) => execute_insert(engine, insert, dict, now_ns, stats),
+        // DELETE planning landed in task 2 (design §24): execution
+        // (tombstone scan + publish) is task 5. Returning
+        // Unsupported here — never a silent no-op success — keeps a
+        // planned DELETE from looking applied, and keeps readers
+        // landing (task 4) ahead of any deletable build (§17).
+        LogicalPlan::Delete { table, .. } => Err(Error::Unsupported(format!(
+            "DELETE FROM {table:?} execution is not available until task 5"
+        ))),
         // ALTER planning landed in task B3 (planner-only): execution
         // is wired in B5. Returning Unsupported here — never a silent
         // no-op success — keeps a planned ALTER from looking applied.
@@ -1645,7 +1653,15 @@ fn execute_insert<'a>(
     let schema = handle.schema().to_vec();
     let target_indexes = resolve_target_indexes(&schema, insert.target_columns.as_deref())?;
     let designated = handle.designated_ts_index();
-    let mut builder = PartitionedColumns::new(schema, &target_indexes, designated);
+    let mut builder = PartitionedColumns::new(schema.clone(), &target_indexes, designated);
+    // RETURNING capture: converted (storage-typed) copies of the
+    // inserted rows, in input order, evaluated after the append.
+    let capture_returning = !insert.returning.is_empty();
+    let mut returning_cols: Vec<ColumnData> = if capture_returning {
+        schema.iter().map(|d| empty_column(d.ty)).collect()
+    } else {
+        Vec::new()
+    };
 
     match &insert.source {
         InsertSource::Values(rows) => {
@@ -1669,6 +1685,9 @@ fn execute_insert<'a>(
                 let scalars: Vec<RawScalar<'_>> =
                     values.iter().map(RawScalar::from_value).collect();
                 builder.push_row(&scalars)?;
+                if capture_returning {
+                    capture_inserted_row(&schema, &target_indexes, &scalars, &mut returning_cols)?;
+                }
             }
         }
         InsertSource::Query(select) => {
@@ -1687,6 +1706,9 @@ fn execute_insert<'a>(
                 }
                 let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
                 builder.push_row(&scalars)?;
+                if capture_returning {
+                    capture_inserted_row(&schema, &target_indexes, &scalars, &mut returning_cols)?;
+                }
             }
         }
     }
@@ -1694,9 +1716,107 @@ fn execute_insert<'a>(
     let total = builder.total_rows();
     let partitions = builder.take_partitions();
     append_partitioned(engine, &handle, partitions, stats.cancel_token())?;
+    if capture_returning {
+        return Ok(QueryResult::Rows(insert_returning_result(
+            engine,
+            &insert.returning,
+            &returning_cols,
+            total as usize,
+            now_ns,
+        )?));
+    }
     Ok(QueryResult::Command {
         tag: "INSERT".to_string(),
         rows_affected: total,
+    })
+}
+
+/// Append one inserted row (in target-column order) to the RETURNING
+/// capture columns (schema order, storage-typed via `push_typed`, so
+/// the returned rows show stored values — e.g. a text literal inserted
+/// into a TIMESTAMP column comes back as a timestamp).
+fn capture_inserted_row(
+    schema: &[ColumnDef],
+    target_indexes: &[usize],
+    scalars: &[RawScalar<'_>],
+    returning_cols: &mut [ColumnData],
+) -> Result<()> {
+    let null = RawScalar::Null;
+    for (idx, def) in schema.iter().enumerate() {
+        let scalar = target_indexes
+            .iter()
+            .position(|&t| t == idx)
+            .and_then(|pos| scalars.get(pos))
+            .unwrap_or(&null);
+        push_typed(&mut returning_cols[idx], def, scalar)?;
+    }
+    Ok(())
+}
+
+/// Evaluate the RETURNING projection over the captured inserted rows.
+/// Runs after the append so a fresh symbol snapshot resolves the
+/// just-interned symbol strings.
+fn insert_returning_result(
+    engine: &crate::Engine,
+    returning: &[ProjectionItem],
+    returning_cols: &[ColumnData],
+    total: usize,
+    now_ns: i64,
+) -> Result<ResultSet> {
+    let fresh = engine.symbol_snapshot();
+    // Resolve symbol strings first (owned storage), then borrow.
+    let mut symbol_ids: Vec<Vec<u32>> = Vec::new();
+    for col in returning_cols {
+        if let ColumnData::SymbolStr(values) = col {
+            symbol_ids.push(
+                values
+                    .iter()
+                    .map(|s| match s {
+                        Some(t) => fresh.resolve(t).unwrap_or(SYMBOL_NULL),
+                        None => SYMBOL_NULL,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let mut symbol_iter = symbol_ids.iter();
+    let mut slices: Vec<Option<ChunkCol<'_>>> = Vec::with_capacity(returning_cols.len());
+    for col in returning_cols {
+        slices.push(Some(match col {
+            ColumnData::Bool(v) => ChunkCol::Storage(ColumnSlice::Bool(v)),
+            ColumnData::Long(v) => ChunkCol::Storage(ColumnSlice::Long(v)),
+            ColumnData::Float(v) => ChunkCol::Storage(ColumnSlice::Float(v)),
+            ColumnData::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(v)),
+            ColumnData::SymbolStr(_) => ChunkCol::Storage(ColumnSlice::Symbol(
+                symbol_iter.next().expect("symbol ids built above"),
+            )),
+            ColumnData::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
+            ColumnData::Short(v) => ChunkCol::Storage(ColumnSlice::Short(v)),
+            ColumnData::Int(v) => ChunkCol::Storage(ColumnSlice::Int(v)),
+            ColumnData::Real(v) => ChunkCol::Storage(ColumnSlice::Real(v)),
+        }));
+    }
+    let chunk = ChunkView {
+        slices,
+        len: total,
+        dict: fresh.as_ref(),
+        now_ns,
+    };
+    let mut columns = Vec::with_capacity(returning.len());
+    let mut column_names = Vec::with_capacity(returning.len());
+    for item in returning {
+        let vector = eval_expr(&item.expr, &chunk)?;
+        columns.push(vector_to_result_column(
+            &vector,
+            item.expr.ty(),
+            total,
+            &fresh,
+        ));
+        column_names.push(item.name.clone());
+    }
+    Ok(ResultSet {
+        column_names,
+        columns,
     })
 }
 

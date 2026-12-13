@@ -19,10 +19,13 @@ import java.util.List;
  *   java -cp postgresql-42.7.4.jar:. JdbcCheck [host] [port] [user] [password]
  *
  * Defaults: 127.0.0.1 5433 esuyo $ESUYO_PASSWORD (or "esuyo-test-pw").
- * Exercises: metadata (getTables/getColumns/getSchemas/getTypeInfo),
- * typed PreparedStatement parameters, executeBatch with generated keys
- * off, ResultSet getters, manual commit/rollback transaction handling,
- * time-series SQL and a Grafana-shaped epoch query.
+ * Exercises: metadata (getTables/getColumns/getSchemas/getTypeInfo,
+ * getPrimaryKeys/getIndexInfo/getImportedKeys/getSQLKeywords/
+ * getTransactionIsolation), typed PreparedStatement parameters,
+ * executeBatch, generated keys (RETURN_GENERATED_KEYS), fetchSize
+ * cursors, scroll-insensitive result sets, savepoints, COPY in/out,
+ * manual commit/rollback transaction handling, time-series SQL and a
+ * Grafana-shaped epoch query.
  * Exits non-zero on the first failed check.
  */
 public final class JdbcCheck {
@@ -257,6 +260,200 @@ public final class JdbcCheck {
                 check("tx rollback deviation (write remains)", rs.getLong(1) == 1L,
                         "got " + rs.getLong(1));
             }
+
+            // --- fetchSize cursors / scroll / generated keys --------------
+            try (Statement st = conn.createStatement()) {
+                st.execute("DROP TABLE IF EXISTS extra");
+                st.execute("CREATE TABLE extra (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, ok BOOLEAN)");
+                for (int i = 0; i < 5; i++) {
+                    st.executeUpdate(String.format(
+                            "INSERT INTO extra VALUES ('2026-12-11 10:0%d:00', 'S%d', %d.5, %d, true)",
+                            i, i, 100 + i, i));
+                }
+            }
+
+            conn.setAutoCommit(false);
+            try {
+                try (Statement st = conn.createStatement(
+                         ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                    st.setFetchSize(2);
+                    int n = 0;
+                    long sum = 0;
+                    try (ResultSet rs = st.executeQuery("SELECT qty FROM extra ORDER BY qty")) {
+                        while (rs.next()) {
+                            n++;
+                            sum += rs.getLong(1);
+                        }
+                    }
+                    check("stmt fetchSize=2 autocommit=false", n == 5 && sum == 10,
+                            "n=" + n + " sum=" + sum);
+                }
+            } catch (SQLException e) {
+                check("stmt fetchSize=2 autocommit=false", false, e.toString());
+            }
+            conn.commit();
+            conn.setAutoCommit(true);
+
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT qty FROM extra ORDER BY qty")) {
+                ps.setFetchSize(2);
+                int n = 0;
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        n++;
+                    }
+                }
+                check("prepared fetchSize=2", n == 5, "n=" + n);
+            } catch (SQLException e) {
+                check("prepared fetchSize=2", false, e.toString());
+            }
+
+            try (Statement st = conn.createStatement(
+                     ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY);
+                 ResultSet rs = st.executeQuery("SELECT qty FROM extra ORDER BY qty")) {
+                check("scroll insensitive last()",
+                        rs.last() && rs.getRow() == 5 && rs.getLong(1) == 4,
+                        "row=" + rs.getRow());
+            } catch (SQLException e) {
+                check("scroll insensitive last()", false, e.toString());
+            }
+
+            // pgjdbc appends RETURNING * for RETURN_GENERATED_KEYS; the
+            // inserted row must come back as the generated-keys result.
+            try (Statement st = conn.createStatement()) {
+                st.executeUpdate(
+                        "INSERT INTO extra VALUES ('2026-12-11 11:00:00','K',1.5,9,false)",
+                        Statement.RETURN_GENERATED_KEYS);
+                try (ResultSet gk = st.getGeneratedKeys()) {
+                    boolean hasRow = gk != null && gk.next();
+                    check("generated keys row", hasRow && "K".equals(gk.getString("sym")),
+                            "hasRow=" + hasRow);
+                }
+            } catch (SQLException e) {
+                check("generated keys row", false, e.toString());
+            }
+
+            // --- Typed setters / getObject --------------------------------
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT count(*) FROM extra WHERE ok = ? AND qty > ? AND px < ? AND sym = ?")) {
+                ps.setBoolean(1, true);
+                ps.setInt(2, 1);
+                ps.setFloat(3, 200f);
+                ps.setString(4, "S2");
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    check("setBoolean/Int/Float/String", rs.getLong(1) == 1, "");
+                }
+            } catch (SQLException e) {
+                check("setBoolean/Int/Float/String", false, e.toString());
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT count(*) FROM extra WHERE qty > ?")) {
+                ps.setNull(1, Types.BIGINT);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    check("setNull bigint (count 0)", rs.getLong(1) == 0,
+                            "got " + rs.getLong(1));
+                }
+            } catch (SQLException e) {
+                check("setNull bigint (count 0)", false, e.toString());
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT sym, px, ok FROM extra ORDER BY qty LIMIT 1");
+                 ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                check("getObject types",
+                        rs.getObject(1) instanceof String
+                                && rs.getObject(2) instanceof Double
+                                && rs.getObject(3) instanceof Boolean,
+                        rs.getObject(1).getClass() + "," + rs.getObject(2).getClass()
+                                + "," + rs.getObject(3).getClass());
+            } catch (SQLException e) {
+                check("getObject types", false, e.toString());
+            }
+
+            // --- Metadata extras ------------------------------------------
+            try (ResultSet rs = meta.getPrimaryKeys(null, "public", "extra")) {
+                int n = 0;
+                while (rs.next()) {
+                    n++;
+                }
+                check("getPrimaryKeys (0 expected, no PK concept)", n == 0, "n=" + n);
+            } catch (SQLException e) {
+                check("getPrimaryKeys (0 expected, no PK concept)", false, e.toString());
+            }
+            try (ResultSet rs = meta.getIndexInfo(null, "public", "extra", false, false)) {
+                while (rs.next()) {
+                    // no indexes exist; consuming the result must not throw
+                }
+                check("getIndexInfo no-throw", true, "");
+            } catch (SQLException e) {
+                check("getIndexInfo no-throw", false, e.toString());
+            }
+            try (ResultSet rs = meta.getImportedKeys(null, "public", "extra")) {
+                while (rs.next()) {
+                    // no foreign keys exist
+                }
+                check("getImportedKeys no-throw", true, "");
+            } catch (SQLException e) {
+                check("getImportedKeys no-throw", false, e.toString());
+            }
+            check("getTransactionIsolation",
+                    conn.getTransactionIsolation() == Connection.TRANSACTION_READ_COMMITTED,
+                    "iso=" + conn.getTransactionIsolation());
+            check("getDefaultTransactionIsolation",
+                    meta.getDefaultTransactionIsolation()
+                            == Connection.TRANSACTION_READ_COMMITTED,
+                    "iso=" + meta.getDefaultTransactionIsolation());
+            try {
+                // pgjdbc asks the server for the non-standard keywords
+                // (standard ones are filtered out with <> ALL server-side
+                // and re-added client-side); the result must be non-empty.
+                String kw = meta.getSQLKeywords();
+                check("getSQLKeywords",
+                        kw != null && kw.contains("analyse"),
+                        "kw=" + kw);
+            } catch (SQLException e) {
+                check("getSQLKeywords", false, e.toString());
+            }
+
+            // --- Savepoint cycle (accepted no-op; writes are not undone) --
+            conn.setAutoCommit(false);
+            try {
+                java.sql.Savepoint sp = conn.setSavepoint("s1");
+                try (Statement st = conn.createStatement()) {
+                    st.executeUpdate(
+                            "INSERT INTO extra VALUES ('2026-12-11 12:00:00','SP',1.0,1,true)");
+                }
+                conn.rollback(sp);
+                conn.commit();
+                try (Statement st = conn.createStatement();
+                     ResultSet rs = st.executeQuery(
+                             "SELECT count(*) FROM extra WHERE sym='SP'")) {
+                    rs.next();
+                    check("savepoint cycle (write remains, documented deviation)",
+                            rs.getLong(1) == 1, "count=" + rs.getLong(1));
+                }
+            } catch (SQLException e) {
+                check("savepoint cycle (write remains, documented deviation)", false,
+                        e.toString());
+            }
+            conn.setAutoCommit(true);
+
+            try (Statement st = conn.createStatement()) {
+                st.setMaxRows(2);
+                try (ResultSet rs = st.executeQuery("SELECT qty FROM extra ORDER BY qty")) {
+                    int n = 0;
+                    while (rs.next()) {
+                        n++;
+                    }
+                    check("setMaxRows(2)", n == 2, "n=" + n);
+                }
+            } catch (SQLException e) {
+                check("setMaxRows(2)", false, e.toString());
+            }
+            check("isValid", conn.isValid(1), "");
+            check("isReadOnly false", !conn.isReadOnly(), "ro=" + conn.isReadOnly());
 
             // --- Time-series + Grafana shapes -----------------------------
             try (Statement st = conn.createStatement();

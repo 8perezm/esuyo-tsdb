@@ -270,6 +270,7 @@ pub fn recover_dictionary_file(root: &Path) -> Result<SymRecoveryReport> {
     let dropped = bytes.len() - keep;
     let file = OpenOptions::new().write(true).open(&path)?;
     file.set_len(keep as u64)?;
+    file.sync_all()?;
     let symbols = bytes[..keep].iter().filter(|&&b| b == b'\n').count();
     Ok(SymRecoveryReport {
         bytes_dropped: dropped,
@@ -293,6 +294,12 @@ impl SymbolDictionary {
             }
         } else {
             fs::write(&path, "")?;
+            // F-09: journal the new dictionary file's entry once,
+            // at creation (per-append ordering already fsyncs the
+            // dictionary before column writes that reference it).
+            if !root.as_os_str().is_empty() {
+                crate::partition::sync_dir(root)?;
+            }
         }
         let shared = Arc::new(SharedSymbols::from_list(&symbols));
         let file = OpenOptions::new().create(true).append(true).open(&path)?;

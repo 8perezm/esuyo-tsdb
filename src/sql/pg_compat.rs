@@ -244,6 +244,14 @@ impl crate::Engine {
                 .zip(qp.output_types())
                 .map(|(name, ty)| ResultColumnDesc { name, ty })
                 .collect(),
+            LogicalPlan::Insert(insert) => insert
+                .returning
+                .iter()
+                .map(|item| ResultColumnDesc {
+                    name: item.name.clone(),
+                    ty: item.expr.ty(),
+                })
+                .collect(),
             _ => Vec::new(),
         };
         Ok(Prepared {
@@ -533,8 +541,9 @@ fn format_ts_full(ns: i64) -> String {
 pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Statement) -> Result<()> {
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
+    let catalog_only = statement_is_catalog_only(stmt);
     walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        rewrite_expr(engine, expr, &alias_map);
+        rewrite_expr(engine, expr, &alias_map, catalog_only);
         Ok(())
     })?;
     rewrite_generate_series(stmt);
@@ -820,10 +829,93 @@ fn tf_walk_twj(tfj: &mut sast::TableWithJoins) {
     }
 }
 
+/// Parse a fixed SQL string into a `Query` (stub derived tables below).
+fn parse_query_sql(sql: &str) -> Option<sast::Query> {
+    let dialect = sqlparser::dialect::GenericDialect {};
+    match sqlparser::parser::Parser::parse_sql(&dialect, sql)
+        .ok()?
+        .into_iter()
+        .next()?
+    {
+        sast::Statement::Query(q) => Some(*q),
+        _ => None,
+    }
+}
+
+/// Lowercased final component of an object name (`pg_catalog.foo` -> `foo`).
+fn object_name_last_lower(name: &sast::ObjectName) -> String {
+    match name.0.last() {
+        Some(sast::ObjectNamePart::Identifier(id)) => id.value.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Stub derived tables for table-valued functions real clients call in
+/// FROM with no server state behind them: psql `\dx` lists
+/// `pg_available_extensions()` (none installed here, so empty), and
+/// pgjdbc `getSQLKeywords()` reads `pg_get_keywords()` filtering out
+/// the standard keywords with `<> ALL (...)` — that aggregate NPEs
+/// client-side on an empty result, so the stub must yield at least
+/// the PostgreSQL-specific (non-standard) keywords pgjdbc expects.
+fn tvf_stub_query(name: &str) -> Option<sast::Query> {
+    match name {
+        "pg_available_extensions" => parse_query_sql(
+            "SELECT NULL AS name, NULL AS default_version, NULL AS comment WHERE false",
+        ),
+        "pg_get_keywords" => {
+            const WORDS: &[&str] = &[
+                "analyse",
+                "concurrently",
+                "returning",
+                "freeze",
+                "ilike",
+                "verbose",
+                "checkpoint",
+                "listen",
+                "notify",
+                "unlisten",
+                "reindex",
+                "reset",
+                "discard",
+                "cluster",
+                "comment",
+                "vacuum",
+                "begin",
+                "do",
+            ];
+            let mut sql =
+                String::from("SELECT 'analyse' AS word, 'U' AS catcode, true AS barelabel");
+            for word in &WORDS[1..] {
+                sql.push_str(&format!(" UNION ALL SELECT '{word}', 'U', true"));
+            }
+            parse_query_sql(&sql)
+        }
+        _ => None,
+    }
+}
+
 fn tf_walk_tf(tf: &mut sast::TableFactor) {
     match tf {
         sast::TableFactor::TableFunction { expr, alias } => {
-            if let Some(values_q) = generate_series_values(expr) {
+            let stub_q = match expr {
+                sast::Expr::Function(f) => tvf_stub_query(&func_last_name(f)),
+                _ => None,
+            };
+            if let Some(values_q) = generate_series_values(expr).or(stub_q) {
+                let taken_alias = alias.take();
+                *tf = sast::TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(values_q),
+                    alias: taken_alias,
+                    sample: None,
+                };
+            }
+        }
+        // `FROM pg_available_extensions() ae(...)` also parses as a
+        // bare function factor in some shapes.
+        sast::TableFactor::Function { name, alias, .. } => {
+            let stub_q = tvf_stub_query(&object_name_last_lower(name));
+            if let Some(values_q) = stub_q {
                 let taken_alias = alias.take();
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
@@ -840,6 +932,19 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
             name, alias, args, ..
         } => {
             let is_gs = matches!(name.0.last(), Some(sast::ObjectNamePart::Identifier(id)) if id.value.eq_ignore_ascii_case("generate_series"));
+            if args.is_some() {
+                let stub_q = tvf_stub_query(&object_name_last_lower(name));
+                if let Some(values_q) = stub_q {
+                    let taken_alias = alias.take();
+                    *tf = sast::TableFactor::Derived {
+                        lateral: false,
+                        subquery: Box::new(values_q),
+                        alias: taken_alias,
+                        sample: None,
+                    };
+                    return;
+                }
+            }
             if is_gs {
                 if let Some(targs) = args.as_ref() {
                     if let Some(nums) = fn_arg_slice_ints(&targs.args) {
@@ -1537,10 +1642,242 @@ fn fn_first_array_arg(func: &sast::Function) -> Option<usize> {
     None
 }
 
+/// Nanoseconds in one interval unit word (months/years are
+/// calendar-dependent and return `None`).
+fn interval_unit_ns(unit: &str) -> Option<i128> {
+    const SEC: i128 = 1_000_000_000;
+    Some(match unit {
+        "us" | "µs" | "microsecond" | "microseconds" => 1_000,
+        "ms" | "millisecond" | "milliseconds" => 1_000_000,
+        "s" | "sec" | "secs" | "second" | "seconds" => SEC,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60 * SEC,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600 * SEC,
+        "d" | "day" | "days" => 86_400 * SEC,
+        "w" | "week" | "weeks" => 7 * 86_400 * SEC,
+        _ => return None,
+    })
+}
+
+/// Parse a PostgreSQL interval literal's text into nanoseconds.
+/// Accepts the forms clients actually send (`'60 seconds'`, `'1 day'`,
+/// `'10m'`, `'1h30m'`, `'01:30:00'`, fractional values, per-field signs).
+/// Month/year units return `None` (left unsupported).
+fn parse_interval_ns(text: &str) -> Option<i64> {
+    let lowered = text.trim().to_ascii_lowercase();
+    if lowered.is_empty() {
+        return None;
+    }
+    // Clock form `[days ]HH:MM:SS[.fff]`: a leading sign applies to the
+    // whole clock (PostgreSQL's clock input), as before.
+    if lowered.contains(':') {
+        let (sign, s) = if let Some(rest) = lowered.strip_prefix('-') {
+            (-1i128, rest.trim())
+        } else if let Some(rest) = lowered.strip_prefix('+') {
+            (1i128, rest.trim())
+        } else {
+            (1i128, lowered.as_str())
+        };
+        if s.is_empty() {
+            return None;
+        }
+        let mut total: i128 = 0;
+        let mut parts = s.split_whitespace();
+        let first = parts.next()?;
+        let clock = if let Some(second) = parts.next() {
+            if parts.next().is_some() {
+                return None;
+            }
+            let days: i128 = first.parse().ok()?;
+            total += days * 86_400 * 1_000_000_000;
+            second
+        } else {
+            first
+        };
+        let mut it = clock.split(':');
+        let h: i128 = it.next()?.parse().ok()?;
+        let m: i128 = it.next()?.parse().ok()?;
+        let sec: f64 = it.next()?.parse().ok()?;
+        if it.next().is_some() || !(0..60).contains(&m) || !(0.0..60.0).contains(&sec) {
+            return None;
+        }
+        total += h * 3_600 * 1_000_000_000 + m * 60 * 1_000_000_000 + (sec * 1e9) as i128;
+        return i64::try_from(sign * total).ok();
+    }
+    // Number/unit sequence (`1h30m`, `1 day 2 hours`, bare number =
+    // seconds). Each field carries its OWN sign; a leading sign belongs
+    // to the first field only. PostgreSQL reads `-1 day 2 hours` as
+    // -1 day + 2 hours, not -(1 day 2 hours): applying a single leading
+    // sign to the whole total was wrong.
+    let bytes = lowered.as_bytes();
+    let mut total: f64 = 0.0;
+    let mut saw_any = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let sign = if bytes[i] == b'-' {
+            i += 1;
+            -1.0
+        } else if bytes[i] == b'+' {
+            i += 1;
+            1.0
+        } else {
+            1.0
+        };
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let num_start = i;
+        let mut seen_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !seen_dot)) {
+            seen_dot = seen_dot || bytes[i] == b'.';
+            i += 1;
+        }
+        if num_start == i {
+            return None;
+        }
+        let number: f64 = lowered[num_start..i].parse().ok()?;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        // Unit letters (and µ for microseconds, 2 bytes in UTF-8).
+        let unit_start = i;
+        while i < bytes.len() {
+            let c = lowered[i..].chars().next()?;
+            if c.is_ascii_alphabetic() || c == 'µ' {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let unit = &lowered[unit_start..i];
+        let unit_ns = if unit.is_empty() {
+            1_000_000_000i128 // bare number: seconds
+        } else {
+            interval_unit_ns(unit)?
+        };
+        total += sign * number * unit_ns as f64;
+        saw_any = true;
+    }
+    if !saw_any || !total.is_finite() || total.abs() > i64::MAX as f64 {
+        return None;
+    }
+    Some(total.round() as i64)
+}
+
+/// If `expr` is an interval literal (`interval '…'`, `'…'::interval`,
+/// optionally signed/nested), return its length in nanoseconds.
+pub(crate) fn interval_literal_ns(expr: &sast::Expr) -> Option<i64> {
+    match expr {
+        sast::Expr::Nested(inner) => interval_literal_ns(inner),
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            expr: inner,
+        } => interval_literal_ns(inner).and_then(|ns| ns.checked_neg()),
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Plus,
+            expr: inner,
+        } => interval_literal_ns(inner),
+        sast::Expr::Interval(_) => {
+            // Display form is `interval '<text>'`; recover the text
+            // without depending on the node's field layout.
+            let shown = expr.to_string();
+            let first = shown.find('\'')?;
+            let last = shown.rfind('\'')?;
+            if last <= first {
+                return None;
+            }
+            parse_interval_ns(&shown[first + 1..last].replace("''", "'"))
+        }
+        sast::Expr::TypedString(ts) => {
+            let head = ts.data_type.to_string().to_ascii_uppercase();
+            let head = head.rsplit('.').next().unwrap_or(&head).trim();
+            if !head.starts_with("INTERVAL") {
+                return None;
+            }
+            parse_interval_ns(&ts.value.clone().into_string()?)
+        }
+        sast::Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let head = data_type.to_string().to_ascii_uppercase();
+            let head = head.rsplit('.').next().unwrap_or(&head).trim();
+            if !head.starts_with("INTERVAL") {
+                return None;
+            }
+            let text = match inner.as_ref() {
+                sast::Expr::Value(v) => v.value.clone().into_string()?,
+                other => return interval_literal_ns(other),
+            };
+            parse_interval_ns(&text)
+        }
+        _ => None,
+    }
+}
+
+/// `CAST(<ns> AS DOUBLE) / 1000000000.0` — an interval's length in
+/// seconds as a float (the `extract(epoch …)` result shape).
+fn interval_seconds_expr(ns: i64) -> sast::Expr {
+    sast::Expr::BinaryOp {
+        left: Box::new(sast::Expr::Cast {
+            kind: sast::CastKind::DoubleColon,
+            expr: Box::new(sast::Expr::Value(
+                sast::Value::Number(ns.to_string(), false).into(),
+            )),
+            data_type: sast::DataType::Double(sast::ExactNumberInfo::None),
+            format: None,
+        }),
+        op: sast::BinaryOperator::Divide,
+        right: Box::new(sast::Expr::Value(
+            sast::Value::Number("1000000000.0".to_string(), false).into(),
+        )),
+    }
+}
+
+fn long_literal_expr(v: i64) -> sast::Expr {
+    sast::Expr::Value(sast::Value::Number(v.to_string(), false).into())
+}
+
+/// `extract(field FROM interval …)` / `date_part(field, interval …)`
+/// rewritten over a known nanosecond length. Returns `None` for
+/// fields this does not cover (left to fail as before).
+fn interval_extract_expr(field: &str, ns: i64) -> Option<sast::Expr> {
+    const SEC: i128 = 1_000_000_000;
+    let total = i128::from(ns);
+    let day = 86_400 * SEC;
+    Some(match field.to_ascii_lowercase().trim() {
+        "epoch" => interval_seconds_expr(ns),
+        "day" | "days" => long_literal_expr((total / day) as i64),
+        "hour" | "hours" => long_literal_expr(((total % day) / (3_600 * SEC)) as i64),
+        "minute" | "minutes" => long_literal_expr(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
+        "second" | "seconds" => {
+            let rem = (total % (60 * SEC)) as f64 / SEC as f64;
+            sast::Expr::Value(
+                sast::Value::Number(
+                    format!("{rem:.9}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string(),
+                    false,
+                )
+                .into(),
+            )
+        }
+        _ => return None,
+    })
+}
+
 fn rewrite_expr(
     engine: &crate::Engine,
     expr: &mut sast::Expr,
     alias_map: &std::collections::HashMap<String, String>,
+    catalog_only: bool,
 ) {
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
@@ -1561,6 +1898,49 @@ fn rewrite_expr(
                     table_oid(engine, base)
                 };
                 *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                return;
+            }
+        }
+    }
+    // Bitwise op over a NULL operand (children are rewritten first,
+    // so the degraded `_pg_expandarray`/subscript NULLs from pgjdbc
+    // metadata queries land here: `x[i] & 1::smallint`): strict
+    // operators propagate NULL. The planner has no bitwise ops.
+    // Only in metadata queries: an ordinary user query with a NULL
+    // bitwise operand must keep its pre-rewrite Unsupported error.
+    if catalog_only {
+        let null_bitwise = match expr {
+            sast::Expr::BinaryOp { op, left, right } => {
+                matches!(
+                    op,
+                    sast::BinaryOperator::BitwiseAnd
+                        | sast::BinaryOperator::BitwiseOr
+                        | sast::BinaryOperator::BitwiseXor
+                ) && (is_null_expr(left) || is_null_expr(right))
+            }
+            _ => false,
+        };
+        if null_bitwise {
+            *expr = sast::Expr::Value(sast::Value::Null.into());
+            return;
+        }
+    }
+    // Timestamp ± interval literal (Grafana `$__timeFilter` / interval
+    // arithmetic) is handled in the PLANNER, where operand types are
+    // known: only TIMESTAMP ± interval (and interval + TIMESTAMP) may
+    // fold the literal to nanoseconds. Folding it here, syntactically,
+    // silently made `long_col + interval '1 day'` valid — a behaviour
+    // change for ordinary user queries. `extract`/`date_part` over an
+    // interval literal stay here (they are self-typed).
+    // `extract(field FROM interval '…')` (older Grafana
+    // `$__timeGroup` expands the bucket width this way).
+    if let sast::Expr::Extract {
+        field, expr: inner, ..
+    } = expr
+    {
+        if let Some(ns) = interval_literal_ns(inner) {
+            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns) {
+                *expr = replacement;
                 return;
             }
         }
@@ -1599,7 +1979,7 @@ fn rewrite_expr(
     // `(pg_catalog.current_schemas(true))[1]` and friends: our search path
     // is just "$user", public, so any element resolves to 'public' for the
     // identity comparisons pgjdbc/psql make.
-    if let sast::Expr::CompoundFieldAccess { root, .. } = expr {
+    if let sast::Expr::CompoundFieldAccess { root, access_chain } = expr {
         // Children are rewritten first, so `current_schemas(...)` may
         // already have become ARRAY['pg_catalog','public'] by now.
         fn is_cs_expr(e: &sast::Expr) -> bool {
@@ -1625,11 +2005,103 @@ fn rewrite_expr(
             *expr = sast::Expr::Value(sast::Value::SingleQuotedString("public".to_string()).into());
             return;
         }
+        // pgjdbc metadata queries subscript / field-access catalog
+        // array columns (`con.confkey[pos.n]`,
+        // `(information_schema._pg_expandarray(i.indkey)).n`,
+        // `(result.KEYS).x`). The virtual `pg_index`/`pg_constraint`
+        // catalogs are empty stubs, so NULL is the correct value for
+        // every such row (there are none) — degrade instead of failing
+        // with unsupported-expression. A literal array-text subscript
+        // with a literal index still resolves to its element.
+        let null_expr = || sast::Expr::Value(sast::Value::Null.into());
+        let replacement: Option<sast::Expr> = if !catalog_only {
+            None // ordinary query: keep the original Unsupported error
+        } else if access_chain.len() == 1 {
+            match &access_chain[0] {
+                sast::AccessExpr::Subscript(sast::Subscript::Index { index }) => {
+                    let elem = match (literal_array_elems(root), literal_int(index)) {
+                        (Some(elems), Some(pos)) if pos >= 1 => elems
+                            .get((pos - 1) as usize)
+                            .cloned()
+                            .unwrap_or_else(null_expr),
+                        _ => null_expr(),
+                    };
+                    Some(elem)
+                }
+                sast::AccessExpr::Dot(field) => {
+                    let fname = dot_field_name(field);
+                    if fname.eq_ignore_ascii_case("x")
+                        || fname.eq_ignore_ascii_case("n")
+                        || is_null_expr(root)
+                    {
+                        Some(null_expr())
+                    } else {
+                        None
+                    }
+                }
+                sast::AccessExpr::Subscript(sast::Subscript::Slice { .. }) => Some(null_expr()),
+            }
+        } else if !access_chain.is_empty() {
+            let has_subscript = access_chain
+                .iter()
+                .any(|a| matches!(a, sast::AccessExpr::Subscript(_)));
+            let last_is_xy = match access_chain.last() {
+                Some(sast::AccessExpr::Dot(field)) => {
+                    let fname = dot_field_name(field);
+                    fname.eq_ignore_ascii_case("x") || fname.eq_ignore_ascii_case("n")
+                }
+                _ => false,
+            };
+            if has_subscript || last_is_xy || is_null_expr(root) {
+                Some(null_expr())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement {
+            *expr = replacement;
+            return;
+        }
     }
     // Bare `current_schemas(...)` (e.g. `= ANY(current_schemas(true))`):
     // a two-element literal array; the ANY rewrite below turns it into IN.
     if let sast::Expr::Function(f) = expr {
         let name = func_last_name(f);
+        // `information_schema._pg_expandarray(<catalog array>)`: the
+        // virtual catalogs it expands (`pg_index`, `pg_constraint`, …)
+        // are empty stubs, and the `.x`/`.n` field accesses over its
+        // result are degraded to NULL by the CompoundFieldAccess
+        // rewrite above — NULL here keeps the whole shape NULL.
+        if catalog_only && name == "_pg_expandarray" {
+            *expr = sast::Expr::Value(sast::Value::Null.into());
+            return;
+        }
+        // `date_part('epoch', interval '…')` (function form of the
+        // Extract rewrite above; older Grafana macro expansions).
+        if name == "date_part" {
+            if let sast::FunctionArguments::List(list) = &f.args {
+                let arg_exprs: Vec<&sast::Expr> = list
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => Some(e),
+                        _ => None,
+                    })
+                    .collect();
+                if arg_exprs.len() == 2 {
+                    if let Some(field) = literal_string(arg_exprs[0]) {
+                        if let Some(ns) = interval_literal_ns(arg_exprs[1]) {
+                            if let Some(replacement) = interval_extract_expr(&field, ns) {
+                                *expr = replacement;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if name == "current_schemas" {
             *expr = sast::Expr::Array(sast::Array {
                 elem: vec![
@@ -1735,6 +2207,27 @@ fn rewrite_expr(
             }
         }
     }
+    // `x <> ALL(ARRAY[...])` / `x <> ALL('{..}'::text[])` -> NOT IN
+    // (pgjdbc `getSQLKeywords` filters the keyword stub this way).
+    if let sast::Expr::AllOp {
+        left,
+        compare_op,
+        right,
+    } = expr
+    {
+        if matches!(compare_op, sast::BinaryOperator::NotEq) {
+            if let Some(elems) = any_array_elems(right) {
+                let taken_left = (**left).clone();
+                *expr = sast::Expr::In {
+                    expr: Box::new(taken_left),
+                    target: sast::InTarget::List(elems),
+                    negated: true,
+                    global: false,
+                };
+                return;
+            }
+        }
+    }
     // current_user / session_user / user / current_schema keywords.
     if let sast::Expr::Identifier(ident) = expr {
         if ident.quote_style.is_none() {
@@ -1790,21 +2283,80 @@ fn make_zero_arg_call(fname: &str) -> sast::Expr {
     })
 }
 
+/// `NULL` literal (optionally nested in parentheses).
+fn is_null_expr(expr: &sast::Expr) -> bool {
+    match expr {
+        sast::Expr::Nested(inner) => is_null_expr(inner),
+        sast::Expr::Value(v) => matches!(v.value, sast::Value::Null),
+        _ => false,
+    }
+}
+
+/// Field name of a dot access (`x` in `(expr).x`).
+fn dot_field_name(expr: &sast::Expr) -> String {
+    match expr {
+        sast::Expr::Nested(inner) => dot_field_name(inner),
+        sast::Expr::Identifier(id) => id.value.clone(),
+        sast::Expr::Value(v) => v.value.clone().into_string().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// String literal text of an expression (`'epoch'`), if it is one.
+fn literal_string(expr: &sast::Expr) -> Option<String> {
+    match expr {
+        sast::Expr::Nested(inner) => literal_string(inner),
+        sast::Expr::Value(v) => v.value.clone().into_string(),
+        _ => None,
+    }
+}
+
+/// Elements of a literal array (`ARRAY[...]` or a `'{...}'` array-text
+/// literal, optionally cast/nested), for literal subscripts.
+fn literal_array_elems(expr: &sast::Expr) -> Option<Vec<sast::Expr>> {
+    match expr {
+        sast::Expr::Nested(inner) => literal_array_elems(inner),
+        sast::Expr::Cast { expr: inner, .. } => literal_array_elems(inner),
+        sast::Expr::Array(arr) => Some(arr.elem.clone()),
+        sast::Expr::Value(v) => {
+            let text = v.value.clone().into_string()?;
+            parse_pg_array_literal(&text, false)
+        }
+        _ => None,
+    }
+}
+
 fn any_array_elems(right: &sast::Expr) -> Option<Vec<sast::Expr>> {
     match right {
         sast::Expr::Array(arr) => Some(arr.elem.clone()),
         sast::Expr::Tuple(elems) => Some(elems.clone()),
         sast::Expr::Value(v) => {
             let text = v.value.clone().into_string()?;
-            parse_pg_array_literal(&text)
+            parse_pg_array_literal(&text, false)
         }
-        sast::Expr::Cast { expr: inner, .. } => any_array_elems(inner),
+        sast::Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            // `'{...}'::text[]`: every element is text — including
+            // tokens that merely look like numbers/booleans (`TRUE`,
+            // `FALSE` in pgjdbc's keyword list must not become
+            // boolean literals compared against a text column).
+            let ty = data_type.to_string().to_ascii_uppercase();
+            if ty.contains("TEXT[]") || ty.contains("VARCHAR") || ty.contains("CHAR[]") {
+                if let Some(text) = literal_string(inner) {
+                    return parse_pg_array_literal(&text, true);
+                }
+            }
+            any_array_elems(inner)
+        }
         sast::Expr::Nested(inner) => any_array_elems(inner),
         _ => None,
     }
 }
 
-fn parse_pg_array_literal(text: &str) -> Option<Vec<sast::Expr>> {
+fn parse_pg_array_literal(text: &str, as_text: bool) -> Option<Vec<sast::Expr>> {
     let t = text.trim();
     let inner = t.strip_prefix('{')?.strip_suffix('}')?;
     if inner.trim().is_empty() {
@@ -1812,9 +2364,21 @@ fn parse_pg_array_literal(text: &str) -> Option<Vec<sast::Expr>> {
     }
     let mut out = Vec::new();
     for token in inner.split(',') {
-        let tok = token.trim().trim_matches('"');
-        if tok.eq_ignore_ascii_case("null") {
+        let raw = token.trim();
+        // A double-quoted `"null"` is the *string* "null", not the SQL
+        // NULL value: only an unquoted `null` token is NULL. pgjdbc's
+        // getSQLKeywords() filters with `<> ALL ('{...\"null\"...}'::text[])`
+        // and would have every row poisoned to NULL by a mistaken NULL
+        // element (NOT IN with a NULL is never true), yielding no keywords.
+        let quoted = raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"');
+        let tok = if quoted { &raw[1..raw.len() - 1] } else { raw };
+        if !quoted && tok.eq_ignore_ascii_case("null") {
             out.push(sast::Expr::Value(sast::Value::Null.into()));
+        } else if as_text || quoted {
+            let unescaped = tok.replace("\\\"", "\"").replace("\\\\", "\\");
+            out.push(sast::Expr::Value(
+                sast::Value::SingleQuotedString(unescaped).into(),
+            ));
         } else if let Ok(i) = tok.parse::<i64>() {
             out.push(sast::Expr::Value(
                 sast::Value::Number(i.to_string(), false).into(),
@@ -1860,6 +2424,25 @@ where
         sast::Statement::Insert(ins) => {
             walk_insert_source_read(ins, f)?;
             if let Some(ret) = &ins.returning {
+                for item in ret {
+                    if let sast::SelectItem::ExprWithAlias { expr, .. } = item {
+                        walk_expr_read(expr, f)?;
+                    } else if let sast::SelectItem::UnnamedExpr(e) = item {
+                        walk_expr_read(e, f)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        sast::Statement::Delete(del) => {
+            // DELETE predicates carry $n params like SELECT WHERE
+            // (design §2.1): walk the selection (+ RETURNING items,
+            // mirroring INSERT) so placeholder counting/substitution
+            // sees them. Planner rejection of RETURNING is unchanged.
+            if let Some(sel_e) = &del.selection {
+                walk_expr_read(sel_e, f)?;
+            }
+            if let Some(ret) = &del.returning {
                 for item in ret {
                     if let sast::SelectItem::ExprWithAlias { expr, .. } = item {
                         walk_expr_read(expr, f)?;
@@ -3500,6 +4083,23 @@ where
             }
             Ok(())
         }
+        sast::Statement::Delete(del) => {
+            // Mirror of walk_stmt_read's DELETE arm: substitute
+            // $n params in the predicate (design §2.1).
+            if let Some(sel_e) = &mut del.selection {
+                walk_expr_mut(sel_e, f)?;
+            }
+            if let Some(ret) = &mut del.returning {
+                for item in ret.iter_mut() {
+                    match item {
+                        sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,
+                        sast::SelectItem::UnnamedExpr(e) => walk_expr_mut(e, f)?,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
         sast::Statement::Explain { statement, .. } => walk_statement_mut(statement, f),
         _ => Ok(()),
     }
@@ -4053,6 +4653,73 @@ const VIRTUAL_NAMES: &[&str] = &[
 /// any generated PG16 catalog).
 fn is_virtual_name(name: &str) -> bool {
     VIRTUAL_NAMES.contains(&name) || CATALOG_NAMES.contains(&name)
+}
+
+/// Whether a statement's every FROM relation is a virtual catalog /
+/// information_schema view or a table function (recursing through derived
+/// tables, subqueries and CTEs). Metadata-only degradations in
+/// `rewrite_expr` are gated on this so an ordinary user query keeps the
+/// exact Unsupported error it produced before those rewrites existed.
+/// A statement with no FROM relations is NOT catalog-only.
+fn statement_is_catalog_only(stmt: &sast::Statement) -> bool {
+    match stmt {
+        sast::Statement::Query(q) => query_is_catalog_only(q),
+        _ => false,
+    }
+}
+
+fn query_is_catalog_only(q: &sast::Query) -> bool {
+    if let Some(with) = &q.with {
+        if !with
+            .cte_tables
+            .iter()
+            .all(|c| query_is_catalog_only(&c.query))
+        {
+            return false;
+        }
+    }
+    set_expr_is_catalog_only(&q.body)
+}
+
+fn set_expr_is_catalog_only(body: &sast::SetExpr) -> bool {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            !sel.from.is_empty() && sel.from.iter().all(twj_is_catalog_only)
+        }
+        sast::SetExpr::Query(q) => query_is_catalog_only(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            // A VALUES arm (psql `\d` ends `UNION ALL VALUES ('<oid>')`)
+            // carries only literals; it neither qualifies nor
+            // disqualifies the statement.
+            set_expr_arm_is_catalog_only(left) && set_expr_arm_is_catalog_only(right)
+        }
+        _ => false,
+    }
+}
+
+fn set_expr_arm_is_catalog_only(body: &sast::SetExpr) -> bool {
+    matches!(body, sast::SetExpr::Values(_)) || set_expr_is_catalog_only(body)
+}
+
+fn twj_is_catalog_only(tfj: &sast::TableWithJoins) -> bool {
+    tf_is_catalog_only(&tfj.relation) && tfj.joins.iter().all(|j| tf_is_catalog_only(&j.relation))
+}
+
+fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
+    match tf {
+        // `args: Some(..)` is a table function written in table
+        // position (`generate_series(1, 2) pos(n)` parses as Table
+        // with args, not TableFunction).
+        sast::TableFactor::Table { name, args, .. } => {
+            args.is_some() || is_virtual_name(&object_name_last_lower(name))
+        }
+        sast::TableFactor::TableFunction { .. } | sast::TableFactor::Function { .. } => true,
+        sast::TableFactor::Derived { subquery, .. } => query_is_catalog_only(subquery),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => twj_is_catalog_only(table_with_joins),
+        _ => false,
+    }
 }
 
 /// All virtual relation names: the legacy list first (preserving the
@@ -6553,5 +7220,338 @@ mod tests {
             Err(crate::Error::Unsupported(_)) => {}
             other => panic!("wildcard correlated EXISTS must be Unsupported, got {other:?}"),
         }
+    }
+
+    fn rows_of(e: &crate::Engine, sql: &str) -> Vec<Vec<Value>> {
+        match e.execute(sql) {
+            Ok(QueryResult::Rows(rs)) => rs.rows().to_vec(),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quoted_null_in_text_array_is_not_sql_null() {
+        // pgjdbc getSQLKeywords() runs exactly:
+        //   select string_agg(word, ',') from pg_get_keywords()
+        //   where word <> ALL ('{<standard keywords>,"null",...}'::text[])
+        // The double-quoted `"null"` is the literal *string* "null". If
+        // it is mistaken for SQL NULL the `<> ALL` (NOT IN) becomes NULL
+        // for every row, string_agg returns NULL and pgjdbc caches a
+        // null keyword list. Keep it a string so non-standard keywords
+        // survive the filter.
+        let e = crate::Engine::in_memory();
+        let got = rows_of(
+            &e,
+            "SELECT string_agg(word, ',') FROM pg_get_keywords() \
+             WHERE word <> ALL ('{begin,returning,\"null\",TRUE,FALSE}'::text[])",
+        );
+        match &got[0][0] {
+            Value::Text(s) => {
+                assert!(s.contains("analyse"), "keyword lost: {s}");
+                assert!(!s.contains("returning"), "filtered keyword kept: {s}");
+                assert!(!s.contains("begin"), "filtered keyword kept: {s}");
+            }
+            other => panic!("quoted \"null\" poisoned NOT IN: {other:?}"),
+        }
+        // Edge: an UNQUOTED `null` really is NULL and, per SQL semantics,
+        // poisons NOT IN so no rows survive (string_agg -> NULL).
+        let poisoned = rows_of(
+            &e,
+            "SELECT string_agg(word, ',') FROM pg_get_keywords() \
+             WHERE word <> ALL ('{null}'::text[])",
+        );
+        assert_eq!(poisoned[0][0], Value::Null);
+    }
+
+    #[test]
+    fn interval_epoch_date_part_and_arithmetic() {
+        // Older Grafana `$__timeGroup` / `$__timeFilter` expansions use
+        // extract/date_part over interval literals and timestamp ±
+        // interval arithmetic.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+            .expect("insert");
+        let base = match &rows_of(&e, "SELECT ts FROM t")[0][0] {
+            Value::Timestamp(ns) => *ns,
+            other => panic!("base ts: {other:?}"),
+        };
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT extract(epoch from interval '60 seconds') FROM t"
+            )[0][0],
+            Value::Float(60.0)
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT date_part('epoch', interval '1 hour') FROM t")[0][0],
+            Value::Float(3600.0)
+        );
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT extract(day from interval '2 days 3 hours') FROM t"
+            )[0][0],
+            Value::Long(2)
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT ts + interval '1 day' FROM t")[0][0],
+            Value::Timestamp(base + 86_400_000_000_000)
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT ts - interval '1 hour' FROM t")[0][0],
+            Value::Timestamp(base - 3_600_000_000_000)
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT interval '30 minutes' + ts FROM t")[0][0],
+            Value::Timestamp(base + 1_800_000_000_000)
+        );
+        // Per-field signs: a leading sign belongs to its own field only
+        // (`-1 day 2 hours` is -1 day + 2 hours, as in PostgreSQL).
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT extract(epoch from interval '-1 day 2 hours') FROM t"
+            )[0][0],
+            Value::Float(-79_200.0)
+        );
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT extract(epoch from interval '-1 day -2 hours') FROM t"
+            )[0][0],
+            Value::Float(-93_600.0)
+        );
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT extract(epoch from interval '1 day -2 hours') FROM t"
+            )[0][0],
+            Value::Float(79_200.0)
+        );
+        // Edge: calendar units have no fixed length and stay unsupported.
+        assert!(
+            e.execute("SELECT extract(epoch from interval '1 month') FROM t")
+                .is_err(),
+            "month interval must stay unsupported"
+        );
+    }
+
+    #[test]
+    fn interval_arithmetic_requires_a_timestamp_operand() {
+        // Intervals have no engine type: only TIMESTAMP ± interval and
+        // interval + TIMESTAMP fold to nanoseconds (in the planner,
+        // where types are known). Every other combination must be an
+        // error — before the planner fix, the syntactic rewrite folded
+        // the literal to a LONG and `x + interval '1 day'` returned
+        // x + 86400000000000.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG, d DOUBLE)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1, 1.5)")
+            .expect("insert");
+        for sql in [
+            "SELECT x + interval '1 day' FROM t",
+            "SELECT interval '1 day' + x FROM t",
+            "SELECT d + interval '1 day' FROM t",
+            "SELECT x - interval '1 day' FROM t",
+            "SELECT interval '1 day' + interval '1 hour' FROM t",
+            "SELECT interval '1 day' - interval '1 hour' FROM t",
+            "SELECT interval '1 day' - ts FROM t",
+            "SELECT interval '1 day' FROM t",
+            "SELECT -interval '1 day' FROM t",
+        ] {
+            assert!(e.execute(sql).is_err(), "must error: {sql}");
+        }
+        // Positive controls still work.
+        let base = match &rows_of(&e, "SELECT ts FROM t")[0][0] {
+            Value::Timestamp(ns) => *ns,
+            other => panic!("base ts: {other:?}"),
+        };
+        assert_eq!(
+            rows_of(&e, "SELECT ts + interval '1 day' FROM t")[0][0],
+            Value::Timestamp(base + 86_400_000_000_000)
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' + ts FROM t")[0][0],
+            Value::Timestamp(base + 86_400_000_000_000)
+        );
+    }
+
+    #[test]
+    fn values_union_operand_and_standalone() {
+        // psql `\d <table>` ends its describe query with
+        // `UNION ALL VALUES ('<oid>'::pg_catalog.regclass)`.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        assert_eq!(
+            rows_of(&e, "SELECT 1 AS x UNION ALL VALUES (2), (3)"),
+            vec![
+                vec![Value::Long(1)],
+                vec![Value::Long(2)],
+                vec![Value::Long(3)]
+            ]
+        );
+        assert_eq!(rows_of(&e, "VALUES (1), (2)").len(), 2);
+        // Edge: arity mismatch between arms is an error, not truncation.
+        assert!(e.execute("SELECT 1 AS x UNION ALL VALUES (2, 3)").is_err());
+    }
+
+    #[test]
+    fn insert_returning_star_and_columns() {
+        // pgjdbc `Statement.getGeneratedKeys` appends `RETURNING *`;
+        // explicit RETURNING lists must round-trip the stored rows.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x LONG)")
+            .expect("create");
+        match e.execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 7), \
+             ('2026-12-11 10:01:00', 'MSFT', 8) RETURNING *",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(
+                    rs.column_names(),
+                    &["ts".to_string(), "sym".to_string(), "x".to_string()]
+                );
+                assert_eq!(rs.row_count(), 2);
+                assert_eq!(rs.rows()[0][2], Value::Long(7));
+                assert_eq!(rs.rows()[1][2], Value::Long(8));
+                assert_eq!(rs.rows()[0][1], Value::Text("AAPL".to_string()));
+                assert_eq!(rs.rows()[1][1], Value::Text("MSFT".to_string()));
+                assert!(matches!(rs.rows()[0][0], Value::Timestamp(_)));
+            }
+            other => panic!("RETURNING *: {other:?}"),
+        }
+        match e.execute(
+            "INSERT INTO t (ts, x) VALUES ('2026-12-11 10:02:00', 9) RETURNING x, sym AS s",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.column_names(), &["x".to_string(), "s".to_string()]);
+                assert_eq!(rs.rows()[0], vec![Value::Long(9), Value::Null]);
+            }
+            other => panic!("RETURNING list: {other:?}"),
+        }
+        // Edge: unknown RETURNING columns are rejected at plan time.
+        assert!(e
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:02:00', 'IBM', 1) RETURNING nosuch")
+            .is_err());
+    }
+
+    #[test]
+    fn metadata_expandarray_and_subscript_degrade() {
+        // pgjdbc getPrimaryKeys/getIndexInfo/getImportedKeys shapes over
+        // the empty virtual pg_index/pg_constraint stubs.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+            .expect("insert");
+        for sql in [
+            "SELECT (information_schema._pg_expandarray(i.indkey)).n FROM pg_index i",
+            "SELECT (information_schema._pg_expandarray(i.indkey)).x FROM pg_index i",
+            "SELECT con.confkey[1] FROM pg_constraint con",
+            "SELECT i.indoption[i.indnatts - 1] & 1::smallint FROM pg_index i",
+            "SELECT con.conkey[pos.n] FROM pg_constraint con, generate_series(1, 2) pos(n)",
+        ] {
+            match e.execute(sql) {
+                Ok(QueryResult::Rows(rs)) => {
+                    assert_eq!(rs.row_count(), 0, "{sql}");
+                }
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        // The NULL degradations above are for metadata statements only.
+        // An ordinary user query must keep the Unsupported error it had
+        // before those rewrites existed: subscripts and `.x`/`.n` field
+        // accesses on non-literals, and `_pg_expandarray`, all error.
+        for sql in [
+            "SELECT x[1] FROM t",
+            "SELECT ('{10,20,30}'::long[])[2] FROM t",
+            "SELECT (x).x FROM (SELECT 1 AS x) t",
+            "SELECT (information_schema._pg_expandarray(x)).n FROM t",
+        ] {
+            assert!(e.execute(sql).is_err(), "ordinary query must error: {sql}");
+        }
+        // Literal array-text subscripts still resolve (1-based) in a
+        // catalog-only statement.
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT ('{10,20,30}'::long[])[2] FROM pg_get_keywords() LIMIT 1"
+            )[0][0],
+            Value::Long(20)
+        );
+        // Edge: out-of-range literal subscript is NULL, like PostgreSQL.
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT ('{10,20,30}'::long[])[9] FROM pg_get_keywords() LIMIT 1"
+            )[0][0],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn keywords_and_extensions_tvf_stubs() {
+        // pgjdbc getSQLKeywords: string_agg over pg_get_keywords()
+        // minus the standard keywords via `<> ALL`. psql `\dx` lists
+        // pg_available_extensions() with positional alias columns.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        match rows_of(&e, "SELECT string_agg(word, ',') FROM pg_get_keywords()")[0][0].clone() {
+            Value::Text(s) => {
+                assert!(s.contains("analyse"), "keywords: {s}");
+                assert!(s.contains("returning"), "keywords: {s}");
+            }
+            other => panic!("string_agg keywords: {other:?}"),
+        }
+        let kept = rows_of(
+            &e,
+            "SELECT word FROM pg_get_keywords() WHERE word <> ALL ('{analyse}'::text[])",
+        );
+        assert!(!kept.is_empty(), "some keywords must survive the filter");
+        assert!(kept.iter().all(|r| r[0] != Value::Text("analyse".into())));
+        // Edge: filtering every stub word leaves zero rows (the
+        // string_agg-over-empty NULL is the client's problem, as in PG).
+        let none_left = rows_of(
+            &e,
+            "SELECT word FROM pg_get_keywords() WHERE word <> ALL \
+             ('{analyse,concurrently,returning,freeze,ilike,verbose,checkpoint,listen,\
+              notify,unlisten,reindex,reset,discard,cluster,comment,vacuum,begin,do,TRUE,FALSE}'::text[])",
+        );
+        assert_eq!(none_left.len(), 0);
+        match e.execute(
+            "SELECT ae.name, ae.default_version, ae.comment \
+             FROM pg_available_extensions() ae(name, default_version, comment)",
+        ) {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 0),
+            other => panic!("pg_available_extensions: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_length_scalar() {
+        // psql 17+ `\l`/`\dp` test `array_length(acl, 1) = 0`.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+            .expect("insert");
+        assert_eq!(
+            rows_of(&e, "SELECT array_length('{1,2,3}', 1) FROM t")[0][0],
+            Value::Long(3)
+        );
+        // Edge: dimensions other than 1 (and NULL arrays) are NULL.
+        assert_eq!(
+            rows_of(&e, "SELECT array_length('{1,2,3}', 2) FROM t")[0][0],
+            Value::Null
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT array_length(NULL, 1) FROM t")[0][0],
+            Value::Null
+        );
     }
 }

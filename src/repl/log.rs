@@ -145,6 +145,13 @@ struct WalInner {
     /// explicit `sync()` and Always-mode fsyncs fail, simulating the
     /// "fsyncgate" disk failure Raft mode must fail-stop on.
     fault_fsync: bool,
+    /// Test-only fault injection affecting ONLY the sync that seals a
+    /// segment during rotation (F-01). Unlike `fault_fsync`, group
+    /// commit and `wait_synced` are unaffected, so an append that
+    /// rotates must fail because of the rotation error itself; this
+    /// makes the F-01 regression test fail against the old code,
+    /// which swallowed the rotation sync error.
+    fault_rotation_fsync: bool,
     /// Set when a partial `write_all` could not be rolled back at the
     /// segment tail: every further append fails until the WAL is
     /// truncated/reset or reopened (reopen truncates the torn tail).
@@ -175,6 +182,16 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     stem.parse().ok()
 }
 
+/// Checked frame-length field (audit F-13): `len` counts bytes
+/// after the length prefix and must fit the `u32` wire field;
+/// a body at or beyond 2^32 must error instead of truncating.
+fn checked_frame_len(body_len: usize) -> Result<u32> {
+    let total = body_len
+        .checked_add(4)
+        .ok_or_else(|| corrupt("wal frame length overflow"))?;
+    u32::try_from(total).map_err(|_| corrupt("wal frame length exceeds u32 range"))
+}
+
 fn encode_frame(record: &LogRecord) -> Result<Vec<u8>> {
     let payload = encode_payload(&record.kind)?;
     let mut body = Vec::with_capacity(21 + payload.len());
@@ -184,7 +201,7 @@ fn encode_frame(record: &LogRecord) -> Result<Vec<u8>> {
     body.extend_from_slice(&payload);
     let crc = crc32c(&body);
     let mut frame = Vec::with_capacity(8 + body.len());
-    frame.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+    frame.extend_from_slice(&checked_frame_len(body.len())?.to_le_bytes());
     frame.extend_from_slice(&crc.to_le_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
@@ -309,7 +326,21 @@ fn scan_segment(
 impl Wal {
     pub fn open(dir: impl AsRef<Path>, config: WalConfig) -> Result<Arc<Self>> {
         let dir = dir.as_ref().to_path_buf();
+        let existed = dir.exists();
         fs::create_dir_all(&dir)?;
+        // F-02: the directory (and a newly created parent entry for
+        // it) must be synced before any segment creation inside it
+        // can be acked durable; otherwise power loss can make the
+        // whole WAL directory vanish while callers believed records
+        // were synced.
+        crate::partition::sync_dir(&dir)?;
+        if !existed {
+            if let Some(parent) = dir.parent() {
+                if !parent.as_os_str().is_empty() {
+                    crate::partition::sync_dir(parent)?;
+                }
+            }
+        }
         // Discover segments.
         let mut seg_files: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&dir)? {
@@ -323,11 +354,13 @@ impl Wal {
         // Remove zero-length trailing segment files (created but never written).
         let mut index: BTreeMap<u64, IndexEntry> = BTreeMap::new();
         let mut segments: BTreeMap<u64, SegmentInfo> = BTreeMap::new();
+        let mut removed_empty_segment = false;
         for (i, (first, path)) in seg_files.iter().enumerate() {
             let is_last = i + 1 == seg_files.len();
             let meta_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             if meta_len == 0 && is_last {
-                let _ = fs::remove_file(path);
+                fs::remove_file(path)?;
+                removed_empty_segment = true;
                 continue;
             }
             let scanned = scan_segment(path, *first, is_last, true)?;
@@ -345,6 +378,9 @@ impl Wal {
                 },
             );
             index.extend(scanned.records_index);
+        }
+        if removed_empty_segment {
+            crate::partition::sync_dir(&dir)?;
         }
         let (first_seq, next_seq, last_seq) = if let Some((&f, _)) = segments.iter().next() {
             let last = segments
@@ -394,6 +430,7 @@ impl Wal {
                 sync_generation: 0,
                 closed: false,
                 fault_fsync: false,
+                fault_rotation_fsync: false,
                 broken: None,
             })),
             wake: Arc::new(Condvar::new()),
@@ -559,6 +596,22 @@ impl Wal {
         let path = g.dir.join(segment_name(first_seq));
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // F-02: a newly created segment's directory entry must be
+        // synced before any record written into it can be acked:
+        // without the dir sync, power loss can lose the entry while
+        // the (synced) file contents are gone with it, silently
+        // dropping acked records. Mark broken so a retry on this
+        // instance cannot write into the unsynced segment either
+        // (reopen discards a zero-length trailing segment).
+        if let Err(e) = crate::partition::sync_dir(&g.dir) {
+            let msg = format!("wal segment creation dir sync failed: {e}");
+            g.broken = Some(msg.clone());
+            g.sync_error = Some(msg);
+            g.writer = Some(file);
+            g.active_first = first_seq;
+            g.active_len = len;
+            return Err(e);
+        }
         g.writer = Some(file);
         g.active_first = first_seq;
         g.active_len = len;
@@ -708,10 +761,34 @@ impl Wal {
             && g.active_len > 0
             && g.active_len + frame_len > g.config.segment_bytes;
         if g.active_first == 0 || need_rotate {
-            // Sync & close current before rotating.
+            // Sync & close current before rotating. F-01: a failed
+            // rotation sync must fail this append BEFORE the new
+            // segment is opened or the record written — otherwise
+            // the flusher would later advance `synced_seq` past the
+            // never-synced sealed segment and ack the record as
+            // durable when power loss can still lose it. Restore
+            // the writer and fail-stop (broken) so no later append
+            // can slip past the unsynced sealed segment either.
             if let Some(mut w) = g.writer.take() {
-                let _ = w.flush();
-                let _ = w.sync_all();
+                let sync_res: std::io::Result<()> = if g.fault_fsync || g.fault_rotation_fsync {
+                    Err(std::io::Error::other(
+                        "injected fsync failure (rotation sync)",
+                    ))
+                } else {
+                    w.flush().and_then(|()| w.sync_all())
+                };
+                match sync_res {
+                    Ok(()) => {
+                        crate::note_insert_fsync();
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        g.sync_error = Some(format!("wal segment rotation sync failed: {msg}"));
+                        g.broken = Some(format!("wal segment rotation sync failed: {msg}"));
+                        g.writer = Some(w);
+                        return Err(Error::Io(e));
+                    }
+                }
             }
             Self::open_segment_locked(g, record.seq)?;
         }
@@ -897,6 +974,15 @@ impl Wal {
         self.lock().fault_fsync
     }
 
+    /// Arm a failure of ONLY the segment-closing sync during rotation
+    /// (F-01). Group commit and `wait_synced` stay healthy, so a test
+    /// can prove the failing append is rejected by the rotation fix
+    /// itself rather than by the general fsync fault.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn set_fault_rotation_fsync(&self, on: bool) {
+        self.lock().fault_rotation_fsync = on;
+    }
+
     pub fn sync(&self) -> Result<()> {
         let mut g = self.lock();
         if g.fault_fsync {
@@ -937,6 +1023,7 @@ impl Wal {
             g.index.remove(k);
         }
         // Delete/truncate segment files.
+        let mut deleted_any = false;
         let seg_firsts: Vec<u64> = g.segments.keys().copied().collect();
         for f in seg_firsts {
             match keep_seg {
@@ -964,17 +1051,33 @@ impl Wal {
                 }
                 Some(kf) if f > kf => {
                     let path = g.dir.join(segment_name(f));
-                    let _ = fs::remove_file(&path);
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    deleted_any = true;
                     g.segments.remove(&f);
                 }
                 None => {
                     // seq is before first retained: clear all retained.
                     let path = g.dir.join(segment_name(f));
-                    let _ = fs::remove_file(&path);
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    deleted_any = true;
                     g.segments.remove(&f);
                 }
                 _ => {}
             }
+        }
+        // F-04: deletions must be journaled before the truncation
+        // is reported (a resurrected divergent segment must not
+        // reappear after power loss).
+        if deleted_any {
+            crate::partition::sync_dir(&g.dir)?;
         }
         if keep_seg.is_none() {
             g.writer.take();
@@ -1002,13 +1105,29 @@ impl Wal {
             .filter(|s| s.last_seq < before_seq)
             .map(|s| s.first_seq)
             .collect();
+        let mut deleted_any = false;
         for f in to_delete {
             if g.active_first == f {
                 continue;
             }
-            if let Some(info) = g.segments.remove(&f) {
-                let _ = fs::remove_file(&info.path);
+            if let Some(info) = g.segments.get(&f) {
+                // F-04: propagate deletion failures and sync the
+                // directory afterwards so a "purged" segment cannot
+                // resurrect after power loss (purge ordering in
+                // raft.rs relies on the marker-before-deletion
+                // sequence being power-loss safe too).
+                let path = info.path.clone();
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                g.segments.remove(&f);
+                deleted_any = true;
             }
+        }
+        if deleted_any {
+            crate::partition::sync_dir(&g.dir)?;
         }
         let keys: Vec<u64> = g
             .index
@@ -1033,16 +1152,26 @@ impl Wal {
         g.writer.take();
         let files: Vec<PathBuf> = g.segments.values().map(|s| s.path.clone()).collect();
         for p in files {
-            let _ = fs::remove_file(p);
+            match fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         // Also sweep any stray .seg files.
         if let Ok(rd) = fs::read_dir(&g.dir) {
             for e in rd.flatten() {
                 if e.path().extension().map(|x| x == "seg").unwrap_or(false) {
-                    let _ = fs::remove_file(e.path());
+                    match fs::remove_file(e.path()) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
         }
+        // F-04: journal the deletions before reporting the reset.
+        crate::partition::sync_dir(&g.dir)?;
         g.segments.clear();
         g.index.clear();
         g.active_first = 0;
@@ -1060,14 +1189,46 @@ impl Wal {
     }
 
     pub fn close(&self) -> Result<()> {
+        // F-12: surface the first final-sync failure instead of
+        // reporting a clean close over an unsynced tail — but still
+        // mark closed and join the flusher so callers never hang or
+        // leak the thread on the error path.
+        let mut first_err: Option<Error> = None;
         {
             let mut g = self.lock();
             if g.closed {
                 return Ok(());
             }
+            if g.fault_fsync {
+                first_err = Some(Error::Io(std::io::Error::other(
+                    "injected fsync failure (fault_fsync): wal close sync failed",
+                )));
+            }
+            let mut synced_ok = false;
             if let Some(mut w) = g.writer.take() {
-                let _ = w.flush();
-                let _ = w.sync_all();
+                if first_err.is_none() {
+                    match w.flush().and_then(|()| w.sync_all()) {
+                        Err(e) => {
+                            first_err = Some(Error::Io(e));
+                        }
+                        Ok(()) => {
+                            synced_ok = true;
+                            crate::note_insert_fsync();
+                        }
+                    }
+                }
+            }
+            // A successful final sync makes the tail durable even if
+            // an earlier sticky error was recorded; without a writer
+            // to sync, surface any sticky failure instead.
+            if first_err.is_none() && !synced_ok {
+                if let Some(m) = &g.sync_error {
+                    first_err = Some(Error::Io(std::io::Error::other(format!(
+                        "wal fsync failed: {m}"
+                    ))));
+                } else if let Some(m) = &g.broken {
+                    first_err = Some(Error::Io(std::io::Error::other(m.clone())));
+                }
             }
             g.closed = true;
             g.dirty = false;
@@ -1078,7 +1239,10 @@ impl Wal {
                 let _ = h.join();
             }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1224,5 +1388,164 @@ mod tests {
         wal.wait_synced_through(2)
             .expect("wait releases once the fault is disarmed");
         wal.close().expect("close");
+    }
+
+    /// F-01: a sync failure while closing a segment for rotation
+    /// must fail the rotating append BEFORE the new segment is
+    /// opened or the record is written/acked — `synced_seq` must
+    /// never advance past a sealed segment whose sync failed.
+    #[test]
+    fn f01_rotation_sync_failure_fails_append_before_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 64,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        wal.append(RecordKind::Noop, 1).expect("append 1");
+        wal.append(RecordKind::Noop, 1).expect("append 2");
+        assert_eq!(wal.synced_seq(), 2);
+        wal.set_fault_rotation_fsync(true);
+        let res = wal.append(RecordKind::Noop, 1);
+        wal.set_fault_rotation_fsync(false);
+        assert!(
+            res.is_err(),
+            "rotating append must fail on rotation sync error alone \
+             (group commit is healthy: this is the F-01 regression)"
+        );
+        assert_eq!(
+            wal.last_seq(),
+            2,
+            "failed rotation must not write the record"
+        );
+        assert_eq!(
+            wal.synced_seq(),
+            2,
+            "synced_seq must not advance past the failure"
+        );
+        let segs: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "seg"))
+            .collect();
+        assert_eq!(
+            segs.len(),
+            1,
+            "no new segment may be opened on rotation failure"
+        );
+        drop(wal);
+        // Reopen must be clean (no torn sealed segment).
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 64,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("reopen cleanly");
+        assert_eq!(wal.last_seq(), 2);
+        wal.close().expect("close reopened");
+    }
+
+    /// F-02: creating a WAL segment whose directory entry cannot
+    /// be synced must fail the append instead of acking records
+    /// into a segment that power loss could make vanish.
+    #[test]
+    fn f02_segment_creation_dir_sync_failure_fails_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        crate::partition::set_sync_dir_fault(true);
+        let res = wal.append(RecordKind::Noop, 1);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "append into a segment with unsynced dir entry must fail"
+        );
+        assert_eq!(wal.last_seq(), 0, "record must not be written");
+        drop(wal);
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("reopen");
+        wal.append(RecordKind::Noop, 1)
+            .expect("append after reopen");
+        wal.close().expect("close");
+    }
+
+    /// F-04 (WAL side): `compact_before` must surface a failed
+    /// directory sync after segment deletion instead of silently
+    /// reporting the purge durable.
+    #[test]
+    fn f04_compact_before_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 64,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        for _ in 0..4 {
+            wal.append(RecordKind::Noop, 1).expect("append");
+        }
+        crate::partition::set_sync_dir_fault(true);
+        let res = wal.compact_before(3);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "compact_before must fail when the post-deletion dir sync fails"
+        );
+        wal.close().expect("close");
+    }
+
+    /// F-12: `Wal::close` must report a failed final sync instead
+    /// of returning `Ok` while the tail is not durable.
+    #[test]
+    fn f12_close_surfaces_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        wal.append(RecordKind::Noop, 1).expect("append 1");
+        wal.set_fault_fsync(true);
+        let _ = wal.append(RecordKind::Noop, 1); // written, sync fails
+        let res = wal.close();
+        wal.set_fault_fsync(false);
+        assert!(res.is_err(), "close must surface the failed final sync");
+    }
+
+    /// F-13: frame-length conversion must error at the 2^32
+    /// boundary instead of truncating.
+    #[test]
+    fn f13_frame_len_checked_boundary() {
+        assert_eq!(checked_frame_len(0).expect("zero"), 4);
+        assert_eq!(
+            checked_frame_len(u32::MAX as usize - 4).expect("max"),
+            u32::MAX
+        );
+        assert!(
+            checked_frame_len(u32::MAX as usize - 3).is_err(),
+            "one past the u32 frame length must error"
+        );
     }
 }
