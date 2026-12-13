@@ -99,7 +99,10 @@ fn fault_checkpoint(point: u32) -> Result<()> {
 /// `perm[new_row] = old_row`, ordered by `(sym_id, ts, old_pos)` with
 /// NULL symbols last. Returns `(perm, offsets, num_symbols)` where
 /// `offsets` is the parted cumulative table.
-pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Vec<u64>, usize) {
+pub(crate) fn compute_perm(
+    symbols: &[u32],
+    timestamps: &[i64],
+) -> Result<(Vec<u32>, Vec<u64>, usize)> {
     let rows = symbols.len();
     let timestamps: &[i64] = if timestamps.len() == rows {
         timestamps
@@ -149,7 +152,7 @@ pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Ve
                 .collect();
             for (pos, &s) in symbols.iter().enumerate() {
                 let slot = slot_of(s);
-                perm[cursors[slot]] = pos as u32;
+                perm[cursors[slot]] = attributes::checked_position(pos)?;
                 cursors[slot] += 1;
             }
         }
@@ -162,7 +165,7 @@ pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Ve
             }
         }
         debug_assert_eq!(perm.len(), rows);
-        return (perm, offsets, num_symbols);
+        return Ok((perm, offsets, num_symbols));
     }
     // Segments per symbol id (storage order), NULL segment last.
     let mut segments: Vec<Vec<u32>> = vec![Vec::new(); num_symbols + 1];
@@ -172,7 +175,7 @@ pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Ve
         } else {
             s as usize
         };
-        segments[slot].push(pos as u32);
+        segments[slot].push(attributes::checked_position(pos)?);
     }
     // Fast path: globally ts-sorted input needs no per-slice sort —
     // storage order inside each slice is already ts ascending.
@@ -192,7 +195,7 @@ pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Ve
     }
     offsets.push(running);
     debug_assert_eq!(perm.len(), rows);
-    (perm, offsets, num_symbols)
+    Ok((perm, offsets, num_symbols))
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +318,7 @@ fn compute_perm_streaming(
             } else {
                 s as usize
             };
-            perm[cursors[slot]] = pos as u32;
+            perm[cursors[slot]] = attributes::checked_position(pos)?;
             cursors[slot] += 1;
         }
     }
@@ -394,10 +397,11 @@ fn write_permuted_column(
     Ok(())
 }
 
-fn fsync_dir(dir: &Path) {
-    if let Ok(f) = std::fs::File::open(dir) {
-        let _ = f.sync_all();
-    }
+fn fsync_dir(dir: &Path) -> Result<()> {
+    // F-10: seal commit points (generation rename, CURRENT flip,
+    // temp-dir completion) must surface dir-sync failures instead
+    // of swallowing them best-effort.
+    crate::partition::sync_dir(dir)
 }
 
 fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
@@ -409,7 +413,7 @@ fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, root.join(CURRENT_FILE))?;
-    fsync_dir(root);
+    fsync_dir(root)?;
     Ok(())
 }
 
@@ -547,7 +551,7 @@ pub fn seal_partition_dir(
         Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
     })?;
     parted.save(&tmp_dir, cluster_col)?;
-    fsync_dir(&tmp_dir);
+    fsync_dir(&tmp_dir)?;
     fault_checkpoint(3)?;
 
     // Invalidate `.attrs` BEFORE the CURRENT flip: a crash after the
@@ -578,7 +582,7 @@ pub fn seal_partition_dir(
         let _ = std::fs::remove_dir_all(&gen_dir);
     }
     std::fs::rename(&tmp_dir, &gen_dir)?;
-    fsync_dir(root);
+    fsync_dir(root)?;
     atomic_write_current(root, &generation)?;
     fault_checkpoint(4)?;
 
@@ -703,7 +707,7 @@ mod tests {
         // Regression (Finding 7): u32::MAX-1 used to attempt a
         // per-symbol Vec allocation sized by the corrupt id.
         let syms = [u32::MAX - 1, 5, SYMBOL_NULL, 5];
-        let (perm, offsets, num_symbols) = compute_perm(&syms, &[]);
+        let (perm, offsets, num_symbols) = compute_perm(&syms, &[]).expect("perm");
         assert_eq!(num_symbols, attributes::MAX_DENSE_SYMBOLS);
         assert_eq!(perm.len(), 4);
         assert_eq!(&perm[offsets[5] as usize..offsets[6] as usize], &[1, 3]);
@@ -745,14 +749,14 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             write_col(dir.path(), "sym", &le_u32(&syms));
             write_col(dir.path(), "ts", &le_i64(&tss));
-            let expected = compute_perm(&syms, &tss);
+            let expected = compute_perm(&syms, &tss).expect("perm");
             let got = compute_perm_streaming(dir.path(), sym_def, Some(ts_def), n)
                 .expect("streaming perm");
             assert_eq!(got, expected, "case {case} n={n}");
             // No-ts-column variant: storage order inside slices.
             let got_no_ts =
                 compute_perm_streaming(dir.path(), sym_def, None, n).expect("streaming perm no ts");
-            let expected_no_ts = compute_perm(&syms, &[]);
+            let expected_no_ts = compute_perm(&syms, &[]).expect("perm");
             assert_eq!(got_no_ts, expected_no_ts, "case {case} no-ts");
         }
     }
@@ -806,7 +810,8 @@ mod tests {
             let (perm, _, _) = compute_perm(
                 &rows.iter().map(|r| r.1).collect::<Vec<_>>(),
                 &rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-            );
+            )
+            .expect("perm");
             let storage = resolve_storage_dir(part);
             let got_px = std::fs::read(storage.join("px")).expect("sealed px");
             let mut want_px = Vec::new();

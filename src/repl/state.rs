@@ -403,6 +403,10 @@ impl ReplState {
             f.sync_all()?;
         }
         fs::rename(&tmp, self.state_path())?;
+        // F-04: journal the rename before reporting the marker
+        // persisted — purge ordering (marker before WAL deletion)
+        // must be power-loss safe, not just kill-safe.
+        crate::partition::sync_dir(&self.root)?;
         Ok(())
     }
 
@@ -934,5 +938,30 @@ impl ReplState {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F-04: persisting `.repl_state` must surface a failed
+    /// parent-directory sync after the rename, so purge ordering
+    /// (marker before WAL deletion) is power-loss safe, not just
+    /// kill-safe.
+    #[test]
+    fn f04_persist_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        crate::partition::set_sync_dir_fault(true);
+        let res = state.set_applied_persisted(5);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "persist must fail when the post-rename dir sync fails"
+        );
+        state
+            .set_applied_persisted(5)
+            .expect("persist after disarm");
     }
 }

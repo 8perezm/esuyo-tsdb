@@ -222,6 +222,135 @@ pub struct Database {
     lock_guard: Mutex<Option<RootLockGuard>>,
 }
 
+/// F-03 startup reconciliation for snapshot-install root swaps.
+///
+/// A crash between `<root>` → `<root>.old-<ts>` and
+/// `<root>.incoming-<ts>` → `<root>` leaves the live root missing
+/// with the only copy of the data beside it. Opening must never
+/// silently create an empty database in that state (it would boot
+/// empty under the same identity and diverge from the orphaned
+/// tree):
+///
+/// - root missing + `.old-*`/`.diverged-*` sibling → rename the
+///   newest sibling back to `root` and sync the parent directory.
+/// - root present but empty (nothing but a possible stale `.lock`)
+///   + such a sibling → refuse to boot with a loud error.
+/// - root present with real content → the live root wins; siblings
+///   (e.g. a deliberately preserved `.diverged-*` tree) are left
+///   alone.
+fn reconcile_snapshot_root(root: &Path) -> Result<()> {
+    let sibling = newest_snapshot_sibling(root)?;
+    if root.exists() {
+        let empty = root_is_emptyish(root)?;
+        if let Some(sibling) = sibling.filter(|_| empty) {
+            return Err(Error::Repl(format!(
+                "refusing to open empty database at {}: snapshot sibling {} \
+                 exists and may be the only copy of the live data (crash \
+                 during snapshot install?); restore it manually \
+                 (rename it to {}) and retry",
+                root.display(),
+                sibling.display(),
+                root.display()
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(sibling) = sibling {
+        eprintln!(
+            "warning: database root {} is missing but snapshot sibling {} \
+             exists; restoring it as the live root (interrupted snapshot \
+             install)",
+            root.display(),
+            sibling.display()
+        );
+        fs::rename(&sibling, root)?;
+        if let Some(parent) = root.parent() {
+            if !parent.as_os_str().is_empty() {
+                crate::partition::sync_dir(parent)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn root_is_emptyish(root: &Path) -> Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy() != ".lock" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn newest_snapshot_sibling(root: &Path) -> Result<Option<PathBuf>> {
+    let Some(name) = root.file_name() else {
+        return Ok(None);
+    };
+    let name = name.to_string_lossy();
+    let old_prefix = format!("{name}.old-");
+    let diverged_prefix = format!("{name}.diverged-");
+    let incoming_prefix = format!("{name}.incoming-");
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    // A `.diverged-` copy is KEPT after a successful install (it holds
+    // the node's set-aside data), so on its own it must neither be
+    // restored as live data nor block an empty root. It is the live
+    // data only if an install was interrupted, which leaves the
+    // `.incoming-` tree behind. `.old-` copies are removed on success.
+    let mut best_diverged: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut interrupted = false;
+    let rd = match fs::read_dir(&parent) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in rd {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let fname = fname.to_string_lossy();
+        if fname.starts_with(&incoming_prefix) {
+            interrupted = true;
+            continue;
+        }
+        let diverged = fname.starts_with(&diverged_prefix);
+        if !diverged && !fname.starts_with(&old_prefix) {
+            continue;
+        }
+        let slot = if diverged {
+            &mut best_diverged
+        } else {
+            &mut best
+        };
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let replace = match slot {
+            None => true,
+            Some((best_time, best_path)) => {
+                modified > *best_time || (modified == *best_time && path > *best_path)
+            }
+        };
+        if replace {
+            *slot = Some((modified, path));
+        }
+    }
+    if interrupted {
+        best = best.max(best_diverged);
+    }
+    Ok(best.map(|(_, p)| p))
+}
+
 impl Database {
     /// Open (creating if necessary) the database at `root`, loading the shared
     /// symbol dictionary from `<root>/sym`.
@@ -247,7 +376,20 @@ impl Database {
     /// other partition opens and reads normally.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
+        // F-03: restore/refuse before creating anything (see
+        // `reconcile_snapshot_root`).
+        reconcile_snapshot_root(&root)?;
+        let created = !root.exists();
         fs::create_dir_all(&root)?;
+        if created {
+            // Journal the new root's own directory entry.
+            if let Some(parent) = root.parent() {
+                if !parent.as_os_str().is_empty() {
+                    crate::partition::sync_dir(parent)?;
+                }
+            }
+            crate::partition::sync_dir(&root)?;
+        }
         // Inter-process exclusion FIRST: recovery truncates files on
         // open, so it may only run under the exclusive writer lock
         // (`<root>/.lock`, std `File::try_lock`). If another process
@@ -312,7 +454,17 @@ impl Database {
     /// lock (refcounted).
     pub fn lock_data_dir(root: impl AsRef<Path>) -> Result<RootLockGuard> {
         let root = root.as_ref();
+        reconcile_snapshot_root(root)?;
+        let created = !root.exists();
         fs::create_dir_all(root)?;
+        if created {
+            if let Some(parent) = root.parent() {
+                if !parent.as_os_str().is_empty() {
+                    crate::partition::sync_dir(parent)?;
+                }
+            }
+            crate::partition::sync_dir(root)?;
+        }
         let (guard, read_only) = acquire_root_lock(root, true)?;
         if read_only {
             // Unreachable with must_exclusive=true, kept for clarity.
@@ -721,8 +873,14 @@ impl Database {
         recover_copy_journals(&self.root)?;
         // Now that journal roll-forward has had its chance to flip
         // renamed generations, superseded-generation cleanup runs.
+        // The schema (when readable) enables F-10 adoption of a
+        // strictly-newer complete orphan generation instead of
+        // deleting it; adoption discards the root `.attrs` (inside
+        // the cleanup) so the adopted body's flags are recomputed
+        // rather than trusted from the previous generation.
         for root in &partition_roots {
-            cleanup_partition_generations(root);
+            let schema = read_schema_file(&root.join(".schema")).ok();
+            cleanup_partition_generations(root, schema.as_deref())?;
         }
         // Design §2.4 step 5 (standalone form): orphan tx staging
         // with no live journal is garbage. Replicated roots skip
@@ -745,5 +903,91 @@ impl Database {
     /// were swapped (snapshot install), reopening its writer.
     pub(crate) fn reload_symbols(&self) -> Result<()> {
         crate::lock(&self.symbols).reload_from_disk()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ColumnData, ColumnType, Date};
+
+    fn seed_db(path: &Path) {
+        let db = Database::open(path).expect("seed open");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let mut table = db.create_table("t", schema).expect("create");
+        let date = Date::new(2026, 12, 11).expect("date");
+        table
+            .append_columns(
+                date,
+                vec![
+                    ColumnData::Timestamp(vec![1_765_475_000_000_000_000]),
+                    ColumnData::Float(vec![42.0]),
+                ],
+            )
+            .expect("append");
+        table.flush().expect("flush");
+    }
+
+    /// F-03: a snapshot-install crash between the root rename and
+    /// the incoming rename leaves the live root missing with an
+    /// `.old-*` sibling beside it. Open must restore that sibling
+    /// instead of silently creating an empty database.
+    #[test]
+    fn f03_open_restores_old_sibling_when_root_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let aside = dir.path().join("db.old-999-1");
+        seed_db(&aside);
+        // `aside` is now the only copy of the data (root missing),
+        // exactly the post-first-rename crash window.
+        let db = Database::open(&root).expect("open must restore the sibling");
+        let table = db.table("t").expect("table restored with the sibling");
+        let date = Date::new(2026, 12, 11).expect("date");
+        assert_eq!(table.row_count(date).expect("row count"), 1);
+        assert!(root.is_dir(), "root restored");
+    }
+
+    /// F-03: an existing but empty root with an `.old-*` sibling
+    /// must refuse to boot empty (the sibling is the only copy of
+    /// the live data; booting empty would diverge under the same
+    /// identity).
+    #[test]
+    fn f03_kept_diverged_copy_is_never_restored_on_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let kept = dir.path().join("db.diverged-999-1");
+        seed_db(&kept);
+        // The operator wiped the data directory to rebuild the node.
+        let db = Database::open(&root).expect("fresh open");
+        assert!(db.table("t").is_err(), "divergent data must stay aside");
+        assert!(kept.is_dir(), "the kept copy is left alone");
+    }
+
+    #[test]
+    fn f03_interrupted_diverged_install_is_restored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let aside = dir.path().join("db.diverged-999-1");
+        seed_db(&aside);
+        fs::create_dir_all(dir.path().join("db.incoming-999-2")).expect("incoming");
+        let db = Database::open(&root).expect("open must restore the sibling");
+        db.table("t").expect("table restored");
+    }
+
+    #[test]
+    fn f03_open_refuses_empty_root_with_old_sibling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let aside = dir.path().join("db.old-999-1");
+        seed_db(&aside);
+        fs::create_dir_all(&root).expect("empty root");
+        let res = Database::open(&root);
+        assert!(
+            res.is_err(),
+            "empty root with an .old sibling must not boot empty"
+        );
     }
 }
