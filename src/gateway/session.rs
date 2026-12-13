@@ -1613,7 +1613,7 @@ impl Session {
         suppress_not_leader: bool,
     ) -> AttemptOutcome
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let kind = crate::ops::StatementKind::from_sql(
@@ -1649,7 +1649,7 @@ impl Session {
         suppress_not_leader: bool,
     ) -> AttemptOutcome
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let spec = match self.cluster.node_spec(node) {
@@ -2077,7 +2077,7 @@ impl Session {
 
     async fn run<R, W>(&mut self, read: &mut R, write: &mut W) -> GwResult<()>
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         loop {
@@ -2100,7 +2100,7 @@ impl Session {
 
     async fn execute_batch<R, W>(&mut self, read: &mut R, msgs: &[FrontendMsg], write: &mut W)
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let plan = self.plan_batch(msgs);

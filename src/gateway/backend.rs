@@ -338,35 +338,45 @@ impl BackendConn {
         client_max_frame: usize,
     ) -> Result<(u8, Vec<u8>), PumpError>
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
     {
+        use tokio::io::AsyncBufReadExt as _;
         let max_frame = self.max_frame;
-        enum Sel {
-            Backend(BackendResult<Option<(u8, Vec<u8>)>>),
-            Client(BackendResult<Option<(u8, Vec<u8>)>>),
-        }
         loop {
-            let sel = tokio::select! {
-                msg = proto::read_frame(&mut self.read, max_frame) => Sel::Backend(msg),
-                frame = proto::read_frame(client, client_max_frame) => Sel::Client(frame),
-            };
-            match sel {
-                Sel::Backend(Ok(Some(frame))) => return Ok(frame),
-                Sel::Backend(_) => return Err(PumpError::TransportFailed),
-                Sel::Client(Ok(Some((tag, payload)))) => {
-                    if tag == b'X' {
-                        return Err(PumpError::ClientGone);
-                    }
-                    if matches!(tag, b'd' | b'c' | b'f' | b'S' | b'H') {
-                        proto::write_frame(&mut self.write, tag, &payload)
-                            .await
-                            .map_err(|_| PumpError::TransportFailed)?;
-                    }
-                    // Other frontend tags are swallowed during copy-in
-                    // (PostgreSQL likewise ignores them mid-COPY).
+            // `read_frame` is not cancel-safe (several `read_exact`s):
+            // a `select!` over two of them drops the loser with bytes
+            // already consumed, desynchronising that stream. Select on
+            // `fill_buf`, which consumes nothing, then read the chosen
+            // side's frame to completion outside the `select!`.
+            let from_backend = tokio::select! {
+                r = self.read.fill_buf() => {
+                    r.map_err(|_| PumpError::TransportFailed)?;
+                    true
                 }
-                Sel::Client(_) => return Err(PumpError::ClientGone),
+                r = client.fill_buf() => {
+                    r.map_err(|_| PumpError::ClientGone)?;
+                    false
+                }
+            };
+            if from_backend {
+                return match proto::read_frame(&mut self.read, max_frame).await {
+                    Ok(Some(frame)) => Ok(frame),
+                    _ => Err(PumpError::TransportFailed),
+                };
             }
+            let Ok(Some((tag, payload))) = proto::read_frame(client, client_max_frame).await else {
+                return Err(PumpError::ClientGone);
+            };
+            if tag == b'X' {
+                return Err(PumpError::ClientGone);
+            }
+            if matches!(tag, b'd' | b'c' | b'f' | b'S' | b'H') {
+                proto::write_frame(&mut self.write, tag, &payload)
+                    .await
+                    .map_err(|_| PumpError::TransportFailed)?;
+            }
+            // Other frontend tags are swallowed during copy-in
+            // (PostgreSQL likewise ignores them mid-COPY).
         }
     }
 
