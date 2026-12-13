@@ -1827,7 +1827,18 @@ impl<'a> FastCursor<'a> {
     /// Trailing `::type` casts. Returns None when a cast type is not
     /// one we model (caller falls back to the AST path).
     fn casts(&mut self, mut value: FastValue) -> Option<FastValue> {
+        // Bound `::type::type...` chains (review2, Finding 2): each
+        // cast wraps the previous value in a `Box`, and both
+        // `eval_fast_value` and the derived drop recurse over that
+        // chain, so an unbounded chain in a VALUES literal aborts
+        // the process. Over the bound we fall back to the AST path,
+        // whose token-level shape check rejects it cleanly.
+        let mut cast_depth = 0usize;
         loop {
+            cast_depth += 1;
+            if cast_depth > super::pg_compat::MAX_EXPR_RAW_DEPTH {
+                return None;
+            }
             self.skip_ws();
             if !(self.peek() == Some(b':') && self.peek_at(1) == Some(b':')) {
                 return Some(value);
