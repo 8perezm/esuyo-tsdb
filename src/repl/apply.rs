@@ -118,20 +118,59 @@ impl crate::Engine {
                 schema,
                 cluster_by,
             } => {
+                // A v1-codec CREATE carries no ids (decode yields id
+                // 0); normalize so it compares equal to the existing
+                // handle schema, whose ids were assigned at
+                // creation/discovery (design §4.1). Idempotent for
+                // fully assigned v2 schemas.
+                let mut schema_owned = schema.clone();
+                crate::types::normalize_column_ids(&mut schema_owned);
+                let schema = &schema_owned;
+                // Idempotent re-apply needs a same-schema/cluster hit.
+                // A mismatch means the table currently registered is a
+                // LATER generation than this record: startup replay
+                // starts from the persisted `applied_seq`, which lags
+                // the true applied watermark across a crash (applied
+                // state is persisted lazily, see `set_applied`), so
+                // replaying history reaches this table's first
+                // `CreateTable` while disk already holds the schema of
+                // a later `DROP` + `CREATE OR REPLACE`. The old code
+                // answered `CorruptLog`, bricking the data dir forever
+                // (every restart replayed into the same wall). Instead
+                // this replaces the existing generation wholesale —
+                // disk partitions + catalog entry, exactly like
+                // `DropTable` — and falls through to create; the
+                // replay continues positionally and the later
+                // Drop+Create reproduces the final generation. A
+                // mismatch on a live stream would be a genuinely
+                // divergent log, but it loses only this table's local
+                // state and a later corrective record rebuilds it,
+                // whereas bricking the node loses everything.
+                let mut needs_create = false;
                 if self.table_exists(name) {
                     let handle = self.lookup_table(name)?;
-                    if handle.schema() != schema.as_slice() {
-                        return Err(Error::CorruptLog(format!(
-                            "CreateTable for {name:?} with a different schema than exists"
-                        )));
+                    let mismatch = handle.schema() != schema.as_slice()
+                        || handle.cluster_by() != cluster_by.as_deref();
+                    if mismatch {
+                        eprintln!(
+                            "[repl] CreateTable for {name:?} replaces existing table \
+                             with a different schema/cluster (replay reconciliation)"
+                        );
+                        if !handle.is_in_memory() {
+                            if let Some(root) = self.root() {
+                                let root = root.to_path_buf();
+                                handle.remove_disk_partitions(&root)?;
+                            }
+                        }
+                        self.remove_table(name);
+                        drop(handle);
+                        needs_create = true;
                     }
-                    if handle.cluster_by() != cluster_by.as_deref() {
-                        return Err(Error::CorruptLog(format!(
-                            "CreateTable for {name:?} with a different CLUSTER BY than exists"
-                        )));
-                    }
-                    // Idempotent re-apply.
+                    // Same schema/cluster: idempotent re-apply, no-op.
                 } else {
+                    needs_create = true;
+                }
+                if needs_create {
                     let handle = self.make_table_handle_cluster(
                         name.clone(),
                         schema.clone(),
@@ -265,6 +304,28 @@ impl crate::Engine {
                     }
                 }
                 // Missing table: idempotent no-op (seal of a dropped table).
+            }
+            // Schema-change records (design §5.1, kinds 14–16):
+            // codec + planning land in B2/B3, apply in B4. Until
+            // then applying one is an explicit Unsupported error —
+            // never a silent no-op, so a logged ALTER can neither
+            // be dropped nor half-applied.
+            RecordKind::AlterTable { table, .. } => {
+                return Err(Error::Unsupported(format!(
+                    "ALTER_TABLE apply for {table:?} is not available until task B4"
+                )));
+            }
+            RecordKind::RenameTable {
+                old_name, new_name, ..
+            } => {
+                return Err(Error::Unsupported(format!(
+                    "RENAME_TABLE apply ({old_name:?} -> {new_name:?}) is not available until task B4"
+                )));
+            }
+            RecordKind::RepairPartitions { table, .. } => {
+                return Err(Error::Unsupported(format!(
+                    "REPAIR_PARTITIONS apply for {table:?} is not available until task B4"
+                )));
             }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));

@@ -116,12 +116,46 @@ Benchmarks run in CI from phase 2 onwards so regressions show up early.
 | Postgres catalog compatibility takes longer than expected | Target three named clients first; add others by demand |
 | Raft is complex and easy to get wrong | Use a proven Rust Raft library; ship manual failover first |
 | Group-by performance trails kdb+ | Hash grouping without row copies; benchmark from phase 2 |
-| mmap behaves differently across operating systems | Support Linux first; test crash recovery early |
+| mmap behaves differently across operating systems | v1 is Linux-only: support Linux only; test crash recovery early |
 | Scope grows beyond v1 | Hold the out-of-scope list in the first section |
 
 Open questions:
 
-- Which licence: Apache 2.0, AGPL or another?
+- Which licence: Apache 2.0, AGPL or another? (Resolved: Apache-2.0.)
 - Should a q-style front end be added later for existing kdb+ users?
-- Is Linux-only acceptable for v1?
+- Is Linux-only acceptable for v1? (Resolved: yes — v1 is Linux-only.)
 - What is the project name?
+
+## Additions (13 Dec 2026)
+
+Requested by the owner after the first plan. Each is designed before it is built.
+
+### DELETE
+
+`DELETE FROM t [WHERE ...]` with PostgreSQL behaviour: atomic, reports the number of rows removed, replicated in manual and Raft modes, and crash-safe. Live `INSERT`s keep flowing while it runs.
+
+### Numeric types
+
+Match the types and storage sizes of [PostgreSQL Table 8.2](https://www.postgresql.org/docs/current/datatype-numeric.html).
+
+| Type | Storage | Range | Today |
+| --- | --- | --- | --- |
+| `smallint` | 2 bytes | -32768 to +32767 | missing |
+| `integer` | 4 bytes | -2147483648 to +2147483647 | missing |
+| `bigint` | 8 bytes | -9223372036854775808 to +9223372036854775807 | `LONG` |
+| `decimal` / `numeric` | variable | up to 131072 digits before the decimal point, 16383 after | missing |
+| `real` | 4 bytes | 6 decimal digits precision | missing |
+| `double precision` | 8 bytes | 15 decimal digits precision | `DOUBLE` |
+| `smallserial` | 2 bytes | 1 to 32767 | missing |
+| `serial` | 4 bytes | 1 to 2147483647 | missing |
+| `bigserial` | 8 bytes | 1 to 9223372036854775807 | missing |
+
+NULL is currently a reserved value inside the column (as in kdb+), so the lowest value of each signed integer type cannot be stored unless that changes.
+
+#### Decisions (13 Dec 2026, settled; do not reopen without the owner)
+
+The owner left these to the lead.
+
+1. **NULL stays a reserved value inside the column**, as in kdb+. No separate NULL map. So `smallint` holds -32767 to 32767, `integer` -2147483647 to 2147483647 and `bigint` -9223372036854775807 to 9223372036854775807: one value fewer than PostgreSQL at the bottom of each range. Storing that value is an out-of-range error, never a silent NULL.
+2. **`numeric(p,s)` with p up to 38 is stored fixed-width:** 8 bytes for p up to 18, 16 bytes for p up to 38. Larger or unspecified precision uses variable-length storage.
+3. **Each declared type gets its own width** (`smallint` 2 bytes, `integer` and `real` 4 bytes) and its range is enforced. Today `SMALLINT` and `INTEGER` are stored as 64-bit and `REAL` as `DOUBLE`, without range checks. Existing tables keep their current types.

@@ -88,6 +88,18 @@ const MAX_FRAME: usize = 256 * 1024 * 1024;
 /// bytes, so nobody gets to size a large buffer before proving
 /// knowledge of the secret.
 const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
+/// Hard cap on simultaneous replication listener connections. Legit
+/// clusters are tiny (followers + a handful of Raft/admin peers), so
+/// this is generous headroom that still stops an unauthenticated or
+/// compromised peer from spawning unbounded connection tasks. Long
+/// lived Subscribe/Raft sessions count against the cap like any
+/// other connection.
+const MAX_REPL_CONNECTIONS: usize = 256;
+/// A peer that completes the HMAC handshake must send its first
+/// authenticated frame promptly; legitimate clients do so immediately.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound for handshake-phase writes (Challenge/Welcome/errors).
+const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------
 // Encoding helpers
@@ -173,6 +185,17 @@ where
     w.write_all(&buf).await.map_err(Error::Io)?;
     w.flush().await.map_err(Error::Io)?;
     Ok(())
+}
+
+/// Handshake write with a deadline: a peer that never reads must not
+/// pin the connection task (and its connection-cap permit) forever.
+pub(crate) async fn write_plain_frame_timeout<W>(w: &mut W, ty: u8, payload: &[u8]) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    tokio::time::timeout(HANDSHAKE_WRITE_TIMEOUT, write_plain_frame(w, ty, payload))
+        .await
+        .map_err(|_| Error::Repl("handshake write timeout".into()))?
 }
 
 /// Handshake-phase plain frame read. The length is bounds-checked
@@ -560,9 +583,16 @@ async fn serve_listener(
     secret: Option<Vec<u8>>,
     conn_registry: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 ) {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_REPL_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                // Bound concurrent connection tasks (including
+                // long-lived Subscribe sessions) before spawning.
+                let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
                 // Phase 7f (Bug #21): repl frames are small and
                 // latency-critical; Nagle + delayed ACK stalls them.
                 let _ = stream.set_nodelay(true);
@@ -570,6 +600,7 @@ async fn serve_listener(
                 let st = Arc::clone(&state);
                 let sec = secret.clone();
                 let handle = tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_conn(stream, peer, eng, st, sec).await;
                 });
                 // Tracked so NodeHandle::shutdown drops the socket
@@ -611,7 +642,7 @@ async fn do_handshake_server(
     payload.extend_from_slice(&nonce_server);
     w_u64(&mut payload, term_server);
     w_str(&mut payload, &node_server);
-    write_plain_frame(write, MSG_CHALLENGE, &payload).await?;
+    write_plain_frame_timeout(write, MSG_CHALLENGE, &payload).await?;
     let frame = tokio::time::timeout(Duration::from_secs(10), read_plain_frame(read))
         .await
         .map_err(|_| Error::Repl("handshake timeout".into()))??;
@@ -634,7 +665,7 @@ async fn do_handshake_server(
              {proto} (expected {PROTO_VERSION}); protocol v2 is a stop-all \
              upgrade and old-format peers are refused"
         );
-        let _ = write_plain_frame(write, MSG_ERROR, &handshake_error(&msg)).await;
+        let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(&msg)).await;
         return Err(Error::Repl(msg));
     }
     let nonce_client = r.take(32)?.to_vec();
@@ -656,14 +687,14 @@ async fn do_handshake_server(
             if !crate::rng::constant_time_eq(&expected, &proof) {
                 let msg = "authentication failed: client proof mismatch \
                            (wrong cluster secret or unauthenticated/old-format peer refused)";
-                let _ = write_plain_frame(write, MSG_ERROR, &handshake_error(msg)).await;
+                let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
                 return Err(Error::Repl("replication authentication failed".into()));
             }
         }
         None => {
             if !peer_is_loopback {
                 let msg = "no cluster secret configured; refusing non-loopback peer";
-                let _ = write_plain_frame(write, MSG_ERROR, &handshake_error(msg)).await;
+                let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
                 return Err(Error::Repl(msg.into()));
             }
         }
@@ -692,7 +723,7 @@ async fn do_handshake_server(
     let (key_c2s, key_s2c) = session_keys(secret, &transcript);
     let mut welcome = welcome_fields;
     w_bytes(&mut welcome, &proof_server);
-    write_plain_frame(write, MSG_WELCOME, &welcome).await?;
+    write_plain_frame_timeout(write, MSG_WELCOME, &welcome).await?;
     Ok(HelloInfo {
         node_id,
         tx: TxState::new(key_s2c),
@@ -723,10 +754,24 @@ async fn handle_conn(
     } = hello;
     // First client message: Subscribe or AdminRequest. Every frame
     // from here on is sequence-checked and MAC-verified before its
-    // payload is parsed; a verification failure closes the conn.
-    let frame = match read_secure_frame(&mut read, &mut rx).await? {
-        Some(f) => f,
-        None => return Ok(()),
+    // payload is parsed; a verification failure closes the conn. The
+    // first frame must arrive promptly after the handshake (later
+    // Raft/Subscribe reads are intentionally long-lived).
+    let frame = match tokio::time::timeout(
+        FIRST_FRAME_TIMEOUT,
+        read_secure_frame(&mut read, &mut rx),
+    )
+    .await
+    {
+        Ok(result) => match result? {
+            Some(f) => f,
+            None => return Ok(()),
+        },
+        Err(_) => {
+            return Err(Error::Repl(
+                "timed out waiting for first authenticated frame".into(),
+            ))
+        }
     };
     let (mut ty, mut body) = frame;
     // Phase 7f (Bug #21): Raft RPCs reuse the connection — loop here
@@ -1522,6 +1567,61 @@ mod tests {
             .await
             .expect_err("oversized handshake frame");
         assert!(err.to_string().contains("frame length"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn repl_listener_caps_connections() {
+        // Regression: the replication listener spawned an unbounded
+        // task per accepted socket. After the 256-connection cap, the
+        // next peer must be dropped promptly (pre-fix it received a
+        // Challenge and was accepted like every other connection).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), crate::repl::state::ReplConfig::default())
+            .expect("repl state");
+        let opts = crate::EngineOptions {
+            replication: Some(state.clone()),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine"),
+        );
+        let handle = start_node(
+            engine,
+            state,
+            NodeConfig {
+                secret: None,
+                listen_addr: Some("127.0.0.1:0".to_string()),
+                follow_addr: None,
+            },
+        )
+        .await
+        .expect("start repl node");
+        let addr = handle.repl_addr().expect("repl listen addr");
+
+        let mut clients = Vec::new();
+        for _ in 0..=256 {
+            clients.push(TcpStream::connect(addr).await.expect("connect repl"))
+        }
+        let mut excess = clients.pop().expect("excess client");
+        let mut buf = [0u8; 64];
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            match tokio::io::AsyncReadExt::read(&mut excess, &mut buf).await {
+                Ok(0) => Ok::<(), String>(()),
+                Ok(n) => Err(format!(
+                    "excess connection received {n} bytes instead of being dropped"
+                )),
+                Err(e) => Err(format!("excess connection read error: {e}")),
+            }
+        })
+        .await;
+        handle.shutdown();
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("{msg}"),
+            Err(_) => panic!("excess replication connection was not dropped promptly"),
+        }
     }
 
     #[test]

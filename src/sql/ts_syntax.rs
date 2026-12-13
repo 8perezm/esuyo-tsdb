@@ -90,6 +90,35 @@ pub struct SealSpec {
     pub date: Option<crate::types::Date>,
 }
 
+/// One whole-statement custom `ALTER TABLE` extension form
+/// (design §4.2, task B3), extracted by [`preparse`] exactly like
+/// `SEAL TABLE`: the statement text is replaced by a dummy
+/// `SELECT 1` for the sqlparser pass and dispatch happens in
+/// `plan_parsed`/`execute_parsed` via `TsExtras::alter`.
+///
+/// Recognised shapes (table name may be schema-qualified; the last
+/// part wins, as everywhere else):
+/// * `ALTER TABLE t COPY COLUMN <src> TO <dst>`
+/// * `ALTER TABLE t REORDER COLUMNS (<col>[, <col>]*)`
+/// * `ALTER TABLE t REPAIR PARTITIONS`
+/// * `ALTER TABLE t SET|DROP SORTED|GROUPED|CLUSTERED <col>`
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterSpec {
+    pub table: String,
+    pub action: AlterSpecAction,
+}
+
+/// The action of an extracted custom ALTER form.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterSpecAction {
+    CopyColumn { src: String, dst: String },
+    ReorderColumns { cols: Vec<String> },
+    RepairPartitions,
+    SetSorted { column: String, on: bool },
+    SetGrouped { column: String, on: bool },
+    SetClustered { column: String, on: bool },
+}
+
 /// All clauses extracted from one statement, keyed by SELECT scope
 /// id (assigned in textual `SELECT`-token order, starting at 0).
 /// ASOF specs are keyed by `(scope id, join ordinal within that
@@ -104,6 +133,15 @@ pub struct TsExtras {
     /// `SEAL TABLE …` statement (Phase 7a); the statement text is
     /// replaced by a dummy `SELECT 1` for the sqlparser pass.
     pub seal: Option<SealSpec>,
+    /// Whole-statement custom `ALTER TABLE …` extension (design
+    /// §4.2, task B3); likewise replaced by a dummy `SELECT 1`.
+    pub alter: Option<AlterSpec>,
+    /// `USING <expr>` texts stripped from
+    /// `ALTER TABLE ... ALTER COLUMN ... TYPE <t> USING <expr>`
+    /// (design §4.4), in textual order: sqlparser's `GenericDialect`
+    /// does not parse that clause, so the pre-parser removes it and
+    /// the planner re-parses each expression (task B3).
+    pub alter_usings: Vec<String>,
 }
 
 /// Result of [`preparse`]: rewritten SQL plus extracted clauses.
@@ -124,6 +162,7 @@ pub struct TsCursor {
     latests: HashMap<usize, LatestSpec>,
     asofs: HashMap<(usize, usize), AsofSpec>,
     cluster_by: Option<String>,
+    alter_usings: Vec<String>,
     scope_map: HashMap<usize, usize>,
     current_scope: Option<usize>,
     asof_next: HashMap<usize, usize>,
@@ -136,6 +175,7 @@ impl TsCursor {
             latests: extras.latests,
             asofs: extras.asofs,
             cluster_by: extras.cluster_by,
+            alter_usings: extras.alter_usings,
             scope_map: HashMap::new(),
             current_scope: None,
             asof_next: HashMap::new(),
@@ -183,6 +223,16 @@ impl TsCursor {
         self.cluster_by.take()
     }
 
+    /// Take the next stripped `ALTER ... TYPE ... USING` expression
+    /// text, in textual order (consumed by ALTER planning).
+    pub fn pop_alter_using(&mut self) -> Option<String> {
+        if self.alter_usings.is_empty() {
+            None
+        } else {
+            Some(self.alter_usings.remove(0))
+        }
+    }
+
     pub fn pop_asof(&mut self) -> Option<AsofSpec> {
         let scope = self.current_scope?;
         let ord_entry = self.asof_next.entry(scope).or_insert(0);
@@ -214,6 +264,12 @@ impl TsCursor {
             return Err(Error::Unsupported(format!(
                 "misplaced CLUSTER BY ({col}) clause with no CREATE TABLE to apply it to"
             )));
+        }
+        if !self.alter_usings.is_empty() {
+            return Err(Error::Unsupported(
+                "misplaced ALTER ... TYPE ... USING expression with no ALTER COLUMN to apply it to"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -912,6 +968,118 @@ fn parse_fill(
 /// Pre-parse one SQL statement, extracting time-series clauses.
 /// Returns the rewritten SQL (clauses removed / ASOF joins rewritten
 /// to sqlparser's MATCH_CONDITION form) plus the extracted clauses.
+/// Try to read a whole-statement custom `ALTER TABLE` extension
+/// form (design §4.2) starting at token `start` (the `ALTER` word).
+/// `Ok(None)` means the head is not one of the custom forms — the
+/// statement falls through to sqlparser + `plan_statement`. Once a
+/// custom head matches, the form is claimed strictly: malformed
+/// tails are parse errors here rather than confusing sqlparser
+/// errors later. On success returns the spec plus the token index
+/// just past the statement (at its `;` or end of input).
+fn extract_custom_alter(
+    sql: &str,
+    toks: &[Tok],
+    start: usize,
+) -> Result<Option<(AlterSpec, usize)>> {
+    if !is_word(sql, toks.get(start + 1), "TABLE") {
+        return Ok(None);
+    }
+    let mut j = start + 2;
+    if is_word(sql, toks.get(j), "ONLY") {
+        j += 1;
+    }
+    let ident_at = |idx: usize| -> Option<(String, usize)> {
+        toks.get(idx)
+            .and_then(|t| ident_name(sql, t))
+            .map(|n| (n, idx + 1))
+    };
+    let Some((mut table, next)) = ident_at(j) else {
+        return Ok(None);
+    };
+    j = next;
+    while is_sym(toks.get(j), b'.') {
+        let Some((part, next)) = ident_at(j + 1) else {
+            return Ok(None);
+        };
+        table = part;
+        j = next;
+    }
+    let expect_ident = |idx: usize, what: &str| -> Result<(String, usize)> {
+        ident_at(idx).ok_or_else(|| Error::Parse(format!("ALTER TABLE ... expects {what}")))
+    };
+    let expect_end = |idx: usize| -> Result<usize> {
+        match toks.get(idx) {
+            None => Ok(idx),
+            Some(t) if t.kind == TokKind::Sym(b';') => Ok(idx),
+            Some(t) => Err(Error::Parse(format!(
+                "unexpected token {:?} after ALTER TABLE statement",
+                tok_text(sql, t)
+            ))),
+        }
+    };
+    let (action, end) = if is_word(sql, toks.get(j), "COPY")
+        && is_word(sql, toks.get(j + 1), "COLUMN")
+    {
+        let (src, n1) = expect_ident(j + 2, "COPY COLUMN source column name")?;
+        if !is_word(sql, toks.get(n1), "TO") {
+            return Err(Error::Parse(
+                "COPY COLUMN expects TO <dst column>".to_string(),
+            ));
+        }
+        let (dst, n2) = expect_ident(n1 + 1, "COPY COLUMN destination column name")?;
+        (AlterSpecAction::CopyColumn { src, dst }, expect_end(n2)?)
+    } else if is_word(sql, toks.get(j), "REORDER") && is_word(sql, toks.get(j + 1), "COLUMNS") {
+        if !is_sym(toks.get(j + 2), b'(') {
+            return Err(Error::Parse(
+                "REORDER COLUMNS expects (<column>, ...)".to_string(),
+            ));
+        }
+        let mut cols = Vec::new();
+        let mut k = j + 3;
+        if is_sym(toks.get(k), b')') {
+            k += 1;
+        } else {
+            loop {
+                let (name, n) = expect_ident(k, "column name in REORDER COLUMNS")?;
+                cols.push(name);
+                k = n;
+                if is_sym(toks.get(k), b',') {
+                    k += 1;
+                    continue;
+                }
+                if is_sym(toks.get(k), b')') {
+                    k += 1;
+                    break;
+                }
+                return Err(Error::Parse(
+                    "REORDER COLUMNS expects ',' or ')'".to_string(),
+                ));
+            }
+        }
+        (AlterSpecAction::ReorderColumns { cols }, expect_end(k)?)
+    } else if is_word(sql, toks.get(j), "REPAIR") && is_word(sql, toks.get(j + 1), "PARTITIONS") {
+        (AlterSpecAction::RepairPartitions, expect_end(j + 2)?)
+    } else if (is_word(sql, toks.get(j), "SET") || is_word(sql, toks.get(j), "DROP"))
+        && (is_word(sql, toks.get(j + 1), "SORTED")
+            || is_word(sql, toks.get(j + 1), "GROUPED")
+            || is_word(sql, toks.get(j + 1), "CLUSTERED"))
+    {
+        let on = is_word(sql, toks.get(j), "SET");
+        let (column, n) = expect_ident(j + 2, "column name after SET/DROP ...")?;
+        let action = if is_word(sql, toks.get(j + 1), "SORTED") {
+            AlterSpecAction::SetSorted { column, on }
+        } else if is_word(sql, toks.get(j + 1), "GROUPED") {
+            AlterSpecAction::SetGrouped { column, on }
+        } else {
+            AlterSpecAction::SetClustered { column, on }
+        };
+        (action, expect_end(n)?)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((AlterSpec { table, action }, end)))
+}
+
 pub fn preparse(sql: &str) -> Result<Preparsed> {
     let toks = lex(sql);
     let mut extras = TsExtras::default();
@@ -922,9 +1090,17 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
     let mut scopes: Vec<(usize, i32)> = Vec::new();
     let mut next_scope: usize = 0;
     let mut asof_ordinals: HashMap<usize, usize> = HashMap::new();
+    // ALTER ... TYPE ... USING tracking (design §4.4): whether the
+    // current statement is an ALTER TABLE and whether the current
+    // comma-separated operation segment has seen a TYPE keyword.
+    let mut in_alter_table = false;
+    let mut alter_op_has_type = false;
     let mut i = 0usize;
     while i < toks.len() {
         let tok = toks[i];
+        if in_alter_table && depth == 0 && tok.kind == TokKind::Sym(b',') {
+            alter_op_has_type = false;
+        }
         match tok.kind {
             TokKind::Sym(b'(') => {
                 depth += 1;
@@ -941,6 +1117,8 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
             }
             TokKind::Sym(b';') => {
                 scopes.clear();
+                in_alter_table = false;
+                alter_op_has_type = false;
                 i += 1;
                 continue;
             }
@@ -950,6 +1128,51 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     scopes.push((next_scope, depth));
                     next_scope += 1;
                     i += 1;
+                    continue;
+                }
+                // ---- ALTER TABLE ... [SET DATA] TYPE <t> USING <expr> ----
+                // sqlparser 0.64 only parses USING under dialects
+                // that opt in; GenericDialect does not, so strip the
+                // clause from the text here and queue the expression
+                // text for the planner (consumed in operation order).
+                // The expression runs to the next depth-0 ',' / ';' /
+                // EOF.
+                if depth == 0 && upper == "ALTER" && is_word(sql, toks.get(i + 1), "TABLE") {
+                    in_alter_table = true;
+                    alter_op_has_type = false;
+                } else if in_alter_table && depth == 0 && upper == "TYPE" {
+                    alter_op_has_type = true;
+                } else if in_alter_table && depth == 0 && alter_op_has_type && upper == "USING" {
+                    let mut j = i + 1;
+                    let mut rel_depth: i32 = 0;
+                    while j < toks.len() {
+                        match toks[j].kind {
+                            TokKind::Sym(b'(') => rel_depth += 1,
+                            TokKind::Sym(b')') => {
+                                if rel_depth == 0 {
+                                    break;
+                                }
+                                rel_depth -= 1;
+                            }
+                            TokKind::Sym(b',') | TokKind::Sym(b';') if rel_depth == 0 => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if j == i + 1 {
+                        return Err(Error::Parse(
+                            "ALTER ... TYPE ... USING expects an expression".to_string(),
+                        ));
+                    }
+                    let start = toks[i + 1].start;
+                    let end = toks[j - 1].end;
+                    extras.alter_usings.push(sql[start..end].to_string());
+                    edits.push(Edit {
+                        start: tok.start,
+                        end,
+                        replacement: " ".to_string(),
+                    });
+                    i = j;
                     continue;
                 }
                 // Scope id of the innermost SELECT at this depth.
@@ -993,6 +1216,27 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     });
                     i = after + 1;
                     continue;
+                }
+                // ---- Custom ALTER TABLE forms (design §4.2, B3) ----
+                // Whole-statement extraction like SEAL below: only
+                // claimed when the head matches a custom form;
+                // standard ALTER TABLE falls through to sqlparser.
+                if upper == "ALTER" && depth == 0 && extras.alter.is_none() && extras.seal.is_none()
+                {
+                    if let Some((spec, next)) = extract_custom_alter(sql, &toks, i)? {
+                        let end = toks
+                            .get(next.saturating_sub(1))
+                            .map(|t| t.end)
+                            .unwrap_or(sql.len());
+                        extras.alter = Some(spec);
+                        edits.push(Edit {
+                            start: tok.start,
+                            end,
+                            replacement: "SELECT 1".to_string(),
+                        });
+                        i = next;
+                        continue;
+                    }
                 }
                 // ---- SEAL TABLE <t> [FOR DATE '<date>'] (Phase 7a) ----
                 if upper == "SEAL"
@@ -1403,5 +1647,110 @@ mod tests {
     fn misplaced_sample_by_rejected() {
         assert!(preparse("SAMPLE BY 1m").is_err());
         assert!(preparse("SELECT * FROM t WHERE (x SAMPLE BY 1m)").is_err());
+    }
+
+    #[test]
+    fn custom_alter_forms_extracted() {
+        let p = preparse("ALTER TABLE trades COPY COLUMN px TO px2").expect("preparse");
+        assert_eq!(
+            p.extras.alter,
+            Some(AlterSpec {
+                table: "trades".to_string(),
+                action: AlterSpecAction::CopyColumn {
+                    src: "px".to_string(),
+                    dst: "px2".to_string(),
+                },
+            })
+        );
+        assert_eq!(p.sql, "SELECT 1");
+
+        let p = preparse("ALTER TABLE ONLY public.trades REORDER COLUMNS (sym, ts, px)")
+            .expect("preparse");
+        assert_eq!(
+            p.extras.alter,
+            Some(AlterSpec {
+                table: "trades".to_string(),
+                action: AlterSpecAction::ReorderColumns {
+                    cols: vec!["sym".to_string(), "ts".to_string(), "px".to_string()],
+                },
+            })
+        );
+
+        let p = preparse("alter table t repair partitions").expect("preparse");
+        assert_eq!(
+            p.extras.alter.map(|a| a.action),
+            Some(AlterSpecAction::RepairPartitions)
+        );
+
+        let p = preparse("ALTER TABLE t SET SORTED ts").expect("preparse");
+        assert_eq!(
+            p.extras.alter.map(|a| a.action),
+            Some(AlterSpecAction::SetSorted {
+                column: "ts".to_string(),
+                on: true,
+            })
+        );
+
+        let p = preparse("ALTER TABLE t DROP CLUSTERED sym;").expect("preparse");
+        assert_eq!(
+            p.extras.alter.map(|a| a.action),
+            Some(AlterSpecAction::SetClustered {
+                column: "sym".to_string(),
+                on: false,
+            })
+        );
+        assert_eq!(p.sql, "SELECT 1;");
+    }
+
+    #[test]
+    fn standard_alter_not_claimed() {
+        // Standard forms fall through to sqlparser + the planner.
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c LONG",
+            "ALTER TABLE t DROP COLUMN c",
+            "ALTER TABLE t ALTER COLUMN c SET DEFAULT 1",
+            "ALTER TABLE t ALTER COLUMN c TYPE DOUBLE",
+            "ALTER TABLE t RENAME TO t2",
+            "ALTER TABLE t RENAME COLUMN a TO b",
+        ] {
+            let p = preparse(sql).expect("preparse");
+            assert_eq!(p.extras.alter, None, "claimed unexpectedly: {sql}");
+            assert_eq!(p.sql, sql);
+        }
+    }
+
+    #[test]
+    fn malformed_custom_alter_is_parse_error() {
+        // Once a custom head matches, a malformed tail is a parse
+        // error here, not a confusing sqlparser error later.
+        for sql in [
+            "ALTER TABLE t COPY COLUMN a",
+            "ALTER TABLE t COPY COLUMN a b",
+            "ALTER TABLE t REORDER COLUMNS (a, b",
+            "ALTER TABLE t SET SORTED",
+            "ALTER TABLE t REPAIR PARTITIONS NOW",
+        ] {
+            assert!(
+                matches!(preparse(sql).map(|_| ()), Err(Error::Parse(_))),
+                "expected Parse error for {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alter_using_stripped_and_queued() {
+        // GenericDialect cannot parse ALTER ... TYPE ... USING ...,
+        // so the pre-parser strips the clause and queues its text.
+        let p = preparse(
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE DOUBLE USING n * 2, DROP COLUMN x",
+        )
+        .expect("preparse");
+        assert_eq!(p.extras.alter_usings, vec!["n * 2".to_string()]);
+        assert!(!p.sql.to_ascii_uppercase().contains("USING"));
+        assert!(p.sql.contains("DROP COLUMN x"), "sql: {}", p.sql);
+        // No stripping outside ALTER TABLE ... TYPE segments.
+        let p = preparse("SELECT * FROM a JOIN b USING (id)").expect("preparse");
+        assert!(p.extras.alter_usings.is_empty());
+        assert!(p.sql.contains("USING (id)"), "sql: {}", p.sql);
     }
 }

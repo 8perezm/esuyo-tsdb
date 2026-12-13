@@ -1276,7 +1276,11 @@ pub fn apply_function_scalar(
                     .ok_or_else(|| Error::TypeError("round requires a numeric argument".into()))?;
                 let d = digits.clamp(-30, 30) as i32;
                 let factor = 10f64.powi(d);
-                Ok(float_value((xf * factor).round() / factor))
+                // PostgreSQL `round(float8)` uses `rint` (ties to
+                // even), matching the float->int cast rule in
+                // `float_to_i64_round`; the long path below keeps
+                // ties-away-from-zero like PG `round(numeric, ...)`.
+                Ok(float_value((xf * factor).round_ties_even() / factor))
             } else {
                 let xi = scalar_as_i64(x)
                     .ok_or_else(|| Error::TypeError("round requires a long argument".into()))?;

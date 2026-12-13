@@ -224,6 +224,147 @@ fn kill_and_restart_replays_wal() {
 }
 
 #[test]
+fn kill_restart_replays_create_or_replace_with_stale_persisted_applied() {
+    // Regression (crash-torture finding): the persisted `applied_seq`
+    // lags the true applied watermark across a crash (lazy
+    // persistence), so startup replay reaches the table's FIRST
+    // CreateTable (schema A) while disk already holds the later
+    // CREATE OR REPLACE schema B. CreateTable used to answer
+    // CorruptLog ("different schema than exists") here, bricking the
+    // data dir on every restart; it must replace the stale
+    // generation and let replay continue to the final one.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let applied_before;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-replace");
+        engine
+            .execute("CREATE TABLE victim (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create A");
+        engine
+            .execute(
+                "INSERT INTO victim VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 1.0, 1), \
+                 ('2026-12-11 10:01:00', 'MSFT', 2.0, 2)",
+            )
+            .expect("insert A");
+        engine
+            .execute(
+                "CREATE OR REPLACE TABLE victim \
+                 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, note SYMBOL)",
+            )
+            .expect("replace with B");
+        engine
+            .execute(
+                "INSERT INTO victim VALUES \
+                 ('2026-12-11 11:00:00', 'NVDA', 3.0, 3, 'n1'), \
+                 ('2026-12-12 11:00:00', 'AAPL', 4.0, 4, 'n2')",
+            )
+            .expect("insert B");
+        applied_before = state.applied_seq();
+        // Crash: leak without close/flush. `.repl_state` still
+        // claims only the lazily persisted watermark (0), so the
+        // reopen below replays from seq 1 against on-disk schema B.
+        std::mem::forget(engine);
+        std::mem::forget(state);
+    }
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-replace");
+    assert_eq!(state2.applied_seq(), applied_before);
+    // Final generation is B with exactly the B rows: no schema-A
+    // residue, no duplicates from the replayed history.
+    assert_eq!(count(&engine2, "victim"), 2);
+    match engine2
+        .execute("SELECT note FROM victim")
+        .expect("select note")
+    {
+        QueryResult::Rows(rs) => assert_eq!(rs.to_text_rows().len(), 2),
+        other => panic!("expected rows selecting note, got {other:?}"),
+    }
+    // And the reopened node still accepts B-shaped writes.
+    engine2
+        .execute("INSERT INTO victim VALUES ('2026-12-11 12:00:00', 'TSLA', 5.0, 5, 'n3')")
+        .expect("insert B after restart");
+    assert_eq!(count(&engine2, "victim"), 3);
+}
+
+#[test]
+fn create_table_reapply_same_schema_noop_mismatch_replaces() {
+    // Direct-apply pin for the replay-reconciliation semantics: a
+    // same-schema/cluster re-delivery is a no-op that keeps rows
+    // (duplicate delivery must not wipe data), while a mismatched
+    // CreateTable (schema OR cluster) replaces the generation.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-create-replace");
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+        },
+    );
+    engine.apply_log_record(&create).expect("create");
+    let a = append_record(2, 0, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    engine.apply_log_record(&a).expect("append");
+    assert_eq!(count(&engine, "trades"), 2);
+
+    // Same-schema re-delivery: no-op, rows survive.
+    engine.apply_log_record(&create).expect("create re-apply");
+    assert_eq!(count(&engine, "trades"), 2);
+
+    // Schema mismatch: replaces the generation (rows gone, new
+    // shape live).
+    let mut schema_b = trades_schema();
+    schema_b.push(esuyo_tsdb::ColumnDef::new("note", esuyo_tsdb::ColumnType::Symbol).expect("c"));
+    let create_b = LogRecord::new(
+        3,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: schema_b.clone(),
+            cluster_by: None,
+        },
+    );
+    engine
+        .apply_log_record(&create_b)
+        .expect("mismatched create replaces");
+    assert_eq!(count(&engine, "trades"), 0);
+    let b = LogRecord::new(
+        4,
+        1,
+        RecordKind::Append {
+            table: "trades".to_string(),
+            date: esuyo_tsdb::Date::new(2026, 12, 11).expect("date"),
+            start_row: 0,
+            columns: vec![
+                ColumnData::Timestamp(vec![ts(0)]),
+                ColumnData::SymbolStr(vec![Some("AAPL".to_string())]),
+                ColumnData::Float(vec![1.0]),
+                ColumnData::SymbolStr(vec![Some("n1".to_string())]),
+            ],
+        },
+    );
+    engine.apply_log_record(&b).expect("append B shape");
+    assert_eq!(count(&engine, "trades"), 1);
+
+    // Cluster-only mismatch also replaces.
+    let create_c = LogRecord::new(
+        5,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: schema_b,
+            cluster_by: Some("sym".to_string()),
+        },
+    );
+    engine
+        .apply_log_record(&create_c)
+        .expect("cluster mismatch replaces");
+    assert_eq!(count(&engine, "trades"), 0);
+}
+
+#[test]
 fn drop_table_replicates_and_recreates() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, state) = repl_engine(dir.path(), Role::Leader, "leader-drop");

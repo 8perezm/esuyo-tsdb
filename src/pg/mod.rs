@@ -15,8 +15,11 @@
 //! (the blocking thread is awaited; it is never abandoned detached,
 //! except as a last-resort fallback after a long grace period if the
 //! engine is stuck in an uninterruptible segment), and
-//! `--max-message-bytes` is enforced at the handler layer
-//! (pgwire's codec accepts up to ~1 GiB frames).
+//! `--max-message-bytes` is enforced at the transport layer
+//! ([`LimitedFrameStream`]): pgwire's codec alone accepts up to
+//! ~1 GiB frames, so oversized frames are rejected from their length
+//! header before the body is buffered (SQLSTATE `54000`, then the
+//! connection is closed). Bind and CopyData may reach 64 MiB.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -46,20 +49,23 @@ use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::{Entry, MemPortalStore, PortalStore};
 use pgwire::api::{
     ClientInfo, ClientPortalStore, ConnectionGuard, ConnectionHandle, ConnectionManager,
-    PgWireServerHandlers, PidSecretKeyGenerator, RandomPidSecretKeyGenerator, Type,
+    DefaultClient, PgWireServerHandlers, PidSecretKeyGenerator, RandomPidSecretKeyGenerator, Type,
 };
 use pgwire::error::{
     ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL, SEVERITY_WARNING,
 };
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
-use pgwire::messages::response::{NoticeResponse, ReadyForQuery, TransactionStatus};
+use pgwire::messages::response::{
+    GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
+};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::ParameterStatus;
-use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
-use pgwire::tokio::server::{negotiate_tls, process_error, process_message};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage, SslNegotiationMetaMessage};
+use pgwire::tokio::server::{process_error, process_message, PgWireMessageServerCodec};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio_util::codec::Framed;
 
 use crate::sql::value::column_value;
 use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
@@ -1250,6 +1256,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::OutcomeUnknown(_) => "40001",
         EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
+        // Schema-change / atomic-COPY mappings (design §6).
+        EngineError::DuplicateColumn(_) => "42701",
+        EngineError::DependentColumn(_) => "2BP01",
+        EngineError::PartitionClosed(_) => "55000",
+        EngineError::SchemaMismatch(_) => "55000",
+        EngineError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "53100",
         _ => "XX000",
     };
     err_info(code, e.to_string())
@@ -4118,18 +4130,205 @@ async fn accept_loop(
     }
 }
 
+/// Transport-level PostgreSQL frame limiter.
+///
+/// pgwire's codec alone accepts ~1 GiB for Query/Parse/Bind/CopyData
+/// and buffers the whole frame before our handler-level
+/// `max_message_bytes` check can run. This wrapper reads straight into
+/// the caller's buffer and only looks at the frame headers in the bytes
+/// received (bodies are skipped by length, nothing is copied), so an
+/// oversized frame fails the stream before its body is buffered.
+struct LimitedFrameStream {
+    inner: TcpStream,
+    scanner: FrameScanner,
+}
+
+/// Small-packet bound pgwire applies to message types other than
+/// Query/Parse/Bind/CopyData (and to the startup packet itself).
+const SMALL_PACKET_LIMIT: usize = 10_000;
+
+/// Bind and CopyData carry data, not statement text, and clients may
+/// send it in large pieces: they are never limited below this.
+const MIN_DATA_FRAME_LIMIT: usize = 64 * 1024 * 1024;
+
+struct FrameScanner {
+    max_statement: usize,
+    max_data: usize,
+    /// Until the Startup/Cancel packet, packets have no type byte.
+    startup: bool,
+    header: [u8; 8],
+    header_len: usize,
+    body_left: usize,
+    overflow: bool,
+}
+
+impl FrameScanner {
+    fn new(max_message_bytes: usize) -> Self {
+        let max_statement = max_message_bytes.min(i32::MAX as usize);
+        FrameScanner {
+            max_statement,
+            max_data: max_statement.max(MIN_DATA_FRAME_LIMIT),
+            startup: true,
+            header: [0u8; 8],
+            header_len: 0,
+            body_left: 0,
+            overflow: false,
+        }
+    }
+
+    /// Follow the framing through newly received bytes, setting
+    /// `overflow` when a length header breaks the bound.
+    fn scan(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.overflow {
+            if self.body_left > 0 {
+                let n = self.body_left.min(bytes.len());
+                self.body_left -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            // Untagged: length + request code. Tagged: type + length.
+            let want = if self.startup { 8 } else { 5 };
+            let n = (want - self.header_len).min(bytes.len());
+            self.header[self.header_len..self.header_len + n].copy_from_slice(&bytes[..n]);
+            self.header_len += n;
+            bytes = &bytes[n..];
+            if self.header_len < want {
+                return;
+            }
+            self.header_len = 0;
+            let h = self.header;
+            let (len, limit, seen) = if self.startup {
+                let code = i32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+                // SSLRequest / GSSENCRequest are refused and another
+                // untagged packet follows.
+                self.startup = matches!(code, 80_877_103 | 80_877_104);
+                let len = i32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+                (len, SMALL_PACKET_LIMIT, 8)
+            } else {
+                let limit = match h[0] {
+                    b'Q' | b'P' => self.max_statement,
+                    b'B' | b'd' => self.max_data,
+                    _ => SMALL_PACKET_LIMIT,
+                };
+                (i32::from_be_bytes([h[1], h[2], h[3], h[4]]), limit, 4)
+            };
+            match usize::try_from(len) {
+                Ok(len) if len >= seen && len <= limit => self.body_left = len - seen,
+                _ => self.overflow = true,
+            }
+        }
+    }
+}
+
+impl LimitedFrameStream {
+    fn new(inner: TcpStream, max_message_bytes: usize) -> Self {
+        LimitedFrameStream {
+            inner,
+            scanner: FrameScanner::new(max_message_bytes),
+        }
+    }
+}
+
+impl AsyncRead for LimitedFrameStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.scanner.overflow {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frontend frame exceeds the maximum message size",
+            )));
+        }
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = polled {
+            this.scanner.scan(&buf.filled()[before..]);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for LimitedFrameStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     let _ = tcp.set_nodelay(true);
-    let socket = match tokio::time::timeout(
-        STARTUP_TIMEOUT,
-        negotiate_tls::<PgStatement>(tcp, None),
-    )
-    .await
-    {
-        Ok(Ok(Some(socket))) => socket,
-        _ => return,
+    let peer_addr = match tcp.peer_addr() {
+        Ok(addr) => addr,
+        Err(_) => return,
     };
-    let mut socket = socket;
+    // No TLS is offered (see module docs): wrap the socket in the
+    // transport frame limiter and run the plaintext negotiation loop
+    // ourselves (refuse SSL/GSS requests with 'N', then await Startup).
+    let limited = LimitedFrameStream::new(tcp, inner.config.max_message_bytes);
+    let mut socket = Framed::new(
+        limited,
+        PgWireMessageServerCodec::new(DefaultClient::new(peer_addr, false)),
+    );
+    // One deadline for the whole negotiation: repeating SSL/GSS
+    // requests must not extend it.
+    let negotiation_deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let msg = match tokio::time::timeout_at(negotiation_deadline, socket.next()).await {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        match msg {
+            Some(Ok(PgWireFrontendMessage::SslNegotiation(
+                SslNegotiationMetaMessage::PostgresSsl(_),
+            ))) => {
+                if socket
+                    .send(PgWireBackendMessage::SslResponse(SslResponse::Refuse))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Some(Ok(PgWireFrontendMessage::SslNegotiation(
+                SslNegotiationMetaMessage::PostgresGss(_),
+            ))) => {
+                if socket
+                    .send(PgWireBackendMessage::GssEncResponse(GssEncResponse::Refuse))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            // `None` meta-message: the buffered bytes are the Startup
+            // (or Cancel) packet itself, left unconsumed by the codec.
+            Some(Ok(PgWireFrontendMessage::SslNegotiation(SslNegotiationMetaMessage::None))) => {
+                break
+            }
+            _ => return,
+        }
+    }
+    socket.set_state(pgwire::api::PgWireConnectionState::AwaitingStartup);
     let backend = Arc::new(Backend {
         inner: inner.clone(),
     });
@@ -4163,6 +4362,25 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         };
         let msg = match msg {
             Some(Ok(m)) => m,
+            Some(Err(e)) if format!("{e}").contains("exceeds the maximum message size") => {
+                // Transport-level oversize rejection: report the same
+                // SQLSTATE the handler-level check uses, then close
+                // (the stream is desynchronized by the skipped frame).
+                let info = err_info(
+                    "54000",
+                    "statement exceeds the maximum message size".to_string(),
+                );
+                let _ = socket
+                    .send(PgWireBackendMessage::ErrorResponse(info.into()))
+                    .await;
+                let tx_status = socket.transaction_status();
+                let _ = socket
+                    .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
+                        tx_status,
+                    )))
+                    .await;
+                break;
+            }
             _ => break,
         };
         if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
@@ -4240,6 +4458,115 @@ mod tests {
     }
 
     #[test]
+    fn frame_scanner_limits_statements_but_not_bulk_data() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&8i32.to_be_bytes());
+        stream.extend_from_slice(&80_877_103i32.to_be_bytes()); // SSLRequest
+        stream.extend_from_slice(&9i32.to_be_bytes());
+        stream.extend_from_slice(&196_608i32.to_be_bytes()); // Startup
+        stream.push(0);
+        stream.extend_from_slice(b"Q\x00\x00\x00\x06x\x00");
+
+        // One byte at a time: headers split across reads.
+        let mut scanner = FrameScanner::new(1024);
+        for byte in &stream {
+            scanner.scan(std::slice::from_ref(byte));
+        }
+        assert!(!scanner.overflow);
+        assert_eq!((scanner.body_left, scanner.header_len), (0, 0));
+
+        // CopyData and Bind larger than max_message_bytes stay legal.
+        for tag in *b"dB" {
+            let mut s = FrameScanner::new(1024);
+            s.startup = false;
+            s.scan(&[tag, 0, 0x10, 0, 0]);
+            assert!(!s.overflow, "{}", tag as char);
+        }
+        // Statement text and other messages do not.
+        for header in [
+            [b'Q', 0, 0, 0x07, 0xd0],
+            [b'P', 0, 0, 0x07, 0xd0],
+            [b'S', 0, 0, 0x40, 0],
+        ] {
+            let mut s = FrameScanner::new(1024);
+            s.startup = false;
+            s.scan(&header);
+            assert!(s.overflow, "{header:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_query_frame_is_rejected_from_its_header() {
+        // Regression: pgwire accepts ~1 GiB Query frames and the old
+        // handler-level 16 MiB check ran only after the whole frame had
+        // been buffered. A header-only oversized frame must close the
+        // connection promptly instead of waiting for a huge body.
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create table");
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            max_message_bytes: 1024,
+            ..PgConfig::default()
+        };
+        let server = start(engine, cfg).await.expect("start pg server");
+        let addr = server.local_addr();
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+
+        let mut startup = Vec::new();
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(b"user\0esuyo\0database\0esuyo\0\0");
+        startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        startup.extend_from_slice(&body);
+        stream.write_all(&startup).await.expect("write startup");
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        let ready = tokio::time::timeout(Duration::from_secs(2), async {
+            while !received.windows(6).any(|w| w == b"Z\0\0\0\x05I") {
+                let n = stream.read(&mut buf).await.expect("read startup response");
+                assert!(n > 0, "server closed during startup: {received:?}");
+                received.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "startup did not reach ReadyForQuery: {received:?}"
+        );
+
+        // Header only: announce a 2,000-byte Query against a 1,024-byte
+        // limit and send no body. The server must reject it from the
+        // header: a 54000 ErrorResponse, then connection close.
+        stream
+            .write_all(&[b'Q', 0, 0, 0x07, 0xd0])
+            .await
+            .expect("write oversized header");
+        let mut rejection = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => rejection.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "oversized query frame was not rejected from its header"
+        );
+        assert!(
+            rejection.windows(6).any(|w| w == b"C54000"),
+            "expected 54000 error before close, got {rejection:?}"
+        );
+        server.shutdown().await;
+    }
+
+    #[test]
     fn split_respects_strings_and_comments() {
         let parts = split_top_level("SELECT 1; SELECT ';x'; -- ;\n SELECT 3");
         assert_eq!(parts.len(), 3);
@@ -4283,6 +4610,51 @@ mod tests {
         );
         assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+    }
+
+    #[test]
+    fn engine_error_sqlstate_mapping() {
+        // Design §6 additions (task B2).
+        let code_of = |e: &EngineError| map_engine_error(e).code.clone();
+        assert_eq!(
+            code_of(&EngineError::DuplicateColumn("qty".to_string())),
+            "42701"
+        );
+        assert_eq!(
+            code_of(&EngineError::DependentColumn(
+                "cannot drop designated timestamp column".to_string()
+            )),
+            "2BP01"
+        );
+        assert_eq!(
+            code_of(&EngineError::PartitionClosed(
+                crate::types::Date::parse("2026.12.11").expect("date")
+            )),
+            "55000"
+        );
+        assert_eq!(
+            code_of(&EngineError::SchemaMismatch("extra column".to_string())),
+            "55000"
+        );
+        assert_eq!(
+            code_of(&EngineError::Io(std::io::Error::from(
+                std::io::ErrorKind::StorageFull
+            ))),
+            "53100",
+            "ENOSPC surfaces as 53100 disk_full"
+        );
+        // Pre-existing neighbours stay put.
+        assert_eq!(
+            code_of(&EngineError::SchemaChanged("stale".to_string())),
+            "40001"
+        );
+        assert_eq!(code_of(&EngineError::LogGap("gap".to_string())), "55000");
+        assert_eq!(
+            code_of(&EngineError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound
+            ))),
+            "XX000"
+        );
     }
 
     #[test]

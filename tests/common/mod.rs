@@ -8,6 +8,8 @@ pub fn col(name: &str, ty: ColumnType) -> ColumnDef {
     ColumnDef {
         name: name.to_string(),
         ty,
+        id: 0,
+        default: None,
     }
 }
 
