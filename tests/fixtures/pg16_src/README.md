@@ -10,5 +10,6 @@ the psql meta-command / system-catalog compatibility layer:
 - `system_views.sql`, `information_schema.sql` — view definitions
 
 Licence: PostgreSQL Licence (BSD-style), (c) PostgreSQL Global Development Group
-and the Regents of the University of California; the notice is in each file header.
+and the Regents of the University of California; the notice is in each file header,
+and the full licence text is in `LICENSE.txt` in this directory.
 Do not edit these files.
