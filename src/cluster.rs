@@ -115,8 +115,55 @@ pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Ve
     let num_symbols = if max_sym < 0 {
         0
     } else {
-        (max_sym as usize) + 1
+        ((max_sym as usize) + 1).min(attributes::MAX_DENSE_SYMBOLS)
     };
+    let slot_of = |s: u32| {
+        if s == SYMBOL_NULL || (s as usize) >= num_symbols {
+            num_symbols
+        } else {
+            s as usize
+        }
+    };
+    // Finding 7: sparse spans use a counting sort instead of one Vec
+    // per symbol id (a corrupt huge id must not drive a huge
+    // segments allocation). Output is identical to the segment path.
+    if num_symbols > rows.saturating_mul(4).max(1 << 20) {
+        let mut counts = vec![0u64; num_symbols + 1];
+        for &s in symbols {
+            counts[slot_of(s)] += 1;
+        }
+        let mut offsets: Vec<u64> = Vec::with_capacity(num_symbols + 2);
+        {
+            let mut running: u64 = 0;
+            for &c in &counts {
+                offsets.push(running);
+                running += c;
+            }
+            offsets.push(running);
+        }
+        let mut perm: Vec<u32> = vec![0; rows];
+        {
+            let mut cursors: Vec<usize> = offsets[..=num_symbols]
+                .iter()
+                .map(|&o| o as usize)
+                .collect();
+            for (pos, &s) in symbols.iter().enumerate() {
+                let slot = slot_of(s);
+                perm[cursors[slot]] = pos as u32;
+                cursors[slot] += 1;
+            }
+        }
+        if !attributes::is_sorted(timestamps) && !timestamps.is_empty() {
+            for slot in 0..=num_symbols {
+                let range = offsets[slot] as usize..offsets[slot + 1] as usize;
+                if range.len() > 1 {
+                    perm[range].sort_unstable_by_key(|&p| (timestamps[p as usize], p));
+                }
+            }
+        }
+        debug_assert_eq!(perm.len(), rows);
+        return (perm, offsets, num_symbols);
+    }
     // Segments per symbol id (storage order), NULL segment last.
     let mut segments: Vec<Vec<u32>> = vec![Vec::new(); num_symbols + 1];
     for (pos, &s) in symbols.iter().enumerate() {
@@ -229,7 +276,11 @@ fn compute_perm_streaming(
             max_sym = s as i64;
         }
     }
-    let num_symbols = if max_sym < 0 { 0 } else { max_sym as usize + 1 };
+    let num_symbols = if max_sym < 0 {
+        0
+    } else {
+        (max_sym as usize + 1).min(attributes::MAX_DENSE_SYMBOLS)
+    };
 
     // Counting pass (extra slot = NULL symbols, last).
     let mut counts: Vec<u64> = vec![0; num_symbols + 1];
@@ -606,6 +657,18 @@ mod tests {
     /// The streaming permutation must be byte-identical to the old
     /// materialising `compute_perm` for every shape (sorted,
     /// shuffled, tied and descending ts; NULL symbols; empty).
+    #[test]
+    fn compute_perm_huge_symbol_id_does_not_abort() {
+        // Regression (Finding 7): u32::MAX-1 used to attempt a
+        // per-symbol Vec allocation sized by the corrupt id.
+        let syms = [u32::MAX - 1, 5, SYMBOL_NULL, 5];
+        let (perm, offsets, num_symbols) = compute_perm(&syms, &[]);
+        assert_eq!(num_symbols, attributes::MAX_DENSE_SYMBOLS);
+        assert_eq!(perm.len(), 4);
+        assert_eq!(&perm[offsets[5] as usize..offsets[6] as usize], &[1, 3]);
+        assert_eq!(&perm[perm.len() - 2..], &[0, 2]);
+    }
+
     #[test]
     fn streaming_perm_matches_compute_perm_randomized() {
         let schema = [

@@ -9,8 +9,6 @@
 //! helpers. Everything here is bounds-checked: garbage input yields
 //! errors, never panics.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use digest::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -18,6 +16,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// SCRAM iteration count for gateway-terminated client auth.
 pub const SCRAM_ITERATIONS: u32 = 4096;
+/// Maximum SCRAM iteration count accepted from a backend when the
+/// gateway acts as SCRAM client (Finding 9). Real servers use far
+/// fewer; anything larger is treated as hostile/broken instead of
+/// running unbounded PBKDF2 on the session task.
+pub const MAX_SCRAM_ITERATIONS: u32 = 600_000;
 
 #[derive(Debug)]
 pub enum GwError {
@@ -391,27 +394,10 @@ pub fn msg_data_row(cells: &[Option<Vec<u8>>]) -> Vec<u8> {
 // Randomness, base64, hashes
 // ---------------------------------------------------------------------
 
-static RAND_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    let counter = RAND_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut state = nanos
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ 0x51ED_270B_1ACE_5EED;
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        out.extend_from_slice(&state.to_le_bytes());
-    }
-    out.truncate(n);
-    out
+/// OS-RNG bytes; `Err` fails closed (salts/nonces must be
+/// unpredictable).
+pub fn random_bytes(n: usize) -> GwResult<Vec<u8>> {
+    crate::rng::fill_vec(n).map_err(|e| protocol(format!("OS RNG unavailable: {e}")))
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -581,9 +567,9 @@ pub fn scram_server_first(
     client_nonce: &str,
     client_first_bare: &str,
     gs2_header: &str,
-) -> (String, ScramServerState) {
-    let salt = random_bytes(16);
-    let server_nonce_part = base64_encode(&random_bytes(18));
+) -> GwResult<(String, ScramServerState)> {
+    let salt = random_bytes(16)?;
+    let server_nonce_part = base64_encode(&random_bytes(18)?);
     let full_nonce = format!("{client_nonce}{server_nonce_part}");
     let mut salted = vec![0u8; 32];
     pbkdf2_sha256(password.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
@@ -591,7 +577,7 @@ pub fn scram_server_first(
         "r={full_nonce},s={},i={SCRAM_ITERATIONS}",
         base64_encode(&salt)
     );
-    (
+    Ok((
         first,
         ScramServerState {
             salted_password: salted,
@@ -599,7 +585,7 @@ pub fn scram_server_first(
             client_first_bare: client_first_bare.to_string(),
             gs2_header: gs2_header.to_string(),
         },
-    )
+    ))
 }
 
 /// Verify a client-final message against the state from
@@ -636,7 +622,7 @@ pub fn scram_verify_client_final2(
         .zip(client_signature.iter())
         .map(|(p, s)| p ^ s)
         .collect();
-    if sha256(&recovered_client_key) != stored_key {
+    if !crate::rng::constant_time_eq(&sha256(&recovered_client_key), &stored_key) {
         return None;
     }
     let server_key = hmac_sha256(&state.salted_password, &[b"Server Key"]);
@@ -659,18 +645,21 @@ pub fn scram_escape_username(user: &str) -> String {
 }
 
 /// Build client-first: returns (gs2+c-bare message, state skeleton).
-pub fn scram_client_first(user: &str, iterations_hint: u32) -> (String, ScramClientState) {
+pub fn scram_client_first(
+    user: &str,
+    iterations_hint: u32,
+) -> GwResult<(String, ScramClientState)> {
     let _ = iterations_hint;
-    let nonce = base64_encode(&random_bytes(18));
+    let nonce = base64_encode(&random_bytes(18)?);
     let bare = format!("n={},r={}", scram_escape_username(user), nonce);
-    (
+    Ok((
         format!("n,,{bare}"),
         ScramClientState {
             client_nonce: nonce,
             client_first_bare: bare,
             expected_server_signature: String::new(),
         },
-    )
+    ))
 }
 
 /// From server-first (`r=…full,s=…salt,i=…iter`) + password, build
@@ -694,8 +683,13 @@ pub fn scram_client_final(
         .trim()
         .parse()
         .map_err(|_| protocol("SCRAM bad iteration count"))?;
+    if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+        return Err(protocol(format!(
+            "SCRAM iteration count {iterations} out of range"
+        )));
+    }
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, iterations.max(1), &mut salted);
+    pbkdf2_sha256(password.as_bytes(), &salt, iterations, &mut salted);
     let client_key = hmac_sha256(&salted, &[b"Client Key"]);
     let stored_key = sha256(&client_key);
     let without_proof = format!("c={},r={}", base64_encode(b"n,,"), full_nonce);
@@ -717,7 +711,10 @@ pub fn scram_client_final(
 /// Check the server-final payload (`v=…`).
 pub fn scram_verify_server_final(state: &ScramClientState, data: &str) -> bool {
     // Server-final may also carry e= error; only exact v= match passes.
-    data.trim() == state.expected_server_signature
+    crate::rng::constant_time_eq(
+        data.trim().as_bytes(),
+        state.expected_server_signature.as_bytes(),
+    )
 }
 
 #[cfg(test)]
@@ -753,6 +750,22 @@ mod tests {
     }
 
     #[test]
+    fn random_bytes_are_os_random_not_xorshift() {
+        // Regression (Finding 2): see pg::random_bytes test.
+        let a = random_bytes(32).expect("os rng");
+        let b = random_bytes(32).expect("os rng");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        for w in a.chunks(8).collect::<Vec<_>>().windows(2) {
+            let mut s = u64::from_le_bytes(w[0].try_into().unwrap());
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            assert_ne!(s.to_le_bytes().as_slice(), w[1]);
+        }
+    }
+
+    #[test]
     fn pbkdf2_sha256_vector() {
         // RFC 7914 PBKDF2-HMAC-SHA256 test vector (c=1 truncated to 32).
         let mut out = [0u8; 32];
@@ -765,16 +778,33 @@ mod tests {
     }
 
     #[test]
+    fn scram_client_rejects_excessive_iterations() {
+        // Regression (Finding 9): a backend advertising a huge
+        // iteration count must be rejected before PBKDF2 runs.
+        let (_msg, mut state) = scram_client_first("esuyo", 0).expect("client-first");
+        let nonce = state.client_nonce.clone();
+        let salt = base64_encode(b"0123456789abcdef");
+        for iter in [0u32, MAX_SCRAM_ITERATIONS + 1, u32::MAX] {
+            let server_first = format!("r={nonce}XYZ,s={salt},i={iter}");
+            assert!(
+                scram_client_final(&mut state, &server_first, "pw").is_err(),
+                "iter={iter} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn scram_server_client_roundtrip() {
         // Client side (as the gateway does to a backend)...
         let mut client = {
-            let (_msg, st) = scram_client_first("esuyo", SCRAM_ITERATIONS);
+            let (_msg, st) = scram_client_first("esuyo", SCRAM_ITERATIONS).expect("client-first");
             st
         };
         let (gs2, bare, user, cnonce) = parse_client_first(b"n,,n=esuyo,r=abc123nonce").unwrap();
         assert_eq!(user, "esuyo");
         assert_eq!(gs2, "n,,");
-        let (server_first, server_state) = scram_server_first("s3cret", &cnonce, &bare, &gs2);
+        let (server_first, server_state) =
+            scram_server_first("s3cret", &cnonce, &bare, &gs2).expect("server-first");
         // ...but the client must use the same bare it sent:
         client.client_first_bare = bare.clone();
         client.client_nonce = cnonce.clone();
@@ -785,7 +815,7 @@ mod tests {
         assert!(scram_verify_server_final(&client, &server_final));
         // Wrong password is rejected.
         let mut bad = {
-            let (_m, st) = scram_client_first("esuyo", SCRAM_ITERATIONS);
+            let (_m, st) = scram_client_first("esuyo", SCRAM_ITERATIONS).expect("client-first");
             st
         };
         bad.client_first_bare = bare.clone();

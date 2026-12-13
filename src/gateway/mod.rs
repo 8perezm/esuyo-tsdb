@@ -58,7 +58,7 @@ impl NodeSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GatewayConfig {
     pub listen: SocketAddr,
     /// Accepted client user name.
@@ -88,6 +88,33 @@ pub struct GatewayConfig {
     pub idle_timeout_secs: u64,
     pub log_routing: bool,
     pub max_frame_bytes: usize,
+}
+
+impl std::fmt::Debug for GatewayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayConfig")
+            .field("listen", &self.listen)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("auth", &self.auth)
+            .field("nodes", &self.nodes)
+            .field(
+                "cluster_secret",
+                &self.cluster_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("backend_user", &self.backend_user)
+            .field("backend_password", &"<redacted>")
+            .field("backend_auth", &self.backend_auth)
+            .field("max_lag_records", &self.max_lag_records)
+            .field("max_lag_ms", &self.max_lag_ms)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("wait_for_seq_timeout_ms", &self.wait_for_seq_timeout_ms)
+            .field("max_connections", &self.max_connections)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("log_routing", &self.log_routing)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .finish()
+    }
 }
 
 impl Default for GatewayConfig {
@@ -168,7 +195,7 @@ pub struct CancelTarget {
     pub backend_secret: i32,
 }
 
-pub type CancelRegistry = Arc<Mutex<HashMap<i32, Option<CancelTarget>>>>;
+pub type CancelRegistry = Arc<Mutex<HashMap<i32, (i32, Option<CancelTarget>)>>>;
 
 pub struct ClusterState {
     nodes: Vec<Arc<NodeShared>>,
@@ -516,13 +543,10 @@ impl PidAllocator {
             next: AtomicI32::new(100_000),
         }
     }
-    pub fn alloc(&self) -> (i32, i32) {
+    pub fn alloc(&self) -> Option<(i32, i32)> {
         let pid = self.next.fetch_add(1, Ordering::Relaxed);
-        let secret = (proto::random_bytes(4).first().copied().unwrap_or(0) as i32) << 24
-            | (proto::random_bytes(4).get(1).copied().unwrap_or(0) as i32) << 16
-            | (proto::random_bytes(4).get(2).copied().unwrap_or(0) as i32) << 8
-            | proto::random_bytes(4).get(3).copied().unwrap_or(0) as i32;
-        (pid, secret)
+        let b = proto::random_bytes(4).ok()?;
+        Some((pid, i32::from_le_bytes([b[0], b[1], b[2], b[3]])))
     }
 }
 
@@ -540,6 +564,30 @@ pub async fn start(config: GatewayConfig) -> std::io::Result<GatewayHandle> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "trust authentication is only allowed on loopback addresses",
+        ));
+    }
+    if config.auth != AuthMode::Trust
+        && config
+            .password
+            .as_deref()
+            .map(|p| p.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a non-empty client password is required for password authentication modes (use --password-file or ESUYO_PASSWORD)",
+        ));
+    }
+    if config.backend_auth != AuthMode::Trust
+        && config
+            .backend_password
+            .as_deref()
+            .map(|p| p.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a non-empty backend password is required when backend authentication is not trust (use --backend-password-file or ESUYO_BACKEND_PASSWORD)",
         ));
     }
     if config.nodes.is_empty() {
@@ -625,11 +673,18 @@ where
 /// sessions): the protocol prelude is shared. Re-exported for the
 /// binary's `status` subcommand convenience.
 pub async fn try_cancel(_stream: &mut TcpStream, pid: i32, secret: i32, registry: &CancelRegistry) {
-    let target = {
+    let (expected_secret, target) = {
         let reg = registry.lock().await;
-        reg.get(&pid).cloned().flatten()
+        match reg.get(&pid) {
+            Some((exp, tgt)) => (*exp, tgt.clone()),
+            None => return,
+        }
     };
-    let _ = secret; // gateway-issued secret verified by pid lookup only
+    // Verify the gateway-issued secret in constant time before
+    // forwarding anything to a backend (Finding 4).
+    if !crate::rng::constant_time_eq(&secret.to_be_bytes(), &expected_secret.to_be_bytes()) {
+        return;
+    }
     let Some(target) = target else { return };
     if let Ok(mut backend) = TcpStream::connect(target.pg_addr).await {
         let mut payload = Vec::with_capacity(16);
@@ -639,5 +694,114 @@ pub async fn try_cancel(_stream: &mut TcpStream, pid: i32, secret: i32, registry
         payload.extend_from_slice(&target.backend_secret.to_be_bytes());
         let _ = backend.write_all(&payload).await;
         let _ = backend.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt as _;
+
+    #[tokio::test]
+    async fn try_cancel_verifies_secret_before_forwarding() {
+        // Regression (Finding 4): pre-fix, any secret (even with a
+        // guessed sequential pid) forwarded the cancel.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let pg_addr = listener.local_addr().expect("addr");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 16];
+                if sock.read_exact(&mut buf).await.is_ok() {
+                    let _ = tx.send(buf.to_vec());
+                }
+            }
+        });
+        let dummy_listener = TcpListener::bind("127.0.0.1:0").await.expect("listen2");
+        let dummy_addr = dummy_listener.local_addr().expect("addr2");
+        let mut dummy = TcpStream::connect(dummy_addr).await.expect("dummy connect");
+
+        let registry: CancelRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let (pid, secret) = (123_456, 424_242);
+        registry.lock().await.insert(
+            pid,
+            (
+                secret,
+                Some(CancelTarget {
+                    pg_addr,
+                    backend_pid: 77,
+                    backend_secret: 99,
+                }),
+            ),
+        );
+
+        // Wrong secret: nothing forwarded.
+        try_cancel(&mut dummy, pid, secret + 1, &registry).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "wrong-secret cancel must not be forwarded"
+        );
+        // Unknown pid: nothing forwarded.
+        try_cancel(&mut dummy, pid + 1, secret, &registry).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "unknown-pid cancel must not be forwarded"
+        );
+        // Correct secret: forwarded with the backend pid/secret.
+        try_cancel(&mut dummy, pid, secret, &registry).await;
+        let pkt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("forwarded cancel")
+            .expect("channel open");
+        assert_eq!(pkt.len(), 16);
+        assert_eq!(i32::from_be_bytes(pkt[0..4].try_into().unwrap()), 16);
+        assert_eq!(i32::from_be_bytes(pkt[4..8].try_into().unwrap()), 80877102);
+        assert_eq!(i32::from_be_bytes(pkt[8..12].try_into().unwrap()), 77);
+        assert_eq!(i32::from_be_bytes(pkt[12..16].try_into().unwrap()), 99);
+
+        accept_task.abort();
+    }
+
+    #[test]
+    fn gateway_config_debug_redacts_secrets() {
+        let cfg = GatewayConfig {
+            password: Some("client-secret".into()),
+            backend_password: Some("backend-secret".into()),
+            cluster_secret: Some(vec![1, 2, 3]),
+            ..GatewayConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("client-secret"), "{dbg}");
+        assert!(!dbg.contains("backend-secret"), "{dbg}");
+        assert!(!dbg.contains("[1, 2, 3]"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn start_rejects_empty_passwords() {
+        // Regression (Finding 3): empty client/backend passwords
+        // must fail start() before binding (previously fail-open).
+        let node = NodeSpec::parse("127.0.0.1:1@127.0.0.1:2").expect("node");
+        for (password, backend_password, backend_auth) in [
+            (Some(String::new()), None, AuthMode::Trust),
+            (Some("   ".to_string()), None, AuthMode::Trust),
+            (None, None, AuthMode::Trust),
+            (Some("pw".to_string()), Some(String::new()), AuthMode::Scram),
+            (Some("pw".to_string()), None, AuthMode::Scram),
+        ] {
+            let cfg = GatewayConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                password,
+                auth: AuthMode::Scram,
+                nodes: vec![node.clone()],
+                backend_password,
+                backend_auth,
+                ..GatewayConfig::default()
+            };
+            assert!(start(cfg).await.is_err(), "config must be rejected");
+        }
     }
 }

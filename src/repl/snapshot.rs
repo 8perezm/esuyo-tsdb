@@ -223,7 +223,9 @@ fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
 
 fn verify_dir_against_manifest(dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
     for e in &manifest.entries {
-        let rel = PathBuf::from(&e.path);
+        // Finding 15: apply the same traversal check as receive_file;
+        // manifest paths must never escape `dir` during verify.
+        let rel = validate_rel_path(&e.path)?;
         let path = dir.join(&rel);
         let bytes = fs::read(&path).map_err(|err| {
             Error::CorruptLog(format!(
@@ -412,4 +414,41 @@ pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_rejects_manifest_path_traversal() {
+        // Regression (Finding 15): pre-fix, "../outside.txt" was
+        // read and CRC-checked outside the snapshot dir.
+        let base = tempfile::tempdir().expect("tempdir");
+        let inside = base.path().join("incoming");
+        std::fs::create_dir_all(&inside).expect("mkdir");
+        let outside_bytes = b"outside-data";
+        std::fs::write(base.path().join("outside.txt"), outside_bytes).expect("write outside");
+        let manifest = SnapshotManifest {
+            seq: 1,
+            term: 1,
+            entries: vec![SnapshotEntry {
+                path: "../outside.txt".to_string(),
+                len: outside_bytes.len() as u64,
+                crc: crc32c(outside_bytes),
+            }],
+        };
+        assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
+        std::fs::write(inside.join("a.txt"), outside_bytes).expect("write inside");
+        let ok = SnapshotManifest {
+            seq: 1,
+            term: 1,
+            entries: vec![SnapshotEntry {
+                path: "a.txt".to_string(),
+                len: outside_bytes.len() as u64,
+                crc: crc32c(outside_bytes),
+            }],
+        };
+        verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
+    }
 }

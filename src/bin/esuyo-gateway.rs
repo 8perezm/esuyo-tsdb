@@ -224,6 +224,11 @@ fn read_password_file(path: &str) -> Result<String, String> {
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(&text);
+    if text.trim().is_empty() {
+        return Err(format!(
+            "password file {path:?} is empty; refusing to start with an empty password"
+        ));
+    }
     Ok(text.to_string())
 }
 
@@ -231,7 +236,13 @@ fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, 
     if let Some(p) = file {
         return read_password_file(p).map(Some);
     }
-    Ok(std::env::var(env).ok().filter(|s| !s.is_empty()))
+    match std::env::var(env) {
+        Ok(v) if v.trim().is_empty() => Err(format!(
+            "${env} is set but empty; refusing to start with an empty password"
+        )),
+        Ok(v) => Ok(Some(v)),
+        Err(_) => Ok(None),
+    }
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -284,6 +295,14 @@ async fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    if args.backend_auth != AuthMode::Trust && backend_password.is_none() {
+        eprintln!(
+            "esuyo-gateway: a backend password is required for --backend-auth {} \
+             (use --backend-password-file or $ESUYO_BACKEND_PASSWORD, or --backend-auth trust)",
+            args.backend_auth.as_str()
+        );
+        return ExitCode::from(2);
+    }
     let cluster_secret = match &args.cluster_secret_file {
         Some(path) => match read_secret_file(std::path::Path::new(path)) {
             Ok(s) => Some(s),
@@ -404,5 +423,40 @@ async fn main() -> ExitCode {
             handle.shutdown().await;
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_file_empty_rejected_and_env_empty_rejected() {
+        // Regression (Finding 3): an empty password file used to be
+        // accepted as a known empty credential.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for content in ["", "\n", "\r\n", "   \n"] {
+            let path = dir.path().join("pw");
+            std::fs::write(&path, content).expect("write");
+            assert!(
+                read_password_file(path.to_str().expect("utf8")).is_err(),
+                "content {content:?} must be rejected"
+            );
+        }
+        let path = dir.path().join("pw");
+        std::fs::write(&path, "s3cret\n").expect("write");
+        assert_eq!(
+            read_password_file(path.to_str().expect("utf8")).expect("ok"),
+            "s3cret"
+        );
+
+        let var = "ESUYO_GATEWAY_TEST_PW";
+        std::env::remove_var(var);
+        assert_eq!(resolve_password(&None, var).expect("unset"), None);
+        std::env::set_var(var, "");
+        assert!(resolve_password(&None, var).is_err());
+        std::env::set_var(var, "  ");
+        assert!(resolve_password(&None, var).is_err());
+        std::env::remove_var(var);
     }
 }

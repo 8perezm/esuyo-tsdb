@@ -177,6 +177,11 @@ impl crate::Engine {
         let (stmt, extras) = self.parse_one(sql)?;
         maybe_refresh(self, sql)?;
         let param_count = placeholder_count(&stmt);
+        if param_count > MAX_PLACEHOLDER_PARAMS {
+            return Err(Error::TypeError(format!(
+                "statement requires {param_count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
+            )));
+        }
         let hints: Vec<Option<u32>> = (0..param_count)
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
@@ -185,6 +190,11 @@ impl crate::Engine {
         // and `LIMIT $1` plan successfully.
         let mut first_err: Option<Error> = None;
         let mut plan: Option<LogicalPlan> = None;
+        // The first mode consumes the parsed statement; later modes
+        // re-parse `sql` for a fresh tree. Cloning the statement per
+        // mode recursed over the whole AST and overflowed the stack
+        // on deep expressions such as long AND chains (Finding 8).
+        let mut stmt = Some(stmt);
         for mode in 0..4u8 {
             let dummies: Vec<Value> = (0..param_count)
                 .map(|i| {
@@ -200,7 +210,10 @@ impl crate::Engine {
                     }
                 })
                 .collect();
-            let mut attempt = stmt.clone();
+            let mut attempt = match stmt.take() {
+                Some(s) => s,
+                None => self.parse_one(sql)?.0,
+            };
             if substitute_params(&mut attempt, &dummies, &hints).is_err() {
                 continue;
             }
@@ -297,6 +310,11 @@ impl crate::Engine {
         let (mut stmt, extras) = self.parse_one(sql)?;
         maybe_refresh(self, sql)?;
         let param_count = placeholder_count(&stmt);
+        if param_count > MAX_PLACEHOLDER_PARAMS {
+            return Err(Error::TypeError(format!(
+                "statement requires {param_count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
+            )));
+        }
         if params.len() != param_count {
             return Err(Error::TypeError(format!(
                 "bind supplies {} parameters, but prepared statement requires {param_count}",
@@ -329,6 +347,12 @@ fn dummy_value(oid: Option<u32>) -> Value {
 // Placeholder substitution / PG rewrites (hand walkers over the AST that
 // the planner supports; exotic nodes are left for the planner to reject).
 // ---------------------------------------------------------------------------
+
+/// PostgreSQL's hard limit on extended-query parameters (the
+/// protocol carries the count in a u16). Wire-supplied `$n` counts
+/// above this are rejected before any count-sized allocation
+/// (Finding 11).
+pub(crate) const MAX_PLACEHOLDER_PARAMS: usize = 65535;
 
 fn placeholder_index(text: &str) -> Option<usize> {
     let t = text.trim();
@@ -594,8 +618,9 @@ fn collect_aliases_tf(tf: &sast::TableFactor, map: &mut std::collections::HashMa
 }
 
 fn collect_aliases_expr(expr: &sast::Expr, map: &mut std::collections::HashMap<String, String>) {
-    let mut clone = expr.clone();
-    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+    // Read-only iterative walk; the previous clone + mutable walk
+    // recursed over deep chains (Finding 8).
+    let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
         match e {
             sast::Expr::Subquery(q) => collect_aliases_query(q, map),
             sast::Expr::Exists { subquery, .. } => collect_aliases_query(subquery, map),
@@ -851,16 +876,21 @@ fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
 }
 
 fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
-    match expr {
-        sast::Expr::BinaryOp {
-            left,
-            op: sast::BinaryOperator::And,
-            right,
-        } => {
-            corr_split_and(left, out);
-            corr_split_and(right, out);
+    // Iterative in-order flattening of the AND tree (Finding 8);
+    // leaves are emitted left-to-right exactly as the recursive form.
+    let mut stack: Vec<&sast::Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            sast::Expr::BinaryOp {
+                left,
+                op: sast::BinaryOperator::And,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            other => out.push(other.clone()),
         }
-        other => out.push(other.clone()),
     }
 }
 
@@ -878,8 +908,7 @@ fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
 fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
     let mut qualified: HashSet<String> = HashSet::new();
     let mut unqualified: Vec<String> = Vec::new();
-    let mut clone = expr.clone();
-    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+    let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
         match e {
             sast::Expr::CompoundIdentifier(parts) => {
                 if let Some(first) = parts.first() {
@@ -1085,8 +1114,7 @@ fn corr_find(
     alias: &str,
 ) -> Option<(String, CorrPlan)> {
     let mut found: Option<(String, CorrPlan)> = None;
-    let mut clone = expr.clone();
-    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+    let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
         if found.is_some() {
             return Ok(());
         }
@@ -1165,8 +1193,7 @@ fn corr_find_catalog_correlated(
     outer: &HashSet<String>,
 ) -> Option<(String, sast::Expr)> {
     let mut found: Option<(String, sast::Expr)> = None;
-    let mut clone = expr.clone();
-    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+    let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
         if found.is_some() {
             return Ok(());
         }
@@ -1966,14 +1993,101 @@ where
     }
 }
 
+/// Effective expression-depth limit (Finding 8): nesting depth of
+/// the expression tree, where the left spine of an AND/OR chain does
+/// not add depth (flat chains are planned/evaluated iteratively).
+pub(crate) const MAX_EXPR_DEPTH: usize = 256;
+/// Absolute nesting limit (counting every AND/OR link), bounding
+/// the recursive mut-walker / clone / drop recursions over the AST.
+pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
+
 fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&sast::Expr) -> Result<()>,
 {
-    for child in expr_children_read(expr) {
-        walk_expr_read(child, f)?;
+    // Iterative post-order (Finding 8): recursion here used to
+    // overflow the stack on long flat operator chains such as
+    // `x = 1 AND x = 1 AND ...`.
+    enum Frame<'a> {
+        Enter(&'a sast::Expr, usize, usize),
+        Exit(&'a sast::Expr),
     }
-    f(expr)
+    let mut stack = vec![Frame::Enter(expr, 1, 1)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit(e) => f(e)?,
+            Frame::Enter(e, raw, eff) => {
+                if raw > MAX_EXPR_RAW_DEPTH {
+                    return Err(Error::Parse(format!(
+                        "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
+                    )));
+                }
+                if eff > MAX_EXPR_DEPTH {
+                    return Err(Error::Parse(format!(
+                        "expression nesting exceeds the maximum depth of {MAX_EXPR_DEPTH}"
+                    )));
+                }
+                stack.push(Frame::Exit(e));
+                match e {
+                    sast::Expr::BinaryOp {
+                        op: sast::BinaryOperator::And | sast::BinaryOperator::Or,
+                        left,
+                        right,
+                    } => {
+                        stack.push(Frame::Enter(right, raw + 1, eff + 1));
+                        stack.push(Frame::Enter(left, raw + 1, eff));
+                    }
+                    _ => {
+                        for child in expr_children_read(e).iter().rev() {
+                            stack.push(Frame::Enter(child, raw + 1, eff + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject statements whose expressions exceed the depth limits
+/// above. Runs at parse time, before any recursive walker, planner,
+/// evaluator, or clone/drop recursion over the AST (Finding 8).
+pub(crate) fn validate_expr_depth(stmt: &sast::Statement) -> Result<()> {
+    walk_statement(stmt, &mut |_| Ok(()))
+}
+
+/// True when the statement mentions `esuyo_wait_for_seq` as a function
+/// or identifier (or inside a string literal), mirroring the old
+/// rendered-SQL substring check in `execute_parsed` without rendering
+/// the statement (Finding 8: `Display` recurses over deep trees).
+pub(crate) fn stmt_mentions_wait_for_seq(stmt: &sast::Statement) -> bool {
+    let mut found = false;
+    let _ = walk_statement(stmt, &mut |e: &sast::Expr| {
+        if !found {
+            found = match e {
+                sast::Expr::Function(f) => f.name.0.iter().any(|part| match part {
+                    sast::ObjectNamePart::Identifier(id) => {
+                        id.value.to_ascii_lowercase().contains("esuyo_wait_for_seq")
+                    }
+                    _ => false,
+                }),
+                sast::Expr::Identifier(id) => {
+                    id.value.to_ascii_lowercase().contains("esuyo_wait_for_seq")
+                }
+                sast::Expr::CompoundIdentifier(parts) => parts
+                    .iter()
+                    .any(|p| p.value.to_ascii_lowercase().contains("esuyo_wait_for_seq")),
+                sast::Expr::Value(v) => v
+                    .value
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("esuyo_wait_for_seq"),
+                _ => false,
+            };
+        }
+        Ok(())
+    });
+    found
 }
 
 fn expr_children_read(expr: &sast::Expr) -> Vec<&sast::Expr> {
@@ -2403,21 +2517,61 @@ fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {
-    collect_children_mut(expr, f)?;
-    f(expr)
+    // Iterative post-order traversal (Finding 8): the recursive form
+    // overflowed the stack on long flat operator chains such as
+    // `x = 1 AND x = 1 AND ...`, because every level carried a large
+    // debug frame for the full `Expr` match. Children are processed
+    // before their parent, exactly as the recursive form did.
+    //
+    // SAFETY: every pointer in the stack points at a distinct `Expr`
+    // node inside the tree rooted at `expr` (children are disjoint
+    // subtrees, obtained from unique `&mut` field accesses in
+    // `expr_child_ptrs_mut`). A node's pointer sits in an `Exit`
+    // frame while its subtree is processed but is not dereferenced
+    // until the subtree is done; by then no stack frame points into
+    // that subtree. The `Exit` pointer is popped before `f` runs and
+    // never used afterwards, so a callback that replaces the visited
+    // node (dropping its already-visited children) cannot invalidate
+    // any live stack pointer: remaining frames point at ancestors or
+    // disjoint sibling subtrees.
+    enum Frame {
+        Enter(*mut sast::Expr),
+        Exit(*mut sast::Expr),
+    }
+    let mut stack = vec![Frame::Enter(std::ptr::from_mut(expr))];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(ptr) => {
+                let children = expr_child_ptrs_mut(unsafe { &mut *ptr });
+                stack.push(Frame::Exit(ptr));
+                for child in children.into_iter().rev() {
+                    stack.push(Frame::Enter(child));
+                }
+            }
+            Frame::Exit(ptr) => {
+                f(unsafe { &mut *ptr })?;
+            }
+        }
+    }
+    Ok(())
 }
 
-fn collect_children_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
-where
-    F: FnMut(&mut sast::Expr) -> Result<()>,
-{
+/// Mutable child pointers of `expr`, in the same field order the old
+/// recursive `collect_children_mut` visited them. Only `unsafe` use
+/// is the caller's iterative stack (see `walk_expr_mut`).
+fn expr_child_ptrs_mut(expr: &mut sast::Expr) -> Vec<*mut sast::Expr> {
+    let mut out: Vec<*mut sast::Expr> = Vec::new();
     match expr {
         sast::Expr::BinaryOp { left, right, .. } => {
-            walk_expr_mut(left, f)?;
-            walk_expr_mut(right, f)?;
+            out.push(std::ptr::from_mut(&mut **left));
+            out.push(std::ptr::from_mut(&mut **right));
         }
-        sast::Expr::UnaryOp { expr: inner, .. } => walk_expr_mut(inner, f)?,
-        sast::Expr::Nested(inner) => walk_expr_mut(inner, f)?,
+        sast::Expr::UnaryOp { expr: inner, .. } => {
+            out.push(std::ptr::from_mut(&mut **inner));
+        }
+        sast::Expr::Nested(inner) => {
+            out.push(std::ptr::from_mut(&mut **inner));
+        }
         sast::Expr::IsNull(inner)
         | sast::Expr::IsNotNull(inner)
         | sast::Expr::IsTrue(inner)
@@ -2425,16 +2579,18 @@ where
         | sast::Expr::IsFalse(inner)
         | sast::Expr::IsNotFalse(inner)
         | sast::Expr::IsUnknown(inner)
-        | sast::Expr::IsNotUnknown(inner) => walk_expr_mut(inner, f)?,
+        | sast::Expr::IsNotUnknown(inner) => {
+            out.push(std::ptr::from_mut(&mut **inner));
+        }
         sast::Expr::In {
             expr: inner,
             target,
             ..
         } => {
-            walk_expr_mut(inner, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
             if let sast::InTarget::List(elems) = target {
                 for e in elems.iter_mut() {
-                    walk_expr_mut(e, f)?;
+                    out.push(std::ptr::from_mut(e));
                 }
             }
         }
@@ -2444,9 +2600,9 @@ where
             high,
             ..
         } => {
-            walk_expr_mut(inner, f)?;
-            walk_expr_mut(low, f)?;
-            walk_expr_mut(high, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
+            out.push(std::ptr::from_mut(&mut **low));
+            out.push(std::ptr::from_mut(&mut **high));
         }
         sast::Expr::Like {
             expr: inner,
@@ -2460,15 +2616,15 @@ where
             escape_char,
             ..
         } => {
-            walk_expr_mut(inner, f)?;
-            walk_expr_mut(pattern, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
+            out.push(std::ptr::from_mut(&mut **pattern));
             if let Some(e) = escape_char {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(&mut **e));
             }
         }
         sast::Expr::AnyOp { left, right, .. } | sast::Expr::AllOp { left, right, .. } => {
-            walk_expr_mut(left, f)?;
-            walk_expr_mut(right, f)?;
+            out.push(std::ptr::from_mut(&mut **left));
+            out.push(std::ptr::from_mut(&mut **right));
         }
         sast::Expr::Case {
             operand,
@@ -2477,14 +2633,14 @@ where
             ..
         } => {
             if let Some(o) = operand {
-                walk_expr_mut(o, f)?;
+                out.push(std::ptr::from_mut(&mut **o));
             }
             for c in conditions.iter_mut() {
-                walk_expr_mut(&mut c.condition, f)?;
-                walk_expr_mut(&mut c.result, f)?;
+                out.push(std::ptr::from_mut(&mut c.condition));
+                out.push(std::ptr::from_mut(&mut c.result));
             }
             if let Some(e) = else_result {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(&mut **e));
             }
         }
         sast::Expr::Cast { expr: inner, .. }
@@ -2492,29 +2648,29 @@ where
         | sast::Expr::Ceil { expr: inner, .. }
         | sast::Expr::Floor { expr: inner, .. }
         | sast::Expr::Collate { expr: inner, .. } => {
-            walk_expr_mut(inner, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
         }
         sast::Expr::AtTimeZone {
             timestamp: inner,
             time_zone,
         } => {
-            walk_expr_mut(inner, f)?;
-            walk_expr_mut(time_zone, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
+            out.push(std::ptr::from_mut(&mut **time_zone));
         }
         sast::Expr::Function(func) => {
             if let sast::FunctionArguments::List(list) = &mut func.args {
                 for a in list.args.iter_mut() {
                     if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
-                        walk_expr_mut(e, f)?;
+                        out.push(std::ptr::from_mut(e));
                     }
                 }
             }
             if let Some(sast::WindowType::WindowSpec(spec)) = &mut func.over {
                 for e in spec.partition_by.iter_mut() {
-                    walk_expr_mut(e, f)?;
+                    out.push(std::ptr::from_mut(e));
                 }
                 for ob in spec.order_by.iter_mut() {
-                    walk_expr_mut(&mut ob.expr, f)?;
+                    out.push(std::ptr::from_mut(&mut ob.expr));
                 }
             }
         }
@@ -2524,12 +2680,12 @@ where
             substring_for,
             ..
         } => {
-            walk_expr_mut(inner, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
             if let Some(e) = substring_from {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(&mut **e));
             }
             if let Some(e) = substring_for {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(&mut **e));
             }
         }
         sast::Expr::Trim {
@@ -2539,35 +2695,35 @@ where
             ..
         } => {
             if let Some(e) = trim_what {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(&mut **e));
             }
-            walk_expr_mut(inner, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
             if let Some(list) = trim_characters {
                 for e in list.iter_mut() {
-                    walk_expr_mut(e, f)?;
+                    out.push(std::ptr::from_mut(e));
                 }
             }
         }
         sast::Expr::Position { expr: inner, r#in } => {
-            walk_expr_mut(inner, f)?;
-            walk_expr_mut(r#in, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
+            out.push(std::ptr::from_mut(&mut **r#in));
         }
         sast::Expr::Array(arr) => {
             for e in arr.elem.iter_mut() {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(e));
             }
         }
         sast::Expr::Tuple(elems) => {
             for e in elems.iter_mut() {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(e));
             }
         }
         sast::Expr::IsDistinctFrom(a, b) | sast::Expr::IsNotDistinctFrom(a, b) => {
-            walk_expr_mut(a, f)?;
-            walk_expr_mut(b, f)?;
+            out.push(std::ptr::from_mut(&mut **a));
+            out.push(std::ptr::from_mut(&mut **b));
         }
         sast::Expr::CompoundFieldAccess { root, access_chain } => {
-            walk_expr_mut(root, f)?;
+            out.push(std::ptr::from_mut(&mut **root));
             for acc in access_chain.iter_mut() {
                 let inner: Option<&mut sast::Expr> = match acc {
                     sast::AccessExpr::Dot(e) => Some(e),
@@ -2577,8 +2733,6 @@ where
                         stride,
                         ..
                     }) => {
-                        // Walk bounds best-effort via the root-style helper
-                        // below by chaining through a temp list.
                         let mut first: Option<&mut sast::Expr> = None;
                         if let Some(lb) = lower_bound {
                             first = Some(lb);
@@ -2589,14 +2743,16 @@ where
                     }
                 };
                 if let Some(inner) = inner {
-                    walk_expr_mut(inner, f)?;
+                    out.push(std::ptr::from_mut(inner));
                 }
             }
         }
-        sast::Expr::Lambda(l) => walk_expr_mut(&mut l.body, f)?,
+        sast::Expr::Lambda(l) => {
+            out.push(std::ptr::from_mut(&mut l.body));
+        }
         sast::Expr::MemberOf(m) => {
-            walk_expr_mut(&mut m.value, f)?;
-            walk_expr_mut(&mut m.array, f)?;
+            out.push(std::ptr::from_mut(&mut m.value));
+            out.push(std::ptr::from_mut(&mut m.array));
         }
         sast::Expr::Overlay {
             expr: inner,
@@ -2604,16 +2760,16 @@ where
             overlay_from,
             overlay_for,
         } => {
-            walk_expr_mut(inner, f)?;
-            walk_expr_mut(overlay_what, f)?;
-            walk_expr_mut(overlay_from, f)?;
+            out.push(std::ptr::from_mut(&mut **inner));
+            out.push(std::ptr::from_mut(&mut **overlay_what));
+            out.push(std::ptr::from_mut(&mut **overlay_from));
             if let Some(e) = overlay_for {
-                walk_expr_mut(e, f)?;
+                out.push(std::ptr::from_mut(&mut **e));
             }
         }
         _ => {}
     }
-    Ok(())
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4565,6 +4721,113 @@ mod tests {
             .prepare("SELECT x FROM t LIMIT $1")
             .expect("limit prepare");
         assert_eq!(p2.param_count, 1);
+    }
+
+    #[test]
+    fn placeholder_count_capped_at_pg_limit() {
+        // Regression (Finding 11): $999999999 used to drive an
+        // 8 GiB hints allocation (then abort) in prepare_typed.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        for n in [65536usize, 70000, 999_999_999] {
+            let err = e
+                .prepare(&format!("SELECT x FROM t WHERE x = ${n}"))
+                .expect_err("over-limit prepare must error");
+            assert!(err.to_string().contains("65535"), "{err}");
+        }
+        e.prepare("SELECT x FROM t WHERE x = $3")
+            .expect("within limit");
+    }
+
+    #[test]
+    fn long_and_chain_does_not_overflow_stack() {
+        // Regression (Finding 8): a 500-predicate AND chain aborted
+        // with a stack overflow in the planner/evaluator recursion
+        // (debug build, 8 MiB stack); absurd chains must error.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+            .expect("insert");
+        let chain = |n: usize, sql_op: &str| {
+            let mut s = String::from("SELECT x FROM t WHERE ");
+            for i in 0..n {
+                if i > 0 {
+                    s.push_str(sql_op);
+                }
+                s.push_str("x = 1");
+            }
+            s
+        };
+        // Hundreds of ANDed/ORed predicates still work (iterative).
+        for op in [" AND ", " OR "] {
+            match e.execute(&chain(500, op)) {
+                Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1, "op {op}"),
+                other => panic!("500-chain op {op}: {other:?}"),
+            }
+        }
+        // The same chain as a boolean projection, in HAVING, and with
+        // a substituted parameter (substitute/execute_parsed paths).
+        let expr_chain = |n: usize| {
+            let mut s = String::from("(");
+            for i in 0..n {
+                if i > 0 {
+                    s.push_str(" AND ");
+                }
+                s.push_str("x = 1");
+            }
+            s.push(')');
+            s
+        };
+        match e.execute(&format!("SELECT {} FROM t", expr_chain(500))) {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.row_count(), 1);
+                assert_eq!(rs.rows()[0][0], Value::Bool(true));
+            }
+            other => panic!("bool projection chain: {other:?}"),
+        }
+        match e.execute(&format!(
+            "SELECT x FROM t GROUP BY x HAVING {}",
+            expr_chain(500)
+        )) {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+            other => panic!("HAVING chain: {other:?}"),
+        }
+        let mut param_sql = String::from("SELECT x FROM t WHERE x = $1");
+        for _ in 0..499 {
+            param_sql.push_str(" AND x = 1");
+        }
+        match e.execute_params(&param_sql, &[Value::Long(1)]) {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+            other => panic!("param chain: {other:?}"),
+        }
+        let prepared = e.prepare(&param_sql).expect("prepare long chain");
+        assert_eq!(prepared.param_count, 1);
+        // Absurd flat chains error instead of overflowing.
+        assert!(e.execute(&chain(20_000, " AND ")).is_err());
+        // Deep non-chain nesting (arithmetic left chain) errors.
+        let mut plus = String::from("SELECT x FROM t WHERE x = ");
+        for i in 0..2000 {
+            if i > 0 {
+                plus.push_str(" + ");
+            }
+            plus.push('0');
+        }
+        assert!(e.execute(&plus).is_err());
+        // Large IN lists still work (elements are siblings, not depth).
+        let mut inlist = String::from("SELECT x FROM t WHERE x IN (");
+        for i in 0..10_000 {
+            if i > 0 {
+                inlist.push(',');
+            }
+            inlist.push('1');
+        }
+        inlist.push(')');
+        match e.execute(&inlist) {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+            other => panic!("large IN list: {other:?}"),
+        }
     }
 
     #[test]

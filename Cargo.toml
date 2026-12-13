@@ -6,7 +6,7 @@ description = "Phase 1 storage engine for a Rust time-series database: mmap colu
 
 [features]
 default = ["server"]
-server = ["dep:pgwire", "dep:tokio", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json"]
+server = ["dep:pgwire", "dep:tokio", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json", "dep:getrandom"]
 # Test-only WAL fault-injection hooks (off by default; see docs/RAFT.md).
 fault-inject = []
 
@@ -26,6 +26,7 @@ hmac = { version = "0.13", optional = true }
 md-5 = { version = "0.11", optional = true }
 pbkdf2 = { version = "0.13", optional = true }
 digest = { version = "0.11", optional = true }
+getrandom = { version = "0.3", optional = true }
 openraft = { version = "0.9.26", optional = true, features = ["serde", "storage-v2", "generic-snapshot-data"] }
 serde = { version = "1", optional = true, features = ["derive"] }
 serde_json = { version = "1", optional = true }

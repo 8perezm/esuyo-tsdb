@@ -2365,17 +2365,22 @@ fn const_timestamp(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<i64> 
 
 /// Flatten top-level `AND` conjuncts.
 fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match expr {
-        Expr::Binary {
-            op: BinaryOp::And,
-            left,
-            right,
-            ..
-        } => {
-            collect_conjuncts(left, out);
-            collect_conjuncts(right, out);
+    // Iterative in-order flattening (Finding 8); conjuncts are
+    // emitted left-to-right exactly as the recursive form did.
+    let mut stack: Vec<&'a Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+                ..
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            other => out.push(other),
         }
-        other => out.push(other),
     }
 }
 
@@ -7864,6 +7869,55 @@ fn rewrite_expr_nodes(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
     if let Some(e) = f(expr) {
         return e;
     }
+    // Flat AND/OR chains rebuild iteratively along the left spine
+    // (Finding 8). `f` is still consulted top-down on every spine
+    // node; a replacement cuts the spine there exactly as the
+    // recursive form short-circuited the subtree.
+    if let Expr::Binary { op, .. } = expr {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let target_op = *op;
+            let is_and = matches!(target_op, BinaryOp::And);
+            let mut spine: Vec<(&Expr, SqlType)> = Vec::new();
+            let mut cur = expr;
+            let mut replacement: Option<Expr> = None;
+            loop {
+                match cur {
+                    Expr::Binary {
+                        op: spine_op,
+                        left,
+                        right,
+                        ty,
+                    } if (is_and && matches!(spine_op, BinaryOp::And))
+                        || (!is_and && matches!(spine_op, BinaryOp::Or)) =>
+                    {
+                        if !std::ptr::eq(cur, expr) {
+                            if let Some(e) = f(cur) {
+                                replacement = Some(e);
+                                break;
+                            }
+                        }
+                        spine.push((right.as_ref(), *ty));
+                        cur = left.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            let mut acc = match replacement {
+                Some(e) => e,
+                None => rewrite_expr_nodes(cur, f),
+            };
+            for (right, ty) in spine.into_iter().rev() {
+                let rewritten = rewrite_expr_nodes(right, f);
+                acc = Expr::Binary {
+                    op: target_op,
+                    left: Box::new(acc),
+                    right: Box::new(rewritten),
+                    ty,
+                };
+            }
+            return acc;
+        }
+    }
     let rec = |e: &Expr| rewrite_expr_nodes(e, f);
     match expr {
         Expr::Unary { op, expr, ty } => Expr::Unary {
@@ -11435,6 +11489,51 @@ fn rewrite_expr(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<Expr> {
+    // Flat AND/OR chains rewrite iteratively along the left spine
+    // (Finding 8): operands rewrite left-to-right (subqueries in an
+    // operand still execute in the same order), then the chain is
+    // rebuilt left-leaning with each spine node's own type.
+    if let Expr::Binary { op, .. } = expr {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let target_op = *op;
+            let is_and = matches!(target_op, BinaryOp::And);
+            let mut operands: Vec<&Expr> = Vec::new();
+            let mut tys: Vec<SqlType> = Vec::new();
+            let mut cur = expr;
+            while let Expr::Binary {
+                op: spine_op,
+                left,
+                right,
+                ty,
+            } = cur
+            {
+                let same = (is_and && matches!(spine_op, BinaryOp::And))
+                    || (!is_and && matches!(spine_op, BinaryOp::Or));
+                if !same {
+                    break;
+                }
+                tys.push(*ty);
+                operands.push(right.as_ref());
+                cur = left.as_ref();
+            }
+            operands.push(cur);
+            operands.reverse();
+            tys.reverse();
+            let mut iter = operands.into_iter();
+            let first = iter.next().expect("non-empty AND/OR spine");
+            let mut acc = rewrite_expr(engine, first, dict, now_ns, stats)?;
+            for (operand, ty) in iter.zip(tys) {
+                let rewritten = rewrite_expr(engine, operand, dict, now_ns, stats)?;
+                acc = Expr::Binary {
+                    op: target_op,
+                    left: Box::new(acc),
+                    right: Box::new(rewritten),
+                    ty,
+                };
+            }
+            return Ok(acc);
+        }
+    }
     Ok(match expr {
         Expr::Literal(_) | Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Window { .. } => {
             expr.clone()
@@ -12355,6 +12454,49 @@ fn materialize_query_relation(
 /// (`None` leaves the index unchanged; used only for indexes that
 /// cannot occur in the expression being remapped).
 fn remap_expr_columns(expr: &Expr, map: &[Option<usize>]) -> Expr {
+    // Flat AND/OR chains rebuild iteratively along the left spine
+    // (Finding 8), preserving each spine node's own type.
+    if let Expr::Binary { op, .. } = expr {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let target_op = *op;
+            let is_and = matches!(target_op, BinaryOp::And);
+            let mut operands: Vec<&Expr> = Vec::new();
+            let mut tys: Vec<SqlType> = Vec::new();
+            let mut cur = expr;
+            while let Expr::Binary {
+                op: spine_op,
+                left,
+                right,
+                ty,
+            } = cur
+            {
+                let same = (is_and && matches!(spine_op, BinaryOp::And))
+                    || (!is_and && matches!(spine_op, BinaryOp::Or));
+                if !same {
+                    break;
+                }
+                tys.push(*ty);
+                operands.push(right.as_ref());
+                cur = left.as_ref();
+            }
+            operands.push(cur);
+            operands.reverse();
+            tys.reverse();
+            let mut iter = operands.into_iter();
+            let first = iter.next().expect("non-empty AND/OR spine");
+            let mut acc = remap_expr_columns(first, map);
+            for (operand, ty) in iter.zip(tys) {
+                let rewritten = remap_expr_columns(operand, map);
+                acc = Expr::Binary {
+                    op: target_op,
+                    left: Box::new(acc),
+                    right: Box::new(rewritten),
+                    ty,
+                };
+            }
+            return acc;
+        }
+    }
     let remap = |e: &Expr| remap_expr_columns(e, map);
     match expr {
         Expr::Column { idx, name, ty } => Expr::Column {

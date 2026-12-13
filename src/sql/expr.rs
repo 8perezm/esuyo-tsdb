@@ -349,149 +349,209 @@ impl Expr {
     /// Collect every referenced schema-column index (aggregate arguments
     /// live in the plan registry, so callers also walk those).
     pub fn collect_columns(&self, out: &mut std::collections::BTreeSet<usize>) {
-        match self {
-            Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => {}
-            Expr::Column { idx, .. } => {
-                out.insert(*idx);
-            }
-            Expr::Unary { expr, .. } => expr.collect_columns(out),
-            Expr::Binary { left, right, .. } => {
-                left.collect_columns(out);
-                right.collect_columns(out);
-            }
-            Expr::IsNull { expr, .. } => expr.collect_columns(out),
-            Expr::InList { expr, list, .. } => {
-                expr.collect_columns(out);
-                for e in list {
-                    e.collect_columns(out);
+        // Iterative traversal (Finding 8): recursion here overflowed
+        // the stack on long AND/OR chains in a WHERE clause.
+        let mut stack: Vec<&Expr> = vec![self];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => {}
+                Expr::Column { idx, .. } => {
+                    out.insert(*idx);
                 }
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                expr.collect_columns(out);
-                low.collect_columns(out);
-                high.collect_columns(out);
-            }
-            Expr::Like { expr, pattern, .. } => {
-                expr.collect_columns(out);
-                pattern.collect_columns(out);
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_result,
-                ..
-            } => {
-                if let Some(op) = operand {
-                    op.collect_columns(out);
+                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Binary { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
                 }
-                for (cond, res) in whens {
-                    cond.collect_columns(out);
-                    res.collect_columns(out);
+                Expr::IsNull { expr, .. } => stack.push(expr),
+                Expr::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    for x in list {
+                        stack.push(x);
+                    }
                 }
-                if let Some(e) = else_result {
-                    e.collect_columns(out);
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
                 }
-            }
-            Expr::Cast { expr, .. } => expr.collect_columns(out),
-            Expr::Function { args, .. } => {
-                for a in args {
-                    a.collect_columns(out);
+                Expr::Like { expr, pattern, .. } => {
+                    stack.push(expr);
+                    stack.push(pattern);
                 }
+                Expr::Case {
+                    operand,
+                    whens,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        stack.push(op);
+                    }
+                    for (cond, res) in whens {
+                        stack.push(cond);
+                        stack.push(res);
+                    }
+                    if let Some(x) = else_result {
+                        stack.push(x);
+                    }
+                }
+                Expr::Cast { expr, .. } => stack.push(expr),
+                Expr::Function { args, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                Expr::Extract { expr, .. } => stack.push(expr),
+                Expr::IsDistinctFrom { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                // Inner subquery columns index the inner plan's own schema,
+                // not this query's; only the outer operand contributes.
+                Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+                Expr::InSubquery { expr, .. } => stack.push(expr),
             }
-            Expr::Extract { expr, .. } => expr.collect_columns(out),
-            Expr::IsDistinctFrom { left, right, .. } => {
-                left.collect_columns(out);
-                right.collect_columns(out);
-            }
-            // Inner subquery columns index the inner plan's own schema,
-            // not this query's; only the outer operand contributes.
-            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
-            Expr::InSubquery { expr, .. } => expr.collect_columns(out),
         }
     }
 
     /// Whether this subtree contains an aggregate reference.
     pub fn contains_aggregate(&self) -> bool {
-        match self {
-            Expr::Aggregate { .. } => true,
-            Expr::Literal(_) | Expr::Column { .. } | Expr::Window { .. } => false,
-            Expr::Unary { expr, .. } => expr.contains_aggregate(),
-            Expr::Binary { left, right, .. } => {
-                left.contains_aggregate() || right.contains_aggregate()
+        // Iterative search (Finding 8): same leaf rules as the old
+        // recursive form, without recursing over long AND/OR chains.
+        let mut stack: Vec<&Expr> = vec![self];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Aggregate { .. } => return true,
+                Expr::Literal(_) | Expr::Column { .. } | Expr::Window { .. } => {}
+                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Binary { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Expr::IsNull { expr, .. } => stack.push(expr),
+                Expr::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    for x in list {
+                        stack.push(x);
+                    }
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
+                }
+                Expr::Like { expr, pattern, .. } => {
+                    stack.push(expr);
+                    stack.push(pattern);
+                }
+                Expr::Case {
+                    operand,
+                    whens,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        stack.push(op);
+                    }
+                    for (cond, res) in whens {
+                        stack.push(cond);
+                        stack.push(res);
+                    }
+                    if let Some(x) = else_result {
+                        stack.push(x);
+                    }
+                }
+                Expr::Cast { expr, .. } => stack.push(expr),
+                Expr::Function { args, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                Expr::Extract { expr, .. } => stack.push(expr),
+                Expr::IsDistinctFrom { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                // Aggregates inside a subquery belong to the inner query.
+                Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+                Expr::InSubquery { expr, .. } => stack.push(expr),
             }
-            Expr::IsNull { expr, .. } => expr.contains_aggregate(),
-            Expr::InList { expr, list, .. } => {
-                expr.contains_aggregate() || list.iter().any(Expr::contains_aggregate)
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => expr.contains_aggregate() || low.contains_aggregate() || high.contains_aggregate(),
-            Expr::Like { expr, pattern, .. } => {
-                expr.contains_aggregate() || pattern.contains_aggregate()
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_result,
-                ..
-            } => {
-                operand.as_ref().is_some_and(|o| o.contains_aggregate())
-                    || whens
-                        .iter()
-                        .any(|(c, r)| c.contains_aggregate() || r.contains_aggregate())
-                    || else_result.as_ref().is_some_and(|e| e.contains_aggregate())
-            }
-            Expr::Cast { expr, .. } => expr.contains_aggregate(),
-            Expr::Function { args, .. } => args.iter().any(Expr::contains_aggregate),
-            Expr::Extract { expr, .. } => expr.contains_aggregate(),
-            Expr::IsDistinctFrom { left, right, .. } => {
-                left.contains_aggregate() || right.contains_aggregate()
-            }
-            // Aggregates inside a subquery belong to the inner query.
-            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => false,
-            Expr::InSubquery { expr, .. } => expr.contains_aggregate(),
         }
+        false
     }
 
     /// Whether this subtree contains a window-function reference
     /// (subquery interiors excluded).
     pub fn contains_window(&self) -> bool {
-        match self {
-            Expr::Window { .. } => true,
-            Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Column { .. } => false,
-            Expr::Unary { expr, .. } => expr.contains_window(),
-            Expr::Binary { left, right, .. } => left.contains_window() || right.contains_window(),
-            Expr::IsNull { expr, .. } => expr.contains_window(),
-            Expr::InList { expr, list, .. } => {
-                expr.contains_window() || list.iter().any(Expr::contains_window)
+        // Iterative search (Finding 8), mirroring `contains_aggregate`.
+        let mut stack: Vec<&Expr> = vec![self];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Window { .. } => return true,
+                Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Column { .. } => {}
+                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Binary { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Expr::IsNull { expr, .. } => stack.push(expr),
+                Expr::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    for x in list {
+                        stack.push(x);
+                    }
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
+                }
+                Expr::Like { expr, pattern, .. } => {
+                    stack.push(expr);
+                    stack.push(pattern);
+                }
+                Expr::Case {
+                    operand,
+                    whens,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        stack.push(op);
+                    }
+                    for (cond, res) in whens {
+                        stack.push(cond);
+                        stack.push(res);
+                    }
+                    if let Some(x) = else_result {
+                        stack.push(x);
+                    }
+                }
+                Expr::Cast { expr, .. } => stack.push(expr),
+                Expr::Function { args, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                Expr::Extract { expr, .. } => stack.push(expr),
+                Expr::IsDistinctFrom { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                // Window references inside a subquery belong to the
+                // inner query (subquery interiors excluded).
+                Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+                Expr::InSubquery { expr, .. } => stack.push(expr),
             }
-            Expr::Between {
-                expr, low, high, ..
-            } => expr.contains_window() || low.contains_window() || high.contains_window(),
-            Expr::Like { expr, pattern, .. } => expr.contains_window() || pattern.contains_window(),
-            Expr::Case {
-                operand,
-                whens,
-                else_result,
-                ..
-            } => {
-                operand.as_ref().is_some_and(|o| o.contains_window())
-                    || whens
-                        .iter()
-                        .any(|(c, r)| c.contains_window() || r.contains_window())
-                    || else_result.as_ref().is_some_and(|e| e.contains_window())
-            }
-            Expr::Cast { expr, .. } => expr.contains_window(),
-            Expr::Function { args, .. } => args.iter().any(Expr::contains_window),
-            Expr::Extract { expr, .. } => expr.contains_window(),
-            Expr::IsDistinctFrom { left, right, .. } => {
-                left.contains_window() || right.contains_window()
-            }
-            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => false,
-            Expr::InSubquery { expr, .. } => expr.contains_window(),
         }
+        false
     }
 }
 
@@ -3252,6 +3312,43 @@ fn typed_in_tri(
 /// (1 = true, 0 = false, -1 = NULL) over `chunk`, using typed kernels
 /// wherever possible. This is the `WHERE`-clause fast path; the
 /// executor keeps only the `true` rows.
+/// Evaluate a flat AND/OR chain iteratively along its left spine
+/// (Finding 8): operands evaluate in order, with the same error
+/// short-circuiting as the recursive form.
+fn eval_tri_bool_chain(expr: &Expr, chunk: &ChunkView<'_>, is_and: bool) -> Result<Vec<i8>> {
+    let mut operands: Vec<&Expr> = Vec::new();
+    let mut cur = expr;
+    while let Expr::Binary {
+        op, left, right, ..
+    } = cur
+    {
+        let same =
+            (is_and && matches!(op, BinaryOp::And)) || (!is_and && matches!(op, BinaryOp::Or));
+        if !same {
+            break;
+        }
+        operands.push(right.as_ref());
+        cur = left.as_ref();
+    }
+    operands.push(cur);
+    operands.reverse();
+    let mut iter = operands.into_iter();
+    let first = match iter.next() {
+        Some(f) => f,
+        None => return Ok(vec![-1; chunk.len]),
+    };
+    let mut acc = eval_tri(first, chunk)?;
+    for operand in iter {
+        let t = eval_tri(operand, chunk)?;
+        acc = if is_and {
+            tri_and(acc, t)
+        } else {
+            tri_or(acc, t)
+        };
+    }
+    Ok(acc)
+}
+
 pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
     match expr {
         Expr::Literal(v) => Ok(match v {
@@ -3268,25 +3365,11 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             Ok(tri_not(t))
         }
         Expr::Binary {
-            op: BinaryOp::And,
-            left,
-            right,
-            ..
-        } => {
-            let a = eval_tri(left, chunk)?;
-            let b = eval_tri(right, chunk)?;
-            Ok(tri_and(a, b))
-        }
+            op: BinaryOp::And, ..
+        } => eval_tri_bool_chain(expr, chunk, true),
         Expr::Binary {
-            op: BinaryOp::Or,
-            left,
-            right,
-            ..
-        } => {
-            let a = eval_tri(left, chunk)?;
-            let b = eval_tri(right, chunk)?;
-            Ok(tri_or(a, b))
-        }
+            op: BinaryOp::Or, ..
+        } => eval_tri_bool_chain(expr, chunk, false),
         Expr::Binary {
             op, left, right, ..
         } if matches!(
@@ -3456,6 +3539,45 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
 /// Evaluate `expr` over `chunk`, producing a typed vector. Hot paths stay
 /// on borrowed slices (comparisons, arithmetic over a column, grouping
 /// keys); general expressions materialize one vector per node.
+/// Evaluate a flat AND/OR chain iteratively along its left spine
+/// (Finding 8), folding `eval_binary` operand by operand.
+fn eval_bool_chain_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
+    let (target_op, ty) = match expr {
+        Expr::Binary { op, ty, .. } => (*op, *ty),
+        _ => return eval_expr(expr, chunk),
+    };
+    let is_and = matches!(target_op, BinaryOp::And);
+    let mut operands: Vec<&Expr> = Vec::new();
+    let mut cur = expr;
+    while let Expr::Binary {
+        op, left, right, ..
+    } = cur
+    {
+        let same =
+            (is_and && matches!(op, BinaryOp::And)) || (!is_and && matches!(op, BinaryOp::Or));
+        if !same {
+            break;
+        }
+        operands.push(right.as_ref());
+        cur = left.as_ref();
+    }
+    operands.push(cur);
+    operands.reverse();
+    let mut iter = operands.into_iter();
+    let first = match iter.next() {
+        Some(f) => f,
+        None => return Ok(Vector::Const(Value::Bool(is_and))),
+    };
+    let mut acc = eval_expr(first, chunk)?;
+    let mut acc_ty = first.ty();
+    for operand in iter {
+        let rv = eval_expr(operand, chunk)?;
+        acc = eval_binary(target_op, &acc, &rv, acc_ty, operand.ty(), ty, chunk)?;
+        acc_ty = ty;
+    }
+    Ok(acc)
+}
+
 pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
     match expr {
         Expr::Literal(v) => Ok(Vector::Const(v.clone())),
@@ -3477,6 +3599,10 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             }
             build_typed_vector(values, *ty)
         }
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        } => eval_bool_chain_expr(expr, chunk),
         Expr::Binary {
             op,
             left,
@@ -3883,6 +4009,69 @@ fn eval_in_list(
 /// Evaluate `expr` over a group (one row): group-key subexpressions come
 /// from `key_values`, aggregates from `agg_values` (indexed by id).
 /// Used for HAVING / projection / ORDER BY in aggregate queries.
+/// Evaluate a flat AND/OR chain iteratively (Finding 8) in the
+/// scalar group context, folding `apply_binary_scalar` in order. A
+/// left-spine subchain that is itself a group-by expression is
+/// evaluated as a single operand (matching the recursive form's
+/// group-position check).
+fn eval_group_bool_chain(
+    expr: &Expr,
+    group_exprs: &[Expr],
+    key_values: &[Value],
+    agg_values: &[Value],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Value> {
+    let (target_op, ty) = match expr {
+        Expr::Binary { op, ty, .. } => (*op, *ty),
+        _ => {
+            return eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns);
+        }
+    };
+    let is_and = matches!(target_op, BinaryOp::And);
+    let mut operands: Vec<&Expr> = Vec::new();
+    let mut cur = expr;
+    while let Expr::Binary {
+        op, left, right, ..
+    } = cur
+    {
+        if !std::ptr::eq(cur, expr) && group_exprs.iter().any(|g| g == cur) {
+            break;
+        }
+        let same =
+            (is_and && matches!(op, BinaryOp::And)) || (!is_and && matches!(op, BinaryOp::Or));
+        if !same {
+            break;
+        }
+        operands.push(right.as_ref());
+        cur = left.as_ref();
+    }
+    operands.push(cur);
+    operands.reverse();
+    let mut iter = operands.into_iter();
+    let first = match iter.next() {
+        Some(f) => f,
+        None => return Ok(Value::Bool(is_and)),
+    };
+    let mut acc = eval_group_expr(first, group_exprs, key_values, agg_values, dict, now_ns)?;
+    let mut acc_ty = first.ty();
+    for operand in iter {
+        let rv = eval_group_expr(operand, group_exprs, key_values, agg_values, dict, now_ns)?;
+        let out = apply_binary_scalar(
+            target_op,
+            value_scalar(&acc),
+            value_scalar(&rv),
+            acc_ty,
+            operand.ty(),
+            ty,
+            dict,
+        )?;
+        acc = cast_scalar(value_scalar(&out), ty, dict)?;
+        acc_ty = ty;
+    }
+    Ok(acc)
+}
+
 pub fn eval_group_expr(
     expr: &Expr,
     group_exprs: &[Expr],
@@ -3908,6 +4097,10 @@ pub fn eval_group_expr(
             let out = apply_unary_scalar(*op, value_scalar(&v))?;
             cast_scalar(value_scalar(&out), *ty, dict)
         }
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        } => eval_group_bool_chain(expr, group_exprs, key_values, agg_values, dict, now_ns),
         Expr::Binary {
             op,
             left,

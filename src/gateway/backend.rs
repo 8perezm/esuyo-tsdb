@@ -230,7 +230,7 @@ impl BackendConn {
                             if !found {
                                 return Err(protocol("backend offers no SCRAM-SHA-256 mechanism"));
                             }
-                            let (first, state) = scram_client_first(&config.backend_user, 0);
+                            let (first, state) = scram_client_first(&config.backend_user, 0)?;
                             scram_state = Some(state);
                             let mut p = cstr_bytes("SCRAM-SHA-256");
                             p.extend_from_slice(&(first.len() as i32).to_be_bytes());

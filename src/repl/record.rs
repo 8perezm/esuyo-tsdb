@@ -442,9 +442,35 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             if ncols == 0 || ncols > 4096 {
                 return Err(corrupt(format!("Append column count {ncols} out of range")));
             }
+            // Finding 7: every column carries at least one byte per
+            // row, so rows*ncols must fit the remaining payload
+            // before any rows-sized allocation below.
+            if rows
+                .checked_mul(ncols)
+                .is_none_or(|need| need > r.remaining())
+            {
+                return Err(corrupt(format!(
+                    "Append {rows} rows x {ncols} columns exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
             let mut columns = Vec::with_capacity(ncols);
             for _ in 0..ncols {
                 let tag = r.u8()?;
+                // Per-tag minimum bytes/row must also fit what's left.
+                let min_per_row = match tag {
+                    TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP => 8,
+                    _ => 1,
+                };
+                if rows
+                    .checked_mul(min_per_row)
+                    .is_none_or(|need| need > r.remaining())
+                {
+                    return Err(corrupt(format!(
+                        "Append column data for {rows} rows exceeds remaining payload {} bytes",
+                        r.remaining()
+                    )));
+                }
                 let col = match tag {
                     TAG_BOOL => {
                         let mut v = Vec::with_capacity(rows);
@@ -479,7 +505,12 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                         ColumnData::Timestamp(v)
                     }
                     TAG_SYMBOL_STR => {
-                        let mut v = Vec::with_capacity(rows);
+                        // Vec<Option<String>> is 24 B/row against a
+                        // 1 B/row wire minimum; reserve fallibly so
+                        // an extreme record errors instead of aborting.
+                        let mut v = Vec::new();
+                        v.try_reserve(rows)
+                            .map_err(|_| corrupt("Append symbol column allocation too large"))?;
                         for _ in 0..rows {
                             let present = r.u8()?;
                             if present == 0 {
@@ -528,6 +559,13 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             if count == 0 || count > 100_000 {
                 return Err(corrupt(format!("Batch entry count {count} out of range")));
             }
+            // Each entry needs at least 5 bytes (kind u8 + len u32).
+            if count.checked_mul(5).is_none_or(|need| need > r.remaining()) {
+                return Err(corrupt(format!(
+                    "Batch entry count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let sub_kind = r.u8()?;
@@ -574,4 +612,53 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_decode_rejects_rows_beyond_payload() {
+        // Regression (Finding 7): rows=u32::MAX in a tiny payload
+        // used to attempt a 34 GiB Vec allocation and abort.
+        let mut p = Vec::new();
+        w_str(&mut p, "t");
+        w_str(&mut p, "2026.12.11");
+        w_u64(&mut p, 0);
+        w_u32(&mut p, u32::MAX);
+        w_u32(&mut p, 1);
+        p.push(TAG_LONG);
+        assert!(decode_payload(KIND_APPEND, &p).is_err());
+    }
+
+    #[test]
+    fn append_decode_rejects_rows_beyond_per_tag_payload() {
+        // 100 rows fit the 1 B/row global check for one column but
+        // not the 8 B/row a LONG column needs.
+        let mut p = Vec::new();
+        w_str(&mut p, "t");
+        w_str(&mut p, "2026.12.11");
+        w_u64(&mut p, 0);
+        w_u32(&mut p, 100);
+        w_u32(&mut p, 1);
+        p.push(TAG_LONG);
+        p.extend_from_slice(&[0u8; 50]);
+        assert!(decode_payload(KIND_APPEND, &p).is_err());
+    }
+
+    #[test]
+    fn append_roundtrip_still_decodes() {
+        let kind = RecordKind::Append {
+            table: "t".to_string(),
+            date: Date::parse("2026.12.11").expect("date"),
+            start_row: 0,
+            columns: vec![ColumnData::Long(vec![1, 2, 3])],
+        };
+        let payload = encode_payload(&kind).expect("encode");
+        match decode_payload(KIND_APPEND, &payload).expect("decode") {
+            RecordKind::Append { columns, .. } => assert_eq!(columns.len(), 1),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

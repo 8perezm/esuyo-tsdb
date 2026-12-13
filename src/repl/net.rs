@@ -104,6 +104,9 @@ impl<'a> Reader<'a> {
     pub(crate) fn rest(&self) -> &'a [u8] {
         &self.buf[self.pos..]
     }
+    pub(crate) fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
 }
 
 pub(crate) async fn write_frame<W>(w: &mut W, ty: u8, payload: &[u8]) -> Result<()>
@@ -146,6 +149,29 @@ where
     Ok(Some((ty, body[1..].to_vec())))
 }
 
+fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
+    let mut r = Reader::new(body);
+    let seq = r.u64()?;
+    let term = r.u64()?;
+    let count = r.u32()? as usize;
+    // Finding 7: each entry is at least 16 bytes on the wire
+    // (crc u32 + len u64 + path-length u32); reject counts that
+    // cannot fit the frame before allocating by the count.
+    if count > r.remaining() / 16 {
+        return Err(Error::Repl(format!(
+            "snapshot manifest entry count {count} exceeds frame payload"
+        )));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let crc = r.u32()?;
+        let len = r.u64()?;
+        let path = r.string()?;
+        entries.push(super::snapshot::SnapshotEntry { path, len, crc });
+    }
+    Ok(SnapshotManifest { seq, term, entries })
+}
+
 pub(crate) fn hmac_proof(secret: &[u8], nonce: &[u8], node_id: &str, term: u64) -> Vec<u8> {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -160,26 +186,9 @@ pub(crate) fn hmac_proof(secret: &[u8], nonce: &[u8], node_id: &str, term: u64) 
     mac.finalize().into_bytes().to_vec()
 }
 
-pub(crate) fn random_nonce() -> Vec<u8> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let c = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut state = nanos
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ c.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let mut out = Vec::with_capacity(32);
-    while out.len() < 32 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        out.extend_from_slice(&state.to_le_bytes());
-    }
-    out.truncate(32);
-    out
+pub(crate) fn random_nonce() -> Result<Vec<u8>> {
+    // OS RNG; fail closed (handshake nonces must be unpredictable).
+    crate::rng::fill_vec(32).map_err(|e| Error::Repl(format!("OS RNG unavailable: {e}")))
 }
 
 pub fn read_secret_file(path: &std::path::Path) -> Result<Vec<u8>> {
@@ -312,7 +321,7 @@ async fn do_handshake_server(
     secret: &Option<Vec<u8>>,
     peer_is_loopback: bool,
 ) -> Result<HelloInfo> {
-    let nonce = random_nonce();
+    let nonce = random_nonce()?;
     let term = state.term();
     let mut payload = Vec::new();
     payload.extend_from_slice(&nonce);
@@ -344,7 +353,7 @@ async fn do_handshake_server(
     match secret {
         Some(sec) => {
             let expected = hmac_proof(sec, &nonce, &node_id, hello_term);
-            if expected != proof {
+            if !crate::rng::constant_time_eq(&expected, &proof) {
                 let mut err = Vec::new();
                 w_str(&mut err, "authentication failed");
                 let _ = write_frame(write, MSG_ERROR, &err).await;
@@ -592,7 +601,7 @@ async fn send_snapshot(
     let snap_dir = root.join(".snapshots").join(format!(
         "snap-{}-{}",
         std::process::id(),
-        random_nonce_suffix()
+        random_nonce_suffix()?
     ));
     let eng = Arc::clone(engine);
     let st = Arc::clone(state);
@@ -651,13 +660,11 @@ async fn send_snapshot(
     Ok(true)
 }
 
-fn random_nonce_suffix() -> u64 {
-    let n = random_nonce();
-    if n.len() >= 8 {
-        u64::from_le_bytes([n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]])
-    } else {
-        0
-    }
+fn random_nonce_suffix() -> Result<u64> {
+    let n = random_nonce()?;
+    Ok(u64::from_le_bytes([
+        n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7],
+    ]))
 }
 
 fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg: &str) -> String {
@@ -1012,19 +1019,8 @@ async fn follower_session(
                 .await;
             }
             MSG_SNAPSHOT_MANIFEST => {
-                let mut r = Reader::new(&body);
-                let seq = r.u64()?;
-                let term = r.u64()?;
-                let count = r.u32()? as usize;
-                let mut entries = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let crc = r.u32()?;
-                    let len = r.u64()?;
-                    let path = r.string()?;
-                    entries.push(super::snapshot::SnapshotEntry { path, len, crc });
-                }
-                let manifest = SnapshotManifest { seq, term, entries };
-                let preserve = is_diverged_local(state, seq, term);
+                let manifest = parse_snapshot_manifest(&body)?;
+                let preserve = is_diverged_local(state, manifest.seq, manifest.term);
                 receiver = Some(SnapshotReceiver::new(
                     Arc::clone(engine),
                     Arc::clone(state),
@@ -1108,4 +1104,49 @@ pub async fn admin_command(
         Error::Repl(m) => Error::Repl(m),
         other => other,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_manifest_rejects_count_beyond_frame() {
+        // Regression (Finding 7): count=u32::MAX in a tiny frame used
+        // to attempt a count-sized Vec allocation and abort.
+        let mut body = Vec::new();
+        w_u64(&mut body, 7);
+        w_u64(&mut body, 3);
+        w_u32(&mut body, u32::MAX);
+        assert!(parse_snapshot_manifest(&body).is_err());
+        // A valid manifest still parses.
+        let mut body = Vec::new();
+        w_u64(&mut body, 7);
+        w_u64(&mut body, 3);
+        w_u32(&mut body, 1);
+        w_u32(&mut body, 0xAB);
+        w_u64(&mut body, 5);
+        w_str(&mut body, "a/b");
+        let m = parse_snapshot_manifest(&body).expect("valid manifest");
+        assert_eq!(m.seq, 7);
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.entries[0].path, "a/b");
+    }
+
+    #[test]
+    fn random_nonce_is_os_random_not_xorshift() {
+        // Regression (Finding 2): successive 8-byte blocks of the
+        // pre-fix generator were xorshift64 steps of one state.
+        let a = random_nonce().expect("os rng");
+        let b = random_nonce().expect("os rng");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        for w in a.chunks(8).collect::<Vec<_>>().windows(2) {
+            let mut s = u64::from_le_bytes(w[0].try_into().unwrap());
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            assert_ne!(s.to_le_bytes().as_slice(), w[1]);
+        }
+    }
 }
