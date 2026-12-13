@@ -174,8 +174,8 @@ public final class JdbcCheck {
                 check("copy rows visible", rs.getLong(1) == 5L, "got " + rs.getLong(1));
             }
 
-            // COPY error recovery: bad row raises; chunk-prefix
-            // semantics commit only the row before it. Connection
+            // COPY error recovery: bad row raises and, as in PostgreSQL,
+            // nothing from that COPY is kept. Connection
             // stays usable.
             boolean copyRaised = false;
             try {
@@ -191,7 +191,7 @@ public final class JdbcCheck {
                  ResultSet rs = st.executeQuery(
                          "SELECT count(*) FROM trades WHERE sym = 'BAD'")) {
                 rs.next();
-                check("copy bad row chunk-prefix only", rs.getLong(1) == 1L,
+                check("copy bad row loads nothing", rs.getLong(1) == 0L,
                         "got " + rs.getLong(1));
             }
 

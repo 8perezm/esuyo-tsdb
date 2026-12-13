@@ -77,11 +77,10 @@ answered `N` (no TLS — see deviations).
 - `COPY t [(cols)] FROM STDIN|TO STDOUT` (Phase 7b): text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
   ESCAPE, HEADER …, ENCODING …)` and old-style `WITH CSV HEADER`
-  syntaxes. Rows are appended in chunks of `--copy-chunk-rows` (default
-  100,000). **Chunk-prefix commit semantics** (deviation from
-  PostgreSQL's atomic COPY): chunks committed before a failing
-  chunk stay committed, and within the failing chunk only rows
-  before the bad row commit; the error is reported at CopyDone.
+  syntaxes. Rows stream in chunks of `--copy-chunk-rows` (default
+  100,000). **`COPY FROM` is all-or-nothing**, as in PostgreSQL: chunks
+  stay invisible until the whole load commits, a failing row or a
+  cancel leaves none of it, and the error is reported at CopyDone.
   `ENCODING` accepts only `UTF8`/`SQLASCII` (anything else is
   `0A000`); `HEADER MATCH` is supported for `COPY FROM` only
   (`0A000` for `TO`), and `HEADER` with binary format is a syntax
@@ -253,7 +252,7 @@ ESUYO_PASSWORD=esuyo-test-pw python scripts/check_psycopg.py \
 # -> all checks PASS, ending "ALL PSYCOPG CHECKS PASSED"
 # covers: typed %s params, cur.description OIDs (varchar 1043, float8 701),
 # fetchmany, executemany, COPY IN (text + CSV/HEADER), COPY OUT, COPY
-# bad-row recovery (chunk-prefix semantics), SAMPLE BY / LATEST ON /
+# bad-row recovery (nothing from a failed COPY is kept), SAMPLE BY / LATEST ON /
 # ASOF JOIN, Grafana epoch query [(1796983200.0, 191.75), ...], SET/SHOW,
 # pg_class, information_schema, 42P01 recovery, tx commit/rollback
 # deviation, DECLARE rejected 0A000, sql.Identifier quoting.
@@ -349,10 +348,7 @@ the fixture set.
 ## Deviations / limitations
 
 - **No TLS**: `SSLRequest`/`GSSENCRequest` are refused (`N`).
-- **COPY commit semantics are chunk-prefix, not atomic** (Phase 7b):
-  a failing COPY leaves earlier `--copy-chunk-rows` chunks — and,
-  within the failing chunk, the rows before the bad row — committed.
-  A zero-row `COPY … TO STDOUT` with header/binary framing can
+- A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
 - **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`.
@@ -391,8 +387,8 @@ the fixture set.
   past its log/propose point) finish before `57014` is sent; a
   write already logged/proposed is past the point of cancellation
   and always applies in full — a cancelled write that never reached
-  that point applies nothing (COPY IN keeps its chunk-commit
-  semantics: earlier chunks stay committed). As a last resort, if
+  that point applies nothing (this includes COPY IN, which is
+  all-or-nothing). As a last resort, if
   the engine thread has not stopped 30s after cancellation, the
   `57014` is sent and the thread detached.
 - **Message-size cap is handler-level**: pgwire's codec allows ~1 GiB

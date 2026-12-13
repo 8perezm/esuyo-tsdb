@@ -130,8 +130,8 @@ def main():
     )
     check("copy out text", text.count("NVDA") == 5, f"rows={len(seen)}")
 
-    # --- COPY error recovery (chunk-prefix semantics: the row before
-    # the bad row commits, the bad row and everything after it do not)
+    # --- COPY error recovery (all-or-nothing, as PostgreSQL: a bad row
+    # leaves no row of that COPY behind)
     try:
         with cur.copy("COPY trades FROM STDIN") as copy:
             copy.write("2026-12-11 12:07:00\tBAD\t1.0\t1\n")
@@ -141,7 +141,7 @@ def main():
     except psycopg.Error:
         check("copy bad row raises", True)
     cur.execute("SELECT count(*) FROM trades WHERE sym = 'BAD'")
-    check("copy bad row chunk-prefix only", cur.fetchone()[0] == 1)
+    check("copy bad row loads nothing", cur.fetchone()[0] == 0)
     cur.execute("SELECT count(*) FROM trades WHERE sym = 'NVDA'")
     check("connection usable after copy error", cur.fetchone()[0] == 5)
 

@@ -125,11 +125,11 @@ the engine; over the wire they are truncated to microseconds.
   sends a `WARNING` notice when the transaction wrote. A failed
   transaction rejects further statements with `25P02` until
   `ROLLBACK`.
-- **COPY is chunk-prefix, not atomic.** `COPY ... FROM STDIN` (text,
-  CSV and binary) appends in chunks of `--copy-chunk-rows` rows
-  (default 100000). If a chunk fails, earlier chunks and the rows
-  before the bad row in the failing chunk stay committed; the error
-  is reported at `CopyDone`. See [`docs/INGEST.md`](docs/INGEST.md)
+- **COPY is all-or-nothing, as in PostgreSQL.** `COPY ... FROM STDIN`
+  (text, CSV and binary) streams in chunks of `--copy-chunk-rows` rows
+  (default 100000) that stay invisible until the whole load commits.
+  If a row fails, no row of that `COPY` is kept; the error is reported
+  at `CopyDone`. See [`docs/INGEST.md`](docs/INGEST.md)
   for supported options and limits (including `ENCODING` accepting
   only UTF8/SQLASCII and `HEADER MATCH` for `COPY FROM` only).
 - **Statement timeout and cancel are cooperative.** `--statement-timeout-ms`

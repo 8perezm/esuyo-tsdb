@@ -269,12 +269,12 @@ binary reads the `PGCOPY` header/flags, i16 field counts, i32 lengths
 (−1 = NULL), `0xFFFF` trailer). Rows append in chunks of
 `--copy-chunk-rows` (default 100,000, `PgConfig::copy_chunk_rows`).
 
-Commit semantics are **chunk-prefix**, documented deviation from
-PostgreSQL's atomic COPY: chunks committed before a failing chunk
-stay committed, and within the failing chunk only rows parsed
-*before* the bad row commit; rows after it in that chunk are
-discarded. Parse errors during data are stashed and reported at
-CopyDone (never mid-stream, so the client stream cannot desync).
+`COPY FROM` is **all-or-nothing**, as in PostgreSQL: chunks are staged
+invisibly and become visible together when the load commits. A bad row,
+a cancel or a disconnect leaves none of the load behind. Parse errors
+during data are stashed and reported at CopyDone (never mid-stream, so
+the client stream cannot desync). Design:
+`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`.
 
 Phase 7d fix (Bug #15): any CopyData arriving **after** the EOF
 marker — the binary `0xFFFF` trailer row or the text `\.` line —
@@ -283,8 +283,7 @@ header mid-stream, is a protocol error (SQLSTATE `22P04`,
 "received copy data after EOF marker") instead of being silently
 discarded. This was silent data loss: a client that kept sending
 after the trailer (or double-sent a payload) had rows dropped with
-a successful COPY tag. Rows parsed before the marker still commit
-under chunk-prefix semantics; a missing trailer at CopyDone
+a successful COPY tag. The whole load is rejected; a missing trailer at CopyDone
 remains accepted. Covered by parser unit tests plus
 `tests/ingest_copy.rs::copy_binary_data_after_trailer_errors_over_raw_socket`.
 
@@ -401,7 +400,6 @@ gateway checks below.
 
 ## Known deviations / residual risks
 
-- COPY atomicity is chunk-prefix, not PostgreSQL-atomic (see above).
 - Zero-row COPY TO can report a tag count off by one (pgwire counts
   CopyData messages we must send for framing).
 - Deferred coalescing: engine errors on non-deferred fallthrough

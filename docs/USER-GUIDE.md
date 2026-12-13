@@ -222,13 +222,13 @@ options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 `ENCODING` — `UTF8`/`SQLASCII` only — and `HEADER match`, which is for
 `COPY FROM` only) and the old-style `WITH CSV HEADER` spelling.
 
-Two behaviours differ from PostgreSQL and matter when a load fails:
+A load is all-or-nothing, as in PostgreSQL: rows stream in chunks of
+`--copy-chunk-rows` (default 100000) and stay invisible until the whole
+`COPY` commits. If a row fails, nothing from that `COPY` is kept, and
+the error is reported at the end of it.
 
-- **COPY is chunk-prefix, not atomic.** Rows are appended in chunks of
-  `--copy-chunk-rows` (default 100000). If a row fails, earlier chunks —
-  and, within the failing chunk, the rows before the bad row — stay
-  committed; the error is reported at the end of the COPY. Rows after
-  the bad row in that chunk are discarded.
+One behaviour differs from PostgreSQL:
+
 - A zero-row `COPY ... TO STDOUT` with header/binary framing can
   report a row count off by one in its tag.
 
@@ -725,8 +725,7 @@ each verified against the code/tests on this branch:
   [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md)). Today
   every integer spelling is stored as 8-byte `LONG` and every float
   spelling as 8-byte `DOUBLE`; `NUMERIC`/`DECIMAL`/`SERIAL` as column
-  types are unsupported errors. Atomic `COPY` (all-or-nothing) is
-  designed but not in effect — COPY is chunk-prefix, above.
+  types are unsupported errors.
 - **Ties have no fixed order.** Where rows tie (for example equal
   timestamps), results that follow storage order, such as `first()`,
   `last()` or `lag()`, can change after a partition is sealed, and can
@@ -762,8 +761,7 @@ each verified against the code/tests on this branch:
   nanoseconds in the engine but truncated to microseconds on the wire;
   `::timestamptz` is treated as UTC and interval arithmetic such as
   `ts + interval '1 day'` is not supported.
-- **COPY deviations:** chunk-prefix commit (above), `ENCODING` accepts
-  only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
+- **COPY deviations:** `ENCODING` accepts only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
   `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported, and a
   possible off-by-one tag count on zero-row `COPY TO` with framing.
 - **Statement timeout / cancel are cooperative** (SQLSTATE `57014`):
