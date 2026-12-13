@@ -100,6 +100,11 @@ pub struct Engine {
     /// `repl::raft::start_raft_node`.
     #[cfg(feature = "server")]
     raft_runtime: RwLock<Option<std::sync::Arc<crate::repl::raft::RaftRuntime>>>,
+    /// Statement/connection counters for the operability endpoint
+    /// (see `crate::ops`); recorded by `execute_with_stats` and
+    /// `execute_params_typed`, plus connection guards in the pg
+    /// frontend accept loop.
+    metrics: Arc<crate::ops::MetricsRegistry>,
 }
 
 impl Engine {
@@ -120,6 +125,7 @@ impl Engine {
             repl_init: std::sync::Once::new(),
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
+            metrics: Arc::new(crate::ops::MetricsRegistry::new()),
         }
     }
 
@@ -142,6 +148,7 @@ impl Engine {
             repl_init: std::sync::Once::new(),
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
+            metrics: Arc::new(crate::ops::MetricsRegistry::new()),
         };
         engine.discover_disk_tables()?;
         if engine.replication().is_some() {
@@ -176,6 +183,12 @@ impl Engine {
     /// Replication state, if this engine is a replicated node.
     pub fn replication(&self) -> Option<std::sync::Arc<crate::repl::ReplState>> {
         self.options.replication.clone()
+    }
+
+    /// Metrics registry recording statements executed through this
+    /// engine (see `crate::ops`).
+    pub fn metrics_registry(&self) -> Arc<crate::ops::MetricsRegistry> {
+        Arc::clone(&self.metrics)
     }
 
     pub(crate) fn repl_write_lock(&self) -> &std::sync::Mutex<()> {
@@ -318,8 +331,33 @@ impl Engine {
 
     /// Like [`Engine::execute`], also returning per-query execution
     /// statistics (partitions scanned after pruning, rows scanned,
-    /// columns opened).
+    /// columns opened). Every call is recorded in the metrics
+    /// registry by statement kind (first keyword), result and
+    /// latency; `INSERT` rows count as rows ingested.
     pub fn execute_with_stats(&self, sql: &str) -> Result<(QueryResult, ExecStats)> {
+        let started = std::time::Instant::now();
+        let kind = crate::ops::StatementKind::from_sql(sql);
+        match self.execute_with_stats_inner(sql) {
+            Ok(v) => {
+                let rows = match &v.0 {
+                    QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
+                        *rows_affected
+                    }
+                    _ => 0,
+                };
+                self.metrics
+                    .record_statement(kind, false, started.elapsed(), rows);
+                Ok(v)
+            }
+            Err(e) => {
+                self.metrics
+                    .record_statement(kind, true, started.elapsed(), 0);
+                Err(e)
+            }
+        }
+    }
+
+    fn execute_with_stats_inner(&self, sql: &str) -> Result<(QueryResult, ExecStats)> {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }

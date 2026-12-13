@@ -1,0 +1,2335 @@
+//! Operability surface (see `docs/OPERATIONS.md`):
+//!
+//! * [`MetricsRegistry`] — lock-free counters (connections, statements
+//!   by kind/result, a latency histogram, rows ingested) recorded by
+//!   the SQL engine, the `pg` frontend and the gateway. No SQL text
+//!   or secrets are ever recorded: statement *kinds* come from a
+//!   fixed allow-list derived from the first keyword.
+//! * A hand-written HTTP/1.1 responder ([`start_metrics_server`])
+//!   serving `/health`, `/ready` and `/metrics` (Prometheus text
+//!   format) on an opt-in, loopback-only-by-default listen socket.
+//!   Requests are size- and time-bounded; the responder has no
+//!   dependencies beyond tokio.
+//! * Offline backup/restore of a *stopped* data directory
+//!   ([`backup_data_dir`] / [`restore_backup`] /
+//!   [`verify_backup`]): a plain tree copy under a
+//!   `<dest>/data/` + manifest layout, where the manifest lists
+//!   every file with its size and CRC32C. Restore verifies the
+//!   whole backup before touching the target and refuses to
+//!   overwrite a non-empty target.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::repl::Role;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Errors from the operability surface (metrics listener validation,
+/// HTTP serving setup, backup/restore).
+#[derive(Debug, thiserror::Error)]
+pub enum OpsError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid argument: {0}")]
+    Invalid(String),
+    #[error("backup verification failed: {0}")]
+    Corrupt(String),
+}
+
+pub type OpsResult<T> = std::result::Result<T, OpsError>;
+
+fn invalid(msg: impl Into<String>) -> OpsError {
+    OpsError::Invalid(msg.into())
+}
+
+fn corrupt(msg: impl Into<String>) -> OpsError {
+    OpsError::Corrupt(msg.into())
+}
+
+// ---------------------------------------------------------------------------
+// Statement kinds
+// ---------------------------------------------------------------------------
+
+/// Coarse statement classification for metrics. Only the first
+/// keyword of the statement is examined, and only against this fixed
+/// allow-list — SQL text is never retained or emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementKind {
+    Select,
+    Insert,
+    Create,
+    Drop,
+    Update,
+    Delete,
+    Copy,
+    Show,
+    Set,
+    Reset,
+    Begin,
+    Commit,
+    Rollback,
+    Explain,
+    With,
+    Alter,
+    Truncate,
+    Other,
+    Empty,
+}
+
+pub const STATEMENT_KIND_COUNT: usize = 19;
+
+impl StatementKind {
+    pub const ALL: [StatementKind; STATEMENT_KIND_COUNT] = [
+        StatementKind::Select,
+        StatementKind::Insert,
+        StatementKind::Create,
+        StatementKind::Drop,
+        StatementKind::Update,
+        StatementKind::Delete,
+        StatementKind::Copy,
+        StatementKind::Show,
+        StatementKind::Set,
+        StatementKind::Reset,
+        StatementKind::Begin,
+        StatementKind::Commit,
+        StatementKind::Rollback,
+        StatementKind::Explain,
+        StatementKind::With,
+        StatementKind::Alter,
+        StatementKind::Truncate,
+        StatementKind::Other,
+        StatementKind::Empty,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatementKind::Select => "select",
+            StatementKind::Insert => "insert",
+            StatementKind::Create => "create",
+            StatementKind::Drop => "drop",
+            StatementKind::Update => "update",
+            StatementKind::Delete => "delete",
+            StatementKind::Copy => "copy",
+            StatementKind::Show => "show",
+            StatementKind::Set => "set",
+            StatementKind::Reset => "reset",
+            StatementKind::Begin => "begin",
+            StatementKind::Commit => "commit",
+            StatementKind::Rollback => "rollback",
+            StatementKind::Explain => "explain",
+            StatementKind::With => "with",
+            StatementKind::Alter => "alter",
+            StatementKind::Truncate => "truncate",
+            StatementKind::Other => "other",
+            StatementKind::Empty => "empty",
+        }
+    }
+
+    pub fn index(&self) -> usize {
+        *self as usize
+    }
+
+    /// Classify by the first keyword after leading whitespace and
+    /// `--`/`/* */` comments. Anything unrecognised is `Other`.
+    pub fn from_sql(sql: &str) -> StatementKind {
+        let rest = strip_leading_comments(sql);
+        let mut end = 0usize;
+        for (i, ch) in rest.char_indices() {
+            if ch.is_ascii_alphabetic() || ch == '_' {
+                end = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            // Nothing keyword-like. Whitespace-/comment-only input is
+            // `Empty`; punctuation-led input is `Other`.
+            return if rest.trim().is_empty() {
+                StatementKind::Empty
+            } else {
+                StatementKind::Other
+            };
+        }
+        match rest[..end].to_ascii_uppercase().as_str() {
+            "SELECT" | "TABLE" | "VALUES" => StatementKind::Select,
+            "INSERT" | "REPLACE" => StatementKind::Insert,
+            "CREATE" => StatementKind::Create,
+            "DROP" => StatementKind::Drop,
+            "UPDATE" => StatementKind::Update,
+            "DELETE" => StatementKind::Delete,
+            "COPY" => StatementKind::Copy,
+            "SHOW" => StatementKind::Show,
+            "SET" => StatementKind::Set,
+            "RESET" => StatementKind::Reset,
+            "BEGIN" | "START" => StatementKind::Begin,
+            "COMMIT" | "END" => StatementKind::Commit,
+            "ROLLBACK" => StatementKind::Rollback,
+            "EXPLAIN" => StatementKind::Explain,
+            "WITH" => StatementKind::With,
+            "ALTER" => StatementKind::Alter,
+            "TRUNCATE" => StatementKind::Truncate,
+            _ => StatementKind::Other,
+        }
+    }
+}
+
+/// Strip leading whitespace, `--` line comments and (nested) `/* */`
+/// block comments.
+pub fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(pos) => &rest[(pos + 1).min(rest.len())..],
+                None => "",
+            };
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            // Nested block comment: scan from after the opening `/*`.
+            let bytes = rest.as_bytes();
+            let mut depth = 1usize;
+            let mut end = rest.len();
+            let mut i = 0usize;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            sql = &rest[end.min(rest.len())..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metrics registry
+// ---------------------------------------------------------------------------
+
+/// Prometheus-style histogram bucket upper bounds, in seconds.
+pub const LATENCY_BUCKETS_SECS: [f64; 12] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Lock-free metrics counters. One registry lives on each [`crate::Engine`]
+/// (recorded by the statement execution paths) and one on the gateway
+/// cluster state.
+#[derive(Debug, Default)]
+pub struct MetricsRegistry {
+    connections_current: AtomicI64,
+    connections_total: AtomicU64,
+    statements_ok: [AtomicU64; STATEMENT_KIND_COUNT],
+    statements_err: [AtomicU64; STATEMENT_KIND_COUNT],
+    latency_buckets: [AtomicU64; LATENCY_BUCKETS_SECS.len()],
+    latency_sum_nanos: AtomicU64,
+    latency_count: AtomicU64,
+    rows_ingested: AtomicU64,
+}
+
+impl MetricsRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one completed statement. `rows_ingested_delta` is the
+    /// number of rows the statement inserted (0 for reads/DDL/errors
+    /// by convention of the callers).
+    pub fn record_statement(
+        &self,
+        kind: StatementKind,
+        is_error: bool,
+        duration: Duration,
+        rows_ingested_delta: u64,
+    ) {
+        let idx = kind.index();
+        if is_error {
+            self.statements_err[idx].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.statements_ok[idx].fetch_add(1, Ordering::Relaxed);
+        }
+        let secs = duration.as_secs_f64();
+        for (i, bound) in LATENCY_BUCKETS_SECS.iter().enumerate() {
+            if secs <= *bound {
+                self.latency_buckets[i].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        self.latency_sum_nanos
+            .fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+        self.latency_count.fetch_add(1, Ordering::Relaxed);
+        if rows_ingested_delta > 0 {
+            self.rows_ingested
+                .fetch_add(rows_ingested_delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Record one completed statement classified from raw SQL text
+    /// (see [`StatementKind::from_sql`]).
+    pub fn record_sql(
+        &self,
+        sql: &str,
+        is_error: bool,
+        duration: Duration,
+        rows_ingested_delta: u64,
+    ) {
+        self.record_statement(
+            StatementKind::from_sql(sql),
+            is_error,
+            duration,
+            rows_ingested_delta,
+        );
+    }
+
+    /// Open a connection accounting guard: bumps the current/total
+    /// connection counters now and the current counter down on drop.
+    pub fn connection_guard(self: &Arc<Self>) -> ConnectionGuard {
+        self.connections_current.fetch_add(1, Ordering::Relaxed);
+        self.connections_total.fetch_add(1, Ordering::Relaxed);
+        ConnectionGuard(Arc::clone(self))
+    }
+
+    pub fn connections_current(&self) -> i64 {
+        self.connections_current.load(Ordering::Relaxed)
+    }
+
+    pub fn connections_total(&self) -> u64 {
+        self.connections_total.load(Ordering::Relaxed)
+    }
+
+    pub fn rows_ingested(&self) -> u64 {
+        self.rows_ingested.load(Ordering::Relaxed)
+    }
+
+    /// Consistent-enough snapshot of every counter (each counter is
+    /// read atomically; the set is not transactional).
+    pub fn snapshot(&self) -> RegistrySnapshot {
+        let mut ok = [0u64; STATEMENT_KIND_COUNT];
+        let mut err = [0u64; STATEMENT_KIND_COUNT];
+        for i in 0..STATEMENT_KIND_COUNT {
+            ok[i] = self.statements_ok[i].load(Ordering::Relaxed);
+            err[i] = self.statements_err[i].load(Ordering::Relaxed);
+        }
+        let mut buckets = [0u64; LATENCY_BUCKETS_SECS.len()];
+        for i in 0..LATENCY_BUCKETS_SECS.len() {
+            buckets[i] = self.latency_buckets[i].load(Ordering::Relaxed);
+        }
+        RegistrySnapshot {
+            connections_current: self.connections_current(),
+            connections_total: self.connections_total(),
+            statements_ok: ok,
+            statements_err: err,
+            latency_buckets: buckets,
+            latency_sum_secs: self.latency_sum_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+            latency_count: self.latency_count.load(Ordering::Relaxed),
+            rows_ingested: self.rows_ingested(),
+        }
+    }
+}
+
+/// RAII connection counter; see [`MetricsRegistry::connection_guard`].
+#[derive(Debug)]
+pub struct ConnectionGuard(Arc<MetricsRegistry>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.connections_current.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RegistrySnapshot {
+    pub connections_current: i64,
+    pub connections_total: u64,
+    pub statements_ok: [u64; STATEMENT_KIND_COUNT],
+    pub statements_err: [u64; STATEMENT_KIND_COUNT],
+    /// Non-cumulative per-bucket counts (bucket `i` holds durations
+    /// `<= LATENCY_BUCKETS_SECS[i]` greater than any smaller bound).
+    pub latency_buckets: [u64; LATENCY_BUCKETS_SECS.len()],
+    pub latency_sum_secs: f64,
+    pub latency_count: u64,
+    pub rows_ingested: u64,
+}
+
+impl RegistrySnapshot {
+    pub fn statement(&self, kind: StatementKind) -> (u64, u64) {
+        let i = kind.index();
+        (self.statements_ok[i], self.statements_err[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot + Prometheus rendering
+// ---------------------------------------------------------------------------
+
+/// Per-node gateway metrics (addresses are deliberately not exposed;
+/// nodes are labelled by index).
+#[derive(Debug, Clone, Default)]
+pub struct GatewayNodeSnapshot {
+    pub idx: usize,
+    pub role: Option<String>,
+    pub healthy: bool,
+    pub term: u64,
+    pub applied_seq: u64,
+    pub lag_records: u64,
+    pub lag_ms: u64,
+    pub reads: u64,
+    pub writes: u64,
+    pub in_flight: i64,
+}
+
+/// One scrape's worth of every gauge/counter the HTTP responder
+/// renders. Built by [`engine_snapshot`] (server) or
+/// [`gateway_snapshot`] (gateway, `server` feature).
+#[derive(Debug, Clone, Default)]
+pub struct MetricsSnapshot {
+    pub stats: RegistrySnapshot,
+    /// `/health` input: the data directory accepts writes (always
+    /// true for in-memory engines and the gateway).
+    pub health_writable: bool,
+    /// `/ready` input: accepting queries (see [`readiness`]).
+    pub ready: bool,
+    pub role: Option<String>,
+    pub wal_bytes: Option<u64>,
+    pub partitions: Option<u64>,
+    pub sealed_partitions: Option<u64>,
+    pub tables: Option<u64>,
+    pub applied_seq: Option<u64>,
+    pub last_write_seq: Option<u64>,
+    pub term: Option<u64>,
+    pub lag_records: Option<u64>,
+    pub raft_state: Option<String>,
+    pub raft_leader_id: Option<u64>,
+    pub raft_is_leader: bool,
+    pub raft_commit_index: Option<u64>,
+    pub raft_last_log_index: Option<u64>,
+    pub raft_elections: Option<u64>,
+    /// Gateway-only fields.
+    pub gateway_nodes: Option<u64>,
+    pub gateway_healthy_nodes: Option<u64>,
+    pub gateway_leader_known: Option<bool>,
+    pub gateway_node: Vec<GatewayNodeSnapshot>,
+}
+
+/// Reduce an arbitrary label value to a safe Prometheus label value:
+/// `[a-z0-9_-]`, everything else becomes `_`. Empty becomes
+/// `"unknown"`. (Role/state strings are allow-listed further by
+/// their producers; this is defence in depth so no scrape can ever
+/// inject a newline or quote into the exposition.)
+pub fn sanitize_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
+}
+
+fn render_gauge(out: &mut String, name: &str, labels: &str, value: f64) {
+    out.push_str(&format!("{name}{labels} {value}\n"));
+}
+
+/// Render a snapshot in Prometheus text exposition format
+/// (version 0.0.4). Only allow-listed label values appear, and no
+/// SQL text, credentials or addresses are ever emitted.
+pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
+    let mut out = String::with_capacity(4096);
+    let help = |name: &str, ty: &str, text: &str, out: &mut String| {
+        out.push_str(&format!("# HELP {name} {text}\n"));
+        out.push_str(&format!("# TYPE {name} {ty}\n"));
+    };
+
+    out.push_str("# HELP esuyo_up Process is up.\n# TYPE esuyo_up gauge\nesuyo_up 1\n");
+
+    help(
+        "esuyo_ready",
+        "gauge",
+        "Whether the process accepts queries.",
+        &mut out,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_ready",
+        "",
+        if snap.ready { 1.0 } else { 0.0 },
+    );
+
+    help(
+        "esuyo_data_dir_writable",
+        "gauge",
+        "Whether the data directory is writable (1) or not (0); always 1 for in-memory engines and the gateway.",
+        &mut out,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_data_dir_writable",
+        "",
+        if snap.health_writable { 1.0 } else { 0.0 },
+    );
+
+    help(
+        "esuyo_connections_current",
+        "gauge",
+        "Currently open client connections.",
+        &mut out,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_connections_current",
+        "",
+        snap.stats.connections_current.max(0) as f64,
+    );
+    help(
+        "esuyo_connections_total",
+        "counter",
+        "Total client connections accepted.",
+        &mut out,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_connections_total",
+        "",
+        snap.stats.connections_total as f64,
+    );
+
+    help(
+        "esuyo_statements_total",
+        "counter",
+        "Statements executed, by kind (first keyword) and result.",
+        &mut out,
+    );
+    for kind in StatementKind::ALL {
+        let (ok, err) = snap.stats.statement(kind);
+        render_gauge(
+            &mut out,
+            "esuyo_statements_total",
+            &format!("{{kind=\"{}\",result=\"success\"}}", kind.as_str()),
+            ok as f64,
+        );
+        render_gauge(
+            &mut out,
+            "esuyo_statements_total",
+            &format!("{{kind=\"{}\",result=\"error\"}}", kind.as_str()),
+            err as f64,
+        );
+    }
+
+    help(
+        "esuyo_statement_latency_seconds",
+        "histogram",
+        "Statement execution latency in seconds (all kinds combined).",
+        &mut out,
+    );
+    let mut cumulative: u64 = 0;
+    for (i, bound) in LATENCY_BUCKETS_SECS.iter().enumerate() {
+        cumulative += snap.stats.latency_buckets[i];
+        render_gauge(
+            &mut out,
+            "esuyo_statement_latency_seconds_bucket",
+            &format!("{{le=\"{bound}\"}}"),
+            cumulative as f64,
+        );
+    }
+    render_gauge(
+        &mut out,
+        "esuyo_statement_latency_seconds_bucket",
+        "{le=\"+Inf\"}",
+        snap.stats.latency_count as f64,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_statement_latency_seconds_sum",
+        "",
+        snap.stats.latency_sum_secs,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_statement_latency_seconds_count",
+        "",
+        snap.stats.latency_count as f64,
+    );
+
+    help(
+        "esuyo_rows_ingested_total",
+        "counter",
+        "Rows inserted by INSERT and COPY FROM statements.",
+        &mut out,
+    );
+    render_gauge(
+        &mut out,
+        "esuyo_rows_ingested_total",
+        "",
+        snap.stats.rows_ingested as f64,
+    );
+
+    if let Some(role) = &snap.role {
+        help(
+            "esuyo_role",
+            "gauge",
+            "Current node role (1 for the active series).",
+            &mut out,
+        );
+        render_gauge(
+            &mut out,
+            "esuyo_role",
+            &format!("{{role=\"{}\"}}", sanitize_label(role)),
+            1.0,
+        );
+    }
+    if let Some(v) = snap.wal_bytes {
+        help(
+            "esuyo_wal_bytes",
+            "gauge",
+            "Bytes of WAL segment files on disk.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_wal_bytes", "", v as f64);
+    }
+    if let Some(v) = snap.partitions {
+        help(
+            "esuyo_partitions_total",
+            "gauge",
+            "Partitions (date/table directories with a schema).",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_partitions_total", "", v as f64);
+    }
+    if let Some(v) = snap.sealed_partitions {
+        help(
+            "esuyo_sealed_partitions_total",
+            "gauge",
+            "Partitions sealed with a .closed marker.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_sealed_partitions_total", "", v as f64);
+    }
+    if let Some(v) = snap.tables {
+        help(
+            "esuyo_tables_total",
+            "gauge",
+            "Distinct tables with at least one partition.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_tables_total", "", v as f64);
+    }
+    if let Some(v) = snap.applied_seq {
+        help(
+            "esuyo_replication_applied_seq",
+            "gauge",
+            "Highest applied replication seq.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_replication_applied_seq", "", v as f64);
+    }
+    if let Some(v) = snap.last_write_seq {
+        help(
+            "esuyo_replication_last_write_seq",
+            "gauge",
+            "Highest written replication seq.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_replication_last_write_seq", "", v as f64);
+    }
+    if let Some(v) = snap.term {
+        help(
+            "esuyo_replication_term",
+            "gauge",
+            "Current replication term.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_replication_term", "", v as f64);
+    }
+    if let Some(v) = snap.lag_records {
+        help(
+            "esuyo_replication_lag_records",
+            "gauge",
+            "Replication lag in records.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_replication_lag_records", "", v as f64);
+    }
+
+    if let Some(state) = &snap.raft_state {
+        help(
+            "esuyo_raft_state",
+            "gauge",
+            "Current Raft server state (1 for the active series).",
+            &mut out,
+        );
+        render_gauge(
+            &mut out,
+            "esuyo_raft_state",
+            &format!("{{state=\"{}\"}}", sanitize_label(state)),
+            1.0,
+        );
+        help(
+            "esuyo_raft_is_leader",
+            "gauge",
+            "Whether this node is the Raft leader.",
+            &mut out,
+        );
+        render_gauge(
+            &mut out,
+            "esuyo_raft_is_leader",
+            "",
+            if snap.raft_is_leader { 1.0 } else { 0.0 },
+        );
+        help(
+            "esuyo_raft_leader_id",
+            "gauge",
+            "Numeric id of the current Raft leader (0 when none is known).",
+            &mut out,
+        );
+        render_gauge(
+            &mut out,
+            "esuyo_raft_leader_id",
+            "",
+            snap.raft_leader_id.unwrap_or(0) as f64,
+        );
+    }
+    if let Some(v) = snap.raft_commit_index {
+        help(
+            "esuyo_raft_commit_index",
+            "gauge",
+            "Raft commit index (in WAL-seq space).",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_raft_commit_index", "", v as f64);
+    }
+    if let Some(v) = snap.raft_last_log_index {
+        help(
+            "esuyo_raft_last_log_index",
+            "gauge",
+            "Raft last log index (in WAL-seq space).",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_raft_last_log_index", "", v as f64);
+    }
+    if let Some(v) = snap.raft_elections {
+        help(
+            "esuyo_raft_elections_total",
+            "gauge",
+            "Elections observed by this node.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_raft_elections_total", "", v as f64);
+    }
+
+    if let Some(v) = snap.gateway_nodes {
+        help(
+            "esuyo_gateway_nodes_total",
+            "gauge",
+            "Configured gateway cluster nodes.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_gateway_nodes_total", "", v as f64);
+    }
+    if let Some(v) = snap.gateway_healthy_nodes {
+        help(
+            "esuyo_gateway_healthy_nodes_total",
+            "gauge",
+            "Gateway cluster nodes currently healthy.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_gateway_healthy_nodes_total", "", v as f64);
+    }
+    if let Some(v) = snap.gateway_leader_known {
+        help(
+            "esuyo_gateway_leader_known",
+            "gauge",
+            "Whether the gateway knows a leader (or standalone fallback).",
+            &mut out,
+        );
+        render_gauge(
+            &mut out,
+            "esuyo_gateway_leader_known",
+            "",
+            if v { 1.0 } else { 0.0 },
+        );
+    }
+    if !snap.gateway_node.is_empty() {
+        help(
+            "esuyo_gateway_node_healthy",
+            "gauge",
+            "Per-node gateway health (1 healthy, 0 not).",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_lag_records",
+            "gauge",
+            "Per-node replication lag in records.",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_lag_ms",
+            "gauge",
+            "Per-node observed lag in milliseconds.",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_term",
+            "gauge",
+            "Per-node replication term.",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_applied_seq",
+            "gauge",
+            "Per-node applied seq.",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_reads_total",
+            "counter",
+            "Reads routed to the node by the gateway.",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_writes_total",
+            "counter",
+            "Writes routed to the node by the gateway.",
+            &mut out,
+        );
+        help(
+            "esuyo_gateway_node_in_flight",
+            "gauge",
+            "Batches currently executing on the node.",
+            &mut out,
+        );
+        for n in &snap.gateway_node {
+            let labels = format!(
+                "{{node=\"{}\",role=\"{}\"}}",
+                n.idx,
+                sanitize_label(n.role.as_deref().unwrap_or("unknown"))
+            );
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_healthy",
+                &labels,
+                if n.healthy { 1.0 } else { 0.0 },
+            );
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_lag_records",
+                &labels,
+                n.lag_records as f64,
+            );
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_lag_ms",
+                &labels,
+                n.lag_ms as f64,
+            );
+            render_gauge(&mut out, "esuyo_gateway_node_term", &labels, n.term as f64);
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_applied_seq",
+                &labels,
+                n.applied_seq as f64,
+            );
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_reads_total",
+                &labels,
+                n.reads as f64,
+            );
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_writes_total",
+                &labels,
+                n.writes as f64,
+            );
+            render_gauge(
+                &mut out,
+                "esuyo_gateway_node_in_flight",
+                &labels,
+                n.in_flight.max(0) as f64,
+            );
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Readiness / health inputs (pure, unit-testable)
+// ---------------------------------------------------------------------------
+
+/// Server readiness: accepting queries.
+///
+/// * standalone / manual leader / manual replica: ready (a replica
+///   accepts reads and applies the log);
+/// * fenced: never ready;
+/// * Raft: ready only as leader or follower with no recorded
+///   failure — candidate/learner/shutdown/unknown states (an
+///   election is in flight or no leader is known) are not ready.
+pub fn readiness(role: Option<Role>, is_raft: bool, raft_state: &str, raft_failed: bool) -> bool {
+    if matches!(role, Some(Role::Fenced)) {
+        return false;
+    }
+    if is_raft {
+        if raft_failed {
+            return false;
+        }
+        return matches!(raft_state, "leader" | "follower");
+    }
+    true
+}
+
+/// Gateway readiness: a leader (or standalone fallback) is known.
+pub fn gateway_readiness(leader_known: bool) -> bool {
+    leader_known
+}
+
+static HEALTH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Probe that `dir` is writable by creating and removing a scratch
+/// file. Used by `/health`; failures (read-only fs, missing dir)
+/// report `false` rather than erroring.
+pub fn data_dir_writable(dir: &Path) -> bool {
+    let n = HEALTH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let probe = dir.join(format!(
+        ".esuyo-health-{}-{nanos:x}-{n}",
+        std::process::id()
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Count `(tables, partitions, sealed partitions)` under a data
+/// root: partitions are `<YYYY.MM.DD>/<table>` directories holding a
+/// `.schema` file; sealed ones also hold `.closed`.
+pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
+    let mut tables = BTreeSet::new();
+    let mut partitions = 0u64;
+    let mut sealed = 0u64;
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return (0, 0, 0);
+    };
+    for date_entry in date_dirs.flatten() {
+        let date_path = date_entry.path();
+        if !date_path.is_dir() {
+            continue;
+        }
+        let Some(date_name) = date_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if crate::types::Date::parse(date_name).is_err() {
+            continue;
+        }
+        let Ok(tables_in_date) = fs::read_dir(&date_path) else {
+            continue;
+        };
+        for entry in tables_in_date.flatten() {
+            let p = entry.path();
+            if !p.is_dir() || !p.join(".schema").is_file() {
+                continue;
+            }
+            partitions += 1;
+            if p.join(".closed").exists() {
+                sealed += 1;
+            }
+            if let Ok(name) = entry.file_name().into_string() {
+                tables.insert(name);
+            }
+        }
+    }
+    (tables.len() as u64, partitions, sealed)
+}
+
+/// Total bytes of `*.seg` WAL segment files directly inside `dir`
+/// (0 when the directory does not exist yet).
+pub fn wal_bytes_in(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().map(|e| e == "seg").unwrap_or(false) {
+            if let Ok(m) = fs::metadata(&p) {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+/// Build a [`MetricsSnapshot`] from a live engine. Filesystem scans
+/// (partitions, WAL bytes, writability probe) run on every call, so
+/// this is meant for scrape-time use at operability-endpoint rates,
+/// not hot paths.
+pub fn engine_snapshot(engine: &crate::Engine) -> MetricsSnapshot {
+    let mut snap = MetricsSnapshot {
+        stats: engine.metrics_registry().snapshot(),
+        ..MetricsSnapshot::default()
+    };
+    let root = engine.root().map(Path::to_path_buf);
+    snap.health_writable = match &root {
+        Some(r) => data_dir_writable(r),
+        None => true, // in-memory engine: nothing to write
+    };
+    if let Some(r) = &root {
+        let (tables, partitions, sealed) = count_partitions(r);
+        snap.tables = Some(tables);
+        snap.partitions = Some(partitions);
+        snap.sealed_partitions = Some(sealed);
+    } else {
+        snap.partitions = Some(0);
+        snap.sealed_partitions = Some(0);
+        snap.tables = Some(0);
+    }
+
+    match engine.replication() {
+        Some(state) => {
+            let role = state.role();
+            let is_raft = state.is_raft_mode();
+            let applied = state.applied_seq();
+            let last_write = state.last_write_seq();
+            snap.role = Some(role.as_str().to_string());
+            snap.applied_seq = Some(applied);
+            snap.last_write_seq = Some(last_write);
+            snap.term = Some(state.term());
+            snap.wal_bytes = Some(wal_bytes_in(&state.wal_dir()));
+
+            let rows: BTreeMap<String, String> = state.status_rows().into_iter().collect();
+            let wal_last: u64 = rows
+                .get("wal_last_seq")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(applied);
+
+            let info = state.raft_info();
+            if is_raft || !info.raft_state.is_empty() {
+                snap.raft_state = Some(if info.raft_state.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    info.raft_state.clone()
+                });
+                snap.raft_leader_id = info.leader_id;
+                snap.raft_commit_index = Some(info.commit_index);
+                snap.raft_last_log_index = Some(info.last_log_index);
+                snap.raft_elections = Some(info.elections);
+                let self_id: Option<u64> = state.node_id().trim().parse().ok();
+                snap.raft_is_leader =
+                    info.raft_state == "leader" || (self_id.is_some() && info.leader_id == self_id);
+                // Lag against what this node has applied; before any
+                // apply, fall back to uncommitted log depth.
+                let raft_lag = if applied > 0 {
+                    info.last_log_index.saturating_sub(applied)
+                } else {
+                    info.last_log_index.saturating_sub(info.commit_index)
+                };
+                snap.lag_records = Some(raft_lag);
+                snap.ready = readiness(Some(role), true, &info.raft_state, info.failed.is_some());
+            } else {
+                snap.lag_records = Some(match role {
+                    Role::Leader => match state.min_replica_acked() {
+                        Some(min_acked) => last_write.saturating_sub(min_acked),
+                        None => 0,
+                    },
+                    _ => wal_last
+                        .saturating_sub(applied)
+                        .max(last_write.saturating_sub(applied)),
+                });
+                snap.ready = readiness(Some(role), false, "", false);
+            }
+        }
+        None => {
+            snap.role = Some("standalone".to_string());
+            snap.ready = true;
+            if let Some(r) = &root {
+                snap.wal_bytes = Some(wal_bytes_in(&r.join("wal")));
+            }
+        }
+    }
+    snap
+}
+
+/// Build a [`MetricsSnapshot`] from a gateway cluster snapshot. The
+/// gateway has no data directory or WAL; lag/term/applied fields
+/// mirror the current leader's (or the maximum lag across nodes).
+#[cfg(feature = "server")]
+pub fn gateway_snapshot(
+    infos: &[crate::gateway::NodeInfo],
+    registry: &MetricsRegistry,
+) -> MetricsSnapshot {
+    let leader = crate::gateway::ClusterState::leader_from(infos);
+    let healthy = infos.iter().filter(|i| i.healthy).count() as u64;
+    let mut snap = MetricsSnapshot {
+        stats: registry.snapshot(),
+        health_writable: true,
+        ready: gateway_readiness(leader.is_some()),
+        gateway_nodes: Some(infos.len() as u64),
+        gateway_healthy_nodes: Some(healthy),
+        gateway_leader_known: Some(leader.is_some()),
+        lag_records: Some(infos.iter().map(|i| i.lag_records).max().unwrap_or(0)),
+        gateway_node: infos
+            .iter()
+            .map(|i| GatewayNodeSnapshot {
+                idx: i.idx,
+                role: i.role.map(|r| r.as_str().to_string()),
+                healthy: i.healthy,
+                term: i.term,
+                applied_seq: i.applied_seq,
+                lag_records: i.lag_records,
+                lag_ms: i.lag_ms,
+                reads: i.reads,
+                writes: i.writes,
+                in_flight: i.in_flight,
+            })
+            .collect(),
+        ..MetricsSnapshot::default()
+    };
+    if let Some(l) = leader.and_then(|idx| infos.iter().find(|i| i.idx == idx)) {
+        snap.applied_seq = Some(l.applied_seq);
+        snap.last_write_seq = Some(l.last_seq);
+        snap.term = Some(l.term);
+        snap.role = l.role.map(|r| r.as_str().to_string());
+    }
+    snap
+}
+
+// ---------------------------------------------------------------------------
+// HTTP responder (server feature; hand-written HTTP/1.1, tokio)
+// ---------------------------------------------------------------------------
+
+/// Maximum accepted request-head size in bytes.
+pub const MAX_REQUEST_BYTES: usize = 8192;
+/// Concurrent HTTP connections served; extra ones are dropped.
+pub const MAX_CONCURRENT_REQUESTS: usize = 32;
+/// Budget for reading one request head.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Budget for writing one response.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Validate a `--metrics-listen` address: loopback is always fine;
+/// anything else requires the operator's explicit opt-in flag.
+pub fn validate_metrics_addr(addr: SocketAddr, allow_non_loopback: bool) -> OpsResult<()> {
+    if addr.ip().is_loopback() || allow_non_loopback {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "metrics listen address {addr} is not loopback; refusing to bind without --metrics-allow-non-loopback"
+        )))
+    }
+}
+
+/// Parse the request line out of a request head. Returns
+/// `(method, target)` in their original case.
+pub fn parse_request_head(head: &[u8]) -> Option<(String, String)> {
+    let text = std::str::from_utf8(head).ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    // Require an HTTP version token so random bytes are refused.
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    Some((method.to_string(), target.to_string()))
+}
+
+#[cfg(feature = "server")]
+pub type SnapshotProvider = Arc<dyn Fn() -> MetricsSnapshot + Send + Sync>;
+
+#[cfg(feature = "server")]
+pub struct MetricsServerHandle {
+    addr: SocketAddr,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(feature = "server")]
+impl MetricsServerHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Start the operability HTTP server. `provider` is called once per
+/// request to build the snapshot (it runs on the async runtime; the
+/// engine snapshot does small filesystem scans).
+#[cfg(feature = "server")]
+pub async fn start_metrics_server(
+    addr: SocketAddr,
+    allow_non_loopback: bool,
+    provider: SnapshotProvider,
+) -> OpsResult<MetricsServerHandle> {
+    validate_metrics_addr(addr, allow_non_loopback)?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        // Bound concurrent scrapes: each one is time-limited, but
+        // nothing else limits how many a client can open at once.
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let (stream, _peer) = match accepted {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                        continue; // at capacity: drop the connection
+                    };
+                    let provider = Arc::clone(&provider);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_metrics_connection(stream, provider).await;
+                    });
+                }
+            }
+        }
+    });
+    Ok(MetricsServerHandle {
+        addr: bound,
+        shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
+    })
+}
+
+#[cfg(feature = "server")]
+async fn handle_metrics_connection(mut stream: tokio::net::TcpStream, provider: SnapshotProvider) {
+    use tokio::io::AsyncReadExt;
+
+    // Read the request head, bounded in size and time. Application
+    // bodies are never read: operability GETs have none, and any
+    // bytes after the head are ignored.
+    let read = async {
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            if buf.len() > MAX_REQUEST_BYTES {
+                return None;
+            }
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if memmem(&buf, b"\r\n\r\n") || memmem(&buf, b"\n\n") {
+                        break;
+                    }
+                    if buf.len() > MAX_REQUEST_BYTES {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf)
+        }
+    };
+    let head = match tokio::time::timeout(REQUEST_TIMEOUT, read).await {
+        Ok(Some(h)) => h,
+        // Oversized or unreadable head: refuse without details.
+        Ok(None) => {
+            let _ = write_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "request too large\n",
+                false,
+                "text/plain; charset=utf-8",
+            )
+            .await;
+            return;
+        }
+        Err(_) => return, // timeout: drop silently
+    };
+    let Some((method, target)) = parse_request_head(&head) else {
+        let _ = write_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "bad request\n",
+            false,
+            "text/plain; charset=utf-8",
+        )
+        .await;
+        return;
+    };
+    let is_head = method == "HEAD";
+    if method != "GET" && !is_head {
+        let _ = write_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "method not allowed\n",
+            false,
+            "text/plain; charset=utf-8",
+        )
+        .await;
+        return;
+    }
+    let path = target.split('?').next().unwrap_or("");
+    let (code, reason, body, content_type): (u16, &str, String, &str) = match path {
+        "/health" => {
+            let snap = provider();
+            if snap.health_writable {
+                (200, "OK", "ok\n".to_string(), "text/plain; charset=utf-8")
+            } else {
+                (
+                    503,
+                    "Service Unavailable",
+                    "unhealthy: data directory not writable\n".to_string(),
+                    "text/plain; charset=utf-8",
+                )
+            }
+        }
+        "/ready" => {
+            let snap = provider();
+            if snap.ready {
+                (
+                    200,
+                    "OK",
+                    "ready\n".to_string(),
+                    "text/plain; charset=utf-8",
+                )
+            } else {
+                (
+                    503,
+                    "Service Unavailable",
+                    "not ready\n".to_string(),
+                    "text/plain; charset=utf-8",
+                )
+            }
+        }
+        "/metrics" => {
+            let snap = provider();
+            (
+                200,
+                "OK",
+                render_prometheus(&snap),
+                "text/plain; version=0.0.4; charset=utf-8",
+            )
+        }
+        _ => (
+            404,
+            "Not Found",
+            "not found\n".to_string(),
+            "text/plain; charset=utf-8",
+        ),
+    };
+    let _ = write_response(&mut stream, code, reason, &body, is_head, content_type).await;
+}
+
+#[cfg(feature = "server")]
+async fn write_response(
+    stream: &mut tokio::net::TcpStream,
+    code: u16,
+    reason: &str,
+    body: &str,
+    head_only: bool,
+    content_type: &str,
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let write = async {
+        stream.write_all(header.as_bytes()).await?;
+        if !head_only {
+            stream.write_all(body.as_bytes()).await?;
+        }
+        stream.flush().await?;
+        stream.shutdown().await
+    };
+    match tokio::time::timeout(RESPONSE_TIMEOUT, write).await {
+        Ok(r) => r,
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(feature = "server")]
+fn memmem(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+// ---------------------------------------------------------------------------
+// CRC32C (streaming; same Castagnoli polynomial as the WAL)
+// ---------------------------------------------------------------------------
+
+const fn build_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC_TABLE: [u32; 256] = build_crc_table();
+
+/// Streaming CRC32C hasher.
+#[derive(Debug, Clone)]
+pub struct Crc32c {
+    state: u32,
+}
+
+impl Default for Crc32c {
+    fn default() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+}
+
+impl Crc32c {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for &b in data {
+            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+            crc = CRC_TABLE[idx] ^ (crc >> 8);
+        }
+        self.state = crc;
+    }
+
+    pub fn finish(&self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
+}
+
+/// One-shot CRC32C of `data` (matches `crate::repl::log::crc32c`).
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut h = Crc32c::new();
+    h.update(data);
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Backup / restore (stopped data directory)
+// ---------------------------------------------------------------------------
+
+/// Manifest file name at the root of a backup directory.
+pub const BACKUP_MANIFEST_NAME: &str = ".esuyo-backup-manifest";
+/// Subdirectory of a backup directory holding the copied tree.
+pub const BACKUP_DATA_DIR: &str = "data";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupReport {
+    pub dest: PathBuf,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub dest: PathBuf,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub src: PathBuf,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ManifestEntry {
+    rel: String,
+    size: u64,
+    crc: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Manifest {
+    dirs: Vec<String>,
+    files: Vec<ManifestEntry>,
+    total_bytes: u64,
+}
+
+/// Lexically absolute, normalised form of `path` (no filesystem
+/// access): relative paths are rooted at the current directory and
+/// `.`/`..` components are folded. Used only for overlap checks
+/// between source and destination.
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::RootDir => out.push("/"),
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    let p: Vec<_> = path.components().collect();
+    let pre: Vec<_> = prefix.components().collect();
+    p.len() >= pre.len() && p.iter().zip(pre.iter()).all(|(a, b)| a == b)
+}
+
+/// `absolute_lexical` plus symlink resolution of the longest
+/// existing prefix (the remaining suffix is appended lexically), so
+/// a destination symlinked into the source tree is still detected
+/// as overlapping.
+fn resolved_lexical(path: &Path) -> PathBuf {
+    let abs = absolute_lexical(path);
+    let mut prefix = abs.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !prefix.exists() {
+        match prefix.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                prefix.pop();
+            }
+            None => break,
+        }
+    }
+    let mut out = fs::canonicalize(&prefix).unwrap_or(prefix);
+    for part in suffix.iter().rev() {
+        out.push(part);
+    }
+    out
+}
+
+fn check_no_overlap(a: &Path, b: &Path, what_a: &str, what_b: &str) -> OpsResult<()> {
+    let (a, b) = (resolved_lexical(a), resolved_lexical(b));
+    if a == b {
+        return Err(invalid(format!("{what_a} and {what_b} are the same path")));
+    }
+    if path_has_prefix(&a, &b) {
+        return Err(invalid(format!("{what_a} is inside {what_b}")));
+    }
+    if path_has_prefix(&b, &a) {
+        return Err(invalid(format!("{what_b} is inside {what_a}")));
+    }
+    Ok(())
+}
+
+/// Refuse a target that exists and is not an empty directory.
+fn ensure_target_available(dest: &Path) -> OpsResult<()> {
+    match fs::metadata(dest) {
+        Ok(m) => {
+            if !m.is_dir() {
+                return Err(invalid(format!(
+                    "target {} exists and is not a directory",
+                    dest.display()
+                )));
+            }
+            let mut entries = fs::read_dir(dest)?;
+            match entries.next() {
+                Some(_) => Err(invalid(format!(
+                    "refusing to overwrite non-empty target {}",
+                    dest.display()
+                ))),
+                None => Ok(()),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(OpsError::Io(e)),
+    }
+}
+
+fn rel_slash_string(root: &Path, path: &Path) -> OpsResult<String> {
+    let rel = path.strip_prefix(root).map_err(|_| {
+        invalid(format!(
+            "path {} is not under {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => parts.push(c.to_str().ok_or_else(|| {
+                invalid(format!("non-UTF-8 path component in {}", path.display()))
+            })?),
+            other => {
+                return Err(invalid(format!(
+                    "unexpected path component {other:?} in {}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn rel_path_from_slash(rel: &str) -> OpsResult<PathBuf> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(corrupt(format!("unsafe relative path {rel:?} in manifest")));
+    }
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// Recursive tree walk (sorted, symlinks and special files refused).
+/// Returns `(dirs, files)` as slash-joined paths relative to `root`
+/// (the root itself is not listed).
+fn collect_tree(root: &Path) -> OpsResult<(Vec<String>, Vec<String>)> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        dirs: &mut Vec<String>,
+        files: &mut Vec<String>,
+    ) -> OpsResult<()> {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            entries.push(entry?.path());
+        }
+        entries.sort();
+        for path in entries {
+            let meta = fs::symlink_metadata(&path)?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(invalid(format!(
+                    "symlink {} is not supported in a backup source",
+                    path.display()
+                )));
+            }
+            let rel = rel_slash_string(root, &path)?;
+            if ft.is_dir() {
+                dirs.push(rel);
+                walk(root, &path, dirs, files)?;
+            } else if ft.is_file() {
+                files.push(rel);
+            } else {
+                return Err(invalid(format!(
+                    "special file {} is not supported in a backup source",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    walk(root, root, &mut dirs, &mut files)?;
+    dirs.sort();
+    files.sort();
+    Ok((dirs, files))
+}
+
+fn escape_rel(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len());
+    for ch in rel.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_rel(s: &str) -> OpsResult<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            other => {
+                return Err(corrupt(format!(
+                    "invalid escape in manifest path {s:?} (near {other:?})"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Copy `src` to `dst` streaming, computing CRC32C. Returns
+/// `(bytes_written, crc)`. The destination file is fsynced.
+fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<(u64, u32)> {
+    use std::io::{Read, Write};
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create(dst)?;
+    let mut hasher = Crc32c::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    output.sync_all()?;
+    Ok((total, hasher.finish()))
+}
+
+/// CRC32C + size of an existing file, streamed.
+fn file_crc(path: &Path) -> OpsResult<(u64, u32)> {
+    use std::io::Read;
+    let mut input = fs::File::open(path)?;
+    let mut hasher = Crc32c::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hasher.finish()))
+}
+
+fn create_parent_dirs(path: &Path) -> OpsResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Back up a **stopped** data directory `src` into `dest`.
+///
+/// Layout: `dest/data/…` holds a byte copy of the source tree and
+/// `dest/.esuyo-backup-manifest` lists every directory and file —
+/// files with size and CRC32C — plus a trailing manifest CRC over
+/// all preceding lines. The copy is verified against the manifest
+/// before this returns. `dest` must not exist or must be an empty
+/// directory; a non-empty target is refused.
+pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
+    let src_meta = fs::metadata(src).map_err(|e| {
+        invalid(format!(
+            "backup source {} is not accessible: {e}",
+            src.display()
+        ))
+    })?;
+    if !src_meta.is_dir() {
+        return Err(invalid(format!(
+            "backup source {} is not a directory",
+            src.display()
+        )));
+    }
+    check_no_overlap(src, dest, "backup source", "backup destination")?;
+    ensure_target_available(dest)?;
+
+    let (dirs, files) = collect_tree(src)?;
+    let data_root = dest.join(BACKUP_DATA_DIR);
+    fs::create_dir_all(&data_root)?;
+    for rel in &dirs {
+        fs::create_dir_all(data_root.join(rel_path_from_slash(rel)?))?;
+    }
+
+    let mut manifest = Manifest {
+        dirs,
+        ..Manifest::default()
+    };
+    for rel in &files {
+        let rel_path = rel_path_from_slash(rel)?;
+        let from = src.join(&rel_path);
+        let to = data_root.join(&rel_path);
+        create_parent_dirs(&to)?;
+        let (size, crc) = copy_file_crc(&from, &to)?;
+        manifest.total_bytes += size;
+        manifest.files.push(ManifestEntry {
+            rel: rel.clone(),
+            size,
+            crc,
+        });
+    }
+
+    write_manifest(dest, &manifest)?;
+    // Verify what we just wrote before reporting success.
+    let verify = verify_backup(dest)?;
+    Ok(BackupReport {
+        dest: dest.to_path_buf(),
+        files: verify.files,
+        bytes: verify.bytes,
+    })
+}
+
+fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
+    use std::io::Write;
+    let mut body = String::new();
+    body.push_str("esuyo-backup\t1\n");
+    let created_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    body.push_str(&format!("created_unix_ms\t{created_ms}\n"));
+    for rel in &manifest.dirs {
+        body.push_str(&format!("dir\t{}\n", escape_rel(rel)));
+    }
+    for f in &manifest.files {
+        body.push_str(&format!(
+            "file\t{:08x}\t{}\t{}\n",
+            f.crc,
+            f.size,
+            escape_rel(&f.rel)
+        ));
+    }
+    let manifest_crc = crc32c(body.as_bytes());
+    body.push_str(&format!(
+        "end\t{}\t{}\t{:08x}\n",
+        manifest.files.len(),
+        manifest.total_bytes,
+        manifest_crc
+    ));
+    let path = backup_dir.join(BACKUP_MANIFEST_NAME);
+    let mut file = fs::File::create(&path)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn parse_manifest(text: &str) -> OpsResult<Manifest> {
+    let mut manifest = Manifest::default();
+    let mut seen_files = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut end_seen = false;
+    // CRC covers every line before `end`, each with its newline.
+    let mut crc_hasher = Crc32c::new();
+    let mut lines = text.lines().peekable();
+    let header = lines.next().ok_or_else(|| corrupt("empty manifest"))?;
+    if header != "esuyo-backup\t1" {
+        return Err(corrupt(format!("bad manifest header {header:?}")));
+    }
+    crc_hasher.update(header.as_bytes());
+    crc_hasher.update(b"\n");
+    for line in lines {
+        if end_seen {
+            return Err(corrupt("trailing content after manifest end line"));
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.first().copied() {
+            Some("created_unix_ms") => {
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("dir") if fields.len() == 2 => {
+                let rel = unescape_rel(fields[1])?;
+                rel_path_from_slash(&rel)?;
+                if !seen_dirs.insert(rel.clone()) {
+                    return Err(corrupt(format!("duplicate dir entry {rel:?}")));
+                }
+                manifest.dirs.push(rel);
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("file") if fields.len() == 4 => {
+                let crc = u32::from_str_radix(fields[1], 16)
+                    .map_err(|_| corrupt(format!("bad crc in manifest line {line:?}")))?;
+                let size: u64 = fields[2]
+                    .parse()
+                    .map_err(|_| corrupt(format!("bad size in manifest line {line:?}")))?;
+                let rel = unescape_rel(fields[3])?;
+                rel_path_from_slash(&rel)?;
+                if !seen_files.insert(rel.clone()) {
+                    return Err(corrupt(format!("duplicate file entry {rel:?}")));
+                }
+                manifest.total_bytes += size;
+                manifest.files.push(ManifestEntry { rel, size, crc });
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("end") if fields.len() == 4 => {
+                let nfiles: usize = fields[1].parse().map_err(|_| {
+                    corrupt(format!("bad file count in manifest end line {line:?}"))
+                })?;
+                let total: u64 = fields[2].parse().map_err(|_| {
+                    corrupt(format!("bad byte total in manifest end line {line:?}"))
+                })?;
+                let want_crc = u32::from_str_radix(fields[3], 16)
+                    .map_err(|_| corrupt(format!("bad crc in manifest end line {line:?}")))?;
+                if want_crc != crc_hasher.finish() {
+                    return Err(corrupt("manifest CRC mismatch"));
+                }
+                if nfiles != manifest.files.len() || total != manifest.total_bytes {
+                    return Err(corrupt("manifest end totals do not match entries"));
+                }
+                end_seen = true;
+            }
+            _ => return Err(corrupt(format!("unrecognised manifest line {line:?}"))),
+        }
+    }
+    if !end_seen {
+        return Err(corrupt("manifest has no end line"));
+    }
+    Ok(manifest)
+}
+
+fn read_manifest(backup_dir: &Path) -> OpsResult<Manifest> {
+    let path = backup_dir.join(BACKUP_MANIFEST_NAME);
+    let text = fs::read_to_string(&path)
+        .map_err(|e| corrupt(format!("cannot read manifest {}: {e}", path.display())))?;
+    parse_manifest(&text)
+}
+
+/// Check every manifest entry against the tree at `data_root`, and
+/// reject unexpected extra files/directories.
+fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
+    if !data_root.is_dir() {
+        return Err(corrupt(format!(
+            "backup data directory {} is missing",
+            data_root.display()
+        )));
+    }
+    for rel in &manifest.dirs {
+        let p = data_root.join(rel_path_from_slash(rel)?);
+        let meta =
+            fs::metadata(&p).map_err(|e| corrupt(format!("missing directory {rel:?}: {e}")))?;
+        if !meta.is_dir() {
+            return Err(corrupt(format!("manifest dir {rel:?} is not a directory")));
+        }
+    }
+    let mut expected_files = BTreeSet::new();
+    for f in &manifest.files {
+        expected_files.insert(f.rel.clone());
+        let p = data_root.join(rel_path_from_slash(&f.rel)?);
+        let meta =
+            fs::metadata(&p).map_err(|e| corrupt(format!("missing file {:?}: {e}", f.rel)))?;
+        if !meta.is_file() {
+            return Err(corrupt(format!(
+                "manifest file {:?} is not a regular file",
+                f.rel
+            )));
+        }
+        if meta.len() != f.size {
+            return Err(corrupt(format!(
+                "size mismatch for {:?}: manifest {}, on disk {}",
+                f.rel,
+                f.size,
+                meta.len()
+            )));
+        }
+        let (size, crc) = file_crc(&p)?;
+        if size != f.size || crc != f.crc {
+            return Err(corrupt(format!(
+                "CRC mismatch for {:?}: manifest {:08x} ({} bytes), computed {:08x} ({} bytes)",
+                f.rel, f.crc, f.size, crc, size
+            )));
+        }
+    }
+    // No extras: anything on disk must be listed.
+    let (dirs, files) =
+        collect_tree(data_root).map_err(|e| corrupt(format!("cannot walk backup tree: {e}")))?;
+    let expected_dirs: BTreeSet<&str> = manifest.dirs.iter().map(|s| s.as_str()).collect();
+    for d in &dirs {
+        if !expected_dirs.contains(d.as_str()) {
+            return Err(corrupt(format!(
+                "unexpected directory {d:?} in backup tree"
+            )));
+        }
+    }
+    for f in &files {
+        if !expected_files.contains(f) {
+            return Err(corrupt(format!("unexpected file {f:?} in backup tree")));
+        }
+    }
+    Ok(())
+}
+
+/// Verify a backup directory: manifest well-formed (including its
+/// CRC), every listed file present with matching size and CRC32C,
+/// and no unexpected extra files.
+pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
+    let manifest = read_manifest(backup_dir)?;
+    let data_root = backup_dir.join(BACKUP_DATA_DIR);
+    verify_tree(&data_root, &manifest)?;
+    Ok(VerifyReport {
+        src: backup_dir.to_path_buf(),
+        files: manifest.files.len(),
+        bytes: manifest.total_bytes,
+    })
+}
+
+/// Restore a verified backup `src_backup` into `dest` (a data
+/// directory). The backup is fully verified before the target is
+/// touched; `dest` must not exist or must be an empty directory —
+/// a non-empty target is refused. After copying, the restored tree
+/// is verified again against the manifest.
+pub fn restore_backup(src_backup: &Path, dest: &Path) -> OpsResult<RestoreReport> {
+    check_no_overlap(src_backup, dest, "backup source", "restore destination")?;
+    ensure_target_available(dest)?;
+    // Verify first: a corrupt backup must not create/modify the target.
+    let manifest = read_manifest(src_backup)?;
+    let data_root = src_backup.join(BACKUP_DATA_DIR);
+    verify_tree(&data_root, &manifest)?;
+
+    let created_dest = !dest.exists();
+    let result = (|| -> OpsResult<()> {
+        fs::create_dir_all(dest)?;
+        for rel in &manifest.dirs {
+            fs::create_dir_all(dest.join(rel_path_from_slash(rel)?))?;
+        }
+        for f in &manifest.files {
+            let from = data_root.join(rel_path_from_slash(&f.rel)?);
+            let to = dest.join(rel_path_from_slash(&f.rel)?);
+            create_parent_dirs(&to)?;
+            let (size, crc) = copy_file_crc(&from, &to)?;
+            if size != f.size || crc != f.crc {
+                return Err(corrupt(format!(
+                    "copy of {:?} did not match the manifest",
+                    f.rel
+                )));
+            }
+        }
+        verify_tree(dest, &manifest)
+    })();
+    if let Err(e) = result {
+        if created_dest {
+            // Do not leave a partial tree that looks like a data dir.
+            let _ = fs::remove_dir_all(dest);
+        }
+        return Err(e);
+    }
+    Ok(RestoreReport {
+        dest: dest.to_path_buf(),
+        files: manifest.files.len(),
+        bytes: manifest.total_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32c_known_vector() {
+        // CRC32C check value for "123456789" (Castagnoli).
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
+        // Streaming matches one-shot and the WAL implementation.
+        let mut h = Crc32c::new();
+        h.update(b"1234");
+        h.update(b"56789");
+        assert_eq!(h.finish(), crate::repl::log::crc32c(b"123456789"));
+    }
+
+    #[test]
+    fn statement_kind_classification() {
+        assert_eq!(StatementKind::from_sql("SELECT 1"), StatementKind::Select);
+        assert_eq!(
+            StatementKind::from_sql("  -- hi\n INSERT INTO t VALUES (1)"),
+            StatementKind::Insert
+        );
+        assert_eq!(
+            StatementKind::from_sql("/* a /* b */ c */ create table t (x long)"),
+            StatementKind::Create
+        );
+        assert_eq!(
+            StatementKind::from_sql("WITH x AS (SELECT 1) SELECT * FROM x"),
+            StatementKind::With
+        );
+        assert_eq!(
+            StatementKind::from_sql("show esuyo_role"),
+            StatementKind::Show
+        );
+        assert_eq!(
+            StatementKind::from_sql("COPY t FROM STDIN"),
+            StatementKind::Copy
+        );
+        assert_eq!(StatementKind::from_sql(""), StatementKind::Empty);
+        assert_eq!(
+            StatementKind::from_sql("  -- only a comment"),
+            StatementKind::Empty
+        );
+        assert_eq!(
+            StatementKind::from_sql("GRANT SELECT ON t TO x"),
+            StatementKind::Other
+        );
+        assert_eq!(StatementKind::from_sql(";"), StatementKind::Other);
+    }
+
+    #[test]
+    fn registry_records_and_renders() {
+        let reg = Arc::new(MetricsRegistry::new());
+        reg.record_statement(StatementKind::Insert, false, Duration::from_millis(2), 3);
+        reg.record_sql("SELECT 1", false, Duration::from_millis(20), 0);
+        reg.record_sql("SELEC oops", true, Duration::from_secs(11), 0);
+        let snap = reg.snapshot();
+        assert_eq!(snap.statement(StatementKind::Insert), (1, 0));
+        assert_eq!(snap.statement(StatementKind::Select), (1, 0));
+        assert_eq!(snap.statement(StatementKind::Other), (0, 1));
+        assert_eq!(snap.rows_ingested, 3);
+        assert_eq!(snap.latency_count, 3);
+        // 2ms -> bucket 0.005 (index 1), 20ms -> 0.025 (index 3), 11s -> +Inf only.
+        assert_eq!(snap.latency_buckets[1], 1);
+        assert_eq!(snap.latency_buckets[3], 1);
+
+        let guard = reg.connection_guard();
+        assert_eq!(reg.snapshot().connections_current, 1);
+        assert_eq!(reg.snapshot().connections_total, 1);
+        drop(guard);
+        assert_eq!(reg.snapshot().connections_current, 0);
+        assert_eq!(reg.snapshot().connections_total, 1);
+
+        let mut msnap = MetricsSnapshot {
+            stats: snap,
+            health_writable: true,
+            ready: true,
+            role: Some("leader".to_string()),
+            wal_bytes: Some(123),
+            partitions: Some(2),
+            sealed_partitions: Some(1),
+            lag_records: Some(4),
+            ..MetricsSnapshot::default()
+        };
+        let text = render_prometheus(&msnap);
+        assert!(
+            text.contains("esuyo_statements_total{kind=\"insert\",result=\"success\"} 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("esuyo_rows_ingested_total 3\n"), "{text}");
+        assert!(
+            text.contains("esuyo_statement_latency_seconds_bucket{le=\"+Inf\"} 3\n"),
+            "{text}"
+        );
+        assert!(text.contains("esuyo_wal_bytes 123\n"), "{text}");
+        assert!(text.contains("esuyo_replication_lag_records 4\n"), "{text}");
+        // No label injection through a hostile role string.
+        msnap.role = Some("leader\"\nINJECTED 1".to_string());
+        let text = render_prometheus(&msnap);
+        assert!(!text.contains("INJECTED 1\nesuyo"), "{text}");
+        assert!(!text.contains("leader\""), "{text}");
+    }
+
+    #[test]
+    fn readiness_rules() {
+        use Role::*;
+        assert!(readiness(None, false, "", false));
+        assert!(readiness(Some(Standalone), false, "", false));
+        assert!(readiness(Some(Leader), false, "", false));
+        assert!(readiness(Some(Replica), false, "", false));
+        assert!(!readiness(Some(Fenced), false, "", false));
+        assert!(readiness(Some(Leader), true, "leader", false));
+        assert!(readiness(Some(Replica), true, "follower", false));
+        assert!(!readiness(Some(Replica), true, "candidate", false));
+        assert!(!readiness(Some(Replica), true, "", false));
+        assert!(!readiness(Some(Leader), true, "leader", true));
+        assert!(gateway_readiness(true));
+        assert!(!gateway_readiness(false));
+    }
+
+    #[test]
+    fn metrics_addr_loopback_rules() {
+        let loopback: SocketAddr = "127.0.0.1:9187".parse().unwrap();
+        let wildcard: SocketAddr = "0.0.0.0:9187".parse().unwrap();
+        let v6_loopback: SocketAddr = "[::1]:9187".parse().unwrap();
+        assert!(validate_metrics_addr(loopback, false).is_ok());
+        assert!(validate_metrics_addr(v6_loopback, false).is_ok());
+        assert!(validate_metrics_addr(wildcard, false).is_err());
+        assert!(validate_metrics_addr(wildcard, true).is_ok());
+    }
+
+    #[test]
+    fn request_head_parsing() {
+        let (m, t) = parse_request_head(b"GET /metrics?x=1 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!(m, "GET");
+        assert_eq!(t, "/metrics?x=1");
+        assert!(parse_request_head(b"garbage\r\n\r\n").is_none());
+        assert!(parse_request_head(b"\xff\xfe binary").is_none());
+    }
+
+    fn write_tree(root: &Path) {
+        fs::create_dir_all(root.join("2026.12.11/trades")).unwrap();
+        fs::create_dir_all(root.join("empty-dir")).unwrap();
+        fs::write(root.join("sym"), b"AAPL\nMSFT\n").unwrap();
+        fs::write(
+            root.join("2026.12.11/trades/.schema"),
+            b"ts:timestamp\nsym:symbol\n",
+        )
+        .unwrap();
+        fs::write(root.join("2026.12.11/trades/ts"), [1u8; 16]).unwrap();
+        fs::write(root.join("2026.12.11/trades/.closed"), b"").unwrap();
+    }
+
+    fn tree_map(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.insert(
+                        p.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        fs::read(&p).unwrap(),
+                    );
+                }
+            }
+        }
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn backup_restore_roundtrip_and_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let before = tree_map(&src);
+        assert_eq!(count_partitions(&src), (1, 1, 1));
+
+        let backup = tmp.path().join("backup");
+        let report = backup_data_dir(&src, &backup).unwrap();
+        assert_eq!(report.files, before.len());
+        assert!(backup.join(BACKUP_MANIFEST_NAME).is_file());
+        assert!(verify_backup(&backup).is_ok());
+
+        // Backup refuses a non-empty destination.
+        assert!(backup_data_dir(&src, &backup).is_err());
+
+        let restored = tmp.path().join("restored");
+        let report = restore_backup(&backup, &restored).unwrap();
+        assert_eq!(report.files, before.len());
+        assert_eq!(tree_map(&restored), before);
+        assert!(restored.join("empty-dir").is_dir());
+
+        // Restore refuses a non-empty target.
+        assert!(restore_backup(&backup, &restored).is_err());
+
+        // Corruption is detected and the target is untouched.
+        let victim = backup.join(BACKUP_DATA_DIR).join("sym");
+        let mut bytes = fs::read(&victim).unwrap();
+        bytes[0] ^= 0xFF;
+        fs::write(&victim, &bytes).unwrap();
+        let err = verify_backup(&backup).unwrap_err();
+        assert!(err.to_string().contains("CRC"), "{err}");
+        let target = tmp.path().join("should-not-exist");
+        assert!(restore_backup(&backup, &target).is_err());
+        assert!(!target.exists());
+
+        // Overlapping paths are refused.
+        assert!(backup_data_dir(&src, &src.join("backup")).is_err());
+        assert!(restore_backup(&backup, &backup.join("data")).is_err());
+    }
+
+    #[test]
+    fn backup_rejects_missing_source_and_extra_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        backup_data_dir(&src, &backup).unwrap();
+        // An extra unlisted file fails verification.
+        fs::write(backup.join(BACKUP_DATA_DIR).join("extra"), b"x").unwrap();
+        assert!(verify_backup(&backup).is_err());
+        assert!(backup_data_dir(&tmp.path().join("nope"), &tmp.path().join("b2")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_refuses_symlinked_destination_inside_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let inside = src.join("inside-link-target");
+        fs::create_dir_all(&inside).unwrap();
+        let link = tmp.path().join("dest-link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert!(backup_data_dir(&src, &link).is_err());
+        // Nothing was written into the source tree through the link.
+        assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
+    }
+}

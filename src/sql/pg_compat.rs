@@ -247,8 +247,37 @@ impl crate::Engine {
     }
 
     /// Like [`Engine::execute_params`], with per-parameter client type
-    /// OID hints.
+    /// OID hints. Recorded in the metrics registry like
+    /// [`Engine::execute_with_stats`].
     pub fn execute_params_typed(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+    ) -> Result<QueryResult> {
+        let started = std::time::Instant::now();
+        let kind = crate::ops::StatementKind::from_sql(sql);
+        match self.execute_params_typed_inner(sql, params, param_oids) {
+            Ok(r) => {
+                let rows = match &r {
+                    QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
+                        *rows_affected
+                    }
+                    _ => 0,
+                };
+                self.metrics_registry()
+                    .record_statement(kind, false, started.elapsed(), rows);
+                Ok(r)
+            }
+            Err(e) => {
+                self.metrics_registry()
+                    .record_statement(kind, true, started.elapsed(), 0);
+                Err(e)
+            }
+        }
+    }
+
+    fn execute_params_typed_inner(
         &self,
         sql: &str,
         params: &[Value],

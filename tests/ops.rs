@@ -1,0 +1,681 @@
+//! Operability surface tests (see `docs/OPERATIONS.md`):
+//! metrics registry + HTTP endpoints over the engine and the pg
+//! frontend, the binary flags end-to-end, gateway readiness, and
+//! backup/restore byte-identity + corruption detection.
+
+#![cfg(feature = "server")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::SinkExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_postgres::{Client, Config, NoTls};
+
+use esuyo_tsdb::ops::{
+    backup_data_dir, engine_snapshot, restore_backup, start_metrics_server, verify_backup,
+    SnapshotProvider,
+};
+use esuyo_tsdb::pg::{start, AuthMode, PgConfig};
+use esuyo_tsdb::Engine;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn http_request(port: u16, method: &str, path: &str) -> (u16, String) {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect metrics");
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+        .await
+        .expect("read response")
+        .expect("read ok");
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status line");
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+fn http_get_std(port: u16, path: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status: u16 = text.split_whitespace().nth(1)?.parse().ok()?;
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Some((status, body))
+}
+
+fn wait_http(port: u16, path: &str, timeout: Duration) -> (u16, String) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(r) = http_get_std(port, path) {
+            return r;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "metrics port {port} never answered"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn tree_map(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.insert(
+                    p.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    fs::read(&p).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if root.is_dir() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+async fn connect_pg(port: u16) -> Client {
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1")
+        .port(port)
+        .user("esuyo")
+        .dbname("esuyo");
+    let (client, connection) = cfg.connect(NoTls).await.expect("pg connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+// ---------------------------------------------------------------------------
+// Engine-level metrics over HTTP
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn engine_metrics_http_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(Engine::open(dir.path().join("data")).unwrap());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5), ('2026-12-11 10:01:00', 'MSFT', 402.25)")
+        .unwrap();
+    let _ = engine.execute("SELECT sym, px FROM trades").unwrap();
+    assert!(engine.execute("SELEC oops").is_err());
+
+    let provider: SnapshotProvider = {
+        let e = Arc::clone(&engine);
+        Arc::new(move || engine_snapshot(&e))
+    };
+    let metrics = start_metrics_server(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        false,
+        provider,
+    )
+    .await
+    .unwrap();
+    let port = metrics.local_addr().port();
+
+    let (status, body) = http_request(port, "GET", "/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "ok\n");
+
+    let (status, body) = http_request(port, "GET", "/ready").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "ready\n");
+
+    let (status, body) = http_request(port, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("esuyo_up 1\n"), "{body}");
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"create\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"insert\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"select\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"other\",result=\"error\"} 1\n"),
+        "{body}"
+    );
+    assert!(body.contains("esuyo_rows_ingested_total 2\n"), "{body}");
+    assert!(body.contains("esuyo_partitions_total 1\n"), "{body}");
+    assert!(
+        body.contains("esuyo_statement_latency_seconds_count 4\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statement_latency_seconds_bucket{le=\"+Inf\"} 4\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_role{role=\"standalone\"} 1\n"),
+        "{body}"
+    );
+
+    let (status, _) = http_request(port, "GET", "/nope").await;
+    assert_eq!(status, 404);
+    let (status, _) = http_request(port, "POST", "/health").await;
+    assert_eq!(status, 405);
+
+    metrics.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// pg frontend: connections, session statements, COPY, SQL errors
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pg_frontend_metrics_connections_copy_and_errors() {
+    let engine = Arc::new(Engine::in_memory());
+    let reg = engine.metrics_registry();
+    let pg = start(
+        Arc::clone(&engine),
+        PgConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            auth: AuthMode::Trust,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pg_port = pg.local_addr().port();
+
+    let provider: SnapshotProvider = {
+        let e = Arc::clone(&engine);
+        Arc::new(move || engine_snapshot(&e))
+    };
+    let metrics = start_metrics_server(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        false,
+        provider,
+    )
+    .await
+    .unwrap();
+    let mport = metrics.local_addr().port();
+
+    let client = connect_pg(pg_port).await;
+    // Connection accounting rises while the client is connected.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reg.snapshot().connections_current < 1 {
+        assert!(Instant::now() < deadline, "connection never registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client
+        .batch_execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5, 10)")
+        .await
+        .unwrap();
+    let rows = client.simple_query("SELECT COUNT(*) FROM t").await.unwrap();
+    assert!(!rows.is_empty());
+    // Session-level statement answered by the pg layer.
+    client.simple_query("SHOW server_version").await.unwrap();
+    // SQL error (parse failure) reaches the engine and is recorded.
+    assert!(client.simple_query("SELEC oops").await.is_err());
+
+    // COPY FROM: 2 rows in text format.
+    let copy_stmt = client.prepare("COPY t FROM STDIN").await.unwrap();
+    let sink = client.copy_in(&copy_stmt).await.unwrap();
+    tokio::pin!(sink);
+    let payload = "2026-12-11 10:01:00\tMSFT\t402.25\t20\n2026-12-11 10:02:00\tAAPL\t192.0\t30\n";
+    sink.as_mut()
+        .send(bytes::Bytes::copy_from_slice(payload.as_bytes()))
+        .await
+        .unwrap();
+    let copied = sink.as_mut().finish().await.unwrap();
+    assert_eq!(copied, 2);
+
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reg.snapshot().connections_current != 0 {
+        assert!(Instant::now() < deadline, "connection never deregistered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, body) = http_request(mport, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"create\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"insert\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"select\",result=\"success\"}"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"show\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"other\",result=\"error\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"copy\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    // 1 INSERT row + 2 COPY rows.
+    assert!(body.contains("esuyo_rows_ingested_total 3\n"), "{body}");
+    assert!(body.contains("esuyo_connections_total 1\n"), "{body}");
+    assert!(body.contains("esuyo_connections_current 0\n"), "{body}");
+
+    let (status, _) = http_request(mport, "GET", "/health").await;
+    assert_eq!(status, 200);
+    let (status, _) = http_request(mport, "GET", "/ready").await;
+    assert_eq!(status, 200);
+
+    metrics.shutdown().await;
+    pg.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Backup / restore: byte-identical, query-identical, corruption refused
+// ---------------------------------------------------------------------------
+
+#[test]
+fn backup_restore_roundtrip_query_identical_and_corruption_detected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let expected_rows: Vec<Vec<Option<String>>>;
+    {
+        let engine = Engine::open(&data).unwrap();
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .unwrap();
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5, 10), ('2026-12-11 10:01:00', 'MSFT', 402.25, 20)")
+            .unwrap();
+        match engine
+            .execute("SELECT ts, sym, px, qty FROM trades ORDER BY ts")
+            .unwrap()
+        {
+            esuyo_tsdb::QueryResult::Rows(rs) => expected_rows = rs.to_text_rows(),
+            esuyo_tsdb::QueryResult::Command { .. } => panic!("expected rows"),
+        }
+    }
+    // The server is stopped now; snapshot the tree we will back up.
+    let before = tree_map(&data);
+    assert!(!before.is_empty(), "data dir must contain files");
+
+    let backup = tmp.path().join("backup");
+    let report = backup_data_dir(&data, &backup).unwrap();
+    assert_eq!(report.files, before.len());
+    assert!(verify_backup(&backup).is_ok());
+
+    // Destroy the original, restore, and compare bytes + queries.
+    fs::remove_dir_all(&data).unwrap();
+    assert!(!data.exists());
+    let restored = tmp.path().join("restored");
+    let report = restore_backup(&backup, &restored).unwrap();
+    assert_eq!(report.files, before.len());
+    assert_eq!(
+        tree_map(&restored),
+        before,
+        "restored tree must be byte-identical"
+    );
+
+    let engine = Engine::open(&restored).unwrap();
+    match engine
+        .execute("SELECT ts, sym, px, qty FROM trades ORDER BY ts")
+        .unwrap()
+    {
+        esuyo_tsdb::QueryResult::Rows(rs) => assert_eq!(rs.to_text_rows(), expected_rows),
+        esuyo_tsdb::QueryResult::Command { .. } => panic!("expected rows"),
+    }
+    drop(engine);
+
+    // Refusal: non-empty restore target is left untouched.
+    let nonempty = tmp.path().join("nonempty");
+    fs::create_dir_all(&nonempty).unwrap();
+    fs::write(nonempty.join("keepme"), b"precious").unwrap();
+    assert!(restore_backup(&backup, &nonempty).is_err());
+    assert_eq!(fs::read(nonempty.join("keepme")).unwrap(), b"precious");
+
+    // Corruption: flip a byte in the backed-up data; verify and
+    // restore both refuse, and the restore target is not created.
+    let victim: PathBuf = backup
+        .join("data")
+        .join("2026.12.11")
+        .join("trades")
+        .join("px");
+    let mut bytes = fs::read(&victim).unwrap();
+    assert!(!bytes.is_empty());
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, &bytes).unwrap();
+    let err = verify_backup(&backup).unwrap_err();
+    assert!(err.to_string().contains("px"), "{err}");
+    let target = tmp.path().join("corrupt-target");
+    assert!(restore_backup(&backup, &target).is_err());
+    assert!(!target.exists());
+}
+
+// ---------------------------------------------------------------------------
+// Binaries end-to-end: server flags + admin backup/restore CLI,
+// gateway readiness semantics, non-loopback refusal
+// ---------------------------------------------------------------------------
+
+fn spawn_server_bin(args: &[String], stderr_path: &Path) -> ChildGuard {
+    let stderr = fs::File::create(stderr_path).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_esuyo-server"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn esuyo-server");
+    ChildGuard(child)
+}
+
+#[tokio::test]
+async fn server_binary_metrics_flag_and_offline_backup_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let pg_port = free_port();
+    let mport = free_port();
+    let log = tmp.path().join("server.log");
+    let mut child = spawn_server_bin(
+        &[
+            "--data-dir".into(),
+            data.to_string_lossy().into_owned(),
+            "--listen".into(),
+            format!("127.0.0.1:{pg_port}"),
+            "--auth".into(),
+            "trust".into(),
+            "--metrics-listen".into(),
+            format!("127.0.0.1:{mport}"),
+        ],
+        &log,
+    );
+
+    let (status, body) = wait_http(mport, "/health", Duration::from_secs(10));
+    assert_eq!(
+        status,
+        200,
+        "health body={body} log={}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    let (status, _) = http_request(mport, "GET", "/ready").await;
+    assert_eq!(status, 200);
+
+    // Ingest over the wire, then confirm the metrics endpoint saw it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = loop {
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1")
+            .port(pg_port)
+            .user("esuyo")
+            .dbname("esuyo");
+        match cfg.connect(NoTls).await {
+            Ok((client, connection)) => {
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                break client;
+            }
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "pg port never answered; log={}",
+                    fs::read_to_string(&log).unwrap_or_default()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    client
+        .batch_execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5)")
+        .await
+        .unwrap();
+    drop(client);
+
+    let (status, body) = http_request(mport, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("esuyo_statements_total{kind=\"insert\",result=\"success\"} 1\n"),
+        "{body}"
+    );
+    assert!(body.contains("esuyo_rows_ingested_total 1\n"), "{body}");
+    // CREATE may leave an empty partition for the current date beside
+    // the inserted row's partition; require at least the inserted one.
+    let partitions: f64 = body
+        .lines()
+        .find_map(|l| l.strip_prefix("esuyo_partitions_total "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("partitions gauge");
+    assert!(partitions >= 1.0, "partitions={partitions} body={body}");
+
+    child.kill();
+
+    // Offline CLI: backup -> restore -> byte-identical; corruption
+    // detected by verify and refused by restore.
+    let bin = env!("CARGO_BIN_EXE_esuyo-server");
+    let backup = tmp.path().join("backup");
+    let out = Command::new(bin)
+        .args(["admin", "backup"])
+        .arg(&data)
+        .arg(&backup)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("BACKUP files="));
+
+    let restored = tmp.path().join("restored");
+    let out = Command::new(bin)
+        .args(["admin", "restore"])
+        .arg(&backup)
+        .arg(&restored)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(tree_map(&restored), tree_map(&data));
+
+    let victim = backup.join("data").join("sym");
+    let mut bytes = fs::read(&victim).unwrap();
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, &bytes).unwrap();
+    let out = Command::new(bin)
+        .args(["admin", "verify"])
+        .arg(&backup)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "verify must fail on a corrupted backup"
+    );
+    let target = tmp.path().join("corrupt-target");
+    let out = Command::new(bin)
+        .args(["admin", "restore"])
+        .arg(&backup)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "restore must refuse a corrupted backup"
+    );
+    assert!(!target.exists());
+}
+
+#[test]
+fn server_binary_refuses_non_loopback_metrics_without_opt_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("server.log");
+    let mut child = spawn_server_bin(
+        &[
+            "--data-dir".into(),
+            tmp.path().join("data").to_string_lossy().into_owned(),
+            "--listen".into(),
+            format!("127.0.0.1:{}", free_port()),
+            "--auth".into(),
+            "trust".into(),
+            "--metrics-listen".into(),
+            format!("0.0.0.0:{}", free_port()),
+        ],
+        &log,
+    );
+    let status = wait_exit(&mut child.0, Duration::from_secs(10))
+        .expect("server must exit refusing non-loopback metrics");
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "log={}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        text.contains("metrics"),
+        "log should explain refusal: {text}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_binary_metrics_readiness_without_leader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("gateway.log");
+    let pg_port = free_port();
+    let dummy_repl = free_port();
+    let mport = free_port();
+    let gw_port = free_port();
+    let stderr = fs::File::create(&log).unwrap();
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_esuyo-gateway"))
+            .args([
+                "--listen",
+                &format!("127.0.0.1:{gw_port}"),
+                "--node",
+                &format!("127.0.0.1:{pg_port}@127.0.0.1:{dummy_repl}"),
+                "--auth",
+                "trust",
+                "--backend-auth",
+                "trust",
+                "--metrics-listen",
+                &format!("127.0.0.1:{mport}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn esuyo-gateway"),
+    );
+
+    // No node answers its repl status poll: process healthy, not ready.
+    let (status, body) = wait_http(mport, "/health", Duration::from_secs(10));
+    assert_eq!(
+        status,
+        200,
+        "health body={body} log={}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    let (status, body) = http_request(mport, "GET", "/ready").await;
+    assert_eq!(status, 503, "ready body={body}");
+    let (status, body) = http_request(mport, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("esuyo_gateway_nodes_total 1\n"), "{body}");
+    assert!(
+        body.contains("esuyo_gateway_healthy_nodes_total 0\n"),
+        "{body}"
+    );
+    assert!(body.contains("esuyo_gateway_leader_known 0\n"), "{body}");
+    assert!(body.contains("esuyo_ready 0\n"), "{body}");
+
+    child.kill();
+}

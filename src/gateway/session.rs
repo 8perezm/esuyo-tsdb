@@ -50,6 +50,10 @@ struct FrontendMsg {
 struct RecordedStmt {
     /// Full Parse frame (tag + length + payload) for replay.
     frame: Vec<u8>,
+    /// Original SQL text (also inside `frame`); kept directly so the
+    /// metrics wrapper can classify Execute-only batches, which carry
+    /// no SQL of their own.
+    sql: String,
     class: Class,
     hint: Option<Hint>,
     virtual_kind: Option<VirtualQuery>,
@@ -96,6 +100,40 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// First SQL text carried by a batch (simple `Query` payload, else
+/// the first extended-protocol `Parse`, else the recorded SQL of the
+/// first `Bind`'s statement), for metrics classification only — the
+/// text itself is never retained by the metrics layer.
+fn batch_sql_text(
+    msgs: &[FrontendMsg],
+    statements: &HashMap<String, RecordedStmt>,
+) -> Option<String> {
+    for m in msgs {
+        if m.tag == b'Q' {
+            if let Some(q) = parse_query(&m.payload) {
+                return Some(q);
+            }
+        }
+    }
+    for m in msgs {
+        if m.tag == b'P' {
+            if let Some((_, q)) = parse_parse(&m.payload) {
+                return Some(q);
+            }
+        }
+    }
+    for m in msgs {
+        if m.tag == b'B' {
+            if let Some((_, stmt)) = parse_bind(&m.payload) {
+                if let Some(rec) = statements.get(&stmt) {
+                    return Some(rec.sql.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------
 // Session state
 // ---------------------------------------------------------------------
@@ -129,6 +167,10 @@ struct Session {
     start_params: BackendStartParams,
     pid: i32,
     spread_counter: u64,
+    /// Set by the relay loop when the backend sends an
+    /// `ErrorResponse` during the current attempt; consumed (and
+    /// reset) by `attempt_on_node`'s metrics wrapper.
+    attempt_saw_error: bool,
 }
 
 impl Session {
@@ -644,6 +686,7 @@ pub async fn handle_connection(
         },
         pid,
         spread_counter: 0x2545_F491_4F6C_DD1D,
+        attempt_saw_error: false,
     };
 
     // ---- batch loop ----
@@ -848,6 +891,7 @@ impl Session {
                                 class,
                                 hint,
                                 virtual_kind,
+                                sql: query,
                             },
                         );
                         plan.decision = combine(plan.decision, class);
@@ -1336,7 +1380,50 @@ impl Session {
         Ok(())
     }
 
+    /// Metrics wrapper around [`Self::attempt_on_node_inner`]:
+    /// records one statement attempt (kind from the batch's first
+    /// simple-Query/Parse SQL, error if the backend sent an
+    /// `ErrorResponse` or the attempt transport-failed/was refused
+    /// as not-leader). Retried batches count once per attempt;
+    /// client-gone attempts are not recorded. Rows ingested are not
+    /// knowable at the gateway (backend `CommandComplete` tags are
+    /// relayed undecoded) and stay 0 here.
+    #[allow(clippy::too_many_arguments)]
     async fn attempt_on_node<R, W>(
+        &mut self,
+        node: usize,
+        msgs: &[FrontendMsg],
+        plan: &BatchPlan,
+        read: &mut R,
+        write: &mut W,
+        suppress_not_leader: bool,
+    ) -> AttemptOutcome
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let kind = crate::ops::StatementKind::from_sql(
+            &batch_sql_text(msgs, &self.statements).unwrap_or_default(),
+        );
+        let started = std::time::Instant::now();
+        self.attempt_saw_error = false;
+        let outcome = self
+            .attempt_on_node_inner(node, msgs, plan, read, write, suppress_not_leader)
+            .await;
+        if !matches!(outcome, AttemptOutcome::ClientGone) {
+            let is_error = self.attempt_saw_error
+                || matches!(
+                    outcome,
+                    AttemptOutcome::TransportFailed { .. } | AttemptOutcome::RefusedNotLeader
+                );
+            self.cluster
+                .metrics_registry()
+                .record_statement(kind, is_error, started.elapsed(), 0);
+        }
+        outcome
+    }
+
+    async fn attempt_on_node_inner<R, W>(
         &mut self,
         node: usize,
         msgs: &[FrontendMsg],
@@ -1478,6 +1565,7 @@ impl Session {
                                 continue;
                             }
                             b'E' => {
+                                self.attempt_saw_error = true;
                                 // Phase 7f Bug #23: a 25006 (read-only
                                 // replica / not leader) means this
                                 // backend definitively did not apply

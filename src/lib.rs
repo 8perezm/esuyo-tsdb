@@ -52,6 +52,7 @@ mod database;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
+pub mod ops;
 mod partition;
 #[cfg(feature = "server")]
 pub mod pg;
@@ -64,6 +65,7 @@ mod types;
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::Database;
 pub use error::{Error, Result};
+pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 pub use repl::{
     AckMode, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode, ReplState, Role, Wal,
