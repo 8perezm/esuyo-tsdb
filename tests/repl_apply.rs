@@ -2275,6 +2275,161 @@ fn tx_commit_recorded_start_replays_idempotently_after_meta_gone() {
     );
 }
 
+fn contig_append_entry(start_row: u64, rows: &[(i64, &str, f64)]) -> RecordKind {
+    RecordKind::Append {
+        table: "trades".to_string(),
+        date: esuyo_tsdb::Date::new(2026, 12, 11).expect("date"),
+        start_row,
+        columns: vec![
+            ColumnData::Timestamp(rows.iter().map(|r| r.0).collect()),
+            ColumnData::SymbolStr(rows.iter().map(|r| Some(r.1.to_string())).collect()),
+            ColumnData::Float(rows.iter().map(|r| r.2).collect()),
+        ],
+    }
+}
+
+fn px_values(engine: &Engine, sql: &str) -> Vec<f64> {
+    match engine.execute(sql).expect("query") {
+        QueryResult::Rows(rs) => rs
+            .rows()
+            .iter()
+            .map(|r| match &r[0] {
+                Value::Float(v) => *v,
+                other => panic!("expected float, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn batch_contiguous_same_partition_appends_apply_as_one_run() {
+    // Raft bridge batches look like this at apply: consecutive
+    // Append entries for one partition at contiguous start_rows.
+    // They must land -- in order -- exactly as the per-entry path
+    // landed them, and whole-batch replay must stay idempotent.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = repl_engine(dir.path(), Role::Replica, "r-contig-batch");
+    engine
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: trades_schema(),
+                cluster_by: None,
+            },
+        ))
+        .expect("create");
+    let batch = LogRecord::new(
+        2,
+        1,
+        RecordKind::Batch {
+            entries: vec![
+                contig_append_entry(0, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]),
+                contig_append_entry(2, &[(ts(2), "AAPL", 3.0)]),
+                contig_append_entry(3, &[(ts(3), "GOOG", 4.0), (ts(4), "MSFT", 5.0)]),
+            ],
+        },
+    );
+    engine.apply_log_record(&batch).expect("apply batch");
+    assert_eq!(count(&engine, "trades"), 5);
+    assert_eq!(state.applied_seq(), 2);
+    assert_eq!(
+        px_values(&engine, "SELECT px FROM trades ORDER BY ts"),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        "rows must land in log order"
+    );
+    // Idempotent replay of the same grouped batch (fully
+    // overlapping merged append) must not duplicate rows.
+    engine.apply_log_record(&batch).expect("re-apply batch");
+    assert_eq!(count(&engine, "trades"), 5);
+    // A follow-on batch continuing at the new tail still chains.
+    let next = LogRecord::new(
+        3,
+        1,
+        RecordKind::Batch {
+            entries: vec![
+                contig_append_entry(5, &[(ts(5), "AAPL", 6.0)]),
+                contig_append_entry(6, &[(ts(6), "MSFT", 7.0)]),
+            ],
+        },
+    );
+    engine.apply_log_record(&next).expect("apply next batch");
+    assert_eq!(count(&engine, "trades"), 7);
+    assert_eq!(
+        px_values(&engine, "SELECT px FROM trades ORDER BY ts"),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    );
+}
+
+#[test]
+fn batch_non_contiguous_or_mismatched_appends_fall_back_and_error() {
+    // Grouping must never paper over a gap between entries (the
+    // merged append would silently "fill" rows that were never
+    // logged) nor a per-column variant mismatch: both keep the
+    // per-entry semantics and surface the usual errors.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-contig-gap");
+    engine
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: trades_schema(),
+                cluster_by: None,
+            },
+        ))
+        .expect("create");
+    // Gap: second entry claims start 5 after a 1-row first entry.
+    let gapped = LogRecord::new(
+        2,
+        1,
+        RecordKind::Batch {
+            entries: vec![
+                contig_append_entry(0, &[(ts(0), "AAPL", 1.0)]),
+                contig_append_entry(5, &[(ts(5), "MSFT", 2.0)]),
+            ],
+        },
+    );
+    assert!(
+        matches!(engine.apply_log_record(&gapped), Err(Error::LogGap(_))),
+        "gap between batch entries must surface LogGap, nothing hidden"
+    );
+    // Deferred publish: the first entry's physical rows stay
+    // invisible after the failed record (existing semantics).
+    assert_eq!(count(&engine, "trades"), 0);
+    // Variant mismatch on a contiguous entry (Real where the schema
+    // says Float/DOUBLE): not groupable, per-entry CorruptLog.
+    let mismatched = LogRecord::new(
+        3,
+        1,
+        RecordKind::Batch {
+            entries: vec![
+                contig_append_entry(0, &[(ts(0), "AAPL", 1.0)]),
+                RecordKind::Append {
+                    table: "trades".to_string(),
+                    date: esuyo_tsdb::Date::new(2026, 12, 11).expect("date"),
+                    start_row: 1,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![ts(1)]),
+                        ColumnData::SymbolStr(vec![Some("MSFT".to_string())]),
+                        ColumnData::Real(vec![2.0]),
+                    ],
+                },
+            ],
+        },
+    );
+    assert!(
+        matches!(
+            engine.apply_log_record(&mismatched),
+            Err(Error::CorruptLog(_))
+        ),
+        "variant-mismatched contiguous entry must fail per-entry validation"
+    );
+}
+
 /// Minimal `tx_engine` variant over a caller-provided tempdir root
 /// (so the test above can reopen the same root afterwards).
 fn tx_engine_in(dir: &tempfile::TempDir, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
@@ -2304,4 +2459,59 @@ fn ts_values(engine: &Engine, sql: &str) -> Vec<i64> {
             .collect(),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+/// Grouped apply must number new symbols exactly as entry-by-entry
+/// apply does: a replica that replayed the same appends one record at
+/// a time has to hold identical dictionary and column bytes.
+#[test]
+fn grouped_batch_numbers_symbols_like_single_appends() {
+    let column = |name: &str, ty| esuyo_tsdb::ColumnDef::new(name, ty).expect("c");
+    let schema = vec![
+        column("ts", esuyo_tsdb::ColumnType::Timestamp),
+        column("sym", esuyo_tsdb::ColumnType::Symbol),
+        column("venue", esuyo_tsdb::ColumnType::Symbol),
+    ];
+    let text = |v: &str| Some(v.to_string());
+    let entry = |start_row: u64, sym: &str, venue: &str| RecordKind::Append {
+        table: "quotes".to_string(),
+        date: esuyo_tsdb::Date::new(2026, 12, 11).expect("date"),
+        start_row,
+        columns: vec![
+            ColumnData::Timestamp(vec![ts(start_row as i64)]),
+            ColumnData::SymbolStr(vec![text(sym)]),
+            ColumnData::SymbolStr(vec![text(venue)]),
+        ],
+    };
+    let entries = vec![
+        entry(0, "AAPL", "XNAS"),
+        entry(1, "IBM", "XNYS"),
+        entry(2, "MSFT", "BATS"),
+    ];
+    let apply = |records: Vec<RecordKind>| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-sym-order");
+        let create = RecordKind::CreateTable {
+            name: "quotes".to_string(),
+            schema: schema.clone(),
+            cluster_by: None,
+        };
+        for (seq, kind) in std::iter::once(create).chain(records).enumerate() {
+            engine
+                .apply_log_record(&LogRecord::new(seq as u64 + 1, 1, kind))
+                .expect("apply");
+        }
+        let part = dir.path().join("2026.12.11").join("quotes");
+        let columns: Vec<Vec<u8>> = ["sym", "venue"]
+            .iter()
+            .map(|c| std::fs::read(part.join(c)).expect("column"))
+            .collect();
+        (
+            std::fs::read(dir.path().join("sym")).expect("dictionary"),
+            columns,
+        )
+    };
+    let one_by_one = apply(entries.clone());
+    let grouped = apply(vec![RecordKind::Batch { entries }]);
+    assert_eq!(one_by_one, grouped);
 }
