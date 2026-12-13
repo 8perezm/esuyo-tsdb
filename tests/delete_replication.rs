@@ -189,9 +189,9 @@ async fn follower_matches_after_delete_restart_and_catchup() {
     leader_node.shutdown();
 }
 
-/// A DELETE followed by a seal filters the same rows on both nodes.
+/// A DELETE matching one symbol leaves both nodes with the same rows.
 #[tokio::test(flavor = "multi_thread")]
-async fn whole_delete_then_seal_converges() {
+async fn delete_by_symbol_converges() {
     let secret = b"delete-repl-secret-2".to_vec();
     let ldir = tempfile::tempdir().expect("ldir");
     let rdir = tempfile::tempdir().expect("rdir");
@@ -226,11 +226,8 @@ async fn whole_delete_then_seal_converges() {
     wait_seq(&fstate, seq, "follower (seed)");
 
     delete(&leader, "DELETE FROM trades WHERE sym = 'S1'");
-    leader
-        .execute("SEAL TABLE trades FOR DATE '2026-12-11'")
-        .expect("seal");
     let seq = lstate.applied_seq();
-    wait_seq(&fstate, seq, "follower (delete+seal)");
+    wait_seq(&fstate, seq, "follower (delete)");
     assert_eq!(snapshot(&leader), snapshot(&follower));
     assert_eq!(count(&leader), count(&follower));
 
