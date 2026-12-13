@@ -728,6 +728,14 @@ impl Engine {
                     rt.ensure_leader_read_blocking()?;
                 }
                 let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                // Contract backstop for every SELECT family: never
+                // report success after the deadline/cancel fired,
+                // even if some internal exit (typed-aggregate merge,
+                // finalize/symbol materialisation, a fast path)
+                // last checked before expiry. Writes do not pass
+                // through here: past their point of no return they
+                // complete despite a later cancel by design.
+                stats.check_cancel()?;
                 QueryResult::Rows(rs)
             }
             _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
