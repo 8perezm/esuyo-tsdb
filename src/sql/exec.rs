@@ -1345,6 +1345,18 @@ pub(crate) fn append_partitioned(
             pre_visible.insert(*date, handle.row_count_for_date(*date)?);
         }
     }
+    // A failure below truncates this statement's partitions by
+    // position, so none of them may be sealed (permuted) meanwhile.
+    // Only a statement spanning several dates can do that to itself:
+    // its append to a newer date auto-seals the older ones.
+    let held_dates: Vec<Date> = if partitions.len() > 1 {
+        partitions.iter().map(|(date, _)| *date).collect()
+    } else {
+        Vec::new()
+    };
+    for date in &held_dates {
+        handle.set_auto_seal_hold(*date, true);
+    }
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
     let mut touched: Vec<Date> = Vec::with_capacity(partitions.len());
@@ -1365,6 +1377,9 @@ pub(crate) fn append_partitioned(
                         }
                     }
                 }
+                for date in &held_dates {
+                    handle.set_auto_seal_hold(*date, false);
+                }
                 return Err(match rollback_err {
                     Some(rb) => Error::OutcomeUnknown(format!(
                         "standalone append failed ({e}); rollback to pre-statement \
@@ -1378,6 +1393,13 @@ pub(crate) fn append_partitioned(
     // ONE publish-write hold for the whole statement (see
     // `TableHandle::publish_visible_batch`).
     handle.publish_visible_batch(&publish_targets);
+    for date in &held_dates {
+        handle.set_auto_seal_hold(*date, false);
+    }
+    // Run the seal the hold postponed: nothing can roll back now.
+    if let Some(newest) = held_dates.iter().max() {
+        handle.auto_seal_older(*newest);
+    }
     Ok(total_rows)
 }
 

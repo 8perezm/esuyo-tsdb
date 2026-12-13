@@ -442,6 +442,13 @@ pub struct Table {
     schema: Vec<ColumnDef>,
     symbols: Arc<Mutex<SymbolDictionary>>,
     writers: Arc<Mutex<WritersState>>,
+    /// Partitions whose auto-seal is currently held off: an open
+    /// in-place tx tail, or a standalone statement that may roll
+    /// back by truncation. Sealing permutes physical rows, which
+    /// would scramble positional tails / statement rows; only the
+    /// `append`-triggered auto-seal consults this (explicit seals
+    /// defer via the tx registry / commit lock separately).
+    auto_seal_holds: Arc<Mutex<HashSet<Date>>>,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
     /// Shared with the owning [`crate::Database`]: true when the
@@ -464,6 +471,7 @@ impl Table {
             schema,
             symbols,
             writers: Arc::new(Mutex::new(WritersState::new())),
+            auto_seal_holds: Arc::new(Mutex::new(HashSet::new())),
             cluster_by: None,
             read_only,
         }
@@ -527,6 +535,18 @@ impl Table {
     /// if any. Unvalidated: callers check it names a symbol column.
     pub(crate) fn seal_column_for_date(&self, date: Date) -> Option<String> {
         self.seal_column_for(&self.partition_path(date))
+    }
+
+    /// Hold (or release) the `append`-triggered auto-seal of `date`
+    /// (see the `auto_seal_holds` field). Idempotent: holding an
+    /// already-held date or releasing an unheld one is a no-op.
+    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
+        let mut holds = crate::lock(&self.auto_seal_holds);
+        if held {
+            holds.insert(date);
+        } else {
+            holds.remove(&date);
+        }
     }
 
     /// Table name (its directory inside each date partition).
@@ -1035,15 +1055,19 @@ impl Table {
 
     /// Seal every unsealed, unclosed partition strictly older than
     /// `before` (best effort; see `append`).
-    fn maybe_auto_seal_older(&self, before: Date) {
+    pub(crate) fn maybe_auto_seal_older(&self, before: Date) {
         let Some(col) = self.cluster_by.clone() else {
             return;
         };
         let Ok(dates) = self.partitions() else {
             return;
         };
+        // Held partitions (open in-place tx tails, in-flight
+        // standalone statements) must not be permuted: abort /
+        // rollback truncation addresses rows positionally.
+        let holds = crate::lock(&self.auto_seal_holds).clone();
         for date in dates {
-            if date >= before {
+            if date >= before || holds.contains(&date) {
                 continue;
             }
             let root = self.partition_path(date);
