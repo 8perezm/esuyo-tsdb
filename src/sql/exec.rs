@@ -2895,15 +2895,17 @@ impl SourceSelection {
     }
 }
 
-/// Extract `(symbol column index, symbol ids)` from the first usable
-/// `sym = 'X'` / `sym IN (...)` conjunct. Unknown texts resolve to no
-/// ids (the pruning layer normally short-circuits those queries).
+/// Extract `(symbol column index, conjunct index, symbol ids)` from
+/// the first usable `sym = 'X'` / `sym IN (...)` conjunct. Unknown
+/// texts resolve to no ids (the pruning layer normally
+/// short-circuits those queries). The conjunct index lets callers
+/// record which conjunct a resulting selection enforces exactly.
 fn grouped_symbol_ids(
     conjuncts: &[Expr],
     schema: &[ColumnDef],
     dict: &SymSnapshot,
     now_ns: i64,
-) -> Option<(usize, Vec<u32>)> {
+) -> Option<(usize, usize, Vec<u32>)> {
     let col_idx = |e: &Expr| -> Option<usize> {
         match e {
             Expr::Column { idx, .. } => schema
@@ -2913,7 +2915,7 @@ fn grouped_symbol_ids(
             _ => None,
         }
     };
-    for conjunct in conjuncts {
+    for (ci, conjunct) in conjuncts.iter().enumerate() {
         match conjunct {
             Expr::Binary {
                 op: BinaryOp::Eq,
@@ -2931,7 +2933,7 @@ fn grouped_symbol_ids(
                 match const_value(other, dict, now_ns) {
                     Some(Value::Text(text)) => {
                         let ids = dict.resolve(&text).into_iter().collect();
-                        return Some((idx, ids));
+                        return Some((idx, ci, ids));
                     }
                     Some(Value::Null) => return None,
                     _ => continue,
@@ -2962,7 +2964,7 @@ fn grouped_symbol_ids(
                     }
                 }
                 if usable {
-                    return Some((idx, ids));
+                    return Some((idx, ci, ids));
                 }
             }
             _ => {}
@@ -3330,9 +3332,82 @@ fn trim_selection_topk(
     }
 }
 
+/// Whether `conjunct` is a designated-ts bound comparison (or a
+/// fully-constant `BETWEEN`) of exactly the forms
+/// [`prune_from_where`] folds into the inclusive
+/// `[Pruning::lo, Pruning::hi]` bounds. Such a conjunct is enforced
+/// by any selection intersected with those bounds — provided a real
+/// lower bound (`lo > i64::MIN`) was applied, which also excludes
+/// NULL-ts rows (sentinel `i64::MIN` compares below every real bound,
+/// but a NULL comparison is UNKNOWN, not true; with no lower bound
+/// the intersected slice can still contain NULL-ts rows).
+fn conjunct_ts_bound(
+    conjunct: &Expr,
+    designated: Option<usize>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> bool {
+    let Some(ti) = designated else {
+        return false;
+    };
+    match conjunct {
+        Expr::Binary {
+            op, left, right, ..
+        } if matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::GtEq | BinaryOp::LtEq
+        ) =>
+        {
+            normalize_cmp(op, left.as_ref(), right.as_ref(), ti, dict, now_ns)
+                .0
+                .is_some()
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            is_designated_column(expr, ti)
+                && const_timestamp(low, dict, now_ns).is_some()
+                && const_timestamp(high, dict, now_ns).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Per-conjunct "selection enforces this conjunct exactly" mask for
+/// [`attr_selection`]: `ts_exact` marks every [`conjunct_ts_bound`]
+/// conjunct (only when the selection was actually intersected with
+/// pruning bounds carrying a `> i64::MIN` lower bound);
+/// `sym_conjunct` marks the one symbol eq/IN conjunct the selection
+/// was built from. Callers may skip re-evaluating masked conjuncts
+/// over the selected rows: every selected row satisfies them (the
+/// Q11 shape: parted symbol slice intersected with the day window
+/// discharges all three WHERE conjuncts).
+fn selection_enforced_mask(
+    conjuncts: &[Expr],
+    designated: Option<usize>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    ts_exact: bool,
+    sym_conjunct: Option<usize>,
+) -> Vec<bool> {
+    conjuncts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            sym_conjunct == Some(i) || (ts_exact && conjunct_ts_bound(c, designated, dict, now_ns))
+        })
+        .collect()
+}
+
 /// Compute the attribute selection for one partition source. Falls back
 /// to the full range whenever attributes are disabled, unavailable, or
 /// the grouped candidate is not selective enough (<= 10% of rows).
+///
+/// Also returns the per-conjunct enforced mask (see
+/// [`selection_enforced_mask`]) aligned with `conjuncts`.
 #[allow(clippy::too_many_arguments)]
 fn attr_selection(
     handle: &TableHandle,
@@ -3345,12 +3420,17 @@ fn attr_selection(
     dict: &SymSnapshot,
     now_ns: i64,
     use_attributes: bool,
-) -> SourceSelection {
+) -> (SourceSelection, Vec<bool>) {
     let rows = source.row_count();
     let full = SourceSelection::Range(0..rows);
+    let no_mask = || vec![false; conjuncts.len()];
     if !use_attributes || rows == 0 {
-        return full;
+        return (full, no_mask());
     }
+    // A ts intersect/trim only discharges ts conjuncts when it
+    // applied a lower bound above the NULL sentinel (see
+    // `conjunct_ts_bound`).
+    let lo_exact = pruning.lo.is_some_and(|v| v != i64::MIN);
     // Sorted-timestamp narrowing.
     let ts_range: Option<std::ops::Range<usize>> = if let (Some(ts_idx), Some(def)) =
         (designated, designated.and_then(|i| schema.get(i)))
@@ -3399,7 +3479,7 @@ fn attr_selection(
             }
             _ => None,
         };
-        if let Some((gcol, ids)) = grouped_symbol_ids(conjuncts, schema, dict, now_ns) {
+        if let Some((gcol, gci, ids)) = grouped_symbol_ids(conjuncts, schema, dict, now_ns) {
             if gcol == pcol {
                 let (lo, hi) = (pruning.lo, pruning.hi);
                 let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
@@ -3415,7 +3495,21 @@ fn attr_selection(
                     }
                 }
                 if !tail_nonempty {
-                    return SourceSelection::Ranges(ranges);
+                    // Exact symbol slices, ts-intersected when a ts
+                    // slice was available: both conjunct kinds are
+                    // discharged (ts only under the lo_exact guard).
+                    let ts_exact = ts_slice.is_some() && lo_exact;
+                    return (
+                        SourceSelection::Ranges(ranges),
+                        selection_enforced_mask(
+                            conjuncts,
+                            designated,
+                            dict,
+                            now_ns,
+                            ts_exact,
+                            Some(gci),
+                        ),
+                    );
                 }
                 let mut positions: Vec<u32> = Vec::new();
                 for r in &ranges {
@@ -3433,7 +3527,15 @@ fn attr_selection(
                 }
                 positions.sort_unstable();
                 positions.dedup();
-                return SourceSelection::Positions(positions);
+                // Tail rows carry arbitrary symbols, so only the ts
+                // conjuncts are discharged here (body slices were
+                // intersected and tail rows ts-filtered, both only
+                // when `ts_slice` was available).
+                let ts_exact = ts_slice.is_some() && lo_exact;
+                return (
+                    SourceSelection::Positions(positions),
+                    selection_enforced_mask(conjuncts, designated, dict, now_ns, ts_exact, None),
+                );
             }
         }
         // Timestamp-window-only probe over a fully sealed body.
@@ -3451,12 +3553,15 @@ fn attr_selection(
                         ranges.push(sl);
                     }
                 }
-                return SourceSelection::Ranges(ranges);
+                return (
+                    SourceSelection::Ranges(ranges),
+                    selection_enforced_mask(conjuncts, designated, dict, now_ns, lo_exact, None),
+                );
             }
         }
     }
     // Grouped-index positions for a selective symbol predicate.
-    if let Some((col_idx, ids)) = grouped_symbol_ids(conjuncts, schema, dict, now_ns) {
+    if let Some((col_idx, gci, ids)) = grouped_symbol_ids(conjuncts, schema, dict, now_ns) {
         let col_name = schema.get(col_idx).map(|c| c.name.clone());
         let index: Option<Arc<crate::attributes::GroupIndex>> = match source {
             PartitionSource::Disk { partition, .. } => col_name
@@ -3479,18 +3584,32 @@ fn attr_selection(
             }
             // Selectivity gate: at most ~10% of the partition.
             if positions.len().saturating_mul(10) <= rows {
+                let ts_trimmed = ts_range.is_some();
                 if let Some(range) = &ts_range {
                     let start = positions.partition_point(|&p| (p as usize) < range.start);
                     let end = positions.partition_point(|&p| (p as usize) < range.end);
                     positions = positions.get(start..end).unwrap_or(&[]).to_vec();
                 }
-                return SourceSelection::Positions(positions);
+                return (
+                    SourceSelection::Positions(positions),
+                    selection_enforced_mask(
+                        conjuncts,
+                        designated,
+                        dict,
+                        now_ns,
+                        ts_trimmed && lo_exact,
+                        Some(gci),
+                    ),
+                );
             }
         }
     }
     match ts_range {
-        Some(r) => SourceSelection::Range(r),
-        None => full,
+        Some(r) => (
+            SourceSelection::Range(r),
+            selection_enforced_mask(conjuncts, designated, dict, now_ns, lo_exact, None),
+        ),
+        None => (full, no_mask()),
     }
 }
 
@@ -7474,6 +7593,7 @@ pub fn execute_select<'a>(
                             now_ns,
                             engine.use_attributes(),
                         )
+                        .0
                     })
                     .collect();
                 if engine.use_attributes() {
@@ -7554,6 +7674,7 @@ pub fn execute_select<'a>(
                             now_ns,
                             engine.use_attributes(),
                         )
+                        .0
                     })
                     .collect();
                 if engine.use_attributes() {
@@ -8239,6 +8360,91 @@ fn relcol_key_cmp(
     }
 }
 
+/// Single-key already-ordered check over a typed `i64` slice
+/// (Long / Timestamp; both sentinels are `i64::MIN`), replicating
+/// [`relcol_key_cmp`] for one key: ordered iff no adjacent pair is
+/// strictly greater under the item's NULL placement / DESC.
+fn rel_slice_ordered_i64(
+    vals: &[i64],
+    item: &OrderItem,
+    cancel: Option<&CancelToken>,
+) -> Result<bool> {
+    let nulls_first = item.nulls_first.unwrap_or(item.desc);
+    for (pair, w) in vals.windows(2).enumerate() {
+        if pair & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let (a, b) = (w[0], w[1]);
+        let a_null = a == i64::MIN;
+        let b_null = b == i64::MIN;
+        match (a_null, b_null) {
+            (true, true) => {}
+            (true, false) => {
+                if !nulls_first {
+                    return Ok(false);
+                }
+            }
+            (false, true) => {
+                if nulls_first {
+                    return Ok(false);
+                }
+            }
+            (false, false) => {
+                if item.desc {
+                    if b > a {
+                        return Ok(false);
+                    }
+                } else if b < a {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Float variant of [`rel_slice_ordered_i64`] (NaN = NULL);
+/// non-NaN comparison matches [`relcol_key_cmp`]'s `partial_cmp`
+/// (including `-0.0 == 0.0`).
+fn rel_slice_ordered_f64(
+    vals: &[f64],
+    item: &OrderItem,
+    cancel: Option<&CancelToken>,
+) -> Result<bool> {
+    let nulls_first = item.nulls_first.unwrap_or(item.desc);
+    for (pair, w) in vals.windows(2).enumerate() {
+        if pair & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let (a, b) = (w[0], w[1]);
+        let a_null = a.is_nan();
+        let b_null = b.is_nan();
+        match (a_null, b_null) {
+            (true, true) => {}
+            (true, false) => {
+                if !nulls_first {
+                    return Ok(false);
+                }
+            }
+            (false, true) => {
+                if nulls_first {
+                    return Ok(false);
+                }
+            }
+            (false, false) => {
+                if item.desc {
+                    if b > a {
+                        return Ok(false);
+                    }
+                } else if b < a {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Plain-column row-result shortcut over a materialised relation
 /// (Phase 7d item 5): when the projection and ORDER BY are plain
 /// columns whose kinds convert directly, the WHERE clause keeps
@@ -8308,18 +8514,48 @@ fn try_plain_relation_result(
         }
     }
     // Already-ordered check over typed values (identity perm).
+    // Single Long/Timestamp/Float key: tight typed slice scan;
+    // anything else keeps the generic per-pair `relcol_key_cmp`.
     if !order_idx.is_empty() && rel.len > 1 {
-        for pair in 0..rel.len - 1 {
-            if pair % CHUNK_ROWS == 0 {
-                check_token(cancel)?;
-            }
-            for (oi, &idx) in order_idx.iter().enumerate() {
-                let ord = relcol_key_cmp(&rel.cols[idx], pair, pair + 1, &plan.order_by[oi], dict);
-                if ord == std::cmp::Ordering::Greater {
-                    return Ok(None);
+        let mut handled = false;
+        if order_idx.len() == 1 {
+            let item = &plan.order_by[0];
+            match &rel.cols[order_idx[0]] {
+                RelCol::Long(v) if v.len() >= rel.len => {
+                    handled = true;
+                    if !rel_slice_ordered_i64(&v[..rel.len], item, cancel)? {
+                        return Ok(None);
+                    }
                 }
-                if ord != std::cmp::Ordering::Equal {
-                    break;
+                RelCol::Timestamp(v) if v.len() >= rel.len => {
+                    handled = true;
+                    if !rel_slice_ordered_i64(&v[..rel.len], item, cancel)? {
+                        return Ok(None);
+                    }
+                }
+                RelCol::Float(v) if v.len() >= rel.len => {
+                    handled = true;
+                    if !rel_slice_ordered_f64(&v[..rel.len], item, cancel)? {
+                        return Ok(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !handled {
+            for pair in 0..rel.len - 1 {
+                if pair % CHUNK_ROWS == 0 {
+                    check_token(cancel)?;
+                }
+                for (oi, &idx) in order_idx.iter().enumerate() {
+                    let ord =
+                        relcol_key_cmp(&rel.cols[idx], pair, pair + 1, &plan.order_by[oi], dict);
+                    if ord == std::cmp::Ordering::Greater {
+                        return Ok(None);
+                    }
+                    if ord != std::cmp::Ordering::Equal {
+                        break;
+                    }
                 }
             }
         }
@@ -8656,9 +8892,11 @@ fn compute_window_columns(
     // across definitions partitioned by the same column instead of
     // rebuilding them (counting sort + packed scan) per function.
     let mut perm_cache = WindowPermCache::new();
+    let mut identity_cache = WindowIdentityCache::new();
     for (wi, def) in plan.windows.iter().enumerate() {
         let t0 = exec_profile_enabled().then(std::time::Instant::now);
-        let col = compute_window_column_fast(def, rel, &mut perm_cache, cancel);
+        let col =
+            compute_window_column_fast(def, rel, &mut perm_cache, &mut identity_cache, cancel);
         // The fast path reports cancellation as a decline (`None`);
         // surface it here instead of falling through to generic.
         check_token(cancel)?;
@@ -8912,12 +9150,173 @@ impl WindowPermCache {
     }
 }
 
+/// Single-entry cache for the identity-order verdicts (storage-order
+/// partition segments + within-segment order check), shared across
+/// window definitions with the same partition column and order key:
+/// Q11's lag and avg previously each paid a full segment scan plus a
+/// full adjacent-pair order scan over the same slice. `key`:
+/// `(partition col, order col, desc, nulls_first)` with `None`
+/// components for absent partition/order keys; a `None` outer key
+/// means empty cache. Created fresh per `compute_window_columns`
+/// call over one relation, so a key match implies identical slices.
+type WindowIdentityKey = (Option<usize>, Option<usize>, bool, Option<bool>);
+
+struct WindowIdentityCache {
+    key: Option<WindowIdentityKey>,
+    segments: Option<Vec<(usize, usize)>>,
+    ordered: bool,
+}
+
+impl WindowIdentityCache {
+    fn new() -> Self {
+        WindowIdentityCache {
+            key: None,
+            segments: None,
+            ordered: false,
+        }
+    }
+}
+
+/// Storage-order symbol segment scan for the identity fast path:
+/// segments of equal id iff ids are non-decreasing (NULL ==
+/// `SYMBOL_NULL` == `u32::MAX` therefore sorts last, matching the
+/// counting-sort group order). Outer `None` = cancelled, inner
+/// `None` = not grouped (decline to the generic path).
+fn identity_symbol_segments(
+    ids: &[u32],
+    cancel: Option<&CancelToken>,
+) -> Option<Option<Vec<(usize, usize)>>> {
+    let n = ids.len();
+    if n == 0 {
+        return Some(Some(vec![(0, 0)]));
+    }
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (i, w) in ids.windows(2).enumerate() {
+        let row = i + 1;
+        if row & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+            return None;
+        }
+        let (prev, cur) = (w[0], w[1]);
+        if cur < prev {
+            return Some(None);
+        }
+        if cur != prev {
+            segs.push((start, row));
+            start = row;
+        }
+    }
+    segs.push((start, n));
+    Some(Some(segs))
+}
+
+/// Within-segment order check over a typed `i64` slice (Long /
+/// Timestamp; both use `i64::MIN` as the NULL sentinel), replicating
+/// the packed/oriented semantics exactly: NULLs sort first iff
+/// `nulls_first_eff`, non-NULLs ascend iff `!desc`. Outer `None` =
+/// cancelled. Callers guarantee `vals.len() >= every segment end`.
+fn identity_ordered_i64(
+    vals: &[i64],
+    segs: &[(usize, usize)],
+    desc: bool,
+    nulls_first_eff: bool,
+    cancel: Option<&CancelToken>,
+) -> Option<bool> {
+    for &(gs, ge) in segs {
+        if gs & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+            return None;
+        }
+        for (i, w) in vals[gs..ge].windows(2).enumerate() {
+            let row = gs + i + 1;
+            if row & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                return None;
+            }
+            let (a, b) = (w[0], w[1]);
+            let a_null = a == i64::MIN;
+            let b_null = b == i64::MIN;
+            match (a_null, b_null) {
+                (true, true) => {}
+                (true, false) => {
+                    if !nulls_first_eff {
+                        return Some(false);
+                    }
+                }
+                (false, true) => {
+                    if nulls_first_eff {
+                        return Some(false);
+                    }
+                }
+                (false, false) => {
+                    if desc {
+                        if b > a {
+                            return Some(false);
+                        }
+                    } else if b < a {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// Float variant of [`identity_ordered_i64`] (NaN = NULL);
+/// non-NaN comparison matches the packed-bits order (including
+/// `-0.0 == 0.0`).
+fn identity_ordered_f64(
+    vals: &[f64],
+    segs: &[(usize, usize)],
+    desc: bool,
+    nulls_first_eff: bool,
+    cancel: Option<&CancelToken>,
+) -> Option<bool> {
+    for &(gs, ge) in segs {
+        if gs & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+            return None;
+        }
+        for (i, w) in vals[gs..ge].windows(2).enumerate() {
+            let row = gs + i + 1;
+            if row & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                return None;
+            }
+            let (a, b) = (w[0], w[1]);
+            let a_null = a.is_nan();
+            let b_null = b.is_nan();
+            match (a_null, b_null) {
+                (true, true) => {}
+                (true, false) => {
+                    if !nulls_first_eff {
+                        return Some(false);
+                    }
+                }
+                (false, true) => {
+                    if nulls_first_eff {
+                        return Some(false);
+                    }
+                }
+                (false, false) => {
+                    if desc {
+                        if b > a {
+                            return Some(false);
+                        }
+                    } else if b < a {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
 /// Typed fast path for one window definition. `None` = shape not
 /// covered (caller falls back to the generic implementation).
 fn compute_window_column_fast(
     def: &WindowDef,
     rel: &Relation,
     perm_cache: &mut WindowPermCache,
+    identity_cache: &mut WindowIdentityCache,
     cancel: Option<&CancelToken>,
 ) -> Option<RelCol> {
     // Cancellation inside this `Option`-returning fast path is
@@ -8941,11 +9340,14 @@ fn compute_window_column_fast(
         Some(idx) => Some(WinCol::from_rel(rel, idx)?),
     };
     // Order key: none or one plain numeric column.
+    let mut order_col_idx: Option<usize> = None;
     let order: Option<(WinCol<'_>, bool, Option<bool>)> = match def.order_by.len() {
         0 => None,
         1 => {
             let item = &def.order_by[0];
-            let col = WinCol::from_rel(rel, win_plain_column(&item.expr)?)?;
+            let oidx = win_plain_column(&item.expr)?;
+            order_col_idx = Some(oidx);
+            let col = WinCol::from_rel(rel, oidx)?;
             match col {
                 WinCol::F(_) | WinCol::I(_) | WinCol::T(_) => {
                     Some((col, item.desc, item.nulls_first))
@@ -8999,128 +9401,247 @@ fn compute_window_column_fast(
             || (matches!(def.func, WindowFunc::Agg(AggFunc::Avg | AggFunc::Sum))
                 && matches!(&def.frame, Some(fr) if fr.rows));
         if let (Some(vals), true) = (float_arg, func_ok) {
+            // Segments + ordered verdict, cached across window
+            // definitions sharing this partition+order spec (Q11's
+            // lag and avg previously each re-scanned both).
             // Segments: storage-order runs of equal partition key
             // (symbol ids non-decreasing, NULL group last — the same
             // group order the counting-sort permutation produces;
             // SYMBOL_NULL == u32::MAX sorts after every real id).
-            let segments: Option<Vec<(usize, usize)>> = match &part_col {
-                None => Some(vec![(0, n)]),
-                Some(WinCol::S(ids)) if ids.len() >= n => {
-                    let mut segs: Vec<(usize, usize)> = Vec::new();
-                    let mut start = 0usize;
-                    let mut grouped = true;
-                    for row in 1..n {
-                        let (prev, cur) = (ids[row - 1], ids[row]);
-                        if cur < prev {
-                            grouped = false;
-                            break;
-                        }
-                        if cur != prev {
-                            segs.push((start, row));
-                            start = row;
-                        }
+            let cache_key = (
+                part_col_idx,
+                order_col_idx,
+                order.as_ref().is_some_and(|(_, desc, _)| *desc),
+                order.as_ref().and_then(|(_, _, nf)| *nf),
+            );
+            let (segments, ordered) = if identity_cache.key == Some(cache_key) {
+                (identity_cache.segments.clone(), identity_cache.ordered)
+            } else {
+                let segments: Option<Vec<(usize, usize)>> = match &part_col {
+                    None => Some(vec![(0, n)]),
+                    Some(WinCol::S(ids)) if ids.len() >= n => {
+                        identity_symbol_segments(&ids[..n], cancel)?
                     }
-                    if grouped {
-                        segs.push((start, n));
-                        Some(segs)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            // Storage order == sorted order within every segment.
-            let ordered = match (&order, &segments) {
-                (None, Some(_)) => true,
-                (Some((ocol, desc, nulls_first)), Some(segs)) => {
-                    let nffe = (*nulls_first).unwrap_or(*desc);
-                    let oriented = |row: usize| -> (u8, u64) {
-                        match ocol.packed(row) {
-                            None => (if nffe { 0 } else { 1 }, 0),
-                            Some(p) => (if nffe { 1 } else { 0 }, if *desc { !p } else { p }),
-                        }
-                    };
-                    let mut ok = true;
-                    for &(gs, ge) in segs {
-                        let mut prev: Option<(u8, u64)> = None;
-                        for row in gs..ge {
-                            let cur = oriented(row);
-                            if let Some(pv) = prev {
-                                if cur < pv {
-                                    ok = false;
-                                    break;
-                                }
+                    _ => None,
+                };
+                // Storage order == sorted order within every segment
+                // (typed slice scans; slices shorter than `n` decline
+                // to the generic path via `ordered == false`).
+                let ordered_opt: Option<bool> = match (&order, &segments) {
+                    (None, Some(_)) => Some(true),
+                    (Some((ocol, desc, nulls_first)), Some(segs)) => {
+                        let nffe = (*nulls_first).unwrap_or(*desc);
+                        match ocol {
+                            WinCol::I(v) | WinCol::T(v) if v.len() >= n => {
+                                identity_ordered_i64(v, segs, *desc, nffe, cancel)
                             }
-                            prev = Some(cur);
-                        }
-                        if !ok {
-                            break;
+                            WinCol::F(v) if v.len() >= n => {
+                                identity_ordered_f64(v, segs, *desc, nffe, cancel)
+                            }
+                            _ => Some(false),
                         }
                     }
-                    ok
-                }
-                _ => false,
+                    _ => Some(false),
+                };
+                let ordered = ordered_opt?;
+                identity_cache.key = Some(cache_key);
+                identity_cache.segments = segments.clone();
+                identity_cache.ordered = ordered;
+                (segments, ordered)
             };
             if let (Some(segs), true) = (segments, ordered) {
                 let mut outv = vec![f64::NAN; n];
                 if matches!(def.func, WindowFunc::Lag | WindowFunc::Lead) {
                     let is_lag = matches!(def.func, WindowFunc::Lag);
-                    // i128: a u64 offset above i64::MAX must stay
-                    // "always out of range", never wrap/overflow.
-                    let off = def.offset as i128;
+                    // u64 compare: an offset above the segment length
+                    // (incl. above i64::MAX) stays "always out of
+                    // range", never wraps. `outv` is pre-filled with
+                    // NaN, so only in-range rows are written; NaNs are
+                    // normalized to canonical `f64::NAN` per element,
+                    // exactly as the old per-row kernel did.
+                    let off = def.offset;
                     for &(gs, ge) in &segs {
-                        let m = (ge - gs) as i64;
-                        for i in 0..m {
-                            let target: i128 = if is_lag {
-                                i as i128 - off
+                        if cancelled_at(gs) {
+                            return None;
+                        }
+                        let m = ge - gs;
+                        if m == 0 || off >= m as u64 {
+                            continue;
+                        }
+                        if off == 0 {
+                            for (ci, dst_chunk) in outv[gs..ge].chunks_mut(CHUNK_ROWS).enumerate() {
+                                if cancelled_at(gs + ci * CHUNK_ROWS) {
+                                    return None;
+                                }
+                                let src_start = gs + ci * CHUNK_ROWS;
+                                let src = &vals[src_start..src_start + dst_chunk.len()];
+                                for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
+                                    *d = if s.is_nan() { f64::NAN } else { s };
+                                }
+                            }
+                        } else {
+                            let offu = off as usize;
+                            if is_lag {
+                                for (ci, dst_chunk) in
+                                    outv[gs + offu..ge].chunks_mut(CHUNK_ROWS).enumerate()
+                                {
+                                    if cancelled_at(gs + offu + ci * CHUNK_ROWS) {
+                                        return None;
+                                    }
+                                    let src_start = gs + ci * CHUNK_ROWS;
+                                    let src = &vals[src_start..src_start + dst_chunk.len()];
+                                    for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
+                                        *d = if s.is_nan() { f64::NAN } else { s };
+                                    }
+                                }
                             } else {
-                                i as i128 + off
-                            };
-                            if target >= 0 && target < m as i128 {
-                                let v = vals[gs + target as usize];
-                                outv[gs + i as usize] = if v.is_nan() { f64::NAN } else { v };
+                                for (ci, dst_chunk) in
+                                    outv[gs..ge - offu].chunks_mut(CHUNK_ROWS).enumerate()
+                                {
+                                    if cancelled_at(gs + ci * CHUNK_ROWS) {
+                                        return None;
+                                    }
+                                    let src_start = gs + offu + ci * CHUNK_ROWS;
+                                    let src = &vals[src_start..src_start + dst_chunk.len()];
+                                    for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
+                                        *d = if s.is_nan() { f64::NAN } else { s };
+                                    }
+                                }
                             }
                         }
                     }
                 } else if let WindowFunc::Agg(func) = &def.func {
                     let is_avg = matches!(func, AggFunc::Avg);
                     let fr = def.frame.as_ref().unwrap();
-                    for &(gs, ge) in &segs {
-                        let m = ge - gs;
-                        // Identical recurrence to the generic path:
-                        // pref[i+1] = pref[i] + (x or 0), cnt likewise.
-                        let mut pref = vec![0f64; m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for i in 0..m {
-                            let x = vals[gs + i];
-                            let (v, c) = if x.is_nan() { (0.0, 0u64) } else { (x, 1u64) };
-                            pref[i + 1] = pref[i] + v;
-                            cnt[i + 1] = cnt[i] + c;
+                    // Trailing / unbounded frames keep the exact
+                    // prefix recurrence (`pref += x or 0`, cnt
+                    // likewise, output `pref[r+1] - pref[l]`) while
+                    // avoiding the per-segment `m+1` prefix vectors:
+                    // `UnboundedPreceding..CurrentRow` (and
+                    // `Preceding(k)..CurrentRow` with `k >= m`, where
+                    // the frame clamps to the segment start) needs
+                    // only running scalars; a smaller `Preceding(k)`
+                    // keeps the last `k+1` prefix pairs in a rotating
+                    // ring. Offsets above `i64::MAX` keep the old
+                    // prefix-vector path below (its `as i64` frame
+                    // arithmetic is preserved verbatim there), as do
+                    // all other frames.
+                    let trailing_k: Option<Option<u64>> = match (&fr.start, &fr.end) {
+                        (FrameBound::UnboundedPreceding, FrameBound::CurrentRow) => Some(None),
+                        (FrameBound::Preceding(k), FrameBound::CurrentRow)
+                            if *k <= i64::MAX as u64 =>
+                        {
+                            Some(Some(*k))
                         }
-                        let mi = m as i64;
-                        for i in 0..m {
-                            let ii = i as i64;
-                            let l_raw = match &fr.start {
-                                FrameBound::UnboundedPreceding => 0,
-                                FrameBound::Preceding(k) => ii - *k as i64,
-                                FrameBound::CurrentRow => ii,
-                                FrameBound::Following(k) => ii + *k as i64,
-                                FrameBound::UnboundedFollowing => mi,
-                            };
-                            let r_raw = match &fr.end {
-                                FrameBound::UnboundedPreceding => -1,
-                                FrameBound::Preceding(k) => ii - *k as i64,
-                                FrameBound::CurrentRow => ii,
-                                FrameBound::Following(k) => ii + *k as i64,
-                                FrameBound::UnboundedFollowing => mi - 1,
-                            };
-                            if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
-                                let l = l_raw.max(0) as usize;
-                                let r = r_raw.min(mi - 1) as usize;
-                                let c = cnt[r + 1] - cnt[l];
-                                if c > 0 {
-                                    let s = pref[r + 1] - pref[l];
-                                    outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                        _ => None,
+                    };
+                    for &(gs, ge) in &segs {
+                        if cancelled_at(gs) {
+                            return None;
+                        }
+                        let m = ge - gs;
+                        enum Trail {
+                            Unbounded,
+                            Ring(usize),
+                            Prefix,
+                        }
+                        let mode = match trailing_k {
+                            Some(None) => Trail::Unbounded,
+                            Some(Some(k)) if k >= m as u64 => Trail::Unbounded,
+                            Some(Some(k)) => Trail::Ring(k as usize),
+                            None => Trail::Prefix,
+                        };
+                        match mode {
+                            Trail::Unbounded => {
+                                let mut pref = 0f64;
+                                let mut cnt = 0u64;
+                                for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                    if cancelled_at(gs + i) {
+                                        return None;
+                                    }
+                                    pref += if x.is_nan() { 0.0 } else { x };
+                                    cnt += if x.is_nan() { 0 } else { 1 };
+                                    if cnt > 0 {
+                                        outv[gs + i] =
+                                            if is_avg { pref / cnt as f64 } else { pref };
+                                    }
+                                }
+                            }
+                            Trail::Ring(k) => {
+                                // Ring of prefix pairs pref[i] (before
+                                // row i); cap k+1 retains pref[i-k]
+                                // for the frame start. Slot rotates
+                                // per row; the lag slot is
+                                // (slot + 1) % cap == (i - k) % cap.
+                                let cap = k + 1;
+                                let mut ring: Vec<(f64, u64)> = vec![(0.0, 0); cap];
+                                let mut pref = 0f64;
+                                let mut cnt = 0u64;
+                                let mut slot = 0usize;
+                                for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                    if cancelled_at(gs + i) {
+                                        return None;
+                                    }
+                                    ring[slot] = (pref, cnt);
+                                    pref += if x.is_nan() { 0.0 } else { x };
+                                    cnt += if x.is_nan() { 0 } else { 1 };
+                                    let (lag_pref, lag_cnt) = if i >= k {
+                                        let lag_slot = if slot + 1 == cap { 0 } else { slot + 1 };
+                                        ring[lag_slot]
+                                    } else {
+                                        (0.0, 0)
+                                    };
+                                    let c = cnt - lag_cnt;
+                                    if c > 0 {
+                                        let s = pref - lag_pref;
+                                        outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                    }
+                                    slot = if slot + 1 == cap { 0 } else { slot + 1 };
+                                }
+                            }
+                            Trail::Prefix => {
+                                // Identical recurrence to the generic
+                                // path: pref[i+1] = pref[i] + (x or 0).
+                                let mut pref = vec![0f64; m + 1];
+                                let mut cnt = vec![0u64; m + 1];
+                                for i in 0..m {
+                                    if cancelled_at(gs + i) {
+                                        return None;
+                                    }
+                                    let x = vals[gs + i];
+                                    let (v, c) = if x.is_nan() { (0.0, 0u64) } else { (x, 1u64) };
+                                    pref[i + 1] = pref[i] + v;
+                                    cnt[i + 1] = cnt[i] + c;
+                                }
+                                let mi = m as i64;
+                                for i in 0..m {
+                                    if cancelled_at(gs + i) {
+                                        return None;
+                                    }
+                                    let ii = i as i64;
+                                    let l_raw = match &fr.start {
+                                        FrameBound::UnboundedPreceding => 0,
+                                        FrameBound::Preceding(k) => ii - *k as i64,
+                                        FrameBound::CurrentRow => ii,
+                                        FrameBound::Following(k) => ii + *k as i64,
+                                        FrameBound::UnboundedFollowing => mi,
+                                    };
+                                    let r_raw = match &fr.end {
+                                        FrameBound::UnboundedPreceding => -1,
+                                        FrameBound::Preceding(k) => ii - *k as i64,
+                                        FrameBound::CurrentRow => ii,
+                                        FrameBound::Following(k) => ii + *k as i64,
+                                        FrameBound::UnboundedFollowing => mi - 1,
+                                    };
+                                    if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
+                                        let l = l_raw.max(0) as usize;
+                                        let r = r_raw.min(mi - 1) as usize;
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c > 0 {
+                                            let s = pref[r + 1] - pref[l];
+                                            outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -11064,7 +11585,7 @@ fn try_sample_by_parted(
     let sym_filter_ids: Option<std::collections::HashSet<u32>> = {
         let conjuncts = where_conjuncts(plan);
         match grouped_symbol_ids(&conjuncts, &schema, dict_ref, now_ns) {
-            Some((gcol, ids)) if gcol == key_idx => Some(ids.into_iter().collect()),
+            Some((gcol, _, ids)) if gcol == key_idx => Some(ids.into_iter().collect()),
             _ => None,
         }
     };
@@ -11908,7 +12429,7 @@ fn latest_on_candidates(
     let conjuncts = where_conjuncts(plan);
     let sym_filter: Option<Vec<u32>> =
         match grouped_symbol_ids(&conjuncts, &plan.schema, dict_ref, now_ns) {
-            Some((gcol, ids)) if gcol == kidx => Some(ids),
+            Some((gcol, _, ids)) if gcol == kidx => Some(ids),
             _ => None,
         };
     // slot (symbol id, None = NULL) -> (ts, source idx, pos)
@@ -13246,7 +13767,7 @@ fn materialize_table(
     }
     let prof = exec_profile_enabled();
     let t_sel = prof.then(std::time::Instant::now);
-    let sels: Vec<SourceSelection> = sources
+    let sel_pairs: Vec<(SourceSelection, Vec<bool>)> = sources
         .iter()
         .zip(src_dates.iter())
         .map(|(source, date)| {
@@ -13264,8 +13785,8 @@ fn materialize_table(
             )
         })
         .collect();
-    stats.rows_scanned += sels.iter().map(|s| s.len() as u64).sum::<u64>();
-    for (source, sel) in sources.iter().zip(sels.iter()) {
+    stats.rows_scanned += sel_pairs.iter().map(|(s, _)| s.len() as u64).sum::<u64>();
+    for (source, (sel, _)) in sources.iter().zip(sel_pairs.iter()) {
         attr_stats_add(stats, source.row_count(), sel);
     }
     let sel_ms = t_sel.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -13273,7 +13794,20 @@ fn materialize_table(
 
     for (src_idx, source) in sources.iter().enumerate() {
         stats.check_cancel()?;
-        if let SourceSelection::Positions(positions) = &sels[src_idx] {
+        // Conjuncts the selection already enforces exactly (see
+        // `selection_enforced_mask`) are not re-evaluated per row.
+        let enforced = &sel_pairs[src_idx].1;
+        let live_preds: Vec<&Expr> = if enforced.len() == preds.len() {
+            preds
+                .iter()
+                .zip(enforced.iter())
+                .filter(|(_, ex)| !**ex)
+                .map(|(p, _)| p)
+                .collect()
+        } else {
+            preds.iter().collect()
+        };
+        if let SourceSelection::Positions(positions) = &sel_pairs[src_idx].0 {
             for pos_chunk in positions.chunks(CHUNK_ROWS) {
                 stats.check_cancel()?;
                 let mut gathered: Vec<Option<GatheredCol>> =
@@ -13297,11 +13831,11 @@ fn materialize_table(
                     dict: dict_ref,
                     now_ns,
                 };
-                let mask: Option<Vec<bool>> = if preds.is_empty() {
+                let mask: Option<Vec<bool>> = if live_preds.is_empty() {
                     None
                 } else {
                     let mut m = vec![true; chunk.len];
-                    for pred in preds {
+                    for pred in &live_preds {
                         let tri = eval_tri(pred, &chunk)?;
                         for (i, t) in tri.iter().enumerate() {
                             if *t != 1 {
@@ -13339,7 +13873,7 @@ fn materialize_table(
             }
             continue;
         }
-        let scan_ranges: Vec<std::ops::Range<usize>> = match &sels[src_idx] {
+        let scan_ranges: Vec<std::ops::Range<usize>> = match &sel_pairs[src_idx].0 {
             SourceSelection::Range(r) => vec![r.clone()],
             SourceSelection::Ranges(rs) => rs.clone(),
             SourceSelection::Positions(_) => std::iter::once(0..source.row_count()).collect(),
@@ -13379,11 +13913,11 @@ fn materialize_table(
                     dict: dict_ref,
                     now_ns,
                 };
-                let mask: Option<Vec<bool>> = if preds.is_empty() {
+                let mask: Option<Vec<bool>> = if live_preds.is_empty() {
                     None
                 } else {
                     let mut m = vec![true; chunk.len];
-                    for pred in preds {
+                    for pred in &live_preds {
                         let tri = eval_tri(pred, &chunk)?;
                         for (i, t) in tri.iter().enumerate() {
                             if *t != 1 {
@@ -13397,9 +13931,17 @@ fn materialize_table(
                     None => chunk.len,
                     Some(m) => m.iter().filter(|&&k| k).count(),
                 };
+                // Keep-all mask: hand `None` to the append so it
+                // copies slices directly instead of re-scanning the
+                // mask once per column.
+                let append_mask = if kept_count == chunk.len {
+                    None
+                } else {
+                    mask.as_deref()
+                };
                 for (idx, col) in out.cols.iter_mut().enumerate() {
                     match slice_map.get(&idx) {
-                        Some(slice) => append_slice_rows(col, slice, mask.as_deref()),
+                        Some(slice) => append_slice_rows(col, slice, append_mask),
                         None => col.extend_nulls(kept_count),
                     }
                 }
