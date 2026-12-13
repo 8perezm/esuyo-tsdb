@@ -2725,4 +2725,81 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn copy_out_excludes_tombstoned_rows() {
+        // COPY TO runs the engine SELECT (pg/mod.rs copy_out_response),
+        // so rows hidden by a hand-built `.deleted` pointer must not
+        // appear in the COPY payload either (§10.2 / task 4).
+        use crate::partition::{
+            current_layout_desc, live_generation_name, write_deleted_bitmap, DeletedBitmap,
+            DeletedPointer,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = Engine::open(&root).expect("open disk engine");
+            engine
+                .execute("CREATE TABLE cp_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+                .expect("create");
+            engine
+                .execute(
+                    "INSERT INTO cp_t VALUES \
+                     ('2026-12-11 10:00:00', 'AAA', 111.0, 1), \
+                     ('2026-12-11 10:00:01', 'AAA', 222.0, 2), \
+                     ('2026-12-11 10:00:02', 'AAA', 333.0, 3), \
+                     ('2026-12-11 10:00:03', 'AAA', 444.0, 4)",
+                )
+                .expect("seed");
+            scan = text_rows(&engine, "SELECT px FROM cp_t ORDER BY ts")
+                .iter()
+                .map(|r| r[0].as_deref().unwrap().parse::<f64>().unwrap() as i64)
+                .collect();
+        }
+        let deleted: Vec<usize> = scan
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v == 222)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(deleted.len(), 1);
+        let part_root = root.join("2026.12.11").join("cp_t");
+        let mut bm = DeletedBitmap::new(4);
+        bm.set(deleted[0]);
+        write_deleted_bitmap(&part_root, 805, bm.as_bytes()).expect("write bitmap");
+        DeletedPointer::from_bitmap(
+            805,
+            live_generation_name(&part_root),
+            current_layout_desc(&part_root).expect("layout"),
+            &bm,
+        )
+        .write_atomic(&part_root)
+        .expect("write pointer");
+
+        let engine = Engine::open(&root).expect("reopen with tombstones");
+        let spec = parse_copy_spec("COPY cp_t TO STDOUT").expect("out spec");
+        let defs = engine
+            .lookup_table("cp_t")
+            .expect("handle")
+            .schema()
+            .to_vec();
+        let rs = match engine
+            .execute("SELECT ts, sym, px, qty FROM cp_t ORDER BY ts")
+            .expect("select")
+        {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rs.row_count(), 3, "tombstoned row must not materialise");
+        let chunks = encode_copy_out_rs(&spec, &defs, &rs, None).expect("encode copy out");
+        let payload = String::from_utf8(chunks.concat()).expect("utf8 payload");
+        assert!(payload.contains("111"), "live row kept:\n{payload}");
+        assert!(payload.contains("333"), "live row kept:\n{payload}");
+        assert!(payload.contains("444"), "live row kept:\n{payload}");
+        assert!(
+            !payload.contains("222"),
+            "tombstoned row leaked:\n{payload}"
+        );
+    }
 }

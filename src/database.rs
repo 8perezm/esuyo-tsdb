@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::error::{Error, Result};
 use crate::partition::{
     cleanup_partition_generations, cleanup_tx_staging, recover_copy_journals,
-    recover_partition_dir, recover_partition_dir_deferred_cleanup, RecoveryReport,
+    recover_delete_journals, recover_deleted_pointers, recover_partition_dir,
+    recover_partition_dir_deferred_cleanup, RecoveryReport,
 };
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
@@ -871,6 +872,11 @@ impl Database {
         // marker was durable, so this is external damage) — unlike
         // per-partition damage above it propagates.
         recover_copy_journals(&self.root)?;
+        // Design §18 step 3: standalone DELETE journals. COMMIT
+        // journals flip their `.deleted` pointers idempotently (a
+        // short committed bitmap is a hard open error, like COPY's);
+        // torn/commit-less journals are discarded.
+        recover_delete_journals(&self.root)?;
         // Now that journal roll-forward has had its chance to flip
         // renamed generations, superseded-generation cleanup runs.
         // The schema (when readable) enables F-10 adoption of a
@@ -881,6 +887,18 @@ impl Database {
         for root in &partition_roots {
             let schema = read_schema_file(&root.join(".schema")).ok();
             cleanup_partition_generations(root, schema.as_deref())?;
+        }
+        // Design §18 steps 4-5: tombstone pointer validation +
+        // inert/orphan GC, stated against the recovered physical row
+        // counts and the post-cleanup live generation. Partitions
+        // whose schema is unreadable were already reported skipped
+        // above; their pointers are left for the access-time path.
+        // A live-but-corrupt pointer is a hard open error (dropping
+        // it would resurrect acked deletions), so this propagates.
+        for root in &partition_roots {
+            if let Ok(schema) = read_schema_file(&root.join(".schema")) {
+                recover_deleted_pointers(root, &schema)?;
+            }
         }
         // Design §2.4 step 5 (standalone form): orphan tx staging
         // with no live journal is garbage. Replicated roots skip

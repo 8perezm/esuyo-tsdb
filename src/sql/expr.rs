@@ -2275,6 +2275,16 @@ pub struct ChunkView<'a> {
     pub slices: Vec<Option<ChunkCol<'a>>>,
     /// Rows in this chunk.
     pub len: usize,
+    /// Tombstone state for the owning partition (§10.1), when the
+    /// chunk comes from a disk partition with a live `.deleted`
+    /// pointer. `None` = no tombstones (every pre-DELETE path).
+    /// Owned `Arc` (one refcount bump per 64Ki-row chunk) so the
+    /// borrowed chunk view needs no extra lifetime.
+    pub deleted: Option<std::sync::Arc<crate::partition::DeletedState>>,
+    /// Physical row index of this chunk's first row in its
+    /// partition (0 for materialised relations). Tombstone bits are
+    /// addressed `base_row + i`.
+    pub base_row: usize,
     /// Symbol dictionary snapshot for the query.
     pub dict: &'a SymSnapshot,
     /// Query-wide `now()` (ns since epoch).
@@ -2282,6 +2292,24 @@ pub struct ChunkView<'a> {
 }
 
 impl<'a> ChunkView<'a> {
+    /// Whether local row `i` is tombstoned (always false without a
+    /// tombstone state).
+    pub fn deleted_at(&self, i: usize) -> bool {
+        match &self.deleted {
+            Some(state) => state.is_deleted(self.base_row + i),
+            None => false,
+        }
+    }
+
+    /// Whether any row in this chunk is tombstoned (the §10.2 gate
+    /// for the chunk's physical range).
+    pub fn any_deleted(&self) -> bool {
+        match &self.deleted {
+            Some(state) => state.any_deleted_in(self.base_row..self.base_row + self.len),
+            None => false,
+        }
+    }
+
     /// Borrow schema column `idx` as a vector over this chunk.
     pub fn column_vector(&self, idx: usize) -> Result<Vector<'a>> {
         let slice = self
