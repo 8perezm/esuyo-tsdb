@@ -5,6 +5,12 @@
 //! resurrect the failed COPY from its journal.
 
 #![cfg(all(feature = "server", feature = "fault-inject"))]
+// The TX fault point is a process-global one-shot; these tests must be
+// serialized for their whole (async) duration so one cannot disarm
+// another's fault. Each test owns its own current-thread Tokio runtime,
+// so holding this std MutexGuard across awaits cannot deadlock: the
+// competing test is parked on a different runtime, not this one.
+#![allow(clippy::await_holding_lock)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

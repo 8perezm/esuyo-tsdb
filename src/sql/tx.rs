@@ -1249,23 +1249,15 @@ impl crate::Engine {
                                 .and_then(|tx| tx.partitions.get(&part.date))
                                 .and_then(|st| st.allocated_start)
                                 .or_else(|| self.seg_start_read(&part_root, txid));
-                            let start = match known_start {
-                                Some(s) => s,
-                                None => {
-                                    // Allocate, then persist the
-                                    // allocation BEFORE the merge so
-                                    // crash-mid-merge redo truncates to
-                                    // the same start (§3.2).
-                                    let visible = handle.row_count_for_date(part.date)? as u64;
-                                    self.seg_start_write(&part_root, txid, visible)?;
-                                    if let Some(tx) = reg.txs.get_mut(&txid) {
-                                        if let Some(st) = tx.partitions.get_mut(&part.date) {
-                                            st.allocated_start = Some(visible);
-                                        }
-                                    }
-                                    visible
-                                }
-                            };
+                            // The commit record carries the allocated start
+                            // (recorded by the frontend under the mode's
+                            // commit serialization). On a fresh apply/crash
+                            // redo the registry/meta agree with it; on a
+                            // replay after restart both are gone, so the
+                            // record is the only durable source of the
+                            // ORIGINAL start — re-allocating from the current
+                            // visible count would merge the rows twice.
+                            let start = known_start.unwrap_or(part.start_row);
                             let end = start.saturating_add(part.row_count);
                             touched.push(TxTouchedPart {
                                 date: part.date,

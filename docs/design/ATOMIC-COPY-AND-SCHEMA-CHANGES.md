@@ -2023,6 +2023,57 @@ be merged before A1 (recovery-on-open, dict ordering — §1).
    Latency tails are single-run observations from a Python
    threaded client (client scheduling noise included); p50
    conclusions rest on hundreds-to-thousands of samples per cell.
+   **Review-fix pass (rejected-item remediation, same harness,
+   raw-socket client, server timings via `ESUYO_COMMIT_TIMING`):**
+   (i) *Commit failure no longer corrupts live files:* a failed
+   standalone commit rolls every touched partition back to its
+   allocated start and durably deletes the journal COMMIT while
+   still holding the commit lock (failed journal discard/abort now
+   bans writes instead of silently leaving a replayable COMMIT);
+   WAL modes roll back under the same discipline with segments
+   retained for redo (`tests/atomic_copy_rollback.rs`,
+   `tx_fault6_*` in `tests/repl_apply.rs`). (ii) *Sorted flag
+   maintained by the
+   merge:* `merge_segment_into_live` computes and persists the
+   merged `.attrs` ts flag (cached writers are dropped across the
+   merge so no stale `ts_sorted`/`last_ts` survives); `.gidx`/
+   `.parted` need no update — the merge appends beyond the sealed
+   body (`start ≥ body_rows`), so existing indexes stay valid
+   (`tx_segment_backfill_clears_sorted_flag`). (iii) *Replay
+   idempotence bug found by the full suite:* the commit record now
+   carries the allocated segment start — previously a replay after
+   restart re-allocated at the current visible count and merged
+   the rows twice (duplicate rows, then divergent-overlap
+   fail-stop on sealed partitions in the failover tests).
+   Commit pause attribution (server-side, lock-held): manual
+   single-node (the disk server always runs a WAL; true journal
+   standalone is library-only) — 1M existing: 53 ms; 20M existing:
+   1.43 s (byte-moves 1.41 s = 560 MB segment read+write+fsync);
+   20M new-date zero-copy: 24 ms (the 2.6 s client-side window is
+   pre-lock segment fsync, during which INSERTs flow; WAL modes no
+   longer pay it — durable chunk records recreate segments on
+   replay). Raft (3 nodes co-located on one disk): 1M existing
+   proposal+apply 34 ms; 20M existing ~9.5 s (all three nodes merge
+   concurrently); 20M new-date zero-copy 118 ms. INSERT p50 during
+   streaming unchanged from baseline in every cell (manual
+   0.62–0.66 ms vs 0.79–0.82 ms baseline; Raft 1.5–1.6 ms vs
+   1.8–2.0 ms). COPY throughput re-measured old vs new (median of
+   3 alternating, 1M rows): manual empty +5.8%, manual existing
+   −7.7%, Raft empty −2.2%, Raft existing −5.8% — inside the ≤10%
+   budget after dropping the redundant manual commit-time segment
+   fsync (it cost −14.8% on manual existing before removal).
+   **Decision on the commit pause:** the <0.5 s-at-20M target is
+   **missed for merges into non-empty partitions** (1.4 s manual,
+   ~9.5 s co-located Raft) and met for zero-copy publishes into
+   empty partitions. Shrinking it further needs the generation
+   flip (build prefix+segment in a new generation outside the
+   lock, append only meanwhile-INSERTed rows under the lock, flip
+   `CURRENT`); that trades prefix-copy IO (unbounded for very
+   large existing partitions) and a follower-replay rebuild path
+   for pause, and was judged too risky for this pass — the
+   in-place merge under lock is retained, with everything else
+   (segment fsync, journal/WAL write, verification) already
+   outside the lock.
 
 ### Phase B — ALTER TABLE (builds on A4; schema_version is 1 until B4)
 

@@ -1296,8 +1296,9 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
             purpose: TxPurpose::Copy,
         })
         .expect("begin");
-    // Segment-only frontend shape: chunks carry start_row 0; the
-    // start allocates at commit apply.
+    // Segment-only frontend shape: chunks carry start_row 0 (a chunk
+    // offset within the segment); the commit record carries the live
+    // start allocated under the mode's commit serialization.
     let chunk0 = leader
         .log_and_apply(RecordKind::TxChunk {
             txid: 900,
@@ -1345,7 +1346,7 @@ fn tx_snapshot_while_open_installs_blocked_and_replays_without_gap() {
             partitions: vec![TxPartitionCommit {
                 date: d11(),
                 placement: TxPlacement::Segment,
-                start_row: 0,
+                start_row: 2, // allocated at commit (d11 visible after the seed)
                 row_count: 3,
             }],
         })
@@ -2224,6 +2225,54 @@ fn tx_segment_backfill_clears_sorted_flag() {
     assert!(attrs.contains("sorted ts 0"), "flag stays cleared: {attrs}");
     let first_two = ts_values(&engine, "SELECT ts FROM trades ORDER BY ts LIMIT 2");
     assert_eq!(first_two, vec![ts(5), ts(6)]);
+}
+
+/// A commit whose allocated start is carried in the record replays
+/// idempotently even after the registry entry and the `.seg-*--start`
+/// meta are gone (as they are after a restart's staging GC). Without
+/// the recorded start, apply re-allocates at the current visible
+/// count and merges the rows a second time — the duplicate rows then
+/// fail-stop a follower with a divergent-overlap on a sealed
+/// partition (`replica_consistency` failover tests saw this).
+#[test]
+fn tx_commit_recorded_start_replays_idempotently_after_meta_gone() {
+    let _g = tx_lock();
+    let (_dir, engine, _state, root) = tx_engine("tx-replay-idempotent");
+    seed_append(&engine, 2, &[(ts(10), "AAPL", 1.0), (ts(11), "AAPL", 2.0)]);
+    engine.apply_log_record(&tx_begin(3, 300)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            4,
+            300,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                0,
+                &[(ts(12), "AAPL", 3.0), (ts(13), "AAPL", 4.0)],
+            )],
+        ))
+        .expect("chunk");
+    let commit = tx_commit(5, 300, &[(d11(), TxPlacement::Segment, 2, 2)]);
+    engine.apply_log_record(&commit).expect("commit");
+    assert_eq!(count(&engine, "trades"), 4);
+
+    // Simulate post-restart staging GC: the allocated-start meta file
+    // is gone and the commit's registry entry was dropped at publish.
+    let meta = root
+        .join("2026.12.11")
+        .join("trades")
+        .join(".seg-300--start");
+    let _ = std::fs::remove_file(&meta);
+
+    // Replaying the same WAL record must be a no-op: the committed
+    // start (2) still describes the already-published rows.
+    engine.apply_log_record(&commit).expect("commit redo");
+    assert_eq!(
+        count(&engine, "trades"),
+        4,
+        "replay must not duplicate rows"
+    );
 }
 
 /// Minimal `tx_engine` variant over a caller-provided tempdir root

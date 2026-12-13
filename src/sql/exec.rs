@@ -2141,27 +2141,44 @@ impl CopyTxState {
         }
     }
 
-    fn commit_parts(&self) -> Vec<TxPartitionCommit> {
+    /// Build the commit record. For disk `Segment` placements the
+    /// allocated live start is recorded here, while the mode's commit
+    /// serialization is held (manual `repl_write_lock`; Raft write
+    /// gate + pipeline barrier), so `visible` cannot move between this
+    /// and apply. Carrying the start in the WAL record is what makes
+    /// a replay after restart idempotent: the registry and the
+    /// `.seg-*--start` meta are garbage-collected before replay, so
+    /// without it apply would re-allocate at the *current* visible
+    /// count and merge the rows a second time (duplicate rows, then
+    /// a divergent-overlap fail-stop on a sealed partition).
+    fn commit_parts(&self, handle: &TableHandle) -> Result<Vec<TxPartitionCommit>> {
         self.tracks
             .iter()
-            .map(|(date, track)| TxPartitionCommit {
-                date: *date,
-                placement: track.placement,
-                start_row: track.start_row,
-                row_count: track.rows,
+            .map(|(date, track)| {
+                let start_row = if !handle.is_in_memory() && track.placement == TxPlacement::Segment
+                {
+                    handle.row_count_for_date(*date)? as u64
+                } else {
+                    track.start_row
+                };
+                Ok(TxPartitionCommit {
+                    date: *date,
+                    placement: track.placement,
+                    start_row,
+                    row_count: track.rows,
+                })
             })
             .collect()
     }
 
     /// Fsync every landed segment file (and its partition dir) at
-    /// commit. Runs BEFORE any commit lock/gate is taken so the
-    /// INSERT pause stays down to the merge+publish window itself;
-    /// per-chunk fdatasyncs during streaming mean this pass finds
-    /// clean pages. In replicated modes the
-    /// durable WAL chunk records re-create the segment files on
-    /// replay, so this is belt-and-braces there; in standalone
-    /// mode the journal COMMIT written right after is the marker
-    /// that makes these bytes the recovery source of truth.
+    /// commit (standalone journal mode only — the WAL modes skip
+    /// this; see `commit_manual`). Runs BEFORE any commit lock/gate
+    /// is taken so the INSERT pause stays down to the merge+publish
+    /// window itself; per-chunk fdatasyncs during streaming mean
+    /// this pass finds clean pages. In standalone mode the journal
+    /// COMMIT written right after is the marker that makes these
+    /// bytes the recovery source of truth.
     fn fsync_segment_files(&self, engine: &crate::Engine, handle: &TableHandle) -> Result<()> {
         if handle.is_in_memory() {
             return Ok(());
@@ -2328,9 +2345,27 @@ impl CopyTxState {
                     // and a restart can never redo rows the client
                     // was told failed. INSERTs continue normally.
                     if let Some(journal) = self.journal.take() {
-                        let _ = journal.discard();
+                        if let Err(je) = journal.discard() {
+                            // A durable COMMIT we failed to remove would
+                            // be replayed at restart, surfacing rows the
+                            // client was told failed. The physical state
+                            // is now uncertain: stop accepting writes.
+                            engine.ban_writes(format!(
+                                "failed COPY tx {} rollback: journal discard failed: {je}",
+                                self.txid
+                            ));
+                            self.resolved = true;
+                            return Err(e);
+                        }
                     }
-                    let _ = engine.tx_abort_local(self.txid);
+                    if let Err(ae) = engine.tx_abort_local(self.txid) {
+                        engine.ban_writes(format!(
+                            "failed COPY tx {} rollback: abort cleanup failed: {ae}",
+                            self.txid
+                        ));
+                        self.resolved = true;
+                        return Err(e);
+                    }
                     self.resolved = true;
                     return Err(e);
                 }
@@ -2382,16 +2417,30 @@ impl CopyTxState {
         handle: &TableHandle,
         cancel: Option<&CancelToken>,
     ) -> Result<()> {
-        // Fsync segment bytes BEFORE the repl write lock (once at
-        // commit), keeping the lock hold down to log+apply of the
-        // single commit marker. Segment starts allocate at apply
-        // time in log order, so no reservation is needed here.
-        self.fsync_segment_files(engine, handle)?;
+        // No commit-time segment fsync in WAL modes (Raft never had
+        // one): the chunk records are already durable in the WAL
+        // (fsynced before their ack), and replay re-lands the segment
+        // files from them, so crash redo never depends on the leader's
+        // segment files being flushed. (Standalone journal mode DOES
+        // fsync at commit — there the segments are the only copy.)
+        // The allocated start is recorded in the commit record under
+        // the write lock (`commit_parts`), so no reservation is
+        // needed here either.
+        let timing = crate::sql::tx::commit_timing_enabled();
         check_token(cancel)?;
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let t_lock_wait = std::time::Instant::now();
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        if timing {
+            eprintln!(
+                "[commit-timing] manual tx {} repl-lock wait {:?} (INSERTs pause from here)",
+                self.txid,
+                t_lock_wait.elapsed()
+            );
+        }
+        let t_held = std::time::Instant::now();
         check_token(cancel)?;
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
@@ -2400,8 +2449,15 @@ impl CopyTxState {
             txid: self.txid,
             table: self.table.clone(),
             schema_version: CURRENT_SCHEMA_VERSION,
-            partitions: self.commit_parts(),
+            partitions: self.commit_parts(handle)?,
         }])?;
+        if timing {
+            eprintln!(
+                "[commit-timing] manual tx {} lock-held log+apply {:?}",
+                self.txid,
+                t_held.elapsed()
+            );
+        }
         // The record is logged and applied locally; an ack-mode
         // timeout leaves the COPY committed locally (outcome
         // unknown to the client, exactly like a statement ack
@@ -2438,8 +2494,20 @@ impl CopyTxState {
             // applied log with no INSERT able to interleave
             // between allocation and merge. INSERTs wait only for
             // this short window — streaming held nothing.
+            let timing = crate::sql::tx::commit_timing_enabled();
+            let t_gate = std::time::Instant::now();
             let _gate = rt.lock_write_gate();
+            let t_barrier = std::time::Instant::now();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
+            if timing {
+                eprintln!(
+                    "[commit-timing] raft tx {} gate wait {:?}, barrier {:?} (INSERTs pause from gate)",
+                    self.txid,
+                    t_barrier.duration_since(t_gate),
+                    t_barrier.elapsed()
+                );
+            }
+            let t_prop = std::time::Instant::now();
             raft_propose_one(
                 &rt,
                 &state,
@@ -2447,9 +2515,16 @@ impl CopyTxState {
                     txid: self.txid,
                     table: self.table.clone(),
                     schema_version: CURRENT_SCHEMA_VERSION,
-                    partitions: self.commit_parts(),
+                    partitions: self.commit_parts(handle)?,
                 }],
             )?;
+            if timing {
+                eprintln!(
+                    "[commit-timing] raft tx {} proposal+apply {:?}",
+                    self.txid,
+                    t_prop.elapsed()
+                );
+            }
             let outcome = engine.take_tx_outcome(self.txid);
             self.resolved = true;
             Self::map_outcome(outcome)
