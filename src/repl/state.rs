@@ -607,6 +607,21 @@ impl ReplState {
         Ok(())
     }
 
+    /// Force `applied_seq` to `seq` (including downwards) and fsync
+    /// the persisted state. Used only by Raft damaged-log recovery,
+    /// where local state is discarded wholesale and the persisted
+    /// watermark must not keep claiming entries the log no longer
+    /// has; the node then re-syncs from the leader's snapshot.
+    pub fn force_set_applied_persisted(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.applied_seq = seq;
+            self.persist_locked(&g)?;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
     /// Advance `applied_seq` and fsync the persisted state. Used by
     /// snapshot install, where the snapshot seq becomes the new base
     /// and a stale persisted value would misdirect replay.
