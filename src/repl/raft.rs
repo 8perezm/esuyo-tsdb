@@ -1602,7 +1602,7 @@ enum BridgeMsg {
     Admin {
         op: String,
         arg: String,
-        reply: std::sync::mpsc::Sender<std::result::Result<String, String>>,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
     },
 }
 
@@ -1674,6 +1674,7 @@ pub struct RaftRuntime {
     pipeline_cond: Condvar,
     pipeline_submit_lock: Mutex<()>,
     bridge_tx: tokio::sync::mpsc::UnboundedSender<BridgeMsg>,
+    handle: tokio::runtime::Handle,
     faults: Arc<FaultControl>,
     failed: Arc<AtomicBool>,
     failed_reason: Arc<RwLock<Option<String>>>,
@@ -2058,16 +2059,25 @@ impl RaftRuntime {
         }
     }
 
-    /// Blocking admin operation via the bridge loop (`add-node`,
-    /// `remove-node`, `snapshot`). Returns the reply text.
-    pub fn admin_blocking(&self, op: &str, arg: &str) -> std::result::Result<String, String> {
+    /// Async admin operation via the bridge loop (`add-node`,
+    /// `remove-node`, `snapshot`/`compact`). Returns the reply text.
+    ///
+    /// This must stay fully async: the bridge loop is an async task
+    /// on the same runtime, so blocking an async worker on a sync
+    /// reply channel strands the bridge task's wakeup in that
+    /// worker's local run queue (idle workers do not steal it while
+    /// parked) and the operation hangs forever — the pre-fix
+    /// `add-node`/`remove-node`/`snapshot`/`compact` admin hang.
+    /// The reply therefore travels on a tokio oneshot and this
+    /// future only ever pends.
+    pub async fn admin_async(&self, op: &str, arg: &str) -> std::result::Result<String, String> {
         if self.is_failed() {
             return Err(format!(
                 "error: node {} is in raft failed-stop state",
                 self.self_id
             ));
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.bridge_tx
             .send(BridgeMsg::Admin {
                 op: op.to_string(),
@@ -2075,10 +2085,24 @@ impl RaftRuntime {
                 reply: tx,
             })
             .map_err(|_| "error: raft bridge loop stopped".to_string())?;
-        match rx.recv_timeout(Duration::from_secs(150)) {
+        match rx.await {
             Ok(res) => res,
-            Err(_) => Err("error: raft admin operation timed out".to_string()),
+            Err(_) => Err("error: raft bridge loop stopped".to_string()),
         }
+    }
+
+    /// Blocking admin operation via the bridge loop (`add-node`,
+    /// `remove-node`, `snapshot`). Returns the reply text.
+    ///
+    /// Only for callers on a blocking thread (e.g. a
+    /// `spawn_blocking` task or a plain OS thread): it drives
+    /// [`Self::admin_async`] with the runtime handle captured at
+    /// startup. Calling it from an async worker thread panics
+    /// (tokio `block_on` in async context) instead of silently
+    /// deadlocking the runtime the way the old sync-channel wait
+    /// did; async callers must await [`Self::admin_async`].
+    pub fn admin_blocking(&self, op: &str, arg: &str) -> std::result::Result<String, String> {
+        self.handle.block_on(self.admin_async(op, arg))
     }
 
     pub async fn trigger_snapshot(&self) -> std::result::Result<(), String> {
@@ -2461,8 +2485,18 @@ fn bridge_loop(
                     let _ = reply.send(res);
                 }
                 BridgeMsg::Admin { op, arg, reply } => {
-                    let res = admin_once(&raft, &op, &arg).await;
-                    let _ = reply.send(res);
+                    // Spawned like write-reply waits: a membership
+                    // change (learner catch-up + joint-consensus
+                    // commit) or a snapshot can take seconds, and
+                    // awaiting it inline here would stall every
+                    // queued write/read behind it. The Raft core
+                    // serialises the membership change against
+                    // concurrent writes itself.
+                    let raft_c = raft.clone();
+                    rt.spawn(async move {
+                        let res = admin_once(&raft_c, &op, &arg).await;
+                        let _ = reply.send(res);
+                    });
                 }
             }
         }
@@ -2795,6 +2829,7 @@ pub async fn start_raft_node(
         pipeline_cond: Condvar::new(),
         pipeline_submit_lock: Mutex::new(()),
         bridge_tx,
+        handle: tokio::runtime::Handle::current(),
         faults: Arc::clone(&cfg.faults),
         failed: Arc::clone(&failed),
         failed_reason: Arc::clone(&failed_reason),

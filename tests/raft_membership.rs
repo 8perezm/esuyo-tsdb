@@ -11,12 +11,12 @@
 //! the real TCP transport, port 0 allocated first) trimmed to what
 //! membership operations need.
 //!
-//! KNOWN FAILURE (repro kept deliberately, see docs/RAFT.md
-//! §Membership): both tests currently fail deterministically at the
-//! first `add-node` — `admin_command` times out after 30 s
-//! ("replication error: admin timeout") because the server-side
-//! bridge loop never receives `BridgeMsg::Admin`. Fix is in
-//! `src/repl/**`; do not weaken these tests to paper over it.
+//! (Fixed: the admin path used to block an async worker on a sync
+//! reply channel (`admin_blocking` from `handle_conn`), stranding
+//! the bridge task's wakeup in that worker's local run queue so
+//! `BridgeMsg::Admin` was never processed and every admin op timed
+//! out. The path is async end-to-end now — `admin_async` + a tokio
+//! oneshot reply; see `RaftRuntime::admin_async`.)
 //!
 //! Run: `cargo test --features server --test raft_membership`
 
@@ -807,6 +807,60 @@ async fn membership_admin_errors_do_not_change_membership() {
     for node in &cluster.nodes {
         wait_count(node, 20, Duration::from_secs(20)).await;
     }
+    assert_eq!(cluster.nodes[leader].voters(), before);
+
+    cluster.stop_all().await;
+}
+
+/// `snapshot` and `compact` admin operations take the same bridge
+/// path as membership changes (in Raft mode `compact` triggers a
+/// snapshot): they must reply promptly on the leader, change no
+/// membership, and leave the cluster serving writes with every
+/// acknowledged row intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn membership_snapshot_and_compact_admin() {
+    let mut cluster = Cluster::start(3).await;
+    cluster.create_trades_on_leader().await;
+    cluster.insert_batch_on_leader(0, 100).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let before = voter_set(&[1, 2, 3]);
+
+    let reply = admin(&cluster.nodes[leader], "snapshot", "")
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "snapshot admin command failed: {e}; cluster: {}",
+                cluster.all_diag()
+            )
+        });
+    assert!(
+        reply.starts_with("snapshot"),
+        "unexpected snapshot reply: {reply:?}; cluster: {}",
+        cluster.all_diag()
+    );
+
+    let reply = admin(&cluster.nodes[leader], "compact", "")
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "compact admin command failed: {e}; cluster: {}",
+                cluster.all_diag()
+            )
+        });
+    assert!(
+        reply.starts_with("snapshot"),
+        "unexpected compact reply: {reply:?}; cluster: {}",
+        cluster.all_diag()
+    );
+
+    // Membership unchanged; writes still acked everywhere after the
+    // snapshot/compact admin operations.
+    assert_eq!(cluster.nodes[leader].voters(), before);
+    cluster.insert_batch_on_leader(100, 100).await;
+    for node in &cluster.nodes {
+        wait_count(node, 200, Duration::from_secs(30)).await;
+    }
+    assert_byte_identical(&cluster.nodes).await;
     assert_eq!(cluster.nodes[leader].voters(), before);
 
     cluster.stop_all().await;
