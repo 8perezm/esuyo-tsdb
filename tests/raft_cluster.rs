@@ -4178,3 +4178,114 @@ async fn raft_copy_400k_rows_follower_snapshot_catchup() {
     drop(client);
     cluster.stop_all().await;
 }
+
+/// Every node restarts from disk after a COPY followed by more writes
+/// to the same partition, and after a table name was dropped and used
+/// again. Raft re-applies from the last persisted position, over data
+/// that may already be newer than the records.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_nodes_restart_after_copy_and_recreate() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY trades FROM STDIN")
+        .await
+        .expect("copy_in");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2026-12-11 10:00:00\t1\n2026-12-11 10:00:01\t2\n2026-12-11 10:00:02\t3\n",
+    ))
+    .await
+    .expect("send");
+    sink.finish().await.expect("finish");
+    let engine = cluster.nodes[leader].eng();
+    for sql in [
+        "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 4)",
+        "CREATE TABLE other (ts TIMESTAMP, n LONG)",
+        "INSERT INTO other VALUES ('2026-12-11 09:00:00', 1)",
+        "DROP TABLE other",
+        "CREATE TABLE other (ts TIMESTAMP, n LONG)",
+        "INSERT INTO other VALUES ('2026-12-11 12:00:00', 2)",
+    ] {
+        engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(engine);
+    drop(client);
+    cluster.nodes[leader].pg.take().expect("pg").shutdown().await;
+    for node in &cluster.nodes {
+        wait_count(node, 4, Duration::from_secs(20)).await;
+    }
+    for i in 0..3 {
+        cluster.restart_cold(i).await;
+        wait_count(&cluster.nodes[i], 4, Duration::from_secs(30)).await;
+    }
+    cluster.wait_leader(Duration::from_secs(30)).await;
+    for node in &cluster.nodes {
+        wait_count(node, 4, Duration::from_secs(20)).await;
+    }
+    assert_no_failed_nodes(&cluster);
+    assert_byte_identical(&cluster).await;
+}
+
+/// The persisted applied position is written lazily, so after a crash a
+/// node may re-apply a COPY over data that later writes already extended.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_node_reapplies_copy_over_newer_data() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY trades FROM STDIN")
+        .await
+        .expect("copy_in");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2026-12-11 10:00:00\t1\n2026-12-11 10:00:01\t2\n2026-12-11 10:00:02\t3\n",
+    ))
+    .await
+    .expect("send");
+    sink.finish().await.expect("finish");
+    cluster.nodes[leader]
+        .eng()
+        .execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00', 4)")
+        .expect("insert");
+    drop(client);
+    cluster.nodes[leader].pg.take().expect("pg").shutdown().await;
+    for node in &cluster.nodes {
+        wait_count(node, 4, Duration::from_secs(20)).await;
+    }
+    let follower = (leader + 1) % 3;
+    cluster.kill(follower).await;
+    let path = cluster.nodes[follower].root.join(".repl_state");
+    cluster.nodes[follower].engine = None;
+    cluster.nodes[follower].state = None;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let rewound: Vec<&str> = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("applied_seq=") {
+                    "applied_seq=0"
+                } else {
+                    l
+                }
+            })
+            .collect();
+        std::fs::write(&path, rewound.join("\n") + "\n").expect("rewind");
+    }
+    let root = cluster.nodes[follower].root.clone();
+    let id = cluster.nodes[follower].id;
+    let (engine, state) = make_engine(&root, id);
+    cluster.nodes[follower].engine = Some(engine);
+    cluster.nodes[follower].state = Some(state);
+    cluster.restart_warm(follower).await;
+    wait_count(&cluster.nodes[follower], 4, Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_no_failed_nodes(&cluster);
+    assert_byte_identical(&cluster).await;
+}

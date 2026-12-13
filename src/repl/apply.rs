@@ -104,7 +104,25 @@ impl crate::Engine {
                 }
             }
         }
+        if removes_a_table_name(&record.kind) {
+            self.checkpoint_applied()?;
+        }
         Ok(())
+    }
+
+    /// Make everything applied so far durable and record it, so that a
+    /// restart does not replay the log from before this point. Needed
+    /// once a table name is dropped or renamed: the name can be used
+    /// again, and earlier records must not be replayed into the new
+    /// table.
+    pub(crate) fn checkpoint_applied(&self) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        if let Some(root) = self.root() {
+            sync_filesystem(root)?;
+        }
+        state.persist_state()
     }
 
     /// Apply a `Batch` record's entries in order, coalescing runs of
@@ -1204,8 +1222,9 @@ impl crate::Engine {
             state.set_applied(applied)?;
         }
         if count > 0 {
-            // One persisted-state fsync per startup replay, not per record.
-            let _ = state.persist_state();
+            // Once per startup replay, not per record. The data goes to
+            // disk before the state says it did.
+            self.checkpoint_applied()?;
         }
         Ok(count)
     }
@@ -1732,6 +1751,31 @@ impl crate::Engine {
     fn _schema_types(&self, schema: &[crate::types::ColumnDef]) -> Vec<ColumnType> {
         schema.iter().map(|c| c.ty).collect()
     }
+}
+
+fn removes_a_table_name(kind: &RecordKind) -> bool {
+    match kind {
+        RecordKind::DropTable { .. } | RecordKind::RenameTable { .. } => true,
+        RecordKind::Batch { entries } => entries.iter().any(removes_a_table_name),
+        _ => false,
+    }
+}
+
+/// Write out every dirty page of the filesystem holding `root`.
+/// v1 targets Linux; elsewhere this does nothing.
+fn sync_filesystem(root: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let dir = std::fs::File::open(root)?;
+        // SAFETY: `dir` is an open descriptor for the whole call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = root;
+    Ok(())
 }
 
 /// Whether two `Append` column sets have the same shape for
