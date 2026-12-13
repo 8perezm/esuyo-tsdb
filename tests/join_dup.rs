@@ -1445,20 +1445,19 @@ fn hash_join_narrow_storage_keys() {
         ]),
         "short-probe left rows"
     );
-    // WHERE on a narrow column is a pre-existing, loud limitation
-    // (task N2: no SQL column vector for Short/Int/Real storage; the
-    // materialised scan fails the same way). Assert it stays loud --
-    // never a silent empty/wrong result -- in the streaming probe.
-    let werr = engine
-        .execute(
-            "SELECT l.id, r.id FROM sl l JOIN rl r ON l.k = r.k WHERE l.k = 1 ORDER BY l.id, r.id",
-        )
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-    assert!(
-        werr.contains("short/int/real column vectors arrive in task N2"),
-        "where-on-narrow must error loudly, got: {werr:?}"
+    // WHERE on a narrow column, in the streaming probe.
+    assert_eq!(
+        sorted(rows_of(
+            &engine,
+            "SELECT l.id, r.id FROM sl l JOIN rl r ON l.k = r.k WHERE l.k = 1"
+        )),
+        sorted(vec![
+            vec![txt(Some(10)), txt(Some(20))],
+            vec![txt(Some(10)), txt(Some(21))],
+            vec![txt(Some(11)), txt(Some(20))],
+            vec![txt(Some(11)), txt(Some(21))],
+        ]),
+        "where-on-narrow"
     );
     // INT probe vs INT build.
     assert_eq!(

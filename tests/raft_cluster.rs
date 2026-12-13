@@ -3378,28 +3378,36 @@ async fn raft_live_copy_survives_leader_reelection() {
     cluster.heal_all();
     // The healed original still calls itself leader of the old term
     // until it hears from the interim leader, and nobody may vote for
-    // it until its log has caught up with theirs.
+    // it until its log matches theirs. Equal log lengths do not show
+    // that: its old uncommitted tail can be just as long. Wait for the
+    // interim leader to report every node as matched.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let logs: Vec<Option<u64>> = cluster
-            .nodes
-            .iter()
-            .map(|n| {
-                let rt = n.runtime.as_ref().expect("node runtime");
-                let rx = rt.raft_handle().metrics();
-                let last = rx.borrow().last_log_index;
-                last
-            })
-            .collect();
-        if !cluster.nodes[leader].is_leader()
+        let metrics = {
+            let rt = cluster.nodes[interim]
+                .runtime
+                .as_ref()
+                .expect("node runtime");
+            let rx = rt.raft_handle().metrics();
+            let metrics = rx.borrow().clone();
+            metrics
+        };
+        let matched = metrics.replication.as_ref().is_some_and(|peers| {
+            peers.len() == cluster.nodes.len()
+                && peers
+                    .values()
+                    .all(|log| log.as_ref().map(|l| l.index) == metrics.last_log_index)
+        });
+        if matched
+            && !cluster.nodes[leader].is_leader()
             && cluster.nodes[leader].st().term() >= interim_term
-            && logs.iter().all(|l| *l == logs[interim])
         {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "original leader never stepped down and caught up: {logs:?} {}",
+            "original leader never stepped down and caught up: {:?} {}",
+            metrics.replication,
             cluster.nodes[leader].diag()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
