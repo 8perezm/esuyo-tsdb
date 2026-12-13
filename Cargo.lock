@@ -471,6 +471,7 @@ dependencies = [
  "md-5",
  "memmap2",
  "openraft",
+ "parking_lot",
  "pbkdf2",
  "pgwire",
  "rayon",

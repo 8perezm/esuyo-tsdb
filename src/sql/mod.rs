@@ -95,7 +95,7 @@ pub struct Engine {
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
-    repl_write_lock: std::sync::Mutex<()>,
+    repl_write_lock: parking_lot::Mutex<()>,
     /// Opens the WAL at most once (explicit `init_replication` or lazily).
     repl_init: std::sync::Once,
     /// Raft runtime (Phase 6), attached after engine creation by
@@ -123,7 +123,7 @@ impl Engine {
                 symbols: Arc::new(MemSymbols::new()),
             },
             options,
-            repl_write_lock: std::sync::Mutex::new(()),
+            repl_write_lock: parking_lot::Mutex::new(()),
             repl_init: std::sync::Once::new(),
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
@@ -146,7 +146,7 @@ impl Engine {
             catalog: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
-            repl_write_lock: std::sync::Mutex::new(()),
+            repl_write_lock: parking_lot::Mutex::new(()),
             repl_init: std::sync::Once::new(),
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
@@ -206,7 +206,7 @@ impl Engine {
         Arc::clone(&self.metrics)
     }
 
-    pub(crate) fn repl_write_lock(&self) -> &std::sync::Mutex<()> {
+    pub(crate) fn repl_write_lock(&self) -> &parking_lot::Mutex<()> {
         &self.repl_write_lock
     }
 

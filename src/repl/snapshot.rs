@@ -103,10 +103,7 @@ pub fn create_snapshot(
         .root()
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
         .to_path_buf();
-    let _wlock = engine
-        .repl_write_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _wlock = engine.repl_write_lock().lock();
     let _gate = state.snapshot_gate_write();
     let seq = state.applied_seq();
     let term = state.term();
@@ -292,10 +289,7 @@ pub fn install_snapshot(
         .ok_or_else(|| Error::Repl("snapshot install requires an on-disk engine".into()))?
         .to_path_buf();
     verify_dir_against_manifest(incoming_dir, manifest)?;
-    let _wlock = engine
-        .repl_write_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _wlock = engine.repl_write_lock().lock();
     // Failure handling: everything after the engine is closed must
     // leave it usable. Every failure path below rolls back to the
     // pre-install root (when one existed) and reopens the engine +

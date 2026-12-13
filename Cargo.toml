@@ -13,6 +13,7 @@ fault-inject = []
 
 [dependencies]
 file-id = "0.2"
+parking_lot = "0.12"
 memmap2 = "0.9"
 rayon = "1.12.0"
 sqlparser = "0.64.0"
