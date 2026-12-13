@@ -240,6 +240,8 @@ pub struct ReplState {
     changed: Condvar,
     /// Apply (read) vs snapshot metadata (write) gate.
     snapshot_gate: RwLock<()>,
+    /// Set once this node listens for replicas.
+    serves_replicas: std::sync::atomic::AtomicBool,
 }
 
 fn now_ms() -> u128 {
@@ -278,6 +280,7 @@ impl ReplState {
             raft_info: RwLock::new(RaftStatusInfo::default()),
             changed: Condvar::new(),
             snapshot_gate: RwLock::new(()),
+            serves_replicas: Default::default(),
         });
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
@@ -754,6 +757,16 @@ impl ReplState {
             | RecordKind::TxAbort { txid } => g.settled_txs.contains(txid),
             _ => true,
         }
+    }
+
+    pub(crate) fn set_serves_replicas(&self) {
+        self.serves_replicas
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn serves_replicas(&self) -> bool {
+        self.serves_replicas
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Fsync the current in-memory state to `.repl_state`.

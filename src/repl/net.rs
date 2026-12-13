@@ -616,6 +616,7 @@ pub async fn start_node(
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut repl_addr = None;
     if let Some(addr) = &config.listen_addr {
+        state.set_serves_replicas();
         let bind: std::net::SocketAddr = addr
             .parse()
             .map_err(|e| Error::Repl(format!("bad repl listen address {addr:?}: {e}")))?;

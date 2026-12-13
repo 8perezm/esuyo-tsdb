@@ -189,8 +189,7 @@ async fn follower_matches_after_delete_restart_and_catchup() {
     leader_node.shutdown();
 }
 
-/// A DELETE with no predicate over a clustered table also replicates;
-/// the subsequent seal filters corpses on both nodes identically.
+/// A DELETE followed by a seal filters the same rows on both nodes.
 #[tokio::test(flavor = "multi_thread")]
 async fn whole_delete_then_seal_converges() {
     let secret = b"delete-repl-secret-2".to_vec();
@@ -199,7 +198,7 @@ async fn whole_delete_then_seal_converges() {
 
     let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
     leader
-        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
         .expect("create");
     for i in 0..12 {
         leader
@@ -236,4 +235,26 @@ async fn whole_delete_then_seal_converges() {
     assert_eq!(count(&leader), count(&follower));
 
     leader_node.shutdown();
+}
+
+/// A replica may seal a clustered partition at a different time from
+/// its leader, so shipping row positions is refused for now.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_on_clustered_table_is_refused_while_serving_replicas() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (leader, state) = repl_engine(dir.path(), Role::Leader, "leader");
+    leader
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    leader
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'S1', 1.0)")
+        .expect("insert");
+    assert_eq!(delete(&leader, "DELETE FROM trades WHERE px < 0.0"), 0);
+    let node = serve(Arc::clone(&leader), state, b"delete-repl-secret-3", None).await;
+    let err = leader
+        .execute("DELETE FROM trades WHERE sym = 'S1'")
+        .expect_err("refused");
+    assert!(err.to_string().contains("CLUSTER BY"), "{err}");
+    assert_eq!(count(&leader), 1);
+    node.shutdown();
 }

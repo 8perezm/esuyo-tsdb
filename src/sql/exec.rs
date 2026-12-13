@@ -1035,6 +1035,15 @@ fn execute_delete(
         )));
     }
     let handle = engine.lookup_table(table)?;
+    // Each node seals old partitions on its own schedule, so row
+    // positions in a clustered table can differ between a leader and
+    // its replicas, and DELETE ships positions.
+    if handle.cluster_by().is_some() && engine.replication().is_some_and(|r| r.serves_replicas()) {
+        return Err(Error::Unsupported(
+            "DELETE on a CLUSTER BY table is not available on a server that serves replicas yet"
+                .into(),
+        ));
+    }
     if handle.is_in_memory() {
         return Err(Error::Unsupported(format!(
             "DELETE FROM {table:?} is not available on in-memory tables yet"
