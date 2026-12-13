@@ -366,6 +366,11 @@ impl ServerInner {
                 },
             ),
             "intervalstyle" => Some("postgres".to_string()),
+            "transaction_isolation" => Some("read committed".to_string()),
+            "default_transaction_isolation" => Some("read committed".to_string()),
+            "bytea_output" => Some("hex".to_string()),
+            "server_version_num" => Some("160000".to_string()),
+            "max_index_keys" => Some("32".to_string()),
             "scram_iterations" => Some(SCRAM_ITERATIONS.to_string()),
             "port" => Some(self.config.listen.port().to_string()),
             "esuyo_applied_seq" => Some(
@@ -439,6 +444,11 @@ impl ServerInner {
             "standard_conforming_strings",
             "statement_timeout",
             "timezone",
+            "transaction_isolation",
+            "default_transaction_isolation",
+            "bytea_output",
+            "server_version_num",
+            "max_index_keys",
         ]
     }
 }
@@ -836,6 +846,12 @@ enum SessionCmd {
     Begin,
     Commit,
     Rollback,
+    /// `SAVEPOINT <name>` (accepted no-op: transactions are fake,
+    /// see the module docs; only the transaction-block requirement
+    /// is enforced).
+    Savepoint,
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     DiscardAll,
     Deallocate(Option<String>),
     CopyIn(CopySpec),
@@ -944,7 +960,27 @@ fn classify(sql: &str) -> SessionCmd {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
     match word.as_str() {
-        "SET" => SessionCmd::Set(parse_set(rest)),
+        "SET" => {
+            // `SET TRANSACTION ISOLATION LEVEL <level>` and
+            // `SET SESSION CHARACTERISTICS AS TRANSACTION
+            // ISOLATION LEVEL <level>` (pgjdbc's
+            // setTransactionIsolation): remember the level under
+            // `transaction_isolation` so SHOW reports it back.
+            let upper = rest.to_ascii_uppercase();
+            if let Some(pos) = upper.find("ISOLATION LEVEL") {
+                let level = rest[pos + "ISOLATION LEVEL".len()..]
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if !level.is_empty() {
+                    return SessionCmd::Set(vec![("transaction_isolation".to_string(), level)]);
+                }
+            }
+            SessionCmd::Set(parse_set(rest))
+        }
         "RESET" => {
             let mut r = rest.trim_start();
             for _ in 0..2 {
@@ -964,6 +1000,14 @@ fn classify(sql: &str) -> SessionCmd {
         }
         "SHOW" => {
             let (name, _) = next_token(rest);
+            // `SHOW TRANSACTION ISOLATION LEVEL` (pgjdbc's
+            // getTransactionIsolation) is PG's long form of
+            // `SHOW transaction_isolation`.
+            if name.eq_ignore_ascii_case("TRANSACTION")
+                && rest.to_ascii_uppercase().contains("ISOLATION")
+            {
+                return SessionCmd::Show("transaction_isolation".to_string());
+            }
             if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
                 SessionCmd::ShowAll
             } else {
@@ -981,12 +1025,32 @@ fn classify(sql: &str) -> SessionCmd {
         }
         "COMMIT" | "END" => SessionCmd::Commit,
         "ROLLBACK" => {
-            let (w2, _) = first_word(rest.trim_start());
+            let (w2, after) = first_word(rest.trim_start());
             if w2 == "TO" {
-                SessionCmd::Other
+                // `ROLLBACK TO [SAVEPOINT] <name>`
+                let mut r = after.trim_start();
+                let (w3, after3) = first_word(r);
+                if w3 == "SAVEPOINT" {
+                    r = after3.trim_start();
+                }
+                let (name, _) = next_token(r);
+                SessionCmd::RollbackToSavepoint(
+                    name.trim_matches('"').trim_end_matches(';').to_string(),
+                )
             } else {
                 SessionCmd::Rollback
             }
+        }
+        "SAVEPOINT" => SessionCmd::Savepoint,
+        "RELEASE" => {
+            // `RELEASE [SAVEPOINT] <name>`
+            let mut r = rest.trim_start();
+            let (w2, after) = first_word(r);
+            if w2 == "SAVEPOINT" {
+                r = after.trim_start();
+            }
+            let (name, _) = next_token(r);
+            SessionCmd::ReleaseSavepoint(name.trim_matches('"').trim_end_matches(';').to_string())
         }
         "DISCARD" => {
             let (w2, _) = first_word(rest.trim_start());
@@ -1453,11 +1517,14 @@ fn text_query_response(
 }
 
 fn command_tag(tag: &str, rows_affected: u64) -> Tag {
+    // PostgreSQL prints the count for INSERT and DELETE even at 0
+    // (`INSERT 0 0`, `DELETE 0`); every other tag omits a zero count
+    // (design §2.4/§15). INSERT keeps its three-field oid form.
     if tag == "INSERT" {
         Tag::new("INSERT")
             .with_oid(0)
             .with_rows(rows_affected as usize)
-    } else if rows_affected > 0 {
+    } else if tag == "DELETE" || rows_affected > 0 {
         Tag::new(tag).with_rows(rows_affected as usize)
     } else {
         Tag::new(tag)
@@ -1797,6 +1864,9 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::Begin
             | SessionCmd::Commit
             | SessionCmd::Rollback
+            | SessionCmd::Savepoint
+            | SessionCmd::ReleaseSavepoint(_)
+            | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
             | SessionCmd::CopyIn(_)
             | SessionCmd::CopyOut(_)
@@ -2336,6 +2406,26 @@ where
         .map_err(EngineRunError::into_info)
 }
 
+/// ROLLBACK TO [SAVEPOINT] is the one statement PostgreSQL accepts in
+/// the aborted state that recovers back to in-transaction. pgwire's
+/// `_on_query`/`_on_execute` snapshot the transaction status before
+/// `do_query` runs and map `TransactionStart` from the Error state
+/// back to Error, so a rollback-to handled there can never clear the
+/// aborted state on the wire. Clear it on the client *before* pgwire
+/// snapshots it; the statement itself then answers as a plain
+/// Execution("ROLLBACK") in the Transaction state and the
+/// ReadyForQuery byte ('T') is correct on both protocol paths.
+fn clear_aborted_for_rollback_to<C>(client: &mut C, sql: &str)
+where
+    C: ClientInfo,
+{
+    if matches!(classify(sql), SessionCmd::RollbackToSavepoint(_))
+        && client.transaction_status() == TransactionStatus::Error
+    {
+        client.set_transaction_status(TransactionStatus::Transaction);
+    }
+}
+
 /// Metrics wrapper around [`handle_sql_inner`]: session-level
 /// statements (SET/SHOW/BEGIN/…) are answered in the pg layer and
 /// never reach the engine, so they are recorded here; engine
@@ -2361,9 +2451,13 @@ where
         SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
-        SessionCmd::Begin => Some(crate::ops::StatementKind::Begin),
-        SessionCmd::Commit => Some(crate::ops::StatementKind::Commit),
-        SessionCmd::Rollback => Some(crate::ops::StatementKind::Rollback),
+        SessionCmd::Begin | SessionCmd::Savepoint => Some(crate::ops::StatementKind::Begin),
+        SessionCmd::Commit | SessionCmd::ReleaseSavepoint(_) => {
+            Some(crate::ops::StatementKind::Commit)
+        }
+        SessionCmd::Rollback | SessionCmd::RollbackToSavepoint(_) => {
+            Some(crate::ops::StatementKind::Rollback)
+        }
         SessionCmd::DiscardAll | SessionCmd::Deallocate(_) => {
             Some(crate::ops::StatementKind::Other)
         }
@@ -2423,7 +2517,10 @@ where
     let session = session_state(client, &inner.config.user);
 
     if tx_status == TransactionStatus::Error
-        && !matches!(cmd, SessionCmd::Commit | SessionCmd::Rollback)
+        && !matches!(
+            cmd,
+            SessionCmd::Commit | SessionCmd::Rollback | SessionCmd::RollbackToSavepoint(_)
+        )
     {
         return Response::Error(Box::new(err_info(
             "25P02",
@@ -2541,6 +2638,47 @@ where
             }
             return Response::TransactionEnd(Tag::new("ROLLBACK"));
         }
+        // Savepoints are accepted no-ops (transactions are fake:
+        // writes cannot be undone to a savepoint any more than to
+        // the transaction start), but the transaction-block
+        // requirement and ROLLBACK TO's aborted-state recovery
+        // behave as in PostgreSQL, so pgjdbc's savepoint cycle
+        // (setSavepoint / rollback(sp) / releaseSavepoint) works.
+        SessionCmd::Savepoint => {
+            if tx_status == TransactionStatus::Idle {
+                return Response::Error(Box::new(err_info(
+                    "25P01",
+                    "SAVEPOINT can only be used in transaction blocks".to_string(),
+                )));
+            }
+            return Response::Execution(Tag::new("SAVEPOINT"));
+        }
+        SessionCmd::ReleaseSavepoint(_) => {
+            if tx_status == TransactionStatus::Idle {
+                return Response::Error(Box::new(err_info(
+                    "25P01",
+                    "RELEASE SAVEPOINT can only be used in transaction blocks".to_string(),
+                )));
+            }
+            return Response::Execution(Tag::new("RELEASE"));
+        }
+        SessionCmd::RollbackToSavepoint(_) => {
+            if tx_status == TransactionStatus::Idle {
+                return Response::Error(Box::new(err_info(
+                    "25P01",
+                    "ROLLBACK TO SAVEPOINT can only be used in transaction blocks".to_string(),
+                )));
+            }
+            if tx_status == TransactionStatus::Error {
+                // As in PostgreSQL, rolling back to a savepoint
+                // clears the aborted state (back to in-transaction).
+                // (The wrapper-level pre-clear normally handles the
+                // wire status; this keeps mid-loop pieces correct.)
+                client.set_transaction_status(TransactionStatus::Transaction);
+                return Response::TransactionStart(Tag::new("ROLLBACK"));
+            }
+            return Response::Execution(Tag::new("ROLLBACK"));
+        }
         SessionCmd::DiscardAll => {
             {
                 let mut guard = lock_session(&session);
@@ -2646,7 +2784,26 @@ where
     };
     arming.abort();
     match result {
-        Ok(QueryResult::Rows(rs)) => query_response(rs, result_format),
+        Ok(QueryResult::Rows(rs)) => {
+            // INSERT ... RETURNING (pgjdbc generated keys) produces
+            // rows but keeps the INSERT command tag.
+            let is_insert = sql
+                .trim_start()
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("insert"));
+            if !is_insert {
+                return query_response(rs, result_format);
+            }
+            if tx_status == TransactionStatus::Transaction {
+                lock_session(&session).wrote_in_tx = true;
+            }
+            let rows = rs.row_count();
+            let mut resp = query_response(rs, result_format);
+            if let Response::Query(q) = &mut resp {
+                q.set_command_tag(&format!("INSERT 0 {rows}"));
+            }
+            resp
+        }
         Ok(QueryResult::Command { tag, rows_affected }) => {
             if tx_status == TransactionStatus::Transaction
                 && matches!(tag.as_str(), "INSERT" | "CREATE TABLE" | "DROP TABLE")
@@ -2961,6 +3118,7 @@ impl SimpleQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         cancel_cycle_start(client);
+        clear_aborted_for_rollback_to(client, &query.query);
         let result = self._on_query(client, query).await;
         cancel_cycle_end(client);
         result
@@ -3002,6 +3160,7 @@ impl SimpleQueryHandler for Backend {
         }
         let mut responses = Vec::new();
         for piece in pieces {
+            clear_aborted_for_rollback_to(client, &piece);
             let resp = handle_sql(&self.inner, client, &piece, None, None).await;
             let is_error = matches!(resp, Response::Error(_));
             responses.push(resp);
@@ -3809,6 +3968,15 @@ impl ExtendedQueryHandler for Backend {
             return Ok(());
         }
         lock_session(&session).deferred_binds_credit = 0;
+        // Clear the aborted state before pgwire snapshots it (see
+        // `clear_aborted_for_rollback_to`).
+        {
+            let execute_name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+            if let Some(Entry::Value(p)) = client.portal_store().get_portal(execute_name) {
+                let sql = p.statement.statement.sql.clone();
+                clear_aborted_for_rollback_to(client, &sql);
+            }
+        }
         self._on_execute(client, message).await
     }
 
@@ -3940,6 +4108,7 @@ impl ExtendedQueryHandler for Backend {
             Ok(p) => Some(p),
             Err(info) => return Ok(Response::Error(Box::new(info))),
         };
+        clear_aborted_for_rollback_to(client, &parsed.sql);
         let resp = handle_sql(
             &self.inner,
             client,
@@ -4525,9 +4694,47 @@ mod tests {
         assert_eq!(classify("BEGIN"), SessionCmd::Begin);
         assert_eq!(classify("start transaction"), SessionCmd::Begin);
         assert_eq!(classify("COMMIT"), SessionCmd::Commit);
-        assert_eq!(classify("ROLLBACK TO s"), SessionCmd::Other);
+        assert_eq!(
+            classify("ROLLBACK TO s"),
+            SessionCmd::RollbackToSavepoint("s".to_string())
+        );
+        assert_eq!(classify("SAVEPOINT s1"), SessionCmd::Savepoint);
+        assert_eq!(
+            classify("RELEASE SAVEPOINT s1"),
+            SessionCmd::ReleaseSavepoint("s1".to_string())
+        );
+        assert_eq!(
+            classify("SHOW TRANSACTION ISOLATION LEVEL"),
+            SessionCmd::Show("transaction_isolation".to_string())
+        );
+        assert_eq!(
+            classify("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+            SessionCmd::Set(vec![(
+                "transaction_isolation".to_string(),
+                "read committed".to_string()
+            )])
+        );
         assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+    }
+
+    #[test]
+    fn delete_command_tag_always_prints_count() {
+        // PostgreSQL prints `DELETE 0` (design §2.4/§15): DELETE
+        // joins INSERT in command_tag's always-count branch.
+        let tag_of = |tag: &str, rows: u64| -> String {
+            let complete: pgwire::messages::response::CommandComplete =
+                command_tag(tag, rows).into();
+            complete.tag
+        };
+        assert_eq!(tag_of("DELETE", 0), "DELETE 0");
+        assert_eq!(tag_of("DELETE", 17), "DELETE 17");
+        // Neighbours unchanged: INSERT keeps its three-field form,
+        // zero-count non-INSERT/DELETE tags stay bare.
+        assert_eq!(tag_of("INSERT", 0), "INSERT 0 0");
+        assert_eq!(tag_of("INSERT", 3), "INSERT 0 3");
+        assert_eq!(tag_of("DROP TABLE", 0), "DROP TABLE");
+        assert_eq!(tag_of("DROP TABLE", 2), "DROP TABLE 2");
     }
 
     #[test]

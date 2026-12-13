@@ -70,6 +70,8 @@ pub use database::{Database, RootLockGuard};
 pub use error::{Error, Result};
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use partition::{set_staging_sync_fault, set_sync_dir_fault};
 pub use repl::{
     AckMode, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode, ReplState, Role, Wal,
     WalConfig, WalSync,

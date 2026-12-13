@@ -466,26 +466,28 @@ impl MemTable {
         date: Date,
         col_idx: usize,
         symbols: &[u32],
-    ) -> Arc<crate::attributes::GroupIndex> {
+    ) -> Option<Arc<crate::attributes::GroupIndex>> {
         {
             let cache = match self.gidx_cache.read() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             if let Some(gi) = cache.get(&(date, col_idx)) {
-                return Arc::clone(gi);
+                return Some(Arc::clone(gi));
             }
         }
-        let gi = Arc::new(crate::attributes::GroupIndex::build(symbols));
+        // F-13: a build failure (position beyond the u32 format)
+        // degrades to no index; callers fall back to scanning.
+        let gi = Arc::new(crate::attributes::GroupIndex::build(symbols).ok()?);
         let mut cache = match self.gidx_cache.write() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if let Some(existing) = cache.get(&(date, col_idx)) {
-            return Arc::clone(existing);
+            return Some(Arc::clone(existing));
         }
         cache.insert((date, col_idx), Arc::clone(&gi));
-        gi
+        Some(gi)
     }
 
     /// Parted index for a sealed in-memory partition, if any.
@@ -552,7 +554,7 @@ impl MemTable {
                 return Ok((rows, existing.num_symbols()));
             }
         }
-        let (perm, offsets, num_symbols) = crate::cluster::compute_perm(&symbols, &timestamps);
+        let (perm, offsets, num_symbols) = crate::cluster::compute_perm(&symbols, &timestamps)?;
         let parted = crate::attributes::PartedIndex::new(offsets, rows, num_symbols)
             .ok_or_else(|| Error::CorruptColumnFile("internal: parted offsets".into()))?;
         {
@@ -936,7 +938,9 @@ impl DiskTable {
                     } else if let Ok(syms) = fresh.symbol_column(&col) {
                         let seg = &syms[old_rows..rc.min(syms.len())];
                         if seg.len() == rc - old_rows {
-                            fresh.seed_group_index(&col, Arc::new(gi.extended(seg, old_rows)));
+                            if let Ok(extended) = gi.extended(seg, old_rows) {
+                                fresh.seed_group_index(&col, Arc::new(extended));
+                            }
                         }
                     }
                 }
@@ -1024,6 +1028,19 @@ pub struct TableHandle {
     /// publishing takes it write-exclusive briefly to advance the
     /// watermark map. Held only for map/cache bookkeeping — never
     /// across appends, flushes or scans.
+    ///
+    /// F-08 (deferred, storage audit): the read hold ends when a
+    /// `DiskSnapshot` is built, so a concurrent rollback truncate
+    /// (`truncate_partition_date`, write hold) can shorten column
+    /// files under mmaps an in-flight query still holds via
+    /// `Arc<Mmap>` — the SIGBUS-class window the audit describes.
+    /// Holding the read gate inside `DiskSnapshot` for the
+    /// snapshot's lifetime would close it, but would serialize
+    /// every publish/rollback behind long scans, violating
+    /// live-INSERT priority. The proper fix is copy-on-write
+    /// truncate (build a new generation, flip `CURRENT`, as seals
+    /// do) — too large/contested for the storage-fix pass, so
+    /// this remains a known, documented window, not a silent one.
     publish_gate: PublishGate,
 }
 
@@ -1545,7 +1562,7 @@ impl TableHandle {
         symbols: &[u32],
     ) -> Option<Arc<crate::attributes::GroupIndex>> {
         match &self.kind {
-            TableKind::Mem(mem) => Some(mem.group_index_cached(date, col_idx, symbols)),
+            TableKind::Mem(mem) => mem.group_index_cached(date, col_idx, symbols),
             TableKind::Disk(_) => None,
         }
     }
@@ -1781,7 +1798,9 @@ impl TableHandle {
                 }
                 // Watermark follows the ACTUAL post-truncate physical
                 // count (a missing partition truncates to a no-op 0,
-                // never to `keep_rows`).
+                // never to `keep_rows`). F-08: see the deferred
+                // copy-on-write-truncate note on `publish_gate` —
+                // this in-place cut is the known mmap window.
                 let actual = {
                     let table = disk.lock();
                     table.row_count(date)?

@@ -185,6 +185,9 @@ pub fn write_attrs_atomic_cluster(
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(".attrs"))?;
+    // F-06: journal the rename so a flag repair is durable as a
+    // unit with the truncation that required it.
+    crate::partition::sync_dir(dir)?;
     Ok(())
 }
 
@@ -291,6 +294,19 @@ impl PosStorage {
 /// allocation that aborts the process.
 pub(crate) const MAX_DENSE_SYMBOLS: usize = 1 << 24;
 
+/// Checked conversion of a row position to the `u32` position
+/// format (audit F-13): positions at or beyond 2^32 cannot be
+/// represented and must error at build time instead of wrapping
+/// via a truncating `as u32` cast.
+pub(crate) fn checked_position(pos: usize) -> Result<u32> {
+    u32::try_from(pos).map_err(|_| {
+        Error::Unsupported(format!(
+            "row position {pos} exceeds the u32 position format (max {} rows)",
+            u32::MAX as u64 + 1
+        ))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupIndex {
     /// Cumulative counts: `offsets[s]..offsets[s+1]` are symbol `s`'s
@@ -306,7 +322,9 @@ pub struct GroupIndex {
 
 impl GroupIndex {
     /// Build an index over a symbol column slice. O(rows + symbols).
-    pub fn build(symbols: &[u32]) -> GroupIndex {
+    /// Errors (F-13) instead of truncating when a row position does
+    /// not fit the `u32` position format.
+    pub fn build(symbols: &[u32]) -> Result<GroupIndex> {
         let null_id = crate::types::SYMBOL_NULL;
         let mut max_sym: i64 = -1;
         for &s in symbols {
@@ -365,18 +383,18 @@ impl GroupIndex {
             };
             let at = cursor.get(slot).copied().unwrap_or(0);
             if let Some(p) = positions.get_mut(at as usize) {
-                *p = i as u32;
+                *p = checked_position(i)?;
             }
             if let Some(c) = cursor.get_mut(slot) {
                 *c += 1;
             }
         }
-        GroupIndex {
+        Ok(GroupIndex {
             offsets,
             positions: PosStorage::Owned(positions),
             row_count: symbols.len(),
             num_symbols,
-        }
+        })
     }
 
     /// A new index covering this index's rows plus `appended` (the
@@ -384,7 +402,7 @@ impl GroupIndex {
     /// `self.row_count()`). Only the appended segment is grouped; the
     /// existing groups are carried over by position copy (no rescan of
     /// the old symbol column, and this does not count as a rebuild).
-    pub fn extended(&self, appended: &[u32], start: usize) -> GroupIndex {
+    pub fn extended(&self, appended: &[u32], start: usize) -> Result<GroupIndex> {
         let null_id = crate::types::SYMBOL_NULL;
         let mut max_sym: i64 = self.num_symbols as i64 - 1;
         for &s in appended {
@@ -469,19 +487,19 @@ impl GroupIndex {
             };
             let at = cursor.get(slot).copied().unwrap_or(0) as usize;
             if let Some(p) = positions.get_mut(at) {
-                *p = (start + j) as u32;
+                *p = checked_position(start + j)?;
             }
             if let Some(c) = cursor.get_mut(slot) {
                 *c += 1;
             }
         }
         debug_assert_eq!(offsets[slots], total);
-        GroupIndex {
+        Ok(GroupIndex {
             offsets,
             positions: PosStorage::Owned(positions),
             row_count: self.row_count + appended.len(),
             num_symbols,
-        }
+        })
     }
 
     /// Rows indexed by this index.
@@ -546,8 +564,14 @@ impl GroupIndex {
             bytes.extend_from_slice(&p.to_le_bytes());
         }
         let tmp = dir.join(format!("{col}.gidx.tmp"));
-        std::fs::write(&tmp, &bytes)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, Self::file_path(dir, col))?;
+        crate::partition::sync_dir(dir)?;
         Ok(())
     }
 
@@ -788,6 +812,7 @@ impl PartedIndex {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, Self::file_path(dir, col))?;
+        crate::partition::sync_dir(dir)?;
         Ok(())
     }
 
@@ -879,7 +904,7 @@ mod tests {
     fn group_index_huge_symbol_id_does_not_abort() {
         // Regression (Finding 7): u32::MAX-1 used to attempt a
         // 34 GiB offsets allocation and abort the process.
-        let gi = GroupIndex::build(&[u32::MAX - 1, 5, u32::MAX - 1]);
+        let gi = GroupIndex::build(&[u32::MAX - 1, 5, u32::MAX - 1]).expect("build");
         assert_eq!(gi.row_count(), 3);
         assert_eq!(gi.num_symbols(), MAX_DENSE_SYMBOLS);
         assert_eq!(gi.positions(5), &[1]);
@@ -890,7 +915,7 @@ mod tests {
     #[test]
     fn group_index_build_and_lookup() {
         let syms = [5u32, 2, 5, crate::types::SYMBOL_NULL, 2, 5];
-        let gi = GroupIndex::build(&syms);
+        let gi = GroupIndex::build(&syms).expect("build");
         assert_eq!(gi.row_count(), 6);
         assert_eq!(gi.num_symbols(), 6);
         assert_eq!(gi.positions(5), &[0, 2, 5]);
@@ -905,15 +930,17 @@ mod tests {
             (0..6).map(|s| gi.count(s as u32)).sum::<usize>() + gi.null_positions().len();
         assert_eq!(total, 6);
         // Sparse huge ids still work.
-        let sparse = GroupIndex::build(&[1_000_000u32, 7, 1_000_000]);
+        let sparse = GroupIndex::build(&[1_000_000u32, 7, 1_000_000]).expect("build");
         assert_eq!(sparse.positions(1_000_000), &[0, 2]);
         assert_eq!(sparse.count(7), 1);
     }
 
     #[test]
     fn group_index_extended_appends() {
-        let base = GroupIndex::build(&[5u32, 2, 5, crate::types::SYMBOL_NULL]);
-        let ext = base.extended(&[2, 9, crate::types::SYMBOL_NULL, 5], 4);
+        let base = GroupIndex::build(&[5u32, 2, 5, crate::types::SYMBOL_NULL]).expect("build");
+        let ext = base
+            .extended(&[2, 9, crate::types::SYMBOL_NULL, 5], 4)
+            .expect("extended");
         assert_eq!(ext.row_count(), 8);
         assert_eq!(ext.positions(5), &[0, 2, 7]);
         assert_eq!(ext.positions(2), &[1, 4]);
@@ -930,7 +957,8 @@ mod tests {
             9,
             crate::types::SYMBOL_NULL,
             5,
-        ]);
+        ])
+        .expect("build");
         for s in 0..10u32 {
             assert_eq!(ext.positions(s), whole.positions(s), "symbol {s}");
         }
@@ -941,7 +969,7 @@ mod tests {
     fn group_index_persist_roundtrip_and_corruption() {
         let dir = tempfile::tempdir().expect("tempdir");
         let syms = [3u32, 1, 3, 3, 1];
-        let gi = GroupIndex::build(&syms);
+        let gi = GroupIndex::build(&syms).expect("build");
         gi.save(dir.path(), "sym").expect("save");
         let loaded = GroupIndex::load(dir.path(), "sym", 5).expect("load");
         assert_eq!(loaded.positions(3), &[0, 2, 3]);
@@ -972,7 +1000,7 @@ mod tests {
     fn group_index_load_rejects_corrupt_positions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let syms = [3u32, 1, 3, 3, 1];
-        let gi = GroupIndex::build(&syms);
+        let gi = GroupIndex::build(&syms).expect("build");
         let path = GroupIndex::file_path(dir.path(), "sym");
         let num_symbols = gi.num_symbols();
         let pos_at = GIDX_HEADER_LEN + (num_symbols + 2) * 8;
@@ -1066,18 +1094,31 @@ mod tests {
         let head = [3u32, 1, 3, 3, 1];
         let tail = [2u32, 3, 1];
         GroupIndex::build(&head)
+            .expect("build")
             .save(dir.path(), "sym")
             .expect("save");
         let loaded = GroupIndex::load(dir.path(), "sym", head.len()).expect("load");
         assert!(matches!(loaded.positions, PosStorage::Mapped { .. }));
-        let ext = loaded.extended(&tail, head.len());
+        let ext = loaded.extended(&tail, head.len()).expect("extended");
         let mut whole = head.to_vec();
         whole.extend_from_slice(&tail);
-        let reference = GroupIndex::build(&whole);
+        let reference = GroupIndex::build(&whole).expect("build");
         for s in 0..5u32 {
             assert_eq!(ext.positions(s), reference.positions(s), "symbol {s}");
         }
         assert_eq!(ext.null_positions(), reference.null_positions());
+    }
+
+    /// F-13: position conversion must error at the 2^32 boundary
+    /// instead of truncating.
+    #[test]
+    fn f13_checked_position_boundary() {
+        assert_eq!(checked_position(0).expect("zero"), 0);
+        assert_eq!(checked_position(u32::MAX as usize).expect("max"), u32::MAX);
+        assert!(
+            checked_position(u32::MAX as usize + 1).is_err(),
+            "one past the u32 position range must error"
+        );
     }
 
     #[test]

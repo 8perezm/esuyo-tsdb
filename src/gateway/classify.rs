@@ -537,6 +537,10 @@ mod tests {
             classify_one("WITH x AS (SELECT 1) DELETE FROM t RETURNING *"),
             Class::Write
         );
+        // Bare DELETE is a write (design §1.1: no classify change —
+        // DELETE joins INSERT/... in the Write arm, task 2 test).
+        assert_eq!(classify_one("DELETE FROM t WHERE n > 1"), Class::Write);
+        assert_eq!(classify_one("delete from t"), Class::Write);
         assert_eq!(classify_one("SHOW application_name"), Class::Read);
         assert_eq!(classify_one("EXPLAIN SELECT 1"), Class::Read);
         assert_eq!(

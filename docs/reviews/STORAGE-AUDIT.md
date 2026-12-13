@@ -551,3 +551,80 @@ deliberate; if it ever becomes unintended, gate the destructive path on
   Recommended harness for the proposed tests: a crash-consistency
   simulator that reverts unsynced renames/deletes independently, plus the
   existing `fault-inject` hooks (`fault_fsync`, `column_write_fault_check`).
+
+## Resolution status (storage-fix pass)
+
+All 13 findings were re-checked against the code before changing anything;
+none was found to be wrong. "Verified" below means the cited code path was
+read and matches the finding. None of the power-loss sequences was actually
+reproduced: the tests use fault-injection hooks at the commit points and
+assert that the operation fails loudly instead of acking. A test can prove
+"the failure is surfaced, so the unsafe state is never reported durable";
+it cannot prove that the underlying filesystem would really have reverted a
+rename/`set_len` on power loss. Those parts remain argued from the code and
+filesystem semantics, not measured.
+
+- **F-01 (verified, fixed):** rotation's flush/sync error is propagated; the
+  appending call fails before the new segment is opened and the WAL is
+  marked broken. A rotation-only fault hook keeps group commit healthy so
+  the regression test cannot pass for the wrong reason.
+  *Residual:* the flusher still tracks one `synced_seq` for the current
+  writer; the audit's longer-term per-segment synced floor is not done. It
+  is safe only because a segment is synced before it is sealed/rotated, and
+  a failed seal now fail-stops. This is argued, not power-loss tested.
+- **F-02 (verified, fixed):** strict `partition::sync_dir` after wal-dir
+  creation and after each new segment's creation; a failure fails the
+  append and marks the WAL broken. Zero-length trailing segments are now
+  removed with error propagation on open.
+- **F-03 (verified, fixed):** `install_snapshot` syncs every incoming
+  subdirectory, syncs the parent after each swap rename, and rolls back on
+  a sync failure; `Database::open` / `lock_data_dir` reconcile a missing or
+  empty root against `.old-*`/`.diverged-*` siblings instead of booting
+  empty. The swap-rollback test injects the failure at the second parent
+  sync so the rollback itself is exercised.
+- **F-04 (verified, fixed):** strict parent-dir sync after `.repl_state` and
+  Raft-meta marker renames; WAL segment deletions in `compact_before`,
+  `truncate_after` and `reset_to` now propagate errors and sync the WAL dir.
+  The kill-safe marker-before-delete ordering is thus intended to be
+  power-loss safe; the "power loss reverts both markers" branch cannot be
+  simulated by a fault hook and is argued from the code.
+- **F-05 (verified, fixed):** staging file and directory syncs are
+  propagated before the rename; staging is retained for redo and the old
+  "external damage" diagnosis was removed.
+- **F-06 (verified, fixed):** recovery `set_len`s are followed by
+  `sync_all`, attrs writes/removals by a dir sync (also in
+  `write_attrs_atomic_cluster`, quarantine, `.gidx`/`.parted` saves), and
+  errors propagate, so truncation and flag repair are committed as a unit.
+- **F-07 (verified, fixed):** a failed `write_batch` restores the writer's
+  ts state, evicts the writer, truncates every column to the pre-batch
+  byte length and syncs, so an in-process retry cannot produce
+  Franken-rows. Only in-memory bookkeeping was added to the successful
+  batch path; no fsync was added there.
+- **F-08 (verified, NOT fixed — deliberate):** holding `publish_gate.read()`
+  for a `DiskSnapshot`'s lifetime would serialize every rollback and
+  publish behind long scans, which breaks the live-INSERT priority. The
+  correct fix is copy-on-write truncation: have `truncate_partition_date`
+  build a new generation, flip `CURRENT` (with a synced dir), and let old
+  mmaps live out their `Arc`s rather than truncating files in place. That
+  requires a new generation-write path for rollback plus watermark
+  reconciliation against the new generation, which is too large for this
+  pass. The window is documented on `TableHandle::publish_gate` and at
+  the truncate site; it is not silently ignored. Not tested (no fix).
+- **F-09 (verified, fixed):** parent dirs are synced once when a partition,
+  generation, column files, `.schema` or the initial dictionary file are
+  created — never on the per-append path.
+- **F-10 (verified, fixed):** seal/CURRENT flips use strict dir syncs;
+  recovery adopts a strictly newer *complete* orphan generation instead of
+  deleting it, and passes the schema into generation cleanup. The
+  flip-reversion itself is simulated by constructing the on-disk layout,
+  not by crashing a live process.
+- **F-11 (verified, fixed):** `write_closed_marker` fsyncs the marker and
+  its directory before `Partition::close` / `Table::close_partition` return
+  Ok.
+- **F-12 (verified, fixed):** `Wal::close` records and returns the first
+  final-sync failure while still marking closed and joining the flusher;
+  snapshot install aborts on it before swapping roots.
+- **F-13 (verified, fixed):** `checked_position`, `checked_frame_len` and
+  `checked_rows_u32` replace the truncating casts, with boundary unit
+  tests. Reachability (>2^32 rows) is not testable here, so only the
+  conversion helpers are tested at the boundary.

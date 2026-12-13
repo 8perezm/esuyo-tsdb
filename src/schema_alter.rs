@@ -1219,7 +1219,7 @@ fn build_partition(
             let fdef = &final_schema[idx];
             if fdef.ty == ColumnType::Symbol {
                 let symbols = read_symbol_values(&tmp.join(&fdef.name), rows0)?;
-                GroupIndex::build(&symbols).save(&tmp, &fdef.name)?;
+                GroupIndex::build(&symbols)?.save(&tmp, &fdef.name)?;
             }
         }
     }
@@ -1408,7 +1408,7 @@ fn publish_partition(
             if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
                 if fdef.ty == ColumnType::Symbol && storage.join(&fdef.name).exists() {
                     let symbols = read_symbol_values(&storage.join(&fdef.name), rows)?;
-                    GroupIndex::build(&symbols).save(&storage, &fdef.name)?;
+                    GroupIndex::build(&symbols)?.save(&storage, &fdef.name)?;
                 }
             }
         }
@@ -1504,7 +1504,7 @@ fn publish_partition(
             if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
                 if fdef.ty == ColumnType::Symbol {
                     let symbols = read_symbol_values(&built.tmp.join(&fdef.name), r1)?;
-                    GroupIndex::build(&symbols).save(&built.tmp, &fdef.name)?;
+                    GroupIndex::build(&symbols)?.save(&built.tmp, &fdef.name)?;
                 }
             }
         }

@@ -1234,15 +1234,6 @@ fn assert_pairs(engine: &Engine, ctx: &str) {
     assert_eq!(got, expected_seed_pairs(), "{ctx}: rows missing/misaligned");
 }
 
-fn assert_px_filled(engine: &Engine, ctx: &str) {
-    let rows = value_rows(engine, "SELECT px FROM t");
-    assert_eq!(rows.len(), 12, "{ctx}: row count after restart");
-    assert!(
-        rows.iter().all(|r| r[0] == Value::Float(1.5)),
-        "{ctx}: px not filled with default on every row: {rows:?}"
-    );
-}
-
 #[cfg(feature = "fault-inject")]
 const PUBLISH_FAULT_POINTS: [u32; 5] = [
     ALTER_FAULT_MID_BUILD,
