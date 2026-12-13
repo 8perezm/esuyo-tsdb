@@ -1422,15 +1422,19 @@ impl RaftNetworkImpl {
         }
         // Reuse the cached peer session when present (Phase 7f);
         // redial only when absent (first call, or a previous call
-        // failed and dropped it).
+        // failed and dropped it). The session is mutually
+        // authenticated at connect time and every frame is
+        // MAC/sequence-verified by `send_frame`/`recv_frame`, so a
+        // tampered, replayed or reflected RPC fails here and the
+        // session is dropped (never re-cached on an error path).
         let mut session = match self.session.take() {
             Some(s) => s,
             None => self.connect(ttl).await?,
         };
-        if let Err(e) = net::write_frame(&mut session.write, req_ty, payload).await {
+        if let Err(e) = session.send_frame(req_ty, payload).await {
             return Err(self.unreachable(e.to_string()));
         }
-        let frame = tokio::time::timeout(ttl, net::read_frame(&mut session.read)).await;
+        let frame = tokio::time::timeout(ttl, session.recv_frame()).await;
         match frame {
             Err(_) => Err(RPCError::Timeout(RaftTimeout {
                 action,

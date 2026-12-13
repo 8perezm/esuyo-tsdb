@@ -160,14 +160,31 @@ Replay on startup advances `applied_seq`; `applied_seq` is persisted in
 
 ## Replication transport
 
-Frames are `[len u32 LE][type u8][payload]`; `len ≤ 512 MiB`;
-`PROTO_VERSION = 1`. All multi-byte integers in payloads are LE.
+Handshake frames are `[len u32 LE][type u8][payload]`; every
+post-handshake frame (follower streaming, Raft RPCs, manual-mode
+snapshot transfer, admin requests/responses — i.e. every path that
+speaks this protocol, including the gateway's status polls, which
+ride `admin_command`) is authenticated:
+`[len u32 LE][seq u64 LE][type u8][payload][mac 32]`, where the MAC
+is HMAC-SHA256 under a per-connection, per-direction key (below)
+over `seq || len || type || payload`, compared in constant time.
+`len ≤ 512 MiB`, checked *before* allocating the frame buffer
+(and, for secure frames, a minimum-length check first); sequence
+numbers start at 0 per direction and increase by exactly one per
+frame. `PROTO_VERSION = 2`. All multi-byte integers in payloads
+are LE. **Protocol v2 is a stop-all upgrade from v1** (which
+authenticated only the client, once, and then relied on the WAL
+CRC): there is no rolling compatibility and no downgrade — a node
+with a cluster secret refuses v1/unauthenticated peers with an
+error naming the expected protocol version, and a secret-holding
+client refuses a server that cannot prove the secret. Upgrade
+every node, the gateway and admin clients together.
 
 | type | name | payload |
 |---|---|---|
-| 1 | Challenge | `nonce[16], term u64, node_id str` |
-| 2 | Hello | `proto u32, node_id str, term u64, proof[32]` |
-| 3 | Welcome | `term u64, leader_id str` |
+| 1 | Challenge | `proto u32, nonce_server[32], term u64, node_id str` |
+| 2 | Hello | `proto u32, nonce_client[32], term u64, node_id str, proof bytes` |
+| 3 | Welcome | `term u64, applied_seq u64, first_seq u64, last_seq u64, leader_id str, proof bytes` |
 | 4 | Subscribe | `from_seq u64, applied_seq u64, force_snapshot u8` |
 | 5 | Entries | `count u32, then per record: [len u32][frame bytes]` |
 | 6 | Heartbeat | `term u64, last_seq u64` |
@@ -183,12 +200,59 @@ Frames are `[len u32 LE][type u8][payload]`; `len ≤ 512 MiB`;
 (`str` = `[u32 len][utf8]`; frame bytes are exactly the WAL frame from
 the previous section.)
 
-Handshake: the **server sends Challenge first**. The client replies
-`Hello` with `proof = HMAC-SHA256(cluster_secret, nonce || node_id ||
-term_le_bytes)`. With no secret configured the server accepts only
-loopback peers and refuses to start a non-loopback listener. Wrong
-secrets, wrong protocol versions and garbage frames are rejected with
-an `Error` frame (or connection close) — never a panic.
+Handshake (mutual authentication): the **server sends Challenge
+first**, carrying a fresh 32-byte server nonce from the OS RNG. The
+client replies `Hello` with its own fresh 32-byte client nonce and
+`proof = HMAC-SHA256(cluster_secret, "esuyo-repl-v2/client-proof"
+|| transcript)`, where the transcript binds protocol version, both
+nonces, both terms and both node ids (strings length-prefixed). The
+server verifies that proof (constant-time) before sending Welcome;
+Welcome carries `proof = HMAC-SHA256(cluster_secret,
+"esuyo-repl-v2/server-proof" || transcript || welcome_fields)`,
+which a secret-holding client verifies *before* sending anything
+or acting on the peer's word — so a follower pointed at a rogue
+"leader" (DNS/routing spoof, co-tenant) refuses it instead of
+applying its records or installing its snapshot. Both sides then
+derive directional keys `HMAC(secret, label_c2s/s2c || transcript)`
+and MAC/sequence every subsequent frame as above: the MAC and
+sequence are verified **before the payload is parsed**, and any
+replayed, reordered, reflected (directional keys differ),
+truncated or modified frame fails verification and closes the
+connection. That covers snapshot manifests/files and Raft
+AppendEntries/Vote/InstallSnapshot RPCs exactly like ordinary
+Entries — there is no unauthenticated post-handshake path.
+
+With no secret configured anywhere the server still accepts only
+loopback peers and refuses to start a non-loopback listener, and
+the same framing/sequence checks run over keys derived from the
+(public) transcript alone: that detects accidental corruption, it
+is *not* authentication, and it is loopback-only by construction.
+A node **with** a secret never accepts it: its proof checks fail
+for a no-secret peer on either side. Wrong secrets, wrong
+protocol versions and garbage frames are rejected with an `Error`
+frame (or connection close) — never a panic. The MITM attacks
+(bit-flip with recomputed WAL CRC, replay, reorder, rogue-leader
+impersonation, admin-response tamper) are covered end-to-end by
+`tests/repl_auth_mitm.rs` (plus framing unit tests in
+`src/repl/net.rs`); each was accepted on the v1 protocol and is
+rejected — connection closed, genuine stream resumed after
+reconnect — on v2.
+
+Performance (measured on the shared dev server, release builds,
+old/new bench binaries alternated run-by-run; medians over runs,
+ranges overlap throughout — treat as "no regression beyond noise
+detectable", not as precise deltas): Raft commit latency
+(`raft_bench`, 3-node, 100-row statements, 1 client) median
+0.68 ms/stmt on v1 vs 0.53 ms/stmt on v2 over 5 alternating rounds
+(paired adjacent-run deltas within ±0.1 ms); Raft 3-node 8-client
+throughput median ~162k vs ~156k rows/s; manual follower catch-up
+(`repl_bench`, `ack=replicas=1`) median 237k vs 243k rows/s over
+15 alternating rounds each. The MAC adds one HMAC-SHA256 pass over
+each frame's payload (sub-microsecond for RPC-sized frames, vs
+fsync + network rounds on the commit path); the read path drops
+the old second payload copy (the verified buffer, minus its MAC
+trailer, is returned as-is), and the write path still copies the
+payload exactly once into its single wire buffer.
 
 The leader streams records from the follower's `from_seq` (heartbeats
 when caught up), records replica acks by node id, and serves snapshots
@@ -267,8 +331,9 @@ Over SQL (engine and PostgreSQL wire):
   (`esuyo_role`, `esuyo_term`, `esuyo_applied_seq` too) and sent again
   after each write; also visible via `SHOW esuyo_last_write_seq`.
 
-Admin commands run over the replication listener (HMAC-authenticated
-with the cluster secret when configured). After
+Admin commands run over the replication listener (mutually
+HMAC-authenticated handshake plus per-frame MACs when a cluster
+secret is configured; loopback-only without one). After
 `cargo build --release --bin esuyo-server`:
 
 ```sh

@@ -1,8 +1,28 @@
-//! Tokio TCP replication transport: challenge/HMAC handshake, follower
-//! subscription with entries/heartbeat/ack, resumable snapshot catch-up,
-//! and the signed admin protocol served on the same listener.
+//! Tokio TCP replication transport: mutual challenge/HMAC handshake,
+//! follower subscription with entries/heartbeat/ack, resumable
+//! snapshot catch-up, and the signed admin protocol served on the
+//! same listener.
 //!
-//! Frame: `[len u32 LE][type u8][payload]` where `len = 1 + payload.len()`.
+//! Protocol **v2** (stop-all upgrade from v1; v1/unauthenticated
+//! peers are refused, never negotiated down): the server sends a
+//! Challenge with its OS-random nonce, the client answers Hello with
+//! its own OS-random nonce and a proof binding *both* nonces, both
+//! node ids and both terms, and the server's Welcome carries the
+//! matching server proof — so each side proves knowledge of the
+//! cluster secret before either acts on the other's word. Per-
+//! connection, per-direction keys derived from the secret and the
+//! handshake transcript then MAC every subsequent frame
+//! (HMAC-SHA256, constant-time compared, monotonic sequence number
+//! covered by the MAC): replayed, reordered, reflected, truncated or
+//! modified frames fail verification and close the connection.
+//! Handshake frames themselves are plain length frames
+//! (`[len u32 LE][type u8][payload]`); post-handshake frames are
+//! `[len u32 LE][seq u64 LE][type u8][payload][mac 32]` with
+//! `len = 8 + 1 + payload.len() + 32`. With no secret configured
+//! (loopback only) the same framing/sequence checks run over
+//! transcript-derived unauthenticated keys — integrity against
+//! accidents, not authentication; a secret-configured side never
+//! accepts that mode.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +35,27 @@ use super::snapshot::{create_snapshot, SnapshotManifest, SnapshotReceiver};
 use super::state::{ReplState, Role};
 use crate::error::{Error, Result};
 
-pub const PROTO_VERSION: u32 = 1;
+/// Replication protocol version. v2 (mutual authentication +
+/// per-frame MAC/sequence) replaced v1 (client proof only, CRC-only
+/// frames) as a stop-all upgrade: peers advertising any other
+/// version are refused outright — there is no rolling compatibility
+/// and no downgrade path.
+pub const PROTO_VERSION: u32 = 2;
+
+/// Domain-separation labels for handshake proofs and session-key
+/// derivation. Every derived value binds the full transcript
+/// (protocol version, both nonces, both terms, both node ids).
+const CLIENT_PROOF_LABEL: &[u8] = b"esuyo-repl-v2/client-proof";
+const SERVER_PROOF_LABEL: &[u8] = b"esuyo-repl-v2/server-proof";
+const CLIENT_TO_SERVER_KEY_LABEL: &[u8] = b"esuyo-repl-v2/client-to-server-key";
+const SERVER_TO_CLIENT_KEY_LABEL: &[u8] = b"esuyo-repl-v2/server-to-client-key";
+
+/// Bytes of sequence number / MAC in a post-handshake (secure)
+/// frame, and the fixed overhead (`seq + type + mac`) on top of the
+/// payload.
+const FRAME_SEQ_LEN: usize = 8;
+const FRAME_MAC_LEN: usize = 32;
+const SECURE_FRAME_OVERHEAD: usize = FRAME_SEQ_LEN + 1 + FRAME_MAC_LEN;
 
 const MSG_CHALLENGE: u8 = 1;
 const MSG_HELLO: u8 = 2;
@@ -43,6 +83,11 @@ pub const MSG_RAFT_SNAPSHOT_REQ: u8 = 24;
 pub const MSG_RAFT_SNAPSHOT_RESP: u8 = 25;
 
 const MAX_FRAME: usize = 256 * 1024 * 1024;
+/// Limit for handshake frames, which are read from peers that have
+/// not authenticated yet: Challenge/Hello/Welcome are a few hundred
+/// bytes, so nobody gets to size a large buffer before proving
+/// knowledge of the secret.
+const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------
 // Encoding helpers
@@ -109,7 +154,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(crate) async fn write_frame<W>(w: &mut W, ty: u8, payload: &[u8]) -> Result<()>
+/// Handshake-phase plain frame write (`[len][type][payload]`).
+/// Only Challenge/Hello/Welcome (and handshake-phase Error) use this;
+/// every post-handshake frame goes through [`write_secure_frame`].
+pub(crate) async fn write_plain_frame<W>(w: &mut W, ty: u8, payload: &[u8]) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin + Send,
 {
@@ -127,7 +175,9 @@ where
     Ok(())
 }
 
-pub(crate) async fn read_frame<R>(r: &mut R) -> Result<Option<(u8, Vec<u8>)>>
+/// Handshake-phase plain frame read. The length is bounds-checked
+/// against [`MAX_HANDSHAKE_FRAME`] *before* any allocation sized by it.
+pub(crate) async fn read_plain_frame<R>(r: &mut R) -> Result<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
@@ -138,7 +188,7 @@ where
         Err(e) => return Err(Error::Io(e)),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME {
+    if len == 0 || len > MAX_HANDSHAKE_FRAME {
         return Err(Error::Repl(format!(
             "invalid replication frame length {len}"
         )));
@@ -147,6 +197,212 @@ where
     r.read_exact(&mut body).await.map_err(Error::Io)?;
     let ty = body[0];
     Ok(Some((ty, body[1..].to_vec())))
+}
+
+// ---------------------------------------------------------------------
+// Authenticated framing (protocol v2, post-handshake)
+// ---------------------------------------------------------------------
+
+fn hmac256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(key)
+        .unwrap_or_else(|_| HmacSha256::new_from_slice(&[]).expect("empty hmac key is valid"));
+    for p in parts {
+        mac.update(p);
+    }
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Derive one session key. With a cluster secret the key is
+/// HMAC(secret, label || transcript) — known only to secret holders.
+/// Without a secret (loopback-only mode) it is SHA-256(label ||
+/// transcript): anyone who sees the handshake can recompute it, so it
+/// detects accidental corruption only, never an active attacker. A
+/// secret-configured peer never accepts this mode (its proof checks
+/// fail first), so this cannot be used to downgrade a real cluster.
+fn derive_session_key(secret: &Option<Vec<u8>>, label: &[u8], transcript: &[u8]) -> [u8; 32] {
+    match secret {
+        Some(sec) => hmac256(sec, &[label, transcript]),
+        None => {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(label);
+            h.update(transcript);
+            let digest = h.finalize();
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            out
+        }
+    }
+}
+
+/// The handshake transcript both proofs and session keys bind:
+/// protocol version, both OS-random nonces, both terms, both node
+/// ids (length-prefixed, so field boundaries are unambiguous).
+fn handshake_transcript(
+    proto: u32,
+    nonce_server: &[u8],
+    nonce_client: &[u8],
+    term_server: u64,
+    term_client: u64,
+    node_server: &str,
+    node_client: &str,
+) -> Vec<u8> {
+    let mut t = Vec::new();
+    w_u32(&mut t, proto);
+    t.extend_from_slice(nonce_server);
+    t.extend_from_slice(nonce_client);
+    w_u64(&mut t, term_server);
+    w_u64(&mut t, term_client);
+    w_str(&mut t, node_server);
+    w_str(&mut t, node_client);
+    t
+}
+
+/// Per-connection, per-direction session keys from the transcript:
+/// `(client->server, server->client)`. Distinct keys per direction
+/// make reflected frames fail MAC verification.
+fn session_keys(secret: &Option<Vec<u8>>, transcript: &[u8]) -> ([u8; 32], [u8; 32]) {
+    (
+        derive_session_key(secret, CLIENT_TO_SERVER_KEY_LABEL, transcript),
+        derive_session_key(secret, SERVER_TO_CLIENT_KEY_LABEL, transcript),
+    )
+}
+
+fn frame_mac(key: &[u8; 32], seq: u64, len: u32, ty: u8, payload: &[u8]) -> [u8; 32] {
+    hmac256(
+        key,
+        &[&seq.to_le_bytes(), &len.to_le_bytes(), &[ty], payload],
+    )
+}
+
+/// Sending half of a secure session: directional key + next sequence
+/// number. Sequences start at 0 and increase by one per frame sent;
+/// the receiver requires exactly that progression, so a replayed or
+/// reordered frame is rejected on sight.
+#[derive(Clone)]
+pub(crate) struct TxState {
+    key: [u8; 32],
+    seq: u64,
+}
+
+impl TxState {
+    fn new(key: [u8; 32]) -> Self {
+        TxState { key, seq: 0 }
+    }
+}
+
+/// Receiving half of a secure session (see [`TxState`]).
+#[derive(Clone)]
+pub(crate) struct RxState {
+    key: [u8; 32],
+    seq: u64,
+}
+
+impl RxState {
+    fn new(key: [u8; 32]) -> Self {
+        RxState { key, seq: 0 }
+    }
+}
+
+/// Write one authenticated frame:
+/// `[len u32][seq u64][type u8][payload][mac 32]`, MAC over
+/// `seq || len || type || payload` under this direction's key.
+/// One `write_all` (Phase 7f Nagle lesson); the payload is copied
+/// exactly once into the wire buffer, as before.
+pub(crate) async fn write_secure_frame<W>(
+    w: &mut W,
+    tx: &mut TxState,
+    ty: u8,
+    payload: &[u8],
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    let len = payload.len() + SECURE_FRAME_OVERHEAD;
+    if len > MAX_FRAME {
+        return Err(Error::Repl(format!(
+            "replication frame too large ({len} bytes)"
+        )));
+    }
+    let seq = tx.seq;
+    let mac = frame_mac(&tx.key, seq, len as u32, ty, payload);
+    let mut buf = Vec::with_capacity(4 + len);
+    buf.extend_from_slice(&(len as u32).to_le_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.push(ty);
+    buf.extend_from_slice(payload);
+    buf.extend_from_slice(&mac);
+    w.write_all(&buf).await.map_err(Error::Io)?;
+    w.flush().await.map_err(Error::Io)?;
+    tx.seq = seq.checked_add(1).ok_or_else(|| {
+        Error::Repl("replication frame sequence exhausted; closing connection".into())
+    })?;
+    Ok(())
+}
+
+/// Read and authenticate one secure frame. The length bound is
+/// checked before allocating the payload buffer; the sequence
+/// number and MAC are verified (constant-time) *before* the payload
+/// is handed to any parser, and any mismatch is an error — callers
+/// close the connection. The returned payload `Vec` is the read
+/// buffer truncated past the MAC: no second copy of the payload.
+pub(crate) async fn read_secure_frame<R>(
+    r: &mut R,
+    rx: &mut RxState,
+) -> Result<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if !(SECURE_FRAME_OVERHEAD..=MAX_FRAME).contains(&len) {
+        return Err(Error::Repl(format!(
+            "invalid replication frame length {len} (secure frame needs \
+             >= {SECURE_FRAME_OVERHEAD} and <= {MAX_FRAME} bytes)"
+        )));
+    }
+    let mut head = [0u8; FRAME_SEQ_LEN + 1];
+    r.read_exact(&mut head).await.map_err(Error::Io)?;
+    let seq = u64::from_le_bytes(
+        head[..FRAME_SEQ_LEN]
+            .try_into()
+            .unwrap_or([0u8; FRAME_SEQ_LEN]),
+    );
+    let ty = head[FRAME_SEQ_LEN];
+    if seq != rx.seq {
+        return Err(Error::Repl(format!(
+            "replication frame sequence mismatch (expected {}, got {seq}); \
+             replay/reorder/reflection refused — closing connection",
+            rx.seq
+        )));
+    }
+    let payload_len = len - SECURE_FRAME_OVERHEAD;
+    let mut buf = vec![0u8; payload_len + FRAME_MAC_LEN];
+    r.read_exact(&mut buf).await.map_err(Error::Io)?;
+    let expected_mac = frame_mac(&rx.key, seq, len as u32, ty, &buf[..payload_len]);
+    if !crate::rng::constant_time_eq(&expected_mac, &buf[payload_len..]) {
+        return Err(Error::Repl(
+            "replication frame authentication failed (MAC mismatch); \
+             closing connection"
+                .into(),
+        ));
+    }
+    rx.seq = seq.checked_add(1).ok_or_else(|| {
+        Error::Repl("replication frame sequence exhausted; closing connection".into())
+    })?;
+    buf.truncate(payload_len);
+    Ok(Some((ty, buf)))
 }
 
 fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
@@ -170,20 +426,6 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
         entries.push(super::snapshot::SnapshotEntry { path, len, crc });
     }
     Ok(SnapshotManifest { seq, term, entries })
-}
-
-pub(crate) fn hmac_proof(secret: &[u8], nonce: &[u8], node_id: &str, term: u64) -> Vec<u8> {
-    use hmac::{Hmac, KeyInit, Mac};
-    use sha2::Sha256;
-    type HmacSha256 = Hmac<Sha256>;
-    let mut mac = match HmacSha256::new_from_slice(secret) {
-        Ok(m) => m,
-        Err(e) => return format!("hmac init failed: {e}").into_bytes(),
-    };
-    mac.update(nonce);
-    mac.update(node_id.as_bytes());
-    mac.update(&term.to_le_bytes());
-    mac.finalize().into_bytes().to_vec()
 }
 
 pub(crate) fn random_nonce() -> Result<Vec<u8>> {
@@ -344,6 +586,14 @@ async fn serve_listener(
 
 struct HelloInfo {
     node_id: String,
+    tx: TxState,
+    rx: RxState,
+}
+
+fn handshake_error(message: &str) -> Vec<u8> {
+    let mut err = Vec::new();
+    w_str(&mut err, message);
+    err
 }
 
 async fn do_handshake_server(
@@ -353,14 +603,16 @@ async fn do_handshake_server(
     secret: &Option<Vec<u8>>,
     peer_is_loopback: bool,
 ) -> Result<HelloInfo> {
-    let nonce = random_nonce()?;
-    let term = state.term();
+    let nonce_server = random_nonce()?;
+    let term_server = state.term();
+    let node_server = state.node_id();
     let mut payload = Vec::new();
-    payload.extend_from_slice(&nonce);
-    w_u64(&mut payload, term);
-    w_str(&mut payload, &state.node_id());
-    write_frame(write, MSG_CHALLENGE, &payload).await?;
-    let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(read))
+    w_u32(&mut payload, PROTO_VERSION);
+    payload.extend_from_slice(&nonce_server);
+    w_u64(&mut payload, term_server);
+    w_str(&mut payload, &node_server);
+    write_plain_frame(write, MSG_CHALLENGE, &payload).await?;
+    let frame = tokio::time::timeout(Duration::from_secs(10), read_plain_frame(read))
         .await
         .map_err(|_| Error::Repl("handshake timeout".into()))??;
     let (ty, body) = match frame {
@@ -375,32 +627,51 @@ async fn do_handshake_server(
     let mut r = Reader::new(&body);
     let proto = r.u32()?;
     if proto != PROTO_VERSION {
-        return Err(Error::Repl(format!(
-            "unsupported replication protocol version {proto}"
-        )));
+        // Stop-all upgrade: a v1 (or future) peer is refused by
+        // name, never negotiated down to an older format.
+        let msg = format!(
+            "authentication failed: unsupported replication protocol version \
+             {proto} (expected {PROTO_VERSION}); protocol v2 is a stop-all \
+             upgrade and old-format peers are refused"
+        );
+        let _ = write_plain_frame(write, MSG_ERROR, &handshake_error(&msg)).await;
+        return Err(Error::Repl(msg));
     }
-    let hello_term = r.u64()?;
-    let proof = r.bytes()?;
+    let nonce_client = r.take(32)?.to_vec();
+    let term_client = r.u64()?;
     let node_id = r.string()?;
+    let proof = r.bytes()?;
+    let transcript = handshake_transcript(
+        proto,
+        &nonce_server,
+        &nonce_client,
+        term_server,
+        term_client,
+        &node_server,
+        &node_id,
+    );
     match secret {
         Some(sec) => {
-            let expected = hmac_proof(sec, &nonce, &node_id, hello_term);
+            let expected = hmac256(sec, &[CLIENT_PROOF_LABEL, &transcript]);
             if !crate::rng::constant_time_eq(&expected, &proof) {
-                let mut err = Vec::new();
-                w_str(&mut err, "authentication failed");
-                let _ = write_frame(write, MSG_ERROR, &err).await;
+                let msg = "authentication failed: client proof mismatch \
+                           (wrong cluster secret or unauthenticated/old-format peer refused)";
+                let _ = write_plain_frame(write, MSG_ERROR, &handshake_error(msg)).await;
                 return Err(Error::Repl("replication authentication failed".into()));
             }
         }
         None => {
             if !peer_is_loopback {
-                return Err(Error::Repl(
-                    "no cluster secret configured; refusing non-loopback peer".into(),
-                ));
+                let msg = "no cluster secret configured; refusing non-loopback peer";
+                let _ = write_plain_frame(write, MSG_ERROR, &handshake_error(msg)).await;
+                return Err(Error::Repl(msg.into()));
             }
         }
     }
-    // Welcome.
+    // Welcome: fields first (the server proof binds these exact
+    // bytes), then the proof that this server knows the secret and
+    // saw the client's nonce — the client's mutual-authentication
+    // check before it trusts anything we say.
     let (applied, first, last) = {
         let (a, f, l) = match state.wal() {
             Some(w) => (state.applied_seq(), w.first_seq(), w.last_seq()),
@@ -408,14 +679,25 @@ async fn do_handshake_server(
         };
         (a, f, l)
     };
-    let mut welcome = Vec::new();
-    w_u64(&mut welcome, state.term());
-    w_u64(&mut welcome, applied);
-    w_u64(&mut welcome, first);
-    w_u64(&mut welcome, last);
-    w_str(&mut welcome, &state.node_id());
-    write_frame(write, MSG_WELCOME, &welcome).await?;
-    Ok(HelloInfo { node_id })
+    let mut welcome_fields = Vec::new();
+    w_u64(&mut welcome_fields, term_server);
+    w_u64(&mut welcome_fields, applied);
+    w_u64(&mut welcome_fields, first);
+    w_u64(&mut welcome_fields, last);
+    w_str(&mut welcome_fields, &node_server);
+    let proof_server: Vec<u8> = match secret {
+        Some(sec) => hmac256(sec, &[SERVER_PROOF_LABEL, &transcript, &welcome_fields]).to_vec(),
+        None => vec![0u8; 32],
+    };
+    let (key_c2s, key_s2c) = session_keys(secret, &transcript);
+    let mut welcome = welcome_fields;
+    w_bytes(&mut welcome, &proof_server);
+    write_plain_frame(write, MSG_WELCOME, &welcome).await?;
+    Ok(HelloInfo {
+        node_id,
+        tx: TxState::new(key_s2c),
+        rx: RxState::new(key_c2s),
+    })
 }
 
 async fn handle_conn(
@@ -434,8 +716,15 @@ async fn handle_conn(
         peer.ip().is_loopback(),
     )
     .await?;
-    // First client message: Subscribe or AdminRequest.
-    let frame = match read_frame(&mut read).await? {
+    let HelloInfo {
+        node_id,
+        mut tx,
+        mut rx,
+    } = hello;
+    // First client message: Subscribe or AdminRequest. Every frame
+    // from here on is sequence-checked and MAC-verified before its
+    // payload is parsed; a verification failure closes the conn.
+    let frame = match read_secure_frame(&mut read, &mut rx).await? {
         Some(f) => f,
         None => return Ok(()),
     };
@@ -453,25 +742,28 @@ async fn handle_conn(
         match runtime {
             Some(rt) => match rt.raft_rpc(ty, &body).await {
                 Ok((resp_ty, payload)) => {
-                    if write_frame(&mut write, resp_ty, &payload).await.is_err() {
+                    if write_secure_frame(&mut write, &mut tx, resp_ty, &payload)
+                        .await
+                        .is_err()
+                    {
                         return Ok(());
                     }
                 }
                 Err(msg) => {
                     let mut payload = Vec::new();
                     w_str(&mut payload, &msg);
-                    let _ = write_frame(&mut write, MSG_ERROR, &payload).await;
+                    let _ = write_secure_frame(&mut write, &mut tx, MSG_ERROR, &payload).await;
                     return Ok(());
                 }
             },
             None => {
                 let mut payload = Vec::new();
                 w_str(&mut payload, "raft not enabled on this node");
-                let _ = write_frame(&mut write, MSG_ERROR, &payload).await;
+                let _ = write_secure_frame(&mut write, &mut tx, MSG_ERROR, &payload).await;
                 return Ok(());
             }
         }
-        match read_frame(&mut read).await? {
+        match read_secure_frame(&mut read, &mut rx).await? {
             Some((next_ty, next_body)) => {
                 ty = next_ty;
                 body = next_body;
@@ -486,7 +778,7 @@ async fn handle_conn(
         let reply = execute_admin(&engine, &state, &op, &arg);
         let mut payload = Vec::new();
         w_str(&mut payload, &reply);
-        write_frame(&mut write, MSG_ADMIN_RESPONSE, &payload).await?;
+        write_secure_frame(&mut write, &mut tx, MSG_ADMIN_RESPONSE, &payload).await?;
         return Ok(());
     }
     if ty != MSG_SUBSCRIBE {
@@ -507,7 +799,10 @@ async fn handle_conn(
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
     let reader_handle = tokio::spawn(async move {
         let mut rdr = read;
-        while let Ok(Some(f)) = read_frame(&mut rdr).await {
+        let mut rx = rx;
+        // A MAC/sequence failure ends this loop, which closes the
+        // channel and therefore the whole connection below.
+        while let Ok(Some(f)) = read_secure_frame(&mut rdr, &mut rx).await {
             if frame_tx.send(f).await.is_err() {
                 break;
             }
@@ -520,13 +815,13 @@ async fn handle_conn(
             None => {
                 let mut err = Vec::new();
                 w_str(&mut err, "leader WAL not open");
-                let _ = write_frame(&mut write, MSG_ERROR, &err).await;
+                let _ = write_secure_frame(&mut write, &mut tx, MSG_ERROR, &err).await;
                 break 'outer;
             }
         };
         let wal_first = wal.first_seq();
         if force_snapshot || from_seq < wal_first {
-            match send_snapshot(&engine, &state, &mut write).await {
+            match send_snapshot(&engine, &state, &mut write, &mut tx).await {
                 Ok(true) => {}
                 _ => break 'outer,
             }
@@ -545,7 +840,7 @@ async fn handle_conn(
                     w_bytes(&mut payload, &bytes);
                 }
             }
-            if write_frame(&mut write, MSG_ENTRIES, &payload)
+            if write_secure_frame(&mut write, &mut tx, MSG_ENTRIES, &payload)
                 .await
                 .is_err()
             {
@@ -579,7 +874,7 @@ async fn handle_conn(
                         if mty == MSG_ACK {
                             let mut rr = Reader::new(&mbody);
                             if let (Ok(acked), Ok(t)) = (rr.u64(), rr.u64()) {
-                                let nid = rr.string().unwrap_or_else(|_| hello.node_id.clone());
+                                let nid = rr.string().unwrap_or_else(|_| node_id.clone());
                                 state.note_replica_ack(&nid, acked, t);
                             }
                         } else if mty == MSG_SUBSCRIBE {
@@ -606,7 +901,10 @@ async fn handle_conn(
                 let mut hb = Vec::new();
                 w_u64(&mut hb, state.term());
                 w_u64(&mut hb, wal.last_seq());
-                if write_frame(&mut write, MSG_HEARTBEAT, &hb).await.is_err() {
+                if write_secure_frame(&mut write, &mut tx, MSG_HEARTBEAT, &hb)
+                    .await
+                    .is_err()
+                {
                     break 'outer;
                 }
             }
@@ -620,13 +918,14 @@ async fn send_snapshot(
     engine: &Arc<crate::Engine>,
     state: &Arc<ReplState>,
     write: &mut tokio::net::tcp::OwnedWriteHalf,
+    tx: &mut TxState,
 ) -> Result<bool> {
     let root = match engine.root() {
         Some(r) => r.to_path_buf(),
         None => {
             let mut err = Vec::new();
             w_str(&mut err, "snapshots require an on-disk leader");
-            let _ = write_frame(write, MSG_ERROR, &err).await;
+            let _ = write_secure_frame(write, tx, MSG_ERROR, &err).await;
             return Ok(false);
         }
     };
@@ -644,13 +943,13 @@ async fn send_snapshot(
             Ok(Err(e)) => {
                 let mut err = Vec::new();
                 w_str(&mut err, &format!("snapshot creation failed: {e}"));
-                let _ = write_frame(write, MSG_ERROR, &err).await;
+                let _ = write_secure_frame(write, tx, MSG_ERROR, &err).await;
                 return Ok(false);
             }
             Err(e) => {
                 let mut err = Vec::new();
                 w_str(&mut err, &format!("snapshot task failed: {e}"));
-                let _ = write_frame(write, MSG_ERROR, &err).await;
+                let _ = write_secure_frame(write, tx, MSG_ERROR, &err).await;
                 return Ok(false);
             }
         };
@@ -664,7 +963,7 @@ async fn send_snapshot(
         w_u64(&mut payload, e.len);
         w_str(&mut payload, &e.path);
     }
-    if write_frame(write, MSG_SNAPSHOT_MANIFEST, &payload)
+    if write_secure_frame(write, tx, MSG_SNAPSHOT_MANIFEST, &payload)
         .await
         .is_err()
     {
@@ -680,14 +979,17 @@ async fn send_snapshot(
         w_str(&mut fp, &e.path);
         // data is the rest of the payload (no length prefix needed; frame bounds it)
         fp.extend_from_slice(&bytes);
-        if write_frame(write, MSG_SNAPSHOT_FILE, &fp).await.is_err() {
+        if write_secure_frame(write, tx, MSG_SNAPSHOT_FILE, &fp)
+            .await
+            .is_err()
+        {
             let _ = std::fs::remove_dir_all(&snap_dir);
             return Ok(false);
         }
     }
     let mut done = Vec::new();
     w_u64(&mut done, manifest.seq);
-    let _ = write_frame(write, MSG_SNAPSHOT_DONE, &done).await;
+    let _ = write_secure_frame(write, tx, MSG_SNAPSHOT_DONE, &done).await;
     let _ = std::fs::remove_dir_all(&snap_dir);
     Ok(true)
 }
@@ -764,6 +1066,23 @@ pub(crate) struct ClientSession {
     pub(crate) write: tokio::net::tcp::OwnedWriteHalf,
     pub(crate) welcome_term: u64,
     pub(crate) welcome_node_id: String,
+    tx: TxState,
+    rx: RxState,
+}
+
+impl ClientSession {
+    /// Send one authenticated post-handshake frame.
+    pub(crate) async fn send_frame(&mut self, ty: u8, payload: &[u8]) -> Result<()> {
+        write_secure_frame(&mut self.write, &mut self.tx, ty, payload).await
+    }
+
+    /// Read one authenticated post-handshake frame. MAC/sequence
+    /// failures are errors — callers must drop the session (they all
+    /// do: follower loop reconnects, Raft roundtrips never re-cache
+    /// a failed session, admin calls return the error).
+    pub(crate) async fn recv_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+        read_secure_frame(&mut self.read, &mut self.rx).await
+    }
 }
 
 async fn connect_client(
@@ -786,7 +1105,7 @@ pub(crate) async fn connect_client_on_stream(
     // NODELAY (the gateway/PG sockets already were; repl was not).
     let _ = stream.set_nodelay(true);
     let (mut read, mut write) = stream.into_split();
-    let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut read))
+    let frame = tokio::time::timeout(Duration::from_secs(10), read_plain_frame(&mut read))
         .await
         .map_err(|_| Error::Repl("repl handshake timeout waiting for challenge".into()))??;
     let (ty, body) = match frame {
@@ -797,20 +1116,39 @@ pub(crate) async fn connect_client_on_stream(
         return Err(Error::Repl(format!("expected Challenge, got {ty}")));
     }
     let mut r = Reader::new(&body);
-    let nonce = r.take(32)?.to_vec();
-    let _server_term = r.u64()?;
-    let _server_node = r.string().unwrap_or_default();
-    let proof = match secret {
-        Some(sec) => hmac_proof(sec, &nonce, node_id, term),
+    let proto = r.u32()?;
+    if proto != PROTO_VERSION {
+        return Err(Error::Repl(format!(
+            "expected replication protocol v{PROTO_VERSION} challenge, got protocol \
+             version {proto}; protocol v2 is a stop-all upgrade and old-format \
+             (v1) peers are refused"
+        )));
+    }
+    let nonce_server = r.take(32)?.to_vec();
+    let term_server = r.u64()?;
+    let node_server = r.string()?;
+    let nonce_client = random_nonce()?;
+    let transcript = handshake_transcript(
+        proto,
+        &nonce_server,
+        &nonce_client,
+        term_server,
+        term,
+        &node_server,
+        node_id,
+    );
+    let proof_client: Vec<u8> = match secret {
+        Some(sec) => hmac256(sec, &[CLIENT_PROOF_LABEL, &transcript]).to_vec(),
         None => vec![0u8; 32],
     };
     let mut hello = Vec::new();
     w_u32(&mut hello, PROTO_VERSION);
+    hello.extend_from_slice(&nonce_client);
     w_u64(&mut hello, term);
-    w_bytes(&mut hello, &proof);
     w_str(&mut hello, node_id);
-    write_frame(&mut write, MSG_HELLO, &hello).await?;
-    let frame2 = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut read))
+    w_bytes(&mut hello, &proof_client);
+    write_plain_frame(&mut write, MSG_HELLO, &hello).await?;
+    let frame2 = tokio::time::timeout(Duration::from_secs(10), read_plain_frame(&mut read))
         .await
         .map_err(|_| Error::Repl("repl handshake timeout waiting for welcome".into()))??;
     let (ty2, body2) = match frame2 {
@@ -832,12 +1170,38 @@ pub(crate) async fn connect_client_on_stream(
     let _applied = rr.u64()?;
     let _first = rr.u64()?;
     let _last = rr.u64()?;
-    let welcome_node_id = rr.string().unwrap_or_default();
+    let welcome_node_id = rr.string()?;
+    let proof_server = rr.bytes()?;
+    // Mutual authentication: a secret-configured client verifies the
+    // server's proof (bound to both nonces, both node ids, both
+    // terms and the exact Welcome fields) *before* returning the
+    // session — a rogue "leader" without the secret is refused here
+    // and nothing is ever sent to it beyond the Hello. A client
+    // *with* a secret therefore never accepts a no-secret server
+    // (its proof is all zeros), and vice versa on the server side.
+    let (key_c2s, key_s2c) = session_keys(secret, &transcript);
+    if let Some(sec) = secret {
+        let fields_len = body2.len().saturating_sub(4 + proof_server.len());
+        let expected = hmac256(
+            sec,
+            &[SERVER_PROOF_LABEL, &transcript, &body2[..fields_len]],
+        );
+        if !crate::rng::constant_time_eq(&expected, &proof_server) {
+            return Err(Error::Repl(
+                "server authentication failed: server proof mismatch — the peer \
+                 does not know the cluster secret (rogue or unauthenticated \
+                 leader refused)"
+                    .into(),
+            ));
+        }
+    }
     Ok(ClientSession {
         read,
         write,
         welcome_term,
         welcome_node_id,
+        tx: TxState::new(key_c2s),
+        rx: RxState::new(key_s2c),
     })
 }
 
@@ -919,39 +1283,35 @@ async fn follower_session(
     let _ = state.set_term(session.welcome_term);
     let _ = state.set_leader_addr(Some(leader_addr.to_string()));
     let from = state.applied_seq() + 1;
-    write_frame(
-        &mut session.write,
-        MSG_SUBSCRIBE,
-        &subscribe_payload(from, state.term(), false, &state.node_id()),
-    )
-    .await?;
+    session
+        .send_frame(
+            MSG_SUBSCRIBE,
+            &subscribe_payload(from, state.term(), false, &state.node_id()),
+        )
+        .await?;
     let mut receiver: Option<SnapshotReceiver> = None;
     let mut force_snapshot_next = false;
     loop {
         if state.role() != Role::Replica {
             return Ok(());
         }
-        let frame = match tokio::time::timeout(
-            Duration::from_secs(30),
-            read_frame(&mut session.read),
-        )
-        .await
+        let frame = match tokio::time::timeout(Duration::from_secs(30), session.recv_frame()).await
         {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
                 // Idle: nudge with a fetch.
-                let _ = write_frame(
-                    &mut session.write,
-                    MSG_FETCH,
-                    &subscribe_payload(
-                        state.applied_seq() + 1,
-                        state.term(),
-                        false,
-                        &state.node_id(),
-                    ),
-                )
-                .await;
+                let _ = session
+                    .send_frame(
+                        MSG_FETCH,
+                        &subscribe_payload(
+                            state.applied_seq() + 1,
+                            state.term(),
+                            false,
+                            &state.node_id(),
+                        ),
+                    )
+                    .await;
                 continue;
             }
         };
@@ -1018,37 +1378,37 @@ async fn follower_session(
                         let _ = state.set_term(record.term);
                     }
                 }
-                let _ = write_frame(
-                    &mut session.write,
-                    MSG_ACK,
-                    &ack_payload(&state.node_id(), state.applied_seq(), state.term()),
-                )
-                .await;
+                let _ = session
+                    .send_frame(
+                        MSG_ACK,
+                        &ack_payload(&state.node_id(), state.applied_seq(), state.term()),
+                    )
+                    .await;
                 if diverged {
                     force_snapshot_next = true;
                 }
                 if force_snapshot_next {
-                    write_frame(
-                        &mut session.write,
-                        MSG_SUBSCRIBE,
-                        &subscribe_payload(
-                            state.applied_seq() + 1,
-                            state.term(),
-                            true,
-                            &state.node_id(),
-                        ),
-                    )
-                    .await?;
+                    session
+                        .send_frame(
+                            MSG_SUBSCRIBE,
+                            &subscribe_payload(
+                                state.applied_seq() + 1,
+                                state.term(),
+                                true,
+                                &state.node_id(),
+                            ),
+                        )
+                        .await?;
                     force_snapshot_next = false;
                 }
             }
             MSG_HEARTBEAT => {
-                let _ = write_frame(
-                    &mut session.write,
-                    MSG_ACK,
-                    &ack_payload(&state.node_id(), state.applied_seq(), state.term()),
-                )
-                .await;
+                let _ = session
+                    .send_frame(
+                        MSG_ACK,
+                        &ack_payload(&state.node_id(), state.applied_seq(), state.term()),
+                    )
+                    .await;
             }
             MSG_SNAPSHOT_MANIFEST => {
                 let manifest = parse_snapshot_manifest(&body)?;
@@ -1082,17 +1442,17 @@ async fn follower_session(
                         }
                     }
                 }
-                write_frame(
-                    &mut session.write,
-                    MSG_SUBSCRIBE,
-                    &subscribe_payload(
-                        state.applied_seq() + 1,
-                        state.term(),
-                        false,
-                        &state.node_id(),
-                    ),
-                )
-                .await?;
+                session
+                    .send_frame(
+                        MSG_SUBSCRIBE,
+                        &subscribe_payload(
+                            state.applied_seq() + 1,
+                            state.term(),
+                            false,
+                            &state.node_id(),
+                        ),
+                    )
+                    .await?;
             }
             MSG_ERROR => {
                 let mut r = Reader::new(&body);
@@ -1117,8 +1477,8 @@ pub async fn admin_command(
     let mut payload = Vec::new();
     w_str(&mut payload, op);
     w_str(&mut payload, arg);
-    write_frame(&mut session.write, MSG_ADMIN_REQUEST, &payload).await?;
-    let frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut session.read))
+    session.send_frame(MSG_ADMIN_REQUEST, &payload).await?;
+    let frame = tokio::time::timeout(Duration::from_secs(30), session.recv_frame())
         .await
         .map_err(|_| Error::Repl("admin timeout".into()))??;
     let (ty, body) = match frame {
@@ -1142,6 +1502,17 @@ pub async fn admin_command(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn unauthenticated_frame_length_is_limited() {
+        // Only the length prefix: it must be refused on sight, not
+        // allocated and then awaited.
+        let claim = (MAX_HANDSHAKE_FRAME as u32 + 1).to_le_bytes();
+        let err = read_plain_frame(&mut claim.as_slice())
+            .await
+            .expect_err("oversized handshake frame");
+        assert!(err.to_string().contains("frame length"), "{err}");
+    }
+
     #[test]
     fn snapshot_manifest_rejects_count_beyond_frame() {
         // Regression (Finding 7): count=u32::MAX in a tiny frame used
@@ -1163,6 +1534,140 @@ mod tests {
         assert_eq!(m.seq, 7);
         assert_eq!(m.entries.len(), 1);
         assert_eq!(m.entries[0].path, "a/b");
+    }
+
+    // --- secure framing (protocol v2) --------------------------------
+
+    fn key(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    async fn write_bytes(tx: &mut TxState, ty: u8, payload: &[u8]) -> Vec<u8> {
+        // `Vec<u8>` implements tokio's AsyncWrite.
+        let mut buf: Vec<u8> = Vec::new();
+        write_secure_frame(&mut buf, tx, ty, payload)
+            .await
+            .expect("write secure frame");
+        buf
+    }
+
+    #[tokio::test]
+    async fn secure_frames_roundtrip_in_sequence() {
+        let mut tx = TxState::new(key(7));
+        let mut bytes = write_bytes(&mut tx, 5, b"hello").await;
+        bytes.extend(write_bytes(&mut tx, 6, b"").await);
+        let mut rx = RxState::new(key(7));
+        let mut reader = std::io::Cursor::new(bytes);
+        let (ty, body) = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect("read")
+            .expect("frame");
+        assert_eq!((ty, body.as_slice()), (5, b"hello".as_slice()));
+        let (ty, body) = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect("read")
+            .expect("frame");
+        assert_eq!(ty, 6);
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn secure_frame_replay_and_reorder_rejected() {
+        let mut tx = TxState::new(key(9));
+        let f1 = write_bytes(&mut tx, 5, b"first").await;
+        let f2 = write_bytes(&mut tx, 5, b"second").await;
+        // Replay: f1 again after f1 was consumed (seq moved on).
+        let mut rx = RxState::new(key(9));
+        let mut stream = f1.clone();
+        stream.extend_from_slice(&f1);
+        let mut reader = std::io::Cursor::new(stream);
+        assert!(read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect("read")
+            .is_some());
+        let err = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect_err("replay");
+        assert!(err.to_string().contains("sequence mismatch"), "{err}");
+        // Reorder: f2 delivered where f1 is expected.
+        let mut rx = RxState::new(key(9));
+        let mut stream = f2.clone();
+        stream.extend_from_slice(&f1);
+        let mut reader = std::io::Cursor::new(stream);
+        let err = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect_err("reorder");
+        assert!(err.to_string().contains("sequence mismatch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn secure_frame_bitflip_reflection_and_truncation_rejected() {
+        let mut tx = TxState::new(key(11));
+        let mut frame = write_bytes(&mut tx, 5, b"payload-bytes").await;
+        // Bit flip inside the payload: MAC must fail.
+        let mut tampered = frame.clone();
+        let idx = 4 + FRAME_SEQ_LEN + 1 + 2;
+        tampered[idx] ^= 1;
+        let mut rx = RxState::new(key(11));
+        let mut reader = std::io::Cursor::new(tampered);
+        let err = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect_err("bitflip");
+        assert!(err.to_string().contains("authentication failed"), "{err}");
+        // Reflection: a client->server frame read under the
+        // server->client key must fail (directional keys).
+        let mut rx_other = RxState::new(key(12));
+        let mut reader = std::io::Cursor::new(frame.clone());
+        assert!(read_secure_frame(&mut reader, &mut rx_other).await.is_err());
+        // Truncation mid-frame: error, never a panic/success.
+        frame.truncate(10);
+        let mut rx = RxState::new(key(11));
+        let mut reader = std::io::Cursor::new(frame);
+        assert!(read_secure_frame(&mut reader, &mut rx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn secure_frame_oversized_length_rejected_before_allocating() {
+        // Only the 4-byte length prefix is supplied: the reader must
+        // reject from the header alone, without waiting for (or
+        // allocating) a MAX_FRAME-sized body.
+        let mut bytes = Vec::new();
+        w_u32(&mut bytes, (MAX_FRAME + 1) as u32);
+        let mut rx = RxState::new(key(13));
+        let mut reader = std::io::Cursor::new(bytes);
+        let err = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect_err("oversized length");
+        assert!(err.to_string().contains("length"), "{err}");
+        // A too-short secure length (old plain framing) is likewise
+        // rejected from the header.
+        let mut bytes = Vec::new();
+        w_u32(&mut bytes, 5);
+        bytes.extend_from_slice(&[0u8; 5]);
+        let mut reader = std::io::Cursor::new(bytes);
+        assert!(read_secure_frame(&mut reader, &mut rx).await.is_err());
+    }
+
+    #[test]
+    fn handshake_keys_and_proofs_are_domain_separated() {
+        let secret = Some(b"cluster-secret".to_vec());
+        let transcript =
+            handshake_transcript(2, &[1u8; 32], &[2u8; 32], 3, 4, "leader", "follower");
+        let (c2s, s2c) = session_keys(&secret, &transcript);
+        assert_ne!(c2s, s2c, "directional keys must differ (anti-reflection)");
+        let (c2s_again, _) = session_keys(&secret, &transcript);
+        assert_eq!(c2s, c2s_again, "derivation is deterministic");
+        let other = handshake_transcript(2, &[1u8; 32], &[9u8; 32], 3, 4, "leader", "follower");
+        let (c2s_other, _) = session_keys(&secret, &other);
+        assert_ne!(c2s, c2s_other, "keys bind both nonces");
+        let (c2s_nosecret, _) = session_keys(&None, &transcript);
+        assert_ne!(
+            c2s, c2s_nosecret,
+            "secret-derived keys differ from loopback mode"
+        );
+        let proof_client = hmac256(b"cluster-secret", &[CLIENT_PROOF_LABEL, &transcript]);
+        let proof_server = hmac256(b"cluster-secret", &[SERVER_PROOF_LABEL, &transcript]);
+        assert_ne!(proof_client, proof_server);
     }
 
     #[test]

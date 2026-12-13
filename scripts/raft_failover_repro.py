@@ -41,39 +41,90 @@ def _frame(sock, ty, payload):
     sock.sendall(buf)
 
 
-def _read_frame(sock):
-    def exact(n):
-        data = b""
-        while len(data) < n:
-            chunk = sock.recv(n - len(data))
-            if not chunk:
-                raise EOFError
-            data += chunk
-        return data
+def _exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise EOFError
+        data += chunk
+    return data
 
-    (ln,) = struct.unpack("<I", exact(4))
-    body = exact(ln)
+
+def _read_frame(sock):
+    (ln,) = struct.unpack("<I", _exact(sock, 4))
+    body = _exact(sock, ln)
     return body[0], body[1:]
 
 
+def _s(text):
+    b = text.encode() if isinstance(text, str) else text
+    return struct.pack("<I", len(b)) + b
+
+
+def _mac(key, *parts):
+    m = _hmac.new(key, b"", hashlib.sha256)
+    for p in parts:
+        m.update(p)
+    return m.digest()
+
+
 def admin_status(port, secret):
+    # Replication protocol v2: mutual handshake proofs bound to both
+    # nonces/node ids/terms, then per-frame HMAC + sequence numbers.
+    import secrets as _secrets
     s = socket.create_connection(("127.0.0.1", port), timeout=2)
     s.settimeout(2)
     ty, body = _read_frame(s)
     assert ty == 1, ty
-    nonce = body[:32]
+    (proto,) = struct.unpack_from("<I", body, 0)
+    assert proto == 2, f"expected repl protocol v2, got {proto}"
+    nonce_s = body[4:36]
+    (term_s,) = struct.unpack_from("<Q", body, 36)
+    (nlen,) = struct.unpack_from("<I", body, 44)
+    node_s = body[48:48 + nlen].decode()
     node_id = "probe-admin"
-    proof = _hmac.new(secret, nonce + node_id.encode() + struct.pack("<Q", 0),
-                      hashlib.sha256).digest()
-    hello = (struct.pack("<I", 1) + struct.pack("<Q", 0)
-             + struct.pack("<I", len(proof)) + proof
-             + struct.pack("<I", len(node_id)) + node_id.encode())
+    nonce_c = _secrets.token_bytes(32)
+    transcript = (struct.pack("<I", proto) + nonce_s + nonce_c
+                  + struct.pack("<Q", term_s) + struct.pack("<Q", 0)
+                  + _s(node_s) + _s(node_id))
+    proof = _mac(secret, b"esuyo-repl-v2/client-proof", transcript)
+    hello = (struct.pack("<I", 2) + nonce_c + struct.pack("<Q", 0)
+             + _s(node_id) + _s(proof))
     _frame(s, 2, hello)
-    ty, _ = _read_frame(s)
-    assert ty == 3, ty
-    payload = struct.pack("<I", 6) + b"status" + struct.pack("<I", 0)
-    _frame(s, 12, payload)
     ty, body = _read_frame(s)
+    assert ty == 3, ty
+    (plen,) = struct.unpack_from("<I", body[-36:-32])
+    proof_s = body[-32:]
+    assert plen == 32, plen
+    fields = body[:-36]
+    expected = _mac(secret, b"esuyo-repl-v2/server-proof", transcript, fields)
+    assert _hmac.compare_digest(expected, proof_s), "server proof mismatch"
+    k_c2s = _mac(secret, b"esuyo-repl-v2/client-to-server-key", transcript)
+    k_s2c = _mac(secret, b"esuyo-repl-v2/server-to-client-key", transcript)
+
+    def write_secure(ty_, payload, seq):
+        ln = 8 + 1 + len(payload) + 32
+        mac = _mac(k_c2s, struct.pack("<Q", seq), struct.pack("<I", ln),
+                   bytes([ty_]), payload)
+        s.sendall(struct.pack("<I", ln) + struct.pack("<Q", seq)
+                  + bytes([ty_]) + payload + mac)
+
+    def read_secure():
+        (ln,) = struct.unpack("<I", _exact(s, 4))
+        head = _exact(s, 9)
+        (seq,) = struct.unpack_from("<Q", head, 0)
+        assert seq == 0, f"expected seq 0, got {seq}"
+        rest = _exact(s, ln - 9)
+        payload, mac = rest[:-32], rest[-32:]
+        expected_mac = _mac(k_s2c, struct.pack("<Q", seq), struct.pack("<I", ln),
+                            head[8:9], payload)
+        assert _hmac.compare_digest(expected_mac, mac), "frame MAC mismatch"
+        return head[8], payload
+
+    payload = struct.pack("<I", 6) + b"status" + struct.pack("<I", 0)
+    write_secure(12, payload, 0)
+    ty, body = read_secure()
     assert ty == 13, ty
     (ln,) = struct.unpack("<I", body[:4])
     text = body[4:4 + ln].decode()
