@@ -4214,7 +4214,12 @@ async fn raft_nodes_restart_after_copy_and_recreate() {
     }
     drop(engine);
     drop(client);
-    cluster.nodes[leader].pg.take().expect("pg").shutdown().await;
+    cluster.nodes[leader]
+        .pg
+        .take()
+        .expect("pg")
+        .shutdown()
+        .await;
     for node in &cluster.nodes {
         wait_count(node, 4, Duration::from_secs(20)).await;
     }
@@ -4255,7 +4260,12 @@ async fn raft_node_reapplies_copy_over_newer_data() {
         .execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00', 4)")
         .expect("insert");
     drop(client);
-    cluster.nodes[leader].pg.take().expect("pg").shutdown().await;
+    cluster.nodes[leader]
+        .pg
+        .take()
+        .expect("pg")
+        .shutdown()
+        .await;
     for node in &cluster.nodes {
         wait_count(node, 4, Duration::from_secs(20)).await;
     }

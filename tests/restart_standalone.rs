@@ -369,7 +369,12 @@ const SEAL: &str = "SEAL TABLE t FOR DATE '2026-12-11'";
 scenario!(
     copy_into_empty_partition_then_seal,
     ["t"],
-    [Sql(CREATE_CLUSTERED), Copy("t", ROWS_A), Sql(SEAL), Sql(INSERT_C)]
+    [
+        Sql(CREATE_CLUSTERED),
+        Copy("t", ROWS_A),
+        Sql(SEAL),
+        Sql(INSERT_C)
+    ]
 );
 scenario!(
     copy_seal_copy,
