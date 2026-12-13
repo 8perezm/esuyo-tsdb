@@ -4,7 +4,7 @@
 //! `esuyo_wait_for_seq` verification queries, and prepared-statement
 //! replay onto a backend that doesn't have the statement yet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -26,6 +26,23 @@ pub type BackendResult<T> = Result<T, GwError>;
 pub enum PumpError {
     ClientGone,
     TransportFailed,
+}
+
+/// Failure modes of a statement replay ([`BackendConn::ensure_statement`]).
+/// `Rejected` is a definitive SQL-level refusal by the backend
+/// (ErrorResponse to the replayed Parse): the backend is alive, the
+/// statement simply cannot be parsed there now. Everything else is
+/// a transport/protocol failure (connection unusable).
+#[derive(Debug)]
+pub enum ReplayError {
+    Transport,
+    Rejected { code: String, message: String },
+}
+
+impl From<GwError> for ReplayError {
+    fn from(_e: GwError) -> Self {
+        ReplayError::Transport
+    }
 }
 
 fn protocol(msg: impl Into<String>) -> GwError {
@@ -99,8 +116,6 @@ pub struct BackendConn {
     write: tokio::net::tcp::OwnedWriteHalf,
     pub backend_pid: i32,
     pub backend_secret: i32,
-    /// Statement names known present on this connection ("" = unnamed).
-    pub statements: HashSet<String>,
     /// Latest ParameterStatus values reported by this backend.
     pub params: HashMap<String, String>,
     max_frame: usize,
@@ -124,7 +139,6 @@ impl BackendConn {
             write,
             backend_pid: 0,
             backend_secret: 0,
-            statements: HashSet::new(),
             params: HashMap::new(),
             max_frame: config.max_frame_bytes,
         };
@@ -424,12 +438,17 @@ impl BackendConn {
     }
 
     /// Ensure a recorded client `Parse` exists on this backend:
-    /// send it + Flush and swallow the ParseComplete. No-op when the
-    /// statement is already present here.
-    pub async fn ensure_statement(&mut self, name: &str, parse_frame: &[u8]) -> BackendResult<()> {
-        if self.statements.contains(name) {
-            return Ok(());
-        }
+    /// send it + Flush and swallow the ParseComplete. Always sends
+    /// the Parse (overwriting any same-named statement is harmless):
+    /// the gateway's per-backend hash map is the authority on
+    /// presence, and a connection-local name set previously
+    /// short-circuited this call after a forwarded Close had
+    /// physically removed the statement — surfacing as E26000.
+    /// `Err(ReplayError::Rejected)` = backend answered an
+    /// ErrorResponse (alive, but cannot parse it here now); the
+    /// connection is left in the error-skip state, so callers
+    /// discard it rather than reuse it.
+    pub async fn ensure_statement(&mut self, parse_frame: &[u8]) -> Result<(), ReplayError> {
         self.write_raw(parse_frame).await?;
         self.write_frame(b'H', &[]).await?;
         loop {
@@ -438,24 +457,16 @@ impl BackendConn {
                 proto::read_frame(&mut self.read, self.max_frame),
             )
             .await
-            .map_err(|_| protocol("statement replay timed out; dropping backend"))??;
+            .map_err(|_| ReplayError::Transport)??;
             let (tag, payload) = match frame {
                 Some(f) => f,
-                None => return Err(GwError::Closed),
+                None => return Err(ReplayError::Transport),
             };
             match tag {
-                b'1' => {
-                    self.statements.insert(name.to_string());
-                    return Ok(());
-                }
+                b'1' => return Ok(()),
                 b'E' => {
                     let (code, msg) = parse_error_fields(&payload);
-                    // Drain to the Sync-less flush boundary: the
-                    // backend only sends ParseComplete/ErrorResponse
-                    // for a Parse+Flush, no Ready follows a Flush.
-                    return Err(protocol(format!(
-                        "statement replay rejected ({code}): {msg}"
-                    )));
+                    return Err(ReplayError::Rejected { code, message: msg });
                 }
                 b'S' => {
                     if let Some((k, v)) = proto::parse_parameter_status(&payload) {
@@ -464,10 +475,7 @@ impl BackendConn {
                 }
                 b'N' => {}
                 _ => {
-                    return Err(protocol(format!(
-                        "unexpected message '{}' during statement replay",
-                        tag as char
-                    )));
+                    return Err(ReplayError::Transport);
                 }
             }
         }

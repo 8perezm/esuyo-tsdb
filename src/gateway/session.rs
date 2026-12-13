@@ -23,10 +23,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::backend::{filter_options, BackendConn, BackendStartParams, PumpError};
+use super::backend::{filter_options, BackendConn, BackendStartParams, PumpError, ReplayError};
 use super::classify::{
-    classify_one, detect_virtual, extract_hint, split_statements, Class, Consistency, Hint,
-    VirtualQuery,
+    classify_one, detect_virtual, extract_hint, split_statements, strip_leading_comments, Class,
+    Consistency, Hint, VirtualQuery,
 };
 use super::proto::{
     self, md5_password_response, parse_bind, parse_close, parse_describe, parse_execute,
@@ -81,8 +81,10 @@ enum RouteDecision {
 struct BatchPlan {
     decision: RouteDecision,
     hint: Option<Hint>,
-    /// Execute of a suspended portal pins the batch to that node.
-    suspended_pin: Option<usize>,
+    /// Execute/Describe of a portal bound by an earlier batch (in
+    /// particular a suspended one) pins the batch to the node that
+    /// holds the portal.
+    portal_pin: Option<usize>,
     /// Portal executed by this batch (for suspension bookkeeping).
     execute_portal: Option<String>,
     /// All executed/referenced statements are gateway-virtual.
@@ -98,6 +100,93 @@ fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+/// Statement-invalidating effect of one SQL statement, if any:
+/// `DEALLOCATE [PREPARE] <name>|ALL` and `DISCARD ALL` remove
+/// prepared statements on the backend that executes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StmtInvalidation {
+    All,
+    Name(String),
+}
+
+fn stmt_invalidation(sql: &str) -> Option<StmtInvalidation> {
+    let s = strip_leading_comments(sql);
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let first = tokens.first()?.to_ascii_uppercase();
+    match first.as_str() {
+        "DISCARD" => {
+            let second = tokens.get(1).map(|t| t.trim_end_matches(';'));
+            if second.is_some_and(|t| t.eq_ignore_ascii_case("ALL")) {
+                Some(StmtInvalidation::All)
+            } else {
+                None
+            }
+        }
+        "DEALLOCATE" => {
+            let mut idx = 1;
+            if tokens
+                .get(idx)
+                .is_some_and(|t| t.eq_ignore_ascii_case("PREPARE"))
+            {
+                idx += 1;
+            }
+            match tokens.get(idx) {
+                None => Some(StmtInvalidation::All),
+                Some(tok) => {
+                    let name = tok.trim_end_matches(';').trim_matches('"');
+                    if name.is_empty() || name.eq_ignore_ascii_case("ALL") {
+                        Some(StmtInvalidation::All)
+                    } else {
+                        Some(StmtInvalidation::Name(name.to_string()))
+                    }
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Statements a batch may have physically removed on the backend
+/// that executes it: `Close`-statement names plus every
+/// DEALLOCATE/DISCARD effect in its Parse/Query SQL. Applied
+/// pessimistically (missing hash → replay) on kept connections.
+fn batch_stmt_invalidations(msgs: &[FrontendMsg]) -> (HashSet<String>, bool) {
+    fn apply(names: &mut HashSet<String>, all: &mut bool, eff: Option<StmtInvalidation>) {
+        match eff {
+            Some(StmtInvalidation::All) => *all = true,
+            Some(StmtInvalidation::Name(n)) => {
+                names.insert(n);
+            }
+            None => {}
+        }
+    }
+    let mut names: HashSet<String> = HashSet::new();
+    let mut all = false;
+    for m in msgs {
+        match m.tag {
+            b'C' => {
+                if let Some((b'S', name)) = parse_close(&m.payload) {
+                    names.insert(name);
+                }
+            }
+            b'P' => {
+                if let Some((_, q)) = parse_parse(&m.payload) {
+                    apply(&mut names, &mut all, stmt_invalidation(&q));
+                }
+            }
+            b'Q' => {
+                if let Some(q) = parse_query(&m.payload) {
+                    for piece in split_statements(&q) {
+                        apply(&mut names, &mut all, stmt_invalidation(&piece));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (names, all)
 }
 
 /// First SQL text carried by a batch (simple `Query` payload, else
@@ -223,7 +312,10 @@ impl Session {
                 Err(_) => { /* SQL-level refusal: ignore, best effort */ }
             }
         }
-        self.backend_stmt_hashes.entry(node).or_default();
+        // A fresh physical connection has an empty statement store:
+        // reset (never inherit) any hashes recorded for a previous
+        // connection to this node.
+        self.backend_stmt_hashes.insert(node, HashMap::new());
         self.backend_sets_applied.insert(node, sets.len());
         Ok(conn)
     }
@@ -258,7 +350,13 @@ impl Session {
     }
 
     async fn discard_backend(&mut self, node: usize, conn: BackendConn) {
+        // The physical connection (and with it every prepared
+        // statement it held) is gone: forget both the session SETs
+        // and the statement hashes recorded for it, here at the
+        // single discard site, so no caller can resurrect stale
+        // hashes onto the next connection to this node.
         self.backend_sets_applied.remove(&node);
+        self.backend_stmt_hashes.remove(&node);
         let mut c = conn;
         c.close().await;
     }
@@ -909,6 +1007,17 @@ impl Session {
         self.session_sets.push(trimmed.to_string());
     }
 
+    /// Apply a DEALLOCATE/DISCARD effect to the client-visible
+    /// statement registry (plan time, mirroring Close handling).
+    fn apply_stmt_invalidation(&mut self, eff: &StmtInvalidation) {
+        match eff {
+            StmtInvalidation::All => self.statements.clear(),
+            StmtInvalidation::Name(n) => {
+                self.statements.remove(n);
+            }
+        }
+    }
+
     /// Walk one batch: record/forget statements and portals, compute
     /// the routing plan.
     fn plan_batch(&mut self, msgs: &[FrontendMsg]) -> BatchPlan {
@@ -916,6 +1025,10 @@ impl Session {
         let mut any_virtual_ref = false;
         let mut any_nonvirtual_exec = false;
         let mut any_exec = false;
+        // Portals bound by *this* batch live wherever this batch
+        // lands; portals bound earlier pin Execute/Describe to
+        // their recorded node (see b'E'/b'D' below).
+        let mut bound_portals: HashSet<String> = HashSet::new();
 
         for msg in msgs {
             match msg.tag {
@@ -928,6 +1041,7 @@ impl Session {
                         if virtual_kind.is_none() && matches!(class, Class::Session) {
                             self.record_session_set(&query);
                         }
+                        let invalidation = stmt_invalidation(&query);
                         self.statements.insert(
                             name.clone(),
                             RecordedStmt {
@@ -939,6 +1053,9 @@ impl Session {
                                 sql: query,
                             },
                         );
+                        if let Some(eff) = invalidation {
+                            self.apply_stmt_invalidation(&eff);
+                        }
                         plan.decision = combine(plan.decision, class);
                         if plan.hint.is_none() {
                             plan.hint = hint;
@@ -962,6 +1079,7 @@ impl Session {
                             // the error (leader is the safe route).
                             plan.decision = RouteDecision::LeaderBound;
                         }
+                        bound_portals.insert(portal.clone());
                         self.portals.insert(
                             portal,
                             PortalInfo {
@@ -974,6 +1092,14 @@ impl Session {
                 }
                 b'D' => {
                     if let Some((kind, name)) = parse_describe(&msg.payload) {
+                        // Describe-portal of a portal bound by an
+                        // earlier batch: the portal lives only on
+                        // its recorded node.
+                        if kind == b'P' && !bound_portals.contains(&name) {
+                            if let Some(p) = self.portals.get(&name) {
+                                plan.portal_pin = p.node;
+                            }
+                        }
                         let stmt_name = if kind == b'P' {
                             self.portals
                                 .get(&name)
@@ -999,9 +1125,14 @@ impl Session {
                             .get(&portal)
                             .map(|p| p.statement.clone())
                             .unwrap_or_default();
-                        if let Some(p) = self.portals.get(&portal) {
-                            if p.suspended {
-                                plan.suspended_pin = p.node;
+                        // Bound by an earlier batch (suspended or
+                        // not): the portal exists only on its
+                        // recorded node, so pin there. Bound by
+                        // this batch: the forwarded Bind creates
+                        // it wherever this batch lands.
+                        if !bound_portals.contains(&portal) {
+                            if let Some(p) = self.portals.get(&portal) {
+                                plan.portal_pin = p.node;
                             }
                         }
                         match self.statements.get(&stmt_name) {
@@ -1056,6 +1187,9 @@ impl Session {
                         let c = classify_one(piece);
                         if virtual_kind.is_none() && matches!(c, Class::Session) {
                             self.record_session_set(piece);
+                        }
+                        if let Some(eff) = stmt_invalidation(piece) {
+                            self.apply_stmt_invalidation(&eff);
                         }
                         plan.decision = combine(plan.decision, c);
                     }
@@ -1364,13 +1498,33 @@ enum AttemptOutcome {
     /// nothing was forwarded to the client — safe to retry on the
     /// rediscovered leader (Phase 7f Bug #23).
     RefusedNotLeader,
+    /// Replaying a recorded statement onto this backend was
+    /// rejected with a SQL error from the replayed Parse. The
+    /// backend is alive and the
+    /// client batch was never sent, so nothing was forwarded and
+    /// nothing was applied: safe to retry on the leader, where the
+    /// replay is most likely to succeed. `code`/`message` are the
+    /// backend's SQLSTATE/message, surfaced verbatim if no retry
+    /// target remains.
+    ReplayFailed {
+        code: String,
+        message: String,
+    },
     ClientGone,
 }
 
 impl Session {
-    /// Ensure every statement bound by this batch (but not parsed in
-    /// it) exists on `conn` with the recorded definition. Stale
-    /// definitions force a reconnect (fresh statement store).
+    /// Ensure every statement this batch references without parsing
+    /// it (Bind targets and Describe-statement targets) exists on
+    /// `conn` with the recorded definition. Stale definitions force
+    /// a reconnect (fresh statement store). Parses carried by the
+    /// batch itself are *not* recorded here: their hashes are
+    /// committed only after the batch completes without an error
+    /// (see `attempt_on_node_inner`), because a Parse the backend
+    /// rejects must not leave a hash claiming the statement exists.
+    /// Describe-portal is covered by portal pinning in `plan_batch`
+    /// (the portal itself, not just its statement, lives on one
+    /// node).
     async fn ensure_batch_statements(
         &mut self,
         node: usize,
@@ -1393,6 +1547,16 @@ impl Session {
                         binds.push(stmt);
                     }
                 }
+            } else if m.tag == b'D' {
+                // Describe-statement in its own batch lands on any
+                // node (reads are spread); replay onto it like Bind
+                // instead of letting the backend answer E26000 for
+                // a statement the client successfully prepared.
+                if let Some((b'S', stmt)) = parse_describe(&m.payload) {
+                    if !parsed_here.contains(&stmt) && !binds.contains(&stmt) {
+                        binds.push(stmt);
+                    }
+                }
             }
         }
         for stmt in binds {
@@ -1411,24 +1575,20 @@ impl Session {
                 return Err(StatementStateError::Stale);
             }
             if known.is_none() {
-                conn.ensure_statement(&stmt, &rec.frame)
+                conn.ensure_statement(&rec.frame)
                     .await
-                    .map_err(|_| StatementStateError::Transport)?;
+                    .map_err(|e| match e {
+                        ReplayError::Rejected { code, message } => {
+                            StatementStateError::Rejected { code, message }
+                        }
+                        ReplayError::Transport => StatementStateError::Transport,
+                    })?;
+                // Only now — the backend answered ParseComplete —
+                // may the hash be recorded for this node.
                 self.backend_stmt_hashes
                     .entry(node)
                     .or_default()
                     .insert(stmt, rec.hash);
-            }
-        }
-        // Parses in this batch define statements on this backend.
-        for m in msgs {
-            if m.tag == b'P' {
-                if let Some((name, query)) = parse_parse(&m.payload) {
-                    self.backend_stmt_hashes
-                        .entry(node)
-                        .or_default()
-                        .insert(name, hash_str(&query));
-                }
             }
         }
         Ok(())
@@ -1468,7 +1628,9 @@ impl Session {
             let is_error = self.attempt_saw_error
                 || matches!(
                     outcome,
-                    AttemptOutcome::TransportFailed { .. } | AttemptOutcome::RefusedNotLeader
+                    AttemptOutcome::TransportFailed { .. }
+                        | AttemptOutcome::RefusedNotLeader
+                        | AttemptOutcome::ReplayFailed { .. }
                 );
             self.cluster
                 .metrics_registry()
@@ -1519,20 +1681,24 @@ impl Session {
                 self.backend_stmt_hashes.remove(&node);
                 match self.get_backend(node).await {
                     Ok(mut fresh) => {
-                        if self
-                            .ensure_batch_statements(node, &mut fresh, msgs)
-                            .await
-                            .is_err()
-                        {
-                            self.cluster.mark_unhealthy(node).await;
-                            self.discard_backend(node, fresh).await;
-                            self.backend_stmt_hashes.remove(&node);
-                            return AttemptOutcome::TransportFailed {
-                                forwarded: false,
-                                sent: false,
-                            };
+                        match self.ensure_batch_statements(node, &mut fresh, msgs).await {
+                            Ok(()) => {
+                                conn = fresh;
+                            }
+                            Err(StatementStateError::Rejected { code, message }) => {
+                                self.discard_backend(node, fresh).await;
+                                return AttemptOutcome::ReplayFailed { code, message };
+                            }
+                            Err(_) => {
+                                self.cluster.mark_unhealthy(node).await;
+                                self.discard_backend(node, fresh).await;
+                                self.backend_stmt_hashes.remove(&node);
+                                return AttemptOutcome::TransportFailed {
+                                    forwarded: false,
+                                    sent: false,
+                                };
+                            }
                         }
-                        conn = fresh;
                     }
                     Err(_) => {
                         self.cluster.mark_unhealthy(node).await;
@@ -1551,6 +1717,17 @@ impl Session {
                     forwarded: false,
                     sent: false,
                 };
+            }
+            Err(StatementStateError::Rejected { code, message }) => {
+                // The replayed Parse itself was rejected with a
+                // SQL error. The backend is alive but left in
+                // extended-protocol error-skip state; discard the
+                // connection (which
+                // also forgets its statement hashes) without marking
+                // the node unhealthy, and let the caller retry the
+                // never-sent batch on the leader.
+                self.discard_backend(node, conn).await;
+                return AttemptOutcome::ReplayFailed { code, message };
             }
         }
         // Session-state sync (Phase 7e): this backend connection may
@@ -1735,16 +1912,56 @@ impl Session {
 
         match outcome {
             AttemptOutcome::Success => {
+                // Commit this batch's Parses to the per-backend
+                // hash map — only now that the backend completed
+                // the batch without an ErrorResponse. (Previously
+                // recorded before sending: a rejected Parse left a
+                // hash claiming the statement existed here, and a
+                // later Bind-only batch skipped the replay and hit
+                // E26000.) On any error nothing is committed; a
+                // later Bind replays the recorded definition.
+                if !self.attempt_saw_error {
+                    for m in msgs {
+                        if m.tag == b'P' {
+                            if let Some((name, query)) = parse_parse(&m.payload) {
+                                self.backend_stmt_hashes
+                                    .entry(node)
+                                    .or_default()
+                                    .insert(name, hash_str(&query));
+                            }
+                        }
+                    }
+                }
+                // Pessimistically forget statements this batch may
+                // have removed on this backend (Close / DEALLOCATE /
+                // DISCARD ALL): applied after the commits above so
+                // a same-batch Close wins, and safe in every case
+                // (a missing hash only costs a replay).
+                let (invalidated, invalidated_all) = batch_stmt_invalidations(msgs);
+                if invalidated_all {
+                    if let Some(map) = self.backend_stmt_hashes.get_mut(&node) {
+                        map.clear();
+                    }
+                } else if !invalidated.is_empty() {
+                    if let Some(map) = self.backend_stmt_hashes.get_mut(&node) {
+                        for name in &invalidated {
+                            map.remove(name);
+                        }
+                    }
+                }
                 // The batch's own session SETs (recorded at plan time
                 // and synced above) are applied on this backend.
                 let total = self.session_sets.len();
                 self.backend_sets_applied.insert(node, total);
-                // Bindings made by this batch live on this node.
-                for m in msgs {
-                    if m.tag == b'B' {
-                        if let Some((portal, _)) = parse_bind(&m.payload) {
-                            if let Some(p) = self.portals.get_mut(&portal) {
-                                if p.node.is_none() {
+                // Bindings made by this batch live on this node
+                // (a re-Bind of the same portal replaces it there).
+                // Only trust this when the batch had no error: a
+                // failed Bind may not have created the portal here.
+                if !self.attempt_saw_error {
+                    for m in msgs {
+                        if m.tag == b'B' {
+                            if let Some((portal, _)) = parse_bind(&m.payload) {
+                                if let Some(p) = self.portals.get_mut(&portal) {
                                     p.node = Some(node);
                                 }
                             }
@@ -1765,9 +1982,30 @@ impl Session {
             AttemptOutcome::RefusedNotLeader => {
                 // Backend alive but not leader: keep the connection
                 // (valid for reads), drop its stale leader claim
-                // until the next poll refreshes roles.
+                // until the next poll refreshes roles. No Parse
+                // hashes are committed (the batch errored), but
+                // statements it may have removed before the refusal
+                // are forgotten pessimistically, as on Success.
+                let (invalidated, invalidated_all) = batch_stmt_invalidations(msgs);
+                if invalidated_all {
+                    if let Some(map) = self.backend_stmt_hashes.get_mut(&node) {
+                        map.clear();
+                    }
+                } else if !invalidated.is_empty() {
+                    if let Some(map) = self.backend_stmt_hashes.get_mut(&node) {
+                        for name in &invalidated {
+                            map.remove(name);
+                        }
+                    }
+                }
                 self.cluster.mark_unhealthy(node).await;
                 self.put_backend(node, conn);
+            }
+            AttemptOutcome::ReplayFailed { .. } => {
+                // Produced only by the pre-send ensure stage (which
+                // returns early with the connection already
+                // discarded); kept for exhaustiveness.
+                self.discard_backend(node, conn).await;
             }
         }
         outcome
@@ -1887,7 +2125,7 @@ impl Session {
         let infos = self.cluster.snapshot().await;
         let leader = self.leader(&infos);
         let consistency = self.effective_consistency(&plan);
-        let pinned = self.tx_pin.or(plan.suspended_pin);
+        let pinned = self.tx_pin.or(plan.portal_pin);
         let retryable = plan.decision == RouteDecision::ReadRoute && pinned.is_none();
         // Phase 7f Bug #23: an unpinned leader-bound (write) batch is
         // retried across a leader change — on a transport failure
@@ -1950,6 +2188,31 @@ impl Session {
                     return;
                 }
                 AttemptOutcome::ClientGone => return,
+                AttemptOutcome::ReplayFailed { code, message } => {
+                    // The recorded statement could not be replayed
+                    // on this node (the backend rejected the
+                    // replayed Parse with a SQL error). The batch
+                    // was never sent anywhere, so retrying on the
+                    // leader is safe for reads and writes alike; if
+                    // the leader rejects the replay too (or the
+                    // batch is pinned), surface the backend's own
+                    // SQLSTATE instead of a misleading 08006.
+                    attempts += 1;
+                    self.log(&format!(
+                        "statement replay rejected on node {node} ({code}): {message}"
+                    ));
+                    if pinned.is_none() {
+                        let infos = self.cluster.snapshot().await;
+                        if let Some(l) = self.leader(&infos) {
+                            if !tried.contains(&l) {
+                                node = l;
+                                continue;
+                            }
+                        }
+                    }
+                    let _ = self.respond_error(write, &code, "ERROR", &message).await;
+                    return;
+                }
                 AttemptOutcome::RefusedNotLeader => {
                     attempts += 1;
                     self.log(&format!(
@@ -2126,12 +2389,18 @@ impl Session {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum StatementStateError {
     /// Backend holds a different definition under the same name:
     /// reconnecting (clean store) + replay fixes it.
     Stale,
     Transport,
+    /// The backend rejected the replayed Parse with a SQL error
+    /// (alive node, statement not parseable there now).
+    Rejected {
+        code: String,
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -2201,5 +2470,38 @@ mod tests {
             combine(RouteDecision::ReadRoute, Class::Session),
             RouteDecision::ReadRoute
         );
+    }
+
+    #[test]
+    fn stmt_invalidation_parsing() {
+        assert_eq!(
+            stmt_invalidation("DEALLOCATE s1"),
+            Some(StmtInvalidation::Name("s1".to_string()))
+        );
+        assert_eq!(
+            stmt_invalidation("DEALLOCATE PREPARE s1;"),
+            Some(StmtInvalidation::Name("s1".to_string()))
+        );
+        assert_eq!(
+            stmt_invalidation("deallocate \"s2\""),
+            Some(StmtInvalidation::Name("s2".to_string()))
+        );
+        assert_eq!(
+            stmt_invalidation("DEALLOCATE ALL"),
+            Some(StmtInvalidation::All)
+        );
+        assert_eq!(stmt_invalidation("DEALLOCATE"), Some(StmtInvalidation::All));
+        assert_eq!(
+            stmt_invalidation("DISCARD ALL"),
+            Some(StmtInvalidation::All)
+        );
+        assert_eq!(stmt_invalidation("DISCARD TEMP"), None);
+        assert_eq!(stmt_invalidation("SELECT * FROM trades"), None);
+        assert_eq!(
+            stmt_invalidation("/* x */ DEALLOCATE s9"),
+            Some(StmtInvalidation::Name("s9".to_string()))
+        );
+        // A statement merely containing the words is not one.
+        assert_eq!(stmt_invalidation("SELECT 'DEALLOCATE s1'"), None);
     }
 }
