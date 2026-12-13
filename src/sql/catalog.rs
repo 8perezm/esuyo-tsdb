@@ -221,6 +221,21 @@ impl MemColumn {
             ColumnType::Timestamp => MemColumn::Timestamp(Vec::new()),
         }
     }
+
+    /// `n` copies of the type NULL sentinel (symbol: `symbol_idx`
+    /// when given — an interned default — else `SYMBOL_NULL`).
+    /// ALTER ADD COLUMN / missing-column fill for mem tables (§4.6).
+    pub(crate) fn filled(ty: ColumnType, n: usize, symbol_idx: Option<u32>) -> Self {
+        match ty {
+            ColumnType::Bool => MemColumn::Bool(vec![0; n]),
+            ColumnType::Long => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
+            ColumnType::Float => MemColumn::Float(vec![crate::types::FLOAT_NULL; n]),
+            ColumnType::Symbol => {
+                MemColumn::Symbol(vec![symbol_idx.unwrap_or(crate::types::SYMBOL_NULL); n])
+            }
+            ColumnType::Timestamp => MemColumn::Timestamp(vec![crate::types::TIMESTAMP_NULL; n]),
+        }
+    }
 }
 
 /// In-memory table data: partitions by date. A table may hold several
@@ -250,6 +265,56 @@ impl MemTable {
             last_ts: RwLock::new(std::collections::HashMap::new()),
             gidx_cache: RwLock::new(std::collections::HashMap::new()),
             parted_cache: RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// A table pre-populated with transformed partitions (ALTER
+    /// mem build, design §4.6): caches start empty; the sorted
+    /// attribute and last-ts tail state are recomputed over the
+    /// designated timestamp column so later appends maintain them
+    /// incrementally from the correct base.
+    pub(crate) fn from_partitions(
+        schema: &[ColumnDef],
+        partitions: BTreeMap<Date, Vec<MemColumn>>,
+    ) -> Self {
+        let mt = MemTable::new();
+        let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        {
+            let mut sorted = match mt.sorted.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut last_ts = match mt.last_ts.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            for (date, cols) in &partitions {
+                if let Some(idx) = ts_idx {
+                    if let Some(MemColumn::Timestamp(v)) = cols.get(idx) {
+                        sorted.insert(*date, crate::attributes::is_sorted(v));
+                        if let Some(&last) = v.last() {
+                            last_ts.insert(*date, last);
+                        }
+                    }
+                }
+            }
+        }
+        *mt.write() = partitions;
+        mt
+    }
+
+    /// Overwrite the maintained `sorted` attribute for every
+    /// partition (ALTER `DROP SORTED` on a mem table: the recomputed
+    /// flag from `from_partitions` must yield to the explicit clear,
+    /// design §4.4/§4.6).
+    pub(crate) fn set_sorted_flags(&self, value: bool) {
+        let dates: Vec<Date> = self.read().keys().copied().collect();
+        let mut sorted = match self.sorted.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for date in dates {
+            sorted.insert(date, value);
         }
     }
 
@@ -695,6 +760,28 @@ impl DiskTable {
         crate::lock(&self.visible).insert(date, rows);
     }
 
+    /// Snapshot of the visible-watermark map (ALTER handle swap
+    /// carries watermarks over verbatim — row counts never change
+    /// under ALTER, design §4.3 step 5).
+    pub(crate) fn visible_map_snapshot(&self) -> HashMap<Date, usize> {
+        crate::lock(&self.visible).clone()
+    }
+
+    /// Replace the visible-watermark map (ALTER swap seeding: the
+    /// old handle's published counts, not a fresh physical scan —
+    /// an unpublished in-place tail must stay invisible).
+    pub(crate) fn seed_visible_map(&self, map: HashMap<Date, usize>) {
+        *crate::lock(&self.visible) = map;
+    }
+
+    /// Flush and drop every cached column writer (ALTER/RENAME
+    /// publish: writers hold old-generation paths open — on Windows
+    /// they would block renames/deletes, and a stale writer could
+    /// otherwise append into a superseded generation).
+    pub(crate) fn drop_all_writers(&self) {
+        self.lock().drop_all_writers();
+    }
+
     /// Physical (watermark-bypassing) snapshot for `date`: a fresh,
     /// uncached partition at the live physical row count. Replication
     /// overlap verification reads through this so rows appended
@@ -920,8 +1007,17 @@ pub struct TableHandle {
     /// computed against a stable pre-statement watermark. Replicated
     /// apply is serialized by the engine repl write lock instead and
     /// does not take this lock (except seal/close apply, which keeps
-    /// the standalone ordering identical in both modes).
-    commit_lock: std::sync::Mutex<()>,
+    /// the standalone ordering identical in both modes). Reentrant
+    /// because layered paths re-acquire it on the same thread
+    /// (standalone `SEAL`/`ALTER` publish wrapping per-partition
+    /// helpers that take it themselves), design §2.5.
+    commit_lock: parking_lot::ReentrantMutex<()>,
+    /// Set when this handle is superseded in the catalog (ALTER /
+    /// RENAME swap, design §2.5): snapshot acquisition on a retired
+    /// handle fails `SchemaChanged` instead of reading the old
+    /// generation under the new schema (or vice versa). In-flight
+    /// snapshots already acquired keep reading the old generation.
+    retired: std::sync::atomic::AtomicBool,
     /// Publish gate for the visible-row watermark (design §3.6):
     /// snapshot acquisition takes it read-shared (grouped, once per
     /// query, so a multi-partition query cannot straddle a publish);
@@ -961,7 +1057,7 @@ struct PublishReadGuard<'a> {
 }
 
 /// Exclusive (write) hold on a [`PublishGate`]; released on drop.
-struct PublishWriteGuard<'a> {
+pub(crate) struct PublishWriteGuard<'a> {
     gate: &'a PublishGate,
 }
 
@@ -1048,6 +1144,16 @@ impl TableHandle {
     /// Whether this is an in-memory table.
     pub fn is_in_memory(&self) -> bool {
         matches!(self.kind, TableKind::Mem(_))
+    }
+
+    /// The shared in-memory table behind this handle, if any
+    /// (ALTER mem transform reads it; RENAME mem shares it under
+    /// the new name, design §4.6/§4.8).
+    pub(crate) fn mem_table_arc(&self) -> Option<Arc<MemTable>> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(Arc::clone(mem)),
+            TableKind::Disk(_) => None,
+        }
     }
 
     /// The `CLUSTER BY` symbol column, when configured.
@@ -1243,8 +1349,43 @@ impl TableHandle {
 
     /// Statement-writer serialization lock for this table (see the
     /// `commit_lock` field docs).
-    pub(crate) fn commit_guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        crate::lock(&self.commit_lock)
+    pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+        self.commit_lock.lock()
+    }
+
+    /// Exclusive publish-gate hold (ALTER/RENAME publish, design
+    /// §4.3 step 5/§4.8): blocks NEW snapshot acquisitions on this
+    /// handle while generation flips / directory renames land, so a
+    /// reader starting mid-publish either waits and then fails the
+    /// retired-handle check, or already holds a snapshot of the old
+    /// generation.
+    pub(crate) fn publish_write_guard(&self) -> PublishWriteGuard<'_> {
+        self.publish_gate.write()
+    }
+
+    /// Whether this handle has been superseded in the catalog
+    /// (design §2.5 stale-handle rule).
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Mark this handle superseded (catalog swap, design §2.5).
+    pub(crate) fn mark_retired(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Snapshot-acquisition guard for the retired-handle rule:
+    /// retired handles fail `SchemaChanged` (40001) so a reader
+    /// holding a pre-swap handle never mixes schemas.
+    fn check_not_retired(&self) -> Result<()> {
+        if self.is_retired() {
+            return Err(Error::SchemaChanged(format!(
+                "table {:?} schema changed (stale handle); retry the statement",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     /// Publish `rows` as the visible row count of `date` (disk tables
@@ -1278,9 +1419,15 @@ impl TableHandle {
     /// truncated to the partition's published watermark, acquired
     /// under the publish-read lock.
     pub(crate) fn disk_snapshot(&self, date: Date) -> Result<DiskSnapshot> {
+        self.check_not_retired()?;
         match &self.kind {
             TableKind::Disk(disk) => {
                 let _gate = self.publish_gate.read();
+                // Re-check under the gate: a swap retiring this
+                // handle publishes under the same gate discipline,
+                // so a snapshot starting after the swap fails loud
+                // instead of opening the old generation.
+                self.check_not_retired()?;
                 disk.snapshot_inner(date, false)
             }
             TableKind::Mem(_) => Err(Error::Unsupported(
@@ -1300,6 +1447,16 @@ impl TableHandle {
         match &self.kind {
             TableKind::Disk(disk) => {
                 let _gate = self.publish_gate.read();
+                if self.is_retired() {
+                    let msg = format!(
+                        "table {:?} schema changed (stale handle); retry the statement",
+                        self.name
+                    );
+                    return dates
+                        .iter()
+                        .map(|_| Err(Error::SchemaChanged(msg.clone())))
+                        .collect();
+                }
                 dates
                     .iter()
                     .map(|date| disk.snapshot_inner(*date, false))
@@ -1412,7 +1569,8 @@ impl TableHandle {
             cluster_by: None,
             schema_version: 1,
             table_id: 0,
-            commit_lock: std::sync::Mutex::new(()),
+            commit_lock: parking_lot::ReentrantMutex::new(()),
+            retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
         }))
     }
@@ -1451,6 +1609,7 @@ impl TableHandle {
         rows: &[Vec<Value>],
         mem_symbols: Option<&MemSymbols>,
     ) -> Result<usize> {
+        self.check_not_retired()?;
         if rows.is_empty() {
             return Ok(0);
         }
@@ -1520,6 +1679,7 @@ impl TableHandle {
         columns: Vec<ColumnData>,
         mem_symbols: Option<&MemSymbols>,
     ) -> Result<usize> {
+        self.check_not_retired()?;
         if columns.is_empty() {
             return Err(Error::TypeError("append with no columns".into()));
         }
@@ -1690,6 +1850,38 @@ impl TableHandle {
         match &self.kind {
             TableKind::Mem(_) => Ok(()),
             TableKind::Disk(disk) => disk.lock().flush(),
+        }
+    }
+
+    /// Visible-watermark map of a disk handle (empty for mem).
+    pub(crate) fn visible_map_snapshot(&self) -> HashMap<Date, usize> {
+        match &self.kind {
+            TableKind::Mem(_) => HashMap::new(),
+            TableKind::Disk(disk) => disk.visible_map_snapshot(),
+        }
+    }
+
+    /// Overwrite a disk handle's visible-watermark map with the
+    /// carried-over map from the superseded handle (ALTER swap).
+    pub(crate) fn seed_visible_map(&self, map: HashMap<Date, usize>) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.seed_visible_map(map);
+        }
+    }
+
+    /// Flush + drop all cached disk writers (ALTER/RENAME publish).
+    pub(crate) fn drop_disk_writers(&self) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.drop_all_writers();
+        }
+    }
+
+    /// Flush one partition's writers + symbols to the OS (ALTER
+    /// build snapshot / delta-copy freshness).
+    pub(crate) fn flush_disk_date(&self, date: Date) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(()),
+            TableKind::Disk(disk) => disk.lock().flush_partition_buffers_and_symbols(date),
         }
     }
 
@@ -2140,6 +2332,67 @@ impl crate::Engine {
         catalog.remove(&key)
     }
 
+    /// Atomically supersede the handle registered under `name`
+    /// (ALTER/RENAME publish, design §4.3 step 5/§4.8): the old
+    /// handle is retired first (new snapshot acquisitions on it
+    /// fail `SchemaChanged`), then the new handle is inserted under
+    /// the catalog write lock. Returns the retired handle.
+    pub(crate) fn swap_table_handle(
+        &self,
+        name: &str,
+        new_handle: Arc<TableHandle>,
+    ) -> Option<Arc<TableHandle>> {
+        let key = name.to_ascii_lowercase();
+        let mut catalog = match self.catalog().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let old = catalog.insert(key, new_handle);
+        if let Some(old) = &old {
+            old.mark_retired();
+        }
+        old
+    }
+
+    /// Build a handle over an existing in-memory table (ALTER mem
+    /// transform / RENAME mem: the transformed/shared `MemTable`
+    /// replaces the constructor's empty one). Disk backends fall
+    /// back to the standard constructor (the mem table is unused).
+    pub(crate) fn make_table_handle_with_mem(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        table_id: u64,
+        schema_version: u64,
+        mem: Arc<MemTable>,
+    ) -> Result<Arc<TableHandle>> {
+        match self.backend() {
+            Backend::Mem { .. } => {
+                let mut schema = schema;
+                crate::types::normalize_column_ids(&mut schema);
+                Ok(Arc::new(TableHandle {
+                    name,
+                    schema,
+                    kind: TableKind::Mem(mem),
+                    cluster_by,
+                    schema_version,
+                    table_id,
+                    commit_lock: parking_lot::ReentrantMutex::new(()),
+                    retired: std::sync::atomic::AtomicBool::new(false),
+                    publish_gate: PublishGate::new(),
+                }))
+            }
+            Backend::Disk { .. } => self.make_table_handle_cluster_versioned(
+                name,
+                schema,
+                cluster_by,
+                table_id,
+                schema_version,
+            ),
+        }
+    }
+
     #[allow(dead_code)] // kept as the unclustered convenience constructor
     pub(crate) fn make_table_handle(
         &self,
@@ -2166,17 +2419,51 @@ impl crate::Engine {
     pub(crate) fn make_table_handle_cluster_versioned(
         &self,
         name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        table_id: u64,
+        schema_version: u64,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_inner(name, schema, cluster_by, table_id, schema_version, true)
+    }
+
+    /// Like [`Self::make_table_handle_cluster_versioned`] but does
+    /// not persist the `<table>.cluster` file (disk): ALTER/RENAME
+    /// publish owns that file with an atomic rewrite of its own, and
+    /// a second non-atomic write here could tear it in a crash
+    /// window after the flips (design §4.3 step 5).
+    pub(crate) fn make_table_handle_cluster_versioned_unpersisted(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        table_id: u64,
+        schema_version: u64,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_inner(name, schema, cluster_by, table_id, schema_version, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_table_handle_inner(
+        &self,
+        name: String,
         mut schema: Vec<ColumnDef>,
         cluster_by: Option<String>,
         table_id: u64,
         schema_version: u64,
+        persist_cluster: bool,
     ) -> Result<Arc<TableHandle>> {
         crate::types::normalize_column_ids(&mut schema);
         let kind = match self.backend() {
             Backend::Mem { .. } => TableKind::Mem(Arc::new(MemTable::new())),
             Backend::Disk { db } => {
-                let mut table =
-                    db.create_table_with_options(&name, schema.clone(), cluster_by.clone())?;
+                let mut table = if persist_cluster {
+                    db.create_table_with_options(&name, schema.clone(), cluster_by.clone())?
+                } else {
+                    let mut t = db.create_table(&name, schema.clone())?;
+                    t.set_cluster_by(cluster_by.clone())?;
+                    t
+                };
                 table.set_schema_header(table_id, schema_version);
                 // Seed the visible watermark from physical lengths
                 // (open runs after torn-append recovery, so physical
@@ -2226,7 +2513,8 @@ impl crate::Engine {
             cluster_by,
             schema_version,
             table_id,
-            commit_lock: std::sync::Mutex::new(()),
+            commit_lock: parking_lot::ReentrantMutex::new(()),
+            retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
         }))
     }

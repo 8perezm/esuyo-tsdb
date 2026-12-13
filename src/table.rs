@@ -1217,6 +1217,25 @@ impl Table {
         Ok(())
     }
 
+    /// Flush and drop every cached partition writer (ALTER/RENAME
+    /// publish flushes writers, then drops them before generation
+    /// flips / directory renames so no stale writer can append into
+    /// a superseded generation and no open handle blocks the rename
+    /// on Windows).
+    pub(crate) fn drop_all_writers(&self) {
+        loop {
+            let date = {
+                let writers = crate::lock(&self.writers);
+                writers.map.keys().next().copied()
+            };
+            let Some(date) = date else { break };
+            let mut writers = crate::lock(&self.writers);
+            if let Some(mut writer) = writers.remove(date) {
+                let _ = writer.flush_buffers();
+            }
+        }
+    }
+
     /// Recover the partition for `date` from a torn append (dropping its
     /// writer first), returning what was repaired. After recovery the
     /// partition's columns agree on a common row count; a WAL replay on a

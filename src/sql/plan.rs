@@ -213,6 +213,16 @@ pub enum AlterAction {
         /// Column id.
         column_id: u32,
     },
+    /// `RENAME COLUMN <old> TO <new>` (metadata-only; no WAL op —
+    /// the new name rides in `final_schema` by column id).
+    RenameColumn {
+        /// Column name before the rename.
+        column: String,
+        /// Column id.
+        column_id: u32,
+        /// Column name after the rename.
+        new_name: String,
+    },
     /// `REORDER COLUMNS (...)` (custom form; schema-only).
     ReorderColumns {
         /// Column names in their new order.
@@ -1744,6 +1754,10 @@ enum RawAlterAction {
         src: String,
         dst: String,
     },
+    RenameColumn {
+        old: String,
+        new: String,
+    },
     RetypeColumn {
         name: String,
         new_ty: ColumnType,
@@ -1936,8 +1950,8 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
 }
 
 /// Convert sqlparser ALTER operations to raw actions. RENAME TABLE
-/// is handled by the caller; RENAME/CHANGE/MODIFY COLUMN and every
-/// other operation are Unsupported (design §4.2 supported set).
+/// is handled by the caller; CHANGE/MODIFY COLUMN and every other
+/// operation are Unsupported (design §4.2 supported set).
 /// USING expressions were stripped by the pre-parser (the generic
 /// dialect cannot parse them) and arrive via the cursor queue in
 /// operation order.
@@ -1994,6 +2008,15 @@ fn convert_alter_operations(
                         return unsupported(format!("ALTER COLUMN {other}"));
                     }
                 }
+            }
+            sast::AlterTableOperation::RenameColumn {
+                old_column_name,
+                new_column_name,
+            } => {
+                raw.push(RawAlterAction::RenameColumn {
+                    old: norm_ident(old_column_name),
+                    new: norm_ident(new_column_name),
+                });
             }
             sast::AlterTableOperation::RenameTable { .. } => {
                 // Handled by the caller (sole op) or rejected (mixed).
@@ -2142,20 +2165,61 @@ fn plan_alter_actions(
                 });
             }
             RawAlterAction::CopyColumn { src, dst } => {
+                // Design §4.4: dst is a NEW column (fresh id, appended,
+                // type copied from src, default None) — not an existing
+                // column to overwrite.
                 let src_idx = resolve_working(&working, &src)?;
-                let dst_idx = resolve_working(&working, &dst)?;
-                if src_idx == dst_idx {
-                    continue; // identity copy: records nothing
+                if find_working(&working, &dst).is_some() {
+                    // Covers src == dst as well (dst is the src itself).
+                    return Err(Error::DuplicateColumn(format!(
+                        "column {:?} already exists",
+                        dst
+                    )));
                 }
-                let (src_id, dst_id) = (working[src_idx].id, working[dst_idx].id);
-                let (src_name, dst_name) =
-                    (working[src_idx].name.clone(), working[dst_idx].name.clone());
+                validate_name(&dst)?;
+                let (src_id, src_ty, src_name) = (
+                    working[src_idx].id,
+                    working[src_idx].ty,
+                    working[src_idx].name.clone(),
+                );
+                let dst_id = next_id;
+                next_id += 1;
+                working.push(ColumnDef {
+                    name: dst.clone(),
+                    ty: src_ty,
+                    id: dst_id,
+                    default: None,
+                });
                 ops.push(AlterOp::CopyColumn { dst_id, src_id });
                 actions.push(AlterAction::CopyColumn {
                     src: src_name,
                     src_id,
-                    dst: dst_name,
+                    dst,
                     dst_id,
+                });
+            }
+            RawAlterAction::RenameColumn { old, new } => {
+                // Design §4.4: metadata-only by column id; the new
+                // name must validate and not collide (42701).
+                let idx = resolve_working(&working, &old)?;
+                validate_name(&new)?;
+                let (id, col_name) = (working[idx].id, working[idx].name.clone());
+                if new == col_name {
+                    continue; // rename to self: records nothing
+                }
+                if let Some(other) = find_working(&working, &new) {
+                    if other != idx {
+                        return Err(Error::DuplicateColumn(format!(
+                            "column {:?} already exists",
+                            new
+                        )));
+                    }
+                }
+                working[idx].name = new.clone();
+                actions.push(AlterAction::RenameColumn {
+                    column: col_name,
+                    column_id: id,
+                    new_name: new,
                 });
             }
             RawAlterAction::RetypeColumn {
@@ -2495,6 +2559,19 @@ fn eval_alter_default(
         ColumnData::Timestamp(v) => Some(ColumnDefault::Timestamp(v[0])),
         ColumnData::Symbol(_) => None,
     })
+}
+
+/// Plan and validate a USING expression carried as text in an
+/// [`AlterOp::RetypeColumn`] (design §4.4/§5.2): parse the text and
+/// validate it against `schema`, so apply on every node plans the
+/// identical expression the leader validated.
+pub(crate) fn plan_alter_using_sql(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    text: &str,
+) -> Result<Expr> {
+    let ast = parse_alter_using_text(text)?;
+    validate_alter_using(engine, schema, &ast)
 }
 
 /// Plan and validate a USING expression against the working schema
@@ -6371,12 +6448,13 @@ mod tests {
     #[test]
     fn custom_form_plans() {
         let e = clustered_engine();
-        // COPY COLUMN
-        let p = alter_plan(&e, "ALTER TABLE t COPY COLUMN n TO sym");
+        // COPY COLUMN: dst is a NEW column (design §4.4) — fresh id,
+        // appended, type from src, no default.
+        let p = alter_plan(&e, "ALTER TABLE t COPY COLUMN n TO n_copy");
         assert_eq!(
             p.ops,
             vec![AlterOp::CopyColumn {
-                dst_id: 2,
+                dst_id: 4,
                 src_id: 3
             }]
         );
@@ -6384,10 +6462,45 @@ mod tests {
             p.actions.as_slice(),
             [AlterAction::CopyColumn {
                 src_id: 3,
-                dst_id: 2,
+                dst_id: 4,
+                dst,
                 ..
-            }]
+            }] if dst == "n_copy"
         ));
+        assert_eq!(p.final_schema.len(), 4);
+        assert_eq!(p.final_schema[3].name, "n_copy");
+        assert_eq!(p.final_schema[3].ty, ColumnType::Long);
+        assert_eq!(p.final_schema[3].default, None);
+        // COPY onto an existing name (including src itself) is a
+        // duplicate-column error (42701).
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t COPY COLUMN n TO sym"),
+            Error::DuplicateColumn(_)
+        ));
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t COPY COLUMN n TO n"),
+            Error::DuplicateColumn(_)
+        ));
+        // RENAME COLUMN: metadata-only, no WAL op.
+        let p = alter_plan(&e, "ALTER TABLE t RENAME COLUMN n TO qty");
+        assert!(p.ops.is_empty());
+        assert!(matches!(
+            p.actions.as_slice(),
+            [AlterAction::RenameColumn {
+                column,
+                column_id: 3,
+                new_name,
+            }] if column == "n" && new_name == "qty"
+        ));
+        assert_eq!(p.final_schema[2].name, "qty");
+        assert_eq!(p.final_schema[2].id, 3);
+        // Collision (case-insensitive) and self-rename.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t RENAME COLUMN n TO SYM"),
+            Error::DuplicateColumn(_)
+        ));
+        let p = alter_plan(&e, "ALTER TABLE t RENAME COLUMN n TO n");
+        assert!(p.noop && p.ops.is_empty() && p.actions.is_empty());
         // SET / DROP SORTED on the designated column.
         let p = alter_plan(&e, "ALTER TABLE t SET SORTED ts");
         assert_eq!(p.ops, vec![AlterOp::SetSortedCol { id: 1 }]);
@@ -6571,26 +6684,29 @@ mod tests {
     }
 
     #[test]
-    fn execute_alter_unsupported_until_b5() {
+    fn execute_alter_applies_on_mem_engine() {
+        // B5: execution landed — ALTERs apply (mem transform here;
+        // disk + replication paths are covered in
+        // tests/schema_alter.rs).
         let e = std_engine();
-        for sql in [
-            "ALTER TABLE t ADD COLUMN px DOUBLE",
-            "ALTER TABLE t COPY COLUMN n TO sym",
-            "ALTER TABLE t REPAIR PARTITIONS",
-            "ALTER TABLE t RENAME TO t2",
-        ] {
-            match e.execute(sql) {
-                Err(Error::Unsupported(msg)) => {
-                    assert!(msg.contains("B5"), "{sql}: {msg}");
-                }
-                other => panic!("expected Unsupported(B5) for {sql:?}, got {other:?}"),
-            }
-        }
-        // Nothing was applied: the same ALTER still plans with the
-        // same next id, and the table still answers queries.
-        let p = alter_plan(&e, "ALTER TABLE t ADD COLUMN px DOUBLE");
-        assert_eq!(p.ops, vec![AlterOp::AddColumn { id: 4 }]);
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
-            .expect("insert still works");
+            .expect("insert");
+        e.execute("ALTER TABLE t ADD COLUMN px DOUBLE DEFAULT 1.5")
+            .expect("add column applies");
+        let p = alter_plan(&e, "ALTER TABLE t ADD COLUMN px2 DOUBLE");
+        assert_eq!(p.ops, vec![AlterOp::AddColumn { id: 5 }]);
+        assert_eq!(p.expected_version, 2);
+        e.execute("ALTER TABLE t COPY COLUMN n TO n_copy")
+            .expect("copy column applies");
+        e.execute("ALTER TABLE t REPAIR PARTITIONS")
+            .expect("repair applies");
+        e.execute("ALTER TABLE t RENAME TO t2")
+            .expect("rename applies");
+        assert!(matches!(
+            e.execute("SELECT * FROM t"),
+            Err(Error::TableNotFound(_))
+        ));
+        e.execute("INSERT INTO t2 VALUES ('2026-12-11 11:00:00', 'B', 2, 2.5, 2)")
+            .expect("insert into renamed table works");
     }
 }

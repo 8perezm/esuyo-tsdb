@@ -1,0 +1,2388 @@
+//! ALTER TABLE disk build / publish, RENAME and REPAIR
+//! (design §§4.3–4.8, 5.2, tasks B4/B5).
+//!
+//! Disk ALTER rewrites each partition into a new generation
+//! ([`crate::partition`] `gen-*` dirs + `CURRENT` flip) so the
+//! pre-ALTER generation stays readable until the flip. The build
+//! itself runs WITHOUT `commit_lock` (INSERTs keep flowing/data
+//! priority: new rows append to the live generation beyond the
+//! snapshot row count `R0`): unchanged columns are hardlinked
+//! (shared inode — live appends extend the tmp file for free),
+//! added/copied/retyped columns are materialised for `[0, R0)`.
+//! Publish (under `commit_lock`, plus `repl_write_lock` via the
+//! apply layer) flushes+drops writers, delta-copies `[R0, R1)` for
+//! the materialised columns, writes the `.alter-complete` marker,
+//! renames tmp → generation, flips `CURRENT`, then rewrites
+//! `.schema`/`.attrs` (in that order per partition, partitions in
+//! ascending date order so discovery — first readable `.schema` —
+//! sees the new schema as soon as any prefix has flipped).
+//!
+//! Idempotence (replay/recovery, §5.2) is per-partition, keyed on
+//! that partition's `.schema` `#version`: already-final partitions
+//! redo only `.attrs`; expected-version partitions build+publish;
+//! a flipped generation carrying `.alter-complete` with a pending
+//! `.schema` redoes the schema/attrs writes. The durable marker
+//! for a standalone ALTER is a framed journal record in
+//! `<root>/.tx/alter-<txid>` (payload = kind byte + encoded kind
+//! 14/15); replicated modes use the WAL/Raft record itself.
+//!
+//! `.layout` hook (docs/design/DELETE.md §4.6): the descriptor
+//! epoch bump must ride the single generation-flip path — here
+//! that is the `flip_current` call site in
+//! [`publish_partition`] (plus the flip writer it should become).
+//! Not implemented (DELETE.md is a separate design); the hook
+//! point is that one call.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::attributes::{self, GroupIndex};
+use crate::database::Database;
+use crate::error::{Error, Result};
+use crate::partition::{
+    flip_current, journal_append_record, next_generation_name, resolve_storage_dir,
+    sync_dir_best_effort,
+};
+use crate::repl::record::{decode_payload, encode_payload, kind_byte_of, AlterOp, RecordKind};
+use crate::sql::catalog::{Backend, MemColumn, MemSymbols, MemTable, SymSnapshot, TableHandle};
+use crate::sql::exec::{empty_column, push_typed, RawScalar};
+use crate::sql::expr::{eval_expr, ChunkCol, ChunkView};
+use crate::types::{
+    format_schema, format_schema_with_header, parse_schema_text, read_schema_file_full,
+    stable_table_id, write_schema_file_with_header, ColumnData, ColumnDef, ColumnDefault,
+    ColumnSlice, ColumnType, Date, ParsedSchema, FLOAT_NULL, LONG_NULL, SYMBOL_NULL,
+    TIMESTAMP_NULL,
+};
+
+/// Rows streamed per chunk in builds/conversions (§4.3 uses 64k).
+const CHUNK_ROWS: usize = 65_536;
+
+// ---------------------------------------------------------------------------
+// Fault injection (mirrors `crate::cluster::set_seal_fault`)
+// ---------------------------------------------------------------------------
+
+/// Fault point 1: mid-build (after a partition's tmp build).
+pub const ALTER_FAULT_MID_BUILD: u32 = 1;
+/// Fault point 2: after delta-copy + `.alter-complete` marker.
+pub const ALTER_FAULT_AFTER_MARKER: u32 = 2;
+/// Fault point 3: after tmp→gen rename, before the CURRENT flip.
+pub const ALTER_FAULT_PRE_FLIP: u32 = 3;
+/// Fault point 4: after a partition's CURRENT flip.
+pub const ALTER_FAULT_AFTER_FLIP: u32 = 4;
+/// Fault point 5: mid schema/attrs rewrites (after first partition).
+pub const ALTER_FAULT_MID_SCHEMA: u32 = 5;
+/// Fault point 6: mid table rename (after first directory rename).
+pub const ALTER_FAULT_MID_RENAME: u32 = 6;
+
+#[allow(dead_code)] // read only under cfg(test)/fault-inject
+static ALTER_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
+
+/// Arm a one-shot fault at ALTER checkpoint `point` (0 = disarmed).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_alter_fault(point: u32) {
+    ALTER_FAULT_POINT.store(point, Ordering::SeqCst);
+}
+
+/// Whether an ALTER fault is currently armed (test-only).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn alter_fault_armed() -> bool {
+    ALTER_FAULT_POINT.load(Ordering::SeqCst) != 0
+}
+
+fn fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if ALTER_FAULT_POINT.load(Ordering::SeqCst) == point {
+            ALTER_FAULT_POINT.store(0, Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::other(format!(
+                "injected ALTER fault at checkpoint {point}"
+            ))));
+        }
+    }
+    let _ = point;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// txid allocation (process-wide; ALTERs are rare vs COPY txids)
+// ---------------------------------------------------------------------------
+
+static ALTER_TXID_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ALTER_TXID_BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// A fresh ALTER/RENAME/REPAIR txid, unique across processes by
+/// construction (time-nanos ^ pid seed + atomic counter).
+pub(crate) fn next_alter_txid() -> u64 {
+    let base = *ALTER_TXID_BASE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64) << 32) ^ 0xA17E_0000
+    });
+    base.wrapping_add(ALTER_TXID_COUNTER.fetch_add(1, Ordering::SeqCst))
+        .max(1)
+}
+
+// ---------------------------------------------------------------------------
+// Spec + execution context (planner engine, dictionary snapshot, interner)
+// ---------------------------------------------------------------------------
+
+/// One ALTER to build/publish at the fs level (design §5.1 kind 14
+/// payload, plus the journal twin used standalone).
+pub(crate) struct AlterSpec {
+    pub txid: u64,
+    pub table: String,
+    pub expected_version: u64,
+    pub final_schema: Vec<ColumnDef>,
+    pub final_cluster_by: Option<String>,
+    pub ops: Vec<AlterOp>,
+}
+
+impl AlterSpec {
+    fn final_version(&self) -> u64 {
+        self.expected_version + 1
+    }
+}
+
+/// Symbol interning for values a build materialises (symbol
+/// defaults, USING outputs): the disk dictionary when the engine
+/// is disk-backed, the mem dictionary otherwise.
+pub(crate) enum Interner<'a> {
+    Db(&'a Database),
+    Mem(Arc<MemSymbols>),
+}
+
+impl Interner<'_> {
+    pub fn intern(&self, symbol: &str) -> Result<u32> {
+        match self {
+            Interner::Db(db) => db.intern_symbol(symbol),
+            Interner::Mem(mem) => mem.intern(symbol),
+        }
+    }
+}
+
+/// Everything a build needs beyond the spec: an engine to plan
+/// USING expressions against (subqueries are rejected at plan
+/// time, so any engine works), a dictionary snapshot for
+/// evaluating them, and the interner for produced symbols.
+pub(crate) struct AlterCtx<'a> {
+    pub planner: &'a crate::Engine,
+    pub dict: Arc<SymSnapshot>,
+    pub interner: Interner<'a>,
+}
+
+impl<'a> AlterCtx<'a> {
+    /// Context over a live engine (apply/pre-build paths).
+    pub fn for_engine(engine: &'a crate::Engine) -> AlterCtx<'a> {
+        let interner = match engine.backend() {
+            Backend::Disk { db } => Interner::Db(db),
+            Backend::Mem { symbols } => Interner::Mem(Arc::clone(symbols)),
+        };
+        AlterCtx {
+            planner: engine,
+            dict: engine.symbol_snapshot(),
+            interner,
+        }
+    }
+
+    /// Filesystem-only context (journal recovery under
+    /// `Database::recover_all`): the planner is a scratch
+    /// in-memory engine (USING validation there rejects
+    /// subqueries before ever touching it) and the dictionary
+    /// snapshot is built from the on-disk dictionary.
+    pub fn for_database(db: &'a Database, planner: &'a crate::Engine) -> AlterCtx<'a> {
+        AlterCtx {
+            planner,
+            dict: Arc::new(SymSnapshot::from_list(db.symbols())),
+            interner: Interner::Db(db),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column classification (shared by disk build and mem transform)
+// ---------------------------------------------------------------------------
+
+/// Per-final-column data action, derived from the old schema and
+/// the op list by column id (design §4.3 step 3).
+#[derive(Debug, Clone)]
+enum ColAction {
+    /// Values untouched: hardlink (disk) / clone (mem).
+    Link { old_idx: usize },
+    /// New column: materialise its default (or NULL sentinel).
+    Fill { default: Option<ColumnDefault> },
+    /// COPY COLUMN: materialise the source column's values.
+    Copy { src_old_idx: usize },
+    /// Retyped (implicit matrix or USING expression).
+    Convert {
+        old_idx: usize,
+        using_sql: Option<String>,
+    },
+}
+
+fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> Vec<ColAction> {
+    let mut retype: HashMap<u32, Option<String>> = HashMap::new();
+    let mut copy_src: HashMap<u32, u32> = HashMap::new();
+    for op in ops {
+        match op {
+            AlterOp::RetypeColumn { id, using_sql } => {
+                retype.insert(*id, using_sql.clone());
+            }
+            AlterOp::CopyColumn { dst_id, src_id } => {
+                copy_src.insert(*dst_id, *src_id);
+            }
+            _ => {}
+        }
+    }
+    final_schema
+        .iter()
+        .map(|f| {
+            if let Some(old_idx) = old.iter().position(|c| c.id == f.id) {
+                if let Some(using_sql) = retype.get(&f.id) {
+                    if using_sql.is_none() && old[old_idx].ty == f.ty {
+                        // Identity retype: no rewrite (design §4.4).
+                        ColAction::Link { old_idx }
+                    } else {
+                        ColAction::Convert {
+                            old_idx,
+                            using_sql: using_sql.clone(),
+                        }
+                    }
+                } else if old[old_idx].ty != f.ty {
+                    ColAction::Convert {
+                        old_idx,
+                        using_sql: None,
+                    }
+                } else {
+                    ColAction::Link { old_idx }
+                }
+            } else if let Some(src_id) = copy_src.get(&f.id) {
+                match old.iter().position(|c| c.id == *src_id) {
+                    Some(src_old_idx) => ColAction::Copy { src_old_idx },
+                    None => ColAction::Fill { default: None },
+                }
+            } else {
+                ColAction::Fill {
+                    default: f.default.clone(),
+                }
+            }
+        })
+        .collect()
+}
+
+/// True when no partition file bytes need rewriting: every final
+/// column is a same-name `Link`. A RENAME COLUMN changes the physical
+/// file name (column files are named by column), so it needs a new
+/// generation build that hardlinks under the final name — treating it
+/// as metadata-only would leave reads pointed at a missing file
+/// (design §4.3 step 3: "renamed/reord. -> hardlink (new name)").
+fn is_metadata_only(actions: &[ColAction], old: &[ColumnDef], final_schema: &[ColumnDef]) -> bool {
+    if !actions.iter().all(|a| matches!(a, ColAction::Link { .. })) {
+        return false;
+    }
+    !old.iter().any(|c| {
+        final_schema
+            .iter()
+            .find(|f| f.id == c.id)
+            .is_some_and(|f| f.name != c.name)
+    })
+}
+
+fn op_ids(ops: &[AlterOp], pick: fn(&AlterOp) -> Option<u32>) -> HashSet<u32> {
+    ops.iter().filter_map(pick).collect()
+}
+
+fn set_sorted_ids(ops: &[AlterOp]) -> HashSet<u32> {
+    op_ids(ops, |op| match op {
+        AlterOp::SetSortedCol { id } => Some(*id),
+        _ => None,
+    })
+}
+
+fn clear_sorted_ids(ops: &[AlterOp]) -> HashSet<u32> {
+    op_ids(ops, |op| match op {
+        AlterOp::ClearSortedCol { id } => Some(*id),
+        _ => None,
+    })
+}
+
+fn set_grouped_ids(ops: &[AlterOp]) -> HashSet<u32> {
+    op_ids(ops, |op| match op {
+        AlterOp::SetGrouped { id } => Some(*id),
+        _ => None,
+    })
+}
+
+fn clear_grouped_ids(ops: &[AlterOp]) -> HashSet<u32> {
+    op_ids(ops, |op| match op {
+        AlterOp::ClearGrouped { id } => Some(*id),
+        _ => None,
+    })
+}
+
+/// USING expressions planned once per ALTER (per basis schema):
+/// final column id → planned expression.
+fn build_using_plans(
+    planner: &crate::Engine,
+    old_schema: &[ColumnDef],
+    ops: &[AlterOp],
+) -> Result<HashMap<u32, crate::sql::expr::Expr>> {
+    let mut plans = HashMap::new();
+    for op in ops {
+        if let AlterOp::RetypeColumn {
+            id,
+            using_sql: Some(text),
+        } = op
+        {
+            let expr = crate::sql::plan::plan_alter_using_sql(planner, old_schema, text)?;
+            plans.insert(*id, expr);
+        }
+    }
+    Ok(plans)
+}
+
+// ---------------------------------------------------------------------------
+// Typed chunk readers + scalar conversion (implicit matrix, §4.4)
+// ---------------------------------------------------------------------------
+
+/// One owned typed chunk read from a column file range.
+enum TypedChunk {
+    Bool(Vec<u8>),
+    Long(Vec<i64>),
+    Float(Vec<f64>),
+    Symbol(Vec<u32>),
+    Timestamp(Vec<i64>),
+}
+
+impl TypedChunk {
+    fn len(&self) -> usize {
+        match self {
+            TypedChunk::Bool(v) => v.len(),
+            TypedChunk::Long(v) => v.len(),
+            TypedChunk::Float(v) => v.len(),
+            TypedChunk::Symbol(v) => v.len(),
+            TypedChunk::Timestamp(v) => v.len(),
+        }
+    }
+
+    fn as_slice(&self) -> ColumnSlice<'_> {
+        match self {
+            TypedChunk::Bool(v) => ColumnSlice::Bool(v),
+            TypedChunk::Long(v) => ColumnSlice::Long(v),
+            TypedChunk::Float(v) => ColumnSlice::Float(v),
+            TypedChunk::Symbol(v) => ColumnSlice::Symbol(v),
+            TypedChunk::Timestamp(v) => ColumnSlice::Timestamp(v),
+        }
+    }
+
+    /// `n` NULL sentinels (missing-file fill).
+    fn filled(ty: ColumnType, n: usize) -> TypedChunk {
+        match ty {
+            ColumnType::Bool => TypedChunk::Bool(vec![0; n]),
+            ColumnType::Long => TypedChunk::Long(vec![LONG_NULL; n]),
+            ColumnType::Float => TypedChunk::Float(vec![FLOAT_NULL; n]),
+            ColumnType::Symbol => TypedChunk::Symbol(vec![SYMBOL_NULL; n]),
+            ColumnType::Timestamp => TypedChunk::Timestamp(vec![TIMESTAMP_NULL; n]),
+        }
+    }
+}
+
+/// Read `[start, start+count)` rows of a column file as a typed
+/// chunk. A short/missing tail pads with NULL sentinels (torn or
+/// partially-written column files must never panic a build), a
+/// missing file reads as all-NULL.
+fn read_typed_range(path: &Path, ty: ColumnType, start: usize, count: usize) -> Result<TypedChunk> {
+    if count == 0 {
+        return Ok(TypedChunk::filled(ty, 0));
+    }
+    let mut bytes = vec![0u8; count * ty.width()];
+    let mut got = 0usize;
+    if let Ok(mut f) = File::open(path) {
+        if f.seek(SeekFrom::Start((start * ty.width()) as u64)).is_ok() {
+            got = f.read(&mut bytes).unwrap_or(0);
+        }
+    }
+    let rows = got / ty.width();
+    let mut tc = match ty {
+        ColumnType::Bool => TypedChunk::Bool(bytes[..rows].to_vec()),
+        ColumnType::Long => TypedChunk::Long(
+            bytes[..rows * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
+                .collect(),
+        ),
+        ColumnType::Float => TypedChunk::Float(
+            bytes[..rows * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_bits(u64::from_le_bytes(*c)))
+                .collect(),
+        ),
+        ColumnType::Symbol => TypedChunk::Symbol(
+            bytes[..rows * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect(),
+        ),
+        ColumnType::Timestamp => TypedChunk::Timestamp(
+            bytes[..rows * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
+                .collect(),
+        ),
+    };
+    if rows < count {
+        let pad = count - rows;
+        match &mut tc {
+            TypedChunk::Bool(v) => v.extend(std::iter::repeat_n(0, pad)),
+            TypedChunk::Long(v) => v.extend(std::iter::repeat_n(LONG_NULL, pad)),
+            TypedChunk::Float(v) => v.extend(std::iter::repeat_n(FLOAT_NULL, pad)),
+            TypedChunk::Symbol(v) => v.extend(std::iter::repeat_n(SYMBOL_NULL, pad)),
+            TypedChunk::Timestamp(v) => v.extend(std::iter::repeat_n(TIMESTAMP_NULL, pad)),
+        }
+    }
+    Ok(tc)
+}
+
+/// One scalar value lifted out of a typed chunk / mem column.
+enum Scalar {
+    Bool(u8),
+    Long(i64),
+    Float(f64),
+    /// Payload kept for diagnostics (`scalar_kind`); implicit
+    /// conversions never consume symbol values.
+    #[allow(dead_code)]
+    Symbol(u32),
+    Timestamp(i64),
+}
+
+fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
+    match tc {
+        TypedChunk::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        TypedChunk::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
+        TypedChunk::Float(v) => Scalar::Float(v.get(i).copied().unwrap_or(FLOAT_NULL)),
+        TypedChunk::Symbol(v) => Scalar::Symbol(v.get(i).copied().unwrap_or(SYMBOL_NULL)),
+        TypedChunk::Timestamp(v) => Scalar::Timestamp(v.get(i).copied().unwrap_or(TIMESTAMP_NULL)),
+    }
+}
+
+fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
+    match mc {
+        MemColumn::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        MemColumn::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
+        MemColumn::Float(v) => Scalar::Float(v.get(i).copied().unwrap_or(FLOAT_NULL)),
+        MemColumn::Symbol(v) => Scalar::Symbol(v.get(i).copied().unwrap_or(SYMBOL_NULL)),
+        MemColumn::Timestamp(v) => Scalar::Timestamp(v.get(i).copied().unwrap_or(TIMESTAMP_NULL)),
+    }
+}
+
+fn type_err(msg: String) -> Error {
+    Error::TypeError(msg)
+}
+
+/// Implicit-matrix conversion of one scalar to bool (§4.4):
+/// NULL→false (bool has no NULL), long→bool 0=false else true,
+/// float→bool likewise (NaN→false).
+fn scalar_to_bool(s: &Scalar) -> Result<u8> {
+    Ok(match s {
+        Scalar::Bool(b) => *b,
+        Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
+        Scalar::Float(f) => u8::from(!f.is_nan() && *f != 0.0),
+        other => {
+            return Err(type_err(format!(
+                "implicit conversion to BOOLEAN from {} requires USING",
+                scalar_kind(other)
+            )))
+        }
+    })
+}
+
+/// To long: float trunc-toward-zero saturating (NaN→NULL via the
+/// `as` saturation after the explicit NaN check), bool 0/1,
+/// timestamp/long identity bits.
+fn scalar_to_long(s: &Scalar) -> Result<i64> {
+    Ok(match s {
+        Scalar::Bool(b) => i64::from(*b),
+        Scalar::Long(n) => *n,
+        Scalar::Float(f) => {
+            if f.is_nan() {
+                return Ok(LONG_NULL);
+            }
+            *f as i64
+        }
+        Scalar::Timestamp(n) => *n,
+        other => {
+            return Err(type_err(format!(
+                "implicit conversion to LONG from {} requires USING",
+                scalar_kind(other)
+            )))
+        }
+    })
+}
+
+/// To float: long→float `as f64` (NULL→NaN null), bool 0.0/1.0.
+fn scalar_to_float(s: &Scalar) -> Result<f64> {
+    Ok(match s {
+        Scalar::Bool(b) => f64::from(*b),
+        Scalar::Long(n) => {
+            if *n == LONG_NULL {
+                FLOAT_NULL
+            } else {
+                *n as f64
+            }
+        }
+        Scalar::Float(f) => *f,
+        other => {
+            return Err(type_err(format!(
+                "implicit conversion to DOUBLE from {} requires USING",
+                scalar_kind(other)
+            )))
+        }
+    })
+}
+
+/// To timestamp: long↔timestamp identity bits.
+fn scalar_to_timestamp(s: &Scalar) -> Result<i64> {
+    Ok(match s {
+        Scalar::Long(n) => *n,
+        Scalar::Timestamp(n) => *n,
+        other => {
+            return Err(type_err(format!(
+                "implicit conversion to TIMESTAMP from {} requires USING",
+                scalar_kind(other)
+            )))
+        }
+    })
+}
+
+fn scalar_kind(s: &Scalar) -> &'static str {
+    match s {
+        Scalar::Bool(_) => "BOOLEAN",
+        Scalar::Long(_) => "LONG",
+        Scalar::Float(_) => "DOUBLE",
+        Scalar::Symbol(_) => "SYMBOL",
+        Scalar::Timestamp(_) => "TIMESTAMP",
+    }
+}
+
+/// Append one implicit-converted scalar's file bytes.
+fn emit_scalar(new_ty: ColumnType, s: &Scalar, out: &mut Vec<u8>) -> Result<()> {
+    match new_ty {
+        ColumnType::Bool => out.push(scalar_to_bool(s)?),
+        ColumnType::Long => out.extend_from_slice(&scalar_to_long(s)?.to_le_bytes()),
+        ColumnType::Float => out.extend_from_slice(&scalar_to_float(s)?.to_bits().to_le_bytes()),
+        ColumnType::Timestamp => out.extend_from_slice(&scalar_to_timestamp(s)?.to_le_bytes()),
+        ColumnType::Symbol => {
+            return Err(type_err(
+                "implicit conversion to SYMBOL requires USING".to_string(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// Materialise converted scalars as a mem column (implicit path).
+fn mem_column_from_scalars(new_ty: ColumnType, scalars: &[Scalar]) -> Result<MemColumn> {
+    Ok(match new_ty {
+        ColumnType::Bool => MemColumn::Bool(
+            scalars
+                .iter()
+                .map(scalar_to_bool)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ColumnType::Long => MemColumn::Long(
+            scalars
+                .iter()
+                .map(scalar_to_long)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ColumnType::Float => MemColumn::Float(
+            scalars
+                .iter()
+                .map(scalar_to_float)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ColumnType::Timestamp => MemColumn::Timestamp(
+            scalars
+                .iter()
+                .map(scalar_to_timestamp)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ColumnType::Symbol => {
+            return Err(type_err(
+                "implicit conversion to SYMBOL requires USING".to_string(),
+            ))
+        }
+    })
+}
+
+/// NULL-sentinel bytes of one value of `ty`.
+fn null_bytes(ty: ColumnType) -> Vec<u8> {
+    match ty {
+        ColumnType::Bool => vec![0],
+        ColumnType::Long => LONG_NULL.to_le_bytes().to_vec(),
+        ColumnType::Float => FLOAT_NULL.to_bits().to_le_bytes().to_vec(),
+        ColumnType::Symbol => SYMBOL_NULL.to_le_bytes().to_vec(),
+        ColumnType::Timestamp => TIMESTAMP_NULL.to_le_bytes().to_vec(),
+    }
+}
+
+/// File bytes of one default value (interning symbol defaults).
+fn default_row_bytes(
+    ty: ColumnType,
+    default: &Option<ColumnDefault>,
+    interner: &Interner,
+) -> Result<Vec<u8>> {
+    let Some(d) = default else {
+        return Ok(null_bytes(ty));
+    };
+    Ok(match d {
+        ColumnDefault::Bool(b) => vec![u8::from(*b)],
+        ColumnDefault::Long(n) => n.to_le_bytes().to_vec(),
+        ColumnDefault::Float(f) => f.to_bits().to_le_bytes().to_vec(),
+        ColumnDefault::Symbol(s) => interner.intern(s)?.to_le_bytes().to_vec(),
+        ColumnDefault::Timestamp(n) => n.to_le_bytes().to_vec(),
+    })
+}
+
+fn write_repeated(file: &mut File, row: &[u8], count: usize) -> Result<()> {
+    if count == 0 || row.is_empty() {
+        return Ok(());
+    }
+    let target = (CHUNK_ROWS * row.len()).min(1 << 20).max(row.len());
+    let mut block = Vec::with_capacity(target);
+    while block.len() < target {
+        block.extend_from_slice(row);
+    }
+    let mut remaining = count;
+    while remaining > 0 {
+        let n = remaining.min(block.len() / row.len());
+        file.write_all(&block[..n * row.len()])?;
+        remaining -= n;
+    }
+    Ok(())
+}
+
+/// Serialise one converted `ColumnData` chunk to file bytes,
+/// interning `SymbolStr` values (USING outputs).
+fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    match col {
+        ColumnData::Bool(v) => out.extend_from_slice(v),
+        ColumnData::Long(v) => {
+            for n in v {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        ColumnData::Float(v) => {
+            for f in v {
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+        }
+        ColumnData::Timestamp(v) => {
+            for n in v {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        ColumnData::Symbol(v) => {
+            for idx in v {
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        ColumnData::SymbolStr(v) => {
+            for s in v {
+                let idx = match s {
+                    Some(s) => interner.intern(s)?,
+                    None => SYMBOL_NULL,
+                };
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+/// Partition roots of `table` under `root`, ascending by date
+/// (directory scan — the same discovery order `Database::tables`
+/// uses, so a flipped prefix decides the discovered schema).
+fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in date_dirs.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(date) = Date::parse(name) else {
+            continue;
+        };
+        let part = path.join(table);
+        if part.is_dir() {
+            out.push((date, part));
+        }
+    }
+    out.sort_by_key(|(d, _)| *d);
+    out
+}
+
+/// Row count of a storage dir: min over the schema files present
+/// (a missing file contributes nothing here — builds treat it as
+/// implicit repair; a fully absent partition reads 0).
+fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> usize {
+    let mut min = usize::MAX;
+    for def in schema {
+        if let Ok(meta) = fs::metadata(dir.join(&def.name)) {
+            min = min.min((meta.len() / def.ty.width() as u64) as usize);
+        }
+    }
+    if min == usize::MAX {
+        0
+    } else {
+        min
+    }
+}
+
+/// Name of the generation `CURRENT` points at (`""` for a legacy
+/// root-resident partition).
+fn current_gen_name(part_root: &Path) -> String {
+    match fs::read_to_string(part_root.join(crate::partition::CURRENT_FILE)) {
+        Ok(text) => {
+            let name = text.trim();
+            if crate::partition::is_generation_name(name) {
+                name.to_string()
+            } else {
+                String::new()
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn alter_tmp_dir(part_root: &Path, txid: u64) -> PathBuf {
+    part_root.join(format!(".alter-tmp-{txid}"))
+}
+
+/// Hardlink (falling back to a copy where hardlinks are refused,
+/// e.g. some Windows configurations) `src` → `dst`.
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            Ok(())
+        }
+    }
+}
+
+/// Read the symbol values of a finished column file (SET GROUPED
+/// `.gidx` builds).
+fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
+    match read_typed_range(path, ColumnType::Symbol, 0, rows)? {
+        TypedChunk::Symbol(v) => Ok(v),
+        _ => unreachable!("symbol-typed read"),
+    }
+}
+
+/// Atomically (temp+rename+fsync) write `<root>/<table>.cluster`
+/// for `cluster`, or remove it when `None` (design §4.3 step 5).
+fn write_cluster_config(root: &Path, table: &str, cluster: Option<&str>) -> Result<()> {
+    let path = root.join(format!("{table}.cluster"));
+    match cluster {
+        None => {
+            let _ = fs::remove_file(&path);
+            sync_dir_best_effort(root);
+            Ok(())
+        }
+        Some(col) => {
+            let tmp = root.join(format!("{table}.cluster.alter-tmp"));
+            {
+                let mut f = File::create(&tmp)?;
+                f.write_all(format!("{col}\n").as_bytes())?;
+                f.sync_all()?;
+            }
+            fs::rename(&tmp, &path)?;
+            sync_dir_best_effort(root);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `.attrs` recomputation (design §4.3.1)
+// ---------------------------------------------------------------------------
+
+/// Final sorted/grouped flag maps (keyed by final column name) and
+/// the `.attrs` cluster line for one partition being published
+/// from `basis_schema` to `final_schema`. Lines are carried by
+/// column id; SET/DROP ops override; the cluster line survives
+/// only when the cluster column id is unchanged AND its values
+/// are untouched (Link) — otherwise the body stays physically
+/// clustered but unindexed until resealed, and the new `.cluster`
+/// config line appears at the next seal (§4.3.1).
+fn compute_attrs(
+    part_root: &Path,
+    basis_schema: &[ColumnDef],
+    final_schema: &[ColumnDef],
+    ops: &[AlterOp],
+    actions: &[ColAction],
+    final_cluster_by: Option<&str>,
+) -> (
+    BTreeMap<String, bool>,
+    BTreeMap<String, bool>,
+    Option<String>,
+) {
+    let id_of = |schema: &[ColumnDef], name: &str| -> Option<u32> {
+        schema
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .map(|c| c.id)
+    };
+    let basis_sorted: HashMap<u32, bool> = attributes::read_attrs(part_root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(name, v)| id_of(basis_schema, name).map(|id| (id, *v)))
+        .collect();
+    let basis_grouped: HashMap<u32, bool> = attributes::read_grouped(part_root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(name, v)| id_of(basis_schema, name).map(|id| (id, *v)))
+        .collect();
+    let set_s = set_sorted_ids(ops);
+    let clear_s = clear_sorted_ids(ops);
+    let set_g = set_grouped_ids(ops);
+    let clear_g = clear_grouped_ids(ops);
+
+    let mut sorted = BTreeMap::new();
+    let mut grouped = BTreeMap::new();
+    for f in final_schema {
+        if clear_s.contains(&f.id) {
+            sorted.insert(f.name.clone(), false);
+        } else if set_s.contains(&f.id) {
+            sorted.insert(f.name.clone(), true);
+        } else if let Some(v) = basis_sorted.get(&f.id) {
+            sorted.insert(f.name.clone(), *v);
+        }
+        if clear_g.contains(&f.id) {
+            grouped.insert(f.name.clone(), false);
+        } else if set_g.contains(&f.id) {
+            grouped.insert(f.name.clone(), true);
+        } else if let Some(v) = basis_grouped.get(&f.id) {
+            grouped.insert(f.name.clone(), *v);
+        }
+    }
+
+    let basis_cluster_name = attributes::read_cluster(part_root);
+    let basis_cluster_id = basis_cluster_name
+        .as_deref()
+        .and_then(|n| id_of(basis_schema, n));
+    let final_cluster_id = final_cluster_by.and_then(|n| id_of(final_schema, n));
+    let cluster_line = match (basis_cluster_id, final_cluster_id, final_cluster_by) {
+        (Some(b), Some(f), Some(name)) if b == f => {
+            let untouched = final_schema
+                .iter()
+                .position(|c| c.id == f)
+                .is_some_and(|idx| matches!(actions.get(idx), Some(ColAction::Link { .. })));
+            if untouched {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    (sorted, grouped, cluster_line)
+}
+
+fn write_attrs_for(
+    part_root: &Path,
+    basis_schema: &[ColumnDef],
+    final_schema: &[ColumnDef],
+    ops: &[AlterOp],
+    actions: &[ColAction],
+    final_cluster_by: Option<&str>,
+) -> Result<()> {
+    let (sorted, grouped, cluster) = compute_attrs(
+        part_root,
+        basis_schema,
+        final_schema,
+        ops,
+        actions,
+        final_cluster_by,
+    );
+    attributes::write_attrs_atomic_full(part_root, &sorted, &grouped, cluster.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Disk build (unlocked) + publish (locked)
+// ---------------------------------------------------------------------------
+
+/// A built (but unpublished) tmp generation for one partition.
+struct BuiltPartition {
+    rows0: usize,
+    /// Live generation the build snapshot was taken against
+    /// (recorded for diagnostics; reuse validity is decided
+    /// inside `build_partition` against the marker).
+    #[allow(dead_code)]
+    live_gen: String,
+    linked: Vec<bool>,
+    tmp: PathBuf,
+}
+
+/// Parse a `.alter-built` marker (`rows0=`/`gen=`/`linked=` lines).
+fn parse_built_marker(text: &str) -> Option<(usize, String, Vec<bool>)> {
+    let (mut rows0, mut gen, mut linked) = (None, None, None);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("rows0=") {
+            rows0 = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("gen=") {
+            gen = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("linked=") {
+            linked = Some(
+                v.trim()
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim() == "1")
+                    .collect(),
+            );
+        }
+    }
+    Some((rows0?, gen?, linked?))
+}
+
+/// Append the converted/copied/filled bytes for rows
+/// `[start, start+count)` of one final column to `out`.
+/// `live_dir` is the CURRENT live generation; the basis (old)
+/// schema names the source files there.
+#[allow(clippy::too_many_arguments)]
+fn append_converted_range(
+    ctx: &AlterCtx,
+    out: &mut File,
+    action: &ColAction,
+    final_def: &ColumnDef,
+    old_schema: &[ColumnDef],
+    live_dir: &Path,
+    start: usize,
+    count: usize,
+    using_plans: &HashMap<u32, crate::sql::expr::Expr>,
+) -> Result<()> {
+    match action {
+        ColAction::Fill { default } => {
+            let row = default_row_bytes(final_def.ty, default, &ctx.interner)?;
+            write_repeated(out, &row, count)
+        }
+        ColAction::Link { .. } => {
+            // Only reached for a delta whose hardlink fell back to a
+            // NULL fill at build time (missing source file): the
+            // delta rows are NULLs of the final type.
+            write_repeated(out, &null_bytes(final_def.ty), count)
+        }
+        ColAction::Copy { src_old_idx } => {
+            let src_def = &old_schema[*src_old_idx];
+            let path = live_dir.join(&src_def.name);
+            if !path.exists() {
+                return write_repeated(out, &null_bytes(final_def.ty), count);
+            }
+            let width = src_def.ty.width();
+            let mut f = File::open(&path)?;
+            f.seek(SeekFrom::Start((start * width) as u64))?;
+            let mut buf = vec![0u8; count * width];
+            let mut got = 0usize;
+            while got < buf.len() {
+                match f.read(&mut buf[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) => return Err(Error::Io(e)),
+                }
+            }
+            out.write_all(&buf[..got])?;
+            let missing = (count * width).saturating_sub(got) / width;
+            if missing > 0 {
+                write_repeated(out, &null_bytes(final_def.ty), missing)?;
+            }
+            Ok(())
+        }
+        ColAction::Convert { old_idx, using_sql } => {
+            let old_def = &old_schema[*old_idx];
+            let src_path = live_dir.join(&old_def.name);
+            if let Some(expr) = using_sql
+                .as_ref()
+                .and_then(|_| using_plans.get(&final_def.id))
+            {
+                // USING: evaluate chunk-wise over the old generation.
+                let mut pos = start;
+                let end = start + count;
+                while pos < end {
+                    let n = CHUNK_ROWS.min(end - pos);
+                    let chunks: Vec<TypedChunk> = old_schema
+                        .iter()
+                        .map(|c| {
+                            read_typed_range(&live_dir.join(&c.name), c.ty, pos, n)
+                                .unwrap_or_else(|_| TypedChunk::filled(c.ty, n))
+                        })
+                        .collect();
+                    let slices: Vec<Option<ChunkCol<'_>>> = chunks
+                        .iter()
+                        .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
+                        .collect();
+                    let chunk = ChunkView {
+                        slices,
+                        len: n,
+                        dict: &ctx.dict,
+                        now_ns: 0,
+                    };
+                    let vec = eval_expr(expr, &chunk)?;
+                    let mut col = empty_column(final_def.ty);
+                    for i in 0..n {
+                        let v = vec.get_value(i, &ctx.dict);
+                        let raw = RawScalar::from_value(&v);
+                        push_typed(&mut col, final_def, &raw)?;
+                    }
+                    let bytes = column_data_to_bytes(&col, &ctx.interner)?;
+                    out.write_all(&bytes)?;
+                    pos += n;
+                }
+                Ok(())
+            } else {
+                // Implicit matrix conversion.
+                if !src_path.exists() {
+                    return write_repeated(out, &null_bytes(final_def.ty), count);
+                }
+                let mut pos = start;
+                let end = start + count;
+                while pos < end {
+                    let n = CHUNK_ROWS.min(end - pos);
+                    let tc = read_typed_range(&src_path, old_def.ty, pos, n)?;
+                    debug_assert_eq!(tc.len(), n);
+                    let mut bytes = Vec::with_capacity(n * final_def.ty.width());
+                    for i in 0..n {
+                        let s = scalar_at(&tc, i);
+                        emit_scalar(final_def.ty, &s, &mut bytes)?;
+                    }
+                    out.write_all(&bytes)?;
+                    pos += n;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Build (or reuse) the `.alter-tmp-<txid>` generation for one
+/// partition at snapshot rows `R0` = rows present in the live
+/// generation right now. Reuse requires a `.alter-built` marker
+/// whose live generation still matches `CURRENT` and whose final
+/// schema text matches — anything else discards and rebuilds.
+/// Runs WITHOUT `commit_lock`: live appends only grow the files
+/// being prefix-read (fixed-width rows), and hardlinked columns
+/// track those appends by construction.
+#[allow(clippy::too_many_arguments)]
+fn build_partition(
+    ctx: &AlterCtx,
+    spec: &AlterSpec,
+    table_id: u64,
+    basis_schema: &[ColumnDef],
+    final_schema: &[ColumnDef],
+    actions: &[ColAction],
+    using_plans: &HashMap<u32, crate::sql::expr::Expr>,
+    part_root: &Path,
+    date: Date,
+    handle: Option<&TableHandle>,
+) -> Result<BuiltPartition> {
+    if let Some(h) = handle {
+        // Flush buffered writers so the snapshot row count and the
+        // prefix bytes are the durable ones. Brief writers-lock
+        // hold only; INSERTs are not blocked behind the build.
+        h.flush_disk_date(date)?;
+    }
+    let live_dir = resolve_storage_dir(part_root);
+    let live_gen = current_gen_name(part_root);
+    let live_rows = rows_in_storage(&live_dir, basis_schema);
+    let tmp = alter_tmp_dir(part_root, spec.txid);
+    let final_text = format_schema_with_header(final_schema, table_id, spec.final_version());
+
+    if tmp.is_dir() {
+        let reusable = (|| -> Option<BuiltPartition> {
+            let marker = fs::read_to_string(tmp.join(".alter-built")).ok()?;
+            let schema_ok = fs::read_to_string(tmp.join(".alter-schema")).ok()? == final_text;
+            let (rows0, gen, linked) = parse_built_marker(&marker)?;
+            if schema_ok
+                && gen == live_gen
+                && rows0 <= live_rows
+                && linked.len() == final_schema.len()
+            {
+                Some(BuiltPartition {
+                    rows0,
+                    live_gen: gen,
+                    linked,
+                    tmp: tmp.clone(),
+                })
+            } else {
+                None
+            }
+        })();
+        if let Some(built) = reusable {
+            fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
+            return Ok(built);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    fs::create_dir_all(&tmp)?;
+    let rows0 = live_rows;
+    let mut linked = vec![false; final_schema.len()];
+    for (i, (fdef, action)) in final_schema.iter().zip(actions).enumerate() {
+        let dst = tmp.join(&fdef.name);
+        match action {
+            ColAction::Link { old_idx } => {
+                let src = live_dir.join(&basis_schema[*old_idx].name);
+                if src.exists() {
+                    link_or_copy(&src, &dst)?;
+                    linked[i] = true;
+                } else {
+                    let mut f = File::create(&dst)?;
+                    write_repeated(&mut f, &null_bytes(fdef.ty), rows0)?;
+                    f.sync_all()?;
+                }
+            }
+            _ => {
+                let mut f = File::create(&dst)?;
+                append_converted_range(
+                    ctx,
+                    &mut f,
+                    action,
+                    fdef,
+                    basis_schema,
+                    &live_dir,
+                    0,
+                    rows0,
+                    using_plans,
+                )?;
+                f.sync_all()?;
+            }
+        }
+    }
+    // `.gidx` hardlinks for value-identical columns whose grouped
+    // flag survives (final grouped state read back through the
+    // ops: SET GROUPED rebuilds below, CLEAR omits).
+    let clear_g = clear_grouped_ids(&spec.ops);
+    let basis_grouped_ids: HashSet<u32> = attributes::read_grouped(part_root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(name, v)| {
+            if *v {
+                basis_schema
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .map(|c| c.id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (fdef, action) in final_schema.iter().zip(actions) {
+        let ColAction::Link { old_idx } = action else {
+            continue;
+        };
+        if !basis_grouped_ids.contains(&fdef.id) || clear_g.contains(&fdef.id) {
+            continue;
+        }
+        let old_gidx = GroupIndex::file_path(&live_dir, &basis_schema[*old_idx].name);
+        if old_gidx.exists() {
+            let _ = link_or_copy(&old_gidx, &GroupIndex::file_path(&tmp, &fdef.name));
+        }
+    }
+    // SET GROUPED: build + persist the grouped index for the
+    // snapshot rows (delta rows rebuild it again at publish).
+    for id in set_grouped_ids(&spec.ops) {
+        if let Some(idx) = final_schema.iter().position(|c| c.id == id) {
+            let fdef = &final_schema[idx];
+            if fdef.ty == ColumnType::Symbol {
+                let symbols = read_symbol_values(&tmp.join(&fdef.name), rows0)?;
+                GroupIndex::build(&symbols).save(&tmp, &fdef.name)?;
+            }
+        }
+    }
+    // `.parted` hardlink iff the cluster column id is unchanged
+    // and its values are untouched (Link) — §4.3.1.
+    {
+        let basis_cluster = attributes::read_cluster(part_root);
+        let final_cluster = spec.final_cluster_by.as_deref();
+        let basis_id = basis_cluster.as_deref().and_then(|n| {
+            basis_schema
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(n))
+                .map(|c| c.id)
+        });
+        let final_id = final_cluster.and_then(|n| {
+            final_schema
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(n))
+                .map(|c| c.id)
+        });
+        if let (Some(b), Some(f), Some(fname), Some(bname)) =
+            (basis_id, final_id, final_cluster, basis_cluster.as_deref())
+        {
+            if b == f {
+                let untouched = final_schema
+                    .iter()
+                    .position(|c| c.id == f)
+                    .is_some_and(|idx| matches!(actions.get(idx), Some(ColAction::Link { .. })));
+                if untouched {
+                    let src = live_dir.join(format!("{bname}.parted"));
+                    if src.exists() {
+                        let _ = link_or_copy(&src, &tmp.join(format!("{fname}.parted")));
+                    }
+                }
+            }
+        }
+    }
+    // Reuse markers + fsyncs (files already synced above; the
+    // marker write itself + tmp dir entry must be durable before
+    // any WAL/journal marker may reference this build).
+    {
+        let mut f = File::create(tmp.join(".alter-schema"))?;
+        f.write_all(final_text.as_bytes())?;
+        f.sync_all()?;
+        let linked_str = linked
+            .iter()
+            .map(|l| if *l { "1" } else { "0" })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut m = File::create(tmp.join(".alter-built"))?;
+        m.write_all(format!("rows0={rows0}\ngen={live_gen}\nlinked={linked_str}\n").as_bytes())?;
+        m.sync_all()?;
+    }
+    sync_dir_best_effort(&tmp);
+    sync_dir_best_effort(part_root);
+    fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
+    Ok(BuiltPartition {
+        rows0,
+        live_gen,
+        linked,
+        tmp,
+    })
+}
+
+/// Publish one partition (caller holds `commit_lock` +
+/// `repl_write_lock` on the engine path; recovery is
+/// single-threaded). Idempotent per §5.2: already-final
+/// partitions redo only `.attrs`; expected-version partitions
+/// delta-copy + flip + schema/attrs; a flipped gen with a
+/// pending `.schema` (`.alter-complete` marker) redoes the
+/// schema/attrs writes.
+fn publish_partition(
+    ctx: &AlterCtx,
+    spec: &AlterSpec,
+    table_id: u64,
+    part_root: &Path,
+    date: Date,
+    handle: Option<&TableHandle>,
+) -> Result<()> {
+    let parsed: ParsedSchema = read_schema_file_full(&part_root.join(".schema"))?;
+    let table_id = parsed.table_id.unwrap_or(table_id);
+    let final_version = spec.final_version();
+
+    if parsed.version == final_version && parsed.columns == spec.final_schema {
+        let actions = classify(&parsed.columns, &spec.final_schema, &spec.ops);
+        write_attrs_for(
+            part_root,
+            &parsed.columns,
+            &spec.final_schema,
+            &spec.ops,
+            &actions,
+            spec.final_cluster_by.as_deref(),
+        )?;
+        return Ok(());
+    }
+
+    // Flipped-but-schema-pending detection: the live generation
+    // carries this txid's `.alter-complete` marker (which also
+    // embeds the basis schema, so `.attrs` names still resolve
+    // after a crash between the flip and the `.schema` write —
+    // rebuilding from the flipped generation would read final
+    // file names against basis names and corrupt renames).
+    let live_dir = resolve_storage_dir(part_root);
+    let complete_marker = fs::read_to_string(live_dir.join(".alter-complete")).ok();
+    let flipped_pending = complete_marker.as_deref().is_some_and(|t| {
+        t.lines().any(|l| {
+            l.strip_prefix("txid=")
+                .is_some_and(|v| v.trim().parse::<u64>().ok() == Some(spec.txid))
+        })
+    });
+    if flipped_pending {
+        write_schema_file_with_header(
+            &part_root.join(".schema"),
+            &spec.final_schema,
+            table_id,
+            final_version,
+        )?;
+        let basis = complete_marker
+            .as_deref()
+            .and_then(|t| t.split_once("basis---\n"))
+            .and_then(|(_, text)| parse_schema_text(text).ok())
+            .unwrap_or_else(|| parsed.columns.clone());
+        let actions = classify(&basis, &spec.final_schema, &spec.ops);
+        write_attrs_for(
+            part_root,
+            &basis,
+            &spec.final_schema,
+            &spec.ops,
+            &actions,
+            spec.final_cluster_by.as_deref(),
+        )?;
+        fault_checkpoint(ALTER_FAULT_MID_SCHEMA)?;
+        return Ok(());
+    }
+    if parsed.version != spec.expected_version {
+        return Err(Error::CorruptLog(format!(
+            "ALTER partition {} is at schema version {} (expected {} or final {})",
+            part_root.display(),
+            parsed.version,
+            spec.expected_version,
+            final_version
+        )));
+    }
+
+    // Basis = this partition's own pre-ALTER schema.
+    let basis = parsed.columns.clone();
+    let actions = classify(&basis, &spec.final_schema, &spec.ops);
+    let using_plans = build_using_plans(ctx.planner, &basis, &spec.ops)?;
+
+    if is_metadata_only(&actions, &basis, &spec.final_schema) {
+        // Metadata-only ALTER (§4.3): no generation build; the
+        // commit is the `.schema` rewrite (atomic per partition),
+        // plus `.attrs`. SET GROUPED materialises `.gidx` into the
+        // live generation first so a crash before the schema write
+        // simply rebuilds it on roll-forward.
+        let storage = resolve_storage_dir(part_root);
+        let rows = rows_in_storage(&storage, &spec.final_schema);
+        for id in set_grouped_ids(&spec.ops) {
+            if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
+                if fdef.ty == ColumnType::Symbol && storage.join(&fdef.name).exists() {
+                    let symbols = read_symbol_values(&storage.join(&fdef.name), rows)?;
+                    GroupIndex::build(&symbols).save(&storage, &fdef.name)?;
+                }
+            }
+        }
+        for id in clear_grouped_ids(&spec.ops) {
+            if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
+                let _ = fs::remove_file(GroupIndex::file_path(&storage, &fdef.name));
+            }
+        }
+        let _ = handle;
+        write_schema_file_with_header(
+            &part_root.join(".schema"),
+            &spec.final_schema,
+            table_id,
+            final_version,
+        )?;
+        write_attrs_for(
+            part_root,
+            &basis,
+            &spec.final_schema,
+            &spec.ops,
+            &actions,
+            spec.final_cluster_by.as_deref(),
+        )?;
+        fault_checkpoint(ALTER_FAULT_MID_SCHEMA)?;
+        return Ok(());
+    }
+
+    // Data ALTER: obtain the built tmp (reuse or fresh build),
+    // delta-copy rows appended since R0, mark complete, rename,
+    // flip, then schema/attrs.
+    let mut built = build_partition(
+        ctx,
+        spec,
+        table_id,
+        &basis,
+        &spec.final_schema,
+        &actions,
+        &using_plans,
+        part_root,
+        date,
+        handle,
+    )?;
+    let live_dir = resolve_storage_dir(part_root);
+    let mut r1 = rows_in_storage(&live_dir, &basis);
+    if r1 < built.rows0 {
+        // Live generation shrank under the build (seal permutation
+        // or a truncate): the snapshot prefix is not a prefix of
+        // the live rows any more — discard and rebuild against
+        // the current live generation (delta becomes empty).
+        let _ = fs::remove_dir_all(&built.tmp);
+        built = build_partition(
+            ctx,
+            spec,
+            table_id,
+            &basis,
+            &spec.final_schema,
+            &actions,
+            &using_plans,
+            part_root,
+            date,
+            handle,
+        )?;
+        r1 = built.rows0;
+    }
+    if r1 > built.rows0 {
+        let start = built.rows0;
+        let count = r1 - start;
+        for (i, (fdef, action)) in spec.final_schema.iter().zip(actions.iter()).enumerate() {
+            if built.linked[i] {
+                continue; // shared inode already carries the delta
+            }
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(built.tmp.join(&fdef.name))?;
+            append_converted_range(
+                ctx,
+                &mut f,
+                action,
+                fdef,
+                &basis,
+                &live_dir,
+                start,
+                count,
+                &using_plans,
+            )?;
+            f.sync_all()?;
+        }
+        // SET GROUPED indexes must cover the delta rows too.
+        for id in set_grouped_ids(&spec.ops) {
+            if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
+                if fdef.ty == ColumnType::Symbol {
+                    let symbols = read_symbol_values(&built.tmp.join(&fdef.name), r1)?;
+                    GroupIndex::build(&symbols).save(&built.tmp, &fdef.name)?;
+                }
+            }
+        }
+    }
+    // Completion marker INSIDE the tmp gen (it travels with the
+    // rename, so a flipped-but-schema-pending partition is
+    // recognisable after a crash — see the branch above).
+    {
+        let mut m = File::create(built.tmp.join(".alter-complete"))?;
+        m.write_all(
+            format!(
+                "txid={}\nrows1={r1}\nbasis---\n{}",
+                spec.txid,
+                format_schema(&basis)
+            )
+            .as_bytes(),
+        )?;
+        m.sync_all()?;
+    }
+    sync_dir_best_effort(&built.tmp);
+    fault_checkpoint(ALTER_FAULT_AFTER_MARKER)?;
+
+    let gen_name = next_generation_name(part_root);
+    fs::rename(&built.tmp, part_root.join(&gen_name))?;
+    sync_dir_best_effort(part_root);
+    fault_checkpoint(ALTER_FAULT_PRE_FLIP)?;
+    flip_current(part_root, &gen_name)?;
+    fault_checkpoint(ALTER_FAULT_AFTER_FLIP)?;
+    write_schema_file_with_header(
+        &part_root.join(".schema"),
+        &spec.final_schema,
+        table_id,
+        final_version,
+    )?;
+    write_attrs_for(
+        part_root,
+        &basis,
+        &spec.final_schema,
+        &spec.ops,
+        &actions,
+        spec.final_cluster_by.as_deref(),
+    )?;
+    fault_checkpoint(ALTER_FAULT_MID_SCHEMA)?;
+    Ok(())
+}
+
+/// Engine-path ALTER publish: commit_lock + publish gate,
+/// writers flushed+dropped, per-partition publish in ascending
+/// date order, `.cluster` rewrite, catalog handle swap.
+/// NOTE (DELETE.md §4.6 hook): the `.layout` descriptor epoch
+/// bump belongs at the `flip_current` call inside
+/// [`publish_partition`] — the single generation-flip path.
+fn publish_and_swap(
+    engine: &crate::Engine,
+    ctx: &AlterCtx,
+    spec: &AlterSpec,
+    old_handle: &Arc<TableHandle>,
+) -> Result<()> {
+    let _commit = old_handle.commit_guard();
+    let _gate = old_handle.publish_write_guard();
+    let table_id = if old_handle.table_id() != 0 {
+        old_handle.table_id()
+    } else {
+        stable_table_id(old_handle.name())
+    };
+    let root = match engine.backend() {
+        Backend::Disk { db } => db.root().to_path_buf(),
+        Backend::Mem { .. } => {
+            return Err(Error::Unsupported(
+                "disk ALTER publish on a mem engine".to_string(),
+            ))
+        }
+    };
+    let partitions = scan_partitions(&root, &spec.table);
+    for (date, _) in &partitions {
+        old_handle.flush_disk_date(*date)?;
+    }
+    // Writers hold old-generation paths; drop them before any
+    // rename/flip (Windows would block the renames, and a stale
+    // writer could otherwise append into a superseded gen).
+    old_handle.drop_disk_writers();
+    for (date, part_root) in &partitions {
+        publish_partition(ctx, spec, table_id, part_root, *date, Some(old_handle))?;
+    }
+    write_cluster_config(&root, &spec.table, spec.final_cluster_by.as_deref())?;
+    let new_handle = engine.make_table_handle_cluster_versioned_unpersisted(
+        spec.table.clone(),
+        spec.final_schema.clone(),
+        spec.final_cluster_by.clone(),
+        table_id,
+        spec.final_version(),
+    )?;
+    // Visible watermarks carry over verbatim (row counts never
+    // change under ALTER); seeding from the old handle — not the
+    // constructor's physical scan — keeps any unpublished tail
+    // invisible exactly as before.
+    new_handle.seed_visible_map(old_handle.visible_map_snapshot());
+    engine.swap_table_handle(&spec.table, new_handle);
+    Ok(())
+}
+
+/// Filesystem-only ALTER publish (journal recovery): per-partition
+/// publish + `.cluster`, no catalog (discovery reads the result).
+fn publish_fs(root: &Path, ctx: &AlterCtx, spec: &AlterSpec) -> Result<()> {
+    let table_id = stable_table_id(&spec.table);
+    for (date, part_root) in scan_partitions(root, &spec.table) {
+        publish_partition(ctx, spec, table_id, &part_root, date, None)?;
+    }
+    write_cluster_config(root, &spec.table, spec.final_cluster_by.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Leader pre-build / validation (before logging/proposing, §5.4)
+// ---------------------------------------------------------------------------
+
+/// Validate `SET SORTED` by scanning ( leader-side, §4.4: fails
+/// 22023 when actually unsorted — never log a poison record) and
+/// run the unlocked disk build (or a mem dry-transform) so
+/// USING/conversion errors abort BEFORE the marker. The built
+/// tmp generations are reused by apply (same txid).
+pub(crate) fn leader_prebuild_alter(
+    engine: &crate::Engine,
+    txid: u64,
+    table: &str,
+    expected_version: u64,
+    final_schema: &[ColumnDef],
+    final_cluster_by: Option<&str>,
+    ops: &[AlterOp],
+) -> Result<()> {
+    let handle = engine.lookup_table(table)?;
+    if handle.schema_version() != expected_version {
+        return Err(Error::SchemaChanged(format!(
+            "table {table:?} is at schema version {} (expected {expected_version}); retry the statement",
+            handle.schema_version()
+        )));
+    }
+    let spec = AlterSpec {
+        txid,
+        table: table.to_string(),
+        expected_version,
+        final_schema: final_schema.to_vec(),
+        final_cluster_by: final_cluster_by.map(str::to_string),
+        ops: ops.to_vec(),
+    };
+    let ctx = AlterCtx::for_engine(engine);
+
+    // SET SORTED scan validation.
+    for id in set_sorted_ids(ops) {
+        let Some(col) = handle.schema().iter().find(|c| c.id == id) else {
+            continue;
+        };
+        validate_sorted(engine, &handle, col)?;
+    }
+
+    let actions = classify(handle.schema(), final_schema, ops);
+    if handle.is_in_memory() {
+        // Dry transform: USING/conversion errors surface here.
+        let mem = handle.mem_table_arc().expect("mem handle");
+        let snapshot = mem.read().clone();
+        let mem_symbols = engine
+            .mem_symbols()
+            .ok_or_else(|| Error::Unsupported("mem ALTER without a mem dictionary".into()))?;
+        transform_mem_partitions(
+            &ctx,
+            handle.schema(),
+            final_schema,
+            ops,
+            &snapshot,
+            &mem_symbols,
+        )?;
+        return Ok(());
+    }
+    if is_metadata_only(&actions, handle.schema(), final_schema) {
+        return Ok(()); // metadata-only: nothing to build
+    }
+    let root = match engine.backend() {
+        Backend::Disk { db } => db.root().to_path_buf(),
+        Backend::Mem { .. } => unreachable!("mem handled above"),
+    };
+    let table_id = if handle.table_id() != 0 {
+        handle.table_id()
+    } else {
+        stable_table_id(table)
+    };
+    let using_plans = build_using_plans(engine, handle.schema(), ops)?;
+    for (date, part_root) in scan_partitions(&root, table) {
+        build_partition(
+            &ctx,
+            &spec,
+            table_id,
+            handle.schema(),
+            final_schema,
+            &actions,
+            &using_plans,
+            &part_root,
+            date,
+            Some(&handle),
+        )?;
+    }
+    Ok(())
+}
+
+/// Streaming sortedness scan of one column (raw `i64` order,
+/// matching `attributes::check_sorted` semantics chunk-wise).
+fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef) -> Result<()> {
+    let unsorted = |date: Date| {
+        Error::InvalidName(format!(
+            "SET SORTED column {:?} is not sorted in partition {date} (22023)",
+            col.name
+        ))
+    };
+    if let Some(mem) = handle.mem_table_arc() {
+        let idx = handle
+            .schema()
+            .iter()
+            .position(|c| c.id == col.id)
+            .expect("column in schema");
+        let parts = mem.read();
+        for (date, cols) in parts.iter() {
+            if let Some(MemColumn::Timestamp(v)) = cols.get(idx) {
+                if !attributes::check_sorted(v) {
+                    return Err(unsorted(*date));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let _ = engine;
+    let root = match engine.backend() {
+        Backend::Disk { db } => db.root(),
+        Backend::Mem { .. } => return Ok(()),
+    };
+    for (date, part_root) in scan_partitions(root, handle.name()) {
+        let storage = resolve_storage_dir(&part_root);
+        let path = storage.join(&col.name);
+        if !path.exists() {
+            continue;
+        }
+        let total = (fs::metadata(&path)?.len() / col.ty.width() as u64) as usize;
+        let mut prev: Option<i64> = None;
+        let mut pos = 0usize;
+        while pos < total {
+            let n = CHUNK_ROWS.min(total - pos);
+            let tc = read_typed_range(&path, col.ty, pos, n)?;
+            let vals: &[i64] = match &tc {
+                TypedChunk::Timestamp(v) | TypedChunk::Long(v) => v,
+                _ => &[],
+            };
+            for &v in vals {
+                if let Some(p) = prev {
+                    if v < p {
+                        return Err(unsorted(date));
+                    }
+                }
+                prev = Some(v);
+            }
+            pos += n;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// In-memory transform (§4.6)
+// ---------------------------------------------------------------------------
+
+fn mem_fill(
+    def: &ColumnDef,
+    default: &Option<ColumnDefault>,
+    interner: &Interner,
+    n: usize,
+) -> Result<MemColumn> {
+    Ok(match default {
+        None => MemColumn::filled(def.ty, n, None),
+        Some(ColumnDefault::Bool(b)) => MemColumn::Bool(vec![u8::from(*b); n]),
+        Some(ColumnDefault::Long(v)) => MemColumn::Long(vec![*v; n]),
+        Some(ColumnDefault::Float(v)) => MemColumn::Float(vec![*v; n]),
+        Some(ColumnDefault::Timestamp(v)) => MemColumn::Timestamp(vec![*v; n]),
+        Some(ColumnDefault::Symbol(s)) => MemColumn::Symbol(vec![interner.intern(s)?; n]),
+    })
+}
+
+/// Transform every partition of a mem table per the op list.
+/// USING expressions evaluate over chunk views of the old mem
+/// columns; implicit conversions go through the scalar matrix.
+fn transform_mem_partitions(
+    ctx: &AlterCtx,
+    old_schema: &[ColumnDef],
+    final_schema: &[ColumnDef],
+    ops: &[AlterOp],
+    partitions: &BTreeMap<Date, Vec<MemColumn>>,
+    mem_symbols: &MemSymbols,
+) -> Result<BTreeMap<Date, Vec<MemColumn>>> {
+    let actions = classify(old_schema, final_schema, ops);
+    let using_plans = build_using_plans(ctx.planner, old_schema, ops)?;
+    let mut out: BTreeMap<Date, Vec<MemColumn>> = BTreeMap::new();
+    for (date, cols) in partitions {
+        let n = cols.first().map(MemColumn::len).unwrap_or(0);
+        let mut new_cols: Vec<MemColumn> = Vec::with_capacity(final_schema.len());
+        for (fdef, action) in final_schema.iter().zip(actions.iter()) {
+            let col = match action {
+                ColAction::Link { old_idx } => cols[*old_idx].clone(),
+                ColAction::Fill { default } => mem_fill(fdef, default, &ctx.interner, n)?,
+                ColAction::Copy { src_old_idx } => cols[*src_old_idx].clone(),
+                ColAction::Convert { old_idx, using_sql } => {
+                    if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
+                        let mut accumulated = empty_column(fdef.ty);
+                        let mut pos = 0usize;
+                        while pos < n {
+                            let len = CHUNK_ROWS.min(n - pos);
+                            let range = pos..pos + len;
+                            let slices: Vec<Option<ChunkCol<'_>>> = cols
+                                .iter()
+                                .map(|c| {
+                                    Some(ChunkCol::Storage(crate::sql::expr::sub_slice(
+                                        c.as_slice(),
+                                        range.clone(),
+                                    )))
+                                })
+                                .collect();
+                            let chunk = ChunkView {
+                                slices,
+                                len,
+                                dict: &ctx.dict,
+                                now_ns: 0,
+                            };
+                            let vec = eval_expr(expr, &chunk)?;
+                            for i in 0..len {
+                                let v = vec.get_value(i, &ctx.dict);
+                                let raw = RawScalar::from_value(&v);
+                                push_typed(&mut accumulated, fdef, &raw)?;
+                            }
+                            pos += len;
+                        }
+                        crate::sql::catalog::data_to_mem_columns(
+                            std::slice::from_ref(fdef),
+                            vec![accumulated],
+                            mem_symbols,
+                        )?
+                        .into_iter()
+                        .next()
+                        .expect("one column in, one out")
+                    } else {
+                        let scalars: Vec<Scalar> =
+                            (0..n).map(|i| scalar_at_mem(&cols[*old_idx], i)).collect();
+                        mem_column_from_scalars(fdef.ty, &scalars)?
+                    }
+                }
+            };
+            new_cols.push(col);
+        }
+        out.insert(*date, new_cols);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Apply entry points (kind 14/15/16 — called from repl/apply.rs
+// under repl_write_lock + snapshot gate)
+// ---------------------------------------------------------------------------
+
+/// Apply one `ALTER_TABLE` record (§5.2 version rules):
+/// `cur == expected+1` with matching schema/cluster → no-op,
+/// mismatch → `CorruptLog`; `cur > expected+1` → superseded
+/// ancestor no-op (multi-ALTER replay reaches intermediate
+/// records whose effect a later ALTER already subsumed);
+/// `cur < expected` → `CorruptLog`; `cur == expected` → publish.
+pub(crate) fn apply_alter_table_record(
+    engine: &crate::Engine,
+    _txid: u64,
+    table: &str,
+    expected_version: u64,
+    final_schema: &[ColumnDef],
+    final_cluster_by: Option<&str>,
+    ops: &[AlterOp],
+) -> Result<()> {
+    // WAL/standalone-journal records always carry assigned ids, but a
+    // hand-built or legacy-v1-derived record may still have id 0.
+    // Normalise a private copy so the idempotence comparison below and
+    // the newly built handle agree with the catalog (ids are positional
+    // for unassigned columns, matching `make_table_handle_*`).
+    let mut final_schema_owned = final_schema.to_vec();
+    crate::types::normalize_column_ids(&mut final_schema_owned);
+    let final_schema = final_schema_owned.as_slice();
+    let handle = engine
+        .lookup_table(table)
+        .map_err(|_| Error::LogGap(format!("ALTER_TABLE for unknown table {table:?}")))?;
+    let cur = handle.schema_version();
+    let new_version = expected_version + 1;
+    if cur == new_version {
+        if handle.schema() == final_schema && handle.cluster_by() == final_cluster_by {
+            return Ok(()); // already applied (idempotent-complete)
+        }
+        return Err(Error::CorruptLog(format!(
+            "ALTER_TABLE for {table:?} at version {new_version} does not match catalog schema"
+        )));
+    }
+    if cur > new_version {
+        return Ok(()); // superseded ancestor record
+    }
+    if cur < expected_version {
+        return Err(Error::CorruptLog(format!(
+            "ALTER_TABLE for {table:?} expected version {expected_version}, catalog is at {cur}"
+        )));
+    }
+    // cur == expected_version: build + publish.
+    let spec = AlterSpec {
+        txid: _txid,
+        table: table.to_string(),
+        expected_version,
+        final_schema: final_schema.to_vec(),
+        final_cluster_by: final_cluster_by.map(str::to_string),
+        ops: ops.to_vec(),
+    };
+    if handle.is_in_memory() {
+        let ctx = AlterCtx::for_engine(engine);
+        let mem = handle.mem_table_arc().expect("mem handle");
+        let snapshot = mem.read().clone();
+        let mem_symbols = engine
+            .mem_symbols()
+            .ok_or_else(|| Error::Unsupported("mem ALTER without a mem dictionary".into()))?;
+        let new_partitions = transform_mem_partitions(
+            &ctx,
+            handle.schema(),
+            final_schema,
+            ops,
+            &snapshot,
+            &mem_symbols,
+        )?;
+        let new_mem = MemTable::from_partitions(final_schema, new_partitions);
+        if ops
+            .iter()
+            .any(|op| matches!(op, AlterOp::ClearSortedCol { .. }))
+        {
+            new_mem.set_sorted_flags(false);
+        }
+        let new_handle = engine.make_table_handle_with_mem(
+            table.to_string(),
+            final_schema.to_vec(),
+            final_cluster_by.map(str::to_string),
+            handle.table_id(),
+            new_version,
+            Arc::new(new_mem),
+        )?;
+        engine.swap_table_handle(table, new_handle);
+        return Ok(());
+    }
+    let ctx = AlterCtx::for_engine(engine);
+    publish_and_swap(engine, &ctx, &spec, &handle)
+}
+
+/// Apply one `RENAME_TABLE` record (§4.8 existence-checked resume).
+pub(crate) fn apply_rename_table_record(
+    engine: &crate::Engine,
+    _txid: u64,
+    table_id: u64,
+    old_name: &str,
+    new_name: &str,
+) -> Result<()> {
+    let old_handle = engine.lookup_table(old_name).ok();
+    let new_handle = engine.lookup_table(new_name).ok();
+    match (old_handle, new_handle) {
+        (Some(oh), None) => {
+            if oh.is_in_memory() {
+                fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
+            } else {
+                let root = match engine.backend() {
+                    Backend::Disk { db } => db.root().to_path_buf(),
+                    Backend::Mem { .. } => unreachable!(),
+                };
+                let _commit = oh.commit_guard();
+                let _gate = oh.publish_write_guard();
+                oh.drop_disk_writers();
+                rename_table_fs(&root, old_name, new_name)?;
+            }
+            let new_handle = if let Some(mem) = oh.mem_table_arc() {
+                engine.make_table_handle_with_mem(
+                    new_name.to_string(),
+                    oh.schema().to_vec(),
+                    oh.cluster_by().map(str::to_string),
+                    oh.table_id(),
+                    oh.schema_version(),
+                    mem,
+                )?
+            } else {
+                engine.make_table_handle_cluster_versioned_unpersisted(
+                    new_name.to_string(),
+                    oh.schema().to_vec(),
+                    oh.cluster_by().map(str::to_string),
+                    oh.table_id(),
+                    oh.schema_version(),
+                )?
+            };
+            new_handle.seed_visible_map(oh.visible_map_snapshot());
+            if let Some(retired) = engine.remove_table(old_name) {
+                retired.mark_retired();
+            }
+            engine.register_table(new_handle);
+            Ok(())
+        }
+        (None, Some(nh)) => {
+            // Already renamed (replay): verify identity when known
+            // and resume the `.cluster` rename best-effort.
+            if table_id != 0 && nh.table_id() != 0 && nh.table_id() != table_id {
+                return Err(Error::CorruptLog(format!(
+                    "RENAME_TABLE {old_name:?}->{new_name:?}: catalog id {} != record id {table_id}",
+                    nh.table_id()
+                )));
+            }
+            if !nh.is_in_memory() {
+                if let Backend::Disk { db } = engine.backend() {
+                    let _ = rename_cluster_file(db.root(), old_name, new_name);
+                }
+            }
+            Ok(())
+        }
+        (Some(oh), Some(_nh)) => {
+            // Replay-rebuilt ancestor (old name, record's id) vs the
+            // discovered renamed original (new name, same id):
+            // delete the ancestor, keep the renamed handle.
+            if table_id != 0 && (oh.table_id() != table_id || _nh.table_id() != table_id) {
+                return Err(Error::CorruptLog(format!(
+                    "RENAME_TABLE {old_name:?}->{new_name:?}: both names exist with mismatched ids"
+                )));
+            }
+            if !oh.is_in_memory() {
+                oh.drop_disk_writers();
+                if let Backend::Disk { db } = engine.backend() {
+                    let root = db.root().to_path_buf();
+                    oh.remove_disk_partitions(&root)?;
+                    let _ = fs::remove_file(root.join(format!("{old_name}.cluster")));
+                    sync_dir_best_effort(&root);
+                }
+            }
+            if let Some(retired) = engine.remove_table(old_name) {
+                retired.mark_retired();
+            }
+            Ok(())
+        }
+        (None, None) => Err(Error::LogGap(format!(
+            "RENAME_TABLE {old_name:?}->{new_name:?}: neither name exists"
+        ))),
+    }
+}
+
+/// Rename `<root>/<old>.cluster` → `<root>/<new>.cluster`
+/// (contents unchanged), syncing the root dir.
+fn rename_cluster_file(root: &Path, old: &str, new: &str) -> Result<()> {
+    let old_path = root.join(format!("{old}.cluster"));
+    let new_path = root.join(format!("{new}.cluster"));
+    if old_path.exists() {
+        if new_path.exists() {
+            // Both present: the new name's config wins; drop the old.
+            let _ = fs::remove_file(&old_path);
+        } else {
+            fs::rename(&old_path, &new_path)?;
+        }
+        sync_dir_best_effort(root);
+    }
+    Ok(())
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..100 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    Err(Error::Io(last_err.expect("retry loop ran")))
+}
+
+/// Filesystem rename of every partition dir + the `.cluster`
+/// file. Existence-checked per directory (roll-forward safe):
+/// old-only → rename, new-only → already done, neither → skip,
+/// both → corruption.
+pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs.sort();
+    let mut renamed_any = false;
+    for dir in &dirs {
+        let old_p = dir.join(old);
+        let new_p = dir.join(new);
+        match (old_p.is_dir(), new_p.is_dir()) {
+            (true, false) => {
+                rename_with_retry(&old_p, &new_p)?;
+                sync_dir_best_effort(dir);
+                renamed_any = true;
+                fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
+            }
+            (false, true) | (false, false) => {}
+            (true, true) => {
+                return Err(Error::SchemaMismatch(format!(
+                    "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    rename_cluster_file(root, old, new)?;
+    if !renamed_any {
+        fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
+    }
+    Ok(())
+}
+
+/// Leader preflight (before any marker): no date dir may contain
+/// both the old and new partition dirs.
+pub(crate) fn rename_preflight_fs(root: &Path, old: &str, new: &str) -> Result<()> {
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() && dir.join(old).is_dir() && dir.join(new).is_dir() {
+                return Err(Error::SchemaMismatch(format!(
+                    "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply one `REPAIR_PARTITIONS` record (§4.5): fill missing
+/// column files from the current schema defaults, error on
+/// extra/type/id mismatch. Naturally idempotent; the schema
+/// version in the record is advisory (fills always use the
+/// catalog schema current at apply).
+pub(crate) fn apply_repair_record(
+    engine: &crate::Engine,
+    _txid: u64,
+    table: &str,
+    _schema_version: u64,
+) -> Result<()> {
+    let handle = engine
+        .lookup_table(table)
+        .map_err(|_| Error::LogGap(format!("REPAIR_PARTITIONS for unknown table {table:?}")))?;
+    if handle.is_in_memory() {
+        return Ok(()); // no files to repair
+    }
+    let _commit = handle.commit_guard();
+    let root = match engine.backend() {
+        Backend::Disk { db } => db.root().to_path_buf(),
+        Backend::Mem { .. } => unreachable!(),
+    };
+    for (date, _) in scan_partitions(&root, table) {
+        handle.flush_disk_date(date)?;
+    }
+    handle.drop_disk_writers();
+    let ctx = AlterCtx::for_engine(engine);
+    repair_partitions_fs(
+        &root,
+        table,
+        handle.schema(),
+        handle.table_id(),
+        handle.schema_version(),
+        &ctx.interner,
+    )
+}
+
+/// §4.5 repair scan shared by apply and recovery: for every
+/// partition dir of `table` (directory scan, not only catalog
+/// dates), missing columns (absent from the partition `.schema`
+/// or file missing beside nonempty siblings) are filled via
+/// temp+rename from `catalog_schema` defaults and the partition
+/// `.schema` rewritten; extra columns or type/id mismatches are
+/// a hard `SchemaMismatch` naming the partition.
+pub(crate) fn repair_partitions_fs(
+    root: &Path,
+    table: &str,
+    catalog_schema: &[ColumnDef],
+    table_id: u64,
+    version: u64,
+    interner: &Interner,
+) -> Result<()> {
+    for (_date, part_root) in scan_partitions(root, table) {
+        let schema_path = part_root.join(".schema");
+        if !schema_path.exists() {
+            continue;
+        }
+        let parsed = read_schema_file_full(&schema_path)?;
+        // Extra / type / id mismatch: hard error, never discard.
+        for pcol in &parsed.columns {
+            match catalog_schema.iter().find(|c| c.id == pcol.id) {
+                Some(cdef) if cdef.ty == pcol.ty && cdef.name == pcol.name => {}
+                Some(cdef) => {
+                    return Err(Error::SchemaMismatch(format!(
+                        "partition {} column {:?} (id {}) mismatches catalog column {:?} ({:?})",
+                        part_root.display(),
+                        pcol.name,
+                        pcol.id,
+                        cdef.name,
+                        cdef.ty
+                    )));
+                }
+                None => {
+                    return Err(Error::SchemaMismatch(format!(
+                        "partition {} has extra column {:?} (id {}) not in catalog schema of {table:?}",
+                        part_root.display(),
+                        pcol.name,
+                        pcol.id
+                    )));
+                }
+            }
+        }
+        let storage = resolve_storage_dir(&part_root);
+        let existing_rows = rows_in_storage(&storage, &parsed.columns);
+        let mut filled_any = false;
+        for cdef in catalog_schema {
+            let file = storage.join(&cdef.name);
+            if file.exists() {
+                continue;
+            }
+            // Missing column file (absent from the partition
+            // schema, or missing beside nonempty siblings): fill
+            // from the catalog default via temp+rename. In an
+            // empty partition this creates an empty file, which
+            // reads identically and keeps later appends uniform.
+            let row = default_row_bytes(cdef.ty, &cdef.default, interner)?;
+            let tmp = storage.join(format!(".repair-{}.tmp", cdef.name));
+            {
+                let mut f = File::create(&tmp)?;
+                write_repeated(&mut f, &row, existing_rows)?;
+                f.sync_all()?;
+            }
+            fs::rename(&tmp, &file)?;
+            sync_dir_best_effort(&storage);
+            filled_any = true;
+        }
+        let schema_lags = parsed.columns != catalog_schema || parsed.version != version;
+        if filled_any || schema_lags {
+            write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Standalone journals (.tx/alter-<txid>, .tx/rename-<txid>) + recovery
+// ---------------------------------------------------------------------------
+
+fn journal_path(root: &Path, prefix: &str, txid: u64) -> PathBuf {
+    root.join(".tx").join(format!("{prefix}-{txid}"))
+}
+
+/// Write + fsync one standalone ALTER/RENAME journal record
+/// (payload = kind byte + `encode_payload`), fsyncing the `.tx`
+/// dir so the marker itself is durable before publish begins.
+pub(crate) fn write_alter_journal(root: &Path, kind: &RecordKind) -> Result<PathBuf> {
+    let (prefix, txid) = match kind {
+        RecordKind::AlterTable { txid, .. } => ("alter", *txid),
+        RecordKind::RenameTable { txid, .. } => ("rename", *txid),
+        _ => {
+            return Err(Error::Unsupported(
+                "standalone journal for non-ALTER/RENAME record".to_string(),
+            ))
+        }
+    };
+    let tx_dir = root.join(".tx");
+    fs::create_dir_all(&tx_dir)?;
+    let path = journal_path(root, prefix, txid);
+    let mut payload = vec![kind_byte_of(kind)];
+    payload.extend_from_slice(&encode_payload(kind)?);
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        journal_append_record(&mut f, &payload)?;
+        f.sync_all()?;
+    }
+    sync_dir_best_effort(&tx_dir);
+    Ok(path)
+}
+
+/// Delete a standalone journal after successful publish/recovery
+/// and fsync the `.tx` dir.
+pub(crate) fn delete_alter_journal(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        sync_dir_best_effort(dir);
+    }
+}
+
+/// Parse the first framed (len+CRC) record of a journal file we
+/// wrote (single-record journals): torn/bad frames decode as
+/// absent, mirroring the COPY journal rule (§2.2).
+fn parse_alter_journal(bytes: &[u8]) -> Option<RecordKind> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if len > 1 << 26 || 8 + len > bytes.len() || len == 0 {
+        return None;
+    }
+    let payload = &bytes[8..8 + len];
+    if crate::repl::log::crc32c(payload) != crc {
+        return None;
+    }
+    decode_payload(payload[0], &payload[1..]).ok()
+}
+
+/// Delete stray `.alter-tmp-<txid>` build dirs (all of them: a
+/// journal/WAL roll-forward rebuilds whatever it needs, and a
+/// build without a durable marker is garbage by definition).
+fn cleanup_alter_tmps(root: &Path) {
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return;
+    };
+    for date_dir in date_dirs.flatten() {
+        let Ok(tables) = fs::read_dir(date_dir.path()) else {
+            continue;
+        };
+        for table in tables.flatten() {
+            let Ok(children) = fs::read_dir(table.path()) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let name = child.file_name();
+                if let Some(name) = name.to_str() {
+                    if name.starts_with(".alter-tmp-") {
+                        let _ = fs::remove_dir_all(child.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Standalone ALTER/RENAME journal recovery (design §2.4 step 3,
+/// run by `Database::recover_all` beside the COPY journals,
+/// before generation cleanup): journals roll forward in txid
+/// order (ALTER = fs publish from the record, RENAME = fs
+/// rename); torn journals parse as absent and are discarded.
+/// Every processed journal is deleted last.
+pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> Result<()> {
+    let tx_dir = root.join(".tx");
+    let mut journals: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&tx_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let rest = name
+                .strip_prefix("alter-")
+                .or_else(|| name.strip_prefix("rename-"));
+            if let Some(rest) = rest {
+                if let Ok(txid) = rest.parse::<u64>() {
+                    journals.push((txid, entry.path()));
+                }
+            }
+        }
+    }
+    journals.sort_by_key(|(txid, _)| *txid);
+    if !journals.is_empty() {
+        let planner = crate::Engine::in_memory();
+        let ctx = AlterCtx::for_database(db, &planner);
+        for (_txid, path) in &journals {
+            let bytes = fs::read(path)?;
+            match parse_alter_journal(&bytes) {
+                Some(RecordKind::AlterTable {
+                    txid,
+                    table,
+                    expected_version,
+                    final_schema,
+                    final_cluster_by,
+                    ops,
+                }) => {
+                    let spec = AlterSpec {
+                        txid,
+                        table,
+                        expected_version,
+                        final_schema,
+                        final_cluster_by,
+                        ops,
+                    };
+                    publish_fs(root, &ctx, &spec)?;
+                }
+                Some(RecordKind::RenameTable {
+                    old_name, new_name, ..
+                }) => {
+                    rename_table_fs(root, &old_name, &new_name)?;
+                }
+                Some(other) => {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "standalone schema journal {} carries unexpected record kind {}",
+                        path.display(),
+                        kind_byte_of(&other)
+                    )));
+                }
+                None => {} // torn marker: the ALTER never committed; discard
+            }
+            let _ = fs::remove_file(path);
+        }
+        sync_dir_best_effort(&tx_dir);
+    }
+    cleanup_alter_tmps(root);
+    Ok(())
+}

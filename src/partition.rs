@@ -197,22 +197,24 @@ pub(crate) fn copy_tmp_dir_name(txid: u64) -> String {
 }
 
 /// Parse the txid out of a tx staging entry name
-/// (`.seg-<txid>--…` file or `.copy-tmp-<txid>` directory).
+/// (`.seg-<txid>--…` file, `.copy-tmp-<txid>` directory, or
+/// `.alter-tmp-<txid>` ALTER build directory, design §4.3).
 pub(crate) fn tx_staging_txid(name: &str) -> Option<u64> {
     let rest = name
         .strip_prefix(".seg-")
-        .or_else(|| name.strip_prefix(".copy-tmp-"))?;
+        .or_else(|| name.strip_prefix(".copy-tmp-"))
+        .or_else(|| name.strip_prefix(".alter-tmp-"))?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
     }
-    // Segment names continue with `--`; copy-tmp names end at the
-    // txid. Anything else is not ours.
+    // Segment names continue with `--`; copy-tmp/alter-tmp names end
+    // at the txid. Anything else is not ours.
     let tail = &rest[digits.len()..];
     if name.starts_with(".seg-") && !tail.starts_with("--") {
         return None;
     }
-    if name.starts_with(".copy-tmp-") && !tail.is_empty() {
+    if (name.starts_with(".copy-tmp-") || name.starts_with(".alter-tmp-")) && !tail.is_empty() {
         return None;
     }
     digits.parse().ok()
@@ -1815,12 +1817,21 @@ impl Partition {
                     Some(Arc::new(mmap))
                 }
             }
-            // Missing file: an empty column only for a never-written
-            // (all-missing/all-empty) partition. Beside nonempty
-            // columns it is corruption (same invariant as recovery)
-            // and must surface here rather than read as empty.
+            // Missing file: an empty column only when the snapshot
+            // holds zero rows (visible-watermark rule, design
+            // §4.8: a snapshot with rows > 0 must never read a
+            // missing file as empty — a renamed-away partition dir
+            // presents exactly this way). Unpinned snapshots fall
+            // back to the nonempty-sibling check (same invariant as
+            // recovery).
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if self.partition_has_nonempty_column() {
+                let hint = *crate::lock(&self.row_count_hint);
+                let missing_is_corrupt = match hint {
+                    Some(0) => false,
+                    Some(_) => true,
+                    None => self.partition_has_nonempty_column(),
+                };
+                if missing_is_corrupt {
                     return Err(Error::CorruptColumnFile(format!(
                         "column file {} is missing beside nonempty columns \
                          in partition {}",

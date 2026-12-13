@@ -719,6 +719,10 @@ impl Database {
         // marker was durable, so this is external damage) — unlike
         // per-partition damage above it propagates.
         recover_copy_journals(&self.root)?;
+        // Design §2.4 step 3 (ALTER twin): standalone ALTER/RENAME
+        // journals roll forward fs-level before generation cleanup
+        // below (a publish flip must survive for cleanup to keep).
+        crate::schema_alter::recover_alter_and_rename_journals(&self.root, self)?;
         // Now that journal roll-forward has had its chance to flip
         // renamed generations, superseded-generation cleanup runs.
         for root in &partition_roots {

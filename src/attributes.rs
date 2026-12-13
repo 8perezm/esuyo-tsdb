@@ -75,6 +75,32 @@ pub fn parse_attrs(text: &str) -> BTreeMap<String, bool> {
     out
 }
 
+/// Parse `.attrs` file contents: lines `grouped <column> <0|1>`
+/// (design §4.4 SET/DROP GROUPED; other lines ignored).
+pub fn parse_grouped(text: &str) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some("grouped"), Some(col), Some(flag)) = (parts.next(), parts.next(), parts.next())
+        {
+            if flag == "1" || flag == "0" {
+                out.insert(col.to_string(), flag == "1");
+            }
+        }
+    }
+    out
+}
+
+/// Read the grouped flags in `dir` (`None` when the file is absent).
+pub fn read_grouped(dir: &Path) -> Option<BTreeMap<String, bool>> {
+    let text = std::fs::read_to_string(dir.join(".attrs")).ok()?;
+    Some(parse_grouped(&text))
+}
+
 /// Render `.attrs` file contents for the given sorted flags.
 #[allow(dead_code)] // public surface/format helper used by tests
 pub fn format_attrs(flags: &BTreeMap<String, bool>) -> String {
@@ -84,9 +110,22 @@ pub fn format_attrs(flags: &BTreeMap<String, bool>) -> String {
 /// Render `.attrs` contents including an optional `cluster <col>` line
 /// (Phase 7a: marks the partition's body rows as symbol-clustered).
 pub fn format_attrs_cluster(flags: &BTreeMap<String, bool>, cluster: Option<&str>) -> String {
+    format_attrs_full(flags, &BTreeMap::new(), cluster)
+}
+
+/// Render `.attrs` contents with sorted flags, grouped flags and an
+/// optional `cluster <col>` line (design §4.4).
+pub fn format_attrs_full(
+    flags: &BTreeMap<String, bool>,
+    grouped: &BTreeMap<String, bool>,
+    cluster: Option<&str>,
+) -> String {
     let mut out = String::from("# esuyo-tsdb partition attributes v1\n");
     for (col, sorted) in flags {
         out.push_str(&format!("sorted {col} {}\n", if *sorted { 1 } else { 0 }));
+    }
+    for (col, on) in grouped {
+        out.push_str(&format!("grouped {col} {}\n", if *on { 1 } else { 0 }));
     }
     if let Some(col) = cluster {
         out.push_str(&format!("cluster {col}\n"));
@@ -143,6 +182,26 @@ pub fn write_attrs_atomic_cluster(
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(format_attrs_cluster(flags, cluster).as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(".attrs"))?;
+    Ok(())
+}
+
+/// Write `.attrs` atomically with sorted + grouped flags and an
+/// explicit cluster column (design §4.4; ALTER publish rewrites
+/// attributes from the final schema, so every line kind is explicit).
+pub fn write_attrs_atomic_full(
+    dir: &Path,
+    flags: &BTreeMap<String, bool>,
+    grouped: &BTreeMap<String, bool>,
+    cluster: Option<&str>,
+) -> Result<()> {
+    let tmp = dir.join(".attrs.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(format_attrs_full(flags, grouped, cluster).as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(".attrs"))?;
