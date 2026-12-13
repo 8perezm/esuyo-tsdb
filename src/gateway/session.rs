@@ -128,6 +128,7 @@ struct Session {
     backend_sets_applied: HashMap<usize, usize>,
     start_params: BackendStartParams,
     pid: i32,
+    secret: i32,
     spread_counter: u64,
 }
 
@@ -440,7 +441,7 @@ pub async fn handle_connection(
                 .await
                 .map_err(|_| GwError::Closed)?;
             match read_password(&mut stream, cfg.max_frame_bytes).await {
-                Some(got) if got == password => {
+                Some(got) if crate::rng::constant_time_eq(got.as_bytes(), password.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
@@ -458,7 +459,21 @@ pub async fn handle_connection(
             }
         }
         AuthMode::Md5 => {
-            let rb = proto::random_bytes(4);
+            let rb = match proto::random_bytes(4) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_error_response(
+                            "28000",
+                            "FATAL",
+                            "gateway cannot generate authentication salt",
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
             let mut salt = [0u8; 4];
             salt.copy_from_slice(&rb[..4.min(rb.len())]);
             proto::write_raw(&mut stream, &proto::msg_authentication_md5(&salt))
@@ -466,7 +481,7 @@ pub async fn handle_connection(
                 .map_err(|_| GwError::Closed)?;
             let expected = md5_password_response(&cfg.user, &password, &salt);
             match read_password(&mut stream, cfg.max_frame_bytes).await {
-                Some(got) if got == expected => {
+                Some(got) if crate::rng::constant_time_eq(got.as_bytes(), expected.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
@@ -552,7 +567,22 @@ pub async fn handle_connection(
                 .await;
                 return Ok(());
             }
-            let (server_first, state) = proto::scram_server_first(&password, &nonce, &bare, &gs2);
+            let (server_first, state) =
+                match proto::scram_server_first(&password, &nonce, &bare, &gs2) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = proto::write_raw(
+                            &mut stream,
+                            &proto::msg_error_response(
+                                "28000",
+                                "FATAL",
+                                "gateway cannot generate authentication nonce",
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
             proto::write_raw(
                 &mut stream,
                 &proto::msg_authentication_sasl_continue(&server_first),
@@ -589,10 +619,24 @@ pub async fn handle_connection(
     }
 
     // ---- session identity + greeting ----
-    let (pid, secret) = pid_alloc.alloc();
+    let (pid, secret) = match pid_alloc.alloc() {
+        Some(pair) => pair,
+        None => {
+            let _ = proto::write_raw(
+                &mut stream,
+                &proto::msg_error_response(
+                    "28000",
+                    "FATAL",
+                    "gateway cannot allocate a backend key",
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+    };
     {
         let mut reg = registry.lock().await;
-        reg.insert(pid, None);
+        reg.insert(pid, (secret, None));
     }
     let mut greeting: Vec<u8> = Vec::new();
     greeting.extend_from_slice(&proto::msg_parameter_status("server_version", "16.0"));
@@ -642,6 +686,7 @@ pub async fn handle_connection(
             options: filter_options(&params.options),
             client_encoding: params.client_encoding.clone(),
         },
+        secret,
         pid,
         spread_counter: 0x2545_F491_4F6C_DD1D,
     };
@@ -1410,11 +1455,14 @@ impl Session {
             let mut reg = self.registry.lock().await;
             reg.insert(
                 self.pid,
-                Some(CancelTarget {
-                    pg_addr: spec.pg_addr,
-                    backend_pid: conn.backend_pid,
-                    backend_secret: conn.backend_secret,
-                }),
+                (
+                    self.secret,
+                    Some(CancelTarget {
+                        pg_addr: spec.pg_addr,
+                        backend_pid: conn.backend_pid,
+                        backend_secret: conn.backend_secret,
+                    }),
+                ),
             );
         }
         self.cluster.in_flight_inc(node);
@@ -1553,7 +1601,7 @@ impl Session {
 
         {
             let mut reg = self.registry.lock().await;
-            reg.insert(self.pid, None);
+            reg.insert(self.pid, (self.secret, None));
         }
         self.cluster.in_flight_dec(node);
 

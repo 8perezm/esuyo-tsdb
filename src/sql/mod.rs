@@ -448,6 +448,7 @@ impl Engine {
             .into_iter()
             .next()
             .ok_or_else(|| Error::Parse("expected exactly one SQL statement".into()))?;
+        pg_compat::validate_expr_depth(&stmt)?;
         Ok((stmt, preparsed.extras))
     }
 
@@ -479,9 +480,13 @@ impl Engine {
         extras: ts_syntax::TsExtras,
     ) -> Result<(QueryResult, ExecStats)> {
         // Parameter-substituted path (PG extended protocol) reaches here
-        // directly; intercept esuyo_wait_for_seq on the rendered SQL.
-        let rendered = stmt.to_string();
-        if rendered.to_ascii_lowercase().contains("esuyo_wait_for_seq") {
+        // directly; intercept esuyo_wait_for_seq. Detect it by scanning
+        // the AST instead of rendering the whole statement: `Display`
+        // recurses over a deep expression tree (e.g. a long AND chain)
+        // and can overflow the stack (Finding 8). Only the (short)
+        // wait-for-seq form itself is ever rendered below.
+        if pg_compat::stmt_mentions_wait_for_seq(stmt) {
+            let rendered = stmt.to_string();
             if let Some(r) = self.try_wait_for_seq_text(&rendered)? {
                 return Ok((r, ExecStats::default()));
             }

@@ -1131,10 +1131,17 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 )
             })?
             .to_path_buf();
+        let nonce = net::random_nonce().map_err(|e| {
+            io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Read,
+                format!("cannot generate snapshot nonce: {e}"),
+            )
+        })?;
         let snap_dir = root.join(".snapshots").join(format!(
             "raft-{}-{}",
             std::process::id(),
-            hex_suffix(&net::random_nonce())
+            hex_suffix(&nonce)
         ));
         let dir_clone = snap_dir.clone();
         let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
@@ -1173,13 +1180,20 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             // manifest.seq is a WAL seq; raft index is one less.
             Some(make_log_id(term, meta_snapshot.leader_node(term), seq - 1))
         };
+        let snapshot_nonce = net::random_nonce().map_err(|e| {
+            io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Read,
+                format!("cannot generate snapshot nonce: {e}"),
+            )
+        })?;
         let meta = SnapshotMeta {
             last_log_id,
             last_membership: membership,
             snapshot_id: format!(
                 "raft-{seq}-{term}-{}-{}",
                 std::process::id(),
-                hex_suffix(&net::random_nonce())
+                hex_suffix(&snapshot_nonce)
             ),
         };
         if let Some(l) = last_log_id {
@@ -1255,6 +1269,13 @@ fn unpackage_snapshot(bytes: &[u8]) -> Result<SnapshotPackage> {
     let count = take_u32(&mut pos)? as usize;
     if count > 1_000_000 {
         return Err(Error::CorruptLog("snapshot file count out of range".into()));
+    }
+    // Each entry needs at least 13 bytes (path-len u32 + path + len
+    // u64); reject counts that cannot fit before allocating.
+    if count > bytes.len().saturating_sub(pos) / 13 {
+        return Err(Error::CorruptLog(
+            "snapshot file count exceeds package".into(),
+        ));
     }
     let mut files = Vec::with_capacity(count);
     for _ in 0..count {

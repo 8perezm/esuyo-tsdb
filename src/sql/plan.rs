@@ -1659,6 +1659,7 @@ fn plan_value_expr(engine: &crate::Engine, ast: &AstExpr, ctx: &PlanCtx) -> Resu
     let mut windows: Vec<WindowDef> = Vec::new();
     let aliases: HashMap<String, Expr> = HashMap::new();
     let mut planner = ExprPlanner {
+        depth: 0,
         columns: &[],
         engine,
         ctx,
@@ -2195,6 +2196,7 @@ fn plan_table_with_joins(
                 let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
                 let mut dummy_windows: Vec<WindowDef> = Vec::new();
                 let mut planner = ExprPlanner {
+                    depth: 0,
                     columns: &temp,
                     engine,
                     ctx,
@@ -2441,6 +2443,7 @@ fn plan_select_inner(
     let where_expr = match &select.selection {
         Some(ast) => {
             let mut planner = ExprPlanner {
+                depth: 0,
                 columns: &columns,
                 engine,
                 ctx,
@@ -2465,6 +2468,7 @@ fn plan_select_inner(
         match item {
             sast::SelectItem::UnnamedExpr(ast) => {
                 let mut planner = ExprPlanner {
+                    depth: 0,
                     columns: &columns,
                     engine,
                     ctx,
@@ -2483,6 +2487,7 @@ fn plan_select_inner(
             }
             sast::SelectItem::ExprWithAlias { expr, alias } => {
                 let mut planner = ExprPlanner {
+                    depth: 0,
                     columns: &columns,
                     engine,
                     ctx,
@@ -2555,6 +2560,7 @@ fn plan_select_inner(
     let having = match &select.having {
         Some(ast) => {
             let mut planner = ExprPlanner {
+                depth: 0,
                 columns: &columns,
                 engine,
                 ctx,
@@ -2958,6 +2964,7 @@ fn plan_group_or_order_expr(
         };
     }
     let mut planner = ExprPlanner {
+        depth: 0,
         columns,
         engine,
         ctx,
@@ -3073,6 +3080,38 @@ fn validate_grouped(expr: &Expr, group_by: &[Expr]) -> Result<()> {
     if group_by.iter().any(|g| g == expr) {
         return Ok(());
     }
+    // Flat AND/OR chains: validate operands iteratively along the
+    // left spine (Finding 8) so a long chain does not recurse here.
+    // A left-spine subchain that is itself a GROUP BY expression is
+    // validated as a single operand, matching the check above.
+    if let Expr::Binary { op, .. } = expr {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let is_and = matches!(op, BinaryOp::And);
+            let mut operands: Vec<&Expr> = Vec::new();
+            let mut cur = expr;
+            while let Expr::Binary {
+                op, left, right, ..
+            } = cur
+            {
+                if !std::ptr::eq(cur, expr) && group_by.iter().any(|g| g == cur) {
+                    break;
+                }
+                let same = (is_and && matches!(op, BinaryOp::And))
+                    || (!is_and && matches!(op, BinaryOp::Or));
+                if !same {
+                    break;
+                }
+                operands.push(right.as_ref());
+                cur = left.as_ref();
+            }
+            operands.push(cur);
+            operands.reverse();
+            for operand in operands {
+                validate_grouped(operand, group_by)?;
+            }
+            return Ok(());
+        }
+    }
     match expr {
         Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => Ok(()),
         Expr::Column { name, .. } => type_error(format!(
@@ -3159,6 +3198,9 @@ struct ExprPlanner<'a> {
     /// Whether `OVER (...)` functions may be planned here (SELECT list
     /// and ORDER BY only; never WHERE/GROUP BY/HAVING/ON).
     allow_window: bool,
+    /// Current expression nesting depth (Finding 8); flat AND/OR
+    /// chains do not accumulate depth (see `plan_and_or`).
+    depth: usize,
 }
 
 fn is_textish(ty: SqlType) -> bool {
@@ -3347,6 +3389,19 @@ fn number_literal(text: &str) -> Result<Value> {
 
 impl<'a> ExprPlanner<'a> {
     fn plan(&mut self, ast: &AstExpr, allow_agg: bool) -> Result<Expr> {
+        if self.depth >= super::pg_compat::MAX_EXPR_DEPTH {
+            return Err(Error::Parse(format!(
+                "expression nesting exceeds the maximum depth of {}",
+                super::pg_compat::MAX_EXPR_DEPTH
+            )));
+        }
+        self.depth += 1;
+        let result = self.plan_inner(ast, allow_agg);
+        self.depth -= 1;
+        result
+    }
+
+    fn plan_inner(&mut self, ast: &AstExpr, allow_agg: bool) -> Result<Expr> {
         match ast {
             AstExpr::Nested(inner) => self.plan(inner, allow_agg),
             AstExpr::Value(v) => self.plan_literal(v),
@@ -3816,6 +3871,63 @@ impl<'a> ExprPlanner<'a> {
         })
     }
 
+    /// Plan a flat AND/OR chain iteratively (Finding 8): operands
+    /// along the left spine are collected without recursion and each
+    /// is planned at the same depth, so a chain of hundreds of
+    /// predicates neither overflows the stack nor counts against
+    /// the nesting-depth limit. The rebuilt tree keeps the usual
+    /// left-leaning shape (evaluators flatten it the same way).
+    fn plan_and_or(
+        &mut self,
+        is_and: bool,
+        left_ast: &AstExpr,
+        right_ast: &AstExpr,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        let mapped = if is_and { BinaryOp::And } else { BinaryOp::Or };
+        let same = |op: &sast::BinaryOperator| {
+            (is_and && matches!(op, sast::BinaryOperator::And))
+                || (!is_and && matches!(op, sast::BinaryOperator::Or))
+        };
+        let mut operands: Vec<&AstExpr> = Vec::new();
+        let mut cur = left_ast;
+        loop {
+            match cur {
+                AstExpr::BinaryOp { left, op, right } if same(op) => {
+                    operands.push(right.as_ref());
+                    cur = left.as_ref();
+                }
+                AstExpr::Nested(inner) => match inner.as_ref() {
+                    AstExpr::BinaryOp { op, .. } if same(op) => {
+                        cur = inner.as_ref();
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        operands.push(cur);
+        operands.reverse();
+        operands.push(right_ast);
+        let mut iter = operands.into_iter();
+        let Some(first) = iter.next() else {
+            return unsupported("empty AND/OR chain");
+        };
+        let mut acc = self.plan(first, allow_agg)?;
+        require_bool(acc.ty(), "AND/OR")?;
+        for operand in iter {
+            let planned = self.plan(operand, allow_agg)?;
+            require_bool(planned.ty(), "AND/OR")?;
+            acc = Expr::Binary {
+                op: mapped,
+                left: Box::new(acc),
+                right: Box::new(planned),
+                ty: SqlType::Bool,
+            };
+        }
+        Ok(acc)
+    }
+
     fn plan_binary(
         &mut self,
         op: &sast::BinaryOperator,
@@ -3824,6 +3936,10 @@ impl<'a> ExprPlanner<'a> {
         allow_agg: bool,
     ) -> Result<Expr> {
         use sast::BinaryOperator as B;
+        if matches!(op, B::And | B::Or) {
+            let is_and = matches!(op, B::And);
+            return self.plan_and_or(is_and, left_ast, right_ast, allow_agg);
+        }
         // PostgreSQL regex / LIKE operator spellings (also produced for
         // `OPERATOR(pg_catalog.~)` etc. by sqlparser's PG custom-operator
         // parsing): lower directly to scalar functions / LIKE planning.

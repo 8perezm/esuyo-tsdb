@@ -219,6 +219,14 @@ impl PosStorage {
     }
 }
 
+/// Upper bound on the dense symbol-id span materialized by
+/// [`GroupIndex`] / cluster permutation builders (Finding 7).
+/// Symbol ids at or above this cap (only reachable from corrupt
+/// column files — dictionary ids are sequential) are grouped with
+/// the NULL segment instead of driving a multi-gigabyte dense
+/// allocation that aborts the process.
+pub(crate) const MAX_DENSE_SYMBOLS: usize = 1 << 24;
+
 #[derive(Debug, Clone)]
 pub struct GroupIndex {
     /// Cumulative counts: `offsets[s]..offsets[s+1]` are symbol `s`'s
@@ -245,7 +253,7 @@ impl GroupIndex {
         let num_symbols = if max_sym < 0 {
             0
         } else {
-            (max_sym as usize) + 1
+            ((max_sym as usize) + 1).min(MAX_DENSE_SYMBOLS)
         };
         // Dense counts when the span is sane relative to row count;
         // otherwise fall back to a hash map of counts.
@@ -265,13 +273,16 @@ impl GroupIndex {
                     *counts.entry(s).or_insert(0) += 1;
                 }
             }
+            let mut in_span: u64 = 0;
             for (&s, &c) in &counts {
                 if (s as usize) < num_symbols {
                     offsets[s as usize] = c;
+                    in_span += c;
                 }
             }
-            offsets[num_symbols] =
-                (symbols.len() as u64).saturating_sub(counts.values().copied().sum::<u64>());
+            // Rows with ids at/above the (capped) span join the NULL
+            // group (Finding 7 clamp in `build`).
+            offsets[num_symbols] = (symbols.len() as u64).saturating_sub(in_span);
         }
         // Prefix sums -> scatter positions in storage order.
         let mut running: u64 = 0;
@@ -320,7 +331,9 @@ impl GroupIndex {
         let num_symbols = if max_sym < 0 {
             0
         } else {
-            (max_sym as usize) + 1
+            ((max_sym as usize) + 1)
+                .min(MAX_DENSE_SYMBOLS)
+                .max(self.num_symbols)
         };
         let slots = num_symbols + 1; // last slot = NULL group
         let mut counts = vec![0u64; slots];
@@ -741,6 +754,18 @@ mod tests {
         // Applying the range yields exactly the matching values.
         let range = binary_search_range(&ts, 20, 30);
         assert_eq!(&ts[range], [20, 20, 30]);
+    }
+
+    #[test]
+    fn group_index_huge_symbol_id_does_not_abort() {
+        // Regression (Finding 7): u32::MAX-1 used to attempt a
+        // 34 GiB offsets allocation and abort the process.
+        let gi = GroupIndex::build(&[u32::MAX - 1, 5, u32::MAX - 1]);
+        assert_eq!(gi.row_count(), 3);
+        assert_eq!(gi.num_symbols(), MAX_DENSE_SYMBOLS);
+        assert_eq!(gi.positions(5), &[1]);
+        assert_eq!(gi.positions(u32::MAX - 1), &[] as &[u32]);
+        assert_eq!(gi.null_positions(), &[0, 2]);
     }
 
     #[test]

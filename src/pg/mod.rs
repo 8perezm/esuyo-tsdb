@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -107,7 +106,7 @@ impl AuthMode {
 }
 
 /// Server configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgConfig {
     /// Address to listen on.
     pub listen: SocketAddr,
@@ -136,6 +135,24 @@ pub struct PgConfig {
     /// COPY FROM appends (and reports) in chunks of this many rows;
     /// earlier chunks stay committed if a later chunk fails.
     pub copy_chunk_rows: usize,
+}
+
+impl Debug for PgConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgConfig")
+            .field("listen", &self.listen)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("auth", &self.auth)
+            .field("max_connections", &self.max_connections)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("log_queries", &self.log_queries)
+            .field("replication", &self.replication)
+            .field("copy_chunk_rows", &self.copy_chunk_rows)
+            .finish()
+    }
 }
 
 impl Default for PgConfig {
@@ -501,30 +518,9 @@ impl Debug for EsuyoAuthSource {
     }
 }
 
-static SALT_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn random_bytes(n: usize) -> Vec<u8> {
-    // xoshiro-style mixer seeded from time, pid and a counter. Only used
-    // for auth salts / challenge nonces, where uniqueness matters more
-    // than cryptographic strength of the generator itself.
-    let counter = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut state = nanos
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ 0x2545_F491_4F6C_DD1D;
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        out.extend_from_slice(&state.to_le_bytes());
-    }
-    out.truncate(n);
-    out
+fn random_bytes(n: usize) -> PgWireResult<Vec<u8>> {
+    // OS RNG; fail closed (auth salts must never be predictable).
+    crate::rng::fill_vec(n).map_err(|e| PgWireError::ApiError(Box::new(e)))
 }
 
 #[async_trait]
@@ -537,14 +533,14 @@ impl AuthSource for EsuyoAuthSource {
         let password = self.password.clone().unwrap_or_default();
         Ok(match self.mode {
             AuthMode::Scram => {
-                let salt = random_bytes(16);
+                let salt = random_bytes(16)?;
                 Password::new(
                     Some(salt.clone()),
                     gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
                 )
             }
             AuthMode::Md5 => {
-                let salt = random_bytes(4);
+                let salt = random_bytes(4)?;
                 Password::new(
                     Some(salt.clone()),
                     hash_md5_password(&self.user, &password, &salt).into_bytes(),
@@ -1506,11 +1502,11 @@ fn placeholder_scan_count(sql: &str) -> usize {
             _ => i += 1,
         }
     }
-    if q_count > 0 {
-        q_count
-    } else {
-        max_n
-    }
+    // Cap at MAX+1 as an "over the limit" sentinel (Finding 11):
+    // the caller must error rather than allocate by an unbounded
+    // wire-supplied count.
+    let count = if q_count > 0 { q_count } else { max_n };
+    count.min(crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS + 1)
 }
 
 #[async_trait]
@@ -1554,6 +1550,15 @@ impl QueryParser for PgQueryParser {
             Ok(prepared) => prepared.param_count,
             Err(_) => placeholder_scan_count(&stmt.sql).max(stmt.param_oids.len()),
         };
+        if count > crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS {
+            return Err(PgWireError::UserError(Box::new(err_info(
+                "54000",
+                format!(
+                    "statement requires {count} parameters, exceeding the maximum of {}",
+                    crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS
+                ),
+            ))));
+        }
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let oid = stmt.param_oids.get(i).copied().flatten();
@@ -3100,6 +3105,43 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_bytes_are_os_random_not_xorshift() {
+        // Regression (Finding 2): the pre-fix generator advanced a
+        // xorshift64 state per 8-byte block within one call. OS bytes
+        // must not satisfy that recurrence.
+        let a = random_bytes(32).expect("os rng");
+        let b = random_bytes(32).expect("os rng");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        for w in a.chunks(8).collect::<Vec<_>>().windows(2) {
+            let mut s = u64::from_le_bytes(w[0].try_into().unwrap());
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            assert_ne!(s.to_le_bytes().as_slice(), w[1]);
+        }
+    }
+
+    #[test]
+    fn pg_config_debug_redacts_password() {
+        // Regression (Finding 14): derived Debug printed the password.
+        let cfg = PgConfig {
+            password: Some("s3cret-value".into()),
+            ..PgConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("s3cret-value"), "{dbg}");
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn placeholder_scan_count_caps_at_limit() {
+        assert_eq!(placeholder_scan_count("SELECT $3"), 3);
+        assert_eq!(placeholder_scan_count("SELECT $999999999"), 65536);
+        assert_eq!(placeholder_scan_count("SELECT ? + ?"), 2);
+    }
 
     #[test]
     fn split_respects_strings_and_comments() {

@@ -56,6 +56,8 @@ mod partition;
 #[cfg(feature = "server")]
 pub mod pg;
 pub mod repl;
+#[cfg(feature = "server")]
+pub(crate) mod rng;
 pub mod sql;
 mod symbol;
 mod table;
