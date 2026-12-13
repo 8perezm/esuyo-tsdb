@@ -11,8 +11,8 @@ use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
 use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
-    AckMode, Engine, EngineOptions, Error, LogRecord, QueryResult, RecordKind, ReplConfig,
-    ReplState, Value,
+    set_column_write_fault, set_partition_truncate_fault, AckMode, Engine, EngineOptions, Error,
+    LogRecord, QueryResult, RecordKind, ReplConfig, ReplState, Value,
 };
 
 fn repl_engine(
@@ -657,5 +657,67 @@ async fn seal_replicates_byte_identical() {
     assert_eq!(leader_bytes, replica_bytes);
     // Replica serves clustered reads identically.
     assert_eq!(count(&pair.replica, "trades"), 4);
+    drop(pair);
+}
+
+/// Streamer gate: a leader WAL record that was never applied
+/// locally (`seq > applied_seq` — here retained after a failed
+/// apply whose rollback also failed, so the leader is poisoned)
+/// must never be shipped to a replica. Without the gate the
+/// streamer would ship on WAL-append alone and the replica would
+/// advance past the failed statement (the original divergence:
+/// rows applied on some nodes, reported failed on the leader).
+#[tokio::test(flavor = "multi_thread")]
+async fn streamer_never_ships_unapplied_poisoned_record() {
+    let pair = start_pair(1 << 20).await;
+    seed_leader(&pair.leader, 3);
+    let seq = pair.leader_state.applied_seq();
+    assert!(
+        pair.replica_state
+            .wait_for_seq(seq, Duration::from_secs(15)),
+        "replica did not catch up to {seq}: {:?}",
+        pair.replica_state.status_rows()
+    );
+    assert_eq!(count(&pair.replica, "trades"), 3);
+    let replica_wal_last = pair.replica_state.wal().expect("wal").last_seq();
+    let replica_applied = pair.replica_state.applied_seq();
+    // Fail the next leader statement mid-apply and fail its
+    // rollback truncate too: OutcomeUnknown, poisoned, record
+    // retained in the leader WAL above applied_seq.
+    set_column_write_fault(4);
+    set_partition_truncate_fault();
+    let err = pair
+        .leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 12:00:00', 'MSFT', 2.0), \
+             ('2026-12-12 12:00:00', 'NVDA', 3.0)",
+        )
+        .expect_err("poisoning statement must fail");
+    assert!(
+        matches!(err, Error::OutcomeUnknown(_)),
+        "expected OutcomeUnknown, got {err:?}"
+    );
+    assert!(
+        pair.leader_state.apply_poison().is_some(),
+        "leader must be apply-poisoned"
+    );
+    let leader_wal_last = pair.leader_state.wal().expect("wal").last_seq();
+    assert!(
+        pair.leader_state.applied_seq() < leader_wal_last,
+        "failed record seq {} must sit above applied_seq {}",
+        leader_wal_last,
+        pair.leader_state.applied_seq()
+    );
+    // Give the streamer ample opportunity (it wakes on WAL append):
+    // the replica must never advance, in WAL or applied rows.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        pair.replica_state.wal().expect("wal").last_seq(),
+        replica_wal_last,
+        "unapplied record must never ship to the replica"
+    );
+    assert_eq!(pair.replica_state.applied_seq(), replica_applied);
+    assert_eq!(count(&pair.replica, "trades"), 3);
     drop(pair);
 }

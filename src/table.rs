@@ -10,11 +10,12 @@
 //! column writes and corrupt row alignment. Appends are not transactional — an
 //! I/O error mid-batch can leave a partial batch on disk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cluster::{seal_partition_dir, SealOutcome};
 use crate::error::{Error, Result};
@@ -29,6 +30,9 @@ use crate::types::{
 #[derive(Debug)]
 struct PartitionWriter {
     columns: Vec<BufWriter<File>>,
+    /// On-disk path per column (schema order), for the sync-recording
+    /// test hook.
+    paths: Vec<PathBuf>,
     /// Designated timestamp column name (first `TIMESTAMP` in schema).
     ts_col: Option<String>,
     /// Persisted `sorted` flag for `ts_col`, maintained on append.
@@ -55,23 +59,80 @@ impl PartitionWriter {
 
     /// Flush buffers and fsync every column file.
     fn sync_all(&mut self) -> Result<()> {
-        for writer in &mut self.columns {
+        for (writer, path) in self.columns.iter_mut().zip(self.paths.iter()) {
             writer.flush()?;
             writer.get_mut().sync_all()?;
+            record_synced_file(path);
         }
         Ok(())
     }
 }
 
-/// Per-table bound on simultaneously open partition-writer column
-/// files. Writers used to be cached forever (one `BufWriter<File>` per
-/// column per date ever appended), so a long-lived node ingesting one
-/// row per day exhausted the process file-descriptor limit after
-/// ~1000/schema-widths days (`EMFILE`). The least-recently-used writers
-/// are now flushed and evicted once this bound would be exceeded;
-/// eviction is transparent because `open_writer` re-derives the
-/// sorted/last-ts state from disk on reopen.
-pub(crate) const MAX_OPEN_WRITER_FILES_PER_TABLE: usize = 256;
+/// Process-wide budget on simultaneously open partition-writer column
+/// files, shared across all tables. Writers used to be cached forever
+/// (one `BufWriter<File>` per column per date ever appended), so a
+/// long-lived node ingesting one row per day exhausted the descriptor
+/// limit after ~limit/schema-widths days (`EMFILE`). The
+/// least-recently-used writers are now flushed and evicted once this
+/// budget would be exceeded (see `Table::evict_writers_locked`).
+///
+/// The budget is derived from the process soft `RLIMIT_NOFILE` *after*
+/// startup raising (`crate::raise_open_files_limit`, called by the
+/// server/gateway binaries before any table opens): one eighth of the
+/// soft limit, clamped to [256, 16384], and never above
+/// `soft - 256` so sockets/WAL/other files always keep headroom.
+/// On this host (soft raised to 524288) the budget is the 16384
+/// ceiling — enough to keep a year of daily 4-column partitions
+/// (1460 files) fully cached with no eviction, while still bounding
+/// descriptor use on hosts with small limits.
+pub(crate) const WRITER_FILE_BUDGET_FLOOR: usize = 256;
+pub(crate) const WRITER_FILE_BUDGET_CEILING: usize = 16_384;
+
+/// Column files currently held open by cached writers, process-wide.
+static OPEN_WRITER_FILES: AtomicUsize = AtomicUsize::new(0);
+static WRITER_FILE_BUDGET: OnceLock<usize> = OnceLock::new();
+/// Test-only budget override (0 = auto). Process-global like the
+/// counter it steers; tests that set it hold it only briefly.
+#[cfg(any(test, feature = "fault-inject"))]
+static WRITER_BUDGET_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// The shared writer-file budget (see the constants above).
+pub(crate) fn writer_file_budget() -> usize {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        let override_n = WRITER_BUDGET_OVERRIDE.load(Ordering::SeqCst);
+        if override_n > 0 {
+            return override_n;
+        }
+    }
+    *WRITER_FILE_BUDGET.get_or_init(|| {
+        let soft = crate::soft_open_files_limit();
+        let mut budget = (soft / 8).clamp(
+            WRITER_FILE_BUDGET_FLOOR as u64,
+            WRITER_FILE_BUDGET_CEILING as u64,
+        ) as usize;
+        if soft != u64::MAX {
+            // Always leave the reserve for sockets/WAL/mmaps etc.
+            let cap = soft.saturating_sub(256).max(64).min(budget as u64);
+            budget = cap as usize;
+        }
+        budget
+    })
+}
+
+/// Total writer column files currently open across all tables.
+pub(crate) fn open_writer_files_total() -> usize {
+    OPEN_WRITER_FILES.load(Ordering::SeqCst)
+}
+
+/// Override the writer-file budget for a test (0 restores auto). The
+/// override is process-global; eviction is transparent to other
+/// tests' tables, so brief overrides are safe under parallel runs.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn set_writer_file_budget_override(files: usize) {
+    WRITER_BUDGET_OVERRIDE.store(files, Ordering::SeqCst);
+}
 
 // Test-only column-write fault injection (see
 // `set_column_write_fault`): counts down successful column writes
@@ -112,6 +173,97 @@ fn column_write_fault_check() -> Result<()> {
     })
 }
 
+// Test-only one-shot fault for `Table::truncate_partition_to`:
+// the next truncation on this thread fails, so the leader rollback
+// path's failure branch (poison + OutcomeUnknown) is deterministically
+// reachable. Auto-disarms after firing; thread-local like the
+// column-write hook above.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static TRUNCATE_FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm the one-shot partition-truncate fault on the calling thread:
+/// the next `truncate_partition_to` fails with an injected I/O error.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_partition_truncate_fault() {
+    TRUNCATE_FAIL_NEXT.with(|c| c.set(true));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn truncate_fault_check() -> Result<()> {
+    let armed = TRUNCATE_FAIL_NEXT.with(|c| c.replace(false));
+    if armed {
+        return Err(Error::Io(std::io::Error::other(
+            "injected partition truncate failure",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn truncate_fault_check() -> Result<()> {
+    Ok(())
+}
+
+// Test-only sync recording: when armed on this thread, every column
+// file fsynced through `sync_all` / dirty-evicted sync is appended to
+// a per-thread log, so tests can prove `Table::flush` reaches evicted
+// partitions. Zero-shaped in production (the recorder is compiled
+// out entirely).
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static SYNC_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SYNCED_FILES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Arm/disarm sync recording on the calling thread.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_sync_recording(on: bool) {
+    SYNC_RECORDING.with(|c| c.set(on));
+}
+
+/// Drain the calling thread's synced-file log (in sync order).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn take_synced_files() -> Vec<PathBuf> {
+    SYNCED_FILES.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+fn record_synced_file(path: &Path) {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if SYNC_RECORDING.with(|c| c.get()) {
+            SYNCED_FILES.with(|v| v.borrow_mut().push(path.to_path_buf()));
+        }
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = path;
+}
+
+// Test-only counters proving reopen cost: full-ts-column scans vs
+// O(1) tail reads in `init_sorted_state`.
+#[cfg(test)]
+thread_local! {
+    static TS_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TS_TAIL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_ts_scan_counters() {
+    TS_FULL_SCANS.with(|c| c.set(0));
+    TS_TAIL_READS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn ts_full_scans() -> u64 {
+    TS_FULL_SCANS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn ts_tail_reads() -> u64 {
+    TS_TAIL_READS.with(|c| c.get())
+}
+
 /// Serialize one already-materialized column as little-endian fixed-width bytes.
 fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
@@ -148,6 +300,8 @@ fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
 /// writer opens a partition written by older code without `.attrs`).
 /// Returns `None` for missing/empty/misaligned files.
 fn read_ts_file(path: &std::path::Path) -> Option<Vec<i64>> {
+    #[cfg(test)]
+    TS_FULL_SCANS.with(|c| c.set(c.get() + 1));
     let bytes = fs::read(path).ok()?;
     if bytes.is_empty() || !bytes.len().is_multiple_of(8) {
         return None;
@@ -161,6 +315,8 @@ fn read_ts_file(path: &std::path::Path) -> Option<Vec<i64>> {
 
 /// Last value of a timestamp column file (O(1) seek), if any.
 fn read_ts_tail(path: &std::path::Path) -> Option<Vec<i64>> {
+    #[cfg(test)]
+    TS_TAIL_READS.with(|c| c.set(c.get() + 1));
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -174,15 +330,20 @@ fn read_ts_tail(path: &std::path::Path) -> Option<Vec<i64>> {
 }
 
 /// Open partition writers plus LRU bookkeeping. `open_files` counts
-/// column files across all cached writers and is kept within
-/// [`MAX_OPEN_WRITER_FILES_PER_TABLE`] by eviction on insert (see
-/// `Table::evict_writers_locked`).
+/// this table's cached column files (mirrored process-wide in
+/// [`OPEN_WRITER_FILES`]); eviction on insert keeps the process-wide
+/// total within [`writer_file_budget`] (see
+/// `Table::evict_writers_locked`). `dirty_evicted` holds partitions
+/// whose writers were evicted after flushed-but-unsynced appends:
+/// `Table::flush` fsyncs them even though no handle is cached
+/// (eviction itself deliberately does not fsync — see there).
 #[derive(Debug, Default)]
 struct WritersState {
     map: HashMap<Date, PartitionWriter>,
     last_used: HashMap<Date, u64>,
     clock: u64,
     open_files: usize,
+    dirty_evicted: HashSet<Date>,
 }
 
 impl WritersState {
@@ -212,7 +373,15 @@ impl WritersState {
     }
 
     fn insert(&mut self, date: Date, writer: PartitionWriter) {
+        if let Some(old) = self.map.remove(&date) {
+            self.open_files = self.open_files.saturating_sub(old.columns.len());
+            OPEN_WRITER_FILES.fetch_sub(old.columns.len(), Ordering::SeqCst);
+        }
         self.open_files += writer.columns.len();
+        OPEN_WRITER_FILES.fetch_add(writer.columns.len(), Ordering::SeqCst);
+        // A cached writer is covered by `Table::flush`'s sync of
+        // cached writers, so the date leaves the dirty-evicted set.
+        self.dirty_evicted.remove(&date);
         self.map.insert(date, writer);
         self.touch(date);
     }
@@ -220,8 +389,21 @@ impl WritersState {
     fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
         let writer = self.map.remove(&date)?;
         self.open_files = self.open_files.saturating_sub(writer.columns.len());
+        OPEN_WRITER_FILES.fetch_sub(writer.columns.len(), Ordering::SeqCst);
         self.last_used.remove(&date);
         Some(writer)
+    }
+
+    /// Mark `date` as flushed-but-unsynced after eviction (or after a
+    /// best-effort sync elsewhere failed): `Table::flush` owes it an
+    /// fsync of its column files.
+    fn mark_dirty(&mut self, date: Date) {
+        self.dirty_evicted.insert(date);
+    }
+
+    /// Remove and return whether `date` was dirty-evicted.
+    fn take_dirty(&mut self, date: Date) -> bool {
+        self.dirty_evicted.remove(&date)
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut PartitionWriter> {
@@ -234,6 +416,20 @@ impl WritersState {
             .iter()
             .min_by_key(|(_, used)| **used)
             .map(|(date, _)| *date)
+    }
+}
+
+impl Drop for WritersState {
+    fn drop(&mut self) {
+        // Cached writers held by a dropped table close their files
+        // without an explicit remove; keep the process-wide counter
+        // honest. Saturating: the counter must never wrap.
+        if self.open_files > 0 {
+            let n = self.open_files;
+            let _ = OPEN_WRITER_FILES.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(n))
+            });
+        }
     }
 }
 
@@ -482,26 +678,22 @@ impl Table {
         let ts_path = storage.join(&ts_name);
         // `.attrs` lives at the partition root (generation-independent).
         let flags = crate::attributes::read_attrs(root);
-        // With `.attrs` present we only need the tail value (O(1));
-        // without it we scan the existing column once.
-        let existing = if flags.as_ref().is_some_and(|f| f.contains_key(&ts_name)) {
+        let recorded = flags.as_ref().and_then(|f| f.get(&ts_name).copied());
+        // With the ts flag recorded (eviction and close both persist
+        // it) we only need the tail value (O(1)); without it — older
+        // partitions, or `.attrs` holding only a cluster line — we
+        // scan the existing column once and trust nothing.
+        let existing = if recorded.is_some() {
             read_ts_tail(&ts_path)
         } else {
             read_ts_file(&ts_path)
         };
-        let sorted = match (&flags, &existing) {
-            (Some(f), _) => f.get(&ts_name).copied().unwrap_or(true),
-            (None, Some(values)) => {
-                let mut s = true;
-                for w in values.windows(2) {
-                    if w[0] > w[1] {
-                        s = false;
-                        break;
-                    }
-                }
-                s
-            }
-            (None, None) => true,
+        let sorted = match recorded {
+            Some(s) => s,
+            None => match &existing {
+                Some(values) => !values.windows(2).any(|w| w[0] > w[1]),
+                None => true,
+            },
         };
         let last_ts = existing.and_then(|v| v.last().copied());
         (ts_col, sorted, last_ts)
@@ -539,41 +731,92 @@ impl Table {
         let _ = recover_partition_dir(path, &self.schema)?;
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
+        let mut paths = Vec::with_capacity(self.schema.len());
         for definition in &self.schema {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(storage.join(&definition.name))?;
+            let path = storage.join(&definition.name);
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            paths.push(path);
             columns.push(BufWriter::with_capacity(64 * 1024, file));
         }
         Ok(PartitionWriter {
             columns,
+            paths,
             ts_col,
             ts_sorted,
             last_ts,
         })
     }
 
-    /// Flush and evict least-recently-used writers until
-    /// `incoming_files` more column files fit under
-    /// [`MAX_OPEN_WRITER_FILES_PER_TABLE`]. A single partition whose
-    /// schema alone exceeds the bound is still allowed (eviction stops
-    /// when nothing is left to evict). Eviction flushes the victim's
-    /// buffers first; on flush error nothing is evicted and the error
-    /// propagates, so buffered rows are never silently dropped. Must
-    /// be called with the writers lock held.
+    /// Persist the ts `sorted` flag into the partition's `.attrs`
+    /// (merged with any existing flags/cluster line; skipped when
+    /// already correct). Eviction calls this so reopening an evicted
+    /// partition is O(1) (tail read) instead of a whole-column scan.
+    /// Best-effort like the other `.attrs` writes: a failure only
+    /// costs a scan on reopen, never correctness.
+    fn persist_ts_attr(path: &Path, ts_name: &str, sorted: bool) {
+        let mut flags = crate::attributes::read_attrs(path).unwrap_or_default();
+        if flags.get(ts_name) == Some(&sorted) {
+            return;
+        }
+        flags.insert(ts_name.to_string(), sorted);
+        let _ = crate::attributes::write_attrs_atomic(path, &flags);
+    }
+
+    /// Fsync every column file of `date` by path (used for
+    /// dirty-evicted partitions whose writers are no longer cached,
+    /// and after truncation of such a partition). Missing storage
+    /// directories are a no-op.
+    fn sync_partition_files(&self, date: Date) -> Result<()> {
+        let path = self.partition_path(date);
+        let storage = resolve_storage_dir(&path);
+        if !storage.is_dir() {
+            return Ok(());
+        }
+        for definition in &self.schema {
+            let file_path = storage.join(&definition.name);
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file_path)?;
+            file.sync_all()?;
+            record_synced_file(&file_path);
+        }
+        Ok(())
+    }
+
+    /// Flush and evict least-recently-used writers of *this* table
+    /// until `incoming_files` more column files fit under the shared
+    /// process-wide [`writer_file_budget`]. Other tables' writers are
+    /// not touched here (lock discipline); they evict their own LRU
+    /// writers on their next insert, so the shared total converges to
+    /// the budget. A single partition whose schema alone exceeds the
+    /// budget is still allowed (eviction stops when nothing is left
+    /// to evict). Eviction flushes the victim's buffers first and
+    /// persists its `.attrs`; on flush error nothing is evicted and
+    /// the error propagates, so buffered rows are never silently
+    /// dropped. The victim is marked dirty-evicted rather than
+    /// fsynced here: fsync-at-eviction would put a sync on the ingest
+    /// hot path exactly when writers are cycling, while the deferred
+    /// fsync still happens at the next [`Table::flush`] (or close /
+    /// seal / truncate of that partition). Must be called with the
+    /// writers lock held.
     fn evict_writers_locked(
         &self,
         writers: &mut WritersState,
         incoming_files: usize,
     ) -> Result<()> {
-        while writers.open_files + incoming_files > MAX_OPEN_WRITER_FILES_PER_TABLE {
+        while open_writer_files_total() + incoming_files > writer_file_budget() {
             let Some(lru) = writers.lru_date() else {
                 break;
             };
-            if let Some(writer) = writers.map.get_mut(&lru) {
-                writer.flush_buffers()?;
+            let Some(writer) = writers.map.get_mut(&lru) else {
+                break;
+            };
+            writer.flush_buffers()?;
+            if let (Some(ts_name), sorted) = (writer.ts_col.clone(), writer.ts_sorted) {
+                Self::persist_ts_attr(&self.partition_path(lru), &ts_name, sorted);
             }
+            writers.mark_dirty(lru);
             if let Some(writer) = writers.remove(lru) {
                 drop(writer);
             }
@@ -620,6 +863,8 @@ impl Table {
     /// no-op. The next append reopens the writer and re-derives
     /// sorted/last-ts state from the truncated files.
     pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
+        truncate_fault_check()?;
+        let was_dirty;
         {
             let mut writers = crate::lock(&self.writers);
             if let Some(writer) = writers.map.get_mut(&date) {
@@ -628,6 +873,10 @@ impl Table {
             if let Some(writer) = writers.remove(date) {
                 drop(writer);
             }
+            // The truncation below (set_len + sync, or the dirty sync
+            // for unshortened files) makes the partition durable, so
+            // it leaves the dirty-evicted set either way.
+            was_dirty = writers.take_dirty(date);
         }
         let path = self.partition_path(date);
         if !path.is_dir() {
@@ -644,6 +893,13 @@ impl Table {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
                 file.set_len(desired)?;
                 file.sync_all()?;
+                record_synced_file(&file_path);
+            } else if was_dirty {
+                // Unshortened but flushed-but-unsynced (evicted):
+                // sync so a later flush does not miss it.
+                let file = OpenOptions::new().append(true).open(&file_path)?;
+                file.sync_all()?;
+                record_synced_file(&file_path);
             }
         }
         Ok(())
@@ -766,7 +1022,9 @@ impl Table {
             {
                 let mut writers = crate::lock(&self.writers);
                 if let Some(mut writer) = writers.remove(date) {
-                    let _ = writer.sync_all();
+                    if writer.sync_all().is_err() {
+                        writers.mark_dirty(date);
+                    }
                 }
             }
             let _ = seal_partition_dir(&root, &self.schema, &col);
@@ -791,11 +1049,16 @@ impl Table {
         };
         // Flush + drop this date's writer so no handle points at the
         // superseded generation while files are rewritten.
+        let was_dirty: bool;
         {
             let mut writers = crate::lock(&self.writers);
+            was_dirty = writers.take_dirty(date);
             if let Some(mut writer) = writers.remove(date) {
                 writer.sync_all()?;
             }
+        }
+        if was_dirty {
+            self.sync_partition_files(date)?;
         }
         fs::create_dir_all(&root)?;
         let schema_file = root.join(".schema");
@@ -842,13 +1105,27 @@ impl Table {
         crate::lock(&self.symbols).flush()
     }
 
-    /// Flush buffered appends to disk and fsync every open column file (and the
-    /// symbol dictionary).
+    /// Flush buffered appends to disk and fsync every open column
+    /// file, every dirty-evicted partition's column files (appended
+    /// while their writers were cached, flushed to the OS at eviction
+    /// but never fsynced — snapshot creation, WAL compaction, or a
+    /// standalone `flush()` after compaction must not lose them on
+    /// power failure), and the symbol dictionary.
     pub fn flush(&self) -> Result<()> {
         {
             let mut writers = crate::lock(&self.writers);
             for writer in writers.values_mut() {
                 writer.sync_all()?;
+            }
+            let mut dirty: Vec<Date> = writers.dirty_evicted.drain().collect();
+            dirty.sort();
+            for (i, date) in dirty.iter().enumerate() {
+                if let Err(e) = self.sync_partition_files(*date) {
+                    // Keep the failed and not-yet-attempted partitions
+                    // dirty so a retrying flush still reaches them.
+                    writers.dirty_evicted.extend(dirty[i..].iter().copied());
+                    return Err(e);
+                }
             }
         }
         crate::lock(&self.symbols).flush()?;
@@ -865,6 +1142,11 @@ impl Table {
             if let Some(mut writer) = writers.remove(date) {
                 let _ = writer.flush_buffers();
             }
+            // Recovery truncates column files without syncing; the
+            // next `flush()` owes this partition an fsync.
+            if self.partition_path(date).is_dir() {
+                writers.mark_dirty(date);
+            }
         }
         let path = self.partition_path(date);
         recover_partition_dir(&path, &self.schema)
@@ -876,8 +1158,10 @@ impl Table {
     /// [`crate::Error::PartitionClosed`], including after reopen.
     pub fn close_partition(&self, date: Date) -> Result<()> {
         let mut writer_state: Option<(String, bool)> = None;
+        let was_dirty: bool;
         {
             let mut writers = crate::lock(&self.writers);
+            was_dirty = writers.take_dirty(date);
             if let Some(writer) = writers.remove(date) {
                 if let (Some(ts_name), sorted) = (writer.ts_col.clone(), writer.ts_sorted) {
                     writer_state = Some((ts_name, sorted));
@@ -887,6 +1171,12 @@ impl Table {
                 writer.sync_all()?;
                 drop(writer);
             }
+        }
+        if was_dirty {
+            // Evicted-and-unsynced appends must be durable before the
+            // partition is sealed/closed (the cached-writer case
+            // above already synced via `sync_all`).
+            self.sync_partition_files(date)?;
         }
         let path = self.partition_path(date);
         fs::create_dir_all(&path)?;
@@ -980,6 +1270,11 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// Serializes tests that set the process-global writer-budget
+    /// override, so parallel test threads cannot flip each other's
+    /// budget mid-test.
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn test_table() -> (Table, PathBuf) {
         let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
         let root =
@@ -1047,8 +1342,13 @@ mod tests {
 
     #[test]
     fn open_writers_stay_bounded_across_many_partitions() {
+        // Force the historical 256-file budget; the production
+        // budget is fd-derived (see `writer_file_budget`), but the
+        // bound itself must hold at any budget.
+        let _budget_guard = crate::lock(&BUDGET_TEST_LOCK);
+        set_writer_file_budget_override(256);
         let (mut table, root) = test_table();
-        let max_partitions = MAX_OPEN_WRITER_FILES_PER_TABLE / table.schema.len();
+        let max_partitions = 256 / table.schema.len();
         let base_ts = 1_767_225_600_000_000_000i64; // 2026-01-01-ish
         let n_partitions = max_partitions + 40;
         for i in 0..n_partitions {
@@ -1070,6 +1370,104 @@ mod tests {
             let date = date_at(i as i64);
             assert_eq!(table.row_count(date).expect("row count"), 1, "date {date}");
         }
+        set_writer_file_budget_override(0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Durability: a partition evicted after appends is flushed to
+    /// the OS but not fsynced at eviction; the next `Table::flush`
+    /// must fsync its column files anyway (sync-recording hook), and
+    /// must not redo the work once synced.
+    #[test]
+    fn evicted_dirty_partitions_are_synced_on_flush() {
+        let _budget_guard = crate::lock(&BUDGET_TEST_LOCK);
+        set_writer_file_budget_override(8); // two 4-column partitions
+        let (mut table, root) = test_table();
+        let base_ts = 1_767_225_600_000_000_000i64;
+        let dates: Vec<Date> = (0..3).map(date_at).collect();
+        for (i, date) in dates.iter().enumerate() {
+            let ts = base_ts + (i as i64) * 86_400_000_000_000;
+            table
+                .append_columns(*date, batch(ts, i as f64))
+                .expect("append");
+        }
+        // Third insert evicted the first partition (LRU).
+        assert!(
+            !crate::lock(&table.writers).contains(dates[0]),
+            "first partition should be evicted"
+        );
+        let evicted_ts = table.partition_path(dates[0]).join("ts");
+        set_sync_recording(true);
+        let _ = take_synced_files();
+        table.flush().expect("flush");
+        let synced = take_synced_files();
+        set_sync_recording(false);
+        for col in ["ts", "sym", "px", "qty"] {
+            let p = table.partition_path(dates[0]).join(col);
+            assert!(
+                synced.contains(&p),
+                "flush must sync evicted partition file {p:?}; synced={synced:?}"
+            );
+        }
+        assert!(synced.contains(&evicted_ts));
+        // Dirty set drained: a second flush syncs only cached writers.
+        set_sync_recording(true);
+        let _ = take_synced_files();
+        table.flush().expect("flush again");
+        let synced2 = take_synced_files();
+        set_sync_recording(false);
+        assert!(
+            !synced2.contains(&evicted_ts),
+            "second flush must not re-sync the already-synced evicted partition"
+        );
+        set_writer_file_budget_override(0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Reopen cost: eviction persists the ts `.attrs` flag, so
+    /// reopening an evicted partition reads only the ts tail (O(1))
+    /// instead of scanning the whole ts column.
+    #[test]
+    fn eviction_persists_attrs_so_reopen_skips_full_ts_scan() {
+        let _budget_guard = crate::lock(&BUDGET_TEST_LOCK);
+        set_writer_file_budget_override(8);
+        let (mut table, root) = test_table();
+        let base_ts = 1_767_225_600_000_000_000i64;
+        // Several ascending rows in the first partition (sorted stays
+        // true, so append never writes `.attrs` itself).
+        for i in 0..5i64 {
+            table
+                .append_columns(date_at(0), batch(base_ts + i, i as f64))
+                .expect("append ts rows");
+        }
+        table
+            .append_columns(date_at(1), batch(base_ts + 86_400_000_000_000, 9.0))
+            .expect("append d1");
+        table
+            .append_columns(date_at(2), batch(base_ts + 2 * 86_400_000_000_000, 9.0))
+            .expect("append d2 evicts d0");
+        let flags = crate::attributes::read_attrs(&table.partition_path(date_at(0)))
+            .expect("eviction must leave .attrs");
+        assert_eq!(
+            flags.get("ts"),
+            Some(&true),
+            "eviction must persist the ts sorted flag"
+        );
+        reset_ts_scan_counters();
+        table
+            .append_columns(date_at(0), batch(base_ts + 5, 5.0))
+            .expect("reopen append");
+        assert_eq!(
+            ts_full_scans(),
+            0,
+            "reopen after eviction must not scan the whole ts column"
+        );
+        assert!(
+            ts_tail_reads() >= 1,
+            "reopen should take the O(1) tail-read path"
+        );
+        assert_eq!(table.row_count(date_at(0)).expect("rc"), 6);
+        set_writer_file_budget_override(0);
         let _ = fs::remove_dir_all(&root);
     }
 

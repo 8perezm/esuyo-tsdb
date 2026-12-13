@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
-    set_column_write_fault, ColumnData, Date, Engine, EngineOptions, Error, LogRecord, QueryResult,
-    RecordKind, ReplConfig, ReplState, ResultColumn, Value,
+    set_column_write_fault, set_partition_truncate_fault, ColumnData, Date, Engine, EngineOptions,
+    Error, LogRecord, QueryResult, RecordKind, ReplConfig, ReplState, ResultColumn, Value,
 };
 
 fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
@@ -660,5 +660,130 @@ fn preflight_unopenable_partition_neither_logs_nor_partially_applies() {
         assert_eq!(count(&engine, "plain"), 2);
     }
     let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-preflight");
+    assert_eq!(count(&engine2, "plain"), 2);
+}
+
+/// Rollback itself fails (mid-apply ENOSPC, then the partition
+/// truncate that would undo it also fails — both injected
+/// deterministically): the outcome is unknown by contract. The
+/// statement returns `OutcomeUnknown`, the node is apply-poisoned
+/// (further leader writes refused, not attempted), and the WAL
+/// record is retained unapplied (`applied_seq < wal_last`) rather
+/// than silently dropped or shipped. After a restart replay may
+/// apply the retained record — exactly the outcome-unknown
+/// semantics the client must reconcile against.
+#[test]
+fn failed_rollback_poisons_node_and_retains_record_unapplied() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let failed_seq;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-rbpoison");
+        engine.execute(PLAIN_DDL).expect("create");
+        engine.execute(PLAIN_ROW).expect("insert setup row");
+        let wal_last = state.wal().expect("wal").last_seq();
+        failed_seq = wal_last + 1;
+        // Mid-apply failure like the rollback test above (3 writes
+        // for the first partition entry + 1 into the second), and
+        // the first rollback truncate fails too.
+        set_column_write_fault(4);
+        set_partition_truncate_fault();
+        let err = engine
+            .execute(
+                "INSERT INTO plain VALUES \
+                 ('2026-12-11 12:00:00', 'MSFT', 2.0), \
+                 ('2026-12-12 12:00:00', 'NVDA', 3.0)",
+            )
+            .expect_err("failed apply + failed rollback must surface");
+        assert!(
+            matches!(err, Error::OutcomeUnknown(ref m) if m.contains("partition rollback failed")),
+            "expected OutcomeUnknown reporting the rollback failure, got {err:?}"
+        );
+        // Poisoned: reason recorded, record retained in the WAL
+        // above applied_seq (never truncated, never applied).
+        let reason = state
+            .apply_poison()
+            .expect("node must be apply-poisoned after failed rollback");
+        assert!(
+            reason.contains("partition rollback failed"),
+            "poison reason should name the rollback failure: {reason}"
+        );
+        assert_eq!(state.wal().expect("wal").last_seq(), failed_seq);
+        assert_eq!(state.applied_seq(), wal_last);
+        // Further leader writes are refused *unattempted*: the WAL
+        // does not advance and the error says restart is required.
+        let err2 = engine
+            .execute("INSERT INTO plain VALUES ('2026-12-11 13:00:00', 'MSFT', 9.0)")
+            .expect_err("poisoned node must refuse writes");
+        // The exec-layer write gate refuses first with
+        // ReadOnlyReplica naming the poison (the log-layer check
+        // would give OutcomeUnknown); either is a refusal, and the
+        // WAL assertions below prove nothing was attempted/logged.
+        assert!(
+            matches!(&err2, Error::OutcomeUnknown(m) | Error::ReadOnlyReplica(m) if m.contains("poisoned")),
+            "expected poisoned refusal, got {err2:?}"
+        );
+        assert_eq!(state.wal().expect("wal").last_seq(), failed_seq);
+        assert_eq!(state.applied_seq(), wal_last);
+    }
+    // Both fault hooks auto-disarmed after firing, so restart
+    // replay now applies the retained record whole (outcome was
+    // genuinely unknown; the client reconciles by re-reading).
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-rbpoison");
+    assert_eq!(state2.applied_seq(), failed_seq);
+    assert_eq!(count(&engine2, "plain"), 3, "retained record replays whole");
+}
+
+/// Preflight no longer recounts rows (it reuses the entry's
+/// `start_row`, which exec computes under the repl write lock; see
+/// `preflight_appends`); the positional backstop is `apply_append`'s
+/// own `LogGap` check. A direct `log_and_apply` Append whose
+/// `start_row` is ahead of the true count must therefore still fail
+/// atomically via the rollback path: `LogGap` surfaced, nothing
+/// applied, the WAL record truncated away, the node NOT poisoned,
+/// and later writes proceed.
+#[test]
+fn append_with_start_row_ahead_fails_atomically_without_poison() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let wal_last;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-gap");
+        engine.execute(PLAIN_DDL).expect("create");
+        engine.execute(PLAIN_ROW).expect("insert setup row");
+        wal_last = state.wal().expect("wal").last_seq();
+        let err = engine
+            .log_and_apply(RecordKind::Append {
+                table: "plain".to_string(),
+                date: Date::new(2026, 12, 11).expect("date"),
+                start_row: 5,
+                columns: vec![
+                    ColumnData::Timestamp(vec![1_765_440_000_000_000_000]),
+                    ColumnData::SymbolStr(vec![Some("MSFT".to_string())]),
+                    ColumnData::Float(vec![2.0]),
+                ],
+            })
+            .expect_err("append ahead of the true row count must fail");
+        assert!(
+            matches!(&err, Error::LogGap(m) if m.contains("ahead of current rows=1")),
+            "expected positional LogGap from apply, got {err:?}"
+        );
+        // Atomic failure: nothing applied, record truncated from the
+        // WAL (not retained), node not poisoned.
+        assert_eq!(count(&engine, "plain"), 1);
+        assert_eq!(state.wal().expect("wal").last_seq(), wal_last);
+        assert_eq!(state.applied_seq(), wal_last);
+        assert!(
+            state.apply_poison().is_none(),
+            "positional failure must not poison the node"
+        );
+        // Retryable: a well-formed statement still applies.
+        engine
+            .execute("INSERT INTO plain VALUES ('2026-12-11 11:00:00', 'MSFT', 1.0)")
+            .expect("insert after gap failure");
+        assert_eq!(count(&engine, "plain"), 2);
+    }
+    // Restart: the bogus record is gone for good; both real rows stay.
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-gap");
     assert_eq!(count(&engine2, "plain"), 2);
 }

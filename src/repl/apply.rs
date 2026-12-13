@@ -325,12 +325,16 @@ impl crate::Engine {
     /// after a restart — unless it returns
     /// [`Error::OutcomeUnknown`]. Three layers enforce this:
     ///
-    /// 1. *Preflight* (all-`Append` statements): schema/position
-    ///    validation identical to apply, plus opening every touched
-    ///    partition's writers, run *before* the WAL append. Deterministic
+    /// 1. *Preflight* (all-`Append` statements): schema validation
+    ///    identical to apply, plus opening every touched partition's
+    ///    writers, run *before* the WAL append. Deterministic
     ///    failures (`EMFILE` opening a new partition, closed
-    ///    partition, schema mismatch, log gap) therefore surface
-    ///    before anything is logged or shipped.
+    ///    partition, schema mismatch) therefore surface before
+    ///    anything is logged or shipped; positional validity is
+    ///    rechecked by apply itself before it writes (layer 3). The
+    ///    preflight reuses each entry's `start_row` as the
+    ///    pre-statement count instead of recounting (see
+    ///    `preflight_appends`).
     /// 2. *Append failure*: if `wal.append` fails without indexing a
     ///    record, nothing happened. If the record was indexed but not
     ///    synced (fsync failure), it is truncated from the WAL tail;
@@ -440,6 +444,23 @@ impl crate::Engine {
     /// *earlier in the same statement* are skipped (no handle exists
     /// yet; such mixed statements are not all-`Append`, so apply
     /// failures there take the poison path instead of rollback).
+    ///
+    /// The pre-statement count is the entry's `start_row`, not a fresh
+    /// recount: the caller holds the repl write lock (see
+    /// `log_and_apply_locked`) and exec computed `start_row` from the
+    /// live row count under that same lock, with no apply in between,
+    /// so `start_row` *is* the count. Recounting via
+    /// `row_count_for_date` (re-reads `.schema`/`CURRENT`, stats every
+    /// column file) doubled the per-statement metadata syscalls on the
+    /// ingest hot path for zero extra safety: `apply_append`
+    /// revalidates the position against the true count before writing
+    /// anything (`LogGap`), and rollback truncates to `start_row`, so
+    /// a hypothetical caller violating the invariant still fails
+    /// atomically (apply error + WAL/partition rollback) instead of
+    /// shipping. Closed partitions are likewise rechecked by
+    /// `ensure_partition_writer` (and by `Table::append` at apply), so
+    /// the only explicit preflight closed check kept is the `n == 0`
+    /// case, where no writer is opened.
     fn preflight_appends(&self, kind: &RecordKind) -> Result<Vec<(String, Date, u64)>> {
         use std::collections::HashSet;
         let entries: Vec<&RecordKind> = match kind {
@@ -468,9 +489,6 @@ impl crate::Engine {
                             "Append to unknown table {table:?} at {date} start_row={start_row}"
                         ))
                     })?;
-                    if handle.is_closed(*date) {
-                        return Err(Error::PartitionClosed(*date));
-                    }
                     if columns.len() != handle.schema().len() {
                         return Err(Error::CorruptLog(format!(
                             "Append to {table:?} has {} columns, schema has {}",
@@ -494,18 +512,23 @@ impl crate::Engine {
                         }
                     }
                     let n = row_count_of(columns) as u64;
-                    let current = handle.row_count_for_date(*date)? as u64;
-                    if *start_row > current {
-                        return Err(Error::LogGap(format!(
-                            "Append to {table:?} partition {date} start_row={start_row} \
-                             ahead of current rows={current}"
-                        )));
-                    }
+                    // Pre-statement count (see fn doc): `start_row` was
+                    // computed by exec under the repl write lock this
+                    // caller still holds; apply revalidates positionally.
+                    let current = *start_row;
                     let key = (handle.name().to_string(), *date);
                     if seen.insert(key.clone()) {
                         pre_rows.push((key.0.clone(), key.1, current));
                     }
-                    if start_row + n > current {
+                    if n == 0 {
+                        // No writer is opened for an empty append, so
+                        // keep the closed-partition refusal explicit.
+                        if handle.is_closed(*date) {
+                            return Err(Error::PartitionClosed(*date));
+                        }
+                    } else {
+                        // Opens the writer (surfacing EMFILE/ENOSPC and
+                        // closed partitions before the WAL append).
                         handle.ensure_partition_writer(*date)?;
                     }
                 }
