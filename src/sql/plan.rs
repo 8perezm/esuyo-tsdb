@@ -2887,22 +2887,32 @@ fn parse_frame_bound_ast(bound: &sast::WindowFrameBound) -> Result<FrameBound> {
         sast::WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
         sast::WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
         sast::WindowFrameBound::Preceding(Some(e)) => {
-            FrameBound::Preceding(const_u64_literal(e).ok_or_else(|| {
-                Error::Unsupported(
-                    "window frame PRECEDING bound must be a non-negative integer constant"
-                        .to_string(),
-                )
-            })?)
+            // Clamp to 2^62: any offset beyond every possible row
+            // count is equivalent downstream, and the clamp keeps
+            // the `pos +/- k as i64` frame arithmetic overflow-free
+            // for literal offsets above i64::MAX.
+            FrameBound::Preceding(
+                const_u64_literal(e)
+                    .ok_or_else(|| {
+                        Error::Unsupported(
+                            "window frame PRECEDING bound must be a non-negative integer constant"
+                                .to_string(),
+                        )
+                    })?
+                    .min(1 << 62),
+            )
         }
         sast::WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
-        sast::WindowFrameBound::Following(Some(e)) => {
-            FrameBound::Following(const_u64_literal(e).ok_or_else(|| {
-                Error::Unsupported(
-                    "window frame FOLLOWING bound must be a non-negative integer constant"
-                        .to_string(),
-                )
-            })?)
-        }
+        sast::WindowFrameBound::Following(Some(e)) => FrameBound::Following(
+            const_u64_literal(e)
+                .ok_or_else(|| {
+                    Error::Unsupported(
+                        "window frame FOLLOWING bound must be a non-negative integer constant"
+                            .to_string(),
+                    )
+                })?
+                .min(1 << 62),
+        ),
     })
 }
 
