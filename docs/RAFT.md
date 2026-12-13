@@ -116,6 +116,9 @@ is recorded in `save_vote` and on log append (before the WAL write;
 persistence failure → storage error, fail-stop) and supplies the node
 id for every fabricated `LogId{index, term}`.
 
+- When a restarted node recovers its log, it fsyncs it before Raft
+  counts any of it.
+
 ### State machine
 
 The state machine is the existing column files/catalog/symbols.
@@ -160,6 +163,13 @@ can fabricate identical LogIds for snapshot-covered entries from
 terms it never appended itself (sender's map is authoritative and is
 merged before install). Log store and SM look up `state.wal()` per
 operation because install closes and reopens the WAL.
+
+`Normal` payload bytes travel base64-encoded in the RPC JSON (nodes
+still decode the earlier number-array form). Upgrade a cluster by
+stopping every node, not one at a time. One AppendEntries carries at
+most 32 entries or 256 KiB (always at least one entry), so that it
+fits inside its timeout, which openraft takes from the heartbeat
+interval.
 
 ### Leader writes: reserve → propose (pipelined) → commit → apply → ack
 
@@ -393,6 +403,26 @@ cluster converges byte-identical (`isolated_follower_heal_converges_no_data_loss
 A transport-level vote filter (suppress candidacies from
 strictly-stale logs) or an openraft upgrade with pre-vote are the
 follow-up fixes; neither is needed for safety.
+
+### Timing floors
+
+The server applies these floors to the configured values: heartbeat at
+least 150 ms; minimum election timeout at least four heartbeats (600 ms
+at the default heartbeat), keeping the configured width of the range.
+The default 500-1000 ms therefore runs as 600-1100 ms.
+
+### A node whose log no longer matches its state
+
+If a restarting node's log cannot be reconciled with what it had
+applied or committed (lost or damaged segments), it copies the segments
+to `<wal>/damaged-<unix seconds>/`, resets to an empty log and becomes
+*fenced*: it does not campaign or grant votes until its log has caught
+up to the current leader's commit index. The leader heals it by log
+replication or snapshot (openraft's `loosen-follower-log-revert` is
+enabled for this). Until then it does not count toward an election
+quorum, so with a second node down a three-node cluster cannot elect.
+A single-node cluster is never reset. Remove the `damaged-*` directory
+once you no longer need it.
 
 ## Failure behaviour
 
