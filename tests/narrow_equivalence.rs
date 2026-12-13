@@ -11,17 +11,17 @@ const ROWS: usize = 240;
 /// the types compared and sums do not depend on the float width.
 fn values(i: usize) -> String {
     let sym = ["AAA", "BBB", "CCC"][i % 3];
-    let a = if i % 11 == 0 {
+    let a = if i.is_multiple_of(11) {
         "NULL".to_string()
     } else {
         ((i % 7) as i64 - 3).to_string()
     };
-    let b = if i % 13 == 0 {
+    let b = if i.is_multiple_of(13) {
         "NULL".to_string()
     } else {
         ((i % 5) * 4).to_string()
     };
-    let c = if i % 17 == 0 {
+    let c = if i.is_multiple_of(17) {
         "NULL".to_string()
     } else {
         format!("{:.2}", (i % 9) as f64 * 0.25 - 1.0)
