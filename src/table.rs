@@ -368,9 +368,16 @@ impl Table {
         } else {
             read_ts_file(&ts_path)
         };
+        // Trust `.attrs` only when it actually records this column.
+        // A file that exists but lacks the ts key must NOT default to
+        // `sorted = true` (the data may be unsorted — that default
+        // would later be persisted by `close_partition` and prune
+        // rows on reopen); fall through to the full-column scan in
+        // `existing` (already computed above for the missing-key
+        // case) instead.
         let sorted = match (&flags, &existing) {
-            (Some(f), _) => f.get(&ts_name).copied().unwrap_or(true),
-            (None, Some(values)) => {
+            (Some(f), _) if f.contains_key(&ts_name) => f.get(&ts_name).copied().unwrap_or(true),
+            (_, Some(values)) => {
                 let mut s = true;
                 for w in values.windows(2) {
                     if w[0] > w[1] {
@@ -380,7 +387,7 @@ impl Table {
                 }
                 s
             }
-            (None, None) => true,
+            _ => true,
         };
         let last_ts = existing.and_then(|v| v.last().copied());
         (ts_col, sorted, last_ts)
@@ -463,6 +470,16 @@ impl Table {
                 self.maybe_auto_seal_older(date);
             }
         }
+        // Durability ordering: the symbol dictionary must be durable
+        // BEFORE any column bytes referencing newly interned indexes
+        // are written. `materialize` above may have interned new
+        // symbols (buffered only); flushing now fsyncs the dictionary
+        // iff it is dirty — one fsync per batch that introduces new
+        // symbols, none when all symbols already existed (the engine
+        // append path already paid exactly this fsync after writing
+        // the columns; moving it before the write keeps the count
+        // identical, it does not add one per row).
+        crate::lock(&self.symbols).flush()?;
         let mut writers = crate::lock(&self.writers);
         let writer = match writers.entry(date) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -600,35 +617,37 @@ impl Table {
         Ok(())
     }
 
-    /// Flush column buffers to the OS and flush+fsync the symbol
-    /// dictionary, so a crash after this point cannot leave column
-    /// indexes pointing past the persisted dictionary (replication
-    /// apply path relies on this ordering with the WAL).
-    /// Flush only `date`'s column buffers (Phase 7b): the append path
-    /// flushes just the partition it appended to instead of every open
+    /// Flush+fsync the symbol dictionary and flush column buffers to
+    /// the OS, **in that order**: the dictionary must be durable
+    /// before the columns that reference it (a crash must never leave
+    /// column indexes pointing past the persisted dictionary;
+    /// replication apply relies on this ordering with the WAL).
+    /// `append` already fsyncs the dictionary before writing column
+    /// bytes, so this is normally a dirty-check no-op. Flush only
+    /// `date`'s column buffers (Phase 7b): the append path flushes
+    /// just the partition it appended to instead of every open
     /// writer. Each append flushes its own partition, so readers still
     /// observe every appended row. Symbol flushing is dirty-tracked by
     /// [`crate::SymbolDictionary::flush`].
     pub(crate) fn flush_partition_buffers_and_symbols(&self, date: Date) -> Result<()> {
-        {
-            let mut writers = crate::lock(&self.writers);
-            if let Some(writer) = writers.get_mut(&date) {
-                writer.flush_buffers()?;
-            }
+        crate::lock(&self.symbols).flush()?;
+        let mut writers = crate::lock(&self.writers);
+        if let Some(writer) = writers.get_mut(&date) {
+            writer.flush_buffers()?;
         }
-        crate::lock(&self.symbols).flush()
+        Ok(())
     }
 
-    /// Flush buffered appends to disk and fsync every open column file (and the
-    /// symbol dictionary).
+    /// Flush+fsync the symbol dictionary first, then flush buffered
+    /// appends to disk and fsync every open column file (dictionary
+    /// durability precedes the columns referencing it; see
+    /// [`Table::flush_partition_buffers_and_symbols`]).
     pub fn flush(&self) -> Result<()> {
-        {
-            let mut writers = crate::lock(&self.writers);
-            for writer in writers.values_mut() {
-                writer.sync_all()?;
-            }
-        }
         crate::lock(&self.symbols).flush()?;
+        let mut writers = crate::lock(&self.writers);
+        for writer in writers.values_mut() {
+            writer.sync_all()?;
+        }
         Ok(())
     }
 
@@ -747,5 +766,39 @@ impl Table {
             self.schema.clone()
         };
         Ok(Partition::new(path, date, self.name.clone(), schema))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Suspected-item regression: `.attrs` present but lacking the ts
+    /// key must not default to `sorted = true` when the stored
+    /// timestamps are in fact descending — the writer would persist
+    /// the wrong flag on close and range queries would binary-search
+    /// an unsorted column.
+    #[test]
+    fn init_sorted_state_missing_ts_key_scans_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let table = db.create_table("t", schema).expect("table");
+        // Unsorted ts bytes on disk, plus an `.attrs` that names only
+        // some other column.
+        let part = root.join("2026.01.01").join("t");
+        fs::create_dir_all(&part).expect("mkdir");
+        let mut bytes = Vec::new();
+        for v in [300i64, 100, 200] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(part.join("ts"), &bytes).expect("ts file");
+        fs::write(part.join(".attrs"), "sorted px 1\n").expect("attrs");
+        let (_col, sorted, _last) = table.init_sorted_state(&part, &part);
+        assert!(!sorted, "descending ts must not default to sorted=true");
     }
 }

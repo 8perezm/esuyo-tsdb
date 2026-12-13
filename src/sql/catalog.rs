@@ -1671,20 +1671,22 @@ mod tests {
                 "absent partition must still report 0"
             );
         }
-        // Corrupt the ts column file: one stray byte makes its
-        // length a non-multiple of the Timestamp width — a
-        // persistent mismatch, not a transient torn flush.
-        let col = root.join(date.to_string()).join("trades").join("ts");
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&col)
-            .unwrap_or_else(|e| panic!("open {}: {e}", col.display()));
-        f.write_all(&[0u8]).expect("append stray byte");
-        drop(f);
-
         let engine = Engine::open(&root).expect("reopen");
         let handle = engine.lookup_table("trades").expect("lookup");
-        let counted = handle.row_count_for_date(date);
+        // Corrupt AFTER reopen: open-time torn-append recovery would
+        // (correctly) truncate the stray byte on the next open, so the
+        // corruption must be introduced live to exercise propagation
+        // from `row_count_for_date` itself.
+        let counted = {
+            let col = root.join(date.to_string()).join("trades").join("ts");
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&col)
+                .unwrap_or_else(|e| panic!("open {}: {e}", col.display()));
+            f.write_all(&[0u8]).expect("append stray byte");
+            drop(f);
+            handle.row_count_for_date(date)
+        };
         assert!(
             matches!(counted, Err(Error::CorruptColumnFile(_))),
             "corrupt partition count must propagate, got {counted:?}"

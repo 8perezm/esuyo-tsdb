@@ -131,6 +131,12 @@ struct WalInner {
     dirty_seq: u64,
     synced_seq: u64,
     sync_in_flight: bool,
+    /// First group-commit fsync failure, kept sticky until an explicit
+    /// successful `sync()` (or disarming `fault_fsync`): committers
+    /// waiting in `append` must fail loudly instead of being released
+    /// as if durable, and `synced_seq` must not advance past the
+    /// failed sync.
+    sync_error: Option<String>,
     /// Bumped by truncate/reset so a concurrently finishing fsync does
     /// not advance `synced_seq` past a seq written after the truncation.
     sync_generation: u64,
@@ -380,6 +386,7 @@ impl Wal {
                 dirty_seq: 0,
                 synced_seq: last_seq,
                 sync_in_flight: false,
+                sync_error: None,
                 sync_generation: 0,
                 closed: false,
                 fault_fsync: false,
@@ -420,27 +427,48 @@ impl Wal {
             if matches!(g.config.sync, WalSync::Batch | WalSync::Always)
                 && g.dirty_seq > g.synced_seq
                 && !g.sync_in_flight
+                && g.sync_error.is_none()
                 && !g.fault_fsync
             {
                 g.sync_in_flight = true;
                 let target = g.dirty_seq;
                 let generation = g.sync_generation;
+                let fault = g.fault_fsync;
                 let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
                 drop(g);
-                if let Some(mut w) = writer_clone {
-                    let _ = w.flush();
-                    let _ = w.sync_all();
-                }
+                // Capture the sync outcome: a failed fsync must NOT
+                // advance `synced_seq` (that would release committers
+                // believing unsynced data is durable). The error is
+                // recorded sticky and surfaced to waiters instead.
+                let sync_result: std::result::Result<(), std::io::Error> = if fault {
+                    Err(std::io::Error::other(
+                        "injected fsync failure (fault_fsync)",
+                    ))
+                } else {
+                    match writer_clone {
+                        Some(mut w) => w.flush().and_then(|()| w.sync_all()),
+                        None => Ok(()),
+                    }
+                };
                 let mut g = match inner.lock() {
                     Ok(x) => x,
                     Err(p) => p.into_inner(),
                 };
                 g.sync_in_flight = false;
-                if g.sync_generation == generation && target > g.synced_seq {
-                    g.synced_seq = target;
-                }
-                if g.dirty_seq <= g.synced_seq {
-                    g.dirty = false;
+                match sync_result {
+                    Ok(()) => {
+                        if g.sync_generation == generation && target > g.synced_seq {
+                            g.synced_seq = target;
+                        }
+                        if g.dirty_seq <= g.synced_seq {
+                            g.dirty = false;
+                        }
+                    }
+                    Err(e) => {
+                        if g.sync_generation == generation && g.sync_error.is_none() {
+                            g.sync_error = Some(e.to_string());
+                        }
+                    }
                 }
                 wake.notify_all();
                 continue;
@@ -560,19 +588,33 @@ impl Wal {
             (record, sync_mode)
         };
         if matches!(sync_mode, WalSync::Batch | WalSync::Always) {
-            self.wait_synced(record.seq);
+            self.wait_synced(record.seq)?;
         }
         Ok(record)
     }
 
-    /// Block until `synced_seq >= seq` (or the WAL is closed). The
-    /// flusher is kicked on every timeout as a safety net; in practice
-    /// appends notify it immediately and completion notifies us.
-    fn wait_synced(&self, seq: u64) {
+    /// Block until `synced_seq >= seq` (or the WAL is closed). A failed
+    /// group-commit fsync fails the wait loudly (sticky `sync_error`,
+    /// or an armed `fault_fsync`) instead of releasing the committer
+    /// as if durable — and instead of hanging forever while the
+    /// flusher refuses to sync. The flusher is kicked on every timeout
+    /// as a safety net; in practice appends notify it immediately and
+    /// completion (or failure) notifies us.
+    fn wait_synced(&self, seq: u64) -> Result<()> {
         let mut g = self.lock();
         loop {
             if g.closed || g.synced_seq >= seq {
-                return;
+                return Ok(());
+            }
+            if g.fault_fsync {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected fsync failure (fault_fsync)",
+                )));
+            }
+            if let Some(e) = &g.sync_error {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "wal group-commit fsync failed: {e}"
+                ))));
             }
             let (g2, _) = match self.wake.wait_timeout(g, Duration::from_millis(100)) {
                 Ok(x) => x,
@@ -580,7 +622,7 @@ impl Wal {
             };
             g = g2;
             if g.closed || g.synced_seq >= seq {
-                return;
+                return Ok(());
             }
             // Safety kick in case the flusher missed a notification.
             self.wake.notify_all();
@@ -782,7 +824,17 @@ impl Wal {
     /// never arm it. Raft mode must fail-stop when a sync fails.
     #[cfg(any(test, feature = "fault-inject"))]
     pub fn set_fault_fsync(&self, on: bool) {
-        self.lock().fault_fsync = on;
+        {
+            let mut g = self.lock();
+            g.fault_fsync = on;
+            if !on {
+                // Disarming the injected fault also clears a sticky
+                // group-commit failure it caused, so the flusher can
+                // retry the unsynced tail.
+                g.sync_error = None;
+            }
+        }
+        self.wake.notify_all();
     }
 
     #[cfg(any(test, feature = "fault-inject"))]
@@ -803,6 +855,7 @@ impl Wal {
         }
         g.dirty = false;
         g.synced_seq = g.last_seq;
+        g.sync_error = None;
         Ok(())
     }
 
@@ -877,6 +930,7 @@ impl Wal {
         g.next_seq = seq + 1;
         g.dirty = false;
         g.synced_seq = seq;
+        g.sync_error = None;
         g.sync_generation = g.sync_generation.wrapping_add(1);
         Ok(())
     }
@@ -940,6 +994,7 @@ impl Wal {
         g.last_seq = base_seq;
         g.dirty = false;
         g.synced_seq = base_seq;
+        g.sync_error = None;
         g.sync_generation = g.sync_generation.wrapping_add(1);
         Ok(())
     }

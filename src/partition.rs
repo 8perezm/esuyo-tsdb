@@ -180,40 +180,70 @@ pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<Recove
             }
         }
     }
-    // Discard a stale `.attrs` sorted flag: recompute over the recovered
-    // designated timestamp column and compare. (For clustered
-    // partitions the corrected file keeps its `cluster` line.)
+    // Repair a stale `.attrs`: recompute the sorted flag over the
+    // recovered designated timestamp column and compare, and restore
+    // the `cluster` line when the live generation carries a valid
+    // `.parted` index but `.attrs` lost (or never recorded) it — the
+    // seal crash window between the CURRENT flip and the final
+    // `.attrs` rewrite. For clustered partitions the corrected file
+    // keeps (or regains) its `cluster` line.
     let attrs_path = path.join(".attrs");
-    if attrs_path.exists() {
+    let live_cluster = schema
+        .iter()
+        .filter(|c| c.ty == ColumnType::Symbol)
+        .find_map(|column| match PartedIndex::load(&storage, &column.name) {
+            Ok(Some(pi)) if pi.body_rows() <= min_rows => Some(column.name.clone()),
+            _ => None,
+        });
+    if attrs_path.exists() || live_cluster.is_some() {
         if let Some(def) = schema.iter().find(|c| c.ty == ColumnType::Timestamp) {
-            if let Some(mut flags) = attributes::read_attrs(path) {
-                if let Some(&stored) = flags.get(&def.name) {
-                    let ts_path = storage.join(&def.name);
-                    let computed = match fs::read(&ts_path) {
-                        Ok(bytes) => {
-                            let mut values = Vec::with_capacity(bytes.len() / 8);
-                            for chunk in bytes.as_chunks::<8>().0 {
-                                values.push(i64::from_le_bytes(*chunk));
-                            }
-                            attributes::is_sorted(&values)
-                        }
-                        Err(_) => stored,
-                    };
-                    if computed != stored {
-                        match attributes::read_cluster(path) {
-                            Some(cluster) => {
-                                flags.insert(def.name.clone(), computed);
-                                let _ = attributes::write_attrs_atomic_cluster(
-                                    path,
-                                    &flags,
-                                    Some(&cluster),
-                                );
-                            }
-                            None => fs::remove_file(&attrs_path)?,
-                        }
-                        report.discarded_attrs = true;
+            let ts_path = storage.join(&def.name);
+            let computed = match fs::read(&ts_path) {
+                Ok(bytes) => {
+                    let mut values = Vec::with_capacity(bytes.len() / 8);
+                    for chunk in bytes.as_chunks::<8>().0 {
+                        values.push(i64::from_le_bytes(*chunk));
                     }
+                    Some(attributes::is_sorted(&values))
                 }
+                Err(_) => None,
+            };
+            let flags = attributes::read_attrs(path).unwrap_or_default();
+            let stored = flags.get(&def.name).copied();
+            let existing_cluster = attributes::read_cluster(path);
+            let desired_cluster = live_cluster.clone().or_else(|| existing_cluster.clone());
+            let mut new_flags = flags.clone();
+            let mut changed = false;
+            if let Some(computed) = computed {
+                if stored != Some(computed) {
+                    new_flags.insert(def.name.clone(), computed);
+                    changed = true;
+                }
+            }
+            if desired_cluster != existing_cluster {
+                changed = true;
+            }
+            if changed {
+                report.discarded_attrs = true;
+                if desired_cluster.is_some() || stored.is_none() {
+                    let _ = attributes::write_attrs_atomic_cluster(
+                        path,
+                        &new_flags,
+                        desired_cluster.as_deref(),
+                    );
+                } else {
+                    // Present-but-wrong flag with no cluster anywhere:
+                    // discard the file (legacy behaviour; reads then
+                    // recompute the flag by scanning).
+                    let _ = fs::remove_file(&attrs_path);
+                }
+            }
+        } else if let Some(cluster) = &live_cluster {
+            // No timestamp column: still restore a missing cluster line.
+            if attributes::read_cluster(path).as_deref() != Some(cluster.as_str()) {
+                let flags = attributes::read_attrs(path).unwrap_or_default();
+                let _ = attributes::write_attrs_atomic_cluster(path, &flags, Some(cluster));
+                report.discarded_attrs = true;
             }
         }
     }

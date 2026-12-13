@@ -139,7 +139,12 @@ pub fn write_attrs_atomic_cluster(
     cluster: Option<&str>,
 ) -> Result<()> {
     let tmp = dir.join(".attrs.tmp");
-    std::fs::write(&tmp, format_attrs_cluster(flags, cluster))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(format_attrs_cluster(flags, cluster).as_bytes())?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, dir.join(".attrs"))?;
     Ok(())
 }
@@ -476,8 +481,10 @@ impl GroupIndex {
 
     /// Load and validate `<dir>/<col>.gidx`. Returns `None` when the
     /// file is missing or fails validation (bad magic/version, wrong
-    /// length, row-count mismatch with `expected_rows`, or offsets that
-    /// are not a monotone 0..row_count partition) — callers rebuild.
+    /// length, row-count mismatch with `expected_rows`, offsets that
+    /// are not a monotone 0..row_count partition, or stored positions
+    /// that are out of range, not strictly ascending within a group,
+    /// or not a permutation of `0..row_count`) — callers rebuild.
     pub fn load(dir: &Path, col: &str, expected_rows: usize) -> Option<GroupIndex> {
         let path = Self::file_path(dir, col);
         // mmap instead of reading the whole file: opening costs
@@ -526,6 +533,39 @@ impl GroupIndex {
             return None;
         }
         let pos_at = GIDX_HEADER_LEN + offsets_len * 8;
+        // Validate the stored positions, not just the offsets table:
+        // every position must be `< row_count`, strictly ascending
+        // within its group, and each row must appear in exactly one
+        // group (a permutation of `0..row_count`). An out-of-range or
+        // duplicated position would otherwise be trusted by queries
+        // as a row index (panic or silently wrong slices); any
+        // violation rejects the file so callers rebuild it.
+        {
+            let mut seen = vec![0u64; row_count.div_ceil(64)];
+            for group in 0..offsets.len().saturating_sub(1) {
+                let lo = offsets[group] as usize;
+                let hi = offsets[group + 1] as usize;
+                let mut prev: Option<u32> = None;
+                for idx in lo..hi {
+                    let at = pos_at + idx * 4;
+                    let pos_bytes = bytes.get(at..at + 4)?;
+                    let pos = u32::from_le_bytes(pos_bytes.try_into().ok()?);
+                    if (pos as usize) >= row_count {
+                        return None;
+                    }
+                    if prev.is_some_and(|p| pos <= p) {
+                        return None;
+                    }
+                    prev = Some(pos);
+                    let word = &mut seen[(pos as usize) / 64];
+                    let bit = 1u64 << ((pos as usize) % 64);
+                    if *word & bit != 0 {
+                        return None;
+                    }
+                    *word |= bit;
+                }
+            }
+        }
         Some(GroupIndex {
             offsets,
             positions: PosStorage::Mapped {
@@ -815,6 +855,51 @@ mod tests {
         assert!(GroupIndex::load(dir.path(), "sym", 5).is_none());
         // Missing -> invalid.
         assert!(GroupIndex::load(dir.path(), "nope", 5).is_none());
+    }
+
+    /// Suspected-item regression: `GroupIndex::load` must validate the
+    /// stored positions themselves. An out-of-range position would be
+    /// used as a row index by queries (panic / wrong slices); a
+    /// duplicated position across groups silently mis-prunes. Both
+    /// must reject the file so callers rebuild it.
+    #[test]
+    fn group_index_load_rejects_corrupt_positions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let syms = [3u32, 1, 3, 3, 1];
+        let gi = GroupIndex::build(&syms);
+        let path = GroupIndex::file_path(dir.path(), "sym");
+        let num_symbols = gi.num_symbols();
+        let pos_at = GIDX_HEADER_LEN + (num_symbols + 2) * 8;
+        let set_pos = |idx: usize, v: u32| {
+            let mut bytes = std::fs::read(&path).expect("read gidx");
+            bytes[pos_at + idx * 4..pos_at + idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            std::fs::write(&path, &bytes).expect("write gidx");
+        };
+
+        // Valid file loads.
+        gi.save(dir.path(), "sym").expect("save");
+        assert!(GroupIndex::load(dir.path(), "sym", 5).is_some());
+
+        // Out-of-range position -> rejected.
+        gi.save(dir.path(), "sym").expect("resave");
+        set_pos(0, 9999);
+        assert!(
+            GroupIndex::load(dir.path(), "sym", 5).is_none(),
+            "out-of-range position must invalidate the index"
+        );
+
+        // Position duplicated across groups (still in range and
+        // locally ascending is impossible to arrange here, so also
+        // break ascending order within the group) -> rejected.
+        gi.save(dir.path(), "sym").expect("resave");
+        // Group for symbol 3 holds positions [0,2,3] at slots
+        // offsets[3]..offsets[4]; make the middle one descend.
+        let off3 = gi.offsets[3] as usize;
+        set_pos(off3 + 1, 0);
+        assert!(
+            GroupIndex::load(dir.path(), "sym", 5).is_none(),
+            "non-ascending/duplicated position must invalidate the index"
+        );
     }
 
     #[test]

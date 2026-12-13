@@ -37,14 +37,29 @@ pub struct Database {
 impl Database {
     /// Open (creating if necessary) the database at `root`, loading the shared
     /// symbol dictionary from `<root>/sym`.
+    ///
+    /// Opening runs torn-append recovery over every partition (see
+    /// [`Database::recover_all`]) in **all** modes — standalone disk
+    /// engines included, not only replicated ones: a crash mid-append
+    /// can leave column files disagreeing on the row count, and every
+    /// later read would fail with `CorruptColumnFile` until a writer
+    /// happened to reopen the partition. Recovery truncates each
+    /// column file to the common whole-element row count and repairs
+    /// stale `.attrs` flags; on a healthy store (columns agreeing,
+    /// flags accurate) it writes nothing and truncates nothing. A
+    /// replicated engine's WAL replay runs afterwards (see
+    /// `Engine::init_replication`) and reproduces any torn batch
+    /// positionally.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         let dictionary = SymbolDictionary::open(&root)?;
-        Ok(Database {
+        let db = Database {
             root,
             symbols: Arc::new(Mutex::new(dictionary)),
-        })
+        };
+        db.recover_all()?;
+        Ok(db)
     }
 
     /// Root directory of the database.
