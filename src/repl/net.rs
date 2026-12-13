@@ -1437,13 +1437,17 @@ async fn follower_session(
     let _ = state.set_term(session.welcome_term);
     let _ = state.set_leader_addr(Some(leader_addr.to_string()));
     let from = state.applied_seq() + 1;
+    let force_snapshot_now = state.needs_snapshot();
     session
         .send_frame(
             MSG_SUBSCRIBE,
-            &subscribe_payload(from, state.term(), false, &state.node_id()),
+            &subscribe_payload(from, state.term(), force_snapshot_now, &state.node_id()),
         )
         .await?;
     let mut receiver: Option<SnapshotReceiver> = None;
+    // A layout fence is durable: ask for a snapshot on the very first
+    // subscribe after a restart too, rather than replaying the record
+    // that could not be applied (design §8.4.5).
     let mut force_snapshot_next = false;
     loop {
         if state.role() != Role::Replica {
@@ -1525,6 +1529,15 @@ async fn follower_session(
                             // Store position moved (e.g. torn recovery needed
                             // a resubscribe); ask leader to resend from here.
                             continue;
+                        }
+                        Err(_) if state.needs_snapshot() => {
+                            // Apply recorded a durable layout fence: this
+                            // record's positions belong to another layout,
+                            // so stop applying and resync from a snapshot.
+                            // Do NOT end the session — that would retry the
+                            // same record forever and wedge the replica.
+                            diverged = true;
+                            break;
                         }
                         Err(e) => return Err(e),
                     }
