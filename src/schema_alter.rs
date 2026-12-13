@@ -1131,8 +1131,17 @@ fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
 fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
     let mut min = usize::MAX;
     for def in schema {
-        let width = def.require_fixed_width()? as u64;
+        // Missing or empty files need no width: an absent column
+        // (e.g. a freshly ADDed NUMERIC column) contributes nothing,
+        // and an empty file reads as 0 rows even for a variable-tier
+        // numeric column, so a never-populated partition can be
+        // ALTERed without requiring fixed-width storage for it.
         if let Ok(meta) = fs::metadata(dir.join(&def.name)) {
+            if meta.len() == 0 {
+                min = 0;
+                continue;
+            }
+            let width = def.require_fixed_width()? as u64;
             min = min.min((meta.len() / width) as usize);
         }
     }
@@ -1377,6 +1386,13 @@ fn append_converted_range(
     count: usize,
     using_plans: &HashMap<u32, crate::sql::expr::Expr>,
 ) -> Result<()> {
+    // Zero-row vacuous materialisation: with no rows to convert,
+    // no value bytes are produced — in particular a fixed-tier
+    // NUMERIC target (whose materialisation is otherwise
+    // unsupported) needs no NULL-sentinel bytes for an empty range.
+    if count == 0 {
+        return Ok(());
+    }
     match action {
         ColAction::Fill { default } => {
             let row = default_row_bytes(final_def, default, &ctx.interner)?;
@@ -1572,7 +1588,12 @@ fn build_partition(
                     linked[i] = true;
                 } else {
                     let mut f = File::create(&dst)?;
-                    write_repeated(&mut f, &null_bytes(fdef)?, rows0)?;
+                    // Zero rows: no NULL bytes to write (and none
+                    // exist for NUMERIC); the empty file is the
+                    // correct materialisation.
+                    if rows0 > 0 {
+                        write_repeated(&mut f, &null_bytes(fdef)?, rows0)?;
+                    }
                     f.sync_all()?;
                 }
             }

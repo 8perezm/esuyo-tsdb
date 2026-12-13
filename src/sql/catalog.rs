@@ -1978,37 +1978,28 @@ impl TableHandle {
         let epoch = Date::new(1970, 1, 1)?;
         match &self.kind {
             TableKind::Disk(disk) => {
-                // If a partition for the epoch already has a schema, nothing
-                // to do; Table::append with an empty batch creates it.
-                let exists = disk.dates().map(|ds| ds.contains(&epoch)).unwrap_or(false);
-                if exists {
-                    return Ok(());
-                }
-                let empty: Vec<ColumnData> = self
-                    .schema
-                    .iter()
-                    .map(|c| match c.ty {
-                        ColumnType::Bool => ColumnData::Bool(Vec::new()),
-                        ColumnType::Short => ColumnData::Short(Vec::new()),
-                        ColumnType::Int => ColumnData::Int(Vec::new()),
-                        ColumnType::Long => ColumnData::Long(Vec::new()),
-                        ColumnType::Real => ColumnData::Real(Vec::new()),
-                        ColumnType::Float => ColumnData::Float(Vec::new()),
-                        ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
-                        ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
-                        // Numeric storage lands in task N3 (see
-                        // `MemColumn::empty_for`).
-                        ColumnType::Numeric => ColumnData::Long(Vec::new()),
-                    })
-                    .collect();
+                // Always go through `ensure_partition_writer` (which
+                // creates `.schema` + empty column files via
+                // `open_writer`, and rewrites an empty/torn `.schema`)
+                // instead of an empty `Table::append`: batch validation
+                // rejects NUMERIC columns (no `ColumnData` variant maps
+                // to them yet), and a torn epoch *directory* without a
+                // readable `.schema` must be healed, not mistaken for
+                // an existing partition via `dates()`.
                 disk.ensure_visible_entry(epoch)?;
+                match self.ensure_partition_writer(epoch) {
+                    Ok(()) => {}
+                    Err(Error::PartitionClosed(_)) => {
+                        // A sealed epoch partition already carries a
+                        // readable `.schema`; nothing to heal.
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
                 {
-                    let mut table = disk.lock();
-                    table.append(epoch, Batch::new(empty))?;
+                    let table = disk.lock();
                     table.flush_buffers()?;
                 }
-                // Invalidate the cached date listing (this path
-                // bypasses `append_rows`).
                 disk.note_append(epoch);
                 Ok(())
             }
@@ -2104,6 +2095,10 @@ impl TableHandle {
                 // be deleted. In-flight query snapshots hold their own
                 // `Arc`s and are unaffected (they are dropped at query
                 // end; sequential DROP after queries releases cleanly).
+                // Drop open writers too: their buffered files would
+                // also block deletion, and a lingering writer must
+                // never recreate the partition after the DROP.
+                self.drop_disk_writers();
                 disk.clear_cache();
                 let dates = self.list_dates()?;
                 for date in dates {
@@ -2121,6 +2116,13 @@ impl TableHandle {
                         })?;
                     }
                 }
+                // The CLUSTER BY config file must not survive the
+                // DROP: a later CREATE of the same name without
+                // CLUSTER BY would otherwise resurrect the stale
+                // cluster setting on reopen.
+                let _ = std::fs::remove_file(root.join(format!("{}.cluster", self.name)));
+                let _ = std::fs::remove_file(root.join(format!("{}.cluster.tmp", self.name)));
+                crate::partition::sync_dir_best_effort(root);
                 Ok(())
             }
         }

@@ -1140,6 +1140,23 @@ fn execute_create(
         }
         return Err(Error::TableExists(name.to_string()));
     }
+    // Durability ack point (mirrors replicated `CreateTable` apply in
+    // `repl/apply.rs`): materialise the empty epoch partition before
+    // reporting success, so an acknowledged CREATE with zero rows is
+    // discoverable after reopen/snapshot/backup. On failure roll back
+    // catalog + partial partitions + `.cluster` so a failed CREATE is
+    // never acked and leaves no half-created table behind.
+    let handle = match engine.lookup_table(name) {
+        Ok(h) => h,
+        Err(e) => {
+            engine.remove_table(name);
+            return Err(e);
+        }
+    };
+    if let Err(e) = handle.ensure_epoch_partition() {
+        let _ = remove_table_everywhere(engine, &handle);
+        return Err(e);
+    }
     Ok(QueryResult::Command {
         tag: "CREATE TABLE".to_string(),
         rows_affected: 0,
