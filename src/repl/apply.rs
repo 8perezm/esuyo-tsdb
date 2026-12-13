@@ -133,7 +133,24 @@ impl crate::Engine {
             }
             RecordKind::ClosePartition { table, date } => {
                 if let Ok(handle) = self.lookup_table(table) {
-                    handle.close_partition_date(*date)?;
+                    // Closing a clustered disk partition seals it
+                    // first; an invalid effective cluster column
+                    // (config or persisted `.attrs` line) would fail
+                    // there deterministically on every replay. Skip
+                    // such an already-logged record as a warned
+                    // no-op instead of wedging the node (mirrors
+                    // SealPartition below).
+                    let invalid_seal = !handle.is_in_memory()
+                        && handle
+                            .seal_column_for_date(*date)
+                            .is_some_and(|col| handle.validate_seal_column(&col).is_err());
+                    if invalid_seal {
+                        eprintln!(
+                            "[repl] skipping ClosePartition for {table:?} at {date}: invalid cluster column"
+                        );
+                    } else {
+                        handle.close_partition_date(*date)?;
+                    }
                 }
                 // Missing table: idempotent no-op (close of a dropped table).
             }
@@ -141,7 +158,21 @@ impl crate::Engine {
                 if let Ok(handle) = self.lookup_table(table) {
                     // Deterministic + idempotent: every node rewrites
                     // the same rows into byte-identical files.
-                    handle.seal_partition_date(*date)?;
+                    // Poison-record guard: builds before leader-side
+                    // seal validation logged seals for unclustered
+                    // tables, and every replay then failed — bricking
+                    // the directory. An invalid seal (no usable
+                    // cluster column on this node) is a deterministic
+                    // warned no-op so replay, followers and Raft state
+                    // machines advance past it.
+                    match handle.validate_sealable(*date) {
+                        Ok(()) => {
+                            handle.seal_partition_date(*date)?;
+                        }
+                        Err(e) => eprintln!(
+                            "[repl] skipping invalid SealPartition for {table:?} at {date}: {e}"
+                        ),
+                    }
                 }
                 // Missing table: idempotent no-op (seal of a dropped table).
             }
@@ -391,6 +422,16 @@ impl crate::Engine {
 
     /// Close one partition through the log (leader) or directly (standalone).
     pub fn close_partition(&self, table: &str, date: Date) -> Result<()> {
+        // Validate BEFORE logging/proposing: the table must exist,
+        // and a clustered disk partition's effective cluster column
+        // must be usable (close seals first). Otherwise the record
+        // would be logged and then fail on every apply/replay.
+        let handle = self.lookup_table(table)?;
+        if !handle.is_in_memory() {
+            if let Some(col) = handle.seal_column_for_date(date) {
+                handle.validate_seal_column(&col)?;
+            }
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = self.raft_runtime() {
             let _gate = rt.lock_write_gate();

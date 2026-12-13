@@ -391,22 +391,80 @@ impl Engine {
     }
 
     /// `SELECT esuyo_wait_for_seq(seq, timeout_ms)` interception.
+    ///
+    /// Only the exact sole-projection shape is intercepted
+    /// (optional `::<cast>` and/or alias, optional trailing `;`):
+    /// the statement must be that single call and nothing else.
+    /// Any other shape — mixed select lists, `FROM`/`WHERE` clauses,
+    /// a string literal mentioning the name — falls through to the
+    /// normal planner (which rejects the unknown function) instead
+    /// of silently swallowing the other columns. Returns BOOLEAN:
+    /// `true` when `applied_seq >= seq` was reached within the
+    /// timeout, `false` on timeout (see `docs/REPLICATION.md`).
     fn try_wait_for_seq_text(&self, sql: &str) -> Result<Option<QueryResult>> {
+        // ASCII-lowercasing preserves byte indices, so slices of
+        // `lower` align with the original text.
         let lower = sql.to_ascii_lowercase();
-        if !lower.contains("esuyo_wait_for_seq") {
+        let text = lower.trim().trim_end_matches(';').trim();
+        let Some(rest) = text.strip_prefix("select") else {
+            return Ok(None);
+        };
+        // `select` must be a whole word, then the function name.
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
-        let Some(open) = sql.find('(') else {
+        let Some(rest) = rest.trim_start().strip_prefix("esuyo_wait_for_seq") else {
             return Ok(None);
         };
-        let Some(close_rel) = sql[open..].find(')') else {
+        let Some(inner_and_after) = rest.trim_start().strip_prefix('(') else {
             return Ok(None);
         };
-        let inner = &sql[open + 1..open + close_rel];
+        let Some(close) = inner_and_after.find(')') else {
+            return Ok(None);
+        };
+        let inner = &inner_and_after[..close];
+        let mut tail = inner_and_after[close + 1..].trim();
+        // Optional result cast: `::<type>`.
+        if let Some(after_cast) = tail.strip_prefix("::") {
+            let ty_len = after_cast
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after_cast.len());
+            if ty_len == 0 {
+                return Ok(None);
+            }
+            tail = after_cast[ty_len..].trim();
+        }
+        // Optional alias: `AS <ident>` or a bare `<ident>`, then end.
+        let column = match tail {
+            "" => "esuyo_wait_for_seq".to_string(),
+            _ => {
+                // `AS <ident>` (only when `as` is a whole word, so a
+                // bare alias like `asw` keeps its full name).
+                let alias = match tail.strip_prefix("as") {
+                    Some(a) if a.starts_with(|c: char| c.is_whitespace()) => a.trim(),
+                    _ => tail,
+                };
+                // The alias must be exactly one identifier token
+                // (quoted identifiers keep their quotes stripped).
+                if alias.is_empty()
+                    || alias.contains(|c: char| c.is_whitespace())
+                    || !alias
+                        .trim_matches('"')
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '"')
+                {
+                    return Ok(None);
+                }
+                alias.trim_matches('"').to_string()
+            }
+        };
         let mut parts = inner.split(',').map(|p| p.trim());
         let Some(seq_s) = parts.next() else {
             return Ok(None);
         };
+        if parts.clone().count() > 1 {
+            return Ok(None);
+        }
         let seq: u64 = match seq_s.split("::").next().unwrap_or("").trim().parse() {
             Ok(v) => v,
             Err(_) => return Ok(None),
@@ -423,7 +481,7 @@ impl Engine {
             None => seq == 0,
         };
         let rs = ResultSet::from_rows(
-            vec!["esuyo_wait_for_seq".to_string()],
+            vec![column],
             &[SqlType::Bool],
             vec![vec![Value::Bool(reached)]],
         )?;

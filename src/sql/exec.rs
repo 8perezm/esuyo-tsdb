@@ -504,6 +504,9 @@ fn repl_seal(
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
     let handle = engine.lookup_table(table)?;
+    // In-memory tables need table-level CLUSTER BY (no `.attrs`
+    // fallback exists) — checked even with zero partitions, where
+    // the per-date validation below would vacuously pass.
     if handle.is_in_memory() && handle.cluster_by().is_none() {
         return Err(Error::Unsupported(format!(
             "table {table:?} has no CLUSTER BY column configured"
@@ -516,6 +519,21 @@ fn repl_seal(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
+        // Validate BEFORE proposing (under the gate, against the
+        // post-barrier catalog): every date must be sealable —
+        // table CLUSTER BY, or a disk partition's own persisted
+        // cluster line — exactly what apply will require. An invalid
+        // seal must never reach the log (it would wedge replay).
+        let handle = engine.lookup_table(table)?;
+        for d in &dates {
+            handle.validate_sealable(*d)?;
+        }
+        if dates.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "SEAL TABLE".to_string(),
+                rows_affected: 0,
+            });
+        }
         rt.propose_blocking(seal_entries(&tname, &dates))?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
@@ -532,6 +550,12 @@ fn repl_seal(
             rows_affected: 0,
         });
     }
+    // Validate BEFORE logging (same rule as the Raft path above, and
+    // under the write lock so the catalog cannot change under us).
+    let handle = engine.lookup_table(table)?;
+    for d in &dates {
+        handle.validate_sealable(*d)?;
+    }
     let rec = engine.log_and_apply_batch_locked(seal_entries(&tname, &dates))?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {
@@ -547,15 +571,22 @@ fn execute_seal(
     date: Option<crate::types::Date>,
 ) -> Result<QueryResult> {
     let handle = engine.lookup_table(table)?;
-    // In-memory tables need table-level CLUSTER BY (no `.attrs`
-    // fallback exists); disk tables fall back to the partition's
-    // persisted cluster line inside `Table::seal_partition`.
+    // In-memory tables need table-level CLUSTER BY even with zero
+    // partitions (the per-date validation below would vacuously pass).
     if handle.is_in_memory() && handle.cluster_by().is_none() {
         return Err(Error::Unsupported(format!(
             "table {table:?} has no CLUSTER BY column configured"
         )));
     }
     let dates = seal_dates(engine, table, date)?;
+    // Validate every date before sealing any: in-memory tables need
+    // table-level CLUSTER BY (no `.attrs` fallback exists); disk
+    // tables may fall back to the partition's persisted cluster
+    // line. This mirrors `repl_seal`, so a multi-date seal fails
+    // atomically instead of sealing a prefix first.
+    for d in &dates {
+        handle.validate_sealable(*d)?;
+    }
     let mut sealed_rows: u64 = 0;
     for d in &dates {
         let outcome = handle.seal_partition_date(*d)?;
@@ -1125,6 +1156,23 @@ pub(crate) fn append_partitioned(
     for (date, _) in &partitions {
         if handle.is_closed(*date) {
             return Err(Error::PartitionClosed(*date));
+        }
+    }
+    // Reject newline-bearing symbols before anything is logged:
+    // WAL/Raft encoding refuses them, and the on-disk dictionary is
+    // line-based, so this is the one statement-level validation the
+    // builders do not already perform.
+    for (_, columns) in &partitions {
+        for col in columns {
+            if let ColumnData::SymbolStr(values) = col {
+                if let Some(bad) = values
+                    .iter()
+                    .flatten()
+                    .find(|s| s.contains('\n') || s.contains('\r'))
+                {
+                    return Err(Error::InvalidSymbol(bad.clone()));
+                }
+            }
         }
     }
     let total_rows: u64 = partitions
@@ -2837,13 +2885,9 @@ fn conjunct_selection_exact(conjunct: &Expr, ti: usize, plan: &SelectPlan) -> bo
                     }
                 )
             };
-            if (*op == BinaryOp::Eq)
+            (*op == BinaryOp::Eq)
                 && ((is_sym(left) && expr_is_literal(right))
                     || (is_sym(right) && expr_is_literal(left)))
-            {
-                return true;
-            }
-            false
         }
         Expr::Between {
             expr,
@@ -14946,11 +14990,9 @@ fn try_asof_direct(
     // pass over assignments. The old per-partition rescan was
     // O(parts × left_rows) (365 right partitions at 1B scale).
     let mut positions_per_part: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
-    for a in &assignments {
-        if let Some((pidx, pos)) = a {
-            if let Some(bucket) = positions_per_part.get_mut(*pidx) {
-                bucket.push(*pos);
-            }
+    for (pidx, pos) in assignments.iter().flatten() {
+        if let Some(bucket) = positions_per_part.get_mut(*pidx) {
+            bucket.push(*pos);
         }
     }
     for (pidx, part) in parts.iter().enumerate() {
