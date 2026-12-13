@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use esuyo_tsdb::{
-    Batch, ColumnData, ColumnDef, ColumnType, Database, Date, Engine, Error, QueryResult, Value,
+    Batch, ColumnData, ColumnDef, ColumnType, Database, Date, Decimal, Engine, Error, QueryResult,
+    Value,
 };
 
 fn ok(engine: &Engine, sql: &str) -> QueryResult {
@@ -281,7 +282,7 @@ fn aggregates_group_by_having() {
                 some("220"),
                 some("10"),
                 some("30"),
-                some("73.33333333333333"),
+                some("73.3333333333333333"),
                 some("AAPL"),
                 some("TSLA"),
             ]]
@@ -598,17 +599,21 @@ fn errors_are_reported_not_panicked() {
         Err(Error::TypeError(_))
     ));
 
-    // Integer sum overflow.
+    // sum(bigint) is exact numeric (design §11.4): two i64-max
+    // values sum without overflow, and avg is the exact quotient.
     ok(&engine, "CREATE TABLE big (ts TIMESTAMP, v LONG)");
     ok(
         &engine,
         "INSERT INTO big VALUES ('2026-12-11 10:00:00', 9223372036854775807), \
          ('2026-12-11 10:01:00', 9223372036854775807)",
     );
-    assert!(matches!(
-        engine.execute("SELECT SUM(v) FROM big"),
-        Err(Error::Overflow(_))
-    ));
+    assert_eq!(
+        value_rows(&engine, "SELECT SUM(v), AVG(v) FROM big"),
+        vec![vec![
+            Value::Numeric(Decimal::parse("18446744073709551614").unwrap()),
+            Value::Numeric(Decimal::parse("9223372036854775807").unwrap()),
+        ]]
+    );
 }
 
 #[test]
@@ -774,7 +779,11 @@ fn parallel_aggregates_match_naive_over_2m_rows() {
                 }
                 other => panic!("expected Float sum, got {other:?}"),
             }
-            assert_eq!(rows[0][2], Value::Long(naive_sum_qty as i64));
+            assert_eq!(
+                rows[0][2],
+                Value::Numeric(Decimal::from_i128(naive_sum_qty)),
+                "sum(bigint) is numeric (design §11.4)"
+            );
             assert!(matches!(rows[0][3], Value::Float(_)));
             assert!(matches!(rows[0][4], Value::Float(_)));
         }
@@ -967,18 +976,25 @@ fn nfinal(spec: &NAgg, acc: &NAcc) -> Value {
                 Value::Float(s / *n as f64)
             }
         }
+        // SumI/AvgI args here are all bigint expressions: PG
+        // sum(bigint)/avg(bigint) are exact numeric (design
+        // §11.4), avg via Decimal division (PG div scale).
         (NAgg::SumI(_), NAcc::SumI(s, n)) => {
             if *n == 0 {
                 Value::Null
             } else {
-                Value::Long(i64::try_from(*s).expect("sum fits i64 in test data"))
+                Value::Numeric(Decimal::from_i128(*s))
             }
         }
         (NAgg::AvgI(_), NAcc::SumI(s, n)) => {
             if *n == 0 {
                 Value::Null
             } else {
-                Value::Float(*s as f64 / *n as f64)
+                Value::Numeric(
+                    Decimal::from_i128(*s)
+                        .div(&Decimal::from_i64(*n as i64))
+                        .expect("avg division by count"),
+                )
             }
         }
         (_, NAcc::MinMax(best, _)) => best.clone().unwrap_or(Value::Null),
@@ -2143,9 +2159,10 @@ fn numeric_arithmetic_typing_and_overflow() {
 
 /// Aggregates widen exactly where PG widens: `sum(smallint)` and
 /// `sum(integer)` return bigint with no narrow-width overflow,
-/// `sum(real)` returns real (f64 accumulation, f32 rounding at
-/// finalize). `avg` on the int family keeps the pre-N2 Float
-/// result (TEMPORARY until N3 `Decimal`, design §15).
+/// `sum(bigint)` returns unconstrained numeric, `avg` on the
+/// integer family returns exact numeric (task N3, design §11.4),
+/// and `sum(real)` returns real (f64 accumulation, f32 rounding
+/// at finalize).
 #[test]
 fn numeric_aggregate_widening() {
     both_backends(|engine| {
@@ -2178,7 +2195,25 @@ fn numeric_aggregate_widening() {
         );
         assert_eq!(
             value_rows(engine, "SELECT avg(s) FROM agg"),
-            vec![vec![Value::Float(32767.0)]]
+            vec![vec![Value::Numeric(Decimal::from_i64(32767))]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT avg(i) FROM agg"),
+            vec![vec![Value::Numeric(Decimal::from_i64(2147483647))]]
+        );
+        // sum(bigint) -> numeric, avg(bigint) -> numeric (PG §11.4).
+        ok(engine, "CREATE TABLE agg_big (ts TIMESTAMP, b LONG)");
+        ok(
+            engine,
+            "INSERT INTO agg_big VALUES              ('2026-12-11 10:00:00', 2147483647),              ('2026-12-11 10:01:00', 2147483647),              ('2026-12-11 10:02:00', NULL)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sum(b) FROM agg_big"),
+            vec![vec![Value::Numeric(Decimal::from_i64(4294967294))]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT avg(b) FROM agg_big"),
+            vec![vec![Value::Numeric(Decimal::from_i64(2147483647))]]
         );
         assert_eq!(
             value_rows(engine, "SELECT avg(r) FROM agg"),
@@ -2244,15 +2279,35 @@ fn numeric_cross_width_compare_join_group_order() {
             assert_eq!(n, w, "narrow={sql_narrow:?} wide={sql_wide:?}");
             n
         };
-        // GROUP BY over the narrow key matches the LONG shape.
-        let grouped = compare_both(
+        // GROUP BY over the narrow key matches the LONG shape,
+        // except the sum result type (task N3): sum(integer) is
+        // bigint while sum(bigint) is numeric (PG §11.4).
+        let grouped_narrow = value_rows(
+            engine,
             "SELECT k, COUNT(*), sum(v) FROM narrow GROUP BY k ORDER BY k",
+        );
+        let grouped_wide = value_rows(
+            engine,
             "SELECT k, COUNT(*), sum(v) FROM wide GROUP BY k ORDER BY k",
         );
         assert!(
-            grouped.contains(&vec![Value::Long(2), Value::Long(2), Value::Long(50)]),
-            "grouped rows: {grouped:?}"
+            grouped_narrow.contains(&vec![Value::Long(2), Value::Long(2), Value::Long(50)]),
+            "grouped narrow rows: {grouped_narrow:?}"
         );
+        assert!(
+            grouped_wide.contains(&vec![
+                Value::Long(2),
+                Value::Long(2),
+                Value::Numeric(Decimal::from_i64(50)),
+            ]),
+            "grouped wide rows: {grouped_wide:?}"
+        );
+        let keys_counts = |rows: &[Vec<Value>]| -> Vec<Vec<Value>> {
+            rows.iter()
+                .map(|r| vec![r[0].clone(), r[1].clone()])
+                .collect()
+        };
+        assert_eq!(keys_counts(&grouped_narrow), keys_counts(&grouped_wide));
         // Equality/range against bigint literals on narrow columns.
         assert_eq!(
             compare_both(
@@ -2335,16 +2390,22 @@ fn numeric_asof_join_matches_long_results() {
                 vec![Value::Long(50), Value::Long(21), Value::Float(21.5)],
             ]
         );
-        // Aggregate ASOF over the narrow payloads.
+        // Aggregate ASOF over the narrow payloads: sum(smallint)
+        // is bigint, sum(bigint) is numeric (task N3, PG §11.4) --
+        // same value, different result type.
         assert_eq!(
             value_rows(
                 engine,
                 "SELECT sum(q.bid) FROM trades t ASOF JOIN quotes_n q ON (t.sym = q.sym)"
             ),
+            vec![vec![Value::Long(41)]]
+        );
+        assert_eq!(
             value_rows(
                 engine,
                 "SELECT sum(q.bid) FROM trades t ASOF JOIN quotes_w q ON (t.sym = q.sym)"
-            )
+            ),
+            vec![vec![Value::Numeric(Decimal::from_i64(41))]]
         );
     });
 }
@@ -2388,40 +2449,49 @@ fn numeric_insert_returning() {
     });
 }
 
-/// ALTER TABLE planning with the narrow types (execution lands in
-/// task B5, so valid ALTERs report `Unsupported` after planning —
-/// see `alter_execute_unsupported_until_b5`): an out-of-range
-/// ADD COLUMN default is rejected at plan time with `22003`, a
-/// LONG -> SMALLINT retype requires USING (not in the implicit
-/// matrix), and in-range narrow ALTERs plan cleanly. Nothing is
-/// applied by any of these statements yet.
+/// ALTER TABLE execution with the narrow types (storage landed,
+/// task B5/N2): ADD COLUMN materialises SMALLINT/INTEGER/REAL
+/// defaults over existing rows and on omission-fill, implicit
+/// retypes convert per the §4.4 matrix (overflow fails the whole
+/// ALTER atomically), and USING retypes evaluate casts per row.
 #[test]
-fn numeric_alter_add_column_and_retype_planning() {
+fn numeric_alter_add_column_and_retype_execution() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
         ok(
             engine,
-            "INSERT INTO t VALUES \
-             ('2026-12-11 10:00:00', 5), ('2026-12-11 10:01:00', 40000)",
+            "INSERT INTO t VALUES              ('2026-12-11 10:00:00', 5),              ('2026-12-11 10:01:00', 40000),              ('2026-12-11 10:02:00', NULL)",
         );
-        let unsupported_b5 = |sql: &str| match engine.execute(sql) {
-            Err(Error::Unsupported(msg)) => {
-                assert!(msg.contains("B5"), "{sql}: {msg}");
-            }
-            other => panic!("expected Unsupported(B5) for {sql:?}, got {other:?}"),
-        };
-        // Valid narrow ALTERs plan fine (execution is B5).
-        unsupported_b5("ALTER TABLE t ADD COLUMN s SMALLINT DEFAULT 7");
-        unsupported_b5("ALTER TABLE t ADD COLUMN i INTEGER DEFAULT 2147483647");
-        unsupported_b5(
-            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT \
-             USING CAST(n AS smallint)",
+        // ADD COLUMN SMALLINT with a default fills existing rows.
+        ok(engine, "ALTER TABLE t ADD COLUMN s SMALLINT DEFAULT 7");
+        assert_eq!(
+            value_rows(engine, "SELECT s FROM t ORDER BY ts"),
+            vec![
+                vec![Value::Long(7)],
+                vec![Value::Long(7)],
+                vec![Value::Long(7)]
+            ]
         );
-        unsupported_b5(
-            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE REAL \
-             USING CAST(n AS real)",
+        // Omission-fill takes the SMALLINT default on later inserts.
+        ok(
+            engine,
+            "INSERT INTO t (ts, n) VALUES ('2026-12-11 10:03:00', 3)",
         );
-        // Out-of-range defaults are rejected at plan time (22003).
+        assert_eq!(
+            value_rows(engine, "SELECT s FROM t ORDER BY ts DESC LIMIT 1"),
+            vec![vec![Value::Long(7)]]
+        );
+        // ADD COLUMN INTEGER / REAL defaults at the type extremes.
+        ok(
+            engine,
+            "ALTER TABLE t ADD COLUMN i INTEGER DEFAULT 2147483647",
+        );
+        ok(engine, "ALTER TABLE t ADD COLUMN r REAL DEFAULT 1.5");
+        assert_eq!(
+            value_rows(engine, "SELECT i, r FROM t ORDER BY ts LIMIT 1"),
+            vec![vec![Value::Long(2147483647), Value::Float(1.5)]]
+        );
+        // Out-of-range defaults are rejected (22003) and add nothing.
         assert_numeric_overflow(
             engine,
             "ALTER TABLE t ADD COLUMN bad SMALLINT DEFAULT 40000",
@@ -2434,33 +2504,179 @@ fn numeric_alter_add_column_and_retype_planning() {
             engine,
             "ALTER TABLE t ADD COLUMN bad3 SMALLINT DEFAULT -32768",
         );
-        // LONG -> SMALLINT without USING is not an implicit retype.
+        // Implicit LONG -> SMALLINT retype: 40000 overflows, so the
+        // whole ALTER fails atomically and `n` stays BIGINT.
         match engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT") {
-            Err(Error::TypeError(msg)) => {
-                assert!(msg.contains("without USING"), "{msg}");
+            Err(Error::Overflow(msg)) => {
+                assert!(msg.contains("smallint out of range"), "{msg}");
             }
-            other => panic!("expected TypeError(without USING), got {other:?}"),
+            other => panic!("expected Overflow for implicit smallint retype, got {other:?}"),
         }
-        // Nothing was applied: schema and data are untouched.
         assert_eq!(
             value_rows(engine, "SELECT n FROM t ORDER BY ts"),
-            vec![vec![Value::Long(5)], vec![Value::Long(40000)]]
+            vec![
+                vec![Value::Long(5)],
+                vec![Value::Long(40000)],
+                vec![Value::Null],
+                vec![Value::Long(3)],
+            ],
+            "failed retype leaves data unchanged"
         );
         assert_eq!(
             text_rows(
                 engine,
-                "SELECT data_type FROM information_schema.columns \
-                 WHERE table_name = 't' AND column_name = 'n'",
+                "SELECT data_type FROM information_schema.columns                  WHERE table_name = 't' AND column_name = 'n'",
             ),
             vec![vec![some("bigint")]]
+        );
+        // USING retype to REAL evaluates CAST per row.
+        ok(
+            engine,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE REAL              USING CAST(n AS real)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT n FROM t ORDER BY ts"),
+            vec![
+                vec![Value::Float(5.0)],
+                vec![Value::Float(40000.0)],
+                vec![Value::Null],
+                vec![Value::Float(3.0)],
+            ]
+        );
+        // Implicit SMALLINT -> INTEGER retype converts in place.
+        ok(engine, "ALTER TABLE t ALTER COLUMN s SET DATA TYPE INTEGER");
+        assert_eq!(
+            value_rows(engine, "SELECT s FROM t ORDER BY ts LIMIT 1"),
+            vec![vec![Value::Long(7)]]
         );
         assert_eq!(
             value_rows(
                 engine,
                 "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 't'",
             ),
-            vec![vec![Value::Long(2)]],
-            "no column was added by the unexecuted ALTERs"
+            vec![vec![Value::Long(5)]],
+            "ts + n + s + i + r; failed ADD COLUMNs added nothing"
+        );
+    });
+}
+
+/// ALTER TABLE execution for NUMERIC columns (task N3): ADD COLUMN
+/// with a typmod and default, implicit retypes into/out of fixed
+/// tiers (F8 and F16), typmod-only retypes (incl. the F8->F16
+/// width change), and an overflowing retype that fails atomically.
+#[test]
+fn numeric_alter_numeric_columns_execution() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (ts TIMESTAMP, n LONG, x DOUBLE)");
+        ok(
+            engine,
+            "INSERT INTO t VALUES              ('2026-12-11 10:00:00', 1, 1.5),              ('2026-12-11 10:01:00', NULL, -2.25),              ('2026-12-11 10:02:00', 1234567, 0.1)",
+        );
+        // ADD COLUMN numeric(10,2) DEFAULT fills existing rows.
+        ok(
+            engine,
+            "ALTER TABLE t ADD COLUMN amount NUMERIC(10,2) DEFAULT 2.5",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT amount FROM t ORDER BY ts"),
+            vec![vec![some("2.50")], vec![some("2.50")], vec![some("2.50")],]
+        );
+        // Omission-fill applies the numeric default on later inserts.
+        ok(
+            engine,
+            "INSERT INTO t (ts, n, x) VALUES ('2026-12-11 10:03:00', 9, 9.5)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT amount FROM t ORDER BY ts DESC LIMIT 1"),
+            vec![vec![some("2.50")]]
+        );
+        // Implicit LONG -> NUMERIC(10,2) retype (F8 tier).
+        ok(
+            engine,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(10,2)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT n FROM t ORDER BY ts"),
+            vec![
+                vec![some("1.00")],
+                vec![None],
+                vec![some("1234567.00")],
+                vec![some("9.00")],
+            ]
+        );
+        // Implicit DOUBLE -> NUMERIC(10,2): shortest-round-trip
+        // decimal conversion (0.1 stays 0.10), then typmod rounding.
+        ok(
+            engine,
+            "ALTER TABLE t ALTER COLUMN x SET DATA TYPE NUMERIC(10,2)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT x FROM t ORDER BY ts"),
+            vec![
+                vec![some("1.50")],
+                vec![some("-2.25")],
+                vec![some("0.10")],
+                vec![some("9.50")],
+            ]
+        );
+        // Typmod-only retype amount (10,2) -> (38,2) crosses F8 -> F16.
+        ok(
+            engine,
+            "ALTER TABLE t ALTER COLUMN amount SET DATA TYPE NUMERIC(38,2)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT amount FROM t ORDER BY ts LIMIT 1"),
+            vec![vec![some("2.50")]]
+        );
+        // Narrowing typmod retype n (10,2) -> (5,2) overflows on
+        // 1234567.00 and fails the whole ALTER; data is unchanged.
+        match engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(5,2)") {
+            Err(Error::Overflow(msg)) => {
+                assert!(msg.contains("numeric field overflow"), "{msg}");
+            }
+            other => panic!("expected Overflow for narrowing retype, got {other:?}"),
+        }
+        assert_eq!(
+            text_rows(engine, "SELECT n FROM t ORDER BY ts"),
+            vec![
+                vec![some("1.00")],
+                vec![None],
+                vec![some("1234567.00")],
+                vec![some("9.00")],
+            ],
+            "failed narrowing retype leaves values unchanged"
+        );
+        // NUMERIC -> LONG implicit retype converts back (round half
+        // away at scale 0; stored values are already integral here).
+        ok(engine, "ALTER TABLE t ALTER COLUMN n SET DATA TYPE LONG");
+        assert_eq!(
+            value_rows(engine, "SELECT n FROM t ORDER BY ts"),
+            vec![
+                vec![Value::Long(1)],
+                vec![Value::Null],
+                vec![Value::Long(1234567)],
+                vec![Value::Long(9)],
+            ]
+        );
+        // ADD COLUMN on the F16 tier without a default: NULL fill,
+        // then explicit text-parsed inserts round-trip at 16 bytes.
+        ok(engine, "ALTER TABLE t ADD COLUMN big NUMERIC(38,4)");
+        assert_eq!(
+            value_rows(engine, "SELECT big FROM t ORDER BY ts"),
+            vec![
+                vec![Value::Null],
+                vec![Value::Null],
+                vec![Value::Null],
+                vec![Value::Null],
+            ]
+        );
+        ok(
+            engine,
+            "INSERT INTO t (ts, big) VALUES              ('2026-12-11 10:04:00', '99999999999999999999999999.9999')",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT big FROM t ORDER BY ts DESC LIMIT 1"),
+            vec![vec![some("99999999999999999999999999.9999")]]
         );
     });
 }

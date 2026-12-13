@@ -67,6 +67,7 @@ fn ok(engine: &Engine, sql: &str) -> ResultSet {
         QueryResult::Command { .. } => ResultSet {
             column_names: Vec::new(),
             columns: Vec::new(),
+            column_types: Vec::new(),
         },
     }
 }
@@ -84,6 +85,17 @@ fn ok_stats(engine: &Engine, sql: &str) -> (ResultSet, esuyo_tsdb::ExecStats) {
 fn long_col(rs: &ResultSet, idx: usize) -> Vec<Option<i64>> {
     match &rs.columns[idx] {
         ResultColumn::Long(v) => v.clone(),
+        // sum(bigint) is exact numeric since task N3 (design
+        // §11.4); the sums in these tests are integral.
+        ResultColumn::Numeric(v) => v
+            .iter()
+            .map(|o| {
+                o.as_ref().map(|d| {
+                    i64::try_from(d.coeff_i128_at_scale(0).expect("integral numeric sum"))
+                        .expect("numeric sum fits i64 in test data")
+                })
+            })
+            .collect(),
         other => panic!("column {idx} is not Long: {other:?}"),
     }
 }

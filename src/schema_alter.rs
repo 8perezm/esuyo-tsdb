@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use crate::attributes::{self, GroupIndex};
 use crate::database::Database;
+use crate::decimal::{Decimal, FixedCoeff};
 use crate::error::{Error, Result};
 use crate::partition::{
     flip_current, journal_append_record, next_generation_name, resolve_storage_dir,
@@ -49,13 +50,15 @@ use crate::partition::{
 };
 use crate::repl::record::{decode_payload, encode_payload, kind_byte_of, AlterOp, RecordKind};
 use crate::sql::catalog::{Backend, MemColumn, MemSymbols, MemTable, SymSnapshot, TableHandle};
-use crate::sql::exec::{empty_column, push_typed, RawScalar};
+use crate::sql::exec::{empty_column_for_def, push_typed, RawScalar};
 use crate::sql::expr::{eval_expr, ChunkCol, ChunkView};
+use crate::sql::value::decimal_to_i64_round;
 use crate::types::{
-    checked_int, checked_short, format_schema, format_schema_with_header, parse_schema_text,
-    read_schema_file_full, stable_table_id, write_schema_file_with_header, ColumnData, ColumnDef,
-    ColumnDefault, ColumnSlice, ColumnType, Date, ParsedSchema, FLOAT_NULL, INT_NULL, LONG_NULL,
-    REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    checked_int, checked_long, checked_short, format_schema, format_schema_with_header,
+    parse_schema_text, read_schema_file_full, stable_table_id, write_schema_file_with_header,
+    ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, ParsedSchema, FLOAT_NULL,
+    INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL,
+    TIMESTAMP_NULL,
 };
 
 /// Rows streamed per chunk in builds/conversions (§4.3 uses 64k).
@@ -358,10 +361,11 @@ fn build_using_plans(
 // Typed chunk readers + scalar conversion (implicit matrix, §4.4)
 // ---------------------------------------------------------------------------
 
-/// One owned typed chunk read from a column file range. There is
-/// deliberately no NUMERIC variant: numeric coefficients are never
-/// materialised by ALTER (storage lands in tasks N3/N6), so reads of
-/// numeric columns fail cleanly with `Unsupported` instead.
+/// One owned typed chunk read from a column file range. Fixed-tier
+/// numeric columns materialise as raw coefficients at the column
+/// scale; the variable tier (precision > 38 or unconstrained) has
+/// no fixed width and is rejected by `require_fixed_width` before
+/// any chunk is read (task N6).
 enum TypedChunk {
     Bool(Vec<u8>),
     Short(Vec<i16>),
@@ -371,31 +375,21 @@ enum TypedChunk {
     Float(Vec<f64>),
     Symbol(Vec<u32>),
     Timestamp(Vec<i64>),
-}
-
-/// Clean `Unsupported` for an ALTER that would have to materialise
-/// (read, convert, fill or write values of) a NUMERIC column. The
-/// variable tier (precision > 38 or unconstrained) is rejected by
-/// [`ColumnDef::require_fixed_width`] before this helper is reached;
-/// the fixed tiers reach it because `push_typed`/slices have no
-/// numeric storage yet.
-fn numeric_alter_unsupported(def: &ColumnDef) -> Error {
-    Error::Unsupported(format!(
-        "ALTER TABLE cannot materialise NUMERIC column {:?} until numeric storage lands (tasks N3/N6)",
-        def.name
-    ))
+    Numeric8 { coeff: Vec<i64>, scale: i32 },
+    Numeric16 { coeff: Vec<i128>, scale: i32 },
 }
 
 /// Fixed width of a column ALTER may materialise values for: the
 /// variable numeric tier fails via `require_fixed_width` (never a
-/// width of 0, so callers can never divide by it), and every
-/// NUMERIC column fails cleanly with `Unsupported`.
+/// width of 0, so callers can never divide by it); fixed-tier
+/// numeric columns materialise at their 8/16-byte widths.
 fn require_materialisable_width(def: &ColumnDef) -> Result<usize> {
-    let width = def.require_fixed_width()?;
-    if def.ty == ColumnType::Numeric {
-        return Err(numeric_alter_unsupported(def));
-    }
-    Ok(width)
+    def.require_fixed_width()
+}
+
+/// Whether `def` is a 16-byte-tier numeric column (precision >= 19).
+fn numeric_is_f16(def: &ColumnDef) -> bool {
+    matches!(def.precision(), Some(p) if p >= 19)
 }
 
 impl TypedChunk {
@@ -409,6 +403,8 @@ impl TypedChunk {
             TypedChunk::Float(v) => v.len(),
             TypedChunk::Symbol(v) => v.len(),
             TypedChunk::Timestamp(v) => v.len(),
+            TypedChunk::Numeric8 { coeff, .. } => coeff.len(),
+            TypedChunk::Numeric16 { coeff, .. } => coeff.len(),
         }
     }
 
@@ -422,6 +418,14 @@ impl TypedChunk {
             TypedChunk::Float(v) => ColumnSlice::Float(v),
             TypedChunk::Symbol(v) => ColumnSlice::Symbol(v),
             TypedChunk::Timestamp(v) => ColumnSlice::Timestamp(v),
+            TypedChunk::Numeric8 { coeff, scale } => ColumnSlice::Numeric8 {
+                coeff,
+                scale: *scale,
+            },
+            TypedChunk::Numeric16 { coeff, scale } => ColumnSlice::Numeric16 {
+                coeff,
+                scale: *scale,
+            },
         }
     }
 
@@ -436,7 +440,20 @@ impl TypedChunk {
             ColumnType::Float => TypedChunk::Float(vec![FLOAT_NULL; n]),
             ColumnType::Symbol => TypedChunk::Symbol(vec![SYMBOL_NULL; n]),
             ColumnType::Timestamp => TypedChunk::Timestamp(vec![TIMESTAMP_NULL; n]),
-            ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+            ColumnType::Numeric => {
+                let scale = i32::from(def.scale());
+                if numeric_is_f16(def) {
+                    TypedChunk::Numeric16 {
+                        coeff: vec![NUMERIC16_NULL; n],
+                        scale,
+                    }
+                } else {
+                    TypedChunk::Numeric8 {
+                        coeff: vec![NUMERIC8_NULL; n],
+                        scale,
+                    }
+                }
+            }
         })
     }
 }
@@ -452,8 +469,8 @@ fn read_typed_range(
     count: usize,
 ) -> Result<TypedChunk> {
     // Variable-tier numeric fails here (`Unsupported` via
-    // `require_fixed_width`, never a width-0 division); every
-    // NUMERIC column fails cleanly until numeric storage lands.
+    // `require_fixed_width`, never a width-0 division); fixed-tier
+    // numeric reads its 8/16-byte coefficients.
     let width = require_materialisable_width(def)?;
     if count == 0 {
         return TypedChunk::filled(def, 0);
@@ -524,7 +541,30 @@ fn read_typed_range(
                 .map(|c| i64::from_le_bytes(*c))
                 .collect(),
         ),
-        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+        ColumnType::Numeric => {
+            let scale = i32::from(def.scale());
+            if numeric_is_f16(def) {
+                TypedChunk::Numeric16 {
+                    coeff: bytes[..rows * 16]
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .map(|c| i128::from_le_bytes(*c))
+                        .collect(),
+                    scale,
+                }
+            } else {
+                TypedChunk::Numeric8 {
+                    coeff: bytes[..rows * 8]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect(),
+                    scale,
+                }
+            }
+        }
     };
     if rows < count {
         let pad = count - rows;
@@ -537,6 +577,12 @@ fn read_typed_range(
             TypedChunk::Float(v) => v.extend(std::iter::repeat_n(FLOAT_NULL, pad)),
             TypedChunk::Symbol(v) => v.extend(std::iter::repeat_n(SYMBOL_NULL, pad)),
             TypedChunk::Timestamp(v) => v.extend(std::iter::repeat_n(TIMESTAMP_NULL, pad)),
+            TypedChunk::Numeric8 { coeff, .. } => {
+                coeff.extend(std::iter::repeat_n(NUMERIC8_NULL, pad))
+            }
+            TypedChunk::Numeric16 { coeff, .. } => {
+                coeff.extend(std::iter::repeat_n(NUMERIC16_NULL, pad))
+            }
         }
     }
     Ok(tc)
@@ -561,6 +607,8 @@ enum Scalar {
     #[allow(dead_code)]
     Symbol(u32),
     Timestamp(i64),
+    /// Exact-decimal value (`None` = NULL sentinel coefficient).
+    Numeric(Option<Decimal>),
 }
 
 fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
@@ -573,6 +621,16 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
         TypedChunk::Float(v) => Scalar::Float(v.get(i).copied().unwrap_or(FLOAT_NULL)),
         TypedChunk::Symbol(v) => Scalar::Symbol(v.get(i).copied().unwrap_or(SYMBOL_NULL)),
         TypedChunk::Timestamp(v) => Scalar::Timestamp(v.get(i).copied().unwrap_or(TIMESTAMP_NULL)),
+        TypedChunk::Numeric8 { coeff, scale } => Scalar::Numeric(
+            coeff
+                .get(i)
+                .and_then(|&x| (x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale))),
+        ),
+        TypedChunk::Numeric16 { coeff, scale } => Scalar::Numeric(
+            coeff
+                .get(i)
+                .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+        ),
     }
 }
 
@@ -586,6 +644,16 @@ fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
         MemColumn::Float(v) => Scalar::Float(v.get(i).copied().unwrap_or(FLOAT_NULL)),
         MemColumn::Symbol(v) => Scalar::Symbol(v.get(i).copied().unwrap_or(SYMBOL_NULL)),
         MemColumn::Timestamp(v) => Scalar::Timestamp(v.get(i).copied().unwrap_or(TIMESTAMP_NULL)),
+        MemColumn::Numeric8 { coeff, scale } => Scalar::Numeric(
+            coeff
+                .get(i)
+                .and_then(|&x| (x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale))),
+        ),
+        MemColumn::Numeric16 { coeff, scale } => Scalar::Numeric(
+            coeff
+                .get(i)
+                .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+        ),
     }
 }
 
@@ -635,6 +703,28 @@ fn trunc_checked_long(f: f64) -> Result<i64> {
     Ok(t as i64)
 }
 
+/// Exact-decimal view of one scalar for a NUMERIC target
+/// (`None` = SQL NULL): NULL sentinels stay NULL, integers widen
+/// exactly, real/double go through the shortest round-trip decimal
+/// text (PG float->numeric, decision D12), bool/symbol/timestamp
+/// sources require USING (the §4.4 implicit matrix).
+fn scalar_to_decimal_opt(s: &Scalar) -> Result<Option<Decimal>> {
+    Ok(match s {
+        Scalar::Bool(_) | Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+            return Err(type_err(format!(
+                "implicit conversion to NUMERIC from {} requires USING",
+                scalar_kind(s)
+            )))
+        }
+        Scalar::Short(n) => (*n != SHORT_NULL).then(|| Decimal::from_i64(i64::from(*n))),
+        Scalar::Int(n) => (*n != INT_NULL).then(|| Decimal::from_i64(i64::from(*n))),
+        Scalar::Long(n) => (*n != LONG_NULL).then(|| Decimal::from_i64(*n)),
+        Scalar::Real(f) => (!f.is_nan()).then(|| Decimal::from_f64(f64::from(*f))),
+        Scalar::Float(f) => (!f.is_nan()).then(|| Decimal::from_f64(*f)),
+        Scalar::Numeric(d) => d.clone(),
+    })
+}
+
 /// Implicit-matrix conversion of one scalar to bool (§4.4):
 /// NULL→false (bool has no NULL), integer→bool 0=false else true,
 /// float/real→bool likewise (NaN→false).
@@ -646,7 +736,7 @@ fn scalar_to_bool(s: &Scalar) -> Result<u8> {
         Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
         Scalar::Real(f) => u8::from(!f.is_nan() && *f != 0.0),
         Scalar::Float(f) => u8::from(!f.is_nan() && *f != 0.0),
-        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Numeric(_) => {
             return Err(type_err(format!(
                 "implicit conversion to BOOLEAN from {} requires USING",
                 scalar_kind(s)
@@ -677,6 +767,8 @@ fn scalar_to_short(s: &Scalar) -> Result<i16> {
         }
         Scalar::Real(f) => trunc_checked_short(f64::from(*f))?,
         Scalar::Float(f) => trunc_checked_short(*f)?,
+        Scalar::Numeric(None) => SHORT_NULL,
+        Scalar::Numeric(Some(d)) => checked_short(decimal_to_i64_round(d)?)?,
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to SMALLINT from {} requires USING",
@@ -707,6 +799,8 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
         }
         Scalar::Real(f) => trunc_checked_int(f64::from(*f))?,
         Scalar::Float(f) => trunc_checked_int(*f)?,
+        Scalar::Numeric(None) => INT_NULL,
+        Scalar::Numeric(Some(d)) => checked_int(decimal_to_i64_round(d)?)?,
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to INTEGER from {} requires USING",
@@ -740,6 +834,8 @@ fn scalar_to_long(s: &Scalar) -> Result<i64> {
         Scalar::Long(n) => *n,
         Scalar::Real(f) => trunc_checked_long(f64::from(*f))?,
         Scalar::Float(f) => trunc_checked_long(*f)?,
+        Scalar::Numeric(None) => LONG_NULL,
+        Scalar::Numeric(Some(d)) => checked_long(decimal_to_i64_round(d)?)?,
         Scalar::Timestamp(n) => *n,
         Scalar::Symbol(_) => {
             return Err(type_err(format!(
@@ -782,6 +878,15 @@ fn scalar_to_real(s: &Scalar) -> Result<f32> {
                 REAL_NULL
             } else {
                 *f as f32
+            }
+        }
+        Scalar::Numeric(None) => REAL_NULL,
+        Scalar::Numeric(Some(d)) => {
+            let f = d.to_f64() as f32;
+            if f.is_nan() {
+                REAL_NULL
+            } else {
+                f
             }
         }
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
@@ -827,6 +932,8 @@ fn scalar_to_float(s: &Scalar) -> Result<f64> {
             }
         }
         Scalar::Float(f) => *f,
+        Scalar::Numeric(None) => FLOAT_NULL,
+        Scalar::Numeric(Some(d)) => d.to_f64(),
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to DOUBLE from {} requires USING",
@@ -846,6 +953,7 @@ fn scalar_to_timestamp(s: &Scalar) -> Result<i64> {
         | Scalar::Int(_)
         | Scalar::Real(_)
         | Scalar::Float(_)
+        | Scalar::Numeric(_)
         | Scalar::Symbol(_) => {
             return Err(type_err(format!(
                 "implicit conversion to TIMESTAMP from {} requires USING",
@@ -865,6 +973,7 @@ fn scalar_kind(s: &Scalar) -> &'static str {
         Scalar::Float(_) => "DOUBLE",
         Scalar::Symbol(_) => "SYMBOL",
         Scalar::Timestamp(_) => "TIMESTAMP",
+        Scalar::Numeric(_) => "NUMERIC",
     }
 }
 
@@ -883,7 +992,13 @@ fn emit_scalar(def: &ColumnDef, s: &Scalar, out: &mut Vec<u8>) -> Result<()> {
                 "implicit conversion to SYMBOL requires USING".to_string(),
             ))
         }
-        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+        ColumnType::Numeric => match scalar_to_decimal_opt(s)? {
+            None => out.extend_from_slice(&null_bytes(def)?),
+            Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                FixedCoeff::F8(c) => out.extend_from_slice(&c.to_le_bytes()),
+                FixedCoeff::F16(c) => out.extend_from_slice(&c.to_le_bytes()),
+            },
+        },
     }
     Ok(())
 }
@@ -938,7 +1053,36 @@ fn mem_column_from_scalars(def: &ColumnDef, scalars: &[Scalar]) -> Result<MemCol
                 "implicit conversion to SYMBOL requires USING".to_string(),
             ))
         }
-        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+        ColumnType::Numeric => {
+            let scale = i32::from(def.scale());
+            if numeric_is_f16(def) {
+                let mut coeff = Vec::with_capacity(scalars.len());
+                for sc in scalars {
+                    coeff.push(match scalar_to_decimal_opt(sc)? {
+                        None => NUMERIC16_NULL,
+                        Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                            FixedCoeff::F16(c) => c,
+                            FixedCoeff::F8(c) => i128::from(c),
+                        },
+                    });
+                }
+                MemColumn::Numeric16 { coeff, scale }
+            } else {
+                let mut coeff = Vec::with_capacity(scalars.len());
+                for sc in scalars {
+                    coeff.push(match scalar_to_decimal_opt(sc)? {
+                        None => NUMERIC8_NULL,
+                        Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                            FixedCoeff::F8(c) => c,
+                            FixedCoeff::F16(_) => {
+                                return Err(Error::Overflow("numeric field overflow".to_string()))
+                            }
+                        },
+                    });
+                }
+                MemColumn::Numeric8 { coeff, scale }
+            }
+        }
     })
 }
 
@@ -953,7 +1097,13 @@ fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
         ColumnType::Float => FLOAT_NULL.to_bits().to_le_bytes().to_vec(),
         ColumnType::Symbol => SYMBOL_NULL.to_le_bytes().to_vec(),
         ColumnType::Timestamp => TIMESTAMP_NULL.to_le_bytes().to_vec(),
-        ColumnType::Numeric => return Err(numeric_alter_unsupported(def)),
+        ColumnType::Numeric => {
+            if numeric_is_f16(def) {
+                NUMERIC16_NULL.to_le_bytes().to_vec()
+            } else {
+                NUMERIC8_NULL.to_le_bytes().to_vec()
+            }
+        }
     })
 }
 
@@ -998,6 +1148,7 @@ fn default_row_bytes(
         | ColumnDefault::Real(_)
         | ColumnDefault::Float(_)
         | ColumnDefault::Symbol(_)
+        | ColumnDefault::Numeric(_)
         | ColumnDefault::Timestamp(_) => {}
     }
     Ok(match d {
@@ -1009,6 +1160,10 @@ fn default_row_bytes(
         ColumnDefault::Float(f) => f.to_bits().to_le_bytes().to_vec(),
         ColumnDefault::Symbol(s) => interner.intern(s)?.to_le_bytes().to_vec(),
         ColumnDefault::Timestamp(n) => n.to_le_bytes().to_vec(),
+        ColumnDefault::Numeric(d) => match d.to_fixed_coeff(def.typmod)? {
+            FixedCoeff::F8(c) => c.to_le_bytes().to_vec(),
+            FixedCoeff::F16(c) => c.to_le_bytes().to_vec(),
+        },
     })
 }
 
@@ -1078,6 +1233,16 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
                     None => SYMBOL_NULL,
                 };
                 out.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        ColumnData::Numeric8(v) => {
+            for n in v {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        ColumnData::Numeric16(v) => {
+            for n in v {
+                out.extend_from_slice(&n.to_le_bytes());
             }
         }
     }
@@ -1186,7 +1351,9 @@ fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
         | TypedChunk::Long(_)
         | TypedChunk::Real(_)
         | TypedChunk::Float(_)
-        | TypedChunk::Timestamp(_) => {
+        | TypedChunk::Timestamp(_)
+        | TypedChunk::Numeric8 { .. }
+        | TypedChunk::Numeric16 { .. } => {
             Err(Error::TypeError("expected symbol-typed read".to_string()))
         }
     }
@@ -1436,9 +1603,8 @@ fn append_converted_range(
                 while pos < end {
                     let n = CHUNK_ROWS.min(end - pos);
                     // Missing files still pad with NULL sentinels
-                    // inside `read_typed_range`; errors (e.g. a
-                    // NUMERIC basis column) propagate instead of
-                    // being masked as a fill.
+                    // inside `read_typed_range`; conversion errors
+                    // propagate instead of being masked as a fill.
                     let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
                     for c in old_schema {
                         chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
@@ -1458,7 +1624,7 @@ fn append_converted_range(
                         now_ns: 0,
                     };
                     let vec = eval_expr(expr, &chunk)?;
-                    let mut col = empty_column(final_def.ty);
+                    let mut col = empty_column_for_def(final_def);
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
                         let raw = RawScalar::from_value(&v);
@@ -1471,8 +1637,8 @@ fn append_converted_range(
                 Ok(())
             } else {
                 // Implicit matrix conversion. The destination
-                // width is required up front so a NUMERIC target
-                // fails cleanly even for an empty range.
+                // width is required up front so a variable-tier
+                // target fails cleanly even for an empty range.
                 let out_width = require_materialisable_width(final_def)?;
                 if !src_path.exists() {
                     return write_repeated(out, &null_bytes(final_def)?, count);
@@ -1759,12 +1925,25 @@ fn publish_partition(
     // file names against basis names and corrupt renames).
     let live_dir = resolve_storage_dir(part_root);
     let complete_marker = fs::read_to_string(live_dir.join(".alter-complete")).ok();
+    // The marker's txid alone does not prove this generation was
+    // built for THIS alter: a previous alter's `.alter-complete`
+    // rides along in its generation forever, so the same txid
+    // must never be recycled for a different alter (real WAL
+    // txids are unique). Require every final-schema column file
+    // to be present in the live generation (a gen built by
+    // `build_partition` always carries all of them); a stale
+    // marker from an earlier alter whose generation lacks a
+    // newly added column then falls through to the normal
+    // build+publish path instead of stranding the column.
     let flipped_pending = complete_marker.as_deref().is_some_and(|t| {
         t.lines().any(|l| {
             l.strip_prefix("txid=")
                 .is_some_and(|v| v.trim().parse::<u64>().ok() == Some(spec.txid))
         })
-    });
+    }) && spec
+        .final_schema
+        .iter()
+        .all(|c| live_dir.join(&c.name).exists());
     if flipped_pending {
         write_schema_file_with_header(
             &part_root.join(".schema"),
@@ -2547,7 +2726,9 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
                 | TypedChunk::Int(_)
                 | TypedChunk::Real(_)
                 | TypedChunk::Float(_)
-                | TypedChunk::Symbol(_) => {
+                | TypedChunk::Symbol(_)
+                | TypedChunk::Numeric8 { .. }
+                | TypedChunk::Numeric16 { .. } => {
                     return Err(Error::Unsupported(format!(
                         "SET SORTED validation is only supported on the designated timestamp column, not {:?}",
                         col.name
@@ -2578,11 +2759,11 @@ fn mem_fill(
     interner: &Interner,
     n: usize,
 ) -> Result<MemColumn> {
-    // NUMERIC fills cannot be materialised (no mem storage yet);
+    // Fixed-tier numeric fills materialise at the column scale;
     // the variable tier fails in `require_fixed_width` first.
     require_materialisable_width(def)?;
     Ok(match default {
-        None => MemColumn::filled(def.ty, n, None),
+        None => MemColumn::filled(def, n, None),
         Some(d) => {
             if d.ty() != def.ty {
                 return Err(type_err(format!(
@@ -2616,6 +2797,19 @@ fn mem_fill(
                 ColumnDefault::Float(v) => MemColumn::Float(vec![*v; n]),
                 ColumnDefault::Symbol(s) => MemColumn::Symbol(vec![interner.intern(s)?; n]),
                 ColumnDefault::Timestamp(v) => MemColumn::Timestamp(vec![*v; n]),
+                ColumnDefault::Numeric(d) => {
+                    let scale = i32::from(def.scale());
+                    match d.to_fixed_coeff(def.typmod)? {
+                        FixedCoeff::F8(c) => MemColumn::Numeric8 {
+                            coeff: vec![c; n],
+                            scale,
+                        },
+                        FixedCoeff::F16(c) => MemColumn::Numeric16 {
+                            coeff: vec![c; n],
+                            scale,
+                        },
+                    }
+                }
             }
         }
     })
@@ -2633,8 +2827,8 @@ fn transform_mem_partitions(
     mem_symbols: &MemSymbols,
 ) -> Result<BTreeMap<Date, Vec<MemColumn>>> {
     // Variable-tier numeric anywhere in the final schema fails
-    // cleanly here (never a width-0 path); materialising a
-    // NUMERIC column on the mem side is unsupported below.
+    // cleanly here (never a width-0 path); fixed-tier numeric
+    // columns materialise at their coefficient widths.
     for def in final_schema {
         def.require_fixed_width()?;
     }
@@ -2646,18 +2840,10 @@ fn transform_mem_partitions(
         let mut new_cols: Vec<MemColumn> = Vec::with_capacity(final_schema.len());
         for (fdef, action) in final_schema.iter().zip(actions.iter()) {
             let col = match action {
-                ColAction::Link { old_idx } => {
-                    if fdef.ty == ColumnType::Numeric {
-                        return Err(numeric_alter_unsupported(fdef));
-                    }
-                    cols[*old_idx].clone()
-                }
+                ColAction::Link { old_idx } => cols[*old_idx].clone(),
                 ColAction::Fill { default } => mem_fill(fdef, default, &ctx.interner, n)?,
                 ColAction::Copy { src_old_idx } => {
                     let src_def = &old_schema[*src_old_idx];
-                    if src_def.ty == ColumnType::Numeric {
-                        return Err(numeric_alter_unsupported(src_def));
-                    }
                     if src_def.ty != fdef.ty || src_def.typmod != fdef.typmod {
                         return Err(type_err(format!(
                             "implicit conversion from {} to {} requires USING",
@@ -2668,15 +2854,8 @@ fn transform_mem_partitions(
                     cols[*src_old_idx].clone()
                 }
                 ColAction::Convert { old_idx, using_sql } => {
-                    let src_def = &old_schema[*old_idx];
-                    if src_def.ty == ColumnType::Numeric {
-                        return Err(numeric_alter_unsupported(src_def));
-                    }
-                    if fdef.ty == ColumnType::Numeric {
-                        return Err(numeric_alter_unsupported(fdef));
-                    }
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
-                        let mut accumulated = empty_column(fdef.ty);
+                        let mut accumulated = empty_column_for_def(fdef);
                         let mut pos = 0usize;
                         while pos < n {
                             let len = CHUNK_ROWS.min(n - pos);

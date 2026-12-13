@@ -3800,11 +3800,23 @@ impl Partition {
         self.typed_slice(idx)
     }
 
+    /// Fixed-tier numeric (p<=18) coefficients by column name.
+    pub fn numeric8_column(&self, name: &str) -> Result<&[i64]> {
+        let idx = self.typed_index(name, ColumnType::Numeric)?;
+        self.typed_slice(idx)
+    }
+
+    /// Fixed-tier numeric (19<=p<=38) coefficients by column name.
+    pub fn numeric16_column(&self, name: &str) -> Result<&[i128]> {
+        let idx = self.typed_index(name, ColumnType::Numeric)?;
+        self.typed_slice(idx)
+    }
+
     /// Any column as a [`ColumnSlice`], dispatching on the schema type.
     pub fn column(&self, name: &str) -> Result<ColumnSlice<'_>> {
         let idx = self.column_index(name)?;
-        let ty = match self.schema.get(idx) {
-            Some(column) => column.ty,
+        let (ty, scale, precision) = match self.schema.get(idx) {
+            Some(column) => (column.ty, i32::from(column.scale()), column.precision()),
             None => return Err(Error::UnknownColumn(name.to_string())),
         };
         Ok(match ty {
@@ -3816,14 +3828,23 @@ impl Partition {
             ColumnType::Float => ColumnSlice::Float(self.float_column(name)?),
             ColumnType::Symbol => ColumnSlice::Symbol(self.symbol_column(name)?),
             ColumnType::Timestamp => ColumnSlice::Timestamp(self.timestamp_column(name)?),
-            // Numeric storage (fixed tiers and variable tier) lands
-            // in tasks N3/N6; the schema representation is already
-            // plumbed (typmod), so fail cleanly here.
-            ColumnType::Numeric => {
-                return Err(Error::Unsupported(format!(
-                    "numeric column {name:?} has no storage slice until task N3"
-                )))
-            }
+            ColumnType::Numeric => match precision {
+                Some(p) if p >= 19 => ColumnSlice::Numeric16 {
+                    coeff: self.numeric16_column(name)?,
+                    scale,
+                },
+                Some(_) => ColumnSlice::Numeric8 {
+                    coeff: self.numeric8_column(name)?,
+                    scale,
+                },
+                // Unconstrained / p>38 rows live in the variable tier
+                // (task N6); fail cleanly until then.
+                None => {
+                    return Err(Error::Unsupported(format!(
+                        "numeric column {name:?} uses the variable tier (task N6)"
+                    )))
+                }
+            },
         })
     }
 

@@ -10,11 +10,12 @@
 
 use std::sync::Arc;
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::sql::cancel::{check_token, CancelToken};
 use crate::sql::catalog::SymSnapshot;
 use crate::symbol::SharedSymbols;
-use crate::types::{checked_int, checked_short, ColumnType, Date};
+use crate::types::{checked_int, checked_short, ColumnDef, ColumnType, Date};
 
 /// Logical SQL types known to the planner. `Symbol` is the dictionary-encoded
 /// storage type (`VARCHAR`/`TEXT`/`SYMBOL` columns); `Text` is a plain
@@ -40,6 +41,9 @@ pub enum SqlType {
     Text,
     /// `TIMESTAMP` (ns since epoch); NULL is `i64::MIN`
     Timestamp,
+    /// `NUMERIC(p,s)` exact decimal; carries the PostgreSQL typmod
+    /// (`-1` = unconstrained, see `crate::types::encode_numeric_typmod`).
+    Numeric(i32),
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
 }
@@ -51,13 +55,48 @@ impl SqlType {
             ColumnType::Bool => SqlType::Bool,
             ColumnType::Short => SqlType::Short,
             ColumnType::Int => SqlType::Int,
-            // Numeric storage/SQL lands in tasks N3/N6; schema-only for
-            // now, surfaced widened to Long if ever reached.
-            ColumnType::Long | ColumnType::Numeric => SqlType::Long,
+            ColumnType::Long => SqlType::Long,
+            // Typmod unknown here; use SqlType::from_column_def where
+            // the column (and therefore its typmod) is available.
+            ColumnType::Numeric => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
             ColumnType::Real => SqlType::Real,
             ColumnType::Float => SqlType::Float,
             ColumnType::Symbol => SqlType::Symbol,
             ColumnType::Timestamp => SqlType::Timestamp,
+        }
+    }
+
+    /// Map a full column definition to its SQL type, preserving the
+    /// numeric typmod.
+    pub fn from_column_def(col: &ColumnDef) -> Self {
+        match col.ty {
+            ColumnType::Numeric => SqlType::Numeric(col.typmod),
+            other => Self::from_column_type(other),
+        }
+    }
+
+    /// PostgreSQL typmod of a numeric SQL type (`-1` unconstrained);
+    /// `None` for non-numeric types.
+    pub fn typmod(self) -> Option<i32> {
+        match self {
+            SqlType::Numeric(tm) => Some(tm),
+            _ => None,
+        }
+    }
+
+    /// Precision of a constrained numeric type; `None` otherwise.
+    pub fn precision(self) -> Option<u16> {
+        match self {
+            SqlType::Numeric(tm) => crate::types::numeric_precision(tm),
+            _ => None,
+        }
+    }
+
+    /// Scale of a numeric type (`0` when unconstrained/non-numeric).
+    pub fn scale(self) -> i16 {
+        match self {
+            SqlType::Numeric(tm) => crate::types::numeric_scale(tm),
+            _ => 0,
         }
     }
 
@@ -72,6 +111,7 @@ impl SqlType {
             SqlType::Float => Some(ColumnType::Float),
             SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
             SqlType::Timestamp => Some(ColumnType::Timestamp),
+            SqlType::Numeric(_) => Some(ColumnType::Numeric),
             SqlType::Null => None,
         }
     }
@@ -88,6 +128,7 @@ impl SqlType {
             SqlType::Symbol => "symbol",
             SqlType::Text => "text",
             SqlType::Timestamp => "timestamp",
+            SqlType::Numeric(_) => "numeric",
             SqlType::Null => "null",
         }
     }
@@ -96,7 +137,12 @@ impl SqlType {
     pub fn is_numeric(self) -> bool {
         matches!(
             self,
-            SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Real | SqlType::Float
+            SqlType::Short
+                | SqlType::Int
+                | SqlType::Long
+                | SqlType::Real
+                | SqlType::Float
+                | SqlType::Numeric(_)
         )
     }
 
@@ -127,6 +173,9 @@ pub enum Value {
     Text(String),
     /// Timestamp, nanoseconds since the Unix epoch (UTC).
     Timestamp(i64),
+    /// Exact decimal value (specials are genuine values here:
+    /// `NaN`/`±Infinity` are not NULL for numeric).
+    Numeric(Decimal),
 }
 
 impl Value {
@@ -152,6 +201,7 @@ impl Value {
             }
             Value::Text(s) => Some(s.clone()),
             Value::Timestamp(ns) => Some(format_timestamp_ns(*ns)),
+            Value::Numeric(d) => Some(d.to_display_string()),
         }
     }
 }
@@ -228,6 +278,8 @@ pub enum ResultColumn {
     },
     /// Timestamp column (ns since epoch).
     Timestamp(Vec<Option<i64>>),
+    /// Exact decimal column.
+    Numeric(Vec<Option<Decimal>>),
 }
 
 impl PartialEq for ResultColumn {
@@ -244,6 +296,9 @@ impl PartialEq for ResultColumn {
         // observable equality — the wire format still depends on the
         // concrete variant.
         if is_numeric_column(self) && is_numeric_column(other) {
+            if matches!(self, RC::Numeric(_)) || matches!(other, RC::Numeric(_)) {
+                return decimal_columns_eq(self, other);
+            }
             return numeric_columns_eq(self, other);
         }
         match (self, other) {
@@ -292,7 +347,48 @@ fn is_numeric_column(col: &ResultColumn) -> bool {
             | ResultColumn::Long(_)
             | ResultColumn::Real(_)
             | ResultColumn::Float(_)
+            | ResultColumn::Numeric(_)
     )
+}
+
+/// One numeric-family cell as an exact `Decimal` (outer `None` for
+/// non-numeric columns; float NaN cells read as NULL, mirroring
+/// [`numeric_cell`]).
+fn decimal_cell(col: &ResultColumn, i: usize) -> Option<Option<Decimal>> {
+    use ResultColumn as RC;
+    let cell = match col {
+        RC::Short(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|x| Decimal::from_i64(i64::from(x))),
+        RC::Int(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|x| Decimal::from_i64(i64::from(x))),
+        RC::Long(v) => v.get(i).copied().flatten().map(Decimal::from_i64),
+        RC::Real(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|x| !x.is_nan())
+            .map(Decimal::from_f32),
+        RC::Float(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|x| !x.is_nan())
+            .map(Decimal::from_f64),
+        RC::Numeric(v) => v.get(i).cloned().flatten(),
+        _ => return None,
+    };
+    Some(cell)
+}
+
+fn decimal_columns_eq(a: &ResultColumn, b: &ResultColumn) -> bool {
+    a.len() == b.len()
+        && (0..a.len()).all(|i| decimal_cell(a, i).flatten() == decimal_cell(b, i).flatten())
 }
 
 /// One numeric cell widened for cross-width comparison: integers exact
@@ -390,6 +486,7 @@ impl ResultColumn {
             SqlType::Long => ResultColumn::Long(Vec::new()),
             SqlType::Real => ResultColumn::Real(Vec::new()),
             SqlType::Float => ResultColumn::Float(Vec::new()),
+            SqlType::Numeric(_) => ResultColumn::Numeric(Vec::new()),
             SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
             SqlType::Symbol | SqlType::Text | SqlType::Null => ResultColumn::Text(Vec::new()),
         }
@@ -437,6 +534,7 @@ impl ResultColumn {
             ResultColumn::Text(v) => v.len(),
             ResultColumn::Symbol { ids, .. } => ids.len(),
             ResultColumn::Timestamp(v) => v.len(),
+            ResultColumn::Numeric(v) => v.len(),
         }
     }
 
@@ -458,6 +556,7 @@ impl ResultColumn {
             ResultColumn::Text(v) => v.reserve(additional),
             ResultColumn::Symbol { ids, .. } => ids.reserve(additional),
             ResultColumn::Timestamp(v) => v.reserve(additional),
+            ResultColumn::Numeric(v) => v.reserve(additional),
         }
     }
 
@@ -475,6 +574,9 @@ pub struct ResultSet {
     pub column_names: Vec<String>,
     /// Column-wise data, aligned with `column_names`.
     pub columns: Vec<ResultColumn>,
+    /// Declared output types (aligned with `column_names` when
+    /// non-empty; carries numeric typmods to the wire layer).
+    pub column_types: Vec<SqlType>,
 }
 
 impl ResultSet {
@@ -507,6 +609,7 @@ impl ResultSet {
         Ok(ResultSet {
             column_names,
             columns,
+            column_types: types.to_vec(),
         })
     }
 
@@ -541,6 +644,7 @@ impl ResultSet {
         Ok(ResultSet {
             column_names,
             columns,
+            column_types: types.to_vec(),
         })
     }
 
@@ -552,6 +656,7 @@ impl ResultSet {
                 .map(|ty| ResultColumn::empty_for_type(*ty))
                 .collect(),
             column_names,
+            column_types: types.to_vec(),
         }
     }
 
@@ -659,6 +764,10 @@ pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
             Some(Some(x)) => Value::Timestamp(*x),
             _ => Value::Null,
         },
+        ResultColumn::Numeric(v) => match v.get(i) {
+            Some(Some(d)) => Value::Numeric(d.clone()),
+            _ => Value::Null,
+        },
     }
 }
 
@@ -678,6 +787,7 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             Value::Null => v.push(None),
             Value::Long(x) => v.push(Some(checked_short(x)?)),
             Value::Float(f) => v.push(Some(checked_short(float_to_i64_round(f)?)?)),
+            Value::Numeric(d) => v.push(Some(checked_short(decimal_to_i64_round(&d)?)?)),
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in a smallint result column",
@@ -689,6 +799,7 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             Value::Null => v.push(None),
             Value::Long(x) => v.push(Some(checked_int(x)?)),
             Value::Float(f) => v.push(Some(checked_int(float_to_i64_round(f)?)?)),
+            Value::Numeric(d) => v.push(Some(checked_int(decimal_to_i64_round(&d)?)?)),
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in an integer result column",
@@ -703,6 +814,7 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             // to borrowed column data.
             Value::Long(x) => v.push(Some(x)),
             Value::Float(f) => v.push(Some(float_to_i64_round(f)?)),
+            Value::Numeric(d) => v.push(Some(decimal_to_i64_round(&d)?)),
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in a long result column",
@@ -714,6 +826,10 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             Value::Null => v.push(None),
             Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f as f32) }),
             Value::Long(x) => v.push(Some(x as f32)),
+            Value::Numeric(d) => {
+                let f = d.to_f64() as f32;
+                v.push(if f.is_nan() { None } else { Some(f) })
+            }
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in a real result column",
@@ -725,6 +841,10 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             Value::Null => v.push(None),
             Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f) }),
             Value::Long(x) => v.push(Some(x as f64)),
+            Value::Numeric(d) => {
+                let f = d.to_f64();
+                v.push(if f.is_nan() { None } else { Some(f) })
+            }
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in a float result column",
@@ -777,8 +897,39 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
                 )))
             }
         },
+        ResultColumn::Numeric(v) => match value {
+            Value::Null => v.push(None),
+            Value::Numeric(d) => v.push(Some(d)),
+            Value::Long(x) => v.push(Some(Decimal::from_i64(x))),
+            Value::Float(f) => v.push(Some(Decimal::from_f64(f))),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a numeric result column",
+                    value_kind(&other)
+                )))
+            }
+        },
     }
     Ok(())
+}
+
+/// Numeric→bigint conversion (PG `numeric_int8`): round half away
+/// from zero, then range-check. Specials are `42804`-class type
+/// errors (message wording avoids "overflow"/"division by zero" so
+/// the SQLSTATE mapping stays a plain type error, as in PG the
+/// *cast* of Inf fails with "cannot convert infinity to bigint"—
+/// here surfaced as a type error).
+pub(crate) fn decimal_to_i64_round(d: &Decimal) -> Result<i64> {
+    if d.is_special() {
+        return Err(Error::TypeError(format!(
+            "cannot cast numeric {d} to bigint"
+        )));
+    }
+    let rounded = d.round(0);
+    let c = rounded
+        .coeff_i128_at_scale(0)
+        .ok_or_else(|| Error::Overflow("bigint out of range".into()))?;
+    i64::try_from(c).map_err(|_| Error::Overflow("bigint out of range".into()))
 }
 
 fn value_kind(v: &Value) -> &'static str {
@@ -789,6 +940,7 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Float(_) => "double",
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
+        Value::Numeric(_) => "numeric",
     }
 }
 

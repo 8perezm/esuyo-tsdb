@@ -18,13 +18,14 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::database::Database;
+use crate::decimal::{Decimal, FixedCoeff};
 use crate::error::{Error, Result};
 use crate::partition::{DeletedState, Partition};
 use crate::table::Table;
 use crate::types::{
     checked_int, checked_long, checked_short, Batch, ColumnData, ColumnDef, ColumnSlice,
-    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL,
+    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 use super::value::Value;
@@ -168,6 +169,10 @@ pub enum MemColumn {
     Symbol(Vec<u32>),
     /// Timestamp values (ns since epoch; `i64::MIN` is NULL).
     Timestamp(Vec<i64>),
+    /// Fixed-tier numeric coefficients (p<=18), scale from typmod.
+    Numeric8 { coeff: Vec<i64>, scale: i32 },
+    /// Fixed-tier numeric coefficients (p<=38), scale from typmod.
+    Numeric16 { coeff: Vec<i128>, scale: i32 },
 }
 
 impl MemColumn {
@@ -182,6 +187,8 @@ impl MemColumn {
             MemColumn::Float(v) => v.len(),
             MemColumn::Symbol(v) => v.len(),
             MemColumn::Timestamp(v) => v.len(),
+            MemColumn::Numeric8 { coeff, .. } => coeff.len(),
+            MemColumn::Numeric16 { coeff, .. } => coeff.len(),
         }
     }
 
@@ -196,6 +203,14 @@ impl MemColumn {
             MemColumn::Float(v) => ColumnSlice::Float(v),
             MemColumn::Symbol(v) => ColumnSlice::Symbol(v),
             MemColumn::Timestamp(v) => ColumnSlice::Timestamp(v),
+            MemColumn::Numeric8 { coeff, scale } => ColumnSlice::Numeric8 {
+                coeff,
+                scale: *scale,
+            },
+            MemColumn::Numeric16 { coeff, scale } => ColumnSlice::Numeric16 {
+                coeff,
+                scale: *scale,
+            },
         }
     }
 
@@ -214,6 +229,14 @@ impl MemColumn {
             MemColumn::Timestamp(v) => {
                 MemColumn::Timestamp(perm.iter().map(|&i| v[i as usize]).collect())
             }
+            MemColumn::Numeric8 { coeff, scale } => MemColumn::Numeric8 {
+                coeff: perm.iter().map(|&i| coeff[i as usize]).collect(),
+                scale: *scale,
+            },
+            MemColumn::Numeric16 { coeff, scale } => MemColumn::Numeric16 {
+                coeff: perm.iter().map(|&i| coeff[i as usize]).collect(),
+                scale: *scale,
+            },
         }
     }
 
@@ -227,8 +250,31 @@ impl MemColumn {
             (MemColumn::Float(a), MemColumn::Float(b)) => a.extend(b),
             (MemColumn::Symbol(a), MemColumn::Symbol(b)) => a.extend(b),
             (MemColumn::Timestamp(a), MemColumn::Timestamp(b)) => a.extend(b),
+            (MemColumn::Numeric8 { coeff: a, .. }, MemColumn::Numeric8 { coeff: b, .. }) => {
+                a.extend(b)
+            }
+            (MemColumn::Numeric16 { coeff: a, .. }, MemColumn::Numeric16 { coeff: b, .. }) => {
+                a.extend(b)
+            }
             _ => {}
         }
+    }
+
+    fn empty_for_def(def: &ColumnDef) -> Self {
+        if def.ty == ColumnType::Numeric {
+            let scale = i32::from(def.scale());
+            return match def.precision() {
+                Some(p) if p >= 19 => MemColumn::Numeric16 {
+                    coeff: Vec::new(),
+                    scale,
+                },
+                _ => MemColumn::Numeric8 {
+                    coeff: Vec::new(),
+                    scale,
+                },
+            };
+        }
+        Self::empty_for(def.ty)
     }
 
     fn empty_for(ty: ColumnType) -> Self {
@@ -241,18 +287,20 @@ impl MemColumn {
             ColumnType::Float => MemColumn::Float(Vec::new()),
             ColumnType::Symbol => MemColumn::Symbol(Vec::new()),
             ColumnType::Timestamp => MemColumn::Timestamp(Vec::new()),
-            // Numeric storage lands in task N3; numeric columns are
-            // unreachable from DDL until then, so this placeholder
-            // is never materialised through a real schema.
-            ColumnType::Numeric => MemColumn::Long(Vec::new()),
+            // Tier/scale unknown from the bare type; schema-driven
+            // callers use `empty_for_def`.
+            ColumnType::Numeric => MemColumn::Numeric8 {
+                coeff: Vec::new(),
+                scale: 0,
+            },
         }
     }
 
     /// `n` copies of the type NULL sentinel (symbol: `symbol_idx`
     /// when given — an interned default — else `SYMBOL_NULL`).
     /// ALTER ADD COLUMN / missing-column fill for mem tables (§4.6).
-    pub(crate) fn filled(ty: ColumnType, n: usize, symbol_idx: Option<u32>) -> Self {
-        match ty {
+    pub(crate) fn filled(def: &ColumnDef, n: usize, symbol_idx: Option<u32>) -> Self {
+        match def.ty {
             ColumnType::Bool => MemColumn::Bool(vec![0; n]),
             ColumnType::Short => MemColumn::Short(vec![crate::types::SHORT_NULL; n]),
             ColumnType::Int => MemColumn::Int(vec![crate::types::INT_NULL; n]),
@@ -263,10 +311,19 @@ impl MemColumn {
                 MemColumn::Symbol(vec![symbol_idx.unwrap_or(crate::types::SYMBOL_NULL); n])
             }
             ColumnType::Timestamp => MemColumn::Timestamp(vec![crate::types::TIMESTAMP_NULL; n]),
-            // Numeric storage lands in task N3 (mirrors
-            // `empty_for`); ALTER's mem fill rejects numeric
-            // targets before ever reaching this arm.
-            ColumnType::Numeric => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
+            ColumnType::Numeric => {
+                let scale = i32::from(def.scale());
+                match def.precision() {
+                    Some(p) if p >= 19 => MemColumn::Numeric16 {
+                        coeff: vec![NUMERIC16_NULL; n],
+                        scale,
+                    },
+                    _ => MemColumn::Numeric8 {
+                        coeff: vec![NUMERIC8_NULL; n],
+                        scale,
+                    },
+                }
+            }
         }
     }
 }
@@ -421,7 +478,7 @@ impl MemTable {
         let mut partitions = self.write();
         let entry = partitions
             .entry(date)
-            .or_insert_with(|| schema.iter().map(|c| MemColumn::empty_for(c.ty)).collect());
+            .or_insert_with(|| schema.iter().map(MemColumn::empty_for_def).collect());
         for (dst, src) in entry.iter_mut().zip(columns) {
             dst.extend_from(src);
         }
@@ -449,6 +506,8 @@ impl MemTable {
                     MemColumn::Float(v) => v.truncate(keep_rows),
                     MemColumn::Symbol(v) => v.truncate(keep_rows),
                     MemColumn::Timestamp(v) => v.truncate(keep_rows),
+                    MemColumn::Numeric8 { coeff, .. } => coeff.truncate(keep_rows),
+                    MemColumn::Numeric16 { coeff, .. } => coeff.truncate(keep_rows),
                 }
             }
             let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
@@ -1996,9 +2055,10 @@ impl TableHandle {
                         ColumnType::Float => ColumnData::Float(Vec::new()),
                         ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
                         ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
-                        // Numeric storage lands in task N3 (see
-                        // `MemColumn::empty_for`).
-                        ColumnType::Numeric => ColumnData::Long(Vec::new()),
+                        ColumnType::Numeric => match c.precision() {
+                            Some(p) if p >= 19 => ColumnData::Numeric16(Vec::new()),
+                            _ => ColumnData::Numeric8(Vec::new()),
+                        },
                     })
                     .collect();
                 disk.ensure_visible_entry(epoch)?;
@@ -2018,11 +2078,8 @@ impl TableHandle {
                     return Ok(());
                 }
                 drop(guard);
-                let empty: Vec<MemColumn> = self
-                    .schema
-                    .iter()
-                    .map(|c| MemColumn::empty_for(c.ty))
-                    .collect();
+                let empty: Vec<MemColumn> =
+                    self.schema.iter().map(MemColumn::empty_for_def).collect();
                 mem.append(&self.schema, epoch, empty);
                 Ok(())
             }
@@ -2150,6 +2207,14 @@ pub(crate) fn data_to_mem_columns(
             (ColumnType::Float, ColumnData::Float(v)) => MemColumn::Float(v),
             (ColumnType::Timestamp, ColumnData::Timestamp(v)) => MemColumn::Timestamp(v),
             (ColumnType::Symbol, ColumnData::Symbol(v)) => MemColumn::Symbol(v),
+            (ColumnType::Numeric, ColumnData::Numeric8(v)) => MemColumn::Numeric8 {
+                coeff: v,
+                scale: i32::from(def.scale()),
+            },
+            (ColumnType::Numeric, ColumnData::Numeric16(v)) => MemColumn::Numeric16 {
+                coeff: v,
+                scale: i32::from(def.scale()),
+            },
             (ColumnType::Symbol, ColumnData::SymbolStr(v)) => {
                 // Per-batch repeat cache (Phase 7b): ingest batches
                 // repeat a small symbol set heavily; a capped linear
@@ -2305,12 +2370,42 @@ pub(crate) fn build_disk_columns(
                     })
                     .collect::<Result<Vec<i64>>>()?,
             ),
-            // Numeric storage lands in task N3.
             ColumnType::Numeric => {
-                return Err(Error::Unsupported(format!(
-                    "cannot insert into NUMERIC column {:?} until task N3",
-                    def.name
-                )))
+                let decimals: Vec<Option<Decimal>> = rows
+                    .iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(None),
+                        other => Ok(Some(value_to_decimal(other)?)),
+                    })
+                    .collect::<Result<Vec<Option<Decimal>>>>()?;
+                match def.precision() {
+                    Some(p) if p >= 19 => ColumnData::Numeric16(
+                        decimals
+                            .iter()
+                            .map(|d| match d {
+                                None => Ok(NUMERIC16_NULL),
+                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                    FixedCoeff::F16(c) => Ok(c),
+                                    FixedCoeff::F8(c) => Ok(i128::from(c)),
+                                },
+                            })
+                            .collect::<Result<Vec<i128>>>()?,
+                    ),
+                    _ => ColumnData::Numeric8(
+                        decimals
+                            .iter()
+                            .map(|d| match d {
+                                None => Ok(NUMERIC8_NULL),
+                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                    FixedCoeff::F8(c) => Ok(c),
+                                    FixedCoeff::F16(_) => {
+                                        Err(Error::Overflow("numeric field overflow".into()))
+                                    }
+                                },
+                            })
+                            .collect::<Result<Vec<i64>>>()?,
+                    ),
+                }
             }
         };
         columns.push(column);
@@ -2447,12 +2542,45 @@ fn build_mem_columns_interner(
                     })
                     .collect::<Result<Vec<i64>>>()?,
             ),
-            // Numeric storage lands in task N3.
             ColumnType::Numeric => {
-                return Err(Error::Unsupported(format!(
-                    "cannot insert into NUMERIC column {:?} until task N3",
-                    def.name
-                )))
+                let scale = i32::from(def.scale());
+                let decimals: Vec<Option<Decimal>> = rows
+                    .iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(None),
+                        other => Ok(Some(value_to_decimal(other)?)),
+                    })
+                    .collect::<Result<Vec<Option<Decimal>>>>()?;
+                match def.precision() {
+                    Some(p) if p >= 19 => MemColumn::Numeric16 {
+                        coeff: decimals
+                            .iter()
+                            .map(|d| match d {
+                                None => Ok(NUMERIC16_NULL),
+                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                    FixedCoeff::F16(c) => Ok(c),
+                                    FixedCoeff::F8(c) => Ok(i128::from(c)),
+                                },
+                            })
+                            .collect::<Result<Vec<i128>>>()?,
+                        scale,
+                    },
+                    _ => MemColumn::Numeric8 {
+                        coeff: decimals
+                            .iter()
+                            .map(|d| match d {
+                                None => Ok(NUMERIC8_NULL),
+                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                    FixedCoeff::F8(c) => Ok(c),
+                                    FixedCoeff::F16(_) => {
+                                        Err(Error::Overflow("numeric field overflow".into()))
+                                    }
+                                },
+                            })
+                            .collect::<Result<Vec<i64>>>()?,
+                        scale,
+                    },
+                }
             }
         };
         columns.push(column);
@@ -2468,7 +2596,19 @@ fn value_desc(v: &Value) -> &'static str {
         Value::Float(_) => "double",
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
+        Value::Numeric(_) => "numeric",
     }
+}
+
+/// Exact decimal view of a legacy row-builder value.
+fn value_to_decimal(v: &Value) -> Result<Decimal> {
+    Ok(match v {
+        Value::Long(x) => Decimal::from_i64(*x),
+        Value::Float(f) => Decimal::from_f64(*f),
+        Value::Numeric(d) => d.clone(),
+        Value::Text(t) => Decimal::parse(t)?,
+        _ => return Err(Error::TypeError("cannot insert into NUMERIC column".into())),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2570,6 +2710,14 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
         ColumnSlice::Float(v) => ColumnSlice::Float(&v[..n.min(v.len())]),
         ColumnSlice::Symbol(v) => ColumnSlice::Symbol(&v[..n.min(v.len())]),
         ColumnSlice::Timestamp(v) => ColumnSlice::Timestamp(&v[..n.min(v.len())]),
+        ColumnSlice::Numeric8 { coeff, scale } => ColumnSlice::Numeric8 {
+            coeff: &coeff[..n.min(coeff.len())],
+            scale,
+        },
+        ColumnSlice::Numeric16 { coeff, scale } => ColumnSlice::Numeric16 {
+            coeff: &coeff[..n.min(coeff.len())],
+            scale,
+        },
     }
 }
 

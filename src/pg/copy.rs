@@ -14,6 +14,7 @@
 
 use pgwire::error::ErrorInfo;
 
+use crate::decimal::Decimal;
 use crate::sql::catalog::TableHandle;
 use crate::sql::exec::{CopyTxState, PartitionedColumns, RawScalar};
 use crate::sql::value::column_value;
@@ -1613,11 +1614,15 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
             let s = std::str::from_utf8(bytes).map_err(|_| utf8_err())?;
             Ok(RawScalar::Text(s))
         }
-        // Numeric binary COPY format arrives in tasks N3/N6.
-        ColumnType::Numeric => Err(data_err(format!(
-            "binary COPY into NUMERIC column {:?} is not supported until task N3",
-            def.name
-        ))),
+        ColumnType::Numeric => {
+            let d = Decimal::from_pg_binary(bytes).map_err(|e| {
+                data_err(format!(
+                    "invalid binary numeric for column {:?}: {e}",
+                    def.name
+                ))
+            })?;
+            Ok(RawScalar::Numeric(d))
+        }
     }
 }
 
@@ -1900,9 +1905,16 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
                 out.extend_from_slice(text.as_bytes());
             }
         }
-        // Numeric binary COPY OUT arrives in tasks N3/N6; emit an
-        // empty payload (length 0) rather than the wrong bytes.
-        ColumnType::Numeric => {}
+        ColumnType::Numeric => {
+            let d = match value {
+                Value::Numeric(d) => d.clone(),
+                Value::Long(n) => Decimal::from_i64(*n),
+                Value::Float(f) => Decimal::from_f64(*f),
+                Value::Text(t) => Decimal::parse(t).unwrap_or_else(|_| Decimal::zero(0)),
+                _ => Decimal::zero(0),
+            };
+            out.extend_from_slice(&d.to_pg_binary());
+        }
     }
     let len = (out.len() - start - 4) as i32;
     out[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -2802,6 +2814,212 @@ mod tests {
             assert!(state.error.is_none(), "{fmt_sql}: {:?}", state.error);
         }
         assert_eq!(row_count(&engine, "fuzz_t"), 2 + 6);
+    }
+
+    #[test]
+    fn numeric_copy_binary_and_text_roundtrip() {
+        // Task N3 (§12.4/§12.5): PG binary numeric (OID 1700) COPY IN
+        // decodes via Decimal::from_pg_binary, text COPY IN parses,
+        // COPY OUT binary encodes via to_pg_binary, and malformed
+        // binary numerics are data errors (22P02), never panics.
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute("CREATE TABLE num_t (ts TIMESTAMP, amount NUMERIC(10,2), big NUMERIC(38,4))")
+            .expect("create num_t");
+        // Binary COPY timestamps are i64 µs since 2000-01-01 UTC:
+        // 2026-12-11 10:00:00 UTC.
+        let base: i64 = 850_298_400_000_000;
+        let dec = |s: &str| Decimal::parse(s).expect("decimal");
+        let bin_rows: [(i64, Option<Decimal>, Option<Decimal>); 3] = [
+            (
+                base,
+                Some(dec("1.01")),
+                Some(dec("123456789012345678901234567890.1234")),
+            ),
+            (base + 60_000_000, Some(dec("-2.50")), None),
+            (base + 120_000_000, None, Some(dec("1.5"))),
+        ];
+        let mut payload = BINARY_HEADER.to_vec();
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        for (ts, amount, big) in &bin_rows {
+            payload.extend_from_slice(&3i16.to_be_bytes());
+            payload.extend_from_slice(&8i32.to_be_bytes());
+            payload.extend_from_slice(&ts.to_be_bytes());
+            for field in [amount, big] {
+                match field {
+                    None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(d) => {
+                        let bin = d.to_pg_binary();
+                        payload.extend_from_slice(&(bin.len() as i32).to_be_bytes());
+                        payload.extend_from_slice(&bin);
+                    }
+                }
+            }
+        }
+        payload.extend_from_slice(&(-1i16).to_be_bytes());
+        let mut state = make_state(
+            engine.clone(),
+            "COPY num_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        state.feed(&engine, &payload);
+        assert!(state.error.is_none(), "binary COPY IN: {:?}", state.error);
+        let n = state.finish(&engine);
+        assert_eq!(n, 3, "binary COPY IN rows (err={:?})", state.error);
+        assert_eq!(
+            text_rows(&engine, "SELECT amount, big FROM num_t ORDER BY ts"),
+            vec![
+                vec![
+                    Some("1.01".to_string()),
+                    Some("123456789012345678901234567890.1234".to_string())
+                ],
+                vec![Some("-2.50".to_string()), None],
+                vec![None, Some("1.5000".to_string())],
+            ],
+            "binary COPY IN stored values (typmod scales applied)"
+        );
+        // Text COPY IN parses decimal text at storage conversion.
+        let mut text_state = make_state(engine.clone(), "COPY num_t FROM STDIN", 100);
+        text_state.feed(
+            &engine,
+            b"2026-12-11 10:03:00\t3.33\t0.0001\n2026-12-11 10:04:00\t\\N\t\\N\n",
+        );
+        assert_eq!(text_state.finish(&engine), 2, "text COPY IN rows");
+        assert!(
+            text_state.error.is_none(),
+            "text COPY IN: {:?}",
+            text_state.error
+        );
+        // Binary COPY OUT round-trips through from_pg_binary.
+        let spec = parse_copy_spec("COPY num_t TO STDOUT WITH (FORMAT binary)").expect("out spec");
+        let defs = engine
+            .lookup_table("num_t")
+            .expect("handle")
+            .schema()
+            .to_vec();
+        let rs = match engine
+            .execute("SELECT ts, amount, big FROM num_t ORDER BY ts")
+            .expect("select")
+        {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        let chunks = encode_copy_out(&spec, &defs, &rs.rows(), None).expect("encode copy out");
+        let bytes = chunks.concat();
+        let mut pos = BINARY_HEADER.len() + 8; // header + 2 extension words
+        let mut decoded: Vec<(Option<Decimal>, Option<Decimal>)> = Vec::new();
+        // Encoder chunks carry no -1 trailer (pgwire appends it at
+        // the transport layer), so stop at end of buffer.
+        while pos + 2 <= bytes.len() {
+            let nfields = i16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+            if nfields == -1 {
+                break;
+            }
+            assert_eq!(nfields, 3);
+            let mut fields = Vec::new();
+            for fi in 0..3 {
+                let len = i32::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]);
+                pos += 4;
+                if len < 0 {
+                    fields.push(None);
+                } else {
+                    let raw = &bytes[pos..pos + len as usize];
+                    pos += len as usize;
+                    if fi == 0 {
+                        fields.push(None); // ts µs field, not decoded here
+                    } else {
+                        fields.push(Some(Decimal::from_pg_binary(raw).expect("decode numeric")));
+                    }
+                }
+            }
+            decoded.push((fields[1].clone(), fields[2].clone()));
+        }
+        assert_eq!(
+            decoded,
+            vec![
+                (
+                    Some(dec("1.01")),
+                    Some(dec("123456789012345678901234567890.1234"))
+                ),
+                (Some(dec("-2.50")), None),
+                (None, Some(dec("1.5"))),
+                (Some(dec("3.33")), Some(dec("0.0001"))),
+                (None, None),
+            ],
+            "binary COPY OUT values"
+        );
+        // Disk engine: binary COPY IN lands through the tx disk path
+        // (segment files + typed writes) and survives a reopen.
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let disk = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+            disk.execute(
+                "CREATE TABLE num_t (ts TIMESTAMP, amount NUMERIC(10,2), big NUMERIC(38,4))",
+            )
+            .expect("create disk num_t");
+            let mut one = BINARY_HEADER.to_vec();
+            one.extend_from_slice(&0i32.to_be_bytes());
+            one.extend_from_slice(&0i32.to_be_bytes());
+            one.extend_from_slice(&3i16.to_be_bytes());
+            one.extend_from_slice(&8i32.to_be_bytes());
+            one.extend_from_slice(&base.to_be_bytes());
+            for d in [dec("7.77"), dec("8.8888")] {
+                let bin = d.to_pg_binary();
+                one.extend_from_slice(&(bin.len() as i32).to_be_bytes());
+                one.extend_from_slice(&bin);
+            }
+            one.extend_from_slice(&(-1i16).to_be_bytes());
+            let mut st = make_state(
+                disk.clone(),
+                "COPY num_t FROM STDIN WITH (FORMAT binary)",
+                100,
+            );
+            st.feed(&disk, &one);
+            assert!(st.error.is_none(), "disk binary COPY IN: {:?}", st.error);
+            let n = st.finish(&disk);
+            assert_eq!(n, 1, "disk binary COPY IN rows (err={:?})", st.error);
+            assert_eq!(
+                text_rows(&disk, "SELECT amount, big FROM num_t"),
+                vec![vec![Some("7.77".to_string()), Some("8.8888".to_string())]],
+                "disk COPY IN stored values"
+            );
+        }
+        let disk = Engine::open(dir.path()).expect("reopen disk engine");
+        assert_eq!(
+            text_rows(&disk, "SELECT amount, big FROM num_t"),
+            vec![vec![Some("7.77".to_string()), Some("8.8888".to_string())]],
+            "disk COPY IN values survive reopen"
+        );
+        // Malformed binary numeric (truncated base-1000 digits) is a
+        // 22P02 data error at COPY IN, not a panic or silent NULL.
+        let mut bad = BINARY_HEADER.to_vec();
+        bad.extend_from_slice(&0i32.to_be_bytes());
+        bad.extend_from_slice(&0i32.to_be_bytes());
+        bad.extend_from_slice(&2i16.to_be_bytes());
+        bad.extend_from_slice(&8i32.to_be_bytes());
+        bad.extend_from_slice(&base.to_be_bytes());
+        bad.extend_from_slice(&2i32.to_be_bytes());
+        bad.extend_from_slice(&[0x7f, 0xff]); // ndigits=32767, truncated
+        bad.extend_from_slice(&(-1i32).to_be_bytes());
+        bad.extend_from_slice(&(-1i16).to_be_bytes());
+        let mut bad_state = make_state(
+            engine.clone(),
+            "COPY num_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        bad_state.feed(&engine, &bad);
+        let err = bad_state
+            .error
+            .as_ref()
+            .expect("malformed binary numeric must error");
+        assert_eq!(err.code, "22P02", "{err:?}");
     }
 
     #[test]

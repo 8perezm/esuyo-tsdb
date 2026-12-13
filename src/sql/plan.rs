@@ -15,11 +15,13 @@ use std::collections::{BTreeSet, HashMap};
 use sqlparser::ast as sast;
 use sqlparser::ast::Expr as AstExpr;
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::repl::record::AlterOp;
 use crate::types::{
-    normalize_column_ids, validate_name, validate_schema, ColumnData, ColumnDef, ColumnDefault,
-    ColumnType, Date,
+    encode_numeric_typmod, normalize_column_ids, numeric_precision, numeric_scale, validate_name,
+    validate_numeric_typmod, validate_schema, ColumnData, ColumnDef, ColumnDefault, ColumnType,
+    Date, NUMERIC_UNCONSTRAINED,
 };
 
 use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
@@ -684,7 +686,7 @@ fn columns_from_schema(
             qualifier: qualifier.to_string(),
             underlying: underlying.clone(),
             name: c.name.clone(),
-            ty: SqlType::from_column_type(c.ty),
+            ty: SqlType::from_column_def(c),
         })
         .collect()
 }
@@ -855,6 +857,53 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
             SqlType::Timestamp
         }
         _ if head.starts_with("REG") => SqlType::Long,
+        "NUMERIC" | "DECIMAL" | "DEC" => {
+            // Exact decimal with optional typmod parameters (§5.5):
+            // `numeric`, `numeric(p)`, `numeric(p,s)` (s may be
+            // negative). PG parameter-validation messages/ranges.
+            if params.is_empty() {
+                SqlType::Numeric(NUMERIC_UNCONSTRAINED)
+            } else {
+                let bad_count =
+                    || Error::TypeError(format!("invalid type modifier for numeric: {dt}"));
+                let mut it = params.split(',');
+                let p_text = it.next().ok_or_else(bad_count)?.trim();
+                let p: i64 = p_text.parse().map_err(|_| {
+                    Error::TypeError(format!(
+                        "precision for type numeric must be an integer: {p_text:?}"
+                    ))
+                })?;
+                let s_text = it.next().map(str::trim);
+                if it.next().is_some() {
+                    return Err(bad_count());
+                }
+                let s: i64 = match s_text {
+                    Some(t) => t.parse().map_err(|_| {
+                        Error::TypeError(format!(
+                            "scale for type numeric must be an integer: {t:?}"
+                        ))
+                    })?,
+                    None => 0,
+                };
+                let (Ok(p16), Ok(s16)) = (u16::try_from(p), i16::try_from(s)) else {
+                    return Err(Error::TypeError(
+                        "NUMERIC precision must be between 1 and 1000".to_string(),
+                    ));
+                };
+                if !(1..=1000).contains(&p16) {
+                    return Err(Error::TypeError(
+                        "NUMERIC precision must be between 1 and 1000".to_string(),
+                    ));
+                }
+                if !(-1000..=1000).contains(&s16) {
+                    return Err(Error::TypeError(
+                        "NUMERIC scale must be between -1000 and 1000".to_string(),
+                    ));
+                }
+                debug_assert!(validate_numeric_typmod(p16, s16));
+                SqlType::Numeric(encode_numeric_typmod(p16, s16))
+            }
+        }
         _ => return unsupported(format!("column type {dt}")),
     })
 }
@@ -1708,6 +1757,28 @@ pub fn plan_statement(
 // CREATE TABLE / INSERT planning
 // ---------------------------------------------------------------------------
 
+/// Validate that a numeric column's typmod names a supported fixed
+/// tier (design §5.5): precision ≤ 38. Larger precision and
+/// unconstrained numeric columns belong to the variable tier (task
+/// N6) and are rejected `0A000` at DDL time in N3.
+fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
+    if ty == ColumnType::Numeric {
+        match numeric_precision(typmod) {
+            Some(p) if p <= 38 => Ok(typmod),
+            Some(p) => Err(Error::Unsupported(format!(
+                "numeric({p},{}) columns require the variable-width tier (task N6)",
+                numeric_scale(typmod)
+            ))),
+            None => Err(Error::Unsupported(
+                "unconstrained numeric columns require the variable-width tier (task N6)"
+                    .to_string(),
+            )),
+        }
+    } else {
+        Ok(NUMERIC_UNCONSTRAINED)
+    }
+}
+
 fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPlan> {
     if ct.temporary {
         return unsupported("CREATE TEMPORARY TABLE");
@@ -1731,6 +1802,8 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
         let storage_ty = sql_ty
             .to_column_type()
             .ok_or_else(|| Error::Unsupported(format!("column type {}", col.data_type)))?;
+        let typmod =
+            checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
         schema.push(ColumnDef {
             name: norm_ident(&col.name),
             ty: storage_ty,
@@ -1738,7 +1811,7 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
             // later entry points normalize again idempotently.
             id: schema.len() as u32 + 1,
             default: None,
-            typmod: -1,
+            typmod,
         });
     }
     validate_schema(&schema)?;
@@ -1806,6 +1879,9 @@ enum RawAlterAction {
     RetypeColumn {
         name: String,
         new_ty: ColumnType,
+        /// Typmod for a numeric target (`NUMERIC_UNCONSTRAINED`
+        /// otherwise); tier-checked at conversion.
+        new_typmod: i32,
         using: Option<AstExpr>,
     },
     SetDefault {
@@ -1956,13 +2032,16 @@ fn noop_alter_plan(table: &str, if_table_exists: bool) -> AlterPlan {
     }
 }
 
-/// SQL type -> storage type for ALTER column definitions, mirroring
-/// `plan_create`.
-fn alter_storage_ty(dt: &sast::DataType) -> Result<ColumnType> {
+/// SQL type -> (storage type, typmod) for ALTER column definitions,
+/// mirroring `plan_create` (including the fixed-tier numeric check).
+fn alter_storage_ty(dt: &sast::DataType) -> Result<(ColumnType, i32)> {
     let sql_ty = sql_type_from_data_type(dt)?;
-    sql_ty
+    let storage_ty = sql_ty
         .to_column_type()
-        .ok_or_else(|| Error::Unsupported(format!("column type {dt}")))
+        .ok_or_else(|| Error::Unsupported(format!("column type {dt}")))?;
+    let typmod =
+        checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
+    Ok((storage_ty, typmod))
 }
 
 /// Convert one ADD COLUMN column definition: only a `DEFAULT` option
@@ -1982,13 +2061,14 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
             }
         }
     }
+    let (ty, typmod) = alter_storage_ty(&def.data_type)?;
     Ok(RawAlterAction::AddColumn {
         def: ColumnDef {
             name: norm_ident(&def.name),
-            ty: alter_storage_ty(&def.data_type)?,
+            ty,
             id: 0,
             default: None,
-            typmod: -1,
+            typmod,
         },
         default_expr,
         if_not_exists,
@@ -2044,9 +2124,11 @@ fn convert_alter_operations(
                                 None => None,
                             },
                         };
+                        let (new_ty, new_typmod) = alter_storage_ty(data_type)?;
                         raw.push(RawAlterAction::RetypeColumn {
                             name,
-                            new_ty: alter_storage_ty(data_type)?,
+                            new_ty,
+                            new_typmod,
                             using,
                         });
                     }
@@ -2109,7 +2191,8 @@ fn resolve_working(schema: &[ColumnDef], name: &str) -> Result<usize> {
 /// range checking itself happens in the conversion
 /// (`schema_alter` scalar matrix / `push_typed`), never at plan
 /// time. Conversions to/from symbol and to/from timestamp (other
-/// than long) and every NUMERIC conversion require USING.
+/// than long) require USING; numeric conversions are assignment
+/// casts in PG and are implicit (task N3).
 fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
     use ColumnType::*;
     if from == to {
@@ -2121,14 +2204,17 @@ fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
         (Short | Int | Long, Short | Int | Long | Real | Float) => true,
         (Real | Float, Short | Int | Long | Real | Float) => true,
         (Long, Timestamp) | (Timestamp, Long) => true,
+        // Exact-decimal conversions are assignment casts in PG
+        // (int/float <-> numeric, numeric <-> numeric typmod change);
+        // range/precision checking happens in the conversion.
+        (Short | Int | Long | Real | Float, Numeric) => true,
+        (Numeric, Short | Int | Long | Real | Float) => true,
         (Bool, Bool | Symbol | Timestamp | Numeric)
-        | (Short | Int | Real | Float, Symbol | Timestamp | Numeric)
-        | (Long, Symbol | Numeric)
+        | (Short | Int | Real | Float, Symbol | Timestamp)
+        | (Long, Symbol)
         | (Symbol, Bool | Short | Int | Long | Real | Float | Symbol | Timestamp | Numeric)
         | (Timestamp, Bool | Short | Int | Real | Float | Symbol | Timestamp | Numeric)
-        | (Numeric, Bool | Short | Int | Long | Real | Float | Symbol | Timestamp | Numeric) => {
-            false
-        }
+        | (Numeric, Bool | Symbol | Timestamp | Numeric) => false,
     }
 }
 
@@ -2185,7 +2271,9 @@ fn plan_alter_actions(
                     )));
                 }
                 let default = match &default_expr {
-                    Some(expr) => eval_alter_default(engine, def.ty, expr, &dict, now_ns)?,
+                    Some(expr) => {
+                        eval_alter_default(engine, def.ty, def.typmod, expr, &dict, now_ns)?
+                    }
                     None => None,
                 };
                 let col_name = def.name.clone();
@@ -2296,11 +2384,16 @@ fn plan_alter_actions(
             RawAlterAction::RetypeColumn {
                 name,
                 new_ty,
+                new_typmod,
                 using,
             } => {
                 let idx = resolve_working(&working, &name)?;
-                let (id, old_ty, col_name) =
-                    (working[idx].id, working[idx].ty, working[idx].name.clone());
+                let (id, old_ty, old_typmod, col_name) = (
+                    working[idx].id,
+                    working[idx].ty,
+                    working[idx].typmod,
+                    working[idx].name.clone(),
+                );
                 if designated_col_id(&working) == Some(id) {
                     // Designated id is immutable (design §4.7):
                     // identity without USING is a noop; anything
@@ -2330,7 +2423,9 @@ fn plan_alter_actions(
                         Some(expr.to_string())
                     }
                     None => {
-                        if old_ty == new_ty {
+                        if old_ty == new_ty
+                            && (new_ty != ColumnType::Numeric || old_typmod == new_typmod)
+                        {
                             continue; // identity retype without USING: noop
                         }
                         if !implicit_retype_ok(old_ty, new_ty) {
@@ -2342,16 +2437,19 @@ fn plan_alter_actions(
                     }
                 };
                 working[idx].ty = new_ty;
-                if new_ty != ColumnType::Numeric {
-                    // Only numeric columns carry a typmod
-                    // (`validate_schema` rejects it elsewhere);
-                    // a retype away from numeric drops it.
-                    working[idx].typmod = -1;
-                }
-                if old_ty != new_ty {
+                // Only numeric columns carry a typmod
+                // (`validate_schema` rejects it elsewhere); a retype
+                // to numeric installs the new typmod (a typmod-only
+                // change is a real retype, not a noop).
+                working[idx].typmod = if new_ty == ColumnType::Numeric {
+                    new_typmod
+                } else {
+                    NUMERIC_UNCONSTRAINED
+                };
+                if old_ty != new_ty || old_typmod != working[idx].typmod {
                     // Defaults are typed values and no cast rule is
-                    // specified for them: a type change drops the
-                    // column default.
+                    // specified for them: a type (or typmod) change
+                    // drops the column default.
                     working[idx].default = None;
                 }
                 ops.push(AlterOp::RetypeColumn {
@@ -2368,10 +2466,14 @@ fn plan_alter_actions(
             }
             RawAlterAction::SetDefault { name, expr } => {
                 let idx = resolve_working(&working, &name)?;
-                let (id, ty, col_name) =
-                    (working[idx].id, working[idx].ty, working[idx].name.clone());
+                let (id, ty, typmod, col_name) = (
+                    working[idx].id,
+                    working[idx].ty,
+                    working[idx].typmod,
+                    working[idx].name.clone(),
+                );
                 let default = match &expr {
-                    Some(e) => eval_alter_default(engine, ty, e, &dict, now_ns)?,
+                    Some(e) => eval_alter_default(engine, ty, typmod, e, &dict, now_ns)?,
                     None => None,
                 };
                 working[idx].default = default.clone();
@@ -2597,6 +2699,7 @@ fn wall_now_ns() -> i64 {
 fn eval_alter_default(
     engine: &crate::Engine,
     ty: ColumnType,
+    typmod: i32,
     expr_ast: &AstExpr,
     dict: &super::SymSnapshot,
     now_ns: i64,
@@ -2621,9 +2724,9 @@ fn eval_alter_default(
         ty,
         id: 0,
         default: None,
-        typmod: -1,
+        typmod,
     };
-    let mut col = super::exec::empty_column(ty);
+    let mut col = super::exec::empty_column_for_def(&template);
     let raw = super::exec::RawScalar::from_value(&value);
     super::exec::push_typed(&mut col, &template, &raw)?;
     // Note: `DEFAULT ''` on a symbol column stores `Symbol("")`,
@@ -2639,6 +2742,14 @@ fn eval_alter_default(
         ColumnData::SymbolStr(v) => v[0].as_ref().map(|s| ColumnDefault::Symbol(s.clone())),
         ColumnData::Timestamp(v) => Some(ColumnDefault::Timestamp(v[0])),
         ColumnData::Symbol(_) => None,
+        ColumnData::Numeric8(v) => Some(ColumnDefault::Numeric(Decimal::from_coeff8(
+            v[0],
+            i32::from(numeric_scale(typmod)),
+        ))),
+        ColumnData::Numeric16(v) => Some(ColumnDefault::Numeric(Decimal::from_coeff16(
+            v[0],
+            i32::from(numeric_scale(typmod)),
+        ))),
     })
 }
 
@@ -2711,8 +2822,17 @@ fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
                 | SqlType::Null
         ),
         Timestamp => matches!(result, SqlType::Timestamp | SqlType::Text | SqlType::Null),
-        // Numeric storage/ingest lands in tasks N3/N6.
-        Numeric => false,
+        Numeric => matches!(
+            result,
+            SqlType::Short
+                | SqlType::Int
+                | SqlType::Long
+                | SqlType::Real
+                | SqlType::Float
+                | SqlType::Numeric(_)
+                | SqlType::Text
+                | SqlType::Null
+        ),
     };
     strict
         || result
@@ -2913,7 +3033,7 @@ fn plan_insert(
                     qualifier: table.clone(),
                     underlying: None,
                     name: def.name.clone(),
-                    ty: SqlType::from_column_type(def.ty),
+                    ty: SqlType::from_column_def(def),
                 })
                 .collect();
             let mut aggregates: Vec<AggregateDef> = Vec::new();
@@ -4973,6 +5093,9 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
                 )))
             }
         },
+        // Unknown-typed literal: parsed as unconstrained numeric
+        // (the comparison itself is exact; no typmod rounding).
+        SqlType::Numeric(_) => Value::Numeric(Decimal::parse(t)?),
         _ => return Ok(expr),
     };
     Ok(Expr::Literal(v))
@@ -5006,9 +5129,16 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
         } else if ty == SqlType::Null || ty == acc {
             // keep acc
         } else if acc.is_numeric() && ty.is_numeric() {
-            // Widest numeric type wins (PG type resolution for
-            // CASE/coalesce): Float > Real > Long > Int > Short.
-            acc = numeric_widest(acc, ty);
+            if matches!(acc, SqlType::Numeric(_)) && matches!(ty, SqlType::Numeric(_)) {
+                // PG: CASE/coalesce over numerics yields an
+                // unconstrained numeric (typmods do not combine).
+                acc = SqlType::Numeric(NUMERIC_UNCONSTRAINED);
+            } else {
+                // Widest numeric type wins (PG type resolution for
+                // CASE/coalesce): Float > Numeric > Real > Long >
+                // Int > Short.
+                acc = numeric_widest(acc, ty);
+            }
         } else if is_textish(acc) && is_textish(ty) {
             acc = SqlType::Text;
         } else {
@@ -5020,8 +5150,9 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
     Ok(acc)
 }
 
-/// Widest of two numeric types (Float > Real > Long > Int > Short);
-/// non-numeric inputs are returned unchanged (callers check first).
+/// Widest of two numeric types (Float > Numeric > Real > Long >
+/// Int > Short); non-numeric inputs are returned unchanged
+/// (callers check first).
 fn numeric_widest(a: SqlType, b: SqlType) -> SqlType {
     fn rank(t: SqlType) -> u8 {
         match t {
@@ -5029,7 +5160,8 @@ fn numeric_widest(a: SqlType, b: SqlType) -> SqlType {
             SqlType::Int => 2,
             SqlType::Long => 3,
             SqlType::Real => 4,
-            SqlType::Float => 5,
+            SqlType::Numeric(_) => 5,
+            SqlType::Float => 6,
             _ => 0,
         }
     }
@@ -5069,12 +5201,20 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
     if (left.is_numeric() || left == SqlType::Null)
         && (right.is_numeric() || right == SqlType::Null)
     {
-        // PG promotion (§8.3): any Float -> Float; else any Real ->
-        // Real; else any Long -> Long; else Int (smallint operands
-        // promote to integer, so `32767::smallint + 1` does not
-        // overflow the result).
+        // PG promotion (§8.3): any Float -> Float; else any Numeric
+        // -> Numeric typmod-computed (but Numeric op Real resolves
+        // to double precision, PG's preferred-type rule); else any
+        // Real -> Real; else any Long -> Long; else Int (smallint
+        // operands promote to integer, so `32767::smallint + 1`
+        // does not overflow the result).
         return Ok(if left == SqlType::Float || right == SqlType::Float {
             SqlType::Float
+        } else if matches!(left, SqlType::Numeric(_)) || matches!(right, SqlType::Numeric(_)) {
+            if left == SqlType::Real || right == SqlType::Real {
+                SqlType::Float
+            } else {
+                SqlType::Numeric(numeric_arith_typmod(op, left, right))
+            }
         } else if left == SqlType::Real || right == SqlType::Real {
             SqlType::Real
         } else if left == SqlType::Long || right == SqlType::Long {
@@ -5086,6 +5226,42 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
     type_error(format!(
         "operator {op:?} requires numeric operands, got {left} and {right}"
     ))
+}
+
+/// Result typmod of a numeric arithmetic operation (§8.3, PG
+/// rules): `+`/`-`: `s = max(s1,s2)`, `p = max(p1-s1, p2-s2)+s+1`;
+/// `*`: `p = p1+p2+1`, `s = s1+s2`; `%`: `s = max(s1,s2)`,
+/// `p = min(p1-s1, p2-s2)+s`. Division is unconstrained (D15: the
+/// value scale comes from `select_div_scale` in `Decimal::div`).
+/// Any unconstrained (or non-numeric) operand makes the result
+/// unconstrained; out-of-range computed typmods also fall back to
+/// unconstrained rather than erroring the expression.
+fn numeric_arith_typmod(op: BinaryOp, a: SqlType, b: SqlType) -> i32 {
+    if op == BinaryOp::Divide {
+        return NUMERIC_UNCONSTRAINED;
+    }
+    let (Some(p1), Some(p2)) = (a.precision(), b.precision()) else {
+        return NUMERIC_UNCONSTRAINED;
+    };
+    let (p1, s1) = (i32::from(p1), i32::from(a.scale()));
+    let (p2, s2) = (i32::from(p2), i32::from(b.scale()));
+    let (p, s) = match op {
+        BinaryOp::Plus | BinaryOp::Minus => {
+            let s = s1.max(s2);
+            ((p1 - s1).max(p2 - s2) + s + 1, s)
+        }
+        BinaryOp::Multiply => (p1 + p2 + 1, s1 + s2),
+        BinaryOp::Modulo => {
+            let s = s1.max(s2);
+            ((p1 - s1).min(p2 - s2) + s, s)
+        }
+        _ => return NUMERIC_UNCONSTRAINED,
+    };
+    if (1..=1000).contains(&p) && (-1000..=1000).contains(&s) {
+        encode_numeric_typmod(p as u16, s as i16)
+    } else {
+        NUMERIC_UNCONSTRAINED
+    }
 }
 
 fn require_bool(ty: SqlType, context: &str) -> Result<()> {
@@ -5105,14 +5281,30 @@ fn require_numeric(ty: SqlType, context: &str) -> Result<()> {
 }
 
 fn numeric_result_ty(ty: SqlType) -> SqlType {
-    // `sum` result type (PG): smallint/integer sum to bigint (so sums
-    // do not overflow at the argument width); real sums to real;
-    // double/bigint keep their type. NULL-typed arguments keep Long
-    // (values stay NULL either way).
+    // `sum` result type (PG, §11.4): smallint/integer sum to bigint
+    // (so sums do not overflow at the argument width); bigint sums
+    // to numeric; real sums to real; double keeps its type; numeric
+    // keeps its typmod (display scale = argument scale; the sum
+    // itself is not precision-checked, per PG). NULL-typed
+    // arguments keep Long (values stay NULL either way).
     match ty {
-        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => SqlType::Long,
+        SqlType::Short | SqlType::Int | SqlType::Null => SqlType::Long,
+        SqlType::Long => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
         SqlType::Real => SqlType::Real,
         SqlType::Float => SqlType::Float,
+        other => other,
+    }
+}
+
+/// `avg` result type (PG, §11.4): integer-family and numeric inputs
+/// average to (unconstrained) numeric — exact decimal division;
+/// real/double inputs average to double precision.
+fn avg_result_ty(ty: SqlType) -> SqlType {
+    match ty {
+        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Numeric(_) | SqlType::Null => {
+            SqlType::Numeric(NUMERIC_UNCONSTRAINED)
+        }
+        SqlType::Real | SqlType::Float => SqlType::Float,
         other => other,
     }
 }
@@ -6294,11 +6486,7 @@ impl<'a> ExprPlanner<'a> {
                         }
                         AggFunc::Avg => {
                             require_numeric(a.ty(), "avg")?;
-                            // TEMPORARY (task N2, design §15): PG returns
-                            // numeric for avg(int family); N3's Decimal
-                            // completes this. Until then avg keeps its
-                            // historical Float result type.
-                            SqlType::Float
+                            avg_result_ty(a.ty())
                         }
                         AggFunc::Min | AggFunc::Max => a.ty(),
                         _ => a.ty(),
@@ -6397,10 +6585,7 @@ impl<'a> ExprPlanner<'a> {
             }
             AggFunc::Avg => {
                 require_numeric(arg.ty(), "avg")?;
-                // TEMPORARY (task N2, design §15): PG returns numeric
-                // for avg(int family); N3's Decimal completes this.
-                // Until then avg keeps its historical Float result.
-                SqlType::Float
+                avg_result_ty(arg.ty())
             }
             AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop => {
                 require_numeric(arg.ty(), func.as_str())?;

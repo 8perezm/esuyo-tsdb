@@ -14,7 +14,8 @@ use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
 use crate::types::{
-    ColumnData, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL, SHORT_NULL, SYMBOL_NULL,
+    ColumnData, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL,
+    SHORT_NULL, SYMBOL_NULL,
 };
 
 /// A deferred publish target: `(table handle, partition date,
@@ -495,6 +496,8 @@ impl crate::Engine {
                 | ColumnData::Long(_)
                 | ColumnData::Real(_)
                 | ColumnData::Float(_)
+                | ColumnData::Numeric8(_)
+                | ColumnData::Numeric16(_)
                 | ColumnData::Timestamp(_) => {}
                 ColumnData::Symbol(_) => {
                     return Err(Error::CorruptLog(
@@ -1613,6 +1616,9 @@ enum CellKey {
     Float(u64),
     SymIdx(u32),
     SymNull,
+    /// Numeric coefficient at the column scale (`None` = NULL); the
+    /// tier is fixed per column, so raw coefficients compare equal.
+    Numeric(Option<i128>),
 }
 
 /// Canonical bits for a float cell: all NaNs (the float NULL) collapse
@@ -1704,6 +1710,14 @@ fn record_row_keys(
                     .get(r)
                     .map(|&x| CellKey::Float(float_key_bits(x)))
                     .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Numeric8(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Numeric((x != NUMERIC8_NULL).then(|| i128::from(x))))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Numeric16(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x)))
+                    .ok_or_else(|| missing_cell(ci, r))?,
                 ColumnData::Symbol(v) => v
                     .get(r)
                     .map(|&x| sym_cell_key(x))
@@ -1739,6 +1753,12 @@ fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
         MemColumn::Real(v) => v
             .get(row)
             .map(|&x| CellKey::Float(float_key_bits(f64::from(x)))),
+        MemColumn::Numeric8 { coeff, .. } => coeff
+            .get(row)
+            .map(|&x| CellKey::Numeric((x != NUMERIC8_NULL).then(|| i128::from(x)))),
+        MemColumn::Numeric16 { coeff, .. } => coeff
+            .get(row)
+            .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }
@@ -1758,6 +1778,12 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
         ColumnSlice::Real(v) => v
             .get(row)
             .map(|&x| CellKey::Float(float_key_bits(f64::from(x)))),
+        ColumnSlice::Numeric8 { coeff, .. } => coeff
+            .get(row)
+            .map(|&x| CellKey::Numeric((x != NUMERIC8_NULL).then(|| i128::from(x)))),
+        ColumnSlice::Numeric16 { coeff, .. } => coeff
+            .get(row)
+            .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }

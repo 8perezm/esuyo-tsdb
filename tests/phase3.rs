@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use common::ticks::{fmt_ts, gen_ticks, Tick, NS_PER_DAY, NS_PER_SEC};
 use esuyo_tsdb::{
-    Batch, ColumnData, ColumnDef, ColumnType, Database, Date, Engine, EngineOptions, Error,
-    QueryResult, Value,
+    Batch, ColumnData, ColumnDef, ColumnType, Database, Date, Decimal, Engine, EngineOptions,
+    Error, QueryResult, Value,
 };
 
 fn ok(engine: &Engine, sql: &str) -> QueryResult {
@@ -36,12 +36,19 @@ fn val_close(exp: &Value, act: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Float(_), Value::Float(_))
         | (Value::Float(_), Value::Long(_))
-        | (Value::Long(_), Value::Float(_)) => {
+        | (Value::Long(_), Value::Float(_))
+        | (Value::Float(_), Value::Numeric(_))
+        | (Value::Numeric(_), Value::Float(_)) => {
             let (x, y) = numeric_pair(exp, act);
             let tol = 1e-9 * x.abs().max(y.abs()).max(1.0);
             (x - y).abs() <= tol
         }
         (Value::Long(a), Value::Long(b)) => a == b,
+        // Task N3 (§11.4): sum(bigint) now returns exact `Numeric`;
+        // the reference computes it as `Long`.
+        (Value::Numeric(a), Value::Numeric(b)) => a == b,
+        (Value::Long(a), Value::Numeric(b)) => *b == Decimal::from_i64(*a),
+        (Value::Numeric(a), Value::Long(b)) => *a == Decimal::from_i64(*b),
         (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
         (Value::Text(a), Value::Text(b)) => a == b,
         (Value::Bool(a), Value::Bool(b)) => a == b,
@@ -56,6 +63,7 @@ fn numeric_pair(a: &Value, b: &Value) -> (f64, f64) {
     let to_f = |v: &Value| match v {
         Value::Float(f) => *f,
         Value::Long(n) => *n as f64,
+        Value::Numeric(d) => d.to_f64(),
         _ => f64::NAN,
     };
     (to_f(a), to_f(b))

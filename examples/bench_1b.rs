@@ -1101,6 +1101,10 @@ fn cell_str(col: &ResultColumn, i: usize) -> String {
             Some(x) => format!("t{x}"),
             None => "NULL".into(),
         },
+        ResultColumn::Numeric(v) => match &v[i] {
+            Some(d) => d.to_display_string(),
+            None => "NULL".into(),
+        },
     }
 }
 fn result_checksum(rs: &ResultSet) -> (usize, u64, String) {
@@ -1215,6 +1219,10 @@ fn result_summary(rs: &ResultSet) -> String {
                 out.push_str(&format!(" c{}_n={}", j, nn));
             }
             ResultColumn::Real(v) => {
+                let nn = v.iter().filter(|x| x.is_some()).count();
+                out.push_str(&format!(" c{}_n={}", j, nn));
+            }
+            ResultColumn::Numeric(v) => {
                 let nn = v.iter().filter(|x| x.is_some()).count();
                 out.push_str(&format!(" c{}_n={}", j, nn));
             }

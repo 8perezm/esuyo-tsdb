@@ -357,7 +357,15 @@ fn try_count(engine: &Engine) -> Option<i64> {
 }
 
 fn try_sum(engine: &Engine) -> Option<i64> {
-    try_long(engine, "SELECT SUM(n) FROM trades")
+    match engine.execute("SELECT SUM(n) FROM trades") {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => Some(*n),
+            // Task N3 (§11.4): sum(bigint) returns exact numeric.
+            Some(Value::Numeric(d)) => i64::try_from(d.coeff_i128_at_scale(0)?).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 async fn wait_count(node: &RNode, want: i64, timeout: Duration) {

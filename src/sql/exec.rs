@@ -26,11 +26,12 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use crate::decimal::{Decimal, FixedCoeff};
 use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, ColumnData, ColumnDef, ColumnDefault, ColumnSlice,
-    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL,
+    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -47,8 +48,9 @@ use super::plan::{
 };
 use super::ts_syntax::FillSpec;
 use super::value::{
-    date_of_timestamp_ns, day_start_ns, float_to_i64_round, format_float, format_timestamp_ns,
-    parse_timestamp_ns, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value,
+    date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_float,
+    format_timestamp_ns, parse_timestamp_ns, ExecStats, QueryResult, ResultColumn, ResultSet,
+    SqlType, Value,
 };
 
 /// Rows per parallel chunk task.
@@ -1187,6 +1189,8 @@ pub(crate) enum RawScalar<'a> {
     Timestamp(i64),
     Text(&'a str),
     OwnedText(String),
+    /// Exact decimal (owned; expression/COPY-decoded values).
+    Numeric(Decimal),
 }
 
 impl<'a> RawScalar<'a> {
@@ -1198,6 +1202,7 @@ impl<'a> RawScalar<'a> {
             Value::Float(f) => RawScalar::Float(*f),
             Value::Text(s) => RawScalar::Text(s.as_str()),
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
+            Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         }
     }
 
@@ -1209,6 +1214,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Float(_) => "double",
             RawScalar::Text(_) | RawScalar::OwnedText(_) => "text",
             RawScalar::Timestamp(_) => "timestamp",
+            RawScalar::Numeric(_) => "numeric",
         }
     }
 
@@ -1231,6 +1237,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Timestamp(ns) => format_timestamp_ns(*ns),
             RawScalar::Text(s) => (*s).to_string(),
             RawScalar::OwnedText(s) => s.clone(),
+            RawScalar::Numeric(d) => d.to_display_string(),
         }
     }
 }
@@ -1247,6 +1254,7 @@ fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
         ColumnDefault::Float(f) => RawScalar::Float(*f),
         ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
         ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
+        ColumnDefault::Numeric(d) => RawScalar::Numeric(d.clone()),
     }
 }
 
@@ -1287,11 +1295,69 @@ pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
         ColumnType::Float => ColumnData::Float(Vec::new()),
         ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
         ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
-        // Numeric storage lands in task N3; `push_typed` rejects
-        // numeric targets until then, so this placeholder column is
-        // never pushed into through a real schema.
-        ColumnType::Numeric => ColumnData::Long(Vec::new()),
+        // Tier unknown without the typmod; callers with a column
+        // definition use `empty_column_for_def`. This placeholder is
+        // only reached for non-schema scratch columns.
+        ColumnType::Numeric => ColumnData::Numeric8(Vec::new()),
     }
+}
+
+/// [`empty_column`] for a full column definition: picks the numeric
+/// tier from the typmod (precision ≤ 18 → 8-byte coefficients).
+pub(crate) fn empty_column_for_def(def: &ColumnDef) -> ColumnData {
+    if def.ty == ColumnType::Numeric {
+        return match def.precision() {
+            Some(p) if p >= 19 => ColumnData::Numeric16(Vec::new()),
+            _ => ColumnData::Numeric8(Vec::new()),
+        };
+    }
+    empty_column(def.ty)
+}
+
+/// Exact-decimal view of an ingest scalar (`None` for SQL NULL).
+/// Text parses per PG `numeric_in`; bool/timestamp are type errors.
+fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
+    Ok(match v {
+        RawScalar::Null => None,
+        RawScalar::Long(n) => Some(Decimal::from_i64(*n)),
+        RawScalar::Float(f) => Some(Decimal::from_f64(*f)),
+        RawScalar::Numeric(d) => Some(d.clone()),
+        RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+            Some(Decimal::parse(v.as_str().unwrap_or_default())?)
+        }
+        RawScalar::Bool(_) => {
+            return Err(Error::TypeError(
+                "cannot insert boolean into NUMERIC column".into(),
+            ))
+        }
+        RawScalar::Timestamp(_) => {
+            return Err(Error::TypeError(
+                "cannot insert timestamp into NUMERIC column".into(),
+            ))
+        }
+    })
+}
+
+fn push_numeric8(out: &mut Vec<i64>, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
+    match raw_to_decimal(v)? {
+        None => out.push(NUMERIC8_NULL),
+        Some(d) => match d.to_fixed_coeff(def.typmod)? {
+            FixedCoeff::F8(c) => out.push(c),
+            FixedCoeff::F16(_) => return Err(Error::Overflow("numeric field overflow".into())),
+        },
+    }
+    Ok(())
+}
+
+fn push_numeric16(out: &mut Vec<i128>, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
+    match raw_to_decimal(v)? {
+        None => out.push(NUMERIC16_NULL),
+        Some(d) => match d.to_fixed_coeff(def.typmod)? {
+            FixedCoeff::F16(c) => out.push(c),
+            FixedCoeff::F8(c) => out.push(i128::from(c)),
+        },
+    }
+    Ok(())
 }
 
 /// Convert one scalar into the typed column vector for `def`,
@@ -1336,6 +1402,7 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(SHORT_NULL),
             RawScalar::Long(n) => out.push(checked_short(*n)?),
             RawScalar::Float(f) => out.push(checked_short(float_to_i64_round(*f)?)?),
+            RawScalar::Numeric(d) => out.push(checked_short(decimal_to_i64_round(d)?)?),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<i64>() {
@@ -1357,6 +1424,7 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(INT_NULL),
             RawScalar::Long(n) => out.push(checked_int(*n)?),
             RawScalar::Float(f) => out.push(checked_int(float_to_i64_round(*f)?)?),
+            RawScalar::Numeric(d) => out.push(checked_int(decimal_to_i64_round(d)?)?),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<i64>() {
@@ -1378,6 +1446,7 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(LONG_NULL),
             RawScalar::Long(n) => out.push(checked_long(*n)?),
             RawScalar::Float(f) => out.push(checked_long(float_to_i64_round(*f)?)?),
+            RawScalar::Numeric(d) => out.push(checked_long(decimal_to_i64_round(d)?)?),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<i64>() {
@@ -1397,6 +1466,10 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(REAL_NULL),
             RawScalar::Float(f) => out.push(if f.is_nan() { REAL_NULL } else { *f as f32 }),
             RawScalar::Long(n) => out.push(*n as f32),
+            RawScalar::Numeric(d) => {
+                let f = d.to_f64() as f32;
+                out.push(if f.is_nan() { REAL_NULL } else { f })
+            }
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<f32>() {
@@ -1416,6 +1489,7 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(FLOAT_NULL),
             RawScalar::Float(f) => out.push(*f),
             RawScalar::Long(n) => out.push(*n as f64),
+            RawScalar::Numeric(d) => out.push(d.to_f64()),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default().trim();
                 match t.parse::<f64>() {
@@ -1453,10 +1527,15 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
                 )))
             }
         },
-        // Numeric ingest arrives with the numeric tiers (task N3).
+        // Fixed-tier numeric targets (§5.3): the typmod round+check
+        // happens in `to_fixed_coeff`; specials overflow here (the
+        // fixed tiers have no special encoding until the variable
+        // tier, documented deviation).
+        (ColumnType::Numeric, ColumnData::Numeric8(out)) => push_numeric8(out, def, v)?,
+        (ColumnType::Numeric, ColumnData::Numeric16(out)) => push_numeric16(out, def, v)?,
         (ColumnType::Numeric, _) => {
             return Err(Error::Unsupported(format!(
-                "cannot insert into NUMERIC column {:?} until task N3",
+                "cannot insert into NUMERIC column {:?} (variable tier, task N6)",
                 def.name
             )))
         }
@@ -1481,6 +1560,8 @@ fn column_len(col: &ColumnData) -> usize {
         ColumnData::SymbolStr(v) => v.len(),
         ColumnData::Symbol(v) => v.len(),
         ColumnData::Timestamp(v) => v.len(),
+        ColumnData::Numeric8(v) => v.len(),
+        ColumnData::Numeric16(v) => v.len(),
     }
 }
 
@@ -1495,6 +1576,8 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
         ColumnData::SymbolStr(v) => v.truncate(len),
         ColumnData::Symbol(v) => v.truncate(len),
         ColumnData::Timestamp(v) => v.truncate(len),
+        ColumnData::Numeric8(v) => v.truncate(len),
+        ColumnData::Numeric16(v) => v.truncate(len),
     }
 }
 
@@ -1606,8 +1689,7 @@ impl PartitionedColumns {
             Some(cols) => cols,
             None => {
                 self.ordered_dates.push(date);
-                let cols: Vec<ColumnData> =
-                    self.schema.iter().map(|d| empty_column(d.ty)).collect();
+                let cols: Vec<ColumnData> = self.schema.iter().map(empty_column_for_def).collect();
                 self.by_date.insert(date, cols);
                 self.by_date.get_mut(&date).expect("just inserted")
             }
@@ -2159,7 +2241,11 @@ fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
         total += match col {
             ColumnData::Bool(_) => 1,
             ColumnData::Short(_) => 2,
-            ColumnData::Long(_) | ColumnData::Float(_) | ColumnData::Timestamp(_) => 8,
+            ColumnData::Long(_)
+            | ColumnData::Float(_)
+            | ColumnData::Timestamp(_)
+            | ColumnData::Numeric8(_) => 8,
+            ColumnData::Numeric16(_) => 16,
             ColumnData::Int(_) | ColumnData::Real(_) | ColumnData::Symbol(_) => 4,
             ColumnData::SymbolStr(v) => match v.get(row) {
                 Some(Some(s)) => 5 + s.len(),
@@ -2186,6 +2272,12 @@ fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<
             }
             ColumnData::Timestamp(v) => {
                 ColumnData::Timestamp(v.get(start..end).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::Numeric8(v) => {
+                ColumnData::Numeric8(v.get(start..end).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::Numeric16(v) => {
+                ColumnData::Numeric16(v.get(start..end).unwrap_or(&[]).to_vec())
             }
         })
         .collect()
@@ -3142,7 +3234,7 @@ fn execute_insert<'a>(
     // inserted rows, in input order, evaluated after the append.
     let capture_returning = !insert.returning.is_empty();
     let mut returning_cols: Vec<ColumnData> = if capture_returning {
-        schema.iter().map(|d| empty_column(d.ty)).collect()
+        schema.iter().map(empty_column_for_def).collect()
     } else {
         Vec::new()
     };
@@ -3205,6 +3297,7 @@ fn execute_insert<'a>(
     if capture_returning {
         return Ok(QueryResult::Rows(insert_returning_result(
             engine,
+            &schema,
             &insert.returning,
             &returning_cols,
             total as usize,
@@ -3244,6 +3337,7 @@ fn capture_inserted_row(
 /// just-interned symbol strings.
 fn insert_returning_result(
     engine: &crate::Engine,
+    schema: &[ColumnDef],
     returning: &[ProjectionItem],
     returning_cols: &[ColumnData],
     total: usize,
@@ -3267,7 +3361,7 @@ fn insert_returning_result(
     }
     let mut symbol_iter = symbol_ids.iter();
     let mut slices: Vec<Option<ChunkCol<'_>>> = Vec::with_capacity(returning_cols.len());
-    for col in returning_cols {
+    for (col, def) in returning_cols.iter().zip(schema.iter()) {
         slices.push(Some(match col {
             ColumnData::Bool(v) => ChunkCol::Storage(ColumnSlice::Bool(v)),
             ColumnData::Long(v) => ChunkCol::Storage(ColumnSlice::Long(v)),
@@ -3280,6 +3374,14 @@ fn insert_returning_result(
             ColumnData::Short(v) => ChunkCol::Storage(ColumnSlice::Short(v)),
             ColumnData::Int(v) => ChunkCol::Storage(ColumnSlice::Int(v)),
             ColumnData::Real(v) => ChunkCol::Storage(ColumnSlice::Real(v)),
+            ColumnData::Numeric8(v) => ChunkCol::Storage(ColumnSlice::Numeric8 {
+                coeff: v,
+                scale: i32::from(def.scale()),
+            }),
+            ColumnData::Numeric16(v) => ChunkCol::Storage(ColumnSlice::Numeric16 {
+                coeff: v,
+                scale: i32::from(def.scale()),
+            }),
         }));
     }
     let chunk = ChunkView {
@@ -3292,6 +3394,7 @@ fn insert_returning_result(
     };
     let mut columns = Vec::with_capacity(returning.len());
     let mut column_names = Vec::with_capacity(returning.len());
+    let mut column_types = Vec::with_capacity(returning.len());
     for item in returning {
         let vector = eval_expr(&item.expr, &chunk)?;
         columns.push(vector_to_result_column(
@@ -3301,10 +3404,12 @@ fn insert_returning_result(
             &fresh,
         ));
         column_names.push(item.name.clone());
+        column_types.push(item.expr.ty());
     }
     Ok(ResultSet {
         column_names,
         columns,
+        column_types,
     })
 }
 
@@ -3327,6 +3432,7 @@ pub(crate) enum FastCast {
     Float,
     Text,
     Timestamp,
+    Numeric,
 }
 
 #[derive(Debug, Clone)]
@@ -3659,8 +3765,10 @@ impl<'a> FastCursor<'a> {
         Some(match w {
             "bool" | "boolean" => FastCast::Bool,
             "int2" | "smallint" | "int" | "int4" | "integer" | "bigint" | "int8" => FastCast::Long,
-            "float4" | "real" | "float" | "float8" | "double" | "double precision" | "numeric"
-            | "decimal" => FastCast::Float,
+            "float4" | "real" | "float" | "float8" | "double" | "double precision" => {
+                FastCast::Float
+            }
+            "numeric" | "decimal" => FastCast::Numeric,
             "text" | "varchar" | "char" | "character" | "character varying" | "name" | "citext" => {
                 FastCast::Text
             }
@@ -4013,6 +4121,7 @@ fn apply_fast_cast(raw: RawScalar<'_>, kind: &FastCast) -> Result<RawScalar<'sta
         FastCast::Long => match &raw {
             RawScalar::Long(n) => Ok(RawScalar::Long(*n)),
             RawScalar::Float(f) => Ok(RawScalar::Long(float_to_i64_round(*f)?)),
+            RawScalar::Numeric(d) => Ok(RawScalar::Long(decimal_to_i64_round(d)?)),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = raw.as_str().unwrap_or_default().trim();
                 t.parse::<i64>()
@@ -4027,6 +4136,7 @@ fn apply_fast_cast(raw: RawScalar<'_>, kind: &FastCast) -> Result<RawScalar<'sta
         FastCast::Float => match &raw {
             RawScalar::Float(f) => Ok(RawScalar::Float(*f)),
             RawScalar::Long(n) => Ok(RawScalar::Float(*n as f64)),
+            RawScalar::Numeric(d) => Ok(RawScalar::Float(d.to_f64())),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = raw.as_str().unwrap_or_default().trim();
                 t.parse::<f64>()
@@ -4039,6 +4149,18 @@ fn apply_fast_cast(raw: RawScalar<'_>, kind: &FastCast) -> Result<RawScalar<'sta
             ))),
         },
         FastCast::Text => Ok(RawScalar::OwnedText(raw.to_text_string())),
+        FastCast::Numeric => match &raw {
+            RawScalar::Numeric(d) => Ok(RawScalar::Numeric(d.clone())),
+            RawScalar::Long(n) => Ok(RawScalar::Numeric(Decimal::from_i64(*n))),
+            RawScalar::Float(f) => Ok(RawScalar::Numeric(Decimal::from_f64(*f))),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => Ok(RawScalar::Numeric(Decimal::parse(
+                raw.as_str().unwrap_or_default().trim(),
+            )?)),
+            other => Err(Error::TypeError(format!(
+                "cannot cast {} to numeric",
+                other.kind()
+            ))),
+        },
         FastCast::Timestamp => match &raw {
             RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(*ns)),
             RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_timestamp_ns(t)?)),
@@ -4087,6 +4209,8 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
                 RawScalar::Float(s.trim().parse::<f64>().map_err(|_| {
                     Error::TypeError(format!("invalid double literal: {:?}", s.trim()))
                 })?)
+            } else if hint == Some(1700) {
+                RawScalar::Numeric(Decimal::parse(s.trim())?)
             } else if hint == Some(OID_BOOL) {
                 match parse_bool_text(s) {
                     Some(b) => RawScalar::Bool(b),
@@ -4102,6 +4226,7 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             }
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
+        Value::Numeric(d) => RawScalar::Numeric(d.clone()),
     })
 }
 
@@ -4169,6 +4294,7 @@ fn push_fast_row(
                 RawScalar::Timestamp(ns) => RawScalar::Timestamp(*ns),
                 RawScalar::Text(t) => RawScalar::Text(t),
                 RawScalar::OwnedText(s) => RawScalar::Text(s.as_str()),
+                RawScalar::Numeric(d) => RawScalar::Numeric(d.clone()),
             })
             .collect::<Vec<_>>(),
     )
@@ -5583,6 +5709,9 @@ enum KeyVal {
     Float(u64),
     Text(String),
     Timestamp(i64),
+    /// Canonical decimal key (`Decimal::canonical_key`): equal iff
+    /// the values are equal (`1.0` and `1.00` share a key).
+    Numeric(String),
 }
 
 impl KeyVal {
@@ -5598,6 +5727,7 @@ impl KeyVal {
             }),
             Value::Text(s) => KeyVal::Text(s.clone()),
             Value::Timestamp(ns) => KeyVal::Timestamp(*ns),
+            Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
         }
     }
 }
@@ -5620,8 +5750,13 @@ enum AggKind {
     Count(u64),
     SumLong(i128, u64),
     SumFloat(f64, u64),
+    /// Exact decimal sum for numeric arguments (generic path;
+    /// `agg_mode` routes numeric-arg aggregates here).
+    SumDecimal(Decimal, u64),
     AvgLong(i128, u64),
     AvgFloat(f64, u64),
+    /// Exact decimal sum+count for numeric-argument averages.
+    AvgDecimal(Decimal, u64),
     MinMax(Option<Value>, bool),
     First(Option<Value>),
     Last(Option<Value>),
@@ -5709,9 +5844,13 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         AggFunc::Sum => {
             // sum(real) accumulates in f64 and rounds to f32 at
             // finalize/append (§8.3 D16 deviation); sum(float) in f64;
-            // integer-family sums accumulate i128 (PG widens to bigint).
+            // integer-family sums accumulate i128 (PG widens to bigint,
+            // and sum(bigint) finalizes to numeric via the def type);
+            // numeric arguments accumulate exact Decimals (§11.4).
             if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 AggKind::SumFloat(0.0, 0)
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                AggKind::SumDecimal(Decimal::zero(0), 0)
             } else {
                 AggKind::SumLong(0, 0)
             }
@@ -5722,6 +5861,8 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
                 Some(SqlType::Float) | Some(SqlType::Real)
             ) {
                 AggKind::AvgFloat(0.0, 0)
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                AggKind::AvgDecimal(Decimal::zero(0), 0)
             } else {
                 AggKind::AvgLong(0, 0)
             }
@@ -5835,6 +5976,11 @@ fn update_agg(
                     *sum += value_as_f64(value)?;
                     *n += 1;
                 }
+                (AggKind::SumDecimal(sum, n), AggFunc::Sum) => {
+                    let d = value_to_decimal(value)?;
+                    *sum = sum.add(&d)?;
+                    *n += 1;
+                }
                 (AggKind::AvgLong(sum, n), AggFunc::Avg) => {
                     let v = match value {
                         Value::Long(x) => i128::from(*x),
@@ -5848,6 +5994,11 @@ fn update_agg(
                 }
                 (AggKind::AvgFloat(sum, n), AggFunc::Avg) => {
                     *sum += value_as_f64(value)?;
+                    *n += 1;
+                }
+                (AggKind::AvgDecimal(sum, n), AggFunc::Avg) => {
+                    let d = value_to_decimal(value)?;
+                    *sum = sum.add(&d)?;
                     *n += 1;
                 }
                 (AggKind::MinMax(best, is_max), AggFunc::Min | AggFunc::Max) => {
@@ -5901,8 +6052,19 @@ fn value_as_f64(value: &Value) -> Result<f64> {
     match value {
         Value::Long(x) => Ok(*x as f64),
         Value::Float(f) => Ok(*f),
+        Value::Numeric(d) => Ok(d.to_f64()),
         _ => Err(Error::TypeError("expected a numeric value".into())),
     }
+}
+
+/// Exact-decimal view of an aggregate input value.
+fn value_to_decimal(value: &Value) -> Result<Decimal> {
+    Ok(match value {
+        Value::Long(x) => Decimal::from_i64(*x),
+        Value::Float(f) => Decimal::from_f64(*f),
+        Value::Numeric(d) => d.clone(),
+        _ => return Err(Error::TypeError("expected a numeric value".into())),
+    })
 }
 
 fn float_value_to_i128(f: f64) -> Result<i128> {
@@ -5943,6 +6105,14 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         }
         (AggKind::AvgFloat(a, x), AggKind::AvgFloat(b, y)) => {
             *a += b;
+            *x += y;
+        }
+        (AggKind::SumDecimal(a, x), AggKind::SumDecimal(b, y)) => {
+            *a = a.add(&b)?;
+            *x += y;
+        }
+        (AggKind::AvgDecimal(a, x), AggKind::AvgDecimal(b, y)) => {
+            *a = a.add(&b)?;
             *x += y;
         }
         (AggKind::MinMax(dst_best, is_max), AggKind::MinMax(src_best, _)) => {
@@ -6005,17 +6175,34 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
     Ok(())
 }
 
-fn finalize_agg(state: &AggState, dict: &SymSnapshot) -> Result<Value> {
+fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Result<Value> {
     Ok(match &state.kind {
         AggKind::Count(n) => Value::Long(i64::try_from(*n).unwrap_or(i64::MAX)),
         AggKind::SumLong(sum, n) => {
             if *n == 0 {
                 Value::Null
+            } else if matches!(def.ty, SqlType::Numeric(_)) {
+                // sum(bigint) → numeric (§11.4).
+                Value::Numeric(Decimal::from_i128(*sum))
             } else {
                 Value::Long(
                     i64::try_from(*sum)
                         .map_err(|_| Error::Overflow("sum overflowed i64".into()))?,
                 )
+            }
+        }
+        AggKind::SumDecimal(sum, n) => {
+            if *n == 0 {
+                Value::Null
+            } else {
+                Value::Numeric(sum.clone())
+            }
+        }
+        AggKind::AvgDecimal(sum, n) => {
+            if *n == 0 {
+                Value::Null
+            } else {
+                Value::Numeric(sum.div(&Decimal::from_i64(*n as i64))?)
             }
         }
         AggKind::SumFloat(sum, n) => {
@@ -6028,6 +6215,9 @@ fn finalize_agg(state: &AggState, dict: &SymSnapshot) -> Result<Value> {
         AggKind::AvgLong(sum, n) => {
             if *n == 0 {
                 Value::Null
+            } else if matches!(def.ty, SqlType::Numeric(_)) {
+                // avg(integer family) → exact numeric (§11.4).
+                Value::Numeric(Decimal::from_i128(*sum).div(&Decimal::from_i64(*n as i64))?)
             } else {
                 float_value(*sum as f64 / *n as f64)
             }
@@ -6111,6 +6301,9 @@ fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value> {
         (Value::Long(x), Value::Float(y)) => float_value((*x as f64 + y) / 2.0),
         (Value::Float(x), Value::Long(y)) => float_value((x + *y as f64) / 2.0),
         (Value::Timestamp(x), Value::Timestamp(y)) => Value::Timestamp(x + (y - x) / 2),
+        (Value::Numeric(x), Value::Numeric(y)) => {
+            Value::Numeric(x.add(y)?.div(&Decimal::from_i64(2))?)
+        }
         _ => a.clone(),
     })
 }
@@ -6435,12 +6628,14 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
     }
 }
 
-fn finalize_acc(acc: &Acc) -> Result<Value> {
+fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
     Ok(match acc {
         Acc::Count(n) => Value::Long(i64::try_from(*n).unwrap_or(i64::MAX)),
         Acc::SumLong(sum, n) => {
             if *n == 0 {
                 Value::Null
+            } else if matches!(def.ty, SqlType::Numeric(_)) {
+                Value::Numeric(Decimal::from_i128(*sum))
             } else {
                 Value::Long(
                     i64::try_from(*sum)
@@ -6458,6 +6653,8 @@ fn finalize_acc(acc: &Acc) -> Result<Value> {
         Acc::AvgLong(sum, n) => {
             if *n == 0 {
                 Value::Null
+            } else if matches!(def.ty, SqlType::Numeric(_)) {
+                Value::Numeric(Decimal::from_i128(*sum).div(&Decimal::from_i64(*n as i64))?)
             } else {
                 float_value(*sum as f64 / *n as f64)
             }
@@ -8095,6 +8292,8 @@ impl KeyCol<'_> {
                     }
                 }
                 ScalarRef::Text(_) => None,
+                // Numeric keys decline the packed-gid fast path.
+                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => None,
             },
         }
     }
@@ -8434,6 +8633,27 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
         matches!(d.func, AggFunc::Min | AggFunc::Max)
             && matches!(d.ty, SqlType::Text | SqlType::Symbol)
     }) {
+        return AggMode::Generic;
+    }
+    // Numeric-argument aggregates accumulate exact Decimals in the
+    // generic path (the typed Acc kernels have no decimal state).
+    // sum(bigint)/avg(int) keep their i128 typed kernels and finalize
+    // to numeric via the def result type.
+    if plan
+        .aggregates
+        .iter()
+        .any(|d| matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))))
+    {
+        return AggMode::Generic;
+    }
+    // Numeric group keys have no packed-word representation (F16
+    // coefficients exceed u64, cross-scale keys need canonical
+    // decimals); the generic path keys them by canonical string.
+    if plan
+        .group_by
+        .iter()
+        .any(|e| matches!(e.ty(), SqlType::Numeric(_)))
+    {
         return AggMode::Generic;
     }
     if plan.group_by.len() > 4 {
@@ -9673,6 +9893,20 @@ fn vector_to_result_column(
                 .collect(),
         ),
         Vector::TimestampVec(s) => ResultColumn::Timestamp(s.clone()),
+        Vector::Numeric8Slice { coeff, scale } => ResultColumn::Numeric(
+            coeff
+                .iter()
+                .map(|&c| (c != NUMERIC8_NULL).then(|| Decimal::from_coeff8(c, *scale)))
+                .collect(),
+        ),
+        Vector::Numeric16Slice { coeff, scale } => ResultColumn::Numeric(
+            coeff
+                .iter()
+                .map(|&c| (c != NUMERIC16_NULL).then(|| Decimal::from_coeff16(c, *scale)))
+                .collect(),
+        ),
+        Vector::NumericVec(s) => ResultColumn::Numeric(s.clone()),
+        Vector::NumericOptSlice(s) => ResultColumn::Numeric(s.to_vec()),
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
@@ -9685,6 +9919,7 @@ fn vector_to_result_column(
         (ResultColumn::Real(_), SqlType::Real) => true,
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
+        (ResultColumn::Numeric(_), SqlType::Numeric(_)) => true,
         (ResultColumn::Text(_), _) => expected_text,
         (ResultColumn::Symbol { .. }, _) => expected_text,
         _ => false,
@@ -9787,6 +10022,15 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
                 }
             }
             *ids = out;
+        }
+        ResultColumn::Numeric(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x.clone());
+                }
+            }
+            *v = out;
         }
     }
 }
@@ -9915,6 +10159,7 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
             (ResultColumn::Real(a), ResultColumn::Real(mut b)) => a.append(&mut b),
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
+            (ResultColumn::Numeric(a), ResultColumn::Numeric(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
             (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => {
                 a.extend(b)
@@ -9993,6 +10238,11 @@ fn gather_result_columns(
                     .collect(),
             ),
             ResultColumn::Text(b) => ResultColumn::Text(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).cloned().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Numeric(b) => ResultColumn::Numeric(
                 perm.iter()
                     .map(|&p| b.get(p as usize).cloned().flatten())
                     .collect(),
@@ -10086,6 +10336,14 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                     ids.truncate(l);
                 }
             }
+            ResultColumn::Numeric(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
         }
     }
 }
@@ -10149,6 +10407,7 @@ fn finalize_direct_chunks(
         return Ok(ResultSet {
             column_names: plan.output_names(),
             columns: cols,
+            column_types: plan.output_types(),
         });
     }
     let nk = plan.order_by.len();
@@ -10267,6 +10526,7 @@ fn finalize_direct_chunks(
         return Ok(ResultSet {
             column_names: plan.output_names(),
             columns: cols,
+            column_types: plan.output_types(),
         });
     }
     merge_sort_cancellable(&mut perm, |&a, &b| cmp_rows(a as usize, b as usize), cancel)?;
@@ -10281,6 +10541,7 @@ fn finalize_direct_chunks(
     Ok(ResultSet {
         column_names: plan.output_names(),
         columns: cols,
+        column_types: plan.output_types(),
     })
 }
 
@@ -10897,7 +11158,8 @@ fn finalize_task_outputs(
                     let agg_values = tg
                         .accs
                         .iter()
-                        .map(finalize_acc)
+                        .zip(plan.aggregates.iter())
+                        .map(|(a, d)| finalize_acc(a, d))
                         .collect::<Result<Vec<Value>>>()?;
                     merged.push((tg.key_values, agg_values));
                 }
@@ -10952,7 +11214,8 @@ fn finalize_task_outputs(
                     let agg_values: Vec<Value> = group
                         .states
                         .iter()
-                        .map(|s| finalize_agg(s, dict_ref))
+                        .zip(plan.aggregates.iter())
+                        .map(|(s, d)| finalize_agg(s, d, dict_ref))
                         .collect::<Result<Vec<Value>>>()?;
                     merged.push((group.key_values.clone(), agg_values));
                 }
@@ -10964,8 +11227,7 @@ fn finalize_task_outputs(
             let agg_values: Vec<Value> = plan
                 .aggregates
                 .iter()
-                .map(fresh_acc)
-                .map(|a| finalize_acc(&a))
+                .map(|d| finalize_acc(&fresh_acc(d), d))
                 .collect::<Result<Vec<Value>>>()?;
             merged.push((Vec::new(), agg_values));
         }
@@ -11073,7 +11335,8 @@ fn finish_with_no_sources(plan: &SelectPlan, dict: &SymSnapshot, now_ns: i64) ->
     let states: Vec<AggState> = plan.aggregates.iter().map(fresh_agg_state).collect();
     let agg_values: Vec<Value> = states
         .iter()
-        .map(|s| finalize_agg(s, dict))
+        .zip(plan.aggregates.iter())
+        .map(|(s, d)| finalize_agg(s, d, dict))
         .collect::<Result<Vec<Value>>>()?;
     if let Some(having) = &plan.having {
         let verdict = eval_group_expr(having, &plan.group_by, &[], &agg_values, dict, now_ns)?;
@@ -11176,6 +11439,7 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
                 RelCol::Text(_),
                 SqlType::Symbol | SqlType::Text | SqlType::Null
             )
+            | (RelCol::Numeric(_), SqlType::Numeric(_))
     )
 }
 
@@ -11247,6 +11511,9 @@ fn relcol_to_result_column(
         (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
             ResultColumn::Text(v[..n.min(v.len())].to_vec())
         }
+        (RelCol::Numeric(v), SqlType::Numeric(_)) => {
+            ResultColumn::Numeric(v[..n.min(v.len())].to_vec())
+        }
         _ => return None,
     })
 }
@@ -11300,6 +11567,15 @@ fn relcol_key_cmp(
             (va.is_none(), vb.is_none(), ord)
         }
         RelCol::Text(v) => {
+            let va = v.get(a).and_then(|o| o.as_ref());
+            let vb = v.get(b).and_then(|o| o.as_ref());
+            let ord = match (va, vb) {
+                (Some(x), Some(y)) => x.cmp(y),
+                _ => Ordering::Equal,
+            };
+            (va.is_none(), vb.is_none(), ord)
+        }
+        RelCol::Numeric(v) => {
             let va = v.get(a).and_then(|o| o.as_ref());
             let vb = v.get(b).and_then(|o| o.as_ref());
             let ord = match (va, vb) {
@@ -11561,6 +11837,7 @@ fn try_plain_relation_result(
     Ok(Some(ResultSet {
         column_names: plan.output_names(),
         columns: cols,
+        column_types: plan.output_types(),
     }))
 }
 
@@ -11855,6 +12132,16 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
+        SqlType::Numeric(_) => RelCol::Numeric(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Numeric(d) => Some(d.clone()),
+                    Value::Long(x) => Some(Decimal::from_i64(*x)),
+                    Value::Float(f) => Some(Decimal::from_f64(*f)),
+                    _ => None,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -11966,6 +12253,15 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 *slot = None;
             }
         }
+        RelCol::Numeric(o) => {
+            if let Some(slot) = o.get_mut(row) {
+                *slot = match v {
+                    WVal::I(x) => Some(Decimal::from_i64(x)),
+                    WVal::F(x) => Some(Decimal::from_f64(x)),
+                    _ => None,
+                };
+            }
+        }
     }
 }
 
@@ -11998,6 +12294,7 @@ impl WinCol<'_> {
             RelCol::Symbol(v) => Some(WinCol::S(v)),
             RelCol::Bool(v) => Some(WinCol::B(v)),
             RelCol::Text(_) => None,
+            RelCol::Numeric(_) => None,
         }
     }
 
@@ -12351,6 +12648,15 @@ fn compute_window_column_fast(
         None => None,
         Some(d) => Some(WinCol::from_rel(rel, win_plain_column(d)?)?),
     };
+    // Numeric-result windows (sum/avg over bigint or numeric
+    // arguments, task N3 §11.4) decline the typed fast path: its
+    // WVal writes have no exact-Decimal accumulator (sums beyond
+    // i64 must stay exact), so the generic Value path finalizes
+    // them. (Numeric *arguments* already decline above via
+    // `WinCol::from_rel`.)
+    if matches!(def.ty, SqlType::Numeric(_)) {
+        return None;
+    }
     // Function-specific coverage.
     match &def.func {
         WindowFunc::Agg(AggFunc::Min | AggFunc::Max) => match &arg_col {
@@ -13698,6 +14004,30 @@ fn bucket_start_ns(ts: i64, interval: i64, anchor: i64) -> i64 {
     )
 }
 
+/// LINEAR-fill interpolation between two `Numeric` anchors (task
+/// N3: `sum(bigint)`/numeric aggregates return `Numeric`, so they
+/// must interpolate like `Long` aggregates did). Exact i128
+/// coefficient arithmetic at the anchors' common scale when it
+/// fits — the same half-away adjustment as the `Long` arm —
+/// otherwise exact `Decimal` arithmetic rounded to that scale.
+/// `None` when the `Decimal` ops overflow (caller then holds the
+/// previous anchor).
+fn interp_decimal_fill(a: &Decimal, b: &Decimal, step: i128, total: i128) -> Option<Decimal> {
+    let s = a.scale().max(b.scale());
+    if let (Some(ai), Some(bi)) = (a.coeff_i128_at_scale(s), b.coeff_i128_at_scale(s)) {
+        let adj = div_round_i128(bi.checked_sub(ai)?.checked_mul(step)?, total);
+        return Some(Decimal::from_coeff16(ai.checked_add(adj)?, s));
+    }
+    let delta = b
+        .sub(a)
+        .ok()?
+        .mul(&Decimal::from_i128(step))
+        .ok()?
+        .div(&Decimal::from_i128(total))
+        .ok()?;
+    Some(a.add(&delta).ok()?.round(s))
+}
+
 fn div_round_i128(num: i128, den: i128) -> i128 {
     if den <= 0 {
         return 0;
@@ -13783,6 +14113,10 @@ fn apply_sample_fill(
                         let numeric = match &v {
                             Value::Long(_) => true,
                             Value::Float(f) => !f.is_nan(),
+                            // Task N3: bigint/numeric aggregates now
+                            // return `Numeric`; they anchor LINEAR
+                            // fill like `Long` did.
+                            Value::Numeric(d) => !d.is_special(),
                             _ => false,
                         };
                         numeric.then(|| {
@@ -13860,6 +14194,34 @@ fn apply_sample_fill(
                                     ),
                                     (Value::Float(a), Value::Long(b)) => Value::Float(
                                         a + (*b as f64 - a) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    (Value::Numeric(a), Value::Numeric(b)) => {
+                                        interp_decimal_fill(a, b, step_a, total_a)
+                                            .map(Value::Numeric)
+                                            .unwrap_or_else(|| pa_v.clone())
+                                    }
+                                    (Value::Long(a), Value::Numeric(b)) => interp_decimal_fill(
+                                        &Decimal::from_i64(*a),
+                                        b,
+                                        step_a,
+                                        total_a,
+                                    )
+                                    .map(Value::Numeric)
+                                    .unwrap_or_else(|| pa_v.clone()),
+                                    (Value::Numeric(a), Value::Long(b)) => interp_decimal_fill(
+                                        a,
+                                        &Decimal::from_i64(*b),
+                                        step_a,
+                                        total_a,
+                                    )
+                                    .map(Value::Numeric)
+                                    .unwrap_or_else(|| pa_v.clone()),
+                                    (Value::Float(a), Value::Numeric(b)) => Value::Float(
+                                        a + (b.to_f64() - a) * (step_a as f64) / (total_a as f64),
+                                    ),
+                                    (Value::Numeric(a), Value::Float(b)) => Value::Float(
+                                        a.to_f64()
+                                            + (b - a.to_f64()) * (step_a as f64) / (total_a as f64),
                                     ),
                                     _ => pa_v.clone(),
                                 }
@@ -14149,6 +14511,7 @@ fn parted_direct_agg(
         Some(ColumnSlice::Short(v)) => RunView::S(sub(v, range)),
         Some(ColumnSlice::Int(v)) => RunView::I32(sub(v, range)),
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
+        Some(ColumnSlice::Numeric8 { .. }) | Some(ColumnSlice::Numeric16 { .. }) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -14162,7 +14525,7 @@ fn parted_direct_agg(
                 RunView::I32(v) => v.iter().filter(|x| **x != INT_NULL).count() as u64,
                 RunView::Sym(v) => v.iter().filter(|x| **x != SYMBOL_NULL).count() as u64,
             };
-            finalize_acc(&Acc::Count(n))
+            finalize_acc(&Acc::Count(n), def)
         }
         AggFunc::Sum | AggFunc::Avg => {
             let float_target = if def.func == AggFunc::Sum {
@@ -14216,9 +14579,9 @@ fn parted_direct_agg(
                     _ => {}
                 }
                 if def.func == AggFunc::Sum {
-                    finalize_acc(&Acc::SumFloat(sum, n))
+                    finalize_acc(&Acc::SumFloat(sum, n), def)
                 } else {
-                    finalize_acc(&Acc::AvgFloat(sum, n))
+                    finalize_acc(&Acc::AvgFloat(sum, n), def)
                 }
             } else {
                 let (mut sum, mut n) = (0i128, 0u64);
@@ -14258,9 +14621,9 @@ fn parted_direct_agg(
                     _ => {}
                 }
                 if def.func == AggFunc::Sum {
-                    finalize_acc(&Acc::SumLong(sum, n))
+                    finalize_acc(&Acc::SumLong(sum, n), def)
                 } else {
-                    finalize_acc(&Acc::AvgLong(sum, n))
+                    finalize_acc(&Acc::AvgLong(sum, n), def)
                 }
             }
         }
@@ -14321,7 +14684,7 @@ fn parted_direct_agg(
                     }
                     _ => {}
                 }
-                finalize_acc(&Acc::MinMaxF(best, is_max))
+                finalize_acc(&Acc::MinMaxF(best, is_max), def)
             } else if def.ty == SqlType::Bool {
                 let mut best: Option<u8> = None;
                 if let RunView::B(v) = &view {
@@ -14342,7 +14705,7 @@ fn parted_direct_agg(
                         }
                     }
                 }
-                finalize_acc(&Acc::MinMaxB(best, is_max))
+                finalize_acc(&Acc::MinMaxB(best, is_max), def)
             } else {
                 let mut best: Option<i64> = None;
                 match &view {
@@ -14377,9 +14740,9 @@ fn parted_direct_agg(
                     _ => {}
                 }
                 if def.ty == SqlType::Timestamp {
-                    finalize_acc(&Acc::MinMaxTS(best, is_max))
+                    finalize_acc(&Acc::MinMaxTS(best, is_max), def)
                 } else {
-                    finalize_acc(&Acc::MinMaxI(best, is_max))
+                    finalize_acc(&Acc::MinMaxI(best, is_max), def)
                 }
             }
         }
@@ -14509,7 +14872,7 @@ fn finalize_from_stats(
     st: &ColStats,
 ) -> Result<Value> {
     match def.func {
-        AggFunc::Count => finalize_acc(&Acc::Count(st.n)),
+        AggFunc::Count => finalize_acc(&Acc::Count(st.n), def),
         AggFunc::Sum | AggFunc::Avg => {
             let float_target = if def.func == AggFunc::Sum {
                 def.ty == SqlType::Float
@@ -14518,33 +14881,33 @@ fn finalize_from_stats(
             };
             if float_target {
                 if def.func == AggFunc::Sum {
-                    finalize_acc(&Acc::SumFloat(st.f_sum, st.n))
+                    finalize_acc(&Acc::SumFloat(st.f_sum, st.n), def)
                 } else {
-                    finalize_acc(&Acc::AvgFloat(st.f_sum, st.n))
+                    finalize_acc(&Acc::AvgFloat(st.f_sum, st.n), def)
                 }
             } else if def.func == AggFunc::Sum {
-                finalize_acc(&Acc::SumLong(st.i128_sum, st.n))
+                finalize_acc(&Acc::SumLong(st.i128_sum, st.n), def)
             } else {
-                finalize_acc(&Acc::AvgLong(st.i128_sum, st.n))
+                finalize_acc(&Acc::AvgLong(st.i128_sum, st.n), def)
             }
         }
         AggFunc::Min | AggFunc::Max => {
             let is_max = def.func == AggFunc::Max;
             if def.ty == SqlType::Float {
-                finalize_acc(&Acc::MinMaxF(
-                    if is_max { st.f_max } else { st.f_min },
-                    is_max,
-                ))
+                finalize_acc(
+                    &Acc::MinMaxF(if is_max { st.f_max } else { st.f_min }, is_max),
+                    def,
+                )
             } else if def.ty == SqlType::Timestamp {
-                finalize_acc(&Acc::MinMaxTS(
-                    if is_max { st.i_max } else { st.i_min },
-                    is_max,
-                ))
+                finalize_acc(
+                    &Acc::MinMaxTS(if is_max { st.i_max } else { st.i_min }, is_max),
+                    def,
+                )
             } else {
-                finalize_acc(&Acc::MinMaxI(
-                    if is_max { st.i_max } else { st.i_min },
-                    is_max,
-                ))
+                finalize_acc(
+                    &Acc::MinMaxI(if is_max { st.i_max } else { st.i_min }, is_max),
+                    def,
+                )
             }
         }
         _ => Err(internal_err("direct parted SAMPLE BY arg shape changed")),
@@ -14869,15 +15232,18 @@ fn try_sample_by_parted(
     }
     let key_idx = sample.key_cols[0];
     // Fused-kernel shape: Count/Sum/Avg/Min/Max over plain columns.
+    // Numeric-argument aggregates decline to the generic SAMPLE BY
+    // path (the direct/fused kernels have no decimal state).
     let fused_shape = plan.aggregates.iter().all(|d| {
         matches!(
             d.func,
             AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-        ) && match &d.arg {
-            None => d.func == AggFunc::Count,
-            Some(Expr::Column { .. }) => true,
-            _ => false,
-        }
+        ) && !matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            && match &d.arg {
+                None => d.func == AggFunc::Count,
+                Some(Expr::Column { .. }) => true,
+                _ => false,
+            }
     });
     if !fused_shape {
         return None;
@@ -15100,8 +15466,8 @@ fn try_sample_by_parted(
                     Value::Timestamp(bucket)
                 });
                 row.push(key_value.clone());
-                for acc in accs.iter() {
-                    row.push(finalize_acc(acc)?);
+                for (acc, def) in accs.iter().zip(plan.aggregates.iter()) {
+                    row.push(finalize_acc(acc, def)?);
                 }
                 out_rows.push(row);
                 for (slot, def) in accs.iter_mut().zip(plan.aggregates.iter()) {
@@ -15352,6 +15718,7 @@ fn try_sample_by_streaming(
 
     // Flush helper as a macro-free closure over mutable state is awkward
     // with the scan loop; inline the flush via a small fn.
+    #[allow(clippy::too_many_arguments)]
     fn flush_bucket(
         rows_out: &mut Vec<Vec<Value>>,
         states: &mut [Option<Vec<AggState>>],
@@ -15360,6 +15727,7 @@ fn try_sample_by_streaming(
         has_key: bool,
         null_slot: usize,
         dict: &SymSnapshot,
+        defs: &[AggregateDef],
     ) -> Result<()> {
         {
             for &slot in touched.iter() {
@@ -15382,8 +15750,8 @@ fn try_sample_by_streaming(
                         });
                     }
                 }
-                for st in slot_states {
-                    row.push(finalize_agg(st, dict)?);
+                for (st, def) in slot_states.iter().zip(defs.iter()) {
+                    row.push(finalize_agg(st, def, dict)?);
                 }
                 rows_out.push(row);
             }
@@ -15492,6 +15860,7 @@ fn try_sample_by_streaming(
                             key_idx.is_some(),
                             num_slots - 1,
                             dict_ref,
+                            &plan.aggregates,
                         ) {
                             return Some(Err(e));
                         }
@@ -15547,6 +15916,7 @@ fn try_sample_by_streaming(
             key_idx.is_some(),
             num_slots - 1,
             dict_ref,
+            &plan.aggregates,
         ) {
             return Some(Err(e));
         }
@@ -15792,6 +16162,16 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
         ColumnSlice::Float(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<f64>()),
         ColumnSlice::Symbol(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<u32>()),
         ColumnSlice::Timestamp(v) => (v.len(), v.as_ptr().cast::<u8>(), std::mem::size_of::<i64>()),
+        ColumnSlice::Numeric8 { coeff, .. } => (
+            coeff.len(),
+            coeff.as_ptr().cast::<u8>(),
+            std::mem::size_of::<i64>(),
+        ),
+        ColumnSlice::Numeric16 { coeff, .. } => (
+            coeff.len(),
+            coeff.as_ptr().cast::<u8>(),
+            std::mem::size_of::<i128>(),
+        ),
     };
     if pos < len {
         // SAFETY: `pos` is in bounds for the borrowed slice, so
@@ -16190,11 +16570,7 @@ fn try_latest_on_fast(
                     gi = gj;
                 }
             }
-            let types: Vec<SqlType> = plan
-                .schema
-                .iter()
-                .map(|c| SqlType::from_column_type(c.ty))
-                .collect();
+            let types: Vec<SqlType> = plan.schema.iter().map(SqlType::from_column_def).collect();
             let mut rel = Relation::empty_with_types(&types);
             for (sidx, pos) in &selected {
                 for (j, col) in rel.cols.iter_mut().enumerate() {
@@ -16370,11 +16746,7 @@ fn try_latest_on_fast(
 
     let mut selected: Vec<(usize, usize)> = found.values().copied().collect();
     selected.sort_unstable();
-    let types: Vec<SqlType> = plan
-        .schema
-        .iter()
-        .map(|c| SqlType::from_column_type(c.ty))
-        .collect();
+    let types: Vec<SqlType> = plan.schema.iter().map(SqlType::from_column_def).collect();
     let mut rel = Relation::empty_with_types(&types);
     for (sidx, pos) in &selected {
         for (j, col) in rel.cols.iter_mut().enumerate() {
@@ -16735,6 +17107,7 @@ enum RelCol {
     Symbol(Vec<u32>),
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
+    Numeric(Vec<Option<Decimal>>),
 }
 
 impl RelCol {
@@ -16752,6 +17125,7 @@ impl RelCol {
             SqlType::Symbol => RelCol::Symbol(Vec::new()),
             SqlType::Timestamp => RelCol::Timestamp(Vec::new()),
             SqlType::Text => RelCol::Text(Vec::new()),
+            SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
         }
     }
 
@@ -16764,6 +17138,7 @@ impl RelCol {
             RelCol::Symbol(v) => v.resize(v.len() + count, SYMBOL_NULL),
             RelCol::Timestamp(v) => v.resize(v.len() + count, i64::MIN),
             RelCol::Text(v) => v.resize(v.len() + count, None),
+            RelCol::Numeric(v) => v.resize(v.len() + count, None),
         }
     }
 
@@ -16798,6 +17173,11 @@ impl RelCol {
             RelCol::Text(v) => RelCol::Text(
                 idxs.iter()
                     .map(|o| o.and_then(|i| v.get(i).and_then(|x| x.as_ref().cloned())))
+                    .collect(),
+            ),
+            RelCol::Numeric(v) => RelCol::Numeric(
+                idxs.iter()
+                    .map(|o| o.and_then(|i| v.get(i).cloned().flatten()))
                     .collect(),
             ),
         }
@@ -16848,6 +17228,10 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Text(v), Value::Text(s)) => v.push(Some(s)),
                 (RelCol::Text(v), Value::Null) => v.push(None),
                 (RelCol::Text(v), other) => v.push(other.to_text()),
+                (RelCol::Numeric(v), Value::Numeric(d)) => v.push(Some(d.clone())),
+                (RelCol::Numeric(v), Value::Long(x)) => v.push(Some(Decimal::from_i64(x))),
+                (RelCol::Numeric(v), Value::Float(f)) => v.push(Some(Decimal::from_f64(f))),
+                (RelCol::Numeric(v), _) => v.push(None),
             }
         }
     }
@@ -16893,6 +17277,7 @@ fn relation_chunk<'a>(
             RelCol::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(clamp(v, &range))),
             RelCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(clamp(v, &range))),
             RelCol::Text(v) => ChunkCol::Text(clamp(v, &range)),
+            RelCol::Numeric(v) => ChunkCol::Numeric(clamp(v, &range)),
         }));
     }
     ChunkView {
@@ -16971,7 +17356,7 @@ fn source_output_columns(
                     qualifier: qualifier.clone(),
                     underlying: underlying.clone(),
                     name: c.name.clone(),
-                    ty: SqlType::from_column_type(c.ty),
+                    ty: SqlType::from_column_def(c),
                 })
                 .collect();
             rename_output_columns(&mut cols, column_aliases)?;
@@ -17035,6 +17420,8 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
         ColumnSlice::Float(v) => v.len(),
         ColumnSlice::Symbol(v) => v.len(),
         ColumnSlice::Timestamp(v) => v.len(),
+        ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
+        ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
     match (&mut *col, slice) {
@@ -17101,6 +17488,22 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                 }
             }
         }
+        (RelCol::Numeric(out), ColumnSlice::Numeric8 { coeff, scale }) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &x) in coeff.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push((x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale)));
+                }
+            }
+        }
+        (RelCol::Numeric(out), ColumnSlice::Numeric16 { coeff, scale }) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &x) in coeff.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push((x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale)));
+                }
+            }
+        }
         (RelCol::Symbol(out), ColumnSlice::Symbol(v)) => {
             if keep_all {
                 out.extend_from_slice(v);
@@ -17152,10 +17555,7 @@ fn materialize_table(
     let dict_ref: &SymSnapshot = dict.as_ref();
     let handle = engine.lookup_table(name)?;
     let schema = handle.schema().to_vec();
-    let types: Vec<SqlType> = schema
-        .iter()
-        .map(|c| SqlType::from_column_type(c.ty))
-        .collect();
+    let types: Vec<SqlType> = schema.iter().map(SqlType::from_column_def).collect();
     let mut out = Relation::empty_with_types(&types);
 
     let mut open: std::collections::BTreeSet<usize> = needed.iter().copied().collect();
@@ -17388,6 +17788,18 @@ fn materialize_table(
                         ColumnSlice::Float(v) => ChunkCol::Storage(ColumnSlice::Float(v)),
                         ColumnSlice::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(v)),
                         ColumnSlice::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
+                        ColumnSlice::Numeric8 { coeff, scale } => {
+                            ChunkCol::Storage(ColumnSlice::Numeric8 {
+                                coeff,
+                                scale: *scale,
+                            })
+                        }
+                        ColumnSlice::Numeric16 { coeff, scale } => {
+                            ChunkCol::Storage(ColumnSlice::Numeric16 {
+                                coeff,
+                                scale: *scale,
+                            })
+                        }
                     });
                 }
                 let chunk = ChunkView {
@@ -18674,6 +19086,7 @@ enum GatheredCol {
     Symbol(Vec<u32>),
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
+    Numeric(Vec<Option<Decimal>>),
 }
 
 impl GatheredCol {
@@ -18684,6 +19097,7 @@ impl GatheredCol {
             SqlType::Symbol => GatheredCol::Symbol(vec![SYMBOL_NULL; n]),
             SqlType::Timestamp => GatheredCol::Timestamp(vec![i64::MIN; n]),
             SqlType::Text => GatheredCol::Text(vec![None; n]),
+            SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
             SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => {
                 GatheredCol::Long(vec![LONG_NULL; n])
@@ -18700,6 +19114,7 @@ impl GatheredCol {
             GatheredCol::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(v)),
             GatheredCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
             GatheredCol::Text(v) => ChunkCol::Text(v),
+            GatheredCol::Numeric(v) => ChunkCol::Numeric(v),
         }
     }
 }
@@ -18764,6 +19179,26 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| v.get(i as usize).copied().unwrap_or(i64::MIN))
                 .collect(),
         ),
+        ColumnSlice::Numeric8 { coeff, scale } => GatheredCol::Numeric(
+            positions
+                .iter()
+                .map(|&i| {
+                    coeff.get(i as usize).and_then(|&x| {
+                        (x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale))
+                    })
+                })
+                .collect(),
+        ),
+        ColumnSlice::Numeric16 { coeff, scale } => GatheredCol::Numeric(
+            positions
+                .iter()
+                .map(|&i| {
+                    coeff.get(i as usize).and_then(|&x| {
+                        (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))
+                    })
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -18806,6 +19241,11 @@ fn gather_build_col(col: &RelCol, rows: &[u32]) -> GatheredCol {
                 .map(|&i| at(i).and_then(|r| v.get(r).and_then(|o| o.as_ref().cloned())))
                 .collect(),
         ),
+        RelCol::Numeric(v) => GatheredCol::Numeric(
+            rows.iter()
+                .map(|&i| at(i).and_then(|r| v.get(r).cloned().flatten()))
+                .collect(),
+        ),
     }
 }
 
@@ -18830,6 +19270,18 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::Float(v) => GatheredCol::Float(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Timestamp(v) => GatheredCol::Timestamp(v[..n.min(v.len())].to_vec()),
+        ColumnSlice::Numeric8 { coeff, scale } => GatheredCol::Numeric(
+            coeff[..n.min(coeff.len())]
+                .iter()
+                .map(|&x| (x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale)))
+                .collect(),
+        ),
+        ColumnSlice::Numeric16 { coeff, scale } => GatheredCol::Numeric(
+            coeff[..n.min(coeff.len())]
+                .iter()
+                .map(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale)))
+                .collect(),
+        ),
     }
 }
 
@@ -19365,6 +19817,12 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
             .flatten()
             .map(Value::Text)
             .unwrap_or(Value::Null),
+        RelCol::Numeric(v) => v
+            .get(i)
+            .cloned()
+            .flatten()
+            .map(Value::Numeric)
+            .unwrap_or(Value::Null),
     }
 }
 
@@ -19395,6 +19853,16 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
         (RelCol::Timestamp(out), ColumnSlice::Timestamp(v)) => {
             out.push(v.get(pos).copied().unwrap_or(i64::MIN))
         }
+        (RelCol::Numeric(out), ColumnSlice::Numeric8 { coeff, scale }) => out.push(
+            coeff
+                .get(pos)
+                .and_then(|&x| (x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale))),
+        ),
+        (RelCol::Numeric(out), ColumnSlice::Numeric16 { coeff, scale }) => out.push(
+            coeff
+                .get(pos)
+                .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+        ),
         _ => col.extend_nulls(1),
     }
 }
@@ -19417,6 +19885,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Symbol(out), GatheredCol::Symbol(v)) => out.extend_from_slice(v),
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
+        (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
         _ => {
             let n = match g {
                 GatheredCol::Bool(v) => v.len(),
@@ -19426,6 +19895,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
                 GatheredCol::Symbol(v) => v.len(),
                 GatheredCol::Timestamp(v) => v.len(),
                 GatheredCol::Text(v) => v.len(),
+                GatheredCol::Numeric(v) => v.len(),
             };
             col.extend_nulls(n);
         }
@@ -19451,6 +19921,7 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
             out.push(v.get(i).copied().unwrap_or(i64::MIN))
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
+        (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
         _ => col.extend_nulls(1),
     }
 }
@@ -20677,9 +21148,7 @@ fn try_execute_join_streaming(
         } else {
             (right_keys[i], left_keys[i])
         };
-        let probe_ty = schema
-            .get(probe_leaf)
-            .map(|c| SqlType::from_column_type(c.ty))?;
+        let probe_ty = schema.get(probe_leaf).map(SqlType::from_column_def)?;
         stream_keys.push(StreamKey {
             probe_leaf,
             build_pos,
@@ -21239,6 +21708,18 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
             _ => out.push(i64::MIN),
         },
         GatheredCol::Text(out) => out.push(None),
+        GatheredCol::Numeric(out) => {
+            let v = match slice {
+                Some(ColumnSlice::Numeric8 { coeff, scale }) => coeff
+                    .get(pos)
+                    .and_then(|&x| (x != NUMERIC8_NULL).then(|| Decimal::from_coeff8(x, *scale))),
+                Some(ColumnSlice::Numeric16 { coeff, scale }) => coeff
+                    .get(pos)
+                    .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+                _ => None,
+            };
+            out.push(v);
+        }
     }
 }
 
@@ -22017,6 +22498,7 @@ fn execute_union(
             return Ok(ResultSet {
                 column_names: names,
                 columns: cols,
+                column_types: union.output_types.clone(),
             });
         }
     }

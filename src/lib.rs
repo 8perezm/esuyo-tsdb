@@ -49,6 +49,7 @@
 mod attributes;
 pub mod cluster;
 mod database;
+pub(crate) mod decimal;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
@@ -67,6 +68,7 @@ mod types;
 
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::{Database, RootLockGuard};
+pub use decimal::Decimal;
 pub use error::{Error, Result};
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;

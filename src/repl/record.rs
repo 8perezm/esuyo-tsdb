@@ -180,8 +180,11 @@ const TAG_SMALLINT: u8 = 5;
 const TAG_INTEGER: u8 = 6;
 /// `real` column data: `f32` LE bits × rows (NaN = NULL).
 const TAG_REAL: u8 = 7;
-// Numeric data tags 8 (F8), 9 (F16) and 10 (variable) arrive with
-// the numeric storage tiers (tasks N3/N6).
+/// Fixed-tier numeric column data (task N3): F8 `i64` LE coeffs,
+/// F16 `i128` LE coeffs (scale rides the schema typmod).
+const TAG_NUMERIC_F8: u8 = 8;
+const TAG_NUMERIC_F16: u8 = 9;
+// Tag 10 (variable tier) arrives with task N6.
 /// Schema-only type tag for `Numeric` columns in CREATE_TABLE /
 /// ALTER_TABLE payloads (the tier is derived from the typmod);
 /// distinct from the numeric *data* tags above.
@@ -355,6 +358,9 @@ fn w_i32(out: &mut Vec<u8>, v: i32) {
 fn w_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
+fn w_i128(out: &mut Vec<u8>, v: i128) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
 fn w_str(out: &mut Vec<u8>, s: &str) {
     w_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
@@ -405,6 +411,10 @@ impl<'a> Reader<'a> {
     }
     fn i64(&mut self) -> Result<i64> {
         Ok(self.u64()? as i64)
+    }
+    fn i128(&mut self) -> Result<i128> {
+        let b = self.take(16)?;
+        Ok(i128::from_le_bytes(b.try_into().expect("16-byte take")))
     }
     fn string(&mut self) -> Result<String> {
         let len = self.u32()? as usize;
@@ -487,6 +497,18 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
                     w_u32(out, x.to_bits());
                 }
             }
+            ColumnData::Numeric8(v) => {
+                w_u8(out, TAG_NUMERIC_F8);
+                for &x in v {
+                    w_i64(out, x);
+                }
+            }
+            ColumnData::Numeric16(v) => {
+                w_u8(out, TAG_NUMERIC_F16);
+                for &x in v {
+                    w_i128(out, x);
+                }
+            }
             ColumnData::Float(v) => {
                 w_u8(out, TAG_FLOAT);
                 for &x in v {
@@ -562,6 +584,7 @@ const DEFAULT_TAG_TIMESTAMP: u8 = 5;
 const DEFAULT_TAG_SHORT: u8 = 6;
 const DEFAULT_TAG_INT: u8 = 7;
 const DEFAULT_TAG_REAL: u8 = 8;
+const DEFAULT_TAG_NUMERIC: u8 = 9;
 
 fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
     w_u32(out, schema.len() as u32);
@@ -612,6 +635,10 @@ fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
                         w_u8(out, DEFAULT_TAG_TIMESTAMP);
                         w_i64(out, *ns);
                     }
+                    (ColumnDefault::Numeric(d), ColumnType::Numeric) => {
+                        w_u8(out, DEFAULT_TAG_NUMERIC);
+                        w_str(out, &d.to_display_string());
+                    }
                     _ => return Err(mismatched()),
                 }
             }
@@ -656,6 +683,7 @@ fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
             DEFAULT_TAG_SHORT => Some(ColumnType::Short),
             DEFAULT_TAG_INT => Some(ColumnType::Int),
             DEFAULT_TAG_REAL => Some(ColumnType::Real),
+            DEFAULT_TAG_NUMERIC => Some(ColumnType::Numeric),
             other => return Err(corrupt(format!("unknown column default tag {other}"))),
         };
         if let Some(want) = tag_ty {
@@ -681,6 +709,10 @@ fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
             DEFAULT_TAG_FLOAT => Some(ColumnDefault::Float(f64::from_bits(r.u64()?))),
             DEFAULT_TAG_SYMBOL => Some(ColumnDefault::Symbol(r.string()?)),
             DEFAULT_TAG_TIMESTAMP => Some(ColumnDefault::Timestamp(r.i64()?)),
+            DEFAULT_TAG_NUMERIC => Some(ColumnDefault::Numeric(
+                crate::Decimal::parse(&r.string()?)
+                    .map_err(|e| corrupt(format!("bad numeric default: {e}")))?,
+            )),
             _ => unreachable!("tag checked above"),
         };
         let mut def =
@@ -1081,7 +1113,8 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
         let tag = r.u8()?;
         // Per-tag minimum bytes/row must also fit what's left.
         let min_per_row = match tag {
-            TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP => 8,
+            TAG_NUMERIC_F16 => 16,
+            TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP | TAG_NUMERIC_F8 => 8,
             TAG_INTEGER | TAG_REAL => 4,
             TAG_SMALLINT => 2,
             _ => 1,
@@ -1141,6 +1174,20 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                     v.push(f64::from_bits(r.u64()?));
                 }
                 ColumnData::Float(v)
+            }
+            TAG_NUMERIC_F8 => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(r.i64()?);
+                }
+                ColumnData::Numeric8(v)
+            }
+            TAG_NUMERIC_F16 => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(r.i128()?);
+                }
+                ColumnData::Numeric16(v)
             }
             TAG_TIMESTAMP => {
                 let mut v = Vec::with_capacity(rows);
@@ -1547,6 +1594,10 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
             }
             ColumnData::Timestamp(v) => {
                 ColumnData::Timestamp(v.get(skip..).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::Numeric8(v) => ColumnData::Numeric8(v.get(skip..).unwrap_or(&[]).to_vec()),
+            ColumnData::Numeric16(v) => {
+                ColumnData::Numeric16(v.get(skip..).unwrap_or(&[]).to_vec())
             }
         })
         .collect()
