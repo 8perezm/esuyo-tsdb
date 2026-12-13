@@ -14946,11 +14946,9 @@ fn try_asof_direct(
     // pass over assignments. The old per-partition rescan was
     // O(parts × left_rows) (365 right partitions at 1B scale).
     let mut positions_per_part: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
-    for a in &assignments {
-        if let Some((pidx, pos)) = a {
-            if let Some(bucket) = positions_per_part.get_mut(*pidx) {
-                bucket.push(*pos);
-            }
+    for (pidx, pos) in assignments.iter().flatten() {
+        if let Some(bucket) = positions_per_part.get_mut(*pidx) {
+            bucket.push(*pos);
         }
     }
     for (pidx, part) in parts.iter().enumerate() {
