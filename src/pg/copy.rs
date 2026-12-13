@@ -1,0 +1,2133 @@
+//! Phase 7b: PostgreSQL `COPY` support.
+//!
+//! Format parsers are incremental across `CopyData` chunks and feed
+//! the shared typed builder in `crate::sql::exec`. Committed-chunk
+//! semantics: rows are appended in chunks of `--copy-chunk-rows`
+//! (default 100k). If a later chunk fails, earlier chunks stay
+//! committed and the error is reported at `CopyDone` — the same
+//! autocommit behaviour the rest of this server has for writes
+//! inside `BEGIN` (fake rollback with a notice).
+
+// ErrorInfo is pgwire's (large) error type, returned by value all
+// over the PG layer (see the per-function allows in `pg::mod`).
+#![allow(clippy::result_large_err)]
+
+use pgwire::error::ErrorInfo;
+
+use crate::sql::catalog::TableHandle;
+use crate::sql::exec::{append_partitioned, PartitionedColumns, RawScalar};
+use crate::types::{ColumnDef, ColumnType};
+use crate::Value;
+
+// ---------------------------------------------------------------------------
+// Spec parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyDirection {
+    In,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyFormat {
+    Text,
+    Csv,
+    Binary,
+}
+
+impl CopyFormat {
+    /// Overall-format byte for CopyInResponse/CopyOutResponse:
+    /// PostgreSQL has only text (0) and binary (1) on the wire —
+    /// CSV is a text-format variant and must advertise 0 (libpq
+    /// loaders reject unknown format codes such as 2).
+    pub(crate) fn wire_code(self) -> i8 {
+        match self {
+            CopyFormat::Text | CopyFormat::Csv => 0,
+            CopyFormat::Binary => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopySpec {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub direction: CopyDirection,
+    pub format: CopyFormat,
+    pub delimiter: String,
+    pub null_str: String,
+    pub quote: u8,
+    pub escape: Option<u8>,
+    pub header: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct CopySpecError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn spec_err(code: &'static str, msg: impl Into<String>) -> CopySpecError {
+    CopySpecError {
+        code,
+        message: msg.into(),
+    }
+}
+
+struct SpecCursor<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SpecCursor<'a> {
+    fn new(sql: &'a str) -> Self {
+        SpecCursor {
+            b: sql.as_bytes(),
+            pos: 0,
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.pos).copied()
+    }
+    fn peek_at(&self, off: usize) -> Option<u8> {
+        self.b.get(self.pos + off).copied()
+    }
+    fn skip_ws(&mut self) {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_ascii_whitespace() => self.pos += 1,
+                Some(b'-') if self.peek_at(1) == Some(b'-') => {
+                    while let Some(c) = self.peek() {
+                        if c == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    self.pos += 2;
+                    let mut depth = 1usize;
+                    while self.pos < self.b.len() && depth > 0 {
+                        if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'*') {
+                            depth += 1;
+                            self.pos += 2;
+                        } else if self.peek() == Some(b'*') && self.peek_at(1) == Some(b'/') {
+                            depth -= 1;
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    fn word(&mut self) -> Option<String> {
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                self.pos += 1;
+                let start = self.pos;
+                let mut raw_end = self.pos;
+                while raw_end < self.b.len() && self.b[raw_end] != b'"' {
+                    raw_end += 1;
+                }
+                if raw_end >= self.b.len() {
+                    return None;
+                }
+                let raw = std::str::from_utf8(&self.b[start..raw_end]).ok()?;
+                self.pos = raw_end + 1;
+                Some(raw.replace("\"\"", "\""))
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(
+                    std::str::from_utf8(&self.b[start..self.pos])
+                        .ok()?
+                        .to_ascii_lowercase(),
+                )
+            }
+            _ => None,
+        }
+    }
+    fn word_is(&mut self, want: &str) -> bool {
+        let save = self.pos;
+        match self.word() {
+            Some(w) if w == want => true,
+            _ => {
+                self.pos = save;
+                false
+            }
+        }
+    }
+    /// String literal: '...' ('' doubling) or E'...' (escapes).
+    fn string_literal(&mut self) -> Option<String> {
+        self.skip_ws();
+        let is_escape =
+            matches!(self.peek(), Some(b'E') | Some(b'e')) && self.peek_at(1) == Some(b'\'');
+        if is_escape {
+            self.pos += 1;
+        }
+        if self.peek() != Some(b'\'') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = self.peek()?;
+            self.pos += 1;
+            match c {
+                b'\'' => {
+                    if self.peek() == Some(b'\'') {
+                        out.push('\'');
+                        self.pos += 1;
+                        continue;
+                    }
+                    return Some(out);
+                }
+                b'\\' if is_escape => {
+                    let e = self.peek()?;
+                    self.pos += 1;
+                    match e {
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'x' => {
+                            let mut val: u32 = 0;
+                            for _ in 0..2 {
+                                match self.peek().and_then(|c| (c as char).to_digit(16)) {
+                                    Some(d) => {
+                                        val = val * 16 + d;
+                                        self.pos += 1;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+                        }
+                        _ => {
+                            let s = std::str::from_utf8(&self.b[self.pos - 1..]).ok()?;
+                            let ch = s.chars().next()?;
+                            self.pos += ch.len_utf8() - 1;
+                            out.push(ch);
+                        }
+                    }
+                }
+                _ => {
+                    let s = std::str::from_utf8(&self.b[self.pos - 1..]).ok()?;
+                    let ch = s.chars().next()?;
+                    self.pos += ch.len_utf8() - 1;
+                    out.push(ch);
+                }
+            }
+        }
+    }
+}
+
+fn option_single_char(cur: &mut SpecCursor<'_>, what: &str) -> Result<String, CopySpecError> {
+    let raw = cur
+        .string_literal()
+        .ok_or_else(|| spec_err("42601", format!("expected string value for COPY {what}")))?;
+    // Lenient: clients commonly send '\t' (backslash-t) in a plain
+    // string for a one-character delimiter class option.
+    if raw.len() == 2 && raw.starts_with('\\') {
+        let c = raw.chars().nth(1).unwrap_or('\\');
+        let decoded = match c {
+            't' => "\t",
+            'n' => "\n",
+            'r' => "\r",
+            'b' => "\u{8}",
+            'f' => "\u{c}",
+            'v' => "\u{b}",
+            '0' => "\0",
+            other => {
+                let mut s = String::new();
+                s.push(other);
+                return Ok(s);
+            }
+        };
+        return Ok(decoded.to_string());
+    }
+    Ok(raw)
+}
+
+fn parse_option_value_word(cur: &mut SpecCursor<'_>) -> Option<String> {
+    cur.skip_ws();
+    if cur.peek() == Some(b'=') {
+        cur.pos += 1;
+    }
+    cur.word()
+}
+
+/// Parse a COPY statement. Errors are (sqlstate, message);
+/// unsupported-but-valid forms use 0A000.
+pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
+    let mut cur = SpecCursor::new(sql);
+    if !cur.word_is("copy") {
+        return Err(spec_err("42601", "not a COPY statement"));
+    }
+    cur.skip_ws();
+    if cur.peek() == Some(b'(') {
+        return Err(spec_err(
+            "0A000",
+            "COPY (query) is not supported by esuyo-tsdb; use COPY table TO STDOUT",
+        ));
+    }
+    let mut table = cur
+        .word()
+        .ok_or_else(|| spec_err("42601", "COPY requires a table name"))?;
+    while cur.peek() == Some(b'.') {
+        cur.pos += 1;
+        table = cur
+            .word()
+            .ok_or_else(|| spec_err("42601", "expected table name after '.' in COPY"))?;
+    }
+    let mut columns: Option<Vec<String>> = None;
+    cur.skip_ws();
+    if cur.peek() == Some(b'(') {
+        cur.pos += 1;
+        let mut cols = Vec::new();
+        loop {
+            let mut col = cur
+                .word()
+                .ok_or_else(|| spec_err("42601", "expected column name in COPY"))?;
+            while cur.peek() == Some(b'.') {
+                cur.pos += 1;
+                col = cur
+                    .word()
+                    .ok_or_else(|| spec_err("42601", "expected column name in COPY"))?;
+            }
+            cols.push(col);
+            cur.skip_ws();
+            match cur.peek() {
+                Some(b',') => cur.pos += 1,
+                Some(b')') => {
+                    cur.pos += 1;
+                    break;
+                }
+                _ => return Err(spec_err("42601", "expected ',' or ')' in COPY column list")),
+            }
+        }
+        columns = Some(cols);
+    }
+    let direction = if cur.word_is("from") {
+        CopyDirection::In
+    } else if cur.word_is("to") {
+        CopyDirection::Out
+    } else {
+        return Err(spec_err("42601", "COPY requires FROM STDIN or TO STDOUT"));
+    };
+    cur.skip_ws();
+    if cur.peek() == Some(b'\'') {
+        return Err(spec_err(
+            "0A000",
+            "COPY to/from a server-side file is not supported; use STDIN/STDOUT",
+        ));
+    }
+    if direction == CopyDirection::In {
+        if !cur.word_is("stdin") {
+            return Err(spec_err(
+                "0A000",
+                "only COPY FROM STDIN is supported by esuyo-tsdb",
+            ));
+        }
+    } else if !cur.word_is("stdout") {
+        return Err(spec_err(
+            "0A000",
+            "only COPY TO STDOUT is supported by esuyo-tsdb",
+        ));
+    }
+
+    let mut spec = CopySpec {
+        table,
+        columns,
+        direction,
+        format: CopyFormat::Text,
+        delimiter: "\t".to_string(),
+        null_str: "\\N".to_string(),
+        quote: b'"',
+        escape: None,
+        header: false,
+    };
+    let mut format_set = false;
+
+    // Option list: optional WITH/WITHOUT, then either a parenthesised
+    // comma list or old-style bare options.
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            None | Some(b';') => break,
+            Some(b'(') => {
+                cur.pos += 1;
+                loop {
+                    cur.skip_ws();
+                    if cur.peek() == Some(b',') {
+                        cur.pos += 1;
+                        continue;
+                    }
+                    if cur.peek() == Some(b')') {
+                        cur.pos += 1;
+                        break;
+                    }
+                    if cur.peek().is_none() {
+                        return Err(spec_err("42601", "unterminated COPY option list"));
+                    }
+                    parse_one_option(&mut cur, &mut spec, &mut format_set)?;
+                }
+            }
+            Some(_) => {
+                if cur.word_is("with") {
+                    continue;
+                }
+                if cur.word_is("without") {
+                    // Historical `WITHOUT OIDS`: accepted and ignored.
+                    let _ = cur.word_is("oids");
+                    continue;
+                }
+                parse_one_option(&mut cur, &mut spec, &mut format_set)?;
+            }
+        }
+    }
+    cur.skip_ws();
+    if cur.peek() == Some(b';') {
+        cur.pos += 1;
+        cur.skip_ws();
+    }
+    if cur.pos != cur.b.len() {
+        return Err(spec_err("42601", "syntax error in COPY statement"));
+    }
+    if spec.format == CopyFormat::Csv && !format_set {
+        // bare CSV word sets format_set in parse_one_option
+    }
+    if spec.format == CopyFormat::Csv {
+        if spec.delimiter == "\t" && spec.null_str == "\\N" {
+            // defaults for CSV differ from text defaults
+            spec.delimiter = ",".to_string();
+            spec.null_str = String::new();
+        }
+        if spec.escape.is_none() {
+            spec.escape = Some(spec.quote);
+        }
+    }
+    if spec.format == CopyFormat::Binary && spec.header {
+        return Err(spec_err("42601", "HEADER is not supported for binary COPY"));
+    }
+    Ok(spec)
+}
+
+fn parse_one_option(
+    cur: &mut SpecCursor<'_>,
+    spec: &mut CopySpec,
+    format_set: &mut bool,
+) -> Result<(), CopySpecError> {
+    let opt = cur
+        .word()
+        .ok_or_else(|| spec_err("42601", "expected COPY option"))?;
+    match opt.as_str() {
+        "format" => {
+            let v = parse_option_value_word(cur)
+                .ok_or_else(|| spec_err("42601", "COPY FORMAT requires a value"))?;
+            spec.format = match v.as_str() {
+                "text" => CopyFormat::Text,
+                "csv" => CopyFormat::Csv,
+                "binary" => CopyFormat::Binary,
+                other => {
+                    return Err(spec_err(
+                        "42601",
+                        format!("unrecognized COPY format \"{other}\""),
+                    ))
+                }
+            };
+            *format_set = true;
+        }
+        "csv" => {
+            spec.format = CopyFormat::Csv;
+            *format_set = true;
+        }
+        "header" => {
+            spec.header = true;
+            // Optional boolean/match word; do not swallow the next option.
+            let save = cur.pos;
+            match cur.word() {
+                Some(w)
+                    if matches!(
+                        w.as_str(),
+                        "true" | "false" | "on" | "off" | "yes" | "no" | "1" | "0" | "match"
+                    ) =>
+                {
+                    spec.header = matches!(w.as_str(), "true" | "on" | "yes" | "1" | "match");
+                }
+                _ => cur.pos = save,
+            }
+        }
+        "delimiter" => {
+            let _ = cur.word_is("as");
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+            }
+            let v = option_single_char(cur, "DELIMITER")?;
+            if v.chars().count() != 1 {
+                return Err(spec_err(
+                    "42601",
+                    format!("COPY DELIMITER must be a single character, got {v:?}"),
+                ));
+            }
+            spec.delimiter = v;
+        }
+        "null" => {
+            let _ = cur.word_is("as");
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+            }
+            spec.null_str = cur
+                .string_literal()
+                .ok_or_else(|| spec_err("42601", "expected string value for COPY NULL"))?;
+        }
+        "quote" => {
+            let _ = cur.word_is("as");
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+            }
+            let v = option_single_char(cur, "QUOTE")?;
+            let mut chars = v.chars();
+            let ch = chars.next().unwrap_or('"');
+            if chars.next().is_some() || !ch.is_ascii() {
+                return Err(spec_err(
+                    "42601",
+                    "COPY QUOTE must be a single ASCII character",
+                ));
+            }
+            spec.quote = ch as u8;
+        }
+        "escape" => {
+            let _ = cur.word_is("as");
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+            }
+            let v = option_single_char(cur, "ESCAPE")?;
+            if v.is_empty() {
+                spec.escape = None;
+            } else {
+                let ch = v.chars().next().unwrap_or('"');
+                if v.chars().count() != 1 || !ch.is_ascii() {
+                    return Err(spec_err(
+                        "42601",
+                        "COPY ESCAPE must be a single ASCII character",
+                    ));
+                }
+                spec.escape = Some(ch as u8);
+            }
+        }
+        "encoding" => {
+            let _ = cur.word_is("as");
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+            }
+            let v = if cur.peek() == Some(b'\'') {
+                cur.string_literal()
+            } else {
+                cur.word()
+            }
+            .ok_or_else(|| spec_err("42601", "expected value for COPY ENCODING"))?;
+            let norm = v.replace(['-', '_'], "").to_ascii_lowercase();
+            if norm != "utf8" && norm != "sqlascii" {
+                return Err(spec_err(
+                    "0A000",
+                    format!("COPY ENCODING {v:?} is not supported (only UTF8)"),
+                ));
+            }
+        }
+        other => {
+            return Err(spec_err(
+                "0A000",
+                format!("COPY option {other} is not supported by esuyo-tsdb"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// COPY IN state + incremental parsers
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CopyInState {
+    pub spec: CopySpec,
+    pub handle: Arc<TableHandle>,
+    pub target_defs: Vec<ColumnDef>,
+    pub builder: PartitionedColumns,
+    pub parser: CopyParser,
+    pub committed_rows: u64,
+    pub error: Option<ErrorInfo>,
+    chunk_rows: u64,
+    /// Env-gated profiling accumulators (`ESUYO_COPY_PROFILE=1`,
+    /// Phase 7d item 4): nanoseconds in parser feed vs builder
+    /// flush/append, printed at finish.
+    parse_ns: u64,
+    flush_ns: u64,
+    /// Sub-timer inside `parse_ns`: time in `builder.push_row`
+    /// (typed conversion + column pushes) vs frame splitting.
+    push_ns: u64,
+}
+
+use std::sync::Arc;
+
+fn data_err(msg: impl Into<String>) -> ErrorInfo {
+    super::err_info("22P02", msg.into())
+}
+
+/// Protocol violation (PostgreSQL SQLSTATE 22P04): data arriving
+/// after the COPY EOF marker, or a COPY binary header repeated
+/// mid-stream. Before Phase 7d this was silently discarded, so a
+/// client framing bug could lose almost a whole load behind a
+/// success response (Bug #15).
+fn proto_err(msg: impl Into<String>) -> ErrorInfo {
+    super::err_info("22P04", msg.into())
+}
+
+fn after_eof_err() -> ErrorInfo {
+    proto_err("received copy data after EOF marker")
+}
+
+fn utf8_err() -> ErrorInfo {
+    data_err("invalid UTF-8 in COPY data")
+}
+
+/// `ESUYO_COPY_PROFILE=1` phase timers (see `CopyInState` fields).
+/// Checked once; timing calls are skipped entirely when off so
+/// the profiling fields cost nothing on the hot path.
+fn copy_profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ESUYO_COPY_PROFILE").is_some())
+}
+
+pub(crate) enum CopyParser {
+    Text(TextParser),
+    Csv(CsvParser),
+    Binary(BinaryParser),
+    /// Placeholder while the real parser is taken out for feeding.
+    #[allow(dead_code)]
+    Empty,
+}
+
+pub(crate) struct TextParser {
+    pending: Vec<u8>,
+    header_pending: bool,
+    finished: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CsvState {
+    StartField,
+    Unquoted,
+    Quoted,
+    QuotedEscape,
+    QuoteSeen,
+    AfterQuote,
+}
+
+pub(crate) struct CsvParser {
+    state: CsvState,
+    field: Vec<u8>,
+    /// Recycled field buffers (Phase 7d item 4): previously all
+    /// but one field buffer per row were dropped and reallocated
+    /// every row (3 allocs/row for a 4-column row).
+    pool: Vec<Vec<u8>>,
+    field_quoted: bool,
+    row: Vec<(Vec<u8>, bool)>,
+    header_pending: bool,
+    skip_lf: bool,
+}
+
+pub(crate) struct BinaryParser {
+    buffer: Vec<u8>,
+    header_parsed: bool,
+    finished: bool,
+}
+
+impl CopyInState {
+    pub(crate) fn new(
+        spec: CopySpec,
+        handle: Arc<TableHandle>,
+        target_defs: Vec<ColumnDef>,
+        builder: PartitionedColumns,
+        chunk_rows: usize,
+    ) -> Self {
+        let parser = match spec.format {
+            CopyFormat::Text => CopyParser::Text(TextParser {
+                pending: Vec::new(),
+                header_pending: spec.header,
+                finished: false,
+            }),
+            CopyFormat::Csv => CopyParser::Csv(CsvParser {
+                state: CsvState::StartField,
+                field: Vec::with_capacity(32),
+                pool: Vec::new(),
+                field_quoted: false,
+                row: Vec::new(),
+                header_pending: spec.header,
+                skip_lf: false,
+            }),
+            CopyFormat::Binary => CopyParser::Binary(BinaryParser {
+                buffer: Vec::new(),
+                header_parsed: false,
+                finished: false,
+            }),
+        };
+        CopyInState {
+            spec,
+            handle,
+            target_defs,
+            builder,
+            parser,
+            committed_rows: 0,
+            error: None,
+            chunk_rows: chunk_rows.max(1) as u64,
+            parse_ns: 0,
+            flush_ns: 0,
+            push_ns: 0,
+        }
+    }
+
+    fn flush_builder(&mut self, engine: &crate::Engine) -> Result<(), ErrorInfo> {
+        let started = copy_profile_enabled().then(std::time::Instant::now);
+        let result = self.flush_builder_inner(engine);
+        if let Some(s) = started {
+            self.flush_ns += s.elapsed().as_nanos() as u64;
+        }
+        result
+    }
+
+    fn flush_builder_inner(&mut self, engine: &crate::Engine) -> Result<(), ErrorInfo> {
+        if self.builder.is_empty() {
+            return Ok(());
+        }
+        let n = self.builder.total_rows();
+        let partitions = self.builder.take_partitions();
+        match append_partitioned(engine, &self.handle, partitions) {
+            Ok(_) => {
+                self.committed_rows += n;
+                Ok(())
+            }
+            Err(e) => Err(super::map_engine_error(&e)),
+        }
+    }
+
+    /// Feed one CopyData chunk. Errors are stashed in `self.error`
+    /// (the handler swallows data until CopyDone, like PostgreSQL).
+    pub(crate) fn feed(&mut self, engine: &crate::Engine, data: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        let mut parser = std::mem::replace(
+            &mut self.parser,
+            CopyParser::Text(TextParser {
+                pending: Vec::new(),
+                header_pending: false,
+                finished: true,
+            }),
+        );
+        let started = copy_profile_enabled().then(std::time::Instant::now);
+        let result = match &mut parser {
+            CopyParser::Text(p) => p.feed(data, self),
+            CopyParser::Csv(p) => p.feed(data, self),
+            CopyParser::Binary(p) => p.feed(data, self),
+            CopyParser::Empty => Ok(()),
+        };
+        self.parser = parser;
+        if let Some(s) = started {
+            self.parse_ns += s.elapsed().as_nanos() as u64;
+        }
+        if let Err(e) = result {
+            self.error = Some(e);
+            return;
+        }
+        if self.builder.total_rows() >= self.chunk_rows {
+            if let Err(e) = self.flush_builder(engine) {
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// Finalize at CopyDone: flush parser tail + remaining builder.
+    /// Returns total committed rows; `self.error` takes precedence.
+    pub(crate) fn finish(&mut self, engine: &crate::Engine) -> u64 {
+        if self.error.is_none() {
+            let mut parser = std::mem::replace(
+                &mut self.parser,
+                CopyParser::Text(TextParser {
+                    pending: Vec::new(),
+                    header_pending: false,
+                    finished: true,
+                }),
+            );
+            let result = match &mut parser {
+                CopyParser::Text(p) => p.finish(self),
+                CopyParser::Csv(p) => p.finish(self),
+                CopyParser::Binary(p) => p.finish(self),
+                CopyParser::Empty => Ok(()),
+            };
+            self.parser = parser;
+            if let Err(e) = result {
+                self.error = Some(e);
+            }
+        }
+        if self.error.is_none() || true {
+            // Flush whatever complete rows were accumulated before an
+            // error (chunk-commit semantics). An append failure here
+            // only replaces the error when there is none yet.
+            if let Err(e) = self.flush_builder(engine) {
+                if self.error.is_none() {
+                    self.error = Some(e);
+                }
+            }
+        }
+        if copy_profile_enabled() {
+            eprintln!(
+                "[copy-profile] format={:?} rows={} parse_ms={:.1} push_ms={:.1} flush_ms={:.1}",
+                self.spec.format,
+                self.committed_rows,
+                self.parse_ns as f64 / 1e6,
+                self.push_ns as f64 / 1e6,
+                self.flush_ns as f64 / 1e6,
+            );
+        }
+        self.committed_rows
+    }
+}
+
+fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<(), ErrorInfo> {
+    if fields.len() != state.target_defs.len() {
+        let msg = if fields.len() < state.target_defs.len() {
+            let idx = fields.len();
+            format!(
+                "missing data for column {:?}",
+                state.target_defs.get(idx).map_or("?", |d| d.name.as_str())
+            )
+        } else {
+            "extra data after last expected column".to_string()
+        };
+        return Err(data_err(msg));
+    }
+    let started = copy_profile_enabled().then(std::time::Instant::now);
+    let result = state.builder.push_row(fields);
+    if let Some(s) = started {
+        state.push_ns += s.elapsed().as_nanos() as u64;
+    }
+    result.map_err(|e| super::map_engine_error(&e))
+}
+
+// --- text -------------------------------------------------------------------
+
+fn unescape_text_field(field: &str) -> String {
+    // Index-based scan over chars: `\x`/`\u`/`\U`/octal escapes peek
+    // at following characters WITHOUT consuming a non-digit terminator
+    // (it must be reprocessed normally — it may itself start an
+    // escape). Consuming it was a Phase 7b fuzz find.
+    let chars: Vec<char> = field.chars().collect();
+    let mut out = String::with_capacity(field.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(e) = chars.get(i).copied() else {
+            out.push('\\');
+            break;
+        };
+        i += 1;
+        match e {
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{b}'),
+            '\\' => out.push('\\'),
+            'x' | 'u' | 'U' => {
+                let max_digits = match e {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut val: u32 = 0;
+                for _ in 0..max_digits {
+                    match chars.get(i).copied().and_then(|c| c.to_digit(16)) {
+                        Some(d) => {
+                            val = val * 16 + d;
+                            i += 1;
+                        }
+                        None => break,
+                    }
+                }
+                out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+            }
+            c @ '0'..='7' => {
+                let mut val: u32 = c as u32 - '0' as u32;
+                for _ in 0..2 {
+                    match chars.get(i).copied() {
+                        Some(nc @ '0'..='7') => {
+                            val = val * 8 + (nc as u32 - '0' as u32);
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn process_text_line<'a>(
+    state: &mut CopyInState,
+    line: &'a [u8],
+    header_pending: &mut bool,
+    finished: &mut bool,
+    scratch: &mut Vec<RawScalar<'a>>,
+) -> Result<(), ErrorInfo> {
+    if line == b"\\." {
+        *finished = true;
+        return Ok(());
+    }
+    if *header_pending {
+        *header_pending = false;
+        return Ok(());
+    }
+    let text = std::str::from_utf8(line).map_err(|_| utf8_err())?;
+    let delim = state.spec.delimiter.chars().next().unwrap_or('\t');
+    let null_str = state.spec.null_str.as_str();
+    scratch.clear();
+    for field in text.split(delim) {
+        if field == null_str {
+            scratch.push(RawScalar::Null);
+        } else if field.contains('\\') {
+            scratch.push(RawScalar::OwnedText(unescape_text_field(field)));
+        } else {
+            scratch.push(RawScalar::Text(field));
+        }
+    }
+    push_row_fields(state, scratch)
+}
+
+impl TextParser {
+    fn feed(&mut self, data: &[u8], state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        if self.finished {
+            return if data.is_empty() {
+                Ok(())
+            } else {
+                Err(after_eof_err())
+            };
+        }
+        let mut scratch: Vec<RawScalar<'_>> = Vec::with_capacity(state.target_defs.len());
+        // Fast path (Phase 7d item 4): with nothing buffered,
+        // process complete lines straight out of `data` instead
+        // of copying the chunk into `pending` first; only the
+        // trailing partial line is buffered.
+        if self.pending.is_empty() {
+            let mut start = 0usize;
+            while let Some(rel) = data[start..].iter().position(|b| *b == b'\n') {
+                let pos = start + rel;
+                let mut line_end = pos;
+                if line_end > start && data[line_end - 1] == b'\r' {
+                    line_end -= 1;
+                }
+                let result = process_text_line(
+                    state,
+                    &data[start..line_end],
+                    &mut self.header_pending,
+                    &mut self.finished,
+                    &mut scratch,
+                );
+                start = pos + 1;
+                result?;
+                if self.finished {
+                    return if start < data.len() {
+                        Err(after_eof_err())
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+            self.pending.extend_from_slice(&data[start..]);
+            return Ok(());
+        }
+        self.pending.extend_from_slice(data);
+        let mut start = 0usize;
+        while let Some(rel) = self.pending[start..].iter().position(|b| *b == b'\n') {
+            let pos = start + rel;
+            let mut line_end = pos;
+            if line_end > start && self.pending[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            let result = process_text_line(
+                state,
+                &self.pending[start..line_end],
+                &mut self.header_pending,
+                &mut self.finished,
+                &mut scratch,
+            );
+            start = pos + 1;
+            result?;
+            if self.finished {
+                // `\.` seen: anything already buffered past it (in
+                // this same CopyData) is data after EOF.
+                let extra = self.pending.len() > start;
+                self.pending.clear();
+                return if extra { Err(after_eof_err()) } else { Ok(()) };
+            }
+        }
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        if self.finished || self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut line = std::mem::take(&mut self.pending);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let mut scratch: Vec<RawScalar<'_>> = Vec::with_capacity(state.target_defs.len());
+        process_text_line(
+            state,
+            &line,
+            &mut self.header_pending,
+            &mut self.finished,
+            &mut scratch,
+        )
+    }
+}
+
+// --- csv --------------------------------------------------------------------
+
+impl CsvParser {
+    fn end_field(&mut self) {
+        let bytes = std::mem::take(&mut self.field);
+        let quoted = self.field_quoted;
+        self.row.push((bytes, quoted));
+        self.field = self.pool.pop().unwrap_or_default();
+        self.field_quoted = false;
+        self.state = CsvState::StartField;
+    }
+
+    fn clear_row_buffers(&mut self) {
+        // Recycle every field buffer into the pool (bounded, so a
+        // single very wide row cannot pin unbounded spares).
+        let row = std::mem::take(&mut self.row);
+        for (mut buf, _) in row {
+            if self.pool.len() < 64 {
+                buf.clear();
+                self.pool.push(buf);
+            }
+        }
+    }
+
+    fn end_row(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        self.end_field();
+        if self.header_pending {
+            self.header_pending = false;
+            self.clear_row_buffers();
+            return Ok(());
+        }
+        let null_bytes = state.spec.null_str.as_bytes();
+        let mut fields: Vec<RawScalar<'_>> = Vec::with_capacity(self.row.len());
+        for (bytes, quoted) in &self.row {
+            if !quoted && bytes.as_slice() == null_bytes {
+                fields.push(RawScalar::Null);
+            } else {
+                let s = std::str::from_utf8(bytes).map_err(|_| utf8_err())?;
+                fields.push(RawScalar::Text(s));
+            }
+        }
+        let result = push_row_fields(state, &fields);
+        self.clear_row_buffers();
+        result
+    }
+
+    fn feed(&mut self, data: &[u8], state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        let delim = state
+            .spec
+            .delimiter
+            .as_bytes()
+            .first()
+            .copied()
+            .unwrap_or(b',');
+        let quote = state.spec.quote;
+        let escape = state.spec.escape;
+        let mut i = 0usize;
+        if self.skip_lf {
+            self.skip_lf = false;
+            if data.first() == Some(&b'\n') {
+                i = 1;
+            }
+        }
+        while i < data.len() {
+            // A `\r` row-end sets `skip_lf` mid-feed as well as at a
+            // chunk boundary: swallow the paired `\n` here, otherwise
+            // StartField would end a spurious empty row.
+            if self.skip_lf {
+                self.skip_lf = false;
+                if data[i] == b'\n' {
+                    i += 1;
+                    continue;
+                }
+            }
+            match self.state {
+                CsvState::StartField => {
+                    let byte = data[i];
+                    if byte == quote {
+                        i += 1;
+                        self.field_quoted = true;
+                        self.state = CsvState::Quoted;
+                    } else if byte == delim {
+                        i += 1;
+                        self.end_field();
+                    } else if byte == b'\n' {
+                        i += 1;
+                        self.end_row(state)?;
+                    } else if byte == b'\r' {
+                        i += 1;
+                        self.skip_lf = true;
+                        self.end_row(state)?;
+                    } else {
+                        self.state = CsvState::Unquoted;
+                    }
+                }
+                CsvState::Unquoted => {
+                    // Bulk-scan to the next delimiter / row end.
+                    let start = i;
+                    while i < data.len() && data[i] != delim && data[i] != b'\n' && data[i] != b'\r'
+                    {
+                        i += 1;
+                    }
+                    self.field.extend_from_slice(&data[start..i]);
+                    if i >= data.len() {
+                        break;
+                    }
+                    let byte = data[i];
+                    i += 1;
+                    if byte == delim {
+                        self.end_field();
+                    } else if byte == b'\n' {
+                        self.end_row(state)?;
+                    } else {
+                        self.skip_lf = true;
+                        self.end_row(state)?;
+                    }
+                }
+                CsvState::Quoted => {
+                    // Bulk-scan to the next quote (or distinct escape).
+                    let start = i;
+                    while i < data.len() {
+                        let b = data[i];
+                        if b == quote {
+                            break;
+                        }
+                        if escape.is_some() && escape != Some(quote) && Some(b) == escape {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    self.field.extend_from_slice(&data[start..i]);
+                    if i >= data.len() {
+                        break;
+                    }
+                    let byte = data[i];
+                    i += 1;
+                    if byte == quote {
+                        self.state = CsvState::QuoteSeen;
+                    } else {
+                        self.state = CsvState::QuotedEscape;
+                    }
+                }
+                CsvState::AfterQuote => {
+                    let byte = data[i];
+                    i += 1;
+                    if byte == delim {
+                        self.end_field();
+                    } else if byte == b'\n' {
+                        self.end_row(state)?;
+                    } else if byte == b'\r' {
+                        self.skip_lf = true;
+                        self.end_row(state)?;
+                    } else {
+                        self.field.push(byte);
+                    }
+                }
+                CsvState::QuotedEscape => {
+                    self.field.push(data[i]);
+                    i += 1;
+                    self.state = CsvState::Quoted;
+                }
+                CsvState::QuoteSeen => {
+                    let byte = data[i];
+                    i += 1;
+                    if byte == quote {
+                        self.field.push(quote);
+                        self.state = CsvState::Quoted;
+                    } else if byte == delim {
+                        self.end_field();
+                    } else if byte == b'\n' {
+                        self.end_row(state)?;
+                    } else if byte == b'\r' {
+                        self.skip_lf = true;
+                        self.end_row(state)?;
+                    } else {
+                        self.field.push(byte);
+                        self.state = CsvState::AfterQuote;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        match self.state {
+            CsvState::Quoted | CsvState::QuotedEscape => {
+                return Err(data_err("unterminated quoted field in COPY csv"));
+            }
+            CsvState::QuoteSeen => {
+                // closing quote was the last byte: fine
+            }
+            _ => {}
+        }
+        let has_pending = !self.field.is_empty()
+            || self.field_quoted
+            || !self.row.is_empty()
+            || self.state == CsvState::QuoteSeen;
+        if has_pending {
+            self.end_row(state)?;
+        }
+        Ok(())
+    }
+}
+
+// --- binary -----------------------------------------------------------------
+
+const BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\x00";
+
+fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar<'a>, ErrorInfo> {
+    match def.ty {
+        ColumnType::Bool => {
+            if bytes.len() != 1 {
+                return Err(data_err(format!(
+                    "invalid binary boolean for column {:?}",
+                    def.name
+                )));
+            }
+            Ok(RawScalar::Bool(bytes[0] != 0))
+        }
+        ColumnType::Long => {
+            let v: i64 = match bytes.len() {
+                2 => i16::from_be_bytes([bytes[0], bytes[1]]) as i64,
+                4 => i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64,
+                8 => i64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]),
+                _ => {
+                    return Err(data_err(format!(
+                        "invalid binary long for column {:?}",
+                        def.name
+                    )))
+                }
+            };
+            Ok(RawScalar::Long(v))
+        }
+        ColumnType::Float => {
+            let v: f64 = match bytes.len() {
+                4 => f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+                8 => f64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]),
+                _ => {
+                    return Err(data_err(format!(
+                        "invalid binary double for column {:?}",
+                        def.name
+                    )))
+                }
+            };
+            Ok(RawScalar::Float(v))
+        }
+        ColumnType::Timestamp => {
+            if bytes.len() != 8 {
+                return Err(data_err(format!(
+                    "invalid binary timestamp for column {:?}",
+                    def.name
+                )));
+            }
+            let us = i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            const PG_EPOCH_US: i64 = 946_684_800_000_000;
+            let ns = us
+                .checked_add(PG_EPOCH_US)
+                .and_then(|v| v.checked_mul(1_000))
+                .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?;
+            Ok(RawScalar::Timestamp(ns))
+        }
+        ColumnType::Symbol => {
+            let s = std::str::from_utf8(bytes).map_err(|_| utf8_err())?;
+            Ok(RawScalar::Text(s))
+        }
+    }
+}
+
+impl BinaryParser {
+    fn feed(&mut self, data: &[u8], state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        if self.finished {
+            return if data.is_empty() {
+                Ok(())
+            } else {
+                Err(after_eof_err())
+            };
+        }
+        self.buffer.extend_from_slice(data);
+        let mut pos = 0usize;
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::new();
+        let mut fields: Vec<RawScalar<'_>> = Vec::new();
+        loop {
+            if !self.header_parsed {
+                let avail = self.buffer.len() - pos;
+                if avail < BINARY_HEADER.len() + 8 {
+                    break;
+                }
+                if &self.buffer[pos..pos + BINARY_HEADER.len()] != BINARY_HEADER {
+                    self.buffer.drain(..pos);
+                    return Err(data_err("invalid COPY binary header"));
+                }
+                let base = pos + BINARY_HEADER.len();
+                let ext_len = i32::from_be_bytes([
+                    self.buffer[base + 4],
+                    self.buffer[base + 5],
+                    self.buffer[base + 6],
+                    self.buffer[base + 7],
+                ]);
+                if ext_len < 0 {
+                    self.buffer.drain(..pos);
+                    return Err(data_err("invalid COPY binary header extension length"));
+                }
+                let total = BINARY_HEADER.len() + 8 + ext_len as usize;
+                if avail < total {
+                    break;
+                }
+                pos += total;
+                self.header_parsed = true;
+                continue;
+            }
+            if self.buffer.len() - pos < 2 {
+                break;
+            }
+            // A binary header may only appear at the very start of
+            // the stream. A repeated header at a row boundary is a
+            // protocol violation, not a row with 20551 fields (and
+            // a split-across-CopyData prefix simply waits for the
+            // rest of the row/header to arrive).
+            {
+                let remaining = &self.buffer[pos..];
+                if remaining.len() >= BINARY_HEADER.len() && remaining.starts_with(BINARY_HEADER) {
+                    self.buffer.drain(..pos);
+                    return Err(proto_err("unexpected COPY binary header mid-stream"));
+                }
+                if remaining.len() < BINARY_HEADER.len()
+                    && remaining.len() >= 2
+                    && BINARY_HEADER.starts_with(remaining)
+                {
+                    break;
+                }
+            }
+            let nfields = i16::from_be_bytes([self.buffer[pos], self.buffer[pos + 1]]);
+            if nfields == -1 {
+                self.finished = true;
+                // Anything buffered past the trailer (e.g. a whole
+                // second header+rows+trailer in one CopyData) is
+                // data after EOF — never silent data loss.
+                let extra = self.buffer.len() > pos + 2;
+                self.buffer.clear();
+                return if extra { Err(after_eof_err()) } else { Ok(()) };
+            }
+            if nfields < 0 {
+                self.buffer.drain(..pos);
+                return Err(data_err("invalid field count in COPY binary"));
+            }
+            // Scan the row without consuming.
+            let mut offset = pos + 2;
+            let mut complete = true;
+            spans.clear();
+            for _ in 0..nfields {
+                if self.buffer.len() < offset + 4 {
+                    complete = false;
+                    break;
+                }
+                let flen = i32::from_be_bytes([
+                    self.buffer[offset],
+                    self.buffer[offset + 1],
+                    self.buffer[offset + 2],
+                    self.buffer[offset + 3],
+                ]);
+                offset += 4;
+                if flen == -1 {
+                    spans.push(None);
+                } else if flen < 0 {
+                    self.buffer.drain(..pos);
+                    return Err(data_err("invalid field length in COPY binary"));
+                } else {
+                    let flen = flen as usize;
+                    if self.buffer.len() < offset + flen {
+                        complete = false;
+                        break;
+                    }
+                    spans.push(Some((offset, flen)));
+                    offset += flen;
+                }
+            }
+            if !complete {
+                break;
+            }
+            if spans.len() != state.target_defs.len() {
+                self.buffer.drain(..pos);
+                let msg = if spans.len() < state.target_defs.len() {
+                    "missing data for column in COPY binary"
+                } else {
+                    "extra data after last expected column in COPY binary"
+                };
+                return Err(data_err(msg));
+            }
+            fields.clear();
+            for (i, span) in spans.iter().enumerate() {
+                match span {
+                    None => fields.push(RawScalar::Null),
+                    Some((start, len)) => {
+                        let bytes = &self.buffer[*start..*start + *len];
+                        match decode_binary_field(&state.target_defs[i], bytes) {
+                            Ok(v) => fields.push(v),
+                            Err(e) => {
+                                self.buffer.drain(..pos);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+            let result = push_row_fields(state, &fields);
+            pos = offset;
+            if let Err(e) = result {
+                self.buffer.drain(..pos);
+                return Err(e);
+            }
+        }
+        if pos > 0 {
+            self.buffer.drain(..pos);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        let _ = state;
+        if !self.header_parsed {
+            if self.buffer.is_empty() {
+                // Completely empty binary stream: treat as zero rows
+                // only if nothing was ever sent; a truncated header is
+                // an error otherwise.
+                return Ok(());
+            }
+            return Err(data_err("truncated COPY binary header"));
+        }
+        if !self.finished && !self.buffer.is_empty() {
+            return Err(data_err("truncated COPY binary row"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COPY TO encoding
+// ---------------------------------------------------------------------------
+
+fn escape_text_value(out: &mut String, text: &str, delim: char) {
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == delim => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
+    // Null sentinels arrive as Value::Null from result rows.
+    if matches!(value, Value::Null) {
+        out.extend_from_slice(&(-1i32).to_be_bytes());
+        return;
+    }
+    let start = out.len();
+    out.extend_from_slice(&0i32.to_be_bytes());
+    match def.ty {
+        ColumnType::Bool => {
+            let b = match value {
+                Value::Bool(b) => *b,
+                Value::Long(n) => *n != 0,
+                _ => false,
+            };
+            out.push(u8::from(b));
+        }
+        ColumnType::Long => {
+            let n = match value {
+                Value::Long(n) => *n,
+                Value::Float(f) => *f as i64,
+                Value::Bool(b) => i64::from(*b),
+                _ => 0,
+            };
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        ColumnType::Float => {
+            let f = match value {
+                Value::Float(f) => *f,
+                Value::Long(n) => *n as f64,
+                _ => 0.0,
+            };
+            out.extend_from_slice(&f.to_be_bytes());
+        }
+        ColumnType::Timestamp => {
+            const PG_EPOCH_US: i64 = 946_684_800_000_000;
+            let us = match value {
+                Value::Timestamp(ns) => ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US),
+                _ => 0,
+            };
+            out.extend_from_slice(&us.to_be_bytes());
+        }
+        ColumnType::Symbol => {
+            if let Some(text) = value.to_text() {
+                out.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    let len = (out.len() - start - 4) as i32;
+    out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+}
+
+/// Encode all rows; the first returned chunk carries the binary
+/// header / CSV header so pgwire's row counting stays correct
+/// (see `Response::CopyOut` handling notes in `docs/INGEST.md`).
+pub(crate) fn encode_copy_out(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rows: &[Vec<Value>],
+) -> Vec<Vec<u8>> {
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(rows.len() + 1);
+    let mut prefix: Vec<u8> = Vec::new();
+    match spec.format {
+        CopyFormat::Binary => {
+            prefix.extend_from_slice(BINARY_HEADER);
+            prefix.extend_from_slice(&0i32.to_be_bytes());
+            prefix.extend_from_slice(&0i32.to_be_bytes());
+        }
+        CopyFormat::Text | CopyFormat::Csv => {
+            if spec.header {
+                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                let mut line = String::new();
+                encode_text_row(
+                    spec,
+                    &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
+                    &mut line,
+                );
+                prefix.extend_from_slice(line.as_bytes());
+            }
+        }
+    }
+    for row in rows {
+        let mut chunk = Vec::new();
+        if !prefix.is_empty() {
+            chunk.extend_from_slice(&prefix);
+            prefix.clear();
+        }
+        match spec.format {
+            CopyFormat::Binary => {
+                chunk.extend_from_slice(&(defs.len() as i16).to_be_bytes());
+                for (i, def) in defs.iter().enumerate() {
+                    let value = row.get(i).cloned().unwrap_or(Value::Null);
+                    encode_field_binary(&mut chunk, def, &value);
+                }
+            }
+            CopyFormat::Text => {
+                let mut line = String::new();
+                let delim = spec.delimiter.chars().next().unwrap_or('\t');
+                for (i, value) in row.iter().enumerate() {
+                    if i > 0 {
+                        line.push(delim);
+                    }
+                    match value.to_text() {
+                        None => line.push_str(&spec.null_str),
+                        Some(text) => escape_text_value(&mut line, &text, delim),
+                    }
+                }
+                line.push('\n');
+                chunk.extend_from_slice(line.as_bytes());
+            }
+            CopyFormat::Csv => {
+                let mut line = String::new();
+                encode_csv_row(spec, row, &mut line);
+                chunk.extend_from_slice(line.as_bytes());
+            }
+        }
+        chunks.push(chunk);
+    }
+    if !prefix.is_empty() {
+        chunks.push(prefix);
+    }
+    chunks
+}
+
+fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String) {
+    let delim = spec.delimiter.chars().next().unwrap_or('\t');
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(delim);
+        }
+        match field {
+            None => out.push_str(&spec.null_str),
+            Some(text) => escape_text_value(out, text, delim),
+        }
+    }
+    out.push('\n');
+}
+
+fn encode_csv_row(spec: &CopySpec, row: &[Value], out: &mut String) {
+    let delim = spec.delimiter.chars().next().unwrap_or(',');
+    let quote = spec.quote as char;
+    for (i, value) in row.iter().enumerate() {
+        if i > 0 {
+            out.push(delim);
+        }
+        match value.to_text() {
+            None => out.push_str(&spec.null_str),
+            Some(text) => {
+                let needs_quote = text.is_empty()
+                    || text.contains(delim)
+                    || text.contains(quote)
+                    || text.contains('\n')
+                    || text.contains('\r')
+                    || (!spec.null_str.is_empty() && text == spec.null_str);
+                if needs_quote {
+                    out.push(quote);
+                    for c in text.chars() {
+                        if c == quote {
+                            out.push(quote);
+                        }
+                        out.push(c);
+                    }
+                    out.push(quote);
+                } else {
+                    out.push_str(&text);
+                }
+            }
+        }
+    }
+    out.push('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Tests (Phase 7b): deterministic parser cases + seeded fuzz (no panics
+// from network input; committed-row accounting must always match the
+// engine's visible row count).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::exec::{resolve_target_indexes, PartitionedColumns};
+    use crate::Engine;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % (n.max(1) as u64)) as usize
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.next() % 100 < pct
+        }
+    }
+
+    fn make_state(engine: &Engine, sql: &str, chunk_rows: usize) -> CopyInState {
+        let spec = parse_copy_spec(sql).unwrap_or_else(|e| panic!("spec {sql:?}: {}", e.message));
+        let handle = engine.lookup_table(&spec.table).expect("table");
+        let schema = handle.schema().to_vec();
+        let target_indexes =
+            resolve_target_indexes(&schema, spec.columns.as_deref()).expect("cols");
+        let target_defs: Vec<ColumnDef> =
+            target_indexes.iter().map(|&i| schema[i].clone()).collect();
+        let designated = handle.designated_ts_index();
+        let builder = PartitionedColumns::new(schema, &target_indexes, designated);
+        CopyInState::new(spec, handle, target_defs, builder, chunk_rows)
+    }
+
+    fn row_count(engine: &Engine, table: &str) -> i64 {
+        match engine
+            .execute(&format!("SELECT COUNT(*) FROM {table}"))
+            .expect("count")
+        {
+            crate::QueryResult::Rows(rs) => {
+                let rows = rs.to_text_rows();
+                rows[0][0].as_deref().unwrap_or("0").parse().unwrap_or(0)
+            }
+            other => panic!("count: {other:?}"),
+        }
+    }
+
+    fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine.execute(sql).expect("select") {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("select: {other:?}"),
+        }
+    }
+
+    fn fuzz_engine() -> Engine {
+        let engine = Engine::in_memory();
+        engine
+            .execute("CREATE TABLE fuzz_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create fuzz_t");
+        engine
+    }
+
+    fn structured_payload(rng: &mut Rng, format: CopyFormat, rows: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if format == CopyFormat::Binary {
+            out.extend_from_slice(BINARY_HEADER);
+            out.extend_from_slice(&0i32.to_be_bytes());
+            out.extend_from_slice(&0i32.to_be_bytes());
+        }
+        for i in 0..rows {
+            let ts = format!("2026-12-11 10:{:02}:{:02}", (i / 60) % 60, i % 60);
+            let sym = ["AAPL", "MSFT", "GOOG"][i % 3];
+            match format {
+                CopyFormat::Text => {
+                    out.extend_from_slice(
+                        format!("{ts}\t{sym}\t{}.25\t{}\n", 100 + i, i).as_bytes(),
+                    );
+                }
+                CopyFormat::Csv => {
+                    if rng.chance(30) {
+                        out.extend_from_slice(
+                            format!("{ts},\"{sym}\",\"{}.25\",{}\r\n", 100 + i, i).as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(
+                            format!("{ts},{sym},{}.25,{}\n", 100 + i, i).as_bytes(),
+                        );
+                    }
+                }
+                CopyFormat::Binary => {
+                    let us: i64 = 850_298_400_000_000 + i as i64 * 1_000_000;
+                    out.extend_from_slice(&4i16.to_be_bytes());
+                    out.extend_from_slice(&8i32.to_be_bytes());
+                    out.extend_from_slice(&us.to_be_bytes());
+                    out.extend_from_slice(&(sym.len() as i32).to_be_bytes());
+                    out.extend_from_slice(sym.as_bytes());
+                    out.extend_from_slice(&8i32.to_be_bytes());
+                    out.extend_from_slice(&(100.0 + i as f64).to_be_bytes());
+                    out.extend_from_slice(&8i32.to_be_bytes());
+                    out.extend_from_slice(&(i as i64).to_be_bytes());
+                }
+            }
+        }
+        if format == CopyFormat::Binary {
+            out.extend_from_slice(&(-1i16).to_be_bytes());
+        }
+        out
+    }
+
+    fn mutate(rng: &mut Rng, data: &mut Vec<u8>) {
+        const ALPHABET: &[u8] = b"0123456789-:,\"\t\n\r\\N.xZ \xff\x00\xfe";
+        let n = rng.below(6);
+        for _ in 0..n {
+            if data.is_empty() {
+                data.push(ALPHABET[rng.below(ALPHABET.len())]);
+                continue;
+            }
+            match rng.below(4) {
+                0 => {
+                    let i = rng.below(data.len());
+                    data[i] = ALPHABET[rng.below(ALPHABET.len())];
+                }
+                1 => data.truncate(rng.below(data.len() + 1)),
+                2 => {
+                    let i = rng.below(data.len());
+                    data.insert(i, ALPHABET[rng.below(ALPHABET.len())]);
+                }
+                _ => {
+                    let i = rng.below(data.len());
+                    data.remove(i);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_parsers_no_panic_and_counts_match() {
+        let engine = fuzz_engine();
+        let mut rng = Rng(0x8537_7B7B_1234_5678);
+        let mut committed_total: i64 = 0;
+        let specs = [
+            ("COPY fuzz_t FROM STDIN", CopyFormat::Text),
+            ("COPY fuzz_t FROM STDIN WITH (FORMAT csv)", CopyFormat::Csv),
+            (
+                "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+                CopyFormat::Binary,
+            ),
+            (
+                "COPY fuzz_t FROM STDIN WITH (FORMAT csv, HEADER true)",
+                CopyFormat::Csv,
+            ),
+        ];
+        let per_format = 6_000usize;
+        for (spec_sql, format) in specs {
+            for _ in 0..per_format {
+                let mode = rng.below(3);
+                let rows = rng.below(6);
+                let mut payload = if mode == 0 {
+                    const ALPHABET: &[u8] = b"0123456789-:,\"\t\n\r\\N.xZ \xff\x00";
+                    (0..rng.below(160))
+                        .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                        .collect::<Vec<u8>>()
+                } else {
+                    structured_payload(&mut rng, format, rows)
+                };
+                if mode == 2 {
+                    mutate(&mut rng, &mut payload);
+                }
+                let mut state = make_state(&engine, spec_sql, 2);
+                // Random chunk boundaries.
+                let mut chunks: Vec<&[u8]> = Vec::new();
+                let mut pos = 0usize;
+                while pos < payload.len() {
+                    let take = (rng.below(17) + 1).min(payload.len() - pos);
+                    chunks.push(&payload[pos..pos + take]);
+                    pos += take;
+                }
+                if chunks.is_empty() {
+                    state.feed(&engine, &[]);
+                }
+                for c in chunks {
+                    state.feed(&engine, c);
+                }
+                let committed = state.finish(&engine);
+                committed_total += committed as i64;
+                assert_eq!(
+                    row_count(&engine, "fuzz_t"),
+                    committed_total,
+                    "row accounting drift after {spec_sql} payload={payload:?}"
+                );
+                if mode == 1 && state.error.is_none() {
+                    // Clean structured payloads under specs without a
+                    // HEADER expectation must land exactly.
+                    if !spec_sql.contains("HEADER") {
+                        assert_eq!(committed, rows as u64, "clean {format:?} payload");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_spec_parser_no_panic() {
+        let mut rng = Rng(0xC0FF_EE12_3456_789A);
+        const BASE: &str =
+            "COPY fuzz_t (ts, sym) FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER ',', NULL '')";
+        const ALPHABET: &[u8] = b"COPYFROMSTDINtogglecsvhex(),'=;\"\t\n\\WFALSEtrue0123456789-";
+        for _ in 0..8_000 {
+            let mut s = if rng.chance(50) {
+                BASE.as_bytes().to_vec()
+            } else {
+                (0..rng.below(80))
+                    .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                    .collect::<Vec<u8>>()
+            };
+            if rng.chance(50) {
+                mutate(&mut rng, &mut s);
+            }
+            let text = String::from_utf8_lossy(&s);
+            let _ = parse_copy_spec(&text);
+        }
+        // Plus the seed mutations of BASE counted above >= 8000 cases.
+    }
+
+    #[test]
+    fn text_escapes_nulls_and_terminator() {
+        let engine = fuzz_engine();
+        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN", 100);
+        // \x41 = 'A', \101 octal = 'A', \u0041 = 'A'; \N null px.
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:00\t\\x41\\101\\u0041\t\\N\t7\n2026-12-11 10:00:01\tMSFT\t2.5\t8\n\\.\n2026-12-11 10:00:02\tGOOG\t3.5\t9\n",
+        );
+        assert_eq!(state.finish(&engine), 2);
+        // Phase 7d (Bug #15): the row after the `\.` EOF marker is
+        // a protocol error (22P04), not silently discarded data.
+        // Rows before the marker still land (chunk-commit semantics).
+        let err = state.error.as_ref().expect("after-EOF error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert!(err.message.contains("after EOF"), "{err:?}");
+        let rows = text_rows(&engine, "SELECT sym, px, qty FROM fuzz_t ORDER BY ts");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("AAA".into()), None, Some("7".into())],
+                vec![Some("MSFT".into()), Some("2.5".into()), Some("8".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_quoting_header_and_crlf_split_chunks() {
+        let engine = fuzz_engine();
+        let mut state = make_state(
+            &engine,
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv, HEADER true)",
+            100,
+        );
+        // Header, then a quoted symbol containing a doubled quote and a
+        // comma, CRLF line endings, split inside the quoted field.
+        let payload: &[u8] = b"ts,sym,px,qty\r\n2026-12-11 10:00:00,\"A\"\"B,C\",1.5,3\r\n2026-12-11 10:00:01,MSFT,,4\r\n";
+        let cut = payload.iter().position(|b| *b == b'"').unwrap() + 2;
+        state.feed(&engine, &payload[..cut]);
+        state.feed(&engine, &payload[cut..]);
+        assert_eq!(state.finish(&engine), 2);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT sym, px, qty FROM fuzz_t ORDER BY ts");
+        assert_eq!(rows[0][0], Some("A\"B,C".into()));
+        assert_eq!(rows[0][2], Some("3".into()));
+        // Unquoted empty px is NULL (CSV default null string is empty).
+        assert_eq!(rows[1][1], None);
+    }
+
+    #[test]
+    fn binary_widths_and_truncation() {
+        let engine = Engine::in_memory();
+        engine
+            .execute("CREATE TABLE bin_t (ts TIMESTAMP, flag BOOLEAN, qty LONG, px DOUBLE)")
+            .expect("create");
+        let mut state = make_state(&engine, "COPY bin_t FROM STDIN WITH (FORMAT binary)", 100);
+        let us: i64 = 850_298_400_000_000;
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(BINARY_HEADER);
+        p.extend_from_slice(&0i32.to_be_bytes());
+        p.extend_from_slice(&0i32.to_be_bytes());
+        // qty as i16, px as f32
+        p.extend_from_slice(&4i16.to_be_bytes());
+        p.extend_from_slice(&8i32.to_be_bytes());
+        p.extend_from_slice(&us.to_be_bytes());
+        p.extend_from_slice(&1i32.to_be_bytes());
+        p.push(1);
+        p.extend_from_slice(&2i32.to_be_bytes());
+        p.extend_from_slice(&(-7i16).to_be_bytes());
+        p.extend_from_slice(&4i32.to_be_bytes());
+        p.extend_from_slice(&(1.5f32).to_be_bytes());
+        // qty as i32, px NULL
+        p.extend_from_slice(&4i16.to_be_bytes());
+        p.extend_from_slice(&8i32.to_be_bytes());
+        p.extend_from_slice(&(us + 1_000_000).to_be_bytes());
+        p.extend_from_slice(&1i32.to_be_bytes());
+        p.push(0);
+        p.extend_from_slice(&4i32.to_be_bytes());
+        p.extend_from_slice(&123_456i32.to_be_bytes());
+        p.extend_from_slice(&(-1i32).to_be_bytes());
+        p.extend_from_slice(&(-1i16).to_be_bytes());
+        state.feed(&engine, &p);
+        assert_eq!(state.finish(&engine), 2);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT flag, qty, px FROM bin_t ORDER BY ts");
+        assert_eq!(
+            rows[0],
+            vec![Some("t".into()), Some("-7".into()), Some("1.5".into())]
+        );
+        assert_eq!(rows[1][0], Some("f".into()));
+        assert_eq!(rows[1][1], Some("123456".into()));
+        assert_eq!(rows[1][2], None);
+
+        // Truncated second row: the complete first row stays
+        // committed (chunk-commit semantics), the torn row does not.
+        let mut bad = make_state(&engine, "COPY bin_t FROM STDIN WITH (FORMAT binary)", 100);
+        bad.feed(&engine, &p[..p.len() - 5]);
+        assert_eq!(bad.finish(&engine), 1);
+        assert!(bad.error.is_some());
+        assert_eq!(row_count(&engine, "bin_t"), 3);
+    }
+
+    /// One binary row (ts, sym, px, qty) for the EOF-marker tests.
+    fn binary_row(us: i64, sym: &str, px: f64, qty: i64) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&4i16.to_be_bytes());
+        p.extend_from_slice(&8i32.to_be_bytes());
+        p.extend_from_slice(&us.to_be_bytes());
+        p.extend_from_slice(&(sym.len() as i32).to_be_bytes());
+        p.extend_from_slice(sym.as_bytes());
+        p.extend_from_slice(&8i32.to_be_bytes());
+        p.extend_from_slice(&px.to_be_bytes());
+        p.extend_from_slice(&8i32.to_be_bytes());
+        p.extend_from_slice(&qty.to_be_bytes());
+        p
+    }
+
+    fn binary_stream(rows: &[(i64, &str, f64, i64)], trailer: bool) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(BINARY_HEADER);
+        p.extend_from_slice(&0i32.to_be_bytes());
+        p.extend_from_slice(&0i32.to_be_bytes());
+        for r in rows {
+            p.extend_from_slice(&binary_row(r.0, r.1, r.2, r.3));
+        }
+        if trailer {
+            p.extend_from_slice(&(-1i16).to_be_bytes());
+        }
+        p
+    }
+
+    #[test]
+    fn binary_data_after_trailer_is_protocol_error() {
+        let engine = fuzz_engine();
+        let us = 850_298_400_000_000i64;
+        // Same-chunk: trailer followed by a second stream.
+        let mut payload = binary_stream(&[(us, "AAPL", 1.5, 3)], true);
+        payload.extend_from_slice(&binary_stream(&[(us + 1_000_000, "MSFT", 2.5, 4)], true));
+        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        state.feed(&engine, &payload);
+        assert_eq!(state.finish(&engine), 1, "only the pre-trailer row lands");
+        let err = state.error.as_ref().expect("after-trailer error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert!(err.message.contains("after EOF"), "{err:?}");
+        assert_eq!(row_count(&engine, "fuzz_t"), 1);
+
+        // Next-CopyData shape (the Bug #15 repro: header+rows+trailer
+        // per chunk write, repeated).
+        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        state.feed(&engine, &binary_stream(&[(us, "AAPL", 1.5, 3)], true));
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state.feed(
+            &engine,
+            &binary_stream(&[(us + 1_000_000, "MSFT", 2.5, 4)], true),
+        );
+        let err = state.error.as_ref().expect("after-trailer error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert_eq!(state.finish(&engine), 1);
+        assert_eq!(row_count(&engine, "fuzz_t"), 2);
+
+        // Repeated header mid-stream (no trailer between).
+        let mut payload = binary_stream(&[(us, "AAPL", 1.5, 3)], false);
+        payload.extend_from_slice(BINARY_HEADER);
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&binary_row(us + 1_000_000, "MSFT", 2.5, 4));
+        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        state.feed(&engine, &payload);
+        let err = state.error.as_ref().expect("repeated-header error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert!(err.message.contains("header"), "{err:?}");
+        assert_eq!(state.finish(&engine), 1);
+    }
+
+    #[test]
+    fn binary_missing_trailer_at_copy_done_is_accepted() {
+        let engine = fuzz_engine();
+        let us = 850_298_400_000_000i64;
+        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN WITH (FORMAT binary)", 100);
+        state.feed(&engine, &binary_stream(&[(us, "AAPL", 1.5, 3)], false));
+        assert_eq!(state.finish(&engine), 1);
+        assert!(state.error.is_none(), "{:?}", state.error);
+    }
+
+    #[test]
+    fn text_data_after_eof_in_next_chunk_is_protocol_error() {
+        let engine = fuzz_engine();
+        let mut state = make_state(&engine, "COPY fuzz_t FROM STDIN", 100);
+        state.feed(&engine, b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n\\.\n");
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state.feed(&engine, b"2026-12-11 10:00:01\tMSFT\t2.5\t4\n");
+        let err = state.error.as_ref().expect("after-EOF error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert_eq!(state.finish(&engine), 1);
+        assert_eq!(row_count(&engine, "fuzz_t"), 1);
+    }
+
+    #[test]
+    fn copy_out_roundtrip_through_parser() {
+        let engine = fuzz_engine();
+        engine
+            .execute(
+                "INSERT INTO fuzz_t VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 1.5, 3), \
+                 ('2026-12-11 10:00:01', 'M,B', 2.5, 4)",
+            )
+            .expect("seed");
+        // Snapshot the source rows once: each roundtrip appends to
+        // fuzz_t, so re-selecting per format would encode duplicates.
+        let rows = match engine
+            .execute("SELECT ts, sym, px, qty FROM fuzz_t ORDER BY ts")
+            .expect("select")
+        {
+            crate::QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("{other:?}"),
+        };
+        for fmt_sql in [
+            "COPY fuzz_t TO STDOUT",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv, HEADER true)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT binary)",
+        ] {
+            let spec = parse_copy_spec(fmt_sql).expect("out spec");
+            let handle = engine.lookup_table(&spec.table).expect("handle");
+            let schema = handle.schema().to_vec();
+            let defs = schema.clone();
+            let rows = &rows;
+            let chunks = encode_copy_out(&spec, &defs, rows);
+            let payload: Vec<u8> = chunks.concat();
+            // Feed back through a parser instance (fresh table name in
+            // the spec is irrelevant for parsing).
+            let in_sql = fmt_sql.replace("TO STDOUT", "FROM STDIN");
+            let mut state = make_state(&engine, &in_sql, 100);
+            state.feed(&engine, &payload);
+            let committed = state.finish(&engine);
+            assert_eq!(committed, 2, "{fmt_sql}");
+            assert!(state.error.is_none(), "{fmt_sql}: {:?}", state.error);
+        }
+        assert_eq!(row_count(&engine, "fuzz_t"), 2 + 6);
+    }
+}

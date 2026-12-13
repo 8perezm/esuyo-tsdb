@@ -1,0 +1,316 @@
+//! Phase 5a WAL tests: framing, rotation, torn-tail/sealed corruption,
+//! positional append_at, truncation/compaction/reset.
+
+use esuyo_tsdb::repl::log::{crc32c, Wal, WalConfig, WalSync};
+use esuyo_tsdb::repl::record::RecordKind;
+use esuyo_tsdb::{ColumnData, ColumnDef, ColumnType, Date, Error};
+
+fn cfg(segment_bytes: u64, sync: WalSync) -> WalConfig {
+    WalConfig {
+        segment_bytes,
+        sync,
+    }
+}
+
+fn append_kind(i: u64) -> RecordKind {
+    RecordKind::Append {
+        table: "trades".to_string(),
+        date: Date::new(2026, 12, 11).expect("date"),
+        start_row: i * 2,
+        columns: vec![
+            ColumnData::Timestamp(vec![100 + i as i64, 200 + i as i64]),
+            ColumnData::SymbolStr(vec![Some("AAPL".to_string()), None]),
+            ColumnData::Float(vec![1.5, f64::NAN]),
+        ],
+    }
+}
+
+#[test]
+fn crc32c_known_vector() {
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    assert_eq!(crc32c(b""), 0);
+}
+
+#[test]
+fn wal_append_read_roundtrip_all_kinds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("open wal");
+    let r1 = wal.append(RecordKind::Noop, 1).expect("noop");
+    let r2 = wal
+        .append(
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: vec![
+                    ColumnDef::new("ts", ColumnType::Timestamp).expect("col"),
+                    ColumnDef::new("sym", ColumnType::Symbol).expect("col"),
+                    ColumnDef::new("px", ColumnType::Float).expect("col"),
+                ],
+                cluster_by: None,
+            },
+            1,
+        )
+        .expect("create");
+    let r3 = wal.append(append_kind(0), 1).expect("append");
+    assert_eq!((r1.seq, r2.seq, r3.seq), (1, 2, 3));
+    assert_eq!(wal.last_seq(), 3);
+    assert_eq!(wal.first_seq(), 1);
+    assert_eq!(wal.term_at(2), Some(1));
+    let got = wal.read_at(3).expect("read").expect("record");
+    match &got.kind {
+        RecordKind::Append {
+            columns, start_row, ..
+        } => {
+            assert_eq!(*start_row, 0);
+            assert_eq!(columns.len(), 3);
+            match &columns[1] {
+                ColumnData::SymbolStr(v) => assert_eq!(v, &vec![Some("AAPL".to_string()), None]),
+                other => panic!("expected SymbolStr, got {other:?}"),
+            }
+        }
+        other => panic!("expected Append, got {other:?}"),
+    }
+    let all = wal.read_from(0, 10).expect("range");
+    assert_eq!(all.len(), 3);
+    wal.close().expect("close");
+
+    let wal2 = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("reopen");
+    assert_eq!(wal2.last_seq(), 3);
+    assert!(wal2.read_at(3).expect("read").is_some());
+    wal2.close().expect("close2");
+}
+
+#[test]
+fn wal_segment_rotation_and_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    let wal = Wal::open(&wal_dir, cfg(180, WalSync::None)).expect("open");
+    for i in 0..30u64 {
+        wal.append(append_kind(i), 1).expect("append");
+    }
+    let infos = wal.segment_infos();
+    assert!(infos.len() > 3, "expected rotation, got {infos:?}");
+    for (first, _, _) in &infos {
+        let name = format!("{first:020}.seg");
+        assert!(wal_dir.join(&name).exists(), "missing segment {name}");
+    }
+    assert_eq!(wal.last_seq(), 30);
+    wal.close().expect("close");
+}
+
+#[test]
+fn wal_torn_tail_truncated_on_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    {
+        let wal = Wal::open(&wal_dir, cfg(1 << 20, WalSync::Always)).expect("open");
+        for i in 0..3u64 {
+            wal.append(append_kind(i), 1).expect("append");
+        }
+        wal.close().expect("close");
+    }
+    // Append a torn partial frame to the (only/last) segment.
+    let seg = wal_dir.join(format!("{:020}.seg", 1));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&seg)
+            .expect("seg");
+        f.write_all(&[0xFF, 0x00, 0x10]).expect("garbage");
+        f.write_all(&[1, 2, 3, 4, 5]).expect("garbage2");
+    }
+    let wal =
+        Wal::open(&wal_dir, cfg(1 << 20, WalSync::Always)).expect("reopen truncates torn tail");
+    assert_eq!(wal.last_seq(), 3);
+    let r = wal
+        .append(append_kind(3), 1)
+        .expect("append after recovery");
+    assert_eq!(r.seq, 4);
+    wal.close().expect("close");
+}
+
+#[test]
+fn wal_sealed_segment_corruption_is_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    {
+        let wal = Wal::open(&wal_dir, cfg(200, WalSync::Always)).expect("open");
+        for i in 0..12u64 {
+            wal.append(append_kind(i), 1).expect("append");
+        }
+        wal.close().expect("close");
+    }
+    // Corrupt a byte inside the first (sealed) segment's payload region.
+    let seg = wal_dir.join(format!("{:020}.seg", 1));
+    let mut bytes = std::fs::read(&seg).expect("read seg");
+    assert!(bytes.len() > 30);
+    bytes[20] ^= 0xFF;
+    std::fs::write(&seg, &bytes).expect("corrupt seg");
+    let res = Wal::open(&wal_dir, cfg(200, WalSync::Always));
+    match res {
+        Err(Error::CorruptLog(_)) => {}
+        Err(e) => panic!("sealed corruption must be CorruptLog, got {e:?}"),
+        Ok(wal) => {
+            let last = wal.last_seq();
+            panic!("sealed corruption must fail open (last_seq={last})");
+        }
+    }
+}
+
+#[test]
+fn wal_append_at_gap_and_duplicate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = Wal::open(dir.path().join("wal"), cfg(4096, WalSync::Always)).expect("open");
+    let rec1 = esuyo_tsdb::LogRecord::new(1, 1, RecordKind::Noop);
+    assert!(wal.append_at(&rec1).expect("append_at 1"));
+    // Duplicate (same term) is idempotent Ok(false).
+    assert!(!wal.append_at(&rec1).expect("duplicate"));
+    // Gap: seq 5 when next is 2.
+    let rec5 = esuyo_tsdb::LogRecord::new(5, 1, RecordKind::Noop);
+    assert!(matches!(wal.append_at(&rec5), Err(Error::LogGap(_))));
+    wal.close().expect("close");
+}
+
+#[test]
+fn wal_truncate_compact_reset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    let wal = Wal::open(&wal_dir, cfg(200, WalSync::Always)).expect("open");
+    for i in 0..12u64 {
+        wal.append(append_kind(i), 1).expect("append");
+    }
+    wal.truncate_after(5).expect("truncate");
+    assert_eq!(wal.last_seq(), 5);
+    assert_eq!(wal.next_seq(), 6);
+    let r = wal
+        .append(append_kind(99), 2)
+        .expect("append after truncate");
+    assert_eq!(r.seq, 6);
+    // compact_before removes sealed segments entirely below seq.
+    for i in 0..10u64 {
+        wal.append(append_kind(100 + i), 2).expect("append2");
+    }
+    wal.compact_before(8).expect("compact");
+    assert!(wal.first_seq() >= 6, "first_seq={}", wal.first_seq());
+    wal.reset_to(100).expect("reset");
+    assert_eq!(wal.last_seq(), 100);
+    assert_eq!(wal.first_seq(), 101);
+    let r = wal.append(RecordKind::Noop, 3).expect("append after reset");
+    assert_eq!(r.seq, 101);
+    wal.close().expect("close");
+    // Reopen survives reset base.
+    let wal2 = Wal::open(&wal_dir, cfg(200, WalSync::Always)).expect("reopen");
+    assert_eq!(wal2.last_seq(), 101);
+    assert_eq!(wal2.first_seq(), 101);
+    wal2.close().expect("close2");
+}
+
+#[test]
+fn wal_batch_record_roundtrip_and_torn_batch_is_atomic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    let batch = RecordKind::Batch {
+        entries: vec![append_kind(0), append_kind(1)],
+    };
+    {
+        let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("open");
+        wal.append(RecordKind::Noop, 1).expect("noop");
+        let rec = wal.append(batch.clone(), 1).expect("batch");
+        assert_eq!(rec.seq, 2);
+        let got = wal.read_at(2).expect("read").expect("record");
+        match &got.kind {
+            RecordKind::Batch { entries } => assert_eq!(entries.len(), 2),
+            other => panic!("expected Batch, got {other:?}"),
+        }
+        wal.close().expect("close");
+    }
+    // Tear the batch frame in half: reopening must drop the WHOLE
+    // batch (last_seq stays at the Noop), never half its entries.
+    let seg = wal_dir.join(format!("{:020}.seg", 1));
+    let full_len = std::fs::metadata(&seg).expect("meta").len();
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .expect("seg");
+        f.set_len(full_len - 3).expect("tear");
+    }
+    let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("reopen");
+    assert_eq!(wal.last_seq(), 1, "torn Batch must vanish whole");
+    assert!(wal.read_at(2).expect("read2").is_none());
+    let rec = wal
+        .append(append_kind(7), 1)
+        .expect("append after torn batch");
+    assert_eq!(rec.seq, 2, "seq reused after torn-tail truncation");
+    wal.close().expect("close2");
+}
+
+#[test]
+fn wal_v1_frames_remain_readable() {
+    // Hand-build a version-1 frame (kind byte without the v2 flag) the
+    // way Phase 5a wrote it, and require the v2 reader to accept it.
+    use esuyo_tsdb::repl::record::encode_payload;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).expect("wal dir");
+    let payload = encode_payload(&RecordKind::Noop).expect("payload");
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u64.to_le_bytes()); // term
+    body.extend_from_slice(&1u64.to_le_bytes()); // seq
+    body.push(1u8); // KIND_NOOP, v1 (no flag)
+    body.extend_from_slice(&payload);
+    let crc = crc32c(&body);
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+    frame.extend_from_slice(&crc.to_le_bytes());
+    frame.extend_from_slice(&body);
+    std::fs::write(wal_dir.join(format!("{:020}.seg", 1)), &frame).expect("write seg");
+    let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("open v1 segment");
+    assert_eq!(wal.last_seq(), 1);
+    let got = wal.read_at(1).expect("read").expect("record");
+    assert_eq!(got.term, 1);
+    assert!(matches!(got.kind, RecordKind::Noop));
+    // New appends are v2 and the segment stays readable across reopen.
+    wal.append(RecordKind::Noop, 1).expect("v2 append");
+    wal.close().expect("close");
+    let wal2 = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("reopen");
+    assert_eq!(wal2.last_seq(), 2);
+    wal2.close().expect("close2");
+}
+
+#[test]
+fn wal_batch_append_waits_for_group_commit_sync() {
+    // Group commit contract: with WalSync::Batch, append() returns
+    // only once the seq is fsynced (synced_seq reaches it). The old
+    // implementation returned immediately and left sync to a 1 ms
+    // coalescing timer holding the WAL lock during fsync.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = Wal::open(dir.path().join("wal"), cfg(4096, WalSync::Batch)).expect("open");
+    for i in 0..10u64 {
+        let rec = wal.append(append_kind(i), 1).expect("append");
+        assert_eq!(
+            wal.synced_seq(),
+            rec.seq,
+            "batch append {i} must be durable on return"
+        );
+    }
+    wal.close().expect("close");
+}
+
+#[test]
+fn wal_sync_policies_all_durable_across_reopen() {
+    for sync in [WalSync::Always, WalSync::Batch, WalSync::None] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = dir.path().join("wal");
+        {
+            let wal = Wal::open(&wal_dir, cfg(4096, sync)).expect("open");
+            wal.append(RecordKind::Noop, 1).expect("append");
+            wal.append(append_kind(0), 1).expect("append2");
+            wal.close().expect("close");
+        }
+        let wal = Wal::open(&wal_dir, cfg(4096, sync)).expect("reopen");
+        assert_eq!(wal.last_seq(), 2, "sync={sync:?}");
+        wal.close().expect("close");
+    }
+}

@@ -1,0 +1,4934 @@
+//! Logical planning: `sqlparser` AST -> [`LogicalPlan`].
+//!
+//! The planner resolves identifiers against the catalog schema (unquoted
+//! names fold to lowercase, quoted names are preserved), checks types,
+//! registers aggregates (deduplicated by function/argument/distinctness),
+//! resolves `GROUP BY` / `HAVING` / `ORDER BY` output aliases and ordinals
+//! by cloning the referenced projection expression, validates grouped
+//! queries, and computes the referenced-column set used for column
+//! pruning. Anything outside the Phase 2a surface is
+//! [`Error::Unsupported`]; type problems are [`Error::TypeError`]; the
+//! planner never panics on bad SQL.
+
+use std::collections::{BTreeSet, HashMap};
+
+use sqlparser::ast as sast;
+use sqlparser::ast::Expr as AstExpr;
+
+use crate::error::{Error, Result};
+use crate::types::{validate_schema, ColumnDef, ColumnType, Date};
+
+use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
+use super::ts_syntax::{FillSpec, SharedTsCursor, TsCursor};
+use super::value::{parse_timestamp_ns, SqlType, Value};
+
+// ---------------------------------------------------------------------------
+// Plan structures
+// ---------------------------------------------------------------------------
+
+/// A planned statement.
+#[derive(Debug, Clone)]
+pub enum LogicalPlan {
+    /// `CREATE TABLE`.
+    Create {
+        /// Table name (normalized).
+        name: String,
+        /// Storage schema.
+        schema: Vec<ColumnDef>,
+        /// `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+        /// `OR REPLACE` was given.
+        or_replace: bool,
+        /// `CLUSTER BY (<col>)` symbol column (Phase 7a).
+        cluster_by: Option<String>,
+    },
+    /// `SEAL TABLE <t> [FOR DATE '<date>']` (Phase 7a).
+    Seal {
+        /// Table name (normalized).
+        table: String,
+        /// Partition date, or `None` for all partitions.
+        date: Option<Date>,
+    },
+    /// `DROP TABLE`.
+    Drop {
+        /// Table names (normalized).
+        names: Vec<String>,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+    },
+    /// `INSERT`.
+    Insert(Box<InsertPlan>),
+    /// `SELECT` (a single select, or a UNION of selects).
+    Select(Box<QueryPlan>),
+}
+
+/// A query: either one `SELECT` or a `UNION [ALL]` of two queries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryPlan {
+    /// A single `SELECT`.
+    Select(Box<SelectPlan>),
+    /// `left UNION [ALL] right` with ordering/limit over the whole result.
+    Union(Box<UnionPlan>),
+}
+
+/// A planned `UNION` / `UNION ALL`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionPlan {
+    /// Left operand.
+    pub left: Box<QueryPlan>,
+    /// Right operand.
+    pub right: Box<QueryPlan>,
+    /// `true` for `UNION ALL` (keep duplicates).
+    pub all: bool,
+    /// Unified output types (one per output column).
+    pub output_types: Vec<SqlType>,
+    /// `ORDER BY` over the whole union (columns index the output).
+    pub order_by: Vec<OrderItem>,
+    /// `LIMIT` (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// `OFFSET` rows.
+    pub offset: usize,
+}
+
+impl QueryPlan {
+    /// Output column names.
+    pub fn output_names(&self) -> Vec<String> {
+        match self {
+            QueryPlan::Select(sel) => sel.output_names(),
+            QueryPlan::Union(u) => u.left.output_names(),
+        }
+    }
+
+    /// Output column types.
+    pub fn output_types(&self) -> Vec<SqlType> {
+        match self {
+            QueryPlan::Select(sel) => sel.output_types(),
+            QueryPlan::Union(u) => u.output_types.clone(),
+        }
+    }
+
+    /// Output columns with an empty qualifier (used when this query
+    /// becomes a derived table / CTE body; the caller applies its alias).
+    pub fn output_columns(&self) -> Vec<CombinedColumn> {
+        self.output_names()
+            .into_iter()
+            .zip(self.output_types())
+            .map(|(name, ty)| CombinedColumn {
+                qualifier: String::new(),
+                underlying: None,
+                name,
+                ty,
+            })
+            .collect()
+    }
+}
+
+/// One column of a (possibly joined / derived) source schema: its
+/// effective qualifier (table alias if present, else the table/CTE/
+/// derived alias), the underlying table name when different, its
+/// output name, and its type. `Expr::Column` indexes into the
+/// concatenation of these for the whole `FROM` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombinedColumn {
+    /// Effective qualifier usable as `qualifier.column`.
+    pub qualifier: String,
+    /// Underlying table/CTE name when an alias shadows it (accepted as
+    /// a qualifier only when it unambiguously matches one source).
+    pub underlying: Option<String>,
+    /// Column name.
+    pub name: String,
+    /// Column type.
+    pub ty: SqlType,
+}
+
+/// How a join combines its two sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    /// `JOIN` / `INNER JOIN`
+    Inner,
+    /// `LEFT [OUTER] JOIN`
+    Left,
+    /// `CROSS JOIN` / comma join
+    Cross,
+    /// `ASOF JOIN` / `LT JOIN`: for each left row, the right row with
+    /// the greatest timestamp `<=` (or `<`, when strict) the left
+    /// timestamp among rows with equal join keys; NULL-extended when
+    /// there is none.
+    Asof,
+}
+
+/// A `FROM` source tree (Phase 2b). Leaf tables keep the legacy
+/// fast path in the executor; anything involving a derived table,
+/// CTE reference or join is materialised by the relation executor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourcePlan {
+    /// A base table (possibly aliased).
+    Table {
+        /// Table name (normalized).
+        name: String,
+        /// Alias, when given.
+        alias: Option<String>,
+        /// Optional column-alias renames from `alias(c1, c2, ...)`.
+        column_aliases: Vec<String>,
+    },
+    /// A derived table `(SELECT ...) [AS] alias`.
+    Derived {
+        /// Inner query.
+        query: Box<QueryPlan>,
+        /// Effective qualifier (alias, may be empty when omitted).
+        qualifier: String,
+        /// Optional column-alias renames from `alias(c1, c2, ...)`.
+        column_aliases: Vec<String>,
+    },
+    /// A reference to an earlier CTE in the same `WITH` clause.
+    CteRef {
+        /// CTE body (cloned at plan time).
+        query: Box<QueryPlan>,
+        /// CTE name (normalized).
+        name: String,
+        /// Alias shadowing the CTE name, when given.
+        alias: Option<String>,
+        /// Optional column-alias renames at the reference site.
+        column_aliases: Vec<String>,
+        /// Column renames from the CTE definition (`WITH x(a, b) AS ...`).
+        cte_column_aliases: Vec<String>,
+    },
+    /// A binary join.
+    Join {
+        /// Left side.
+        left: Box<SourcePlan>,
+        /// Right side.
+        right: Box<SourcePlan>,
+        /// Join kind.
+        join_type: JoinType,
+        /// `ON` expression planned over temp schema `left ++ right`
+        /// (pre-`USING`-merge), or `None` for cross joins / `USING`.
+        on: Option<Expr>,
+        /// `USING (col, ...)` column names (normalized), when present.
+        using: Vec<String>,
+        /// Output schema of this join (for `USING`, the right side's
+        /// join columns are merged into the left's and dropped).
+        output: Vec<CombinedColumn>,
+        /// ASOF/LT tolerance in nanoseconds, when given.
+        tolerance_ns: Option<i64>,
+        /// `true` for `LT JOIN` (strictly earlier match).
+        strict: bool,
+    },
+}
+
+/// A planned `INSERT`.
+#[derive(Debug, Clone)]
+pub struct InsertPlan {
+    /// Target table name (normalized).
+    pub table: String,
+    /// Explicit target column names, or `None` for schema order.
+    pub target_columns: Option<Vec<String>>,
+    /// Row source.
+    pub source: InsertSource,
+}
+
+/// Where `INSERT` rows come from.
+#[derive(Debug, Clone)]
+pub enum InsertSource {
+    /// `VALUES (...)` rows of planned constant expressions.
+    Values(Vec<Vec<Expr>>),
+    /// `INSERT ... SELECT ...`.
+    Query(Box<QueryPlan>),
+}
+
+/// One aggregate registered by the planner (deduplicated).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateDef {
+    /// Aggregate function.
+    pub func: AggFunc,
+    /// Argument expression (`None` for `count(*)`).
+    pub arg: Option<Expr>,
+    /// `string_agg` literal delimiter (`None` = NULL delimiter, or n/a).
+    pub delim: Option<String>,
+    /// `DISTINCT` was specified.
+    pub distinct: bool,
+    /// `count(*)` form.
+    pub star: bool,
+    /// Result type.
+    pub ty: SqlType,
+}
+
+/// One projected output column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectionItem {
+    /// Planned expression.
+    pub expr: Expr,
+    /// Output column name.
+    pub name: String,
+}
+
+/// One `ORDER BY` key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderItem {
+    /// Planned sort-key expression (aliases/ordinals already resolved).
+    pub expr: Expr,
+    /// `DESC` (default `ASC`).
+    pub desc: bool,
+    /// Explicit `NULLS FIRST` (`Some(true)`) / `NULLS LAST` (`Some(false)`).
+    pub nulls_first: Option<bool>,
+}
+
+/// One `SAMPLE BY` clause, resolved against the query's columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplePlan {
+    /// Bucket width in nanoseconds.
+    pub interval_ns: i64,
+    /// Fill mode for missing buckets.
+    pub fill: FillSpec,
+    /// `true` for `ALIGN TO FIRST OBSERVATION`.
+    pub align_first: bool,
+    /// Index (into `SelectPlan::columns`) of the designated timestamp.
+    pub ts_idx: usize,
+    /// Extra group-key column indexes (plain non-aggregate,
+    /// non-timestamp projection columns), in projection order.
+    pub key_cols: Vec<usize>,
+}
+
+/// One `LATEST ON ... [PARTITION BY ...]` clause, resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatestPlan {
+    /// Timestamp column index.
+    pub ts_idx: usize,
+    /// Partition (key) column indexes (empty = one global group).
+    pub key_cols: Vec<usize>,
+}
+
+/// Which window function a [`WindowDef`] computes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFunc {
+    /// `row_number()`
+    RowNumber,
+    /// `rank()`
+    Rank,
+    /// `dense_rank()`
+    DenseRank,
+    /// `lag(x[, n[, default]])`
+    Lag,
+    /// `lead(x[, n[, default]])`
+    Lead,
+    /// `first_value(x)`
+    FirstValue,
+    /// `last_value(x)`
+    LastValue,
+    /// `sum/avg/min/max/count(x)` over the frame.
+    Agg(AggFunc),
+}
+
+/// One frame bound (`ROWS` offsets or default `RANGE` peers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    /// `UNBOUNDED PRECEDING`
+    UnboundedPreceding,
+    /// `<n> PRECEDING`
+    Preceding(u64),
+    /// `CURRENT ROW`
+    CurrentRow,
+    /// `<n> FOLLOWING`
+    Following(u64),
+    /// `UNBOUNDED FOLLOWING`
+    UnboundedFollowing,
+}
+
+/// An explicit window frame (only `ROWS` offsets and the
+/// unbounded/current `RANGE` forms are supported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    /// `true` for `ROWS`, `false` for `RANGE`.
+    pub rows: bool,
+    /// Frame start bound.
+    pub start: FrameBound,
+    /// Frame end bound.
+    pub end: FrameBound,
+}
+
+/// One `ORDER BY` key inside a window `OVER`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOrder {
+    /// Planned sort-key expression.
+    pub expr: Expr,
+    /// `DESC` (default `ASC`).
+    pub desc: bool,
+    /// Explicit `NULLS FIRST` (`Some(true)`) / `NULLS LAST` (`Some(false)`).
+    pub nulls_first: Option<bool>,
+}
+
+/// One registered window function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowDef {
+    /// Which function.
+    pub func: WindowFunc,
+    /// Value argument (`None` for row_number/rank/dense_rank/count(*)).
+    pub arg: Option<Expr>,
+    /// `count(*)` form.
+    pub star: bool,
+    /// Lag/lead offset (rows).
+    pub offset: u64,
+    /// Lag/lead default expression.
+    pub default: Option<Expr>,
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY` keys.
+    pub order_by: Vec<WindowOrder>,
+    /// Explicit frame, when given.
+    pub frame: Option<WindowFrame>,
+    /// Result type.
+    pub ty: SqlType,
+}
+
+/// A planned `SELECT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectPlan {
+    /// Source table (normalized), `None` for a `FROM`-less select.
+    /// Only set on the legacy single-table fast path.
+    pub table: Option<String>,
+    /// Source table schema (empty when `table` is `None`, and on the
+    /// complex-source path where `columns` carries the schema).
+    pub schema: Vec<ColumnDef>,
+    /// Complex `FROM` source (join / derived / CTE), when present.
+    /// `None` means the legacy single-table (or `FROM`-less) path.
+    pub source: Option<Box<SourcePlan>>,
+    /// Output schema of the `FROM` source: for a single table this
+    /// mirrors `schema` with its qualifier; for joins/derived it is
+    /// the flattened concatenation. Column indexes in expressions
+    /// refer to this list.
+    pub columns: Vec<CombinedColumn>,
+    /// Output columns.
+    pub projection: Vec<ProjectionItem>,
+    /// `WHERE` expression.
+    pub where_expr: Option<Expr>,
+    /// `GROUP BY` expressions.
+    pub group_by: Vec<Expr>,
+    /// `HAVING` expression.
+    pub having: Option<Expr>,
+    /// Aggregate registry (ids referenced by [`Expr::Aggregate`]).
+    pub aggregates: Vec<AggregateDef>,
+    /// `SELECT DISTINCT`.
+    pub distinct: bool,
+    /// `ORDER BY` keys.
+    pub order_by: Vec<OrderItem>,
+    /// `LIMIT` (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// `OFFSET` rows.
+    pub offset: usize,
+    /// Schema column indexes the executor must open (column pruning).
+    pub referenced_columns: BTreeSet<usize>,
+    /// Whether this is an aggregate/grouped query.
+    pub is_aggregate: bool,
+    /// `SAMPLE BY` clause, when present.
+    pub sample_by: Option<SamplePlan>,
+    /// `LATEST ON` clause, when present.
+    pub latest_on: Option<LatestPlan>,
+    /// Window-function registry (ids referenced by [`Expr::Window`]).
+    pub windows: Vec<WindowDef>,
+}
+
+impl SelectPlan {
+    /// Output column names.
+    pub fn output_names(&self) -> Vec<String> {
+        self.projection.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Output column types.
+    pub fn output_types(&self) -> Vec<SqlType> {
+        self.projection.iter().map(|p| p.expr.ty()).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifier helpers
+// ---------------------------------------------------------------------------
+
+fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(Error::Unsupported(what.to_string()))
+}
+
+fn type_error<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(Error::TypeError(what.to_string()))
+}
+
+/// Normalize an identifier: quoted names keep their spelling, unquoted
+/// names fold to lowercase (PostgreSQL rules).
+pub(crate) fn norm_ident(ident: &sast::Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
+    }
+}
+
+/// The last identifier of an object name (`schema.table` -> `table`).
+fn object_name_last(name: &sast::ObjectName) -> Result<String> {
+    let mut iter = name.0.iter().rev();
+    match iter.next() {
+        Some(part) => match part.as_ident() {
+            Some(ident) => Ok(norm_ident(ident)),
+            None => unsupported(format!("object name {name}")),
+        },
+        None => unsupported("empty object name"),
+    }
+}
+
+/// The single identifier of a one-part object name.
+fn object_name_single(name: &sast::ObjectName) -> Result<String> {
+    if name.0.len() == 1 {
+        object_name_last(name)
+    } else {
+        unsupported(format!("expected a single name, got {name}"))
+    }
+}
+
+/// Build combined columns for one base table.
+fn columns_from_schema(
+    schema: &[ColumnDef],
+    qualifier: &str,
+    underlying: Option<String>,
+) -> Vec<CombinedColumn> {
+    schema
+        .iter()
+        .map(|c| CombinedColumn {
+            qualifier: qualifier.to_string(),
+            underlying: underlying.clone(),
+            name: c.name.clone(),
+            ty: SqlType::from_column_type(c.ty),
+        })
+        .collect()
+}
+
+/// Whether `name` matches a column name (exact, then case-insensitive
+/// for unquoted identifiers).
+fn name_matches(col_name: &str, ident: &sast::Ident) -> bool {
+    let wanted = norm_ident(ident);
+    col_name == wanted || (ident.quote_style.is_none() && col_name.eq_ignore_ascii_case(&wanted))
+}
+
+/// Resolve a (possibly qualified) column reference against combined
+/// columns. `Ok(None)` = no match; `Err` = ambiguous.
+fn resolve_combined(
+    columns: &[CombinedColumn],
+    qualifier: Option<&str>,
+    ident: &sast::Ident,
+) -> Result<Option<usize>> {
+    match qualifier {
+        Some(q) => {
+            // Effective qualifier first (alias semantics).
+            let eff: Vec<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.qualifier.eq_ignore_ascii_case(q) && name_matches(&c.name, ident)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if eff.len() == 1 {
+                return Ok(Some(eff[0]));
+            }
+            if eff.len() > 1 {
+                return type_error(format!("ambiguous column reference {q}.{}", ident.value));
+            }
+            // Lenient fallback (Phase 2a accepted any qualifier on a
+            // single table): the underlying table name, when it
+            // unambiguously identifies one source.
+            let und: Vec<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.underlying
+                        .as_deref()
+                        .is_some_and(|u| u.eq_ignore_ascii_case(q))
+                        && name_matches(&c.name, ident)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            match und.len() {
+                0 => Ok(None),
+                1 => Ok(Some(und[0])),
+                _ => type_error(format!("ambiguous column reference {q}.{}", ident.value)),
+            }
+        }
+        None => {
+            let hits: Vec<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| name_matches(&c.name, ident))
+                .map(|(i, _)| i)
+                .collect();
+            match hits.len() {
+                0 => Ok(None),
+                1 => Ok(Some(hits[0])),
+                _ => type_error(format!(
+                    "ambiguous column reference {:?} (qualify it with a table alias)",
+                    norm_ident(ident)
+                )),
+            }
+        }
+    }
+}
+
+/// Whether an outer schema contains a column matching this reference
+/// (used only to report correlated subqueries as `Unsupported`).
+fn outer_has(columns: &[CombinedColumn], qualifier: Option<&str>, ident: &sast::Ident) -> bool {
+    matches!(resolve_combined(columns, qualifier, ident), Ok(Some(_)))
+}
+
+/// Resolve an identifier against a schema: exact match on the normalized
+/// name first, then (for unquoted identifiers) case-insensitive.
+#[allow(dead_code)]
+fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
+    let wanted = norm_ident(ident);
+    if let Some(idx) = schema.iter().position(|c| c.name == wanted) {
+        return Some(idx);
+    }
+    if ident.quote_style.is_none() {
+        if let Some(idx) = schema
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&wanted))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Map a `sqlparser` data type to a [`SqlType`] via its canonical printed
+/// form (robust across payload shapes; also covers `Custom` names such as
+/// `LONG` or `SYMBOL`, which arrive as user type names).
+pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
+    let printed = dt.to_string().to_ascii_uppercase();
+    // Strip a trailing "(...)" parameter list, e.g. VARCHAR(10).
+    let head = match printed.find('(') {
+        Some(pos) => printed[..pos].trim_end().to_string(),
+        None => printed,
+    };
+    let head = head.trim();
+    let head = head
+        .strip_suffix(" UNSIGNED")
+        .or_else(|| head.strip_suffix(" ZEROFILL"))
+        .unwrap_or(head)
+        .trim();
+    // Schema-qualified type names (`pg_catalog.oid`, `pg_catalog.regclass`)
+    // resolve by their final component.
+    let head = head.rsplit('.').next().unwrap_or(head).trim();
+    Ok(match head {
+        "BOOL" | "BOOLEAN" => SqlType::Bool,
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "INT2" | "INT4"
+        | "INT8" | "INT16" | "INT32" | "INT64" | "LONG" | "SIGNED" | "SIGNEDINTEGER"
+        | "HUGEINT" => SqlType::Long,
+        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT4" | "FLOAT8" | "FLOAT32"
+        | "FLOAT64" => SqlType::Float,
+        "CHAR" | "CHARACTER" | "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR"
+        | "TEXT" | "STRING" | "SYMBOL" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" | "NAME"
+        | "BPCHAR" | "JSON" | "JSONB" | "UUID" => SqlType::Text,
+        "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
+        | "REGROLE" | "REGNAMESPACE" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" | "DATE" => {
+            // regclass/oid values behave as Long in catalog queries;
+            // DATE (treated as a UTC midnight timestamp) as Timestamp.
+            if head == "DATE" {
+                SqlType::Timestamp
+            } else {
+                SqlType::Long
+            }
+        }
+        _ if head == "TIMESTAMP"
+            || head.starts_with("TIMESTAMP ")
+            || head == "TIMESTAMPTZ"
+            || head == "DATETIME"
+            || head == "DATETIME64" =>
+        {
+            SqlType::Timestamp
+        }
+        _ if head.starts_with("REG") => SqlType::Long,
+        _ => return unsupported(format!("column type {dt}")),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Planning context threaded through query planning: CTEs defined so
+/// far (in `WITH` order) and the columns of enclosing queries (for
+/// correlated-subquery detection).
+#[derive(Clone)]
+pub(crate) struct PlanCtx {
+    /// `(normalized name, body, column aliases)` for CTEs visible here.
+    pub ctes: Vec<(String, QueryPlan, Vec<String>)>,
+    /// Columns of enclosing queries, innermost last.
+    pub outer: Vec<CombinedColumn>,
+    /// Shared cursor over pre-parser-extracted time-series clauses,
+    /// consumed in textual order as planning proceeds.
+    pub ts: SharedTsCursor,
+}
+
+impl Default for PlanCtx {
+    fn default() -> Self {
+        PlanCtx {
+            ctes: Vec::new(),
+            outer: Vec::new(),
+            ts: std::sync::Arc::new(std::sync::Mutex::new(TsCursor::empty())),
+        }
+    }
+}
+
+impl PlanCtx {
+    fn with_outer(&self, cols: &[CombinedColumn]) -> PlanCtx {
+        let mut outer = self.outer.clone();
+        outer.extend(cols.iter().cloned());
+        PlanCtx {
+            ctes: self.ctes.clone(),
+            outer,
+            ts: std::sync::Arc::clone(&self.ts),
+        }
+    }
+
+    fn lookup_cte(&self, name: &str) -> Option<(&QueryPlan, &[String])> {
+        let key = name.to_ascii_lowercase();
+        self.ctes
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(&key))
+            .map(|(_, q, cols)| (q, cols.as_slice()))
+    }
+}
+
+/// Assigns pre-parser scope ids to AST `Select` nodes by a
+/// hand-written preorder traversal (which enumerates SELECTs in
+/// textual order, mirroring the pre-parser's SELECT-token order).
+/// sqlparser's `Visitor` derive is unavailable offline (`sqlparser_derive`
+/// 0.7 is not in the local registry), so this walks the subset of the
+/// AST that can contain a `Select`: statements, queries, FROM clauses
+/// and expressions. Exotic subtrees the planner rejects anyway
+/// (e.g. JSON_TABLE columns) are only shallowly walked.
+struct ScopeAssigner {
+    map: HashMap<usize, usize>,
+    next: usize,
+}
+
+impl ScopeAssigner {
+    fn new() -> Self {
+        ScopeAssigner {
+            map: HashMap::new(),
+            next: 0,
+        }
+    }
+
+    fn statement(&mut self, stmt: &sast::Statement) {
+        match stmt {
+            sast::Statement::Query(q) => self.query(q),
+            sast::Statement::Insert(ins) => {
+                if let Some(source) = &ins.source {
+                    self.query(source);
+                }
+            }
+            sast::Statement::CreateTable(ct) => {
+                if let Some(query) = &ct.query {
+                    self.query(query);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn query(&mut self, q: &sast::Query) {
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                self.query(&cte.query);
+            }
+        }
+        self.set_expr(&q.body);
+        if let Some(order_by) = &q.order_by {
+            self.order_by(order_by);
+        }
+        if let Some(limit_clause) = &q.limit_clause {
+            match limit_clause {
+                sast::LimitClause::LimitOffset {
+                    limit,
+                    offset,
+                    limit_by,
+                } => {
+                    if let Some(limit) = limit {
+                        self.expr(limit);
+                    }
+                    if let Some(offset) = offset {
+                        self.expr(&offset.value);
+                    }
+                    for e in limit_by {
+                        self.expr(e);
+                    }
+                }
+                sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                    self.expr(offset);
+                    self.expr(limit);
+                }
+            }
+        }
+        if let Some(fetch) = &q.fetch {
+            if let Some(quantity) = &fetch.quantity {
+                self.expr(quantity);
+            }
+        }
+        if let Some(settings) = &q.settings {
+            for setting in settings {
+                self.expr(&setting.value);
+            }
+        }
+    }
+
+    fn set_expr(&mut self, body: &sast::SetExpr) {
+        match body {
+            sast::SetExpr::Select(select) => self.select(select),
+            sast::SetExpr::Query(q) => self.query(q),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                self.set_expr(left);
+                self.set_expr(right);
+            }
+            sast::SetExpr::Values(values) => {
+                for row in &values.rows {
+                    for e in row.iter() {
+                        self.expr(e);
+                    }
+                }
+            }
+            sast::SetExpr::Insert(_)
+            | sast::SetExpr::Update(_)
+            | sast::SetExpr::Delete(_)
+            | sast::SetExpr::Merge(_) => {
+                // Nested DML statements inside a set expression: the
+                // planner rejects these; walk what we can.
+                if let sast::SetExpr::Insert(inner) = body {
+                    self.statement(inner);
+                }
+            }
+            sast::SetExpr::Table(_) => {}
+        }
+    }
+
+    fn select(&mut self, select: &sast::Select) {
+        self.map
+            .insert(select as *const sast::Select as usize, self.next);
+        self.next += 1;
+
+        let projection = |this: &mut Self| {
+            for item in &select.projection {
+                this.select_item(item);
+            }
+        };
+        let from = |this: &mut Self| {
+            for twj in &select.from {
+                this.table_with_joins(twj);
+            }
+        };
+        if select.flavor == sast::SelectFlavor::Standard {
+            projection(self);
+            from(self);
+        } else {
+            // FROM-first syntax: FROM precedes the projection textually.
+            from(self);
+            projection(self);
+        }
+
+        for lv in &select.lateral_views {
+            self.expr(&lv.lateral_view);
+        }
+        if let Some(prewhere) = &select.prewhere {
+            self.expr(prewhere);
+        }
+        if let Some(selection) = &select.selection {
+            self.expr(selection);
+        }
+        for clause in &select.connect_by {
+            match clause {
+                sast::ConnectByKind::ConnectBy { relationships, .. } => {
+                    for e in relationships {
+                        self.expr(e);
+                    }
+                }
+                sast::ConnectByKind::StartWith { condition, .. } => self.expr(condition),
+            }
+        }
+        match &select.group_by {
+            sast::GroupByExpr::Expressions(exprs, _) => {
+                for e in exprs {
+                    self.expr(e);
+                }
+            }
+            sast::GroupByExpr::All(_) => {}
+        }
+        for e in &select.cluster_by {
+            self.expr(e);
+        }
+        for e in &select.distribute_by {
+            self.expr(e);
+        }
+        for ob in &select.sort_by {
+            self.order_by_expr(ob);
+        }
+        if let Some(having) = &select.having {
+            self.expr(having);
+        }
+        let named_windows = |this: &mut Self| {
+            for def in &select.named_window {
+                if let sast::NamedWindowExpr::WindowSpec(spec) = &def.1 {
+                    this.window_spec(spec);
+                }
+            }
+        };
+        let qualify = |this: &mut Self| {
+            if let Some(qualify) = &select.qualify {
+                this.expr(qualify);
+            }
+        };
+        if select.window_before_qualify {
+            named_windows(self);
+            qualify(self);
+        } else {
+            qualify(self);
+            named_windows(self);
+        }
+    }
+
+    fn select_item(&mut self, item: &sast::SelectItem) {
+        match item {
+            sast::SelectItem::UnnamedExpr(e) => self.expr(e),
+            sast::SelectItem::ExprWithAlias { expr, .. } => self.expr(expr),
+            sast::SelectItem::ExprWithAliases { expr, .. } => self.expr(expr),
+            sast::SelectItem::QualifiedWildcard(_, opts) | sast::SelectItem::Wildcard(opts) => {
+                self.wildcard_options(opts)
+            }
+        }
+    }
+
+    fn wildcard_options(&mut self, opts: &sast::WildcardAdditionalOptions) {
+        if let Some(replace) = &opts.opt_replace {
+            for item in &replace.items {
+                self.expr(&item.expr);
+            }
+        }
+        if let Some(ilike) = &opts.opt_ilike {
+            let _ = ilike;
+        }
+    }
+
+    fn order_by(&mut self, order_by: &sast::OrderBy) {
+        if let sast::OrderByKind::Expressions(exprs) = &order_by.kind {
+            for e in exprs {
+                self.order_by_expr(e);
+            }
+        }
+        if let Some(interpolate) = &order_by.interpolate {
+            if let Some(exprs) = &interpolate.exprs {
+                for e in exprs {
+                    if let Some(expr) = &e.expr {
+                        self.expr(expr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn order_by_expr(&mut self, ob: &sast::OrderByExpr) {
+        self.expr(&ob.expr);
+    }
+
+    fn table_with_joins(&mut self, twj: &sast::TableWithJoins) {
+        self.table_factor(&twj.relation);
+        for join in &twj.joins {
+            self.table_factor(&join.relation);
+            match &join.join_operator {
+                sast::JoinOperator::AsOf {
+                    match_condition,
+                    constraint,
+                } => {
+                    self.expr(match_condition);
+                    self.join_constraint(constraint);
+                }
+                other => self.join_operator_constraint(other),
+            }
+        }
+    }
+
+    fn join_operator_constraint(&mut self, op: &sast::JoinOperator) {
+        use sast::JoinOperator as J;
+        let constraint = match op {
+            J::Join(c)
+            | J::Inner(c)
+            | J::Left(c)
+            | J::LeftOuter(c)
+            | J::Right(c)
+            | J::RightOuter(c)
+            | J::FullOuter(c)
+            | J::CrossJoin(c)
+            | J::Semi(c)
+            | J::LeftSemi(c)
+            | J::RightSemi(c)
+            | J::Anti(c)
+            | J::LeftAnti(c)
+            | J::RightAnti(c) => Some(c),
+            _ => None,
+        };
+        if let Some(c) = constraint {
+            self.join_constraint(c);
+        }
+    }
+
+    fn join_constraint(&mut self, constraint: &sast::JoinConstraint) {
+        if let sast::JoinConstraint::On(e) = constraint {
+            self.expr(e);
+        }
+    }
+
+    fn table_factor(&mut self, factor: &sast::TableFactor) {
+        use sast::TableFactor as TF;
+        match factor {
+            TF::Table {
+                args, with_hints, ..
+            } => {
+                if let Some(args) = args {
+                    for arg in &args.args {
+                        self.function_arg(arg);
+                    }
+                    if let Some(settings) = &args.settings {
+                        for setting in settings {
+                            self.expr(&setting.value);
+                        }
+                    }
+                }
+                for e in with_hints {
+                    self.expr(e);
+                }
+            }
+            TF::Derived { subquery, .. } => self.query(subquery),
+            TF::TableFunction { expr, .. } => self.expr(expr),
+            TF::Function { args, .. } => {
+                for arg in args {
+                    self.function_arg(arg);
+                }
+            }
+            TF::UNNEST { array_exprs, .. } => {
+                for e in array_exprs {
+                    self.expr(e);
+                }
+            }
+            TF::JsonTable { json_expr, .. } => self.expr(json_expr),
+            TF::OpenJsonTable { json_expr, .. } => self.expr(json_expr),
+            TF::NestedJoin {
+                table_with_joins, ..
+            } => self.table_with_joins(table_with_joins),
+            TF::Pivot {
+                table,
+                aggregate_functions,
+                value_column,
+                value_source,
+                default_on_null,
+                ..
+            } => {
+                self.table_factor(table);
+                for agg in aggregate_functions {
+                    self.expr(&agg.expr);
+                }
+                for e in value_column {
+                    self.expr(e);
+                }
+                match value_source {
+                    sast::PivotValueSource::List(items) => {
+                        for item in items {
+                            self.expr(&item.expr);
+                        }
+                    }
+                    sast::PivotValueSource::Any(order_bys) => {
+                        for ob in order_bys {
+                            self.order_by_expr(ob);
+                        }
+                    }
+                    sast::PivotValueSource::Subquery(q) => self.query(q),
+                }
+                if let Some(e) = default_on_null {
+                    self.expr(e);
+                }
+            }
+            TF::Unpivot {
+                table,
+                value,
+                columns,
+                ..
+            } => {
+                self.table_factor(table);
+                self.expr(value);
+                for col in columns {
+                    self.expr(&col.expr);
+                }
+            }
+            TF::UnpivotExpr { expression, .. } => self.expr(expression),
+            TF::MatchRecognize {
+                table,
+                partition_by,
+                order_by,
+                measures,
+                symbols,
+                ..
+            } => {
+                self.table_factor(table);
+                for e in partition_by {
+                    self.expr(e);
+                }
+                for ob in order_by {
+                    self.order_by_expr(ob);
+                }
+                for measure in measures {
+                    self.expr(&measure.expr);
+                }
+                for symbol in symbols {
+                    self.expr(&symbol.definition);
+                }
+            }
+            TF::XmlTable { row_expression, .. } => self.expr(row_expression),
+            TF::SemanticView {
+                dimensions,
+                metrics,
+                facts,
+                where_clause,
+                ..
+            } => {
+                for e in dimensions {
+                    self.expr(e);
+                }
+                for e in metrics {
+                    self.expr(e);
+                }
+                for e in facts {
+                    self.expr(e);
+                }
+                if let Some(e) = where_clause {
+                    self.expr(e);
+                }
+            }
+        }
+    }
+
+    fn window_spec(&mut self, spec: &sast::WindowSpec) {
+        for e in &spec.partition_by {
+            self.expr(e);
+        }
+        for ob in &spec.order_by {
+            self.order_by_expr(ob);
+        }
+        if let Some(frame) = &spec.window_frame {
+            self.frame_bound(&frame.start_bound);
+            if let Some(end) = &frame.end_bound {
+                self.frame_bound(end);
+            }
+        }
+    }
+
+    fn frame_bound(&mut self, bound: &sast::WindowFrameBound) {
+        match bound {
+            sast::WindowFrameBound::Preceding(Some(e))
+            | sast::WindowFrameBound::Following(Some(e)) => self.expr(e),
+            _ => {}
+        }
+    }
+
+    fn function(&mut self, func: &sast::Function) {
+        self.function_arguments(&func.parameters);
+        self.function_arguments(&func.args);
+        for ob in &func.within_group {
+            self.order_by_expr(ob);
+        }
+        if let Some(filter) = &func.filter {
+            self.expr(filter);
+        }
+        if let Some(sast::WindowType::WindowSpec(spec)) = &func.over {
+            self.window_spec(spec);
+        }
+    }
+
+    fn function_arguments(&mut self, args: &sast::FunctionArguments) {
+        match args {
+            sast::FunctionArguments::Subquery(q) => self.query(q),
+            sast::FunctionArguments::List(list) => {
+                for arg in &list.args {
+                    self.function_arg(arg);
+                }
+                for clause in &list.clauses {
+                    self.function_argument_clause(clause);
+                }
+            }
+            sast::FunctionArguments::None => {}
+        }
+    }
+
+    fn function_argument_clause(&mut self, clause: &sast::FunctionArgumentClause) {
+        use sast::FunctionArgumentClause as C;
+        match clause {
+            C::Where(e) | C::Limit(e) => self.expr(e),
+            C::OrderBy(obs) => {
+                for ob in obs {
+                    self.order_by_expr(ob);
+                }
+            }
+            C::OnOverflow(sast::ListAggOnOverflow::Truncate {
+                filler: Some(e), ..
+            }) => self.expr(e),
+            C::Having(bound) => self.expr(&bound.1),
+            _ => {}
+        }
+    }
+
+    fn function_arg(&mut self, arg: &sast::FunctionArg) {
+        use sast::FunctionArg as FA;
+        match arg {
+            FA::Named { arg, .. } => self.function_arg_expr(arg),
+            FA::ExprNamed { name, arg, .. } => {
+                self.expr(name);
+                self.function_arg_expr(arg);
+            }
+            FA::Unnamed(arg) => self.function_arg_expr(arg),
+        }
+    }
+
+    fn function_arg_expr(&mut self, arg: &sast::FunctionArgExpr) {
+        if let sast::FunctionArgExpr::Expr(e) = arg {
+            self.expr(e);
+        }
+    }
+
+    fn expr(&mut self, expr: &sast::Expr) {
+        use sast::Expr as E;
+        match expr {
+            E::Identifier(_)
+            | E::CompoundIdentifier(_)
+            | E::Value(_)
+            | E::TypedString(_)
+            | E::Interval(_)
+            | E::Wildcard(_)
+            | E::QualifiedWildcard(_, _)
+            | E::MatchAgainst { .. } => {}
+            E::CompoundFieldAccess { root, access_chain } => {
+                self.expr(root);
+                for access in access_chain {
+                    match access {
+                        sast::AccessExpr::Dot(e) => self.expr(e),
+                        sast::AccessExpr::Subscript(sast::Subscript::Index { index }) => {
+                            self.expr(index)
+                        }
+                        sast::AccessExpr::Subscript(sast::Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride,
+                        }) => {
+                            if let Some(start) = lower_bound {
+                                self.expr(start);
+                            }
+                            if let Some(end) = upper_bound {
+                                self.expr(end);
+                            }
+                            if let Some(stride) = stride {
+                                self.expr(stride);
+                            }
+                        }
+                    }
+                }
+            }
+            E::JsonAccess { value, .. } => self.expr(value),
+            E::IsFalse(e)
+            | E::IsNotFalse(e)
+            | E::IsTrue(e)
+            | E::IsNotTrue(e)
+            | E::IsNull(e)
+            | E::IsNotNull(e)
+            | E::IsUnknown(e)
+            | E::IsNotUnknown(e)
+            | E::Nested(e)
+            | E::OuterJoin(e)
+            | E::Prior(e) => self.expr(e),
+            E::IsDistinctFrom(a, b) | E::IsNotDistinctFrom(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            E::IsJson { expr, .. } | E::IsNormalized { expr, .. } => self.expr(expr),
+            E::In { expr, target, .. } => {
+                self.expr(expr);
+                match target {
+                    sast::InTarget::List(list) => {
+                        for e in list {
+                            self.expr(e);
+                        }
+                    }
+                    sast::InTarget::Subquery(q) => self.query(q),
+                    sast::InTarget::Unnest(e) => self.expr(e),
+                    sast::InTarget::Table { args, .. } => {
+                        if let Some(args) = args {
+                            for arg in args {
+                                self.function_arg(arg);
+                            }
+                        }
+                    }
+                }
+            }
+            E::Between {
+                expr, low, high, ..
+            } => {
+                self.expr(expr);
+                self.expr(low);
+                self.expr(high);
+            }
+            E::BinaryOp { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            E::Like {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            }
+            | E::ILike {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            }
+            | E::SimilarTo {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            } => {
+                self.expr(expr);
+                self.expr(pattern);
+                if let Some(escape) = escape_char {
+                    self.expr(escape);
+                }
+            }
+            E::RLike { expr, pattern, .. } => {
+                self.expr(expr);
+                self.expr(pattern);
+            }
+            E::AnyOp { left, right, .. } | E::AllOp { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            E::UnaryOp { expr, .. } => self.expr(expr),
+            E::Convert { expr, styles, .. } => {
+                self.expr(expr);
+                for e in styles {
+                    self.expr(e);
+                }
+            }
+            E::Cast { expr, .. } => self.expr(expr),
+            E::AtTimeZone {
+                timestamp,
+                time_zone,
+                ..
+            } => {
+                self.expr(timestamp);
+                self.expr(time_zone);
+            }
+            E::Extract { expr, .. } | E::Ceil { expr, .. } | E::Floor { expr, .. } => {
+                self.expr(expr)
+            }
+            E::Position { expr, r#in, .. } => {
+                self.expr(expr);
+                self.expr(r#in);
+            }
+            E::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                self.expr(expr);
+                if let Some(e) = substring_from {
+                    self.expr(e);
+                }
+                if let Some(e) = substring_for {
+                    self.expr(e);
+                }
+            }
+            E::Trim {
+                trim_what,
+                expr,
+                trim_characters,
+                ..
+            } => {
+                if let Some(e) = trim_what {
+                    self.expr(e);
+                }
+                self.expr(expr);
+                if let Some(chars) = trim_characters {
+                    for e in chars {
+                        self.expr(e);
+                    }
+                }
+            }
+            E::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                self.expr(expr);
+                self.expr(overlay_what);
+                self.expr(overlay_from);
+                if let Some(e) = overlay_for {
+                    self.expr(e);
+                }
+            }
+            E::Collate { expr, .. } => self.expr(expr),
+            E::Prefixed { value, .. } => self.expr(value),
+            E::Function(func) => self.function(func),
+            E::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(e) = operand {
+                    self.expr(e);
+                }
+                for when in conditions {
+                    self.expr(&when.condition);
+                    self.expr(&when.result);
+                }
+                if let Some(e) = else_result {
+                    self.expr(e);
+                }
+            }
+            E::Exists { subquery, .. } => self.query(subquery),
+            E::Subquery(q) => self.query(q),
+            E::GroupingSets(groups) | E::Cube(groups) | E::Rollup(groups) => {
+                for group in groups {
+                    for e in group {
+                        self.expr(e);
+                    }
+                }
+            }
+            E::Tuple(exprs) | E::Struct { values: exprs, .. } => {
+                for e in exprs {
+                    self.expr(e);
+                }
+            }
+            E::Named { expr, .. } => self.expr(expr),
+            E::Dictionary(fields) => {
+                for field in fields {
+                    self.expr(&field.value);
+                }
+            }
+            E::Map(map) => {
+                for entry in &map.entries {
+                    self.expr(&entry.key);
+                    self.expr(&entry.value);
+                }
+            }
+            E::Array(array) => {
+                for e in &array.elem {
+                    self.expr(e);
+                }
+            }
+            E::Lambda(lambda) => self.expr(&lambda.body),
+            E::MemberOf(member) => {
+                self.expr(&member.value);
+                self.expr(&member.array);
+            }
+        }
+    }
+}
+
+/// Plan one parsed statement against the engine catalog. `ts` is the
+/// shared cursor over pre-parser-extracted time-series clauses.
+pub fn plan_statement(
+    engine: &crate::Engine,
+    stmt: &sast::Statement,
+    ts: SharedTsCursor,
+) -> Result<LogicalPlan> {
+    // Map AST Select nodes to pre-parser scope ids (textual order).
+    {
+        let mut assigner = ScopeAssigner::new();
+        assigner.statement(stmt);
+        super::ts_syntax::lock_cursor(&ts).set_scope_map(assigner.map);
+    }
+    let base_ctx = PlanCtx {
+        ctes: Vec::new(),
+        outer: Vec::new(),
+        ts,
+    };
+    match stmt {
+        sast::Statement::Query(query) => Ok(LogicalPlan::Select(Box::new(plan_query(
+            engine, query, &base_ctx,
+        )?))),
+        sast::Statement::CreateTable(ct) => plan_create(ct, &base_ctx.ts),
+        sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
+        sast::Statement::Drop {
+            object_type,
+            if_exists,
+            names,
+            purge,
+            temporary,
+            ..
+        } => {
+            if *purge || *temporary {
+                return unsupported("DROP ... PURGE/TEMPORARY");
+            }
+            if *object_type != sast::ObjectType::Table {
+                return unsupported("DROP of non-table objects");
+            }
+            let mut table_names = Vec::with_capacity(names.len());
+            for name in names {
+                table_names.push(object_name_last(name)?);
+            }
+            Ok(LogicalPlan::Drop {
+                names: table_names,
+                if_exists: *if_exists,
+            })
+        }
+        other => unsupported(format!("statement starting {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CREATE TABLE / INSERT planning
+// ---------------------------------------------------------------------------
+
+fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPlan> {
+    if ct.temporary {
+        return unsupported("CREATE TEMPORARY TABLE");
+    }
+    if ct.query.is_some() {
+        return unsupported("CREATE TABLE AS (CTAS)");
+    }
+    if !ct.constraints.is_empty() {
+        return unsupported("table constraints in CREATE TABLE");
+    }
+    let name = object_name_last(&ct.name)?;
+    let mut schema = Vec::with_capacity(ct.columns.len());
+    for col in &ct.columns {
+        if !col.options.is_empty() {
+            return unsupported(format!(
+                "column options on {:?} in CREATE TABLE",
+                col.name.value
+            ));
+        }
+        let sql_ty = sql_type_from_data_type(&col.data_type)?;
+        let storage_ty = sql_ty
+            .to_column_type()
+            .ok_or_else(|| Error::Unsupported(format!("column type {}", col.data_type)))?;
+        schema.push(ColumnDef {
+            name: norm_ident(&col.name),
+            ty: storage_ty,
+        });
+    }
+    validate_schema(&schema)?;
+    // Phase 7a: CLUSTER BY (<col>) extracted by the pre-parser.
+    let cluster_by = super::ts_syntax::lock_cursor(ts).pop_cluster_by();
+    if let Some(col) = &cluster_by {
+        match schema.iter().find(|c| &c.name == col) {
+            Some(def) if def.ty == ColumnType::Symbol => {}
+            Some(def) => {
+                return Err(Error::ColumnTypeMismatch {
+                    column: col.clone(),
+                    expected: ColumnType::Symbol,
+                    found: def.ty,
+                })
+            }
+            None => {
+                return Err(Error::UnknownColumn(format!(
+                    "CLUSTER BY column {col:?} does not exist"
+                )))
+            }
+        }
+    }
+    Ok(LogicalPlan::Create {
+        name,
+        schema,
+        if_not_exists: ct.if_not_exists,
+        or_replace: ct.or_replace,
+        cluster_by,
+    })
+}
+
+fn plan_insert(
+    engine: &crate::Engine,
+    ins: &sast::Insert,
+    base_ctx: &PlanCtx,
+) -> Result<LogicalPlan> {
+    if ins.returning.is_some() {
+        return unsupported("INSERT ... RETURNING");
+    }
+    if ins.on.is_some() {
+        return unsupported("INSERT ... ON CONFLICT");
+    }
+    if !ins.assignments.is_empty() {
+        return unsupported("INSERT ... SET assignments");
+    }
+    if ins.partitioned.is_some() || !ins.after_columns.is_empty() {
+        return unsupported("partitioned INSERT");
+    }
+    if ins.overriding.is_some() {
+        return unsupported("INSERT ... OVERRIDING");
+    }
+    if ins.output.is_some() {
+        return unsupported("INSERT ... OUTPUT");
+    }
+    if ins.replace_into {
+        return unsupported("REPLACE INTO");
+    }
+    if ins.by_name {
+        return unsupported("INSERT ... BY NAME");
+    }
+    if ins.overwrite {
+        return unsupported("INSERT OVERWRITE");
+    }
+    if ins.ignore || ins.or.is_some() {
+        return unsupported("INSERT IGNORE / OR-resolution clauses");
+    }
+    if ins.format_clause.is_some() {
+        return unsupported("INSERT ... FORMAT");
+    }
+    if ins.multi_table_insert_type.is_some()
+        || !ins.multi_table_into_clauses.is_empty()
+        || !ins.multi_table_when_clauses.is_empty()
+    {
+        return unsupported("multi-table INSERT");
+    }
+    if ins.table_alias.is_some() {
+        return unsupported("INSERT with a table alias");
+    }
+    let table = match &ins.table {
+        sast::TableObject::TableName(name) => object_name_last(name)?,
+        _ => return unsupported("INSERT target must be a table name"),
+    };
+    let mut target_columns = None;
+    if !ins.columns.is_empty() {
+        let mut cols = Vec::with_capacity(ins.columns.len());
+        for col in &ins.columns {
+            cols.push(object_name_single(col)?);
+        }
+        target_columns = Some(cols);
+    }
+    let source_ast = ins
+        .source
+        .as_ref()
+        .ok_or_else(|| Error::TypeError("INSERT without a VALUES or SELECT source".into()))?;
+    // `VALUES (...)` has its own shape; everything else is a query.
+    let values = extract_values(source_ast);
+    let source = match values {
+        Some(rows) => {
+            let mut planned_rows = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut planned = Vec::with_capacity(row.len());
+                for e in row {
+                    planned.push(plan_value_expr(engine, &e, base_ctx)?);
+                }
+                planned_rows.push(planned);
+            }
+            InsertSource::Values(planned_rows)
+        }
+        None => InsertSource::Query(Box::new(plan_query(engine, source_ast, base_ctx)?)),
+    };
+    Ok(LogicalPlan::Insert(Box::new(InsertPlan {
+        table,
+        target_columns,
+        source,
+    })))
+}
+
+/// If `query`'s body (through any parenthesized layers) is `VALUES`,
+/// return its rows; otherwise `None`.
+fn extract_values(query: &sast::Query) -> Option<Vec<Vec<AstExpr>>> {
+    match &*query.body {
+        sast::SetExpr::Values(values) => Some(
+            values
+                .rows
+                .iter()
+                .map(|row| -> Vec<AstExpr> { (**row).clone() })
+                .collect(),
+        ),
+        sast::SetExpr::Query(inner) => extract_values(inner),
+        _ => None,
+    }
+}
+
+/// Plan one `VALUES` expression: a constant expression with no columns,
+/// no aliases and no aggregates.
+fn plan_value_expr(engine: &crate::Engine, ast: &AstExpr, ctx: &PlanCtx) -> Result<Expr> {
+    let mut aggregates = Vec::new();
+    let mut windows: Vec<WindowDef> = Vec::new();
+    let aliases: HashMap<String, Expr> = HashMap::new();
+    let mut planner = ExprPlanner {
+        columns: &[],
+        engine,
+        ctx,
+        aliases: &aliases,
+        alias_mode: false,
+        aggregates: &mut aggregates,
+        windows: &mut windows,
+        allow_window: false,
+    };
+    planner.plan(ast, false)
+}
+
+// ---------------------------------------------------------------------------
+// SELECT planning
+// ---------------------------------------------------------------------------
+
+fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Result<QueryPlan> {
+    if query.fetch.is_some() {
+        return unsupported("FETCH FIRST/NEXT");
+    }
+    if !query.locks.is_empty() || query.for_clause.is_some() {
+        return unsupported("locking clauses (FOR UPDATE/SHARE/XML/JSON)");
+    }
+    if query.settings.is_some() || query.format_clause.is_some() {
+        return unsupported("SETTINGS / FORMAT clauses");
+    }
+    if !query.pipe_operators.is_empty() {
+        return unsupported("pipe operators");
+    }
+    let mut owned_ctx;
+    let ctx = if let Some(with) = &query.with {
+        if with.recursive {
+            return unsupported("WITH RECURSIVE");
+        }
+        owned_ctx = ctx.clone();
+        for cte in &with.cte_tables {
+            if cte.from.is_some() {
+                return unsupported("CTE ... FROM clause");
+            }
+            let body = plan_query(engine, &cte.query, &owned_ctx)?;
+            let name = norm_ident(&cte.alias.name);
+            let cols: Vec<String> = cte
+                .alias
+                .columns
+                .iter()
+                .map(|c| norm_ident(&c.name))
+                .collect();
+            owned_ctx.ctes.push((name, body, cols));
+        }
+        &owned_ctx
+    } else {
+        ctx
+    };
+    plan_query_body(
+        engine,
+        &query.body,
+        query.order_by.as_ref(),
+        query.limit_clause.as_ref(),
+        ctx,
+    )
+}
+
+fn plan_query_body(
+    engine: &crate::Engine,
+    body: &sast::SetExpr,
+    order_by: Option<&sast::OrderBy>,
+    limit_clause: Option<&sast::LimitClause>,
+    ctx: &PlanCtx,
+) -> Result<QueryPlan> {
+    match body {
+        sast::SetExpr::Select(select) => Ok(QueryPlan::Select(Box::new(plan_select(
+            engine,
+            select,
+            order_by,
+            limit_clause,
+            ctx,
+        )?))),
+        sast::SetExpr::Query(inner) => {
+            let qp = plan_query(engine, inner, ctx)?;
+            apply_outer_order_limit(engine, qp, order_by, limit_clause, ctx)
+        }
+        sast::SetExpr::SetOperation {
+            left,
+            op,
+            set_quantifier,
+            right,
+        } => {
+            if *op != sast::SetOperator::Union {
+                return unsupported(format!("set operation {op} (only UNION is supported)"));
+            }
+            let all = match set_quantifier {
+                sast::SetQuantifier::All => true,
+                sast::SetQuantifier::Distinct | sast::SetQuantifier::None => false,
+                other => return unsupported(format!("UNION quantifier {other}")),
+            };
+            let lp = plan_set_operand(engine, left, ctx)?;
+            let rp = plan_set_operand(engine, right, ctx)?;
+            let lt = lp.output_types();
+            let rt = rp.output_types();
+            if lt.len() != rt.len() {
+                return type_error(format!(
+                    "UNION operands have different column counts ({} vs {})",
+                    lt.len(),
+                    rt.len()
+                ));
+            }
+            let mut unified = Vec::with_capacity(lt.len());
+            for (a, b) in lt.iter().zip(rt.iter()) {
+                unified.push(unify_union_types(*a, *b)?);
+            }
+            let qp = QueryPlan::Union(Box::new(UnionPlan {
+                left: Box::new(lp),
+                right: Box::new(rp),
+                all,
+                output_types: unified,
+                order_by: Vec::new(),
+                limit: None,
+                offset: 0,
+            }));
+            apply_outer_order_limit(engine, qp, order_by, limit_clause, ctx)
+        }
+        _ => unsupported("non-SELECT query bodies (VALUES/TABLE/... in query position)"),
+    }
+}
+
+fn plan_set_operand(
+    engine: &crate::Engine,
+    expr: &sast::SetExpr,
+    ctx: &PlanCtx,
+) -> Result<QueryPlan> {
+    match expr {
+        sast::SetExpr::Select(select) => Ok(QueryPlan::Select(Box::new(plan_select(
+            engine, select, None, None, ctx,
+        )?))),
+        sast::SetExpr::Query(inner) => plan_query(engine, inner, ctx),
+        sast::SetExpr::SetOperation { .. } => plan_query_body(engine, expr, None, None, ctx),
+        _ => unsupported("UNION operand must be a SELECT"),
+    }
+}
+
+/// Unify two UNION operand column types.
+fn unify_union_types(a: SqlType, b: SqlType) -> Result<SqlType> {
+    if a == b {
+        return Ok(a);
+    }
+    if a == SqlType::Null {
+        return Ok(b);
+    }
+    if b == SqlType::Null {
+        return Ok(a);
+    }
+    if a.is_numeric() && b.is_numeric() {
+        return Ok(SqlType::Float);
+    }
+    if is_textish(a) && is_textish(b) {
+        return Ok(if a == SqlType::Symbol && b == SqlType::Symbol {
+            SqlType::Symbol
+        } else {
+            SqlType::Text
+        });
+    }
+    type_error(format!("UNION operand types {a} and {b} are incompatible"))
+}
+
+/// Apply a parenthesized query's outer ORDER BY / LIMIT to an inner plan.
+fn apply_outer_order_limit(
+    engine: &crate::Engine,
+    qp: QueryPlan,
+    order_by: Option<&sast::OrderBy>,
+    limit_clause: Option<&sast::LimitClause>,
+    ctx: &PlanCtx,
+) -> Result<QueryPlan> {
+    if order_by.is_none() && limit_clause.is_none() {
+        return Ok(qp);
+    }
+    match qp {
+        QueryPlan::Select(mut plan) => {
+            if let Some(order_by) = order_by {
+                let aliases = alias_map(&plan.projection);
+                let columns = plan.columns.clone();
+                plan.order_by = plan_order_by_with(
+                    engine,
+                    ctx,
+                    &columns,
+                    &plan.projection.clone(),
+                    &aliases,
+                    &mut plan.aggregates,
+                    &mut plan.windows,
+                    true,
+                    order_by,
+                )?;
+                plan.is_aggregate = plan.is_aggregate
+                    || plan
+                        .order_by
+                        .iter()
+                        .any(|item| item.expr.contains_aggregate());
+            }
+            if let Some(limit_clause) = limit_clause {
+                let (limit, offset) = parse_limit_clause(limit_clause)?;
+                plan.limit = limit;
+                plan.offset = offset;
+            }
+            refresh_referenced(&mut plan);
+            Ok(QueryPlan::Select(plan))
+        }
+        QueryPlan::Union(mut union) => {
+            if let Some(order_by) = order_by {
+                let names = union.left.output_names();
+                let tys = union.output_types.clone();
+                let columns: Vec<CombinedColumn> = names
+                    .iter()
+                    .cloned()
+                    .zip(tys.iter().copied())
+                    .map(|(name, ty)| CombinedColumn {
+                        qualifier: String::new(),
+                        underlying: None,
+                        name,
+                        ty,
+                    })
+                    .collect();
+                let mut aliases: HashMap<String, Expr> = HashMap::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    aliases
+                        .entry(col.name.clone())
+                        .or_insert_with(|| Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        });
+                }
+                let projection: Vec<ProjectionItem> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| ProjectionItem {
+                        expr: Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        },
+                        name: col.name.clone(),
+                    })
+                    .collect();
+                let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+                let mut dummy_windows: Vec<WindowDef> = Vec::new();
+                union.order_by = plan_order_by_with(
+                    engine,
+                    ctx,
+                    &columns,
+                    &projection,
+                    &aliases,
+                    &mut dummy_aggs,
+                    &mut dummy_windows,
+                    false,
+                    order_by,
+                )?;
+                if !dummy_aggs.is_empty() || !dummy_windows.is_empty() {
+                    return unsupported("aggregate/window functions in UNION ORDER BY");
+                }
+            }
+            if let Some(limit_clause) = limit_clause {
+                let (limit, offset) = parse_limit_clause(limit_clause)?;
+                union.limit = limit;
+                union.offset = offset;
+            }
+            Ok(QueryPlan::Union(union))
+        }
+    }
+}
+
+/// Output-alias -> planned projection expression (first alias wins).
+fn alias_map(projection: &[ProjectionItem]) -> HashMap<String, Expr> {
+    let mut map: HashMap<String, Expr> = HashMap::new();
+    for item in projection {
+        map.entry(item.name.clone())
+            .or_insert_with(|| item.expr.clone());
+    }
+    map
+}
+
+/// Recompute the referenced-column set after an outer ORDER BY/LIMIT
+/// override on a parenthesized subquery.
+fn refresh_referenced(plan: &mut SelectPlan) {
+    let mut columns = BTreeSet::new();
+    if let Some(e) = &plan.where_expr {
+        e.collect_columns(&mut columns);
+    }
+    for e in &plan.group_by {
+        e.collect_columns(&mut columns);
+    }
+    if let Some(e) = &plan.having {
+        e.collect_columns(&mut columns);
+    }
+    for item in &plan.projection {
+        item.expr.collect_columns(&mut columns);
+    }
+    for item in &plan.order_by {
+        item.expr.collect_columns(&mut columns);
+    }
+    for def in &plan.aggregates {
+        if let Some(arg) = &def.arg {
+            arg.collect_columns(&mut columns);
+        }
+    }
+    if let Some(sample) = &plan.sample_by {
+        columns.insert(sample.ts_idx);
+        columns.extend(sample.key_cols.iter().copied());
+    }
+    if let Some(latest) = &plan.latest_on {
+        columns.insert(latest.ts_idx);
+        columns.extend(latest.key_cols.iter().copied());
+    }
+    for def in &plan.windows {
+        if let Some(arg) = &def.arg {
+            arg.collect_columns(&mut columns);
+        }
+        for e in &def.partition_by {
+            e.collect_columns(&mut columns);
+        }
+        for item in &def.order_by {
+            item.expr.collect_columns(&mut columns);
+        }
+        if let Some(d) = &def.default {
+            d.collect_columns(&mut columns);
+        }
+    }
+    plan.referenced_columns = columns;
+}
+
+/// Apply `alias(c1, c2, ...)` column renames positionally.
+fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
+    if aliases.len() > cols.len() {
+        return type_error(format!(
+            "table alias has {} column names for {} columns",
+            aliases.len(),
+            cols.len()
+        ));
+    }
+    for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
+        col.name = alias.clone();
+    }
+    Ok(())
+}
+
+/// Whether a combined column name matches `name` (exact, then
+/// case-insensitive).
+fn combined_name_matches(col: &CombinedColumn, name: &str) -> bool {
+    col.name == name || col.name.eq_ignore_ascii_case(name)
+}
+
+/// Plan one table factor (base table, CTE reference, derived table or
+/// parenthesised join) into a source node plus its output schema.
+fn plan_table_factor(
+    engine: &crate::Engine,
+    factor: &sast::TableFactor,
+    ctx: &PlanCtx,
+) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
+    match factor {
+        sast::TableFactor::Table {
+            name, alias, args, ..
+        } => {
+            if args.is_some() {
+                return unsupported("table-valued functions in FROM");
+            }
+            let table = object_name_last(name)?;
+            let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
+                Some(a) => (
+                    Some(norm_ident(&a.name)),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (None, Vec::new()),
+            };
+            if let Some((body, cte_cols)) = ctx.lookup_cte(&table) {
+                let mut cols = body.output_columns();
+                if !cte_cols.is_empty() {
+                    apply_column_aliases(&mut cols, cte_cols)?;
+                }
+                let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+                for col in &mut cols {
+                    col.qualifier = qualifier.clone();
+                    col.underlying = Some(table.clone());
+                }
+                apply_column_aliases(&mut cols, &col_aliases)?;
+                let body = (*body).clone();
+                return Ok((
+                    SourcePlan::CteRef {
+                        query: Box::new(body),
+                        name: table,
+                        alias: alias_name,
+                        column_aliases: col_aliases,
+                        cte_column_aliases: cte_cols.to_vec(),
+                    },
+                    cols,
+                ));
+            }
+            let handle = engine.lookup_table(&table)?;
+            let schema = handle.schema().to_vec();
+            let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+            let underlying = if alias_name.is_some() {
+                Some(table.clone())
+            } else {
+                None
+            };
+            let mut cols = columns_from_schema(&schema, &qualifier, underlying);
+            apply_column_aliases(&mut cols, &col_aliases)?;
+            Ok((
+                SourcePlan::Table {
+                    name: table,
+                    alias: alias_name,
+                    column_aliases: col_aliases,
+                },
+                cols,
+            ))
+        }
+        sast::TableFactor::Derived {
+            lateral,
+            subquery,
+            alias,
+            sample,
+        } => {
+            if *lateral {
+                return unsupported("LATERAL derived tables (correlated)");
+            }
+            if sample.is_some() {
+                return unsupported("TABLESAMPLE in FROM");
+            }
+            let query = plan_query(engine, subquery, ctx)?;
+            let (qualifier, col_aliases): (String, Vec<String>) = match alias {
+                Some(a) => (
+                    norm_ident(&a.name),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (String::new(), Vec::new()),
+            };
+            let mut cols = query.output_columns();
+            for col in &mut cols {
+                col.qualifier = qualifier.clone();
+                col.underlying = None;
+            }
+            apply_column_aliases(&mut cols, &col_aliases)?;
+            Ok((
+                SourcePlan::Derived {
+                    query: Box::new(query),
+                    qualifier,
+                    column_aliases: col_aliases,
+                },
+                cols,
+            ))
+        }
+        sast::TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            let (source, mut cols) = plan_table_with_joins(engine, table_with_joins, ctx)?;
+            if let Some(a) = alias {
+                let qualifier = norm_ident(&a.name);
+                for col in &mut cols {
+                    col.qualifier = qualifier.clone();
+                }
+                let col_aliases: Vec<String> =
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect();
+                apply_column_aliases(&mut cols, &col_aliases)?;
+            }
+            Ok((source, cols))
+        }
+        other => unsupported(format!("FROM item: {other}")),
+    }
+}
+
+/// Output schema of a binary join: concatenation, except that `USING`
+/// columns on the right are merged into (dropped in favour of) the
+/// left side's.
+fn join_output_columns(
+    left: &[CombinedColumn],
+    right: &[CombinedColumn],
+    using: &[String],
+) -> Vec<CombinedColumn> {
+    let mut out: Vec<CombinedColumn> = left.to_vec();
+    for col in right {
+        if using.iter().any(|u| combined_name_matches(col, u)) {
+            continue;
+        }
+        out.push(col.clone());
+    }
+    out
+}
+
+/// Plan a relation plus its join chain into a source tree.
+fn plan_table_with_joins(
+    engine: &crate::Engine,
+    twj: &sast::TableWithJoins,
+    ctx: &PlanCtx,
+) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
+    let (mut source, mut cols) = plan_table_factor(engine, &twj.relation, ctx)?;
+    for join in &twj.joins {
+        if join.global {
+            return unsupported("GLOBAL joins");
+        }
+        let mut tolerance_ns: Option<i64> = None;
+        let mut strict = false;
+        let (join_type, constraint, match_ast) = match &join.join_operator {
+            sast::JoinOperator::Join(c) | sast::JoinOperator::Inner(c) => {
+                (JoinType::Inner, c, None)
+            }
+            sast::JoinOperator::Left(c) | sast::JoinOperator::LeftOuter(c) => {
+                (JoinType::Left, c, None)
+            }
+            sast::JoinOperator::CrossJoin(c) => (JoinType::Cross, c, None),
+            sast::JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => (JoinType::Asof, constraint, Some(match_condition)),
+            other => return unsupported(format!("join operator {other:?}")),
+        };
+        if join_type == JoinType::Asof {
+            if let Some(spec) = super::ts_syntax::lock_cursor(&ctx.ts).pop_asof() {
+                tolerance_ns = spec.tolerance_ns;
+                strict = spec.strict;
+            }
+        }
+        let (right_source, right_cols) = plan_table_factor(engine, &join.relation, ctx)?;
+        let mut on: Option<Expr> = None;
+        let mut using: Vec<String> = Vec::new();
+        let on_ast_to_plan: Option<&AstExpr> = match_ast.or(match constraint {
+            sast::JoinConstraint::On(e) => Some(e),
+            _ => None,
+        });
+        match on_ast_to_plan {
+            Some(expr_ast) => {
+                if join_type == JoinType::Cross {
+                    return unsupported("CROSS JOIN ... ON");
+                }
+                let mut temp: Vec<CombinedColumn> = cols.clone();
+                temp.extend(right_cols.iter().cloned());
+                let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+                let mut dummy_windows: Vec<WindowDef> = Vec::new();
+                let mut planner = ExprPlanner {
+                    columns: &temp,
+                    engine,
+                    ctx,
+                    aliases: &HashMap::new(),
+                    alias_mode: false,
+                    aggregates: &mut dummy_aggs,
+                    windows: &mut dummy_windows,
+                    allow_window: false,
+                };
+                let planned = planner.plan(expr_ast, false)?;
+                match planned.ty() {
+                    SqlType::Bool | SqlType::Null => {}
+                    other => {
+                        return type_error(format!("JOIN ON clause must be boolean, got {other}"))
+                    }
+                }
+                on = Some(planned);
+            }
+            None => match constraint {
+                sast::JoinConstraint::Using(names) => {
+                    if join_type == JoinType::Cross {
+                        return unsupported("CROSS JOIN ... USING");
+                    }
+                    for name in names {
+                        let col_name = object_name_last(name)?;
+                        if !cols.iter().any(|c| combined_name_matches(c, &col_name)) {
+                            return type_error(format!(
+                                "JOIN USING column {col_name:?} is not in the left source"
+                            ));
+                        }
+                        if !right_cols
+                            .iter()
+                            .any(|c| combined_name_matches(c, &col_name))
+                        {
+                            return type_error(format!(
+                                "JOIN USING column {col_name:?} is not in the right source"
+                            ));
+                        }
+                        using.push(col_name);
+                    }
+                }
+                sast::JoinConstraint::UsingAlias(..) => {
+                    return unsupported("JOIN ... USING ... AS");
+                }
+                sast::JoinConstraint::Natural => {
+                    return unsupported("NATURAL joins");
+                }
+                sast::JoinConstraint::None | sast::JoinConstraint::On(_) => {}
+            },
+        }
+        if join_type == JoinType::Asof && !using.is_empty() {
+            return unsupported("ASOF JOIN ... USING");
+        }
+        let output = join_output_columns(&cols, &right_cols, &using);
+        source = SourcePlan::Join {
+            left: Box::new(source),
+            right: Box::new(right_source),
+            join_type,
+            on,
+            using,
+            output: output.clone(),
+            tolerance_ns,
+            strict,
+        };
+        cols = output;
+    }
+    Ok((source, cols))
+}
+
+/// The result of planning a `FROM` clause.
+struct FromPlan {
+    /// Complex source tree (`None` on the legacy single-table path and
+    /// for `FROM`-less selects).
+    source: Option<Box<SourcePlan>>,
+    /// Output schema of the source.
+    columns: Vec<CombinedColumn>,
+    /// Legacy single-table name, when on the fast path.
+    table: Option<String>,
+    /// Legacy single-table schema, when on the fast path.
+    schema: Vec<ColumnDef>,
+}
+
+/// Plan a `FROM` clause (possibly several comma-separated items).
+fn plan_from_clause(
+    engine: &crate::Engine,
+    from: &[sast::TableWithJoins],
+    ctx: &PlanCtx,
+) -> Result<FromPlan> {
+    if from.is_empty() {
+        return Ok(FromPlan {
+            source: None,
+            columns: Vec::new(),
+            table: None,
+            schema: Vec::new(),
+        });
+    }
+    // Legacy fast path: one plain base table, no joins, not a CTE.
+    if from.len() == 1 && from[0].joins.is_empty() {
+        if let sast::TableFactor::Table { name, .. } = &from[0].relation {
+            let table = object_name_last(name)?;
+            if ctx.lookup_cte(&table).is_none() {
+                let (source, cols) = plan_table_factor(engine, &from[0].relation, ctx)?;
+                match source {
+                    SourcePlan::Table { name: tname, .. } => {
+                        let schema = engine.lookup_table(&tname)?.schema().to_vec();
+                        return Ok(FromPlan {
+                            source: None,
+                            columns: cols,
+                            table: Some(tname),
+                            schema,
+                        });
+                    }
+                    _ => unreachable!("table factor planned as non-table"),
+                }
+            }
+        }
+    }
+    let (mut source, mut cols) = plan_table_with_joins(engine, &from[0], ctx)?;
+    for item in &from[1..] {
+        // Comma joins are cross joins (left-deep).
+        let (right_source, right_cols) = plan_table_with_joins(engine, item, ctx)?;
+        let output: Vec<CombinedColumn> = cols.iter().cloned().chain(right_cols).collect();
+        source = SourcePlan::Join {
+            left: Box::new(source),
+            right: Box::new(right_source),
+            join_type: JoinType::Cross,
+            on: None,
+            using: Vec::new(),
+            output: output.clone(),
+            tolerance_ns: None,
+            strict: false,
+        };
+        cols = output;
+    }
+    Ok(FromPlan {
+        source: Some(Box::new(source)),
+        columns: cols,
+        table: None,
+        schema: Vec::new(),
+    })
+}
+
+/// Plan one `SELECT`, entering its pre-parser scope so SAMPLE BY /
+/// LATEST ON / ASOF specs are consumed from the right scope
+/// regardless of the order nested subqueries are visited in.
+fn plan_select(
+    engine: &crate::Engine,
+    select: &sast::Select,
+    order_by_opt: Option<&sast::OrderBy>,
+    limit_clause_opt: Option<&sast::LimitClause>,
+    ctx: &PlanCtx,
+) -> Result<SelectPlan> {
+    let scope = {
+        let cursor = super::ts_syntax::lock_cursor(&ctx.ts);
+        cursor.scope_for_select(select as *const sast::Select as usize)
+    };
+    let prev = super::ts_syntax::lock_cursor(&ctx.ts).enter_scope(scope);
+    let result = plan_select_inner(engine, select, order_by_opt, limit_clause_opt, ctx);
+    super::ts_syntax::lock_cursor(&ctx.ts).exit_scope(prev);
+    result
+}
+
+fn plan_select_inner(
+    engine: &crate::Engine,
+    select: &sast::Select,
+    order_by_opt: Option<&sast::OrderBy>,
+    limit_clause_opt: Option<&sast::LimitClause>,
+    ctx: &PlanCtx,
+) -> Result<SelectPlan> {
+    // --- unsupported Select decorations -------------------------------------
+    if select.top.is_some() {
+        return unsupported("SELECT TOP");
+    }
+    if select.into.is_some() {
+        return unsupported("SELECT ... INTO");
+    }
+    if !select.lateral_views.is_empty() {
+        return unsupported("LATERAL VIEW");
+    }
+    if select.prewhere.is_some() {
+        return unsupported("PREWHERE");
+    }
+    if select.qualify.is_some() {
+        return unsupported("QUALIFY");
+    }
+    if !select.named_window.is_empty() {
+        return unsupported("named WINDOW definitions");
+    }
+    if select.select_modifiers.is_some() {
+        return unsupported("SELECT modifiers");
+    }
+    if select.exclude.is_some() {
+        return unsupported("SELECT ... EXCLUDE");
+    }
+    if !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+    {
+        return unsupported("CONNECT/CLUSTER/DISTRIBUTE/SORT BY clauses");
+    }
+
+    // --- FROM ---------------------------------------------------------------
+    let from_plan = plan_from_clause(engine, &select.from, ctx)?;
+    let table_name = from_plan.table.clone();
+    let schema = from_plan.schema.clone();
+    let columns = from_plan.columns.clone();
+    let source = from_plan.source.clone();
+
+    // --- LATEST ON (extracted by the pre-parser) --------------------------
+    let latest_spec = super::ts_syntax::lock_cursor(&ctx.ts).pop_latest();
+    let latest_on: Option<LatestPlan> = match latest_spec {
+        None => None,
+        Some(spec) => {
+            let ts_idx = resolve_named_column(&columns, &spec.ts_col)?;
+            if columns[ts_idx].ty != SqlType::Timestamp {
+                return type_error(format!(
+                    "LATEST ON column {:?} is not a timestamp column (type {})",
+                    spec.ts_col, columns[ts_idx].ty
+                ));
+            }
+            let mut key_cols: Vec<usize> = Vec::new();
+            for name in &spec.partition_cols {
+                let idx = resolve_named_column(&columns, name)?;
+                if !key_cols.contains(&idx) {
+                    key_cols.push(idx);
+                }
+            }
+            Some(LatestPlan { ts_idx, key_cols })
+        }
+    };
+
+    let distinct = match &select.distinct {
+        None | Some(sast::Distinct::All) => false,
+        Some(sast::Distinct::Distinct) => true,
+        Some(sast::Distinct::On(_)) => return unsupported("DISTINCT ON"),
+    };
+
+    let mut aggregates: Vec<AggregateDef> = Vec::new();
+    let mut windows: Vec<WindowDef> = Vec::new();
+    let empty_aliases: HashMap<String, Expr> = HashMap::new();
+
+    // --- WHERE --------------------------------------------------------------
+    let where_expr = match &select.selection {
+        Some(ast) => {
+            let mut planner = ExprPlanner {
+                columns: &columns,
+                engine,
+                ctx,
+                aliases: &empty_aliases,
+                alias_mode: false,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: false,
+            };
+            let planned = planner.plan(ast, false)?;
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => return type_error(format!("WHERE clause must be boolean, got {other}")),
+            }
+        }
+        None => None,
+    };
+
+    // --- projection -----------------------------------------------------------
+    let mut projection: Vec<ProjectionItem> = Vec::new();
+    for item in &select.projection {
+        match item {
+            sast::SelectItem::UnnamedExpr(ast) => {
+                let mut planner = ExprPlanner {
+                    columns: &columns,
+                    engine,
+                    ctx,
+                    aliases: &empty_aliases,
+                    alias_mode: false,
+                    aggregates: &mut aggregates,
+                    windows: &mut windows,
+                    allow_window: true,
+                };
+                let planned = planner.plan(ast, true)?;
+                let name = default_output_name(ast, &planned);
+                projection.push(ProjectionItem {
+                    expr: planned,
+                    name,
+                });
+            }
+            sast::SelectItem::ExprWithAlias { expr, alias } => {
+                let mut planner = ExprPlanner {
+                    columns: &columns,
+                    engine,
+                    ctx,
+                    aliases: &empty_aliases,
+                    alias_mode: false,
+                    aggregates: &mut aggregates,
+                    windows: &mut windows,
+                    allow_window: true,
+                };
+                let planned = planner.plan(expr, true)?;
+                projection.push(ProjectionItem {
+                    expr: planned,
+                    name: norm_ident(alias),
+                });
+            }
+            sast::SelectItem::ExprWithAliases { .. } => {
+                return unsupported("multi-alias projection items")
+            }
+            sast::SelectItem::Wildcard(opts) => {
+                check_wildcard_options(opts)?;
+                expand_wildcard(&columns, None, &mut projection)?;
+            }
+            sast::SelectItem::QualifiedWildcard(kind, opts) => {
+                check_wildcard_options(opts)?;
+                match kind {
+                    sast::SelectItemQualifiedWildcardKind::ObjectName(qualifier) => {
+                        let wanted = object_name_last(qualifier)?;
+                        expand_wildcard(&columns, Some(&wanted), &mut projection)?;
+                    }
+                    sast::SelectItemQualifiedWildcardKind::Expr(_) => {
+                        return unsupported("expression wildcards")
+                    }
+                }
+            }
+        }
+    }
+    if projection.is_empty() {
+        return type_error("SELECT list is empty");
+    }
+
+    let aliases = alias_map(&projection);
+
+    // --- GROUP BY -------------------------------------------------------------
+    let group_by: Vec<Expr> = match &select.group_by {
+        sast::GroupByExpr::Expressions(exprs, modifiers) => {
+            if !modifiers.is_empty() {
+                return unsupported("GROUP BY modifiers (ROLLUP/CUBE/GROUPING SETS)");
+            }
+            let mut planned_group = Vec::with_capacity(exprs.len());
+            for ast in exprs {
+                planned_group.push(plan_group_or_order_expr(
+                    engine,
+                    ctx,
+                    ast,
+                    &columns,
+                    &projection,
+                    &aliases,
+                    &mut aggregates,
+                    &mut windows,
+                    false,
+                    false,
+                )?);
+            }
+            planned_group
+        }
+        sast::GroupByExpr::All(_) => return unsupported("GROUP BY ALL"),
+    };
+
+    // --- HAVING ---------------------------------------------------------------
+    let having = match &select.having {
+        Some(ast) => {
+            let mut planner = ExprPlanner {
+                columns: &columns,
+                engine,
+                ctx,
+                aliases: &aliases,
+                alias_mode: true,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: false,
+            };
+            let planned = planner.plan(ast, true)?;
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => return type_error(format!("HAVING clause must be boolean, got {other}")),
+            }
+        }
+        None => None,
+    };
+
+    // --- SAMPLE BY (extracted by the pre-parser) --------------------------
+    let sample_spec = super::ts_syntax::lock_cursor(&ctx.ts).pop_sample();
+    let sample_by: Option<SamplePlan> = match sample_spec {
+        None => None,
+        Some(spec) => {
+            let ts_idx = columns
+                .iter()
+                .position(|c| c.ty == SqlType::Timestamp)
+                .ok_or_else(|| {
+                    Error::Unsupported(
+                        "SAMPLE BY requires a designated timestamp column (no TIMESTAMP column in the FROM source)"
+                            .to_string(),
+                    )
+                })?;
+            if !group_by.is_empty() {
+                return unsupported("SAMPLE BY with an explicit GROUP BY clause");
+            }
+            let mut key_cols: Vec<usize> = Vec::new();
+            for item in &projection {
+                let expr = &item.expr;
+                if matches!(expr, Expr::Column { idx, .. } if *idx == ts_idx) {
+                    continue;
+                }
+                if expr.contains_aggregate() {
+                    let mut cols = BTreeSet::new();
+                    expr.collect_columns(&mut cols);
+                    if cols.contains(&ts_idx) {
+                        return unsupported(
+                            "SAMPLE BY: the timestamp column may only appear bare in the select list (or inside aggregates)",
+                        );
+                    }
+                    continue;
+                }
+                match expr {
+                    Expr::Column { idx, .. } => {
+                        if !key_cols.contains(idx) {
+                            key_cols.push(*idx);
+                        }
+                    }
+                    _ => {
+                        return unsupported(
+                            "SAMPLE BY: non-aggregate select items must be plain columns (they become group keys)",
+                        );
+                    }
+                }
+            }
+            Some(SamplePlan {
+                interval_ns: spec.interval_ns,
+                fill: spec.fill,
+                align_first: spec.align_first,
+                ts_idx,
+                key_cols,
+            })
+        }
+    };
+
+    // --- ORDER BY ---------------------------------------------------------------
+    let order_by = match order_by_opt {
+        Some(order_by) => plan_order_by_with(
+            engine,
+            ctx,
+            &columns,
+            &projection,
+            &aliases,
+            &mut aggregates,
+            &mut windows,
+            true,
+            order_by,
+        )?,
+        None => Vec::new(),
+    };
+
+    // --- LIMIT / OFFSET -----------------------------------------------------------
+    let (limit, offset) = match limit_clause_opt {
+        Some(clause) => parse_limit_clause(clause)?,
+        None => (None, 0),
+    };
+
+    let is_aggregate = !group_by.is_empty()
+        || having.is_some()
+        || !aggregates.is_empty()
+        || projection.iter().any(|p| p.expr.contains_aggregate())
+        || order_by.iter().any(|o| o.expr.contains_aggregate());
+
+    // --- time-series clause combinations -----------------------------------
+    let has_windows = !windows.is_empty()
+        || projection.iter().any(|p| p.expr.contains_window())
+        || order_by.iter().any(|o| o.expr.contains_window());
+    if has_windows && sample_by.is_some() {
+        return unsupported("window functions combined with SAMPLE BY");
+    }
+    if has_windows && latest_on.is_some() {
+        return unsupported("window functions combined with LATEST ON");
+    }
+    if has_windows && is_aggregate {
+        return unsupported(
+            "window functions over GROUP BY / aggregates are not supported (compute windows in an outer SELECT over a derived table)",
+        );
+    }
+    if latest_on.is_some() && (is_aggregate || !group_by.is_empty() || having.is_some()) {
+        return unsupported("LATEST ON cannot be combined with GROUP BY/HAVING/aggregates");
+    }
+    if sample_by.is_some() && latest_on.is_some() {
+        return unsupported("SAMPLE BY combined with LATEST ON");
+    }
+
+    if is_aggregate && sample_by.is_none() {
+        for item in &projection {
+            validate_grouped(&item.expr, &group_by)?;
+        }
+        if let Some(h) = &having {
+            validate_grouped(h, &group_by)?;
+        }
+        for item in &order_by {
+            validate_grouped(&item.expr, &group_by)?;
+        }
+    }
+
+    let mut referenced_columns = BTreeSet::new();
+    if let Some(e) = &where_expr {
+        e.collect_columns(&mut referenced_columns);
+    }
+    for e in &group_by {
+        e.collect_columns(&mut referenced_columns);
+    }
+    if let Some(e) = &having {
+        e.collect_columns(&mut referenced_columns);
+    }
+    for item in &projection {
+        item.expr.collect_columns(&mut referenced_columns);
+    }
+    for item in &order_by {
+        item.expr.collect_columns(&mut referenced_columns);
+    }
+    for def in &aggregates {
+        if let Some(arg) = &def.arg {
+            arg.collect_columns(&mut referenced_columns);
+        }
+    }
+    if let Some(sample) = &sample_by {
+        referenced_columns.insert(sample.ts_idx);
+        referenced_columns.extend(sample.key_cols.iter().copied());
+    }
+    if let Some(latest) = &latest_on {
+        referenced_columns.insert(latest.ts_idx);
+        referenced_columns.extend(latest.key_cols.iter().copied());
+    }
+    for def in &windows {
+        if let Some(arg) = &def.arg {
+            arg.collect_columns(&mut referenced_columns);
+        }
+        for e in &def.partition_by {
+            e.collect_columns(&mut referenced_columns);
+        }
+        for item in &def.order_by {
+            item.expr.collect_columns(&mut referenced_columns);
+        }
+        if let Some(d) = &def.default {
+            d.collect_columns(&mut referenced_columns);
+        }
+    }
+
+    Ok(SelectPlan {
+        table: table_name,
+        schema,
+        source,
+        columns,
+        projection,
+        where_expr,
+        group_by,
+        having,
+        aggregates,
+        distinct,
+        order_by,
+        limit,
+        offset,
+        referenced_columns,
+        is_aggregate,
+        sample_by,
+        latest_on,
+        windows,
+    })
+}
+
+fn resolve_named_column(columns: &[CombinedColumn], name: &str) -> Result<usize> {
+    columns
+        .iter()
+        .position(|c| combined_name_matches(c, name))
+        .ok_or_else(|| Error::UnknownColumn(name.to_string()))
+}
+
+fn check_wildcard_options(opts: &sast::WildcardAdditionalOptions) -> Result<()> {
+    if opts.opt_ilike.is_some()
+        || opts.opt_exclude.is_some()
+        || opts.opt_except.is_some()
+        || opts.opt_replace.is_some()
+        || opts.opt_rename.is_some()
+        || opts.opt_alias.is_some()
+    {
+        return unsupported("wildcard options (EXCLUDE/EXCEPT/REPLACE/RENAME/ILIKE)");
+    }
+    Ok(())
+}
+
+fn expand_wildcard(
+    columns: &[CombinedColumn],
+    qualifier: Option<&str>,
+    out: &mut Vec<ProjectionItem>,
+) -> Result<()> {
+    if columns.is_empty() {
+        return unsupported("SELECT * without a FROM table");
+    }
+    let mut matched_any = false;
+    for (idx, col) in columns.iter().enumerate() {
+        if let Some(wanted) = qualifier {
+            let eff = col.qualifier.eq_ignore_ascii_case(wanted);
+            let und = col
+                .underlying
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(wanted));
+            if !eff && !und {
+                continue;
+            }
+        }
+        matched_any = true;
+        // Duplicate names over a join are output qualified
+        // (`qualifier.name`); unique names stay plain.
+        let dup = columns.iter().filter(|c| c.name == col.name).count() > 1;
+        let name = if dup && !col.qualifier.is_empty() {
+            format!("{}.{}", col.qualifier, col.name)
+        } else {
+            col.name.clone()
+        };
+        out.push(ProjectionItem {
+            expr: Expr::Column {
+                idx,
+                name: col.name.clone(),
+                ty: col.ty,
+            },
+            name,
+        });
+    }
+    if qualifier.is_some() && !matched_any {
+        return unsupported(format!(
+            "wildcard qualifier {:?} does not match any FROM source",
+            qualifier.unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
+/// Default output name for an unaliased projection item.
+fn default_output_name(ast: &AstExpr, planned: &Expr) -> String {
+    match planned {
+        Expr::Column { name, .. } => name.clone(),
+        Expr::Aggregate { .. } => {
+            // e.g. count(*) / sum(px): keep the function's own name.
+            match ast {
+                AstExpr::Function(f) => {
+                    let raw = f.name.to_string();
+                    let last = raw.rsplit('.').next().unwrap_or(&raw);
+                    last.to_ascii_lowercase()
+                }
+                _ => "?column?".to_string(),
+            }
+        }
+        Expr::Function { name, .. } => name.clone(),
+        _ => {
+            let text = ast.to_string();
+            let one_line: String = text
+                .chars()
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .collect();
+            one_line.trim().to_string()
+        }
+    }
+}
+
+/// If `ast` (through `Nested` layers) is a positive integer literal, its
+/// 1-based ordinal value.
+fn ordinal_of(ast: &AstExpr) -> Option<usize> {
+    match ast {
+        AstExpr::Nested(inner) => ordinal_of(inner),
+        AstExpr::Value(v) => match &**v {
+            sast::Value::Number(text, _) => text.trim().parse::<usize>().ok().filter(|n| *n >= 1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A non-negative integer literal (through `Nested` layers), if any.
+fn const_u64_literal(ast: &AstExpr) -> Option<u64> {
+    match ast {
+        AstExpr::Nested(inner) => const_u64_literal(inner),
+        AstExpr::Value(v) => match &**v {
+            sast::Value::Number(text, _) => text.trim().parse::<u64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_frame_bound_ast(bound: &sast::WindowFrameBound) -> Result<FrameBound> {
+    Ok(match bound {
+        sast::WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
+        sast::WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
+        sast::WindowFrameBound::Preceding(Some(e)) => {
+            FrameBound::Preceding(const_u64_literal(e).ok_or_else(|| {
+                Error::Unsupported(
+                    "window frame PRECEDING bound must be a non-negative integer constant"
+                        .to_string(),
+                )
+            })?)
+        }
+        sast::WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
+        sast::WindowFrameBound::Following(Some(e)) => {
+            FrameBound::Following(const_u64_literal(e).ok_or_else(|| {
+                Error::Unsupported(
+                    "window frame FOLLOWING bound must be a non-negative integer constant"
+                        .to_string(),
+                )
+            })?)
+        }
+    })
+}
+
+/// Parse an explicit `OVER` frame. Only `ROWS` offsets and the
+/// UNBOUNDED/CURRENT ROW `RANGE` forms are supported.
+fn parse_window_frame(f: &sast::WindowFrame) -> Result<WindowFrame> {
+    let rows = match f.units {
+        sast::WindowFrameUnits::Rows => true,
+        sast::WindowFrameUnits::Range => false,
+        other => return unsupported(format!("window frame units {other} (only ROWS/RANGE)")),
+    };
+    let start = parse_frame_bound_ast(&f.start_bound)?;
+    let end = match &f.end_bound {
+        None => FrameBound::CurrentRow,
+        Some(b) => parse_frame_bound_ast(b)?,
+    };
+    if matches!(start, FrameBound::UnboundedFollowing) {
+        return type_error("window frame cannot start with UNBOUNDED FOLLOWING");
+    }
+    if matches!(end, FrameBound::UnboundedPreceding) {
+        return type_error("window frame cannot end with UNBOUNDED PRECEDING");
+    }
+    if !rows {
+        for b in [start, end] {
+            if matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)) {
+                return unsupported(
+                    "RANGE frames with PRECEDING/FOLLOWING offsets (only UNBOUNDED/CURRENT ROW RANGE frames are supported)",
+                );
+            }
+        }
+    }
+    Ok(WindowFrame { rows, start, end })
+}
+
+/// Plan a `GROUP BY` / `ORDER BY` item: ordinals and output aliases clone
+/// the referenced projection expression; anything else is planned as a
+/// normal expression (aliases still visible when `allow_agg` contexts
+/// request them via the planner's alias mode).
+#[allow(clippy::too_many_arguments)]
+fn plan_group_or_order_expr(
+    engine: &crate::Engine,
+    ctx: &PlanCtx,
+    ast: &AstExpr,
+    columns: &[CombinedColumn],
+    projection: &[ProjectionItem],
+    aliases: &HashMap<String, Expr>,
+    aggregates: &mut Vec<AggregateDef>,
+    windows: &mut Vec<WindowDef>,
+    allow_window: bool,
+    allow_agg: bool,
+) -> Result<Expr> {
+    if let Some(ordinal) = ordinal_of(ast) {
+        return match projection.get(ordinal - 1) {
+            Some(item) => Ok(item.expr.clone()),
+            None => type_error(format!(
+                "ordinal {ordinal} is out of range ({} output columns)",
+                projection.len()
+            )),
+        };
+    }
+    let mut planner = ExprPlanner {
+        columns,
+        engine,
+        ctx,
+        aliases,
+        alias_mode: true,
+        aggregates,
+        windows,
+        allow_window,
+    };
+    planner.plan(ast, allow_agg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_order_by_with(
+    engine: &crate::Engine,
+    ctx: &PlanCtx,
+    columns: &[CombinedColumn],
+    projection: &[ProjectionItem],
+    aliases: &HashMap<String, Expr>,
+    aggregates: &mut Vec<AggregateDef>,
+    windows: &mut Vec<WindowDef>,
+    allow_window: bool,
+    order_by: &sast::OrderBy,
+) -> Result<Vec<OrderItem>> {
+    if order_by.interpolate.is_some() {
+        return unsupported("ORDER BY ... INTERPOLATE");
+    }
+    let items = match &order_by.kind {
+        sast::OrderByKind::Expressions(items) => items,
+        sast::OrderByKind::All(_) => return unsupported("ORDER BY ALL"),
+    };
+    let mut planned = Vec::with_capacity(items.len());
+    for item in items {
+        if item.with_fill.is_some() {
+            return unsupported("ORDER BY ... WITH FILL");
+        }
+        let (desc, nulls_first) = match &item.options.sort {
+            None | Some(sast::OrderBySort::Asc) => (false, item.options.nulls_first),
+            Some(sast::OrderBySort::Desc) => (true, item.options.nulls_first),
+            Some(sast::OrderBySort::Using(_)) => return unsupported("ORDER BY ... USING"),
+        };
+        let expr = plan_group_or_order_expr(
+            engine,
+            ctx,
+            &item.expr,
+            columns,
+            projection,
+            aliases,
+            aggregates,
+            windows,
+            allow_window,
+            true,
+        )?;
+        planned.push(OrderItem {
+            expr,
+            desc,
+            nulls_first,
+        });
+    }
+    Ok(planned)
+}
+
+/// A constant non-negative integer `LIMIT`/`OFFSET` value.
+fn const_limit_value(ast: &AstExpr) -> Result<usize> {
+    match ast {
+        AstExpr::Nested(inner) => const_limit_value(inner),
+        AstExpr::Value(v) => match &**v {
+            sast::Value::Number(text, _) => text
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| Error::TypeError(format!("invalid LIMIT/OFFSET value: {text}"))),
+            _ => type_error("LIMIT/OFFSET must be an integer constant"),
+        },
+        AstExpr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            ..
+        } => type_error("LIMIT/OFFSET must not be negative"),
+        _ => type_error("LIMIT/OFFSET must be an integer constant"),
+    }
+}
+
+fn parse_limit_clause(clause: &sast::LimitClause) -> Result<(Option<usize>, usize)> {
+    match clause {
+        sast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        } => {
+            if !limit_by.is_empty() {
+                return unsupported("LIMIT ... BY");
+            }
+            let limit = match limit {
+                Some(ast) => Some(const_limit_value(ast)?),
+                None => None,
+            };
+            let offset = match offset {
+                Some(offset) => const_limit_value(&offset.value)?,
+                None => 0,
+            };
+            Ok((limit, offset))
+        }
+        sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+            Ok((Some(const_limit_value(limit)?), const_limit_value(offset)?))
+        }
+    }
+}
+
+/// In an aggregate query every non-aggregate column reference must be
+/// part of a `GROUP BY` expression (checked structurally: a subexpression
+/// identical to a group expression is fine, aggregate arguments are
+/// exempt, bare columns outside any group expression are an error).
+fn validate_grouped(expr: &Expr, group_by: &[Expr]) -> Result<()> {
+    if group_by.iter().any(|g| g == expr) {
+        return Ok(());
+    }
+    match expr {
+        Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => Ok(()),
+        Expr::Column { name, .. } => type_error(format!(
+            "column {name:?} must appear in the GROUP BY clause or be used in an aggregate"
+        )),
+        Expr::Unary { expr, .. } => validate_grouped(expr, group_by),
+        Expr::Binary { left, right, .. } => {
+            validate_grouped(left, group_by)?;
+            validate_grouped(right, group_by)
+        }
+        Expr::IsNull { expr, .. } => validate_grouped(expr, group_by),
+        Expr::InList { expr, list, .. } => {
+            validate_grouped(expr, group_by)?;
+            for e in list {
+                validate_grouped(e, group_by)?;
+            }
+            Ok(())
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_grouped(expr, group_by)?;
+            validate_grouped(low, group_by)?;
+            validate_grouped(high, group_by)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            validate_grouped(expr, group_by)?;
+            validate_grouped(pattern, group_by)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                validate_grouped(o, group_by)?;
+            }
+            for (cond, res) in whens {
+                validate_grouped(cond, group_by)?;
+                validate_grouped(res, group_by)?;
+            }
+            if let Some(e) = else_result {
+                validate_grouped(e, group_by)?;
+            }
+            Ok(())
+        }
+        Expr::Cast { expr, .. } => validate_grouped(expr, group_by),
+        Expr::Function { args, .. } => {
+            for a in args {
+                validate_grouped(a, group_by)?;
+            }
+            Ok(())
+        }
+        Expr::Extract { expr, .. } => validate_grouped(expr, group_by),
+        Expr::IsDistinctFrom { left, right, .. } => {
+            validate_grouped(left, group_by)?;
+            validate_grouped(right, group_by)
+        }
+        // Subqueries are uncorrelated constants after rewriting.
+        Expr::ScalarSubquery { .. } | Expr::Exists { .. } => Ok(()),
+        Expr::InSubquery { expr, .. } => validate_grouped(expr, group_by),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression planning
+// ---------------------------------------------------------------------------
+
+/// Stateful expression planner: combined schema + alias map +
+/// aggregate registry, plus the engine / planning context needed to
+/// plan nested subqueries (with correlated-reference detection).
+struct ExprPlanner<'a> {
+    columns: &'a [CombinedColumn],
+    engine: &'a crate::Engine,
+    ctx: &'a PlanCtx,
+    /// Output-alias -> planned projection expression (alias mode only).
+    aliases: &'a HashMap<String, Expr>,
+    /// Whether bare identifiers may resolve through `aliases` first.
+    alias_mode: bool,
+    aggregates: &'a mut Vec<AggregateDef>,
+    /// Window-function registry being built for this SELECT.
+    windows: &'a mut Vec<WindowDef>,
+    /// Whether `OVER (...)` functions may be planned here (SELECT list
+    /// and ORDER BY only; never WHERE/GROUP BY/HAVING/ON).
+    allow_window: bool,
+}
+
+fn is_textish(ty: SqlType) -> bool {
+    matches!(ty, SqlType::Text | SqlType::Symbol | SqlType::Null)
+}
+
+fn is_timestampish(ty: SqlType) -> bool {
+    matches!(ty, SqlType::Timestamp | SqlType::Text | SqlType::Null)
+}
+
+/// Whether two types may be compared (SQL `=`/`<`/... and friends).
+fn comparable(a: SqlType, b: SqlType) -> bool {
+    if a == SqlType::Null || b == SqlType::Null {
+        return true;
+    }
+    if a.is_numeric() && b.is_numeric() {
+        return true;
+    }
+    if is_textish(a) && is_textish(b) {
+        return true;
+    }
+    (a == SqlType::Timestamp && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::Timestamp)
+        || (a == SqlType::Timestamp && b == SqlType::Timestamp)
+        || (a == SqlType::Bool && b == SqlType::Bool)
+}
+
+/// Coerce a text *literal* (an untyped literal in PostgreSQL) to a
+/// numeric/bool target type, as PG does for unknown-typed literals in
+/// comparisons (`oid = '16385'`, `qty = '5'`). Non-literals and other
+/// target types are returned unchanged, so column-vs-column typed
+/// mismatches stay strict. Unparseable literals error like PG
+/// (`invalid input syntax for type bigint: "abc"`).
+fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
+    let Value::Text(s) = (if let Expr::Literal(v) = &expr {
+        v.clone()
+    } else {
+        return Ok(expr);
+    }) else {
+        return Ok(expr);
+    };
+    let t = s.trim();
+    let v = match target {
+        SqlType::Long => Value::Long(t.parse::<i64>().map_err(|_| {
+            Error::TypeError(format!("invalid input syntax for type bigint: {s:?}"))
+        })?),
+        SqlType::Float => Value::Float(t.parse::<f64>().map_err(|_| {
+            Error::TypeError(format!(
+                "invalid input syntax for type double precision: {s:?}"
+            ))
+        })?),
+        SqlType::Bool => match t.to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "yes" | "y" | "on" => Value::Bool(true),
+            "f" | "false" | "0" | "no" | "n" | "off" => Value::Bool(false),
+            _ => {
+                return Err(Error::TypeError(format!(
+                    "invalid input syntax for type boolean: {s:?}"
+                )))
+            }
+        },
+        _ => return Ok(expr),
+    };
+    Ok(Expr::Literal(v))
+}
+
+/// Coerce whichever side of a comparison is a text literal to the
+/// other side's numeric/bool type (see [`coerce_text_literal`]).
+fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
+    if comparable(left.ty(), right.ty()) {
+        return Ok((left, right));
+    }
+    if matches!(left.ty(), SqlType::Long | SqlType::Float | SqlType::Bool) {
+        let lt = left.ty();
+        let right = coerce_text_literal(right, lt)?;
+        return Ok((left, right));
+    }
+    if matches!(right.ty(), SqlType::Long | SqlType::Float | SqlType::Bool) {
+        let rt = right.ty();
+        let left = coerce_text_literal(left, rt)?;
+        return Ok((left, right));
+    }
+    Ok((left, right))
+}
+
+/// Unified type for `CASE` branches / `coalesce` arguments.
+fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
+    let mut acc = SqlType::Null;
+    for &ty in tys {
+        if acc == SqlType::Null {
+            acc = ty;
+        } else if ty == SqlType::Null || ty == acc {
+            // keep acc
+        } else if acc.is_numeric() && ty.is_numeric() {
+            acc = SqlType::Float;
+        } else if is_textish(acc) && is_textish(ty) {
+            acc = SqlType::Text;
+        } else {
+            return type_error(format!(
+                "incompatible types {acc} and {ty} (CASE/coalesce branches must unify)"
+            ));
+        }
+    }
+    Ok(acc)
+}
+
+/// Result type of an arithmetic binary operation.
+fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> {
+    if left == SqlType::Text || right == SqlType::Text {
+        // `||` is handled by the caller; other arithmetic on text is not.
+        if op != BinaryOp::StringConcat {
+            return type_error(format!("operator {op:?} is not defined for text operands"));
+        }
+    }
+    if left == SqlType::Timestamp || right == SqlType::Timestamp {
+        return match (op, left, right) {
+            (BinaryOp::Plus, SqlType::Timestamp, SqlType::Long)
+            | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Long)
+            | (BinaryOp::Plus, SqlType::Long, SqlType::Timestamp) => Ok(SqlType::Timestamp),
+            (BinaryOp::Plus, SqlType::Timestamp, SqlType::Null)
+            | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Null) => Ok(SqlType::Timestamp),
+            (BinaryOp::Plus, SqlType::Null, SqlType::Timestamp) => Ok(SqlType::Timestamp),
+            (BinaryOp::Minus, SqlType::Null, SqlType::Timestamp) => Ok(SqlType::Timestamp),
+            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Long),
+            _ => type_error(format!(
+                "operator {op:?} is not defined for {left} and {right}"
+            )),
+        };
+    }
+    if (left.is_numeric() || left == SqlType::Null)
+        && (right.is_numeric() || right == SqlType::Null)
+    {
+        return Ok(if left == SqlType::Float || right == SqlType::Float {
+            SqlType::Float
+        } else {
+            SqlType::Long
+        });
+    }
+    type_error(format!(
+        "operator {op:?} requires numeric operands, got {left} and {right}"
+    ))
+}
+
+fn require_bool(ty: SqlType, context: &str) -> Result<()> {
+    if ty == SqlType::Bool || ty == SqlType::Null {
+        Ok(())
+    } else {
+        type_error(format!("{context} requires a boolean operand, got {ty}"))
+    }
+}
+
+fn require_numeric(ty: SqlType, context: &str) -> Result<()> {
+    if ty.is_numeric() || ty == SqlType::Null {
+        Ok(())
+    } else {
+        type_error(format!("{context} requires a numeric argument, got {ty}"))
+    }
+}
+
+fn numeric_result_ty(ty: SqlType) -> SqlType {
+    // NULL-typed numeric arguments keep Long (values stay NULL either way).
+    if ty == SqlType::Null {
+        SqlType::Long
+    } else {
+        ty
+    }
+}
+
+fn number_literal(text: &str) -> Result<Value> {
+    let text = text.trim();
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        return text
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| Error::TypeError(format!("invalid numeric literal: {text:?}")));
+    }
+    match text.parse::<i64>() {
+        Ok(v) => Ok(Value::Long(v)),
+        Err(_) => match text.parse::<f64>() {
+            Ok(f) => Ok(Value::Float(f)),
+            Err(_) => Err(Error::TypeError(format!(
+                "invalid numeric literal: {text:?}"
+            ))),
+        },
+    }
+}
+
+impl<'a> ExprPlanner<'a> {
+    fn plan(&mut self, ast: &AstExpr, allow_agg: bool) -> Result<Expr> {
+        match ast {
+            AstExpr::Nested(inner) => self.plan(inner, allow_agg),
+            AstExpr::Value(v) => self.plan_literal(v),
+            AstExpr::TypedString(ts) => self.plan_typed_string(ts),
+            AstExpr::Identifier(ident) => self.plan_identifier(ident),
+            AstExpr::CompoundIdentifier(parts) => {
+                // `qualifier.col`: the qualifier is the penultimate part.
+                if parts.len() < 2 {
+                    return unsupported("empty compound identifier");
+                }
+                let qualifier = norm_ident(&parts[parts.len() - 2]);
+                self.plan_column_ref(Some(&qualifier), &parts[parts.len() - 1])
+            }
+            AstExpr::UnaryOp { op, expr } => self.plan_unary(*op, expr, allow_agg),
+            AstExpr::BinaryOp { left, op, right } => self.plan_binary(op, left, right, allow_agg),
+            AstExpr::IsNull(expr) => {
+                let inner = self.plan(expr, allow_agg)?;
+                Ok(Expr::IsNull {
+                    expr: Box::new(inner),
+                    negated: false,
+                })
+            }
+            AstExpr::IsNotNull(expr) => {
+                let inner = self.plan(expr, allow_agg)?;
+                Ok(Expr::IsNull {
+                    expr: Box::new(inner),
+                    negated: true,
+                })
+            }
+            AstExpr::IsTrue(expr) => self.plan_is_bool(expr, allow_agg, true, true),
+            AstExpr::IsNotTrue(expr) => self.plan_is_bool(expr, allow_agg, true, false),
+            AstExpr::IsFalse(expr) => self.plan_is_bool(expr, allow_agg, false, true),
+            AstExpr::IsNotFalse(expr) => self.plan_is_bool(expr, allow_agg, false, false),
+            AstExpr::IsUnknown(expr) => {
+                let inner = self.plan(expr, allow_agg)?;
+                Ok(Expr::IsNull {
+                    expr: Box::new(inner),
+                    negated: false,
+                })
+            }
+            AstExpr::IsNotUnknown(expr) => {
+                let inner = self.plan(expr, allow_agg)?;
+                Ok(Expr::IsNull {
+                    expr: Box::new(inner),
+                    negated: true,
+                })
+            }
+            AstExpr::In {
+                expr,
+                target,
+                negated,
+                global,
+            } => {
+                if *global {
+                    return unsupported("GLOBAL IN");
+                }
+                match target {
+                    sast::InTarget::List(elems) => {
+                        let left = self.plan(expr, allow_agg)?;
+                        let mut list = Vec::with_capacity(elems.len());
+                        for e in elems {
+                            let planned = self.plan(e, allow_agg)?;
+                            let planned = coerce_text_literal(planned, left.ty())?;
+                            if !comparable(left.ty(), planned.ty()) {
+                                return type_error(format!(
+                                    "IN list element of type {} is not comparable with {}",
+                                    planned.ty(),
+                                    left.ty()
+                                ));
+                            }
+                            list.push(planned);
+                        }
+                        Ok(Expr::InList {
+                            expr: Box::new(left),
+                            list,
+                            negated: *negated,
+                        })
+                    }
+                    sast::InTarget::Subquery(subquery) => {
+                        let left = self.plan(expr, allow_agg)?;
+                        let qp = self.plan_subquery(subquery)?;
+                        let tys = qp.output_types();
+                        if tys.len() != 1 {
+                            return type_error(format!(
+                                "IN subquery must return exactly one column, got {}",
+                                tys.len()
+                            ));
+                        }
+                        if !comparable(left.ty(), tys[0]) {
+                            return type_error(format!(
+                                "IN subquery column of type {} is not comparable with {}",
+                                tys[0],
+                                left.ty()
+                            ));
+                        }
+                        Ok(Expr::InSubquery {
+                            expr: Box::new(left),
+                            plan: Box::new(qp),
+                            negated: *negated,
+                        })
+                    }
+                    _ => unsupported("IN (table/unnest)"),
+                }
+            }
+            AstExpr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = self.plan(expr, allow_agg)?;
+                let lo = self.plan(low, allow_agg)?;
+                let lo = coerce_text_literal(lo, value.ty())?;
+                let hi = self.plan(high, allow_agg)?;
+                let hi = coerce_text_literal(hi, value.ty())?;
+                if !comparable(value.ty(), lo.ty()) || !comparable(value.ty(), hi.ty()) {
+                    return type_error("BETWEEN bounds must be comparable with the tested value");
+                }
+                Ok(Expr::Between {
+                    expr: Box::new(value),
+                    low: Box::new(lo),
+                    high: Box::new(hi),
+                    negated: *negated,
+                })
+            }
+            AstExpr::Like {
+                negated,
+                any,
+                expr,
+                pattern,
+                escape_char,
+            } => self.plan_like(
+                false,
+                *negated,
+                *any,
+                escape_char.is_some(),
+                expr,
+                pattern,
+                allow_agg,
+            ),
+            AstExpr::ILike {
+                negated,
+                any,
+                expr,
+                pattern,
+                escape_char,
+            } => self.plan_like(
+                true,
+                *negated,
+                *any,
+                escape_char.is_some(),
+                expr,
+                pattern,
+                allow_agg,
+            ),
+            AstExpr::Cast {
+                kind,
+                expr,
+                data_type,
+                format,
+            } => {
+                if format.is_some() {
+                    return unsupported("CAST ... FORMAT");
+                }
+                let _ = kind; // CAST and TRY_CAST share semantics here.
+                let target = sql_type_from_data_type(data_type)?;
+                let inner = self.plan(expr, allow_agg)?;
+                Ok(Expr::Cast {
+                    expr: Box::new(inner),
+                    target,
+                })
+            }
+            AstExpr::Extract { field, expr, .. } => {
+                let inner = self.plan(expr, allow_agg)?;
+                if !is_timestampish(inner.ty()) {
+                    return type_error(format!(
+                        "EXTRACT requires a timestamp argument, got {}",
+                        inner.ty()
+                    ));
+                }
+                Ok(Expr::Extract {
+                    field: field.to_string().to_ascii_lowercase(),
+                    expr: Box::new(inner),
+                })
+            }
+            AstExpr::Ceil { expr, field } => self.plan_ceil_floor("ceil", expr, field, allow_agg),
+            AstExpr::Floor { expr, field } => self.plan_ceil_floor("floor", expr, field, allow_agg),
+            AstExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => self.plan_case(
+                operand.as_deref(),
+                conditions,
+                else_result.as_deref(),
+                allow_agg,
+            ),
+            AstExpr::Function(f) => self.plan_function(f, allow_agg),
+            AstExpr::IsDistinctFrom(left, right) => {
+                self.plan_is_distinct(left, right, false, allow_agg)
+            }
+            AstExpr::IsNotDistinctFrom(left, right) => {
+                self.plan_is_distinct(left, right, true, allow_agg)
+            }
+            AstExpr::Subquery(subquery) => {
+                let qp = self.plan_subquery(subquery)?;
+                let tys = qp.output_types();
+                if tys.len() != 1 {
+                    return type_error(format!(
+                        "scalar subquery must return exactly one column, got {}",
+                        tys.len()
+                    ));
+                }
+                Ok(Expr::ScalarSubquery {
+                    plan: Box::new(qp),
+                    ty: tys[0],
+                })
+            }
+            AstExpr::Exists { subquery, negated } => {
+                let qp = self.plan_subquery(subquery)?;
+                Ok(Expr::Exists {
+                    plan: Box::new(qp),
+                    negated: *negated,
+                })
+            }
+            AstExpr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                let text = self.plan(expr, allow_agg)?;
+                if !is_textish(text.ty()) {
+                    return type_error(format!(
+                        "substring requires a text argument, got {}",
+                        text.ty()
+                    ));
+                }
+                let mut args = vec![text];
+                match substring_from {
+                    Some(from) => {
+                        let planned = self.plan(from, allow_agg)?;
+                        if planned.ty() != SqlType::Long && planned.ty() != SqlType::Null {
+                            return type_error("substring start must be a long");
+                        }
+                        args.push(planned);
+                    }
+                    None => args.push(Expr::Literal(Value::Long(1))),
+                }
+                if let Some(for_expr) = substring_for {
+                    let planned = self.plan(for_expr, allow_agg)?;
+                    if planned.ty() != SqlType::Long && planned.ty() != SqlType::Null {
+                        return type_error("substring length must be a long");
+                    }
+                    args.push(planned);
+                }
+                Ok(Expr::Function {
+                    name: "substring".to_string(),
+                    args,
+                    ty: SqlType::Text,
+                })
+            }
+            AstExpr::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters,
+            } => {
+                let text = self.plan(expr, allow_agg)?;
+                if !is_textish(text.ty()) {
+                    return type_error(format!("trim requires a text argument, got {}", text.ty()));
+                }
+                let chars_ast = trim_what
+                    .as_deref()
+                    .or_else(|| trim_characters.as_ref().and_then(|v| v.first()));
+                let name = match trim_where {
+                    Some(sast::TrimWhereField::Leading) => "ltrim",
+                    Some(sast::TrimWhereField::Trailing) => "rtrim",
+                    _ => "trim",
+                };
+                let mut args = vec![text];
+                if let Some(chars) = chars_ast {
+                    let planned = self.plan(chars, allow_agg)?;
+                    if !is_textish(planned.ty()) {
+                        return type_error("trim characters must be text");
+                    }
+                    args.push(planned);
+                }
+                Ok(Expr::Function {
+                    name: name.to_string(),
+                    args,
+                    ty: SqlType::Text,
+                })
+            }
+            AstExpr::Position { expr, r#in } => {
+                // POSITION(needle IN haystack) == strpos(haystack, needle).
+                let needle = self.plan(expr, allow_agg)?;
+                let haystack = self.plan(r#in, allow_agg)?;
+                if !is_textish(needle.ty()) || !is_textish(haystack.ty()) {
+                    return type_error("POSITION requires text arguments");
+                }
+                Ok(Expr::Function {
+                    name: "strpos".to_string(),
+                    args: vec![haystack, needle],
+                    ty: SqlType::Long,
+                })
+            }
+            AstExpr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } => {
+                // `left = ANY(array)` where the array is an expression
+                // (e.g. psql's `'d' = any(stxkind)` over the
+                // pg_statistic_ext stub, whose array columns are stored
+                // as PG array-literal text). Array-*literal* right sides
+                // were already rewritten to IN lists by pg_compat.
+                if !matches!(compare_op, sast::BinaryOperator::Eq) {
+                    return unsupported("ANY with an operator other than =");
+                }
+                let l = self.plan(left, allow_agg)?;
+                let r = self.plan(right, allow_agg)?;
+                if is_textish(r.ty()) || comparable(l.ty(), r.ty()) {
+                    Ok(Expr::Function {
+                        name: "pg_any_array_eq".to_string(),
+                        args: vec![l, r],
+                        ty: SqlType::Bool,
+                    })
+                } else {
+                    unsupported("expression: = ANY(...)")
+                }
+            }
+            other => unsupported(format!("expression: {other}")),
+        }
+    }
+
+    fn plan_literal(&mut self, value: &sast::Value) -> Result<Expr> {
+        // Stringy literals first (into_string covers every quote style).
+        if let Some(text) = value.clone().into_string() {
+            return Ok(Expr::Literal(Value::Text(text)));
+        }
+        match value {
+            sast::Value::Number(text, _) => Ok(Expr::Literal(number_literal(text)?)),
+            sast::Value::Boolean(b) => Ok(Expr::Literal(Value::Bool(*b))),
+            sast::Value::Null => Ok(Expr::Literal(Value::Null)),
+            sast::Value::Placeholder(_) => unsupported("parameter placeholders (?)"),
+            other => unsupported(format!("literal: {other}")),
+        }
+    }
+
+    fn plan_typed_string(&mut self, ts: &sast::TypedString) -> Result<Expr> {
+        let text = ts
+            .value
+            .clone()
+            .into_string()
+            .ok_or_else(|| Error::Unsupported("typed string literal without text".into()))?;
+        let target = sql_type_from_data_type(&ts.data_type)?;
+        if target == SqlType::Timestamp {
+            let ns = parse_timestamp_ns(&text)?;
+            return Ok(Expr::Literal(Value::Timestamp(ns)));
+        }
+        Ok(Expr::Cast {
+            expr: Box::new(Expr::Literal(Value::Text(text))),
+            target,
+        })
+    }
+
+    fn plan_identifier(&mut self, ident: &sast::Ident) -> Result<Expr> {
+        self.plan_column_ref(None, ident)
+    }
+
+    /// Resolve a (possibly qualified) column reference: output aliases
+    /// (bare names in alias mode), then this query's columns, then —
+    /// for correlated subqueries — an `Unsupported` error, else
+    /// `UnknownColumn`.
+    fn plan_column_ref(&mut self, qualifier: Option<&str>, ident: &sast::Ident) -> Result<Expr> {
+        let name = norm_ident(ident);
+        if qualifier.is_none() && self.alias_mode {
+            if let Some(expr) = self.aliases.get(&name) {
+                return Ok(expr.clone());
+            }
+            if ident.quote_style.is_none() {
+                if let Some((_, expr)) = self
+                    .aliases
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                {
+                    return Ok(expr.clone());
+                }
+            }
+        }
+        match resolve_combined(self.columns, qualifier, ident)? {
+            Some(idx) => Ok(Expr::Column {
+                idx,
+                name: self.columns[idx].name.clone(),
+                ty: self.columns[idx].ty,
+            }),
+            None => {
+                if outer_has(&self.ctx.outer, qualifier, ident) {
+                    unsupported("correlated subqueries")
+                } else {
+                    Err(Error::UnknownColumn(name))
+                }
+            }
+        }
+    }
+
+    /// Plan a nested query with this query's columns as the outer scope
+    /// (correlated references are rejected during planning).
+    fn plan_subquery(&mut self, query: &sast::Query) -> Result<QueryPlan> {
+        let inner_ctx = self.ctx.with_outer(self.columns);
+        plan_query(self.engine, query, &inner_ctx)
+    }
+
+    fn plan_is_distinct(
+        &mut self,
+        left_ast: &AstExpr,
+        right_ast: &AstExpr,
+        negated: bool,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        let left = self.plan(left_ast, allow_agg)?;
+        let right = self.plan(right_ast, allow_agg)?;
+        let (left, right) = coerce_comparison_pair(left, right)?;
+        if !comparable(left.ty(), right.ty()) {
+            return type_error(format!(
+                "cannot compare {} with {} for IS DISTINCT FROM",
+                left.ty(),
+                right.ty()
+            ));
+        }
+        Ok(Expr::IsDistinctFrom {
+            left: Box::new(left),
+            right: Box::new(right),
+            negated,
+        })
+    }
+
+    fn plan_unary(
+        &mut self,
+        op: sast::UnaryOperator,
+        expr: &AstExpr,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        let inner = self.plan(expr, allow_agg)?;
+        let (mapped, ty) = match op {
+            sast::UnaryOperator::Minus => {
+                require_numeric(inner.ty(), "unary -")?;
+                (UnaryOp::Minus, inner.ty())
+            }
+            sast::UnaryOperator::Plus => {
+                require_numeric(inner.ty(), "unary +")?;
+                (UnaryOp::Plus, inner.ty())
+            }
+            sast::UnaryOperator::Not | sast::UnaryOperator::BangNot => {
+                require_bool(inner.ty(), "NOT")?;
+                (UnaryOp::Not, SqlType::Bool)
+            }
+            other => return unsupported(format!("unary operator {other}")),
+        };
+        Ok(Expr::Unary {
+            op: mapped,
+            expr: Box::new(inner),
+            ty,
+        })
+    }
+
+    fn plan_binary(
+        &mut self,
+        op: &sast::BinaryOperator,
+        left_ast: &AstExpr,
+        right_ast: &AstExpr,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        use sast::BinaryOperator as B;
+        // PostgreSQL regex / LIKE operator spellings (also produced for
+        // `OPERATOR(pg_catalog.~)` etc. by sqlparser's PG custom-operator
+        // parsing): lower directly to scalar functions / LIKE planning.
+        {
+            // `OPERATOR(pg_catalog.~)` parses as PGCustomBinaryOperator;
+            // its Display form is `OPERATOR(pg_catalog.~)`, so unwrap the
+            // OPERATOR(...) wrapper before stripping the qualifier.
+            let op_str = op.to_string();
+            let op_trim = op_str.trim();
+            let op_inner = op_trim
+                .strip_prefix("OPERATOR(")
+                .map(|s| s.trim_end_matches(')').trim())
+                .unwrap_or(op_trim);
+            // Strip a schema qualifier (`pg_catalog.~` from OPERATOR(...)).
+            let op_key = op_inner.rsplit('.').next().unwrap_or(op_inner).trim();
+            let regex_name = match op_key {
+                "~" => Some("regex_match"),
+                "~*" => Some("regex_match_ci"),
+                "!~" => Some("regex_not_match"),
+                "!~*" => Some("regex_not_match_ci"),
+                _ => None,
+            };
+            if let Some(fname) = regex_name {
+                let left = self.plan(left_ast, allow_agg)?;
+                let right = self.plan(right_ast, allow_agg)?;
+                if !is_textish(left.ty()) || !is_textish(right.ty()) {
+                    return type_error(format!(
+                        "regex operator {op_key} requires text operands, got {} and {}",
+                        left.ty(),
+                        right.ty()
+                    ));
+                }
+                return Ok(Expr::Function {
+                    name: fname.to_string(),
+                    args: vec![left, right],
+                    ty: SqlType::Bool,
+                });
+            }
+            let like_spec = match op_key {
+                "~~" => Some((false, false)),
+                "~~*" => Some((true, false)),
+                "!~~" => Some((false, true)),
+                "!~~*" => Some((true, true)),
+                _ => None,
+            };
+            if let Some((ci, neg)) = like_spec {
+                return self.plan_like(ci, neg, false, false, left_ast, right_ast, allow_agg);
+            }
+        }
+        let mapped = match op {
+            B::Plus => BinaryOp::Plus,
+            B::Minus => BinaryOp::Minus,
+            B::Multiply => BinaryOp::Multiply,
+            B::Divide => BinaryOp::Divide,
+            B::Modulo => BinaryOp::Modulo,
+            B::StringConcat => BinaryOp::StringConcat,
+            B::Eq => BinaryOp::Eq,
+            B::NotEq => BinaryOp::NotEq,
+            B::Lt => BinaryOp::Lt,
+            B::LtEq => BinaryOp::LtEq,
+            B::Gt => BinaryOp::Gt,
+            B::GtEq => BinaryOp::GtEq,
+            B::And => BinaryOp::And,
+            B::Or => BinaryOp::Or,
+            // `a ^ b`: PGExp in the Postgres dialect, BitwiseXor in the
+            // generic dialect — either way it means exponentiation here.
+            B::PGExp | B::BitwiseXor => {
+                // Map `a ^ b` onto the `power` scalar function.
+                let left = self.plan(left_ast, allow_agg)?;
+                let right = self.plan(right_ast, allow_agg)?;
+                require_numeric(left.ty(), "power")?;
+                require_numeric(right.ty(), "power")?;
+                return Ok(Expr::Function {
+                    name: "power".to_string(),
+                    args: vec![left, right],
+                    ty: SqlType::Float,
+                });
+            }
+            other => return unsupported(format!("binary operator {other}")),
+        };
+        let left = self.plan(left_ast, allow_agg)?;
+        let right = self.plan(right_ast, allow_agg)?;
+        // Unknown-typed text literals coerce to the other side's
+        // numeric/bool type (psql passes oids as quoted literals).
+        let (left, right) = if matches!(
+            mapped,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+        ) {
+            coerce_comparison_pair(left, right)?
+        } else {
+            (left, right)
+        };
+        let ty = match mapped {
+            BinaryOp::And | BinaryOp::Or => {
+                require_bool(left.ty(), "AND/OR")?;
+                require_bool(right.ty(), "AND/OR")?;
+                SqlType::Bool
+            }
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq => {
+                if !comparable(left.ty(), right.ty()) {
+                    return type_error(format!("cannot compare {} with {}", left.ty(), right.ty()));
+                }
+                SqlType::Bool
+            }
+            BinaryOp::StringConcat => SqlType::Text,
+            _ => arith_result(mapped, left.ty(), right.ty())?,
+        };
+        Ok(Expr::Binary {
+            op: mapped,
+            left: Box::new(left),
+            right: Box::new(right),
+            ty,
+        })
+    }
+
+    /// `e IS [NOT] TRUE/FALSE` lowered to null-safe boolean algebra:
+    /// `IS TRUE` is `(e IS NOT NULL) AND (e = TRUE)`, etc.
+    fn plan_is_bool(
+        &mut self,
+        ast: &AstExpr,
+        allow_agg: bool,
+        target: bool,
+        positive: bool,
+    ) -> Result<Expr> {
+        let inner = self.plan(ast, allow_agg)?;
+        require_bool(inner.ty(), "IS TRUE/FALSE")?;
+        let not_null = Expr::IsNull {
+            expr: Box::new(inner.clone()),
+            negated: true,
+        };
+        let eq = Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(inner),
+            right: Box::new(Expr::Literal(Value::Bool(target))),
+            ty: SqlType::Bool,
+        };
+        let both = Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(not_null),
+            right: Box::new(eq),
+            ty: SqlType::Bool,
+        };
+        if positive {
+            Ok(both)
+        } else {
+            Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(both),
+                ty: SqlType::Bool,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_like(
+        &mut self,
+        case_insensitive: bool,
+        negated: bool,
+        any: bool,
+        has_escape: bool,
+        expr_ast: &AstExpr,
+        pattern_ast: &AstExpr,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        if any {
+            return unsupported("LIKE ANY");
+        }
+        if has_escape {
+            return unsupported("LIKE ... ESCAPE");
+        }
+        let value = self.plan(expr_ast, allow_agg)?;
+        let pattern = self.plan(pattern_ast, allow_agg)?;
+        if !is_textish(value.ty()) {
+            return type_error(format!("LIKE requires a text operand, got {}", value.ty()));
+        }
+        if !is_textish(pattern.ty()) {
+            return type_error(format!("LIKE pattern must be text, got {}", pattern.ty()));
+        }
+        Ok(Expr::Like {
+            expr: Box::new(value),
+            pattern: Box::new(pattern),
+            negated,
+            case_insensitive,
+        })
+    }
+
+    fn plan_ceil_floor(
+        &mut self,
+        name: &str,
+        expr_ast: &AstExpr,
+        field: &sast::CeilFloorKind,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        match field {
+            // `floor(x, 0)` scale form is just `floor(x)`; other scales
+            // are not supported.
+            sast::CeilFloorKind::Scale(v) => {
+                let scale_zero = matches!(&v.value, sast::Value::Number(n, _) if n == "0");
+                if !scale_zero {
+                    return unsupported(format!("{name} scale argument"));
+                }
+            }
+            // A plain `floor(x)` call arrives as DateTimeField(NoDateTime).
+            sast::CeilFloorKind::DateTimeField(sast::DateTimeField::NoDateTime) => {}
+            sast::CeilFloorKind::DateTimeField(_) => {
+                return unsupported(format!("{name}(... TO ...) datetime form"))
+            }
+        }
+        let arg = self.plan(expr_ast, allow_agg)?;
+        require_numeric(arg.ty(), name)?;
+        let ty = if arg.ty() == SqlType::Float {
+            SqlType::Float
+        } else {
+            SqlType::Long
+        };
+        Ok(Expr::Function {
+            name: name.to_string(),
+            args: vec![arg],
+            ty,
+        })
+    }
+
+    fn plan_case(
+        &mut self,
+        operand_ast: Option<&AstExpr>,
+        conditions: &[sast::CaseWhen],
+        else_ast: Option<&AstExpr>,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        let operand = match operand_ast {
+            Some(ast) => Some(Box::new(self.plan(ast, allow_agg)?)),
+            None => None,
+        };
+        let mut whens = Vec::with_capacity(conditions.len());
+        let mut result_tys = Vec::new();
+        for when in conditions {
+            let cond = self.plan(&when.condition, allow_agg)?;
+            let cond = match &operand {
+                Some(op) => coerce_text_literal(cond, op.ty())?,
+                None => cond,
+            };
+            let res = self.plan(&when.result, allow_agg)?;
+            if let Some(op) = &operand {
+                if !comparable(op.ty(), cond.ty()) {
+                    return type_error(format!(
+                        "CASE operand of type {} cannot be compared with WHEN value of type {}",
+                        op.ty(),
+                        cond.ty()
+                    ));
+                }
+            } else {
+                require_bool(cond.ty(), "CASE WHEN")?;
+            }
+            result_tys.push(res.ty());
+            whens.push((cond, res));
+        }
+        let else_result = match else_ast {
+            Some(ast) => {
+                let planned = self.plan(ast, allow_agg)?;
+                result_tys.push(planned.ty());
+                Some(Box::new(planned))
+            }
+            None => None,
+        };
+        let ty = unify_types(&result_tys)?;
+        Ok(Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ty,
+        })
+    }
+
+    fn plan_function(&mut self, f: &sast::Function, allow_agg: bool) -> Result<Expr> {
+        if f.over.is_some() && !self.allow_window {
+            return Err(Error::Unsupported(
+                "window functions (OVER) are only allowed in the SELECT list and ORDER BY"
+                    .to_string(),
+            ));
+        }
+        if f.filter.is_some() {
+            return unsupported("aggregate FILTER clauses");
+        }
+        if !f.within_group.is_empty() {
+            return unsupported("WITHIN GROUP");
+        }
+        if f.null_treatment.is_some() {
+            return unsupported("NULL treatment clauses");
+        }
+        if f.uses_odbc_syntax {
+            return unsupported("ODBC function syntax");
+        }
+        if !matches!(f.parameters, sast::FunctionArguments::None) {
+            return unsupported("parametric function parameters");
+        }
+        let name = object_name_last(&f.name)?;
+        let (arg_asts, duplicate_treatment) = match &f.args {
+            sast::FunctionArguments::None => (Vec::new(), None),
+            sast::FunctionArguments::Subquery(_) => {
+                return unsupported("function arguments as subqueries")
+            }
+            sast::FunctionArguments::List(list) => {
+                if !list.clauses.is_empty() {
+                    return unsupported("function argument clauses");
+                }
+                (list.args.clone(), list.duplicate_treatment)
+            }
+        };
+        let distinct = match duplicate_treatment {
+            Some(sast::DuplicateTreatment::Distinct) => true,
+            Some(sast::DuplicateTreatment::All) | None => false,
+        };
+
+        if let Some(over) = &f.over {
+            return self.plan_window(&name, &arg_asts, distinct, over);
+        }
+
+        if let Some(agg) = AggFunc::from_name(&name) {
+            if !allow_agg {
+                return type_error(format!("aggregate function {name} is not allowed here"));
+            }
+            return self.plan_aggregate(agg, &arg_asts, distinct);
+        }
+        if distinct {
+            return unsupported(format!("DISTINCT in scalar function {name}"));
+        }
+        if name == "current_timestamp" {
+            return Ok(Expr::Function {
+                name: "now".to_string(),
+                args: Vec::new(),
+                ty: SqlType::Timestamp,
+            });
+        }
+        self.plan_scalar_function(&name, &arg_asts, allow_agg)
+    }
+
+    fn register_window(&mut self, def: WindowDef) -> Expr {
+        if let Some(pos) = self.windows.iter().position(|d| *d == def) {
+            return Expr::Window {
+                id: pos,
+                ty: self.windows[pos].ty,
+            };
+        }
+        let id = self.windows.len();
+        let ty = def.ty;
+        self.windows.push(def);
+        Expr::Window { id, ty }
+    }
+
+    fn plan_window(
+        &mut self,
+        name: &str,
+        arg_asts: &[sast::FunctionArg],
+        distinct: bool,
+        over: &sast::WindowType,
+    ) -> Result<Expr> {
+        let spec = match over {
+            sast::WindowType::WindowSpec(spec) => spec,
+            other => return unsupported(format!("window specification {other}")),
+        };
+        if spec.window_name.is_some() {
+            return unsupported("named windows (OVER name / WINDOW clause)");
+        }
+        // Arguments, partition/order keys and defaults may not contain
+        // aggregates or nested windows.
+        let saved_allow_window = self.allow_window;
+        self.allow_window = false;
+        let planned = self.plan_window_inner(name, arg_asts, distinct, spec);
+        self.allow_window = saved_allow_window;
+        planned
+    }
+
+    fn plan_window_inner(
+        &mut self,
+        name: &str,
+        arg_asts: &[sast::FunctionArg],
+        distinct: bool,
+        spec: &sast::WindowSpec,
+    ) -> Result<Expr> {
+        let mut partition_by: Vec<Expr> = Vec::with_capacity(spec.partition_by.len());
+        for ast in &spec.partition_by {
+            partition_by.push(self.plan(ast, false)?);
+        }
+        let mut order_by: Vec<WindowOrder> = Vec::with_capacity(spec.order_by.len());
+        for item in &spec.order_by {
+            if item.with_fill.is_some() {
+                return unsupported("ORDER BY ... WITH FILL in OVER");
+            }
+            let desc = match &item.options.sort {
+                None | Some(sast::OrderBySort::Asc) => false,
+                Some(sast::OrderBySort::Desc) => true,
+                Some(sast::OrderBySort::Using(_)) => {
+                    return unsupported("ORDER BY ... USING in OVER");
+                }
+            };
+            order_by.push(WindowOrder {
+                expr: self.plan(&item.expr, false)?,
+                desc,
+                nulls_first: item.options.nulls_first,
+            });
+        }
+        let frame = match &spec.window_frame {
+            None => None,
+            Some(f) => Some(parse_window_frame(f)?),
+        };
+
+        let arg_expr = |planner: &mut Self, idx: usize| -> Result<Expr> {
+            match arg_asts.get(idx) {
+                Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                    planner.plan(e, false)
+                }
+                _ => type_error(format!(
+                    "window function {name} expects expression arguments"
+                )),
+            }
+        };
+
+        let (func, arg, star, offset, default, ty): (
+            WindowFunc,
+            Option<Expr>,
+            bool,
+            u64,
+            Option<Expr>,
+            SqlType,
+        ) = match name {
+            "row_number" => {
+                if !arg_asts.is_empty() {
+                    return type_error("row_number() takes no arguments");
+                }
+                (WindowFunc::RowNumber, None, false, 0, None, SqlType::Long)
+            }
+            "rank" => {
+                if !arg_asts.is_empty() {
+                    return type_error("rank() takes no arguments");
+                }
+                (WindowFunc::Rank, None, false, 0, None, SqlType::Long)
+            }
+            "dense_rank" => {
+                if !arg_asts.is_empty() {
+                    return type_error("dense_rank() takes no arguments");
+                }
+                (WindowFunc::DenseRank, None, false, 0, None, SqlType::Long)
+            }
+            "lag" | "lead" => {
+                if arg_asts.is_empty() || arg_asts.len() > 3 {
+                    return type_error(format!("{name} expects 1 to 3 arguments"));
+                }
+                let a = arg_expr(self, 0)?;
+                let off = match arg_asts.get(1) {
+                    None => 1,
+                    Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                        const_u64_literal(e).ok_or_else(|| {
+                            Error::TypeError(format!(
+                                "{name} offset must be a non-negative integer constant"
+                            ))
+                        })?
+                    }
+                    _ => {
+                        return type_error(format!(
+                            "{name} offset must be a non-negative integer constant"
+                        ));
+                    }
+                };
+                let dflt = match arg_asts.get(2) {
+                    None => None,
+                    Some(_) => Some(arg_expr(self, 2)?),
+                };
+                let ty = a.ty();
+                (
+                    if name == "lag" {
+                        WindowFunc::Lag
+                    } else {
+                        WindowFunc::Lead
+                    },
+                    Some(a),
+                    false,
+                    off,
+                    dflt,
+                    ty,
+                )
+            }
+            "first_value" => {
+                if arg_asts.len() != 1 {
+                    return type_error("first_value expects exactly one argument");
+                }
+                let a = arg_expr(self, 0)?;
+                let ty = a.ty();
+                (WindowFunc::FirstValue, Some(a), false, 0, None, ty)
+            }
+            "last_value" => {
+                if arg_asts.len() != 1 {
+                    return type_error("last_value expects exactly one argument");
+                }
+                let a = arg_expr(self, 0)?;
+                let ty = a.ty();
+                (WindowFunc::LastValue, Some(a), false, 0, None, ty)
+            }
+            _ => {
+                let agg = AggFunc::from_name(name)
+                    .ok_or_else(|| Error::Unsupported(format!("window function {name}")))?;
+                if !matches!(
+                    agg,
+                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                ) {
+                    return unsupported(format!(
+                        "window aggregate {} (only sum/avg/min/max/count are supported)",
+                        agg.as_str()
+                    ));
+                }
+                if distinct {
+                    return unsupported(format!(
+                        "{} (DISTINCT ...) OVER (...) (distinct window aggregates)",
+                        agg.as_str()
+                    ));
+                }
+                let star = arg_asts.len() == 1
+                    && matches!(
+                        arg_asts[0],
+                        sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
+                    );
+                if star {
+                    if agg != AggFunc::Count {
+                        return type_error(format!(
+                            "{}(*) OVER (...) is not supported",
+                            agg.as_str()
+                        ));
+                    }
+                    (WindowFunc::Agg(agg), None, true, 0, None, SqlType::Long)
+                } else {
+                    if arg_asts.len() != 1 {
+                        return type_error(format!(
+                            "window aggregate {} expects exactly one argument",
+                            agg.as_str()
+                        ));
+                    }
+                    let a = arg_expr(self, 0)?;
+                    let ty = match agg {
+                        AggFunc::Count => SqlType::Long,
+                        AggFunc::Sum => {
+                            require_numeric(a.ty(), "sum")?;
+                            numeric_result_ty(a.ty())
+                        }
+                        AggFunc::Avg => {
+                            require_numeric(a.ty(), "avg")?;
+                            SqlType::Float
+                        }
+                        AggFunc::Min | AggFunc::Max => a.ty(),
+                        _ => a.ty(),
+                    };
+                    (WindowFunc::Agg(agg), Some(a), false, 0, None, ty)
+                }
+            }
+        };
+
+        Ok(self.register_window(WindowDef {
+            func,
+            arg,
+            star,
+            offset,
+            default,
+            partition_by,
+            order_by,
+            frame,
+            ty,
+        }))
+    }
+
+    fn plan_aggregate(
+        &mut self,
+        func: AggFunc,
+        arg_asts: &[sast::FunctionArg],
+        distinct: bool,
+    ) -> Result<Expr> {
+        let star = arg_asts.len() == 1
+            && matches!(
+                &arg_asts[0],
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
+            );
+        if star {
+            if func != AggFunc::Count {
+                return type_error(format!("{}(*) is not supported", func.as_str()));
+            }
+            if distinct {
+                return type_error("count(DISTINCT *) is not valid");
+            }
+            let def = AggregateDef {
+                func,
+                arg: None,
+                delim: None,
+                distinct: false,
+                star: true,
+                ty: SqlType::Long,
+            };
+            return Ok(self.register_aggregate(def));
+        }
+        // `string_agg(value, delim[, ...])`: the delimiter is carried
+        // as a literal on the def (describe.c always passes a literal);
+        // ORDER BY forms and non-literal delimiters are unsupported.
+        let mut agg_delim: Option<String> = None;
+        if func == AggFunc::StringAgg {
+            if arg_asts.len() != 2 {
+                return type_error("string_agg expects exactly two arguments");
+            }
+            let delim_ast = match &arg_asts[1] {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => e,
+                _ => return unsupported("string_agg delimiter argument"),
+            };
+            let delim_expr = self.plan(delim_ast, false)?;
+            agg_delim = match &delim_expr {
+                Expr::Literal(Value::Text(s)) => Some(s.clone()),
+                Expr::Literal(Value::Null) => None,
+                _ => return unsupported(
+                    "string_agg with a non-literal delimiter (only literal delimiters supported)",
+                ),
+            };
+        } else if arg_asts.len() != 1 {
+            return type_error(format!("{} expects exactly one argument", func.as_str()));
+        }
+        // Only COUNT(DISTINCT ..) is supported: distinct sums/averages
+        // cannot be merged correctly from per-chunk partials when chunks
+        // overlap, so they are rejected rather than silently wrong.
+        if distinct && func != AggFunc::Count {
+            return unsupported(format!(
+                "{} (DISTINCT ...) (only count(DISTINCT ...) is supported)",
+                func.as_str()
+            ));
+        }
+        let arg_ast = match &arg_asts[0] {
+            sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => e,
+            sast::FunctionArg::Unnamed(_) => {
+                return unsupported("wildcard arguments in aggregate calls")
+            }
+            _ => return unsupported("named arguments in aggregate calls"),
+        };
+        let arg = self.plan(arg_ast, false)?;
+        let ty = match func {
+            AggFunc::Count => SqlType::Long,
+            AggFunc::Sum => {
+                require_numeric(arg.ty(), "sum")?;
+                numeric_result_ty(arg.ty())
+            }
+            AggFunc::Avg => {
+                require_numeric(arg.ty(), "avg")?;
+                SqlType::Float
+            }
+            AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop => {
+                require_numeric(arg.ty(), func.as_str())?;
+                SqlType::Float
+            }
+            AggFunc::Median => {
+                if arg.ty() == SqlType::Long || arg.ty() == SqlType::Null {
+                    // Integer medians are reported as floats (the even-n
+                    // average of two middles need not be integral).
+                    SqlType::Float
+                } else {
+                    arg.ty()
+                }
+            }
+            AggFunc::Min | AggFunc::Max | AggFunc::First | AggFunc::Last => arg.ty(),
+            AggFunc::ArrayAgg | AggFunc::StringAgg => SqlType::Text,
+        };
+        let def = AggregateDef {
+            func,
+            arg: Some(arg),
+            delim: agg_delim,
+            distinct,
+            star: false,
+            ty,
+        };
+        Ok(self.register_aggregate(def))
+    }
+
+    fn register_aggregate(&mut self, def: AggregateDef) -> Expr {
+        if let Some(pos) = self.aggregates.iter().position(|d| *d == def) {
+            return Expr::Aggregate {
+                id: pos,
+                ty: def.ty,
+            };
+        }
+        let id = self.aggregates.len();
+        let ty = def.ty;
+        self.aggregates.push(def);
+        Expr::Aggregate { id, ty }
+    }
+
+    fn plan_scalar_function(
+        &mut self,
+        name: &str,
+        arg_asts: &[sast::FunctionArg],
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        let mut args: Vec<Expr> = Vec::with_capacity(arg_asts.len());
+        for arg in arg_asts {
+            match arg {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                    args.push(self.plan(e, allow_agg)?);
+                }
+                _ => return unsupported(format!("arguments of function {name}")),
+            }
+        }
+        let arg_tys: Vec<SqlType> = args.iter().map(|a| a.ty()).collect();
+        let arity = |expected: (usize, usize)| -> Result<()> {
+            if args.len() >= expected.0 && args.len() <= expected.1 {
+                Ok(())
+            } else {
+                type_error(format!(
+                    "function {name} expects {} argument(s), got {}",
+                    if expected.0 == expected.1 {
+                        expected.0.to_string()
+                    } else {
+                        format!("{}..={}", expected.0, expected.1)
+                    },
+                    args.len()
+                ))
+            }
+        };
+        let ty = match name {
+            "now" => {
+                arity((0, 0))?;
+                SqlType::Timestamp
+            }
+            "abs" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                arg_tys[0]
+            }
+            "round" => {
+                arity((1, 2))?;
+                require_numeric(arg_tys[0], name)?;
+                if arg_tys.len() == 2 && arg_tys[1] != SqlType::Long && arg_tys[1] != SqlType::Null
+                {
+                    return type_error("round digits must be a long");
+                }
+                arg_tys[0]
+            }
+            "floor" | "ceil" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                if arg_tys[0] == SqlType::Float {
+                    SqlType::Float
+                } else {
+                    SqlType::Long
+                }
+            }
+            "sqrt" | "ln" | "exp" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                SqlType::Float
+            }
+            "power" => {
+                arity((2, 2))?;
+                require_numeric(arg_tys[0], name)?;
+                require_numeric(arg_tys[1], name)?;
+                SqlType::Float
+            }
+            "coalesce" => {
+                arity((1, usize::MAX))?;
+                unify_types(&arg_tys)?
+            }
+            "nullif" => {
+                arity((2, 2))?;
+                if !comparable(arg_tys[0], arg_tys[1]) {
+                    return type_error(format!(
+                        "nullif arguments of type {} and {} are not comparable",
+                        arg_tys[0], arg_tys[1]
+                    ));
+                }
+                arg_tys[0]
+            }
+            "lower" | "upper" | "length" => {
+                arity((1, 1))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error(format!(
+                        "{name} requires a text argument, got {}",
+                        arg_tys[0]
+                    ));
+                }
+                if name == "length" {
+                    SqlType::Long
+                } else {
+                    SqlType::Text
+                }
+            }
+            "concat" => {
+                arity((0, usize::MAX))?;
+                SqlType::Text
+            }
+            "concat_ws" | "format" => {
+                arity((1, usize::MAX))?;
+                SqlType::Text
+            }
+            "date_trunc" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("date_trunc unit must be text");
+                }
+                if !is_timestampish(arg_tys[1]) {
+                    return type_error(format!(
+                        "date_trunc requires a timestamp argument, got {}",
+                        arg_tys[1]
+                    ));
+                }
+                SqlType::Timestamp
+            }
+            "extract" => {
+                arity((2, 2))?;
+                if !is_timestampish(arg_tys[1]) {
+                    return type_error(format!(
+                        "extract requires a timestamp argument, got {}",
+                        arg_tys[1]
+                    ));
+                }
+                SqlType::Long
+            }
+            "greatest" | "least" => {
+                arity((1, usize::MAX))?;
+                unify_types(&arg_tys)?
+            }
+            "sign" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                if arg_tys[0] == SqlType::Float {
+                    SqlType::Float
+                } else {
+                    SqlType::Long
+                }
+            }
+            "trunc" => {
+                arity((1, 2))?;
+                require_numeric(arg_tys[0], name)?;
+                if arg_tys.len() == 2 && arg_tys[1] != SqlType::Long && arg_tys[1] != SqlType::Null
+                {
+                    return type_error("trunc digits must be a long");
+                }
+                if arg_tys[0] == SqlType::Float {
+                    SqlType::Float
+                } else {
+                    SqlType::Long
+                }
+            }
+            "log10" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                SqlType::Float
+            }
+            "substring" | "substr" => {
+                arity((1, 3))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error(format!(
+                        "{name} requires a text argument, got {}",
+                        arg_tys[0]
+                    ));
+                }
+                for ty in &arg_tys[1..] {
+                    if *ty != SqlType::Long && *ty != SqlType::Null {
+                        return type_error(format!("{name} start/length must be a long"));
+                    }
+                }
+                SqlType::Text
+            }
+            "replace" => {
+                arity((3, 3))?;
+                for ty in &arg_tys {
+                    if !is_textish(*ty) {
+                        return type_error(format!("replace requires text arguments, got {ty}"));
+                    }
+                }
+                SqlType::Text
+            }
+            "trim" | "btrim" | "ltrim" | "rtrim" => {
+                arity((1, 2))?;
+                for ty in &arg_tys {
+                    if !is_textish(*ty) {
+                        return type_error(format!("{name} requires text arguments, got {ty}"));
+                    }
+                }
+                SqlType::Text
+            }
+            "strpos" => {
+                arity((2, 2))?;
+                for ty in &arg_tys {
+                    if !is_textish(*ty) {
+                        return type_error(format!("strpos requires text arguments, got {ty}"));
+                    }
+                }
+                SqlType::Long
+            }
+            "left" | "right" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error(format!(
+                        "{name} requires a text argument, got {}",
+                        arg_tys[0]
+                    ));
+                }
+                if arg_tys[1] != SqlType::Long && arg_tys[1] != SqlType::Null {
+                    return type_error(format!("{name} count must be a long"));
+                }
+                SqlType::Text
+            }
+            "date_part" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("date_part field must be text");
+                }
+                if !is_timestampish(arg_tys[1]) {
+                    return type_error(format!(
+                        "date_part requires a timestamp argument, got {}",
+                        arg_tys[1]
+                    ));
+                }
+                SqlType::Float
+            }
+            "to_timestamp" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                SqlType::Timestamp
+            }
+            "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error(format!("{name} requires text arguments"));
+                }
+                SqlType::Bool
+            }
+            "format_type" => {
+                arity((1, 2))?;
+                SqlType::Text
+            }
+            "pg_encoding_to_char" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "pg_tablespace_location" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "getdatabaseencoding" => {
+                arity((0, 0))?;
+                SqlType::Text
+            }
+            "pg_char_to_encoding" => {
+                arity((1, 1))?;
+                SqlType::Long
+            }
+            "pg_size_pretty" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "pg_database_size"
+            | "pg_total_relation_size"
+            | "pg_relation_size"
+            | "pg_table_size"
+            | "pg_tablespace_size"
+            | "pg_database_size_pretty" => {
+                // pg_relation_size also has a (relid, fork) form.
+                arity((1, 2))?;
+                SqlType::Long
+            }
+            "quote_ident" | "quote_literal" => {
+                arity((1, 1))?;
+                if !is_textish(arg_tys[0]) && arg_tys[0] != SqlType::Null {
+                    // quote_ident of non-text still renders via text view.
+                }
+                SqlType::Text
+            }
+            "array_to_string" => {
+                arity((2, 3))?;
+                SqlType::Text
+            }
+            "array_upper" => {
+                arity((2, 2))?;
+                SqlType::Long
+            }
+            "current_setting" => {
+                arity((1, 2))?;
+                SqlType::Text
+            }
+            "pg_get_userbyid" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "has_table_privilege"
+            | "has_any_column_privilege"
+            | "has_column_privilege"
+            | "has_database_privilege"
+            | "has_schema_privilege"
+            | "has_type_privilege"
+            | "has_sequence_privilege" => {
+                arity((1, 4))?;
+                SqlType::Bool
+            }
+            "pg_table_is_visible"
+            | "pg_type_is_visible"
+            | "pg_function_is_visible"
+            | "pg_operator_is_visible"
+            | "pg_opclass_is_visible"
+            | "pg_collation_is_visible"
+            | "pg_conversion_is_visible"
+            | "pg_ts_config_is_visible"
+            | "pg_ts_dict_is_visible"
+            | "pg_ts_parser_is_visible"
+            | "pg_ts_template_is_visible"
+            | "pg_opfamily_is_visible"
+            | "pg_statistics_obj_is_visible" => {
+                arity((1, 1))?;
+                SqlType::Bool
+            }
+            _ if name.ends_with("_is_visible") => {
+                arity((1, 1))?;
+                SqlType::Bool
+            }
+            "obj_description"
+            | "shobj_description"
+            | "col_description"
+            | "pg_get_constraintdef" => {
+                arity((1, 2))?;
+                SqlType::Text
+            }
+            "pg_get_expr" => {
+                // pg_get_expr(node, relid[, pretty]) — psql's column
+                // stage passes all three arguments.
+                arity((2, 3))?;
+                SqlType::Text
+            }
+            "pg_get_statisticsobjdef_columns" | "pg_get_partkeydef" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "pg_get_partition_constraintdef" => {
+                arity((1, 2))?;
+                SqlType::Text
+            }
+            "pg_get_serial_sequence" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
+            "pg_describe_object" => {
+                arity((3, 3))?;
+                SqlType::Text
+            }
+            "pg_partition_ancestors" => {
+                arity((1, 1))?;
+                SqlType::Long
+            }
+            "pg_partition_tree" | "pg_options_to_table" | "ts_token_type" => {
+                // Set-returning in FROM position in real queries; as a
+                // scalar these stubs return NULL (no rows exist here).
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "pg_relation_is_publishable" | "pg_has_role" => {
+                arity((1, 3))?;
+                SqlType::Bool
+            }
+            "unnest" => {
+                arity((1, 1))?;
+                arg_tys.first().copied().unwrap_or(SqlType::Text)
+            }
+            "pg_get_indexdef" => {
+                arity((1, 3))?;
+                SqlType::Text
+            }
+            "pg_get_function_result"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "pg_get_functiondef"
+            | "pg_get_keywords"
+            | "pg_get_statisticsobjdef"
+            | "pg_get_publicationdef" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "pg_get_triggerdef" | "pg_get_ruledef" | "pg_get_viewdef" => {
+                arity((1, 2))?;
+                SqlType::Text
+            }
+            "version" | "current_database" | "current_schema" => {
+                arity((0, 0))?;
+                SqlType::Text
+            }
+            "pg_backend_pid" => {
+                arity((0, 0))?;
+                SqlType::Long
+            }
+            "current_user" | "session_user" | "user" => {
+                arity((0, 1))?;
+                SqlType::Text
+            }
+            other => return unsupported(format!("function {other}")),
+        };
+        Ok(Expr::Function {
+            name: name.to_string(),
+            args,
+            ty,
+        })
+    }
+}

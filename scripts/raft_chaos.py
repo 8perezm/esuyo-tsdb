@@ -1,0 +1,557 @@
+"""Phase 6a real-process Raft chaos harness.
+
+Starts 3 real esuyo-server processes in Raft mode (ids 1..3) plus a
+real esuyo-gateway, with an asyncio nemesis proxy (scripts/
+raft_nemesis.py) on every directed node->node Raft edge. Ingest runs
+through the gateway in deterministic 50-row batches (same row stream
+as scripts/e2e_kill_test.py: rows cross day partitions constantly).
+
+Seeded phases (NO operator promote anywhere; leader changes are
+automatic):
+
+  1. baseline ingest through the gateway, all nodes converge;
+  2. hard-kill the leader mid-ingest -> automatic election -> settle
+     on the linearizable count -> resume -> restart old leader;
+  3. partition the leader away with the nemesis -> majority elects a
+     new leader, partitioned writes never ack -> heal -> the
+     uncommitted tail is truncated by Raft rules -> resume;
+  4. hard-kill a follower mid-ingest (quorum keeps acking), restart;
+  5. rolling kill+restart of two nodes;
+  6. full-cluster kill + cold restart of all three nodes.
+
+Invariants at every settle point: acknowledged rows present, count an
+exact multiple of the batch size, rows are the exact deterministic
+prefix (sum checks, no gaps/dupes), and at the end all three data
+dirs are byte-identical. The leader-kill unavailability window
+(kill -> first acked batch on the new leader) is reported.
+
+Usage:  python scripts/raft_chaos.py [--seed N]
+Run seeds 1..4 for the Phase 6a report.
+"""
+import argparse
+import datetime
+import hashlib
+import os
+import pathlib
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import psycopg  # noqa: E402
+from raft_nemesis import Nemesis  # noqa: E402
+
+BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", r"C:\Users\miguel\.cargo\target")) / "release"  # Phase 7b: ESUYO_TARGET overrides cargo target dir (default legacy shared target)
+EXE = str(BIN_DIR / "esuyo-server.exe")
+GW_EXE = str(BIN_DIR / "esuyo-gateway.exe")
+
+NODE_IDS = [1, 2, 3]
+PG = {1: 26432, 2: 26532, 3: 26632}
+RAFT = {1: 26433, 2: 26533, 3: 26633}
+GW_PG = 26732
+
+SYMS = [f"SYM{i:02d}" for i in range(20)]
+BASE = datetime.datetime(2026, 12, 11, 0, 0, 0)
+BATCH = 50
+
+
+def row(i):
+    ts = BASE + datetime.timedelta(seconds=i * 20000)
+    return (
+        ts.strftime("%Y-%m-%d %H:%M:%S.") + f"{(i * 13) % 1000:03d}",
+        SYMS[i % 20],
+        (i * 7919 % 100000) / 100.0,
+        i % 997 + 1,
+    )
+
+
+def batch_sql(lo, hi):
+    vals = ",".join(
+        f"('{t}','{s}',{p},{q})" for t, s, p, q in (row(i) for i in range(lo, hi))
+    )
+    return "INSERT INTO trades VALUES " + vals
+
+
+def files_digest(base):
+    out = {}
+    for p in sorted(pathlib.Path(base).rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(base).as_posix()
+        top = rel.split("/")[0]
+        if (
+            top == "wal"
+            or rel.startswith(".")
+            or rel == "snapshot.manifest"
+            or rel.endswith((".attrs", ".gidx", ".closed"))
+            or "/." in rel
+        ):
+            continue
+        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+class Ingest(threading.Thread):
+    """Inserts batches [next, ...) through the gateway until stop_at
+    or the first error (outcome of that batch is then unknown)."""
+
+    def __init__(self, start_row, stop_at):
+        super().__init__(daemon=True)
+        self.next = start_row
+        self.acked = start_row
+        self.stop_at = stop_at
+        self.errors = 0
+        self.halt = False
+        self.first_ack_after = None  # set by watcher loop in main
+
+    def run(self):
+        c = None
+        while self.next < self.stop_at and not self.halt:
+            hi = min(self.next + BATCH, self.stop_at)
+            try:
+                if c is None or c.closed:
+                    c = psycopg.connect(
+                        f"host=127.0.0.1 port={GW_PG} user=esuyo "
+                        f"dbname=esuyo connect_timeout=5",
+                        autocommit=True,
+                    )
+                c.execute(batch_sql(self.next, hi))
+                self.next = hi
+                self.acked = hi
+                if self.first_ack_after is None:
+                    self.first_ack_after = time.time()
+            except Exception:
+                self.errors += 1
+                c = None
+                self.halt = True  # unknown outcome: caller settles
+        try:
+            if c is not None and not c.closed:
+                c.close()
+        except Exception:
+            pass
+
+
+class Chaos:
+    def __init__(self, seed):
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.root = pathlib.Path(__file__).parent / f"work_raft_seed{seed}"
+        self.sec = self.root / "secret.txt"
+        self.dirs = {i: self.root / f"node{i}" for i in NODE_IDS}
+        self.procs = {}  # node id -> Popen, plus "gateway"
+        self.nem = Nemesis()
+        for src in NODE_IDS:
+            for dst in NODE_IDS:
+                if src != dst:
+                    self.nem.add_edge(
+                        f"{src}->{dst}", "127.0.0.1", 0, "127.0.0.1", RAFT[dst]
+                    )
+        self.unavailability = []
+
+    # -- process management -------------------------------------------
+
+    def start_node(self, nid):
+        args = [
+            EXE,
+            "--data-dir", str(self.dirs[nid]),
+            "--listen", f"127.0.0.1:{PG[nid]}",
+            "--auth", "trust",
+            "--raft-id", str(nid),
+            "--raft-listen", f"127.0.0.1:{RAFT[nid]}",
+            "--raft-election-timeout-ms", "1000-2000",
+            "--raft-heartbeat-ms", "150",
+            "--raft-read-mode", "readindex",
+            "--cluster-secret-file", str(self.sec),
+        ]
+        for pid in NODE_IDS:
+            args += ["--raft-peer", f"{pid}=127.0.0.1:{PG[pid]}@127.0.0.1:{RAFT[pid]}"]
+        for pid in NODE_IDS:
+            if pid != nid:
+                args += [
+                    "--raft-proxy-peer",
+                    f"{pid}={self.nem.listen_addr(f'{nid}->{pid}')}",
+                ]
+        log = open(self.root / f"node{nid}.log", "ab")
+        p = subprocess.Popen(args, stdout=log, stderr=log)
+        self.procs[nid] = p
+        self.wait_pg(PG[nid], f"node{nid}", proc=p)
+        print(f"  started node {nid} pid={p.pid}")
+
+    def start_gateway(self):
+        args = [
+            GW_EXE,
+            "--listen", f"127.0.0.1:{GW_PG}",
+            "--auth", "trust",
+            "--backend-auth", "trust",
+            "--backend-user", "esuyo",
+            "--cluster-secret-file", str(self.sec),
+            "--poll-interval-ms", "200",
+            "--max-lag-records", "1000000",
+            "--wait-for-seq-timeout-ms", "5000",
+        ]
+        for nid in NODE_IDS:
+            args += ["--node", f"127.0.0.1:{PG[nid]}@127.0.0.1:{RAFT[nid]}"]
+        log = open(self.root / "gateway.log", "ab")
+        p = subprocess.Popen(args, stdout=log, stderr=log)
+        self.procs["gateway"] = p
+        self.wait_pg(GW_PG, "gateway", proc=p)
+        print(f"  started gateway pid={p.pid}")
+
+    def wait_pg(self, port, name, proc=None):
+        for _ in range(150):
+            if proc is not None and proc.poll() is not None:
+                tail = ""
+                try:
+                    tail = (self.root / f"{name}.log").read_text(errors="replace")[-500:]
+                except Exception:
+                    pass
+                raise SystemExit(
+                    f"{name} exited code={proc.returncode} before listening "
+                    f"on {port}\n{tail}"
+                )
+            try:
+                psycopg.connect(
+                    f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
+                    f"connect_timeout=2",
+                    autocommit=True,
+                ).close()
+                return
+            except Exception:
+                time.sleep(0.2)
+        raise SystemExit(f"{name} did not come up on port {port}")
+
+    def hard_kill(self, nid):
+        p = self.procs[nid]
+        subprocess.run(["taskkill", "/F", "/PID", str(p.pid)], capture_output=True)
+        p.wait()
+        print(f"  killed node {nid} (pid {p.pid})")
+
+    def kill_all(self):
+        for name, p in list(self.procs.items()):
+            if p.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(p.pid)], capture_output=True
+                )
+                print(f"  cleaned up {name} (pid {p.pid})")
+
+    def alive(self, nid):
+        p = self.procs.get(nid)
+        return p is not None and p.poll() is None
+
+    # -- discovery / queries -------------------------------------------
+
+    def admin_status(self, nid):
+        cmd = [
+            EXE, "admin",
+            "--addr", f"127.0.0.1:{RAFT[nid]}",
+            "status",
+            "--cluster-secret-file", str(self.sec),
+        ]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        rows = {}
+        for line in out.stdout.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                rows[k.strip()] = v.strip()
+        return rows
+
+    def leader_of(self, exclude=()):
+        """Node id whose admin status reports raft_state=leader."""
+        for nid in NODE_IDS:
+            if nid in exclude or not self.alive(nid):
+                continue
+            try:
+                rows = self.admin_status(nid)
+            except Exception:
+                continue
+            if rows.get("raft_state") == "leader":
+                return nid
+        return None
+
+    def wait_leader(self, timeout=30, exclude=()):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            lid = self.leader_of(exclude=exclude)
+            if lid is not None:
+                return lid
+            time.sleep(0.25)
+        raise SystemExit(f"no leader elected within {timeout}s (exclude={exclude})")
+
+    def pg_query(self, port, sql):
+        with psycopg.connect(
+            f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo connect_timeout=5",
+            autocommit=True,
+        ) as c:
+            cur = c.execute(sql)
+            return cur.fetchall() if cur.description else []
+
+    def pg_count(self, nid):
+        return self.pg_query(PG[nid], "SELECT count(*) FROM trades")[0][0]
+
+    def gw_count(self):
+        return self.pg_query(GW_PG, "SELECT count(*) FROM trades")[0][0]
+
+    def wait_counts(self, want, timeout=60):
+        deadline = time.time() + timeout
+        last = {}
+        while time.time() < deadline:
+            ok = True
+            for nid in NODE_IDS:
+                if not self.alive(nid):
+                    continue
+                try:
+                    last[nid] = self.pg_count(nid)
+                except Exception:
+                    ok = False
+                    continue
+                if last[nid] != want:
+                    ok = False
+            if ok and all(last[n] == want for n in NODE_IDS if self.alive(n)):
+                return
+            time.sleep(0.5)
+        raise SystemExit(f"nodes never converged to {want}: last={last}")
+
+    def settle_count(self, leader_id, min_wait=5.0):
+        """Wait out ambiguous in-flight batches, then read the count
+        on the (linearizable) leader. Two equal reads at least
+        min_wait after the disturbance; margin covers >=2 election
+        timeouts so a late commit by a deposed leader is observed
+        (a lone partitioned leader cannot commit at all)."""
+        t0 = time.time()
+        best = -1
+        stable_since = None
+        while True:
+            try:
+                n = self.pg_count(leader_id)
+            except Exception:
+                n = -1
+            if n > best:
+                best = n
+                stable_since = time.time()
+            elapsed = time.time() - t0
+            if (
+                stable_since is not None
+                and time.time() - stable_since >= 1.0
+                and elapsed >= min_wait
+                and best >= 0
+            ):
+                break
+            if elapsed > 60:
+                raise SystemExit("settle_count timed out")
+            time.sleep(0.5)
+        assert best % BATCH == 0, f"PARTIAL BATCH: settled count {best}"
+        return best
+
+    def assert_prefix(self, nid_or_port_count):
+        n = nid_or_port_count
+        exp_px = round(sum(row(i)[2] for i in range(n)), 4)
+        exp_qty = sum(row(i)[3] for i in range(n))
+        got = self.pg_query(PG[self.leader_of() or 1], "SELECT sum(px), sum(qty) FROM trades")[0]
+        assert abs(got[0] - exp_px) < 1e-6 * max(1, exp_px) and got[1] == exp_qty, (
+            got, exp_px, exp_qty,
+        )
+
+    def gw_create(self):
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                with psycopg.connect(
+                    f"host=127.0.0.1 port={GW_PG} user=esuyo dbname=esuyo "
+                    f"connect_timeout=5",
+                    autocommit=True,
+                ) as c:
+                    c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+                    return
+            except Exception as e:
+                if "already exists" in str(e):
+                    return
+            time.sleep(0.3)
+        raise SystemExit("CREATE TABLE via gateway never succeeded")
+
+    def run_ingest(self, start, stop):
+        ing = Ingest(start, stop)
+        ing.start()
+        ing.join(timeout=180)
+        assert not ing.is_alive(), "ingest thread stuck"
+        return ing
+
+    # -- phases ---------------------------------------------------------
+
+    def phase_baseline(self):
+        print("[1] baseline ingest 500 through gateway")
+        self.gw_create()
+        ing = self.run_ingest(0, 500)
+        assert ing.errors == 0 and ing.acked == 500, (ing.errors, ing.acked)
+        self.wait_counts(500)
+        leader = self.wait_leader()
+        self.assert_prefix(500)
+        print(f"    converged at 500, leader=node{leader}")
+        return 500
+
+    def phase_leader_kill(self, acked):
+        leader = self.wait_leader()
+        print(f"[2] kill leader node{leader} mid-ingest (acked={acked})")
+        ing = Ingest(acked, acked + 2000)
+        ing.start()
+        time.sleep(self.rng.uniform(0.3, 1.2))
+        t_kill = time.time()
+        self.hard_kill(leader)
+        ing.join(timeout=60)
+        new_leader = self.wait_leader(exclude={leader})
+        settled = self.settle_count(new_leader, min_wait=5.0)
+        assert settled >= ing.acked, (
+            f"ACKED WRITE LOST: settled {settled} < acked {ing.acked}"
+        )
+        print(f"    new leader=node{new_leader}, settled count={settled} "
+              f"(client acked {ing.acked})")
+        # Resume; measure kill -> first acked batch on the new leader.
+        target = settled + 1000
+        ing2 = Ingest(settled, target)
+        t_resume = time.time()
+        ing2.start()
+        while ing2.is_alive():
+            if ing2.first_ack_after is not None:
+                break
+            time.sleep(0.05)
+        if ing2.first_ack_after is not None:
+            window = ing2.first_ack_after - t_kill
+        else:
+            window = time.time() - t_kill
+        self.unavailability.append(window)
+        ing2.join(timeout=180)
+        assert ing2.acked == target and ing2.errors == 0, (ing2.errors, ing2.acked)
+        print(f"    resumed to {target}; unavailability window {window:.2f}s "
+              f"(kill->first ack; settle itself took {t_resume - t_kill:.2f}s incl. "
+              f"guards)")
+        print(f"    restart old leader node{leader}")
+        self.start_node(leader)
+        self.wait_counts(target)
+        self.assert_prefix(target)
+        return target
+
+    def phase_partition(self, acked):
+        leader = self.wait_leader()
+        print(f"[3] partition leader node{leader} away (acked={acked})")
+        self.nem.partition(leader, NODE_IDS)
+        ing = Ingest(acked, acked + 500)
+        ing.start()
+        new_leader = self.wait_leader(timeout=30, exclude={leader})
+        print(f"    majority elected node{new_leader}")
+        self.nem.heal_all()
+        ing.join(timeout=60)
+        settled = self.settle_count(new_leader, min_wait=5.0)
+        assert settled >= acked, f"settled {settled} < baseline acked {acked}"
+        print(f"    healed; settled={settled} (partitioned ingest acked={ing.acked} "
+              f"errors={ing.errors})")
+        target = settled + 500
+        ing2 = self.run_ingest(settled, target)
+        assert ing2.errors == 0 and ing2.acked == target
+        self.wait_counts(target)
+        self.assert_prefix(target)
+        return target
+
+    def phase_follower_kill(self, acked):
+        leader = self.wait_leader()
+        followers = [n for n in NODE_IDS if n != leader]
+        victim = self.rng.choice(followers)
+        print(f"[4] kill follower node{victim} mid-ingest (acked={acked})")
+        ing = Ingest(acked, acked + 1000)
+        ing.start()
+        time.sleep(self.rng.uniform(0.3, 1.0))
+        self.hard_kill(victim)
+        ing.join(timeout=120)
+        assert ing.errors == 0 and ing.acked == acked + 1000, (
+            f"quorum ingest broke: errors={ing.errors} acked={ing.acked}"
+        )
+        print("    quorum kept acking; restart follower")
+        self.start_node(victim)
+        self.wait_counts(acked + 1000)
+        self.assert_prefix(acked + 1000)
+        return acked + 1000
+
+    def phase_rolling(self, acked):
+        victims = self.rng.sample(NODE_IDS, 2)
+        print(f"[5] rolling kill+restart {victims} (acked={acked})")
+        for victim in victims:
+            self.hard_kill(victim)
+            time.sleep(1.0)
+            self.start_node(victim)
+            self.wait_counts(acked)
+            self.wait_leader()
+        return acked
+
+    def phase_full_kill(self, acked):
+        print(f"[6] full-cluster kill + cold restart (acked={acked})")
+        for nid in NODE_IDS:
+            self.hard_kill(nid)
+        time.sleep(1.0)
+        for nid in NODE_IDS:
+            self.start_node(nid)
+        leader = self.wait_leader()
+        settled = self.settle_count(leader, min_wait=3.0)
+        assert settled == acked, f"cold restart count {settled} != acked {acked}"
+        target = settled + 500
+        ing = self.run_ingest(settled, target)
+        assert ing.errors == 0 and ing.acked == target
+        self.wait_counts(target)
+        print(f"    cold restart intact at {acked}, resumed to {target}")
+        return target
+
+    def final_check(self, final):
+        print("[final] prefix + byte-identical + gateway count checks")
+        self.assert_prefix(final)
+        for nid in NODE_IDS:
+            n = self.pg_count(nid)
+            assert n == final, f"node{nid} count {n} != {final}"
+        gw = self.gw_count()
+        assert gw == final, f"gateway count {gw} != {final}"
+        time.sleep(1.0)
+        digs = {nid: files_digest(self.dirs[nid]) for nid in NODE_IDS}
+        ref = digs[NODE_IDS[0]]
+        for nid in NODE_IDS[1:]:
+            only_ref = sorted(set(ref) - set(digs[nid]))
+            only_cur = sorted(set(digs[nid]) - set(ref))
+            diff = sorted(k for k in ref if k in digs[nid] and ref[k] != digs[nid][k])
+            print(f"    node1 vs node{nid}: files={len(ref)}/{len(digs[nid])} "
+                  f"only1={only_ref[:3]} onlyN={only_cur[:3]} diff={diff[:3]}")
+            assert not only_ref and not only_cur and not diff, "DATA DIRS DIFFER"
+        print(f"    all nodes byte-identical at count={final}")
+
+    def run(self):
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True)
+        self.sec.write_text("raft-chaos-secret")
+        try:
+            self.nem.start()
+            for nid in NODE_IDS:
+                self.start_node(nid)
+            self.start_gateway()
+            acked = self.phase_baseline()
+            acked = self.phase_leader_kill(acked)
+            acked = self.phase_partition(acked)
+            acked = self.phase_follower_kill(acked)
+            acked = self.phase_rolling(acked)
+            acked = self.phase_full_kill(acked)
+            self.final_check(acked)
+            wins = ", ".join(f"{w:.2f}s" for w in self.unavailability)
+            print(f"RAFT CHAOS SEED {self.seed} PASSED "
+                  f"(final={acked}, unavailability=[{wins}])")
+        finally:
+            self.kill_all()
+            self.nem.stop()
+            print(f"  work dir kept at {self.root}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Phase 6a Raft chaos harness")
+    ap.add_argument("--seed", type=int, default=1)
+    args = ap.parse_args()
+    Chaos(args.seed).run()
+
+
+if __name__ == "__main__":
+    main()

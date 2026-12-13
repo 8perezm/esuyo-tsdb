@@ -1,0 +1,3161 @@
+//! PostgreSQL wire protocol server (`esuyo-server`).
+//!
+//! Serves the existing synchronous SQL engine over the PostgreSQL
+//! frontend/backend protocol (version 3.0) using the `pgwire` crate on
+//! tokio. All engine work runs on the blocking thread pool via
+//! `tokio::task::spawn_blocking` against a shared `Arc<Engine>`.
+//!
+//! Deviations from a real PostgreSQL backend (also in `docs/PROTOCOL.md`):
+//! no TLS, no real transactions (autocommit; `ROLLBACK` does not
+//! undo already-applied writes), timestamps truncated to microseconds on
+//! the wire (binary format is i64 microseconds since 2000-01-01 UTC),
+//! `CancelRequest` is accepted but does not interrupt the blocking engine
+//! thread, and `--max-message-bytes` is enforced at the handler layer
+//! (pgwire's codec accepts up to ~1 GiB frames).
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::{BufMut, Bytes, BytesMut};
+use futures::sink::{Sink, SinkExt};
+use futures::stream::StreamExt;
+use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
+use pgwire::api::auth::md5pass::{hash_md5_password, Md5PasswordAuthStartupHandler};
+use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth};
+use pgwire::api::auth::sasl::SASLAuthStartupHandler;
+use pgwire::api::auth::{
+    finish_authentication, protocol_negotiation, save_startup_parameters_to_metadata, AuthSource,
+    DefaultServerParameterProvider, LoginInfo, Password, ServerParameterProvider, StartupHandler,
+};
+use pgwire::api::cancel::DefaultCancelHandler;
+use pgwire::api::copy::CopyHandler;
+use pgwire::api::portal::{Format, Portal};
+use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
+use pgwire::api::results::{CopyResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::stmt::{QueryParser, StoredStatement};
+use pgwire::api::store::{Entry, MemPortalStore, PortalStore};
+use pgwire::api::{
+    ClientInfo, ClientPortalStore, ConnectionGuard, ConnectionHandle, ConnectionManager,
+    PgWireServerHandlers, PidSecretKeyGenerator, RandomPidSecretKeyGenerator, Type,
+};
+use pgwire::error::{
+    ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL, SEVERITY_WARNING,
+};
+use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
+use pgwire::messages::response::{NoticeResponse, ReadyForQuery, TransactionStatus};
+use pgwire::messages::startup::ParameterStatus;
+use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+use pgwire::tokio::server::{negotiate_tls, process_error, process_message};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+use crate::sql::value::column_value;
+use crate::{Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
+
+mod copy;
+use copy::{CopyDirection, CopyInState, CopySpec};
+
+/// Startup-phase per-message timeout (slow-loris protection).
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// `server_version` advertised to clients.
+const SERVER_VERSION: &str = "16.0 (esuyo-tsdb 0.1)";
+/// SCRAM iteration count advertised and used.
+const SCRAM_ITERATIONS: usize = 4096;
+/// PostgreSQL epoch (2000-01-01) in microseconds since the Unix epoch.
+const PG_EPOCH_US: i64 = 946_684_800_000_000;
+
+/// Authentication modes selectable via `--auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// SCRAM-SHA-256 (default).
+    Scram,
+    /// MD5 hashed password.
+    Md5,
+    /// Cleartext password.
+    Cleartext,
+    /// No authentication (loopback listeners only).
+    Trust,
+}
+
+impl AuthMode {
+    /// Parse `--auth` values: `scram`, `md5`, `cleartext`, `trust`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "scram" => Some(AuthMode::Scram),
+            "md5" => Some(AuthMode::Md5),
+            "cleartext" => Some(AuthMode::Cleartext),
+            "trust" => Some(AuthMode::Trust),
+            _ => None,
+        }
+    }
+
+    /// Short name for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMode::Scram => "scram",
+            AuthMode::Md5 => "md5",
+            AuthMode::Cleartext => "cleartext",
+            AuthMode::Trust => "trust",
+        }
+    }
+}
+
+/// Server configuration.
+#[derive(Debug, Clone)]
+pub struct PgConfig {
+    /// Address to listen on.
+    pub listen: SocketAddr,
+    /// The single accepted user name.
+    pub user: String,
+    /// Password for the user (required unless `auth` is `Trust`).
+    pub password: Option<String>,
+    /// Authentication mode.
+    pub auth: AuthMode,
+    /// Maximum concurrent connections.
+    pub max_connections: usize,
+    /// Close connections idle for this many seconds (0 = disabled).
+    pub idle_timeout_secs: u64,
+    /// Best-effort per-statement timeout in milliseconds (0 = disabled).
+    /// The blocking engine call cannot be cancelled once started; on
+    /// timeout the client gets an error and the engine thread finishes
+    /// detached.
+    pub statement_timeout_ms: u64,
+    /// Maximum accepted query/parse message size in bytes (handler level).
+    pub max_message_bytes: usize,
+    /// Log every query to stderr.
+    pub log_queries: bool,
+    /// Replication state advertised via `ParameterStatus`/`SHOW`
+    /// (`esuyo_*`); falls back to the engine's state when `None`.
+    pub replication: Option<Arc<crate::repl::ReplState>>,
+    /// COPY FROM appends (and reports) in chunks of this many rows;
+    /// earlier chunks stay committed if a later chunk fails.
+    pub copy_chunk_rows: usize,
+}
+
+impl Default for PgConfig {
+    fn default() -> Self {
+        PgConfig {
+            listen: "127.0.0.1:5432"
+                .parse()
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 5432))),
+            user: "esuyo".to_string(),
+            password: None,
+            auth: AuthMode::Scram,
+            max_connections: 100,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: None,
+            copy_chunk_rows: 100_000,
+        }
+    }
+}
+
+/// Handle to a running server started with [`start`].
+pub struct ServerHandle {
+    addr: SocketAddr,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl ServerHandle {
+    /// The bound listen address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stop accepting new connections and wait for the accept loop to end.
+    /// In-flight connection tasks are detached (they finish on their own).
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Start the server on `config.listen` (port 0 picks a free port) and
+/// return a handle. The accept loop runs on a spawned task.
+pub async fn start(engine: Arc<Engine>, config: PgConfig) -> std::io::Result<ServerHandle> {
+    let inner = ServerInner::new(engine, config)?;
+    let listener = TcpListener::bind(inner.config.listen).await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let semaphore = Arc::new(Semaphore::new(inner.config.max_connections.max(1)));
+    let task = tokio::spawn(async move {
+        accept_loop(listener, inner, semaphore, shutdown_rx).await;
+        Ok(())
+    });
+    Ok(ServerHandle {
+        addr,
+        shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
+    })
+}
+
+/// Serve until `shutdown` resolves, then stop accepting and return.
+pub async fn serve<F>(engine: Arc<Engine>, config: PgConfig, shutdown: F) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    let handle = start(engine, config).await?;
+    shutdown.await;
+    handle.shutdown().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Server internals
+// ---------------------------------------------------------------------------
+
+struct ServerInner {
+    engine: Arc<Engine>,
+    config: PgConfig,
+    manager: Arc<ConnectionManager>,
+    startup: StartupKind,
+}
+
+enum StartupKind {
+    Scram(Arc<SASLAuthStartupHandler<EsuyoParamProvider>>),
+    Md5(Arc<Md5PasswordAuthStartupHandler<EsuyoAuthSource, EsuyoParamProvider>>),
+    Cleartext(Arc<CleartextPasswordAuthStartupHandler<EsuyoAuthSource, EsuyoParamProvider>>),
+    Trust(Arc<TrustStartupHandler>),
+}
+
+impl ServerInner {
+    fn new(engine: Arc<Engine>, config: PgConfig) -> std::io::Result<Arc<Self>> {
+        if config.auth == AuthMode::Trust && !config.listen.ip().is_loopback() {
+            return Err(invalid_input(
+                "trust authentication is only allowed on loopback addresses",
+            ));
+        }
+        if config.auth != AuthMode::Trust {
+            if config.user.trim().is_empty() {
+                return Err(invalid_input("user name must not be empty"));
+            }
+            match config.password.as_deref() {
+                Some(pw) if !pw.is_empty() => {}
+                _ => {
+                    return Err(invalid_input(
+                        "a non-empty password is required for password authentication modes (use --password-file or ESUYO_PASSWORD)",
+                    ));
+                }
+            }
+        }
+        let manager = Arc::new(ConnectionManager::new());
+        let replication_state = config.replication.clone().or_else(|| engine.replication());
+        let provider = EsuyoParamProvider {
+            listen_port: config.listen.port(),
+            replication: replication_state,
+        };
+        let source = EsuyoAuthSource {
+            user: config.user.clone(),
+            password: config.password.clone(),
+            mode: config.auth,
+        };
+        let startup = match config.auth {
+            AuthMode::Scram => {
+                let mut scram = ScramAuth::new(Arc::new(source) as Arc<dyn AuthSource>);
+                scram.set_iterations(SCRAM_ITERATIONS);
+                StartupKind::Scram(Arc::new(
+                    SASLAuthStartupHandler::new(Arc::new(provider.clone()))
+                        .with_scram(scram)
+                        .with_connection_manager(manager.clone()),
+                ))
+            }
+            AuthMode::Md5 => StartupKind::Md5(Arc::new(
+                Md5PasswordAuthStartupHandler::new(Arc::new(source), Arc::new(provider.clone()))
+                    .with_connection_manager(manager.clone()),
+            )),
+            AuthMode::Cleartext => StartupKind::Cleartext(Arc::new(
+                CleartextPasswordAuthStartupHandler::new(source, provider.clone())
+                    .with_connection_manager(manager.clone()),
+            )),
+            AuthMode::Trust => StartupKind::Trust(Arc::new(TrustStartupHandler {
+                provider: provider.clone(),
+                manager: manager.clone(),
+                generator: RandomPidSecretKeyGenerator::default(),
+            })),
+        };
+        Ok(Arc::new(ServerInner {
+            engine,
+            config,
+            manager,
+            startup,
+        }))
+    }
+
+    fn replication_state(&self) -> Option<Arc<crate::repl::ReplState>> {
+        self.config
+            .replication
+            .clone()
+            .or_else(|| self.engine.replication())
+    }
+
+    fn default_setting(&self, name: &str) -> Option<String> {
+        match name.to_ascii_lowercase().as_str() {
+            "server_version" => Some(SERVER_VERSION.to_string()),
+            "server_encoding" | "client_encoding" => Some("UTF8".to_string()),
+            "datestyle" => Some("ISO, MDY".to_string()),
+            "timezone" => Some("UTC".to_string()),
+            "integer_datetimes" => Some("on".to_string()),
+            "standard_conforming_strings" => Some("on".to_string()),
+            "search_path" => Some("\"$user\", public".to_string()),
+            "is_superuser" => Some("on".to_string()),
+            "default_transaction_read_only" => Some(
+                if self
+                    .replication_state()
+                    .map(|s| !s.is_write_allowed())
+                    .unwrap_or(false)
+                {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                },
+            ),
+            "in_hot_standby" => Some(
+                if self
+                    .replication_state()
+                    .map(|s| matches!(s.role(), crate::repl::Role::Replica))
+                    .unwrap_or(false)
+                {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                },
+            ),
+            "intervalstyle" => Some("postgres".to_string()),
+            "scram_iterations" => Some(SCRAM_ITERATIONS.to_string()),
+            "port" => Some(self.config.listen.port().to_string()),
+            "esuyo_applied_seq" => Some(
+                self.replication_state()
+                    .map(|s| s.applied_seq().to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            "esuyo_last_write_seq" => Some(
+                self.replication_state()
+                    .map(|s| s.last_write_seq().to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            "esuyo_role" => Some(
+                self.replication_state()
+                    .map(|s| s.role().as_str().to_string())
+                    .unwrap_or_else(|| "standalone".to_string()),
+            ),
+            "esuyo_term" => Some(
+                self.replication_state()
+                    .map(|s| s.term().to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            "esuyo_raft_state" => Some(
+                self.replication_state()
+                    .map(|s| {
+                        let info = s.raft_info();
+                        if info.raft_state.is_empty() {
+                            "none".to_string()
+                        } else {
+                            info.raft_state.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
+            "esuyo_commit_index" => Some(
+                self.replication_state()
+                    .map(|s| s.raft_info().commit_index.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            "esuyo_status" => Some(
+                self.replication_state()
+                    .map(|s| s.status_text())
+                    .unwrap_or_else(|| "role=standalone".to_string()),
+            ),
+            _ => None,
+        }
+    }
+
+    fn all_setting_names(&self) -> Vec<&'static str> {
+        vec![
+            "application_name",
+            "client_encoding",
+            "datestyle",
+            "default_transaction_read_only",
+            "in_hot_standby",
+            "integer_datetimes",
+            "intervalstyle",
+            "is_superuser",
+            "port",
+            "esuyo_applied_seq",
+            "esuyo_commit_index",
+            "esuyo_last_write_seq",
+            "esuyo_raft_state",
+            "esuyo_role",
+            "esuyo_status",
+            "esuyo_term",
+            "scram_iterations",
+            "search_path",
+            "server_encoding",
+            "server_version",
+            "standard_conforming_strings",
+            "timezone",
+        ]
+    }
+}
+
+fn invalid_input(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_string())
+}
+
+#[derive(Clone)]
+struct EsuyoParamProvider {
+    listen_port: u16,
+    replication: Option<Arc<crate::repl::ReplState>>,
+}
+
+impl Debug for EsuyoParamProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EsuyoParamProvider")
+            .field("listen_port", &self.listen_port)
+            .finish()
+    }
+}
+
+impl ServerParameterProvider for EsuyoParamProvider {
+    fn server_parameters<C>(&self, client: &C) -> Option<HashMap<String, String>>
+    where
+        C: ClientInfo,
+    {
+        let mut provider = DefaultServerParameterProvider::default();
+        provider.server_version = SERVER_VERSION.to_string();
+        provider.date_style = "ISO, MDY".to_string();
+        provider.time_zone = "UTC".to_string();
+        provider.scram_iterations = SCRAM_ITERATIONS;
+        let mut params = provider.server_parameters(client)?;
+        params.insert("port".to_string(), self.listen_port.to_string());
+        if let Some(state) = &self.replication {
+            params.insert("esuyo_role".to_string(), state.role().as_str().to_string());
+            params.insert("esuyo_term".to_string(), state.term().to_string());
+            params.insert(
+                "esuyo_applied_seq".to_string(),
+                state.applied_seq().to_string(),
+            );
+            params.insert(
+                "esuyo_last_write_seq".to_string(),
+                state.last_write_seq().to_string(),
+            );
+            let raft_info = state.raft_info();
+            params.insert(
+                "esuyo_raft_state".to_string(),
+                if raft_info.raft_state.is_empty() {
+                    "none".to_string()
+                } else {
+                    raft_info.raft_state.clone()
+                },
+            );
+            params.insert(
+                "esuyo_commit_index".to_string(),
+                raft_info.commit_index.to_string(),
+            );
+            params.insert(
+                "in_hot_standby".to_string(),
+                if matches!(state.role(), crate::repl::Role::Replica) {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                },
+            );
+            params.insert(
+                "default_transaction_read_only".to_string(),
+                if state.is_write_allowed() {
+                    "off".to_string()
+                } else {
+                    "on".to_string()
+                },
+            );
+        }
+        Some(params)
+    }
+}
+
+struct EsuyoAuthSource {
+    user: String,
+    password: Option<String>,
+    mode: AuthMode,
+}
+
+impl Debug for EsuyoAuthSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EsuyoAuthSource")
+            .field("user", &self.user)
+            .field("mode", &self.mode)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+static SALT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    // xoshiro-style mixer seeded from time, pid and a counter. Only used
+    // for auth salts / challenge nonces, where uniqueness matters more
+    // than cryptographic strength of the generator itself.
+    let counter = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ 0x2545_F491_4F6C_DD1D;
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+#[async_trait]
+impl AuthSource for EsuyoAuthSource {
+    async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
+        let presented_user = login.user().unwrap_or_default().to_string();
+        if presented_user != self.user {
+            return Err(PgWireError::InvalidPassword(presented_user));
+        }
+        let password = self.password.clone().unwrap_or_default();
+        Ok(match self.mode {
+            AuthMode::Scram => {
+                let salt = random_bytes(16);
+                Password::new(
+                    Some(salt.clone()),
+                    gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
+                )
+            }
+            AuthMode::Md5 => {
+                let salt = random_bytes(4);
+                Password::new(
+                    Some(salt.clone()),
+                    hash_md5_password(&self.user, &password, &salt).into_bytes(),
+                )
+            }
+            AuthMode::Cleartext => Password::new(None, password.into_bytes()),
+            AuthMode::Trust => Password::new(None, Vec::new()),
+        })
+    }
+}
+
+struct TrustStartupHandler {
+    provider: EsuyoParamProvider,
+    manager: Arc<ConnectionManager>,
+    generator: RandomPidSecretKeyGenerator,
+}
+
+#[async_trait]
+impl StartupHandler for TrustStartupHandler {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if let PgWireFrontendMessage::Startup(ref startup) = message {
+            protocol_negotiation(client, startup).await?;
+            save_startup_parameters_to_metadata(client, startup);
+            let (pid, secret_key) = self.generator.generate(client);
+            client.set_pid_and_secret_key(pid, secret_key);
+            let (pid, secret_key) = client.pid_and_secret_key();
+            let (handle, guard) = self.manager.register(pid, secret_key);
+            client
+                .session_extensions()
+                .insert::<Arc<ConnectionHandle>>(handle);
+            client.session_extensions().insert::<ConnectionGuard>(guard);
+            finish_authentication(client, &self.provider).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Dispatches startup handling to the concrete handler for the
+/// configured auth mode.
+struct EnumStartupHandler {
+    inner: Arc<ServerInner>,
+}
+
+#[async_trait]
+impl StartupHandler for EnumStartupHandler {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        match &self.inner.startup {
+            StartupKind::Scram(h) => h.on_startup(client, message).await,
+            StartupKind::Md5(h) => h.on_startup(client, message).await,
+            StartupKind::Cleartext(h) => h.on_startup(client, message).await,
+            StartupKind::Trust(h) => h.on_startup(client, message).await,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session state and session-level statements
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SessionState {
+    params: HashMap<String, String>,
+    wrote_in_tx: bool,
+    copy_in: Option<CopyInState>,
+    /// Deferred executemany INSERT parameter sets (Phase 7b
+    /// coalescing, extended protocol only; see `on_execute`).
+    deferred: Option<DeferredExecutes>,
+    /// BindCompletes suppressed for binds whose Execute will be
+    /// deferred (sent interleaved at flush time to preserve the
+    /// exact wire order BindComplete/CommandComplete pairs).
+    deferred_binds: usize,
+    /// BindCompletes already sent by a flush that ran between Bind
+    /// and Execute (e.g. an intervening Describe): credited to the
+    /// next deferred batch so its flush does not re-send them.
+    deferred_binds_credit: usize,
+    /// A deferred batch errored: remaining executes of this
+    /// pipeline are consumed silently until Sync (PostgreSQL
+    /// pipeline error semantics).
+    skip_until_sync: bool,
+    /// Sequence number assigned to the next deferred execute in
+    /// this sync cycle (reset at Sync / simple Query). Describe
+    /// markers and batch `first_seq`s are expressed in it.
+    deferred_execute_seq: usize,
+    /// Pending deferred Describe(portal) responses (Phase 7d,
+    /// Bug #16): execute sequence numbers whose NoData must be
+    /// emitted at flush between that execute's BindComplete and
+    /// CommandComplete. psycopg/libpq send Bind/Describe/Execute
+    /// per row; answering Describe immediately would force a
+    /// flush (batch of one) per row, so the NoData is queued and
+    /// interleaved at flush instead — same wire order, one
+    /// coalesced append for the whole pipeline. FIFO: markers
+    /// are pushed in nondecreasing execute-seq order, so taking
+    /// a seq's markers is a front pop, never a scan.
+    deferred_no_data: std::collections::VecDeque<usize>,
+    /// Last `(sql, param_count) -> eligible` memo for
+    /// `deferred_sql_eligible_cached` (pipelined clients re-check
+    /// the same named statement per row; the parse is not free).
+    elig_cache: Option<(String, usize, bool)>,
+}
+
+struct DeferredExecutes {
+    sql: String,
+    param_oids: Vec<Option<u32>>,
+    sets: Vec<Vec<Value>>,
+    /// Leading sets whose BindComplete was already sent (by a
+    /// flush-before-store of a previous batch); flush must not
+    /// re-send BindComplete for them.
+    binds_sent: usize,
+    /// `deferred_execute_seq` of `sets[0]` (see `SessionState`).
+    first_seq: usize,
+}
+
+/// Env-gated (`ESUYO_WIRE_LOG=1`) frontend-message trace for
+/// diagnosing client pipeline shapes (Phase 7d Bug #16). Off by
+/// default; stderr only.
+fn wire_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ESUYO_WIRE_LOG").is_some())
+}
+
+fn wire_log(msg: std::fmt::Arguments<'_>) {
+    if wire_log_enabled() {
+        eprintln!("[wire] {msg}");
+    }
+}
+
+fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard<'_, SessionState> {
+    match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn session_state<C>(client: &C, fallback_user: &str) -> Arc<std::sync::Mutex<SessionState>>
+where
+    C: ClientInfo,
+{
+    let _ = fallback_user;
+    client
+        .session_extensions()
+        .get_or_insert_with(|| std::sync::Mutex::new(SessionState::default()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionCmd {
+    Set(Vec<(String, String)>),
+    Reset(Option<String>),
+    Show(String),
+    ShowAll,
+    Begin,
+    Commit,
+    Rollback,
+    DiscardAll,
+    Deallocate(Option<String>),
+    CopyIn(CopySpec),
+    CopyOut(CopySpec),
+    CopyBad(&'static str, String),
+    Unsupported(String),
+    Other,
+}
+
+fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(pos) => &rest[(pos + 1).min(rest.len())..],
+                None => "",
+            };
+        } else if trimmed.starts_with("/*") {
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = trimmed.len();
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            sql = &trimmed[end.min(trimmed.len())..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn first_word(s: &str) -> (String, &str) {
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (s[..end].to_ascii_uppercase(), &s[end..])
+}
+
+fn next_token(s: &str) -> (String, &str) {
+    let trimmed = s.trim_start();
+    let mut end = 0usize;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (trimmed[..end].to_string(), &trimmed[end..])
+}
+
+fn unquote_value(raw: &str) -> String {
+    let value = raw.trim().trim_end_matches(';').trim();
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_string()
+    }
+}
+
+fn parse_set(rest: &str) -> Vec<(String, String)> {
+    let mut s = rest;
+    for _ in 0..2 {
+        let (word, after) = first_word(s.trim_start());
+        if word == "LOCAL" || word == "SESSION" {
+            s = after;
+        } else {
+            break;
+        }
+    }
+    let (name, after_name) = next_token(s);
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let mut value_part = after_name.trim_start();
+    if let Some(stripped) = value_part.strip_prefix('=') {
+        value_part = stripped;
+    } else {
+        let (word, after) = first_word(value_part);
+        if word == "TO" {
+            value_part = after;
+        }
+    }
+    vec![(name.to_ascii_lowercase(), unquote_value(value_part))]
+}
+
+fn classify(sql: &str) -> SessionCmd {
+    let s = strip_leading_comments(sql);
+    let (word, rest) = first_word(s);
+    match word.as_str() {
+        "SET" => SessionCmd::Set(parse_set(rest)),
+        "RESET" => {
+            let mut r = rest.trim_start();
+            for _ in 0..2 {
+                let (w, after) = first_word(r);
+                if w == "LOCAL" || w == "SESSION" {
+                    r = after.trim_start();
+                } else {
+                    break;
+                }
+            }
+            let (name, _) = next_token(r);
+            if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
+                SessionCmd::Reset(None)
+            } else {
+                SessionCmd::Reset(Some(name.to_ascii_lowercase()))
+            }
+        }
+        "SHOW" => {
+            let (name, _) = next_token(rest);
+            if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
+                SessionCmd::ShowAll
+            } else {
+                SessionCmd::Show(name.to_ascii_lowercase())
+            }
+        }
+        "BEGIN" => SessionCmd::Begin,
+        "START" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "TRANSACTION" {
+                SessionCmd::Begin
+            } else {
+                SessionCmd::Other
+            }
+        }
+        "COMMIT" | "END" => SessionCmd::Commit,
+        "ROLLBACK" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "TO" {
+                SessionCmd::Other
+            } else {
+                SessionCmd::Rollback
+            }
+        }
+        "DISCARD" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "ALL" {
+                SessionCmd::DiscardAll
+            } else {
+                SessionCmd::Unsupported("DISCARD".to_string())
+            }
+        }
+        "DEALLOCATE" => {
+            let mut r = rest.trim_start();
+            let (w2, after) = first_word(r);
+            if w2 == "PREPARE" {
+                r = after;
+            }
+            let (name, _) = next_token(r);
+            if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
+                SessionCmd::Deallocate(None)
+            } else {
+                SessionCmd::Deallocate(Some(name.trim_matches('"').to_string()))
+            }
+        }
+        "LISTEN" | "UNLISTEN" | "NOTIFY" => SessionCmd::Unsupported(word),
+        "COPY" => match copy::parse_copy_spec(s) {
+            Ok(spec) => match spec.direction {
+                CopyDirection::In => SessionCmd::CopyIn(spec),
+                CopyDirection::Out => SessionCmd::CopyOut(spec),
+            },
+            Err(e) => SessionCmd::CopyBad(e.code, e.message),
+        },
+        _ => SessionCmd::Other,
+    }
+}
+
+/// Split a simple-query string on top-level semicolons, respecting
+/// single/double quotes, line and (nested) block comments, and
+/// dollar-quoted strings.
+fn split_top_level(sql: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    let bytes = sql.as_bytes();
+    let mut state = State::Normal;
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            State::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = State::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = State::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = State::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    if let Some(tag_len) = dollar_tag_len(bytes, i) {
+                        state = State::Dollar(bytes[i..i + tag_len].to_vec());
+                        i += tag_len;
+                    } else {
+                        i += 1;
+                    }
+                } else if b == b';' {
+                    let piece = sql[start..i].trim();
+                    if !piece.is_empty() {
+                        pieces.push(piece.to_string());
+                    }
+                    i += 1;
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Single => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::Double => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(depth + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    let next = depth.saturating_sub(1);
+                    state = if next == 0 {
+                        State::Normal
+                    } else {
+                        State::BlockComment(next)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = State::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let piece = sql[start..].trim();
+    if !piece.is_empty() {
+        pieces.push(piece.to_string());
+    }
+    pieces
+}
+
+fn dollar_tag_len(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'$') {
+        return Some(2);
+    }
+    if !matches!(bytes.get(i), Some(b) if b.is_ascii_alphabetic() || *b == b'_') {
+        return None;
+    }
+    while let Some(b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || *b == b'_' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if bytes.get(i) == Some(&b'$') {
+        Some(i + 1 - start)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+fn err_info(code: &str, message: String) -> ErrorInfo {
+    ErrorInfo::new(SEVERITY_ERROR.to_string(), code.to_string(), message)
+}
+
+fn map_engine_error(e: &EngineError) -> ErrorInfo {
+    let code = match e {
+        EngineError::Parse(_) => "42601",
+        EngineError::TableNotFound(_) => "42P01",
+        EngineError::UnknownColumn(_) => "42703",
+        EngineError::TableExists(_) => "42P07",
+        EngineError::DivisionByZero => "22012",
+        EngineError::Overflow(_) => "22003",
+        EngineError::Unsupported(_) => "0A000",
+        EngineError::TypeError(msg) => {
+            if msg.contains("overflow") {
+                "22003"
+            } else if msg.contains("division by zero") {
+                "22012"
+            } else {
+                "42804"
+            }
+        }
+        EngineError::InvalidDate(_) => "22007",
+        EngineError::InvalidName(_) | EngineError::InvalidColumnType(_) => "22023",
+        EngineError::ReadOnlyReplica(_) => "25006",
+        EngineError::NotLeader(_) => "25006",
+        EngineError::OutcomeUnknown(_) => "40001",
+        EngineError::LogGap(_) => "55000",
+        _ => "XX000",
+    };
+    err_info(code, e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Type codecs
+// ---------------------------------------------------------------------------
+
+fn pg_type_of(ty: SqlType) -> Type {
+    match ty {
+        SqlType::Bool => Type::BOOL,
+        SqlType::Long => Type::INT8,
+        SqlType::Float => Type::FLOAT8,
+        SqlType::Symbol => Type::VARCHAR,
+        SqlType::Text => Type::TEXT,
+        SqlType::Timestamp => Type::TIMESTAMP,
+        SqlType::Null => Type::UNKNOWN,
+    }
+}
+
+fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
+    match format {
+        Some(f) => {
+            if f.is_binary(idx) {
+                FieldFormat::Binary
+            } else {
+                FieldFormat::Text
+            }
+        }
+        None => FieldFormat::Text,
+    }
+}
+
+fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldInfo> {
+    rs.columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let ty = match col {
+                crate::ResultColumn::Bool(_) => Type::BOOL,
+                crate::ResultColumn::Long(_) => Type::INT8,
+                crate::ResultColumn::Float(_) => Type::FLOAT8,
+                crate::ResultColumn::Text(_) => Type::VARCHAR,
+                crate::ResultColumn::Timestamp(_) => Type::TIMESTAMP,
+            };
+            let name = rs
+                .column_names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("column{i}"));
+            FieldInfo::new(name, None, None, ty, field_format(format, i))
+        })
+        .collect()
+}
+
+fn encode_row_bytes(values: &[Value], fields: &[FieldInfo]) -> DataRowOwned {
+    // NOTE: pgwire's DataRow encoder writes the field count itself;
+    // `data` here holds only the per-column (length, bytes) pairs.
+    let mut buf = BytesMut::new();
+    for (idx, field) in fields.iter().enumerate() {
+        let value = values.get(idx).cloned().unwrap_or(Value::Null);
+        encode_field(&mut buf, &value, field);
+    }
+    DataRowOwned { data: buf }
+}
+
+struct DataRowOwned {
+    data: BytesMut,
+}
+
+fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
+    let pos = buf.len();
+    buf.put_i32(-1);
+    let mut is_null = false;
+    if field.format() == FieldFormat::Binary {
+        match value {
+            Value::Null => is_null = true,
+            Value::Bool(b) => buf.put_u8(if *b { 1 } else { 0 }),
+            Value::Long(v) => buf.put_i64(*v),
+            Value::Float(v) => buf.put_f64(*v),
+            Value::Text(s) => buf.put_slice(s.as_bytes()),
+            Value::Timestamp(ns) => {
+                let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                buf.put_i64(us);
+            }
+        }
+    } else {
+        match value.to_text() {
+            Some(text) => buf.put_slice(text.as_bytes()),
+            None => is_null = true,
+        }
+    }
+    if !is_null {
+        let len = i32::try_from(buf.len() - pos - 4).unwrap_or(i32::MAX);
+        if let Some(slot) = buf.get_mut(pos..pos + 4) {
+            slot.copy_from_slice(&len.to_be_bytes());
+        }
+    }
+}
+
+fn row_stream(
+    rs: ResultSet,
+    fields: Vec<FieldInfo>,
+) -> impl futures::Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send + 'static {
+    futures::stream::unfold(
+        RowStreamState {
+            rs: Some(rs),
+            idx: 0,
+            fields: Arc::new(fields),
+        },
+        |mut state| async move {
+            let rs = state.rs.as_ref()?;
+            if state.idx >= rs.row_count() {
+                return None;
+            }
+            let fields = state.fields.clone();
+            let row_idx = state.idx;
+            state.idx += 1;
+            let owned = encode_row_stream_item(rs, row_idx, &fields);
+            Some((
+                Ok(pgwire::messages::data::DataRow::new(
+                    owned.data,
+                    i16::try_from(fields.len()).unwrap_or(i16::MAX),
+                )),
+                state,
+            ))
+        },
+    )
+}
+
+fn encode_row_stream_item(rs: &ResultSet, row_idx: usize, fields: &[FieldInfo]) -> DataRowOwned {
+    let mut values = Vec::with_capacity(rs.columns.len());
+    for col in &rs.columns {
+        values.push(column_value(col, row_idx));
+    }
+    encode_row_bytes(&values, fields)
+}
+
+struct RowStreamState {
+    rs: Option<ResultSet>,
+    idx: usize,
+    fields: Arc<Vec<FieldInfo>>,
+}
+
+fn query_response(rs: ResultSet, format: Option<&Format>) -> Response {
+    let fields = fields_from_result_set(&rs, format);
+    let schema = Arc::new(fields.clone());
+    let mut resp = QueryResponse::new(schema, row_stream(rs, fields));
+    resp.set_command_tag("SELECT");
+    Response::Query(resp)
+}
+
+fn text_query_response(
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    format: Option<&Format>,
+) -> Response {
+    let fields: Vec<FieldInfo> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            FieldInfo::new(
+                name.clone(),
+                None,
+                None,
+                Type::TEXT,
+                field_format(format, i),
+            )
+        })
+        .collect();
+    let schema = Arc::new(fields.clone());
+    let fields_arc = Arc::new(fields);
+    let stream = futures::stream::iter(
+        rows.into_iter()
+            .map(move |row| {
+                let values: Vec<Value> = row.into_iter().map(Value::Text).collect();
+                let owned = encode_row_bytes(&values, &fields_arc);
+                Ok(pgwire::messages::data::DataRow::new(
+                    owned.data,
+                    i16::try_from(fields_arc.len()).unwrap_or(i16::MAX),
+                ))
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut resp = QueryResponse::new(schema, stream);
+    resp.set_command_tag("SELECT");
+    Response::Query(resp)
+}
+
+fn command_tag(tag: &str, rows_affected: u64) -> Tag {
+    if tag == "INSERT" {
+        Tag::new("INSERT")
+            .with_oid(0)
+            .with_rows(rows_affected as usize)
+    } else if rows_affected > 0 {
+        Tag::new(tag).with_rows(rows_affected as usize)
+    } else {
+        Tag::new(tag)
+    }
+}
+
+// Parameter decoding ---------------------------------------------------------
+
+fn param_error(message: String) -> ErrorInfo {
+    err_info("22023", message)
+}
+
+fn infer_text_value(text: &str) -> Value {
+    if let Ok(v) = text.parse::<i64>() {
+        return Value::Long(v);
+    }
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        if let Ok(v) = text.parse::<f64>() {
+            return Value::Float(v);
+        }
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "t" | "true" => return Value::Bool(true),
+        "f" | "false" => return Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(ns) = crate::sql::value::parse_timestamp_ns(text) {
+        return Value::Timestamp(ns);
+    }
+    Value::Text(text.to_string())
+}
+
+#[allow(clippy::result_large_err)]
+fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
+    match oid {
+        16 => {
+            if bytes.len() != 1 {
+                return Err(param_error(format!(
+                    "invalid binary boolean length {}",
+                    bytes.len()
+                )));
+            }
+            Ok(Value::Bool(bytes.first().copied().unwrap_or(0) != 0))
+        }
+        21 => {
+            if bytes.len() != 2 {
+                return Err(param_error("invalid binary int2 length".to_string()));
+            }
+            let mut arr = [0u8; 2];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Long(i16::from_be_bytes(arr) as i64))
+        }
+        23 => {
+            if bytes.len() != 4 {
+                return Err(param_error("invalid binary int4 length".to_string()));
+            }
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Long(i32::from_be_bytes(arr) as i64))
+        }
+        20 => {
+            if bytes.len() != 8 {
+                return Err(param_error("invalid binary int8 length".to_string()));
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Long(i64::from_be_bytes(arr)))
+        }
+        700 => {
+            if bytes.len() != 4 {
+                return Err(param_error("invalid binary float4 length".to_string()));
+            }
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Float(f32::from_be_bytes(arr) as f64))
+        }
+        701 => {
+            if bytes.len() != 8 {
+                return Err(param_error("invalid binary float8 length".to_string()));
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Float(f64::from_be_bytes(arr)))
+        }
+        1114 | 1184 => {
+            if bytes.len() != 8 {
+                return Err(param_error("invalid binary timestamp length".to_string()));
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(bytes);
+            let us = i64::from_be_bytes(arr);
+            let total_us = us
+                .checked_add(PG_EPOCH_US)
+                .ok_or_else(|| param_error("timestamp out of range".to_string()))?;
+            let ns = total_us
+                .checked_mul(1_000)
+                .ok_or_else(|| param_error("timestamp out of range".to_string()))?;
+            Ok(Value::Timestamp(ns))
+        }
+        1082 => {
+            if bytes.len() != 4 {
+                return Err(param_error("invalid binary date length".to_string()));
+            }
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(bytes);
+            let days = i32::from_be_bytes(arr) as i64;
+            let secs = days
+                .checked_mul(86_400)
+                .and_then(|d| (PG_EPOCH_US / 1_000_000).checked_add(d))
+                .ok_or_else(|| param_error("date out of range".to_string()))?;
+            let ns = secs
+                .checked_mul(1_000_000_000)
+                .ok_or_else(|| param_error("date out of range".to_string()))?;
+            Ok(Value::Timestamp(ns))
+        }
+        _ => {
+            let text = String::from_utf8(bytes.to_vec())
+                .map_err(|_| param_error("invalid UTF-8 in text parameter".to_string()))?;
+            Ok(if oid == 0 || oid == 705 {
+                infer_text_value(&text)
+            } else {
+                Value::Text(text)
+            })
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
+    let bad = |what: &str| param_error(format!("invalid input syntax for {what}: {text:?}"));
+    Ok(match oid {
+        Some(16) => match text.to_ascii_lowercase().as_str() {
+            "t" | "true" | "yes" | "on" | "1" => Value::Bool(true),
+            "f" | "false" | "no" | "off" | "0" => Value::Bool(false),
+            _ => return Err(bad("boolean")),
+        },
+        Some(21) | Some(23) | Some(20) | Some(26) => {
+            Value::Long(text.trim().parse::<i64>().map_err(|_| bad("integer"))?)
+        }
+        Some(700) | Some(701) => Value::Float(
+            text.trim()
+                .parse::<f64>()
+                .map_err(|_| bad("double precision"))?,
+        ),
+        Some(1114) | Some(1184) | Some(1082) => Value::Timestamp(
+            crate::sql::value::parse_timestamp_ns(text).map_err(|_| bad("timestamp"))?,
+        ),
+        Some(_) => Value::Text(text.to_string()),
+        None => infer_text_value(text),
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn decode_params(
+    portal: &Portal<PgStatement>,
+) -> Result<(Vec<Value>, Vec<Option<u32>>), ErrorInfo> {
+    let mut values = Vec::with_capacity(portal.parameters.len());
+    let mut hints = Vec::with_capacity(portal.parameters.len());
+    for (i, raw) in portal.parameters.iter().enumerate() {
+        let hint_type = portal.statement.parameter_types.get(i).cloned().flatten();
+        let oid = hint_type.map(|t| t.oid());
+        hints.push(oid.filter(|o| *o != 0));
+        let value = match raw {
+            None => Value::Null,
+            Some(bytes) => {
+                if portal.parameter_format.is_binary(i) {
+                    decode_binary(oid.unwrap_or(0), bytes.as_ref())?
+                } else {
+                    let text = std::str::from_utf8(bytes.as_ref())
+                        .map_err(|_| param_error("invalid UTF-8 in text parameter".to_string()))?;
+                    decode_text(oid, text)?
+                }
+            }
+        };
+        values.push(value);
+    }
+    Ok((values, hints))
+}
+
+// ---------------------------------------------------------------------------
+// Statement type + query parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct PgStatement {
+    sql: String,
+    param_oids: Vec<Option<u32>>,
+}
+
+struct PgQueryParser {
+    inner: Arc<ServerInner>,
+}
+
+fn placeholder_scan_count(sql: &str) -> usize {
+    let mut max_n = 0usize;
+    let mut q_count = 0usize;
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'?' => {
+                q_count += 1;
+                i += 1;
+            }
+            b'$' => {
+                let mut j = i + 1;
+                let mut n: usize = 0;
+                let mut any = false;
+                while let Some(b) = bytes.get(j) {
+                    if b.is_ascii_digit() {
+                        any = true;
+                        n = n.saturating_mul(10).saturating_add((*b - b'0') as usize);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if any {
+                    max_n = max_n.max(n);
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if q_count > 0 {
+        q_count
+    } else {
+        max_n
+    }
+}
+
+#[async_trait]
+impl QueryParser for PgQueryParser {
+    type Statement = PgStatement;
+
+    async fn parse_sql<C>(
+        &self,
+        _client: &C,
+        sql: &str,
+        types: &[Option<Type>],
+    ) -> PgWireResult<Option<Self::Statement>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        if sql.len() > self.inner.config.max_message_bytes {
+            return Err(PgWireError::UserError(Box::new(err_info(
+                "54000",
+                "prepared statement exceeds the maximum message size".to_string(),
+            ))));
+        }
+        let param_oids: Vec<Option<u32>> = types
+            .iter()
+            .map(|t| t.as_ref().map(|ty| ty.oid()).filter(|o| *o != 0))
+            .collect();
+        // Session-level statements are accepted without engine prepare;
+        // everything else must at least parse.
+        if classify(sql) == SessionCmd::Other {
+            if let Err(e) = self.inner.engine.parse_one(sql) {
+                return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
+            }
+        }
+        Ok(Some(PgStatement {
+            sql: sql.to_string(),
+            param_oids,
+        }))
+    }
+
+    fn get_parameter_types(&self, stmt: &Self::Statement) -> PgWireResult<Vec<Type>> {
+        let count = match self.inner.engine.prepare_typed(&stmt.sql, &stmt.param_oids) {
+            Ok(prepared) => prepared.param_count,
+            Err(_) => placeholder_scan_count(&stmt.sql).max(stmt.param_oids.len()),
+        };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let oid = stmt.param_oids.get(i).copied().flatten();
+            out.push(match oid {
+                Some(o) => Type::from_oid(o).unwrap_or(Type::UNKNOWN),
+                None => Type::UNKNOWN,
+            });
+        }
+        Ok(out)
+    }
+
+    fn get_result_schema(
+        &self,
+        stmt: &Self::Statement,
+        column_format: Option<&Format>,
+    ) -> PgWireResult<Vec<FieldInfo>> {
+        let fmt0 = field_format(column_format, 0);
+        match classify(&stmt.sql) {
+            SessionCmd::Show(name) => Ok(vec![FieldInfo::new(name, None, None, Type::TEXT, fmt0)]),
+            SessionCmd::ShowAll => Ok(vec![
+                FieldInfo::new("name".to_string(), None, None, Type::TEXT, fmt0),
+                FieldInfo::new(
+                    "setting".to_string(),
+                    None,
+                    None,
+                    Type::TEXT,
+                    field_format(column_format, 1),
+                ),
+                FieldInfo::new(
+                    "description".to_string(),
+                    None,
+                    None,
+                    Type::TEXT,
+                    field_format(column_format, 2),
+                ),
+            ]),
+            SessionCmd::Set(_)
+            | SessionCmd::Reset(_)
+            | SessionCmd::Begin
+            | SessionCmd::Commit
+            | SessionCmd::Rollback
+            | SessionCmd::DiscardAll
+            | SessionCmd::CopyIn(_)
+            | SessionCmd::CopyOut(_)
+            | SessionCmd::Deallocate(_) => Ok(Vec::new()),
+            // Describe succeeds (NoData); the error surfaces at
+            // Execute via handle_sql's CopyBad arm. Returning Err
+            // here makes pgwire drop the connection.
+            SessionCmd::CopyBad(..) => Ok(Vec::new()),
+            SessionCmd::Unsupported(word) => Err(PgWireError::UserError(Box::new(err_info(
+                "0A000",
+                format!("{word} is not supported by esuyo-tsdb"),
+            )))),
+            SessionCmd::Other => {
+                let prepared = self
+                    .inner
+                    .engine
+                    .prepare_typed(&stmt.sql, &stmt.param_oids)
+                    .map_err(|e| PgWireError::UserError(Box::new(map_engine_error(&e))))?;
+                Ok(prepared
+                    .result_columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| {
+                        FieldInfo::new(
+                            col.name.clone(),
+                            None,
+                            None,
+                            pg_type_of(col.ty),
+                            field_format(column_format, i),
+                        )
+                    })
+                    .collect())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend handlers
+// ---------------------------------------------------------------------------
+
+struct Backend {
+    inner: Arc<ServerInner>,
+}
+
+async fn send_notice<C>(client: &mut C, code: &str, message: &str)
+where
+    C: Sink<PgWireBackendMessage> + Unpin,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let notice = NoticeResponse::new(vec![
+        (b'S', SEVERITY_WARNING.to_string()),
+        (b'V', SEVERITY_WARNING.to_string()),
+        (b'C', code.to_string()),
+        (b'M', message.to_string()),
+    ]);
+    let _ = client
+        .feed(PgWireBackendMessage::NoticeResponse(notice))
+        .await;
+}
+
+#[allow(clippy::result_large_err)]
+async fn run_engine_blocking<F>(
+    engine: Arc<Engine>,
+    timeout_ms: u64,
+    f: F,
+) -> Result<QueryResult, ErrorInfo>
+where
+    F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
+{
+    let handle = tokio::task::spawn_blocking(move || f(engine));
+    let joined = if timeout_ms > 0 {
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), handle).await {
+            Ok(r) => r,
+            Err(_) => {
+                return Err(err_info(
+                    "57014",
+                    "canceling statement due to statement timeout".to_string(),
+                ));
+            }
+        }
+    } else {
+        handle.await
+    };
+    match joined {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => Err(map_engine_error(&e)),
+        Err(_) => Err(err_info("XX000", "internal engine error".to_string())),
+    }
+}
+
+/// Execute one statement (simple or extended) and produce a single
+/// `Response`. Session statements are answered here.
+async fn handle_sql<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    sql: &str,
+    params: Option<(Vec<Value>, Vec<Option<u32>>)>,
+    result_format: Option<&Format>,
+) -> Response
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    if inner.config.log_queries {
+        let preview: String = sql.chars().take(500).collect();
+        eprintln!(
+            "[esuyo-pg] user={} db={} sql={preview}",
+            client
+                .metadata()
+                .get(pgwire::api::METADATA_USER)
+                .map_or("(unknown)", String::as_str),
+            client
+                .metadata()
+                .get(pgwire::api::METADATA_DATABASE)
+                .map_or("(unknown)", String::as_str)
+        );
+    }
+    if sql.len() > inner.config.max_message_bytes {
+        return Response::Error(Box::new(err_info(
+            "54000",
+            "statement exceeds the maximum message size".to_string(),
+        )));
+    }
+    let cmd = classify(sql);
+    let tx_status = client.transaction_status();
+    let session = session_state(client, &inner.config.user);
+
+    if tx_status == TransactionStatus::Error
+        && !matches!(cmd, SessionCmd::Commit | SessionCmd::Rollback)
+    {
+        return Response::Error(Box::new(err_info(
+            "25P02",
+            "current transaction is aborted, commands ignored until end of transaction block"
+                .to_string(),
+        )));
+    }
+
+    match cmd {
+        SessionCmd::Unsupported(word) => {
+            return Response::Error(Box::new(err_info(
+                "0A000",
+                format!("{word} is not supported by esuyo-tsdb"),
+            )));
+        }
+        SessionCmd::Set(pairs) => {
+            let mut guard = lock_session(&session);
+            for (name, value) in pairs {
+                if value.eq_ignore_ascii_case("DEFAULT") {
+                    guard.params.remove(&name);
+                } else {
+                    guard.params.insert(name, value);
+                }
+            }
+            return Response::Execution(Tag::new("SET"));
+        }
+        SessionCmd::Reset(name) => {
+            let mut guard = lock_session(&session);
+            match name {
+                None => guard.params.clear(),
+                Some(n) => {
+                    guard.params.remove(&n);
+                }
+            }
+            return Response::Execution(Tag::new("RESET"));
+        }
+        SessionCmd::Show(name) => {
+            let session_value = {
+                let guard = lock_session(&session);
+                guard.params.get(&name).cloned()
+            };
+            let value = session_value
+                .or_else(|| {
+                    if name == "application_name" {
+                        client
+                            .metadata()
+                            .get(pgwire::api::METADATA_APPLICATION_NAME)
+                            .cloned()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| inner.default_setting(&name));
+            return match value {
+                Some(v) => text_query_response(vec![name], vec![vec![v]], result_format),
+                None => Response::Error(Box::new(err_info(
+                    "42704",
+                    format!("unrecognized configuration parameter \"{name}\""),
+                ))),
+            };
+        }
+        SessionCmd::ShowAll => {
+            let overrides = {
+                let guard = lock_session(&session);
+                guard.params.clone()
+            };
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for name in inner.all_setting_names() {
+                let value = overrides
+                    .get(name)
+                    .cloned()
+                    .or_else(|| inner.default_setting(name))
+                    .unwrap_or_default();
+                rows.push(vec![name.to_string(), value, String::new()]);
+            }
+            return text_query_response(
+                vec![
+                    "name".to_string(),
+                    "setting".to_string(),
+                    "description".to_string(),
+                ],
+                rows,
+                result_format,
+            );
+        }
+        SessionCmd::Begin => {
+            if tx_status == TransactionStatus::Transaction {
+                send_notice(
+                    client,
+                    "25001",
+                    "there is already a transaction in progress",
+                )
+                .await;
+            }
+            return Response::TransactionStart(Tag::new("BEGIN"));
+        }
+        SessionCmd::Commit => {
+            lock_session(&session).wrote_in_tx = false;
+            return Response::TransactionEnd(Tag::new("COMMIT"));
+        }
+        SessionCmd::Rollback => {
+            let wrote = {
+                let mut guard = lock_session(&session);
+                let w = guard.wrote_in_tx;
+                guard.wrote_in_tx = false;
+                w
+            };
+            if wrote {
+                send_notice(
+                    client,
+                    "25P02",
+                    "ROLLBACK has no effect in esuyo-tsdb: writes were already applied (transactions are not enforced)",
+                )
+                .await;
+            }
+            return Response::TransactionEnd(Tag::new("ROLLBACK"));
+        }
+        SessionCmd::DiscardAll => {
+            {
+                let mut guard = lock_session(&session);
+                guard.params.clear();
+                guard.wrote_in_tx = false;
+            }
+            if let Some(mem) = client
+                .portal_store()
+                .as_any()
+                .downcast_ref::<MemPortalStore<PgStatement>>()
+            {
+                mem.clear_portals();
+            }
+            return Response::Execution(Tag::new("DISCARD ALL"));
+        }
+        SessionCmd::Deallocate(name) => {
+            if let Some(mem) = client
+                .portal_store()
+                .as_any()
+                .downcast_ref::<MemPortalStore<PgStatement>>()
+            {
+                match name {
+                    None => {
+                        mem.rm_statement(pgwire::api::DEFAULT_NAME);
+                        mem.clear_portals();
+                    }
+                    Some(n) => {
+                        mem.rm_statement(&n);
+                    }
+                }
+            }
+            return Response::Execution(Tag::new("DEALLOCATE"));
+        }
+        SessionCmd::CopyBad(code, msg) => {
+            return Response::Error(Box::new(err_info(code, msg)));
+        }
+        SessionCmd::CopyIn(spec) => {
+            return start_copy_in(inner, &session, spec);
+        }
+        SessionCmd::CopyOut(spec) => {
+            return copy_out_response(inner, spec).await;
+        }
+        SessionCmd::Other => {}
+    }
+
+    // Engine execution.
+    let timeout_ms = inner.config.statement_timeout_ms;
+    let engine = inner.engine.clone();
+    let sql_owned = sql.to_string();
+    let result = match params {
+        Some((values, hints)) => {
+            run_engine_blocking(engine, timeout_ms, move |e| {
+                e.execute_params_typed(&sql_owned, &values, &hints)
+            })
+            .await
+        }
+        None => run_engine_blocking(engine, timeout_ms, move |e| e.execute(&sql_owned)).await,
+    };
+    match result {
+        Ok(QueryResult::Rows(rs)) => query_response(rs, result_format),
+        Ok(QueryResult::Command { tag, rows_affected }) => {
+            if tx_status == TransactionStatus::Transaction
+                && matches!(tag.as_str(), "INSERT" | "CREATE TABLE" | "DROP TABLE")
+            {
+                lock_session(&session).wrote_in_tx = true;
+            }
+            if matches!(tag.as_str(), "INSERT" | "CREATE TABLE" | "DROP TABLE") {
+                if let Some(state) = inner.replication_state() {
+                    let _ = client
+                        .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                            "esuyo_last_write_seq".to_string(),
+                            state.last_write_seq().to_string(),
+                        )))
+                        .await;
+                }
+            }
+            Response::Execution(command_tag(&tag, rows_affected))
+        }
+        Err(info) => Response::Error(Box::new(info)),
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Validate a COPY FROM spec and arm per-session copy-in state.
+/// On success the framework sends CopyInResponse and routes
+/// CopyData messages to `EsuyoCopyHandler`.
+fn start_copy_in(
+    inner: &Arc<ServerInner>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    spec: CopySpec,
+) -> Response {
+    let handle = match inner.engine.lookup_table(&spec.table) {
+        Ok(h) => h,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
+    let schema = handle.schema().to_vec();
+    let target_indexes =
+        match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        };
+    let target_defs: Vec<crate::types::ColumnDef> =
+        target_indexes.iter().map(|&i| schema[i].clone()).collect();
+    let designated = handle.designated_ts_index();
+    let builder = crate::sql::exec::PartitionedColumns::new(schema, &target_indexes, designated);
+    let ncols = target_defs.len();
+    let format_code = spec.format.wire_code();
+    let state = CopyInState::new(
+        spec,
+        handle,
+        target_defs,
+        builder,
+        inner.config.copy_chunk_rows,
+    );
+    lock_session(session).copy_in = Some(state);
+    Response::CopyIn(CopyResponse::new(
+        format_code,
+        ncols,
+        futures::stream::empty::<PgWireResult<pgwire::messages::copy::CopyData>>(),
+    ))
+}
+
+/// Execute a COPY TO STDOUT as a SELECT over the target columns and
+/// encode the result rows in the requested wire format.
+async fn copy_out_response(inner: &Arc<ServerInner>, spec: CopySpec) -> Response {
+    let handle = match inner.engine.lookup_table(&spec.table) {
+        Ok(h) => h,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
+    let schema = handle.schema().to_vec();
+    let target_indexes =
+        match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        };
+    let defs: Vec<crate::types::ColumnDef> =
+        target_indexes.iter().map(|&i| schema[i].clone()).collect();
+    let cols_sql = defs
+        .iter()
+        .map(|d| quote_ident(&d.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table));
+    let engine = inner.engine.clone();
+    let timeout_ms = inner.config.statement_timeout_ms;
+    let result = run_engine_blocking(engine, timeout_ms, move |e| e.execute(&sql)).await;
+    match result {
+        Ok(QueryResult::Rows(rs)) => {
+            let rows = rs.rows();
+            let chunks = copy::encode_copy_out(&spec, &defs, &rows);
+            let stream = futures::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|c| Ok(pgwire::messages::copy::CopyData::new(Bytes::from(c)))),
+            );
+            Response::CopyOut(CopyResponse::new(
+                spec.format.wire_code(),
+                defs.len(),
+                stream,
+            ))
+        }
+        Ok(QueryResult::Command { .. }) => Response::Error(Box::new(err_info(
+            "XX000",
+            "COPY TO STDOUT produced no rows".to_string(),
+        ))),
+        Err(info) => Response::Error(Box::new(info)),
+    }
+}
+
+struct EsuyoCopyHandler {
+    inner: Arc<ServerInner>,
+}
+
+#[async_trait]
+impl CopyHandler for EsuyoCopyHandler {
+    async fn on_copy_data<C>(
+        &self,
+        client: &mut C,
+        data: pgwire::messages::copy::CopyData,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let session = session_state(client, &self.inner.config.user);
+        let state = lock_session(&session).copy_in.take();
+        let Some(mut state) = state else {
+            return Err(PgWireError::UserError(Box::new(err_info(
+                "08P01",
+                "no COPY in progress".to_string(),
+            ))));
+        };
+        if state.error.is_some() {
+            // Swallow remaining data; the error surfaces at CopyDone.
+            lock_session(&session).copy_in = Some(state);
+            return Ok(());
+        }
+        let engine = self.inner.engine.clone();
+        let bytes = data.data;
+        let joined = tokio::task::spawn_blocking(move || {
+            state.feed(&engine, &bytes);
+            state
+        })
+        .await;
+        match joined {
+            Ok(state) => {
+                lock_session(&session).copy_in = Some(state);
+                Ok(())
+            }
+            Err(_) => Err(PgWireError::UserError(Box::new(err_info(
+                "XX000",
+                "internal error during COPY".to_string(),
+            )))),
+        }
+    }
+
+    async fn on_copy_done<C>(
+        &self,
+        client: &mut C,
+        _done: pgwire::messages::copy::CopyDone,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let session = session_state(client, &self.inner.config.user);
+        let state = lock_session(&session).copy_in.take();
+        let Some(mut state) = state else {
+            return Err(PgWireError::UserError(Box::new(err_info(
+                "08P01",
+                "no COPY in progress".to_string(),
+            ))));
+        };
+        let engine = self.inner.engine.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let committed = state.finish(&engine);
+            (state, committed)
+        })
+        .await;
+        let (state, committed) = match joined {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(PgWireError::UserError(Box::new(err_info(
+                    "XX000",
+                    "internal error during COPY".to_string(),
+                ))))
+            }
+        };
+        let error = state.error;
+        if committed > 0 {
+            if client.transaction_status() == TransactionStatus::Transaction {
+                lock_session(&session).wrote_in_tx = true;
+            }
+            if let Some(state) = self.inner.replication_state() {
+                let _ = client
+                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                        "esuyo_last_write_seq".to_string(),
+                        state.last_write_seq().to_string(),
+                    )))
+                    .await;
+            }
+        }
+        match error {
+            Some(info) => Err(PgWireError::UserError(Box::new(info))),
+            None => {
+                let tag = Tag::new("COPY").with_rows(committed as usize);
+                client
+                    .send(PgWireBackendMessage::CommandComplete(tag.into()))
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn on_copy_fail<C>(
+        &self,
+        client: &mut C,
+        fail: pgwire::messages::copy::CopyFail,
+    ) -> PgWireError
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let session = session_state(client, &self.inner.config.user);
+        lock_session(&session).copy_in = None;
+        PgWireError::UserError(Box::new(err_info(
+            "XX000",
+            format!("COPY IN mode terminated by the user: {}", fail.message),
+        )))
+    }
+}
+
+#[async_trait]
+impl SimpleQueryHandler for Backend {
+    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        // A simple Query is a sync point: pending deferred extended
+        // executes (if a client interleaved them) flush first.
+        flush_deferred(&self.inner, client).await?;
+        {
+            let session = session_state(client, &self.inner.config.user);
+            let mut g = lock_session(&session);
+            g.skip_until_sync = false;
+            g.deferred_binds_credit = 0;
+            g.deferred_execute_seq = 0;
+            g.deferred_no_data.clear();
+        }
+        let pieces = split_top_level(query);
+        // COPY FROM STDIN in a multi-statement simple query cannot be
+        // interleaved with following statements over this protocol
+        // path (pgwire sends all responses before CopyData arrives).
+        if pieces.len() > 1
+            && pieces
+                .iter()
+                .any(|p| matches!(classify(p), SessionCmd::CopyIn(_) | SessionCmd::CopyBad(..)))
+        {
+            return Ok(vec![Response::Error(Box::new(err_info(
+                "42601",
+                "COPY FROM STDIN cannot be combined with other statements in one simple query"
+                    .to_string(),
+            )))]);
+        }
+        let mut responses = Vec::new();
+        for piece in pieces {
+            let resp = handle_sql(&self.inner, client, &piece, None, None).await;
+            let is_error = matches!(resp, Response::Error(_));
+            responses.push(resp);
+            if is_error {
+                break;
+            }
+        }
+        if responses.is_empty() {
+            responses.push(Response::EmptyQuery);
+        }
+        Ok(responses)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deferred executemany coalescing (Phase 7b, extended protocol only)
+// ---------------------------------------------------------------------------
+//
+// A pipelined client (psycopg3 `executemany`, pgjdbc batch) sends
+// many Bind/Execute pairs for one INSERT statement before Sync.
+// Executing each one separately costs a full engine append (and, in
+// Raft mode, a proposal round trip) per row. Instead, eligible
+// executes are queued in the session (`DeferredExecutes`) with NO
+// response sent, and flushed as one coalesced
+// `try_execute_insert_many` at Sync/Flush/(before any message whose
+// response must not overtake the pending CommandCompletes).
+//
+// Wire order is preserved exactly: each deferred Bind's BindComplete
+// is suppressed at Bind time and re-sent interleaved with its
+// CommandComplete at flush. If execute `s` of a batch fails, the
+// flush sends CommandCompletes for `< s`, the ErrorResponse for `s`,
+// drops the rest, and sets `skip_until_sync` (PostgreSQL pipeline
+// semantics: further executes until Sync are consumed silently).
+// The already-committed prefix is exactly what per-execute
+// autocommit would have committed.
+//
+// Describe(portal) handling (Phase 7d, Bug #16): psycopg/libpq
+// pipeline sends Bind/Describe/Execute per row. Flushing the
+// batch at Describe (the only way to answer it in-order without
+// queueing) made every batch size 1 (~650 rows/s loopback).
+// Instead, a Describe for the unnamed portal whose bind was
+// suppressed and whose statement is coalescing-eligible queues
+// a NoData marker (the statement is a fast INSERT without
+// RETURNING, so its portal description is always NoData); the
+// flush interleaves that NoData between the execute's
+// BindComplete and CommandComplete — byte-identical wire order.
+// Any other Describe flushes first, as before.
+
+const DEFERRED_MAX_SETS: usize = 8192;
+
+/// Remove and count pending NoData markers for execute `seq`.
+/// Markers arrive in nondecreasing seq order and flushes emit in
+/// seq order, so matching markers are always at the front.
+fn take_no_data_markers(session: &std::sync::Mutex<SessionState>, seq: usize) -> usize {
+    let mut g = lock_session(session);
+    let mut n = 0;
+    while g.deferred_no_data.front() == Some(&seq) {
+        g.deferred_no_data.pop_front();
+        n += 1;
+    }
+    n
+}
+
+/// pgwire's unnamed portal may arrive as a missing name, an empty
+/// string (what real clients send), or the internal default constant.
+fn is_unnamed_portal(name: Option<&str>) -> bool {
+    match name {
+        None | Some("") => true,
+        Some(n) => n == pgwire::api::DEFAULT_NAME,
+    }
+}
+
+fn deferred_sql_eligible(sql: &str, param_count: usize) -> bool {
+    matches!(classify(sql), SessionCmd::Other)
+        && crate::sql::exec::parse_fast_insert(sql).is_some_and(|p| p.param_count == param_count)
+}
+
+/// Memoised `deferred_sql_eligible` (one-entry session cache; a
+/// pipeline re-checks one named statement per row).
+fn deferred_sql_eligible_cached(
+    session: &std::sync::Mutex<SessionState>,
+    sql: &str,
+    param_count: usize,
+) -> bool {
+    {
+        let g = lock_session(session);
+        if let Some((cached_sql, cached_n, value)) = &g.elig_cache {
+            if cached_sql == sql && *cached_n == param_count {
+                return *value;
+            }
+        }
+    }
+    let value = deferred_sql_eligible(sql, param_count);
+    lock_session(session).elig_cache = Some((sql.to_string(), param_count, value));
+    value
+}
+
+/// Flush queued deferred executes, sending their
+/// BindComplete/CommandComplete pairs (and one trailing
+/// BindComplete per suppressed bind that has no queued execute, on
+/// success). Returns `(errored, trailing_binds_sent)`.
+async fn flush_deferred<C>(inner: &Arc<ServerInner>, client: &mut C) -> PgWireResult<(bool, usize)>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let session = session_state(client, &inner.config.user);
+    let (deferred, binds, next_seq) = {
+        let mut g = lock_session(&session);
+        (
+            g.deferred.take(),
+            std::mem::take(&mut g.deferred_binds),
+            g.deferred_execute_seq,
+        )
+    };
+    let Some(d) = deferred else {
+        // Binds whose executes have not arrived yet: their would-be
+        // execute sequence numbers start at `next_seq`.
+        for j in 0..binds {
+            client
+                .feed(PgWireBackendMessage::BindComplete(BindComplete::new()))
+                .await?;
+            for _ in 0..take_no_data_markers(&session, next_seq + j) {
+                client
+                    .feed(PgWireBackendMessage::NoData(
+                        pgwire::messages::data::NoData::new(),
+                    ))
+                    .await?;
+            }
+        }
+        if binds > 0 {
+            lock_session(&session).deferred_binds_credit += binds;
+        }
+        return Ok((false, binds));
+    };
+    let sets_len = d.sets.len();
+    let trailing = binds.saturating_sub(sets_len);
+    let binds_sent = d.binds_sent;
+    let timeout_ms = inner.config.statement_timeout_ms;
+
+    // Pre-validate coalescing eligibility; anything unexpected falls
+    // back to plain per-set execution (identical wire behaviour).
+    let coalesce = crate::sql::exec::parse_fast_insert(&d.sql)
+        .is_some_and(|p| d.sets.iter().all(|s| s.len() == p.param_count));
+
+    #[allow(clippy::large_enum_variant)]
+    enum Outcome {
+        Done(Vec<u64>),
+        Failed(Vec<u64>, ErrorInfo),
+    }
+    let outcome: Outcome = if !coalesce {
+        // Sequential fallback (unreachable in practice: eligibility
+        // was checked at defer time with the same deterministic
+        // parser). Sends its own pairs inline below via Done/Failed
+        // bookkeeping is not possible here, so execute now and
+        // report through the same outcome channel: per-set results
+        // are appended as they succeed.
+        let mut done: Vec<u64> = Vec::new();
+        let mut failed: Option<ErrorInfo> = None;
+        for set in &d.sets {
+            let sql_owned = d.sql.clone();
+            let hints_owned = d.param_oids.clone();
+            let set_owned = set.clone();
+            let engine = inner.engine.clone();
+            let res = run_engine_blocking(engine, timeout_ms, move |e| {
+                e.execute_params_typed(&sql_owned, &set_owned, &hints_owned)
+            })
+            .await;
+            match res {
+                Ok(QueryResult::Command { rows_affected, .. }) => done.push(rows_affected),
+                Ok(_) => done.push(0),
+                Err(info) => {
+                    failed = Some(info);
+                    break;
+                }
+            }
+        }
+        match failed {
+            Some(info) => Outcome::Failed(done, info),
+            None => Outcome::Done(done),
+        }
+    } else {
+        let engine = inner.engine.clone();
+        let sql_owned = d.sql.clone();
+        let hints_owned = d.param_oids.clone();
+        let sets_owned = d.sets.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            crate::sql::exec::try_execute_insert_many(
+                &engine,
+                &sql_owned,
+                &sets_owned,
+                &hints_owned,
+            )
+        });
+        let joined = if timeout_ms > 0 {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), handle)
+                .await
+                .ok()
+        } else {
+            Some(handle.await)
+        };
+        match joined {
+            Some(Ok(Some(Ok(out)))) => Outcome::Done(out.per_execute_rows),
+            Some(Ok(Some(Err(f)))) => {
+                let mut rows = f.per_execute_rows;
+                rows.truncate(f.committed_executes);
+                Outcome::Failed(rows, map_engine_error(&f.error))
+            }
+            Some(Ok(None)) => Outcome::Failed(
+                Vec::new(),
+                err_info(
+                    "XX000",
+                    "deferred INSERT batch lost coalescing eligibility".to_string(),
+                ),
+            ),
+            Some(Err(_)) => Outcome::Failed(
+                Vec::new(),
+                err_info("XX000", "internal engine error".to_string()),
+            ),
+            None => Outcome::Failed(
+                Vec::new(),
+                err_info(
+                    "57014",
+                    "canceling statement due to statement timeout".to_string(),
+                ),
+            ),
+        }
+    };
+
+    let (committed_rows, error_info) = match outcome {
+        Outcome::Done(rows) => (rows, None),
+        Outcome::Failed(rows, info) => (rows, Some(info)),
+    };
+    let committed_sets = committed_rows.len();
+
+    for (i, rows_affected) in committed_rows.iter().enumerate() {
+        if i >= binds_sent {
+            client
+                .feed(PgWireBackendMessage::BindComplete(BindComplete::new()))
+                .await?;
+        }
+        // Queued Describe(portal) response for this execute
+        // (BindComplete, NoData, CommandComplete — PostgreSQL
+        // order). Zero for clients that never describe.
+        for _ in 0..take_no_data_markers(&session, d.first_seq + i) {
+            client
+                .feed(PgWireBackendMessage::NoData(
+                    pgwire::messages::data::NoData::new(),
+                ))
+                .await?;
+        }
+        client
+            .feed(PgWireBackendMessage::CommandComplete(
+                command_tag("INSERT", *rows_affected).into(),
+            ))
+            .await?;
+    }
+    if !committed_rows.is_empty() {
+        if client.transaction_status() == TransactionStatus::Transaction {
+            lock_session(&session).wrote_in_tx = true;
+        }
+        if let Some(state) = inner.replication_state() {
+            let _ = client
+                .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                    "esuyo_last_write_seq".to_string(),
+                    state.last_write_seq().to_string(),
+                )))
+                .await;
+        }
+    }
+
+    match error_info {
+        None => {
+            for j in 0..trailing {
+                client
+                    .feed(PgWireBackendMessage::BindComplete(BindComplete::new()))
+                    .await?;
+                for _ in 0..take_no_data_markers(&session, d.first_seq + sets_len + j) {
+                    client
+                        .feed(PgWireBackendMessage::NoData(
+                            pgwire::messages::data::NoData::new(),
+                        ))
+                        .await?;
+                }
+            }
+            if trailing > 0 {
+                lock_session(&session).deferred_binds_credit += trailing;
+            }
+            Ok((false, trailing))
+        }
+        Some(info) => {
+            // The failing execute's BindComplete legitimately
+            // precedes its ErrorResponse; later queued executes are
+            // skipped entirely (pipeline semantics).
+            if committed_sets >= binds_sent {
+                let _ = client
+                    .feed(PgWireBackendMessage::BindComplete(BindComplete::new()))
+                    .await;
+            }
+            for _ in 0..take_no_data_markers(&session, d.first_seq + committed_sets) {
+                let _ = client
+                    .feed(PgWireBackendMessage::NoData(
+                        pgwire::messages::data::NoData::new(),
+                    ))
+                    .await;
+            }
+            let _ = client
+                .send(PgWireBackendMessage::ErrorResponse(info.into()))
+                .await;
+            {
+                let mut g = lock_session(&session);
+                g.skip_until_sync = true;
+                // Pipeline aborted: queued executes (and their
+                // Describe markers) are dropped, never answered.
+                g.deferred_no_data.clear();
+            }
+            if client.transaction_status() == TransactionStatus::Transaction {
+                client.set_transaction_status(TransactionStatus::Error);
+            }
+            Ok((true, 0))
+        }
+    }
+}
+
+#[async_trait]
+impl ExtendedQueryHandler for Backend {
+    type Statement = PgStatement;
+    type QueryParser = PgQueryParser;
+
+    fn query_parser(&self) -> Arc<Self::QueryParser> {
+        Arc::new(PgQueryParser {
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// Flush deferred executes first: their CommandCompletes must
+    /// not be overtaken by this ParseComplete.
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        wire_log(format_args!(
+            "Parse name={:?} sql={:?} oids={:?}",
+            message.name, message.query, message.type_oids
+        ));
+        flush_deferred(&self.inner, client).await?;
+        let name = message
+            .name
+            .clone()
+            .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
+        let parser = self.query_parser();
+        match StoredStatement::parse(client, &message, parser).await? {
+            Some(stmt) => client.portal_store().put_statement(Arc::new(stmt)),
+            None => client.portal_store().put_empty_statement(&name),
+        }
+        client
+            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+            .await?;
+        Ok(())
+    }
+
+    /// Default bind, except: for a bind whose Execute will be
+    /// deferred, the BindComplete is suppressed (counted in the
+    /// session) and re-sent interleaved at flush time. Any other
+    /// bind first flushes pending deferred executes so its
+    /// BindComplete cannot overtake their CommandCompletes.
+    async fn on_bind<C>(&self, client: &mut C, message: Bind) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        wire_log(format_args!(
+            "Bind portal={:?} stmt={:?} nparams={} param_fmts={:?} result_fmts={:?}",
+            message.portal_name,
+            message.statement_name,
+            message.parameters.len(),
+            message.parameter_format_codes,
+            message.result_column_format_codes
+        ));
+        let statement_name = message
+            .statement_name
+            .as_deref()
+            .unwrap_or(pgwire::api::DEFAULT_NAME);
+        let portal_name = message
+            .portal_name
+            .as_deref()
+            .unwrap_or(pgwire::api::DEFAULT_NAME);
+        let session = session_state(client, &self.inner.config.user);
+        let skip = lock_session(&session).skip_until_sync;
+        let tx_error = client.transaction_status() == TransactionStatus::Error;
+
+        let mut suppress = false;
+        let mut suppress_sql = String::new();
+        let mut suppress_hints: Vec<Option<u32>> = Vec::new();
+        match client.portal_store().get_statement(statement_name) {
+            Some(Entry::Value(statement)) => {
+                let portal = Portal::try_new(&message, statement)?;
+                suppress = is_unnamed_portal(message.portal_name.as_deref())
+                    && !skip
+                    && !tx_error
+                    && deferred_sql_eligible_cached(
+                        &session,
+                        &portal.statement.statement.sql,
+                        portal.parameters.len(),
+                    );
+                if suppress {
+                    suppress_sql = portal.statement.statement.sql.clone();
+                    suppress_hints = portal
+                        .statement
+                        .statement
+                        .param_oids
+                        .iter()
+                        .map(|o| o.filter(|v| *v != 0))
+                        .collect();
+                }
+                client.portal_store().put_portal(Arc::new(portal));
+            }
+            Some(Entry::Empty) => {
+                if !message.parameters.is_empty() {
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        SEVERITY_ERROR.to_owned(),
+                        "08P01".to_owned(),
+                        format!(
+                            "bind message supplies {} parameters, but prepared statement {:?} requires 0",
+                            message.parameters.len(),
+                            statement_name
+                        ),
+                    ))));
+                }
+                client.portal_store().put_empty_portal(portal_name);
+            }
+            None => return Err(PgWireError::StatementNotFound(statement_name.to_owned())),
+        }
+
+        if suppress {
+            let mismatch = {
+                let g = lock_session(&session);
+                match &g.deferred {
+                    Some(d) => d.sql != suppress_sql || d.param_oids != suppress_hints,
+                    None => false,
+                }
+            };
+            let mut skip_now = skip;
+            if mismatch {
+                let (errored, _) = flush_deferred(&self.inner, client).await?;
+                skip_now = errored || lock_session(&session).skip_until_sync;
+            }
+            if !skip_now {
+                lock_session(&session).deferred_binds += 1;
+            }
+            // Suppressed: NO BindComplete now (sent at flush).
+        } else if !skip {
+            let (errored, _) = flush_deferred(&self.inner, client).await?;
+            if !errored {
+                client
+                    .send(PgWireBackendMessage::BindComplete(BindComplete::new()))
+                    .await?;
+            }
+        }
+        // skip_until_sync: consume silently (no BindComplete).
+        Ok(())
+    }
+
+    /// Defer eligible pipelined INSERT executes (unnamed portal,
+    /// fast-INSERT shape, params decoded); everything else flushes
+    /// the pending batch first and falls through to the default
+    /// `_on_execute`.
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        wire_log(format_args!(
+            "Execute name={:?} max_rows={}",
+            message.name, message.max_rows
+        ));
+        let session = session_state(client, &self.inner.config.user);
+        if lock_session(&session).skip_until_sync {
+            return Ok(());
+        }
+        let portal_name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        let portal = if is_unnamed_portal(message.name.as_deref()) {
+            match client.portal_store().get_portal(portal_name) {
+                Some(Entry::Value(p)) => Some(p),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(portal) = &portal {
+            let tx_error = client.transaction_status() == TransactionStatus::Error;
+            if !tx_error {
+                match decode_params(portal) {
+                    Err(info)
+                        if deferred_sql_eligible_cached(
+                            &session,
+                            &portal.statement.statement.sql,
+                            portal.parameters.len(),
+                        ) =>
+                    {
+                        // Parameter decode error on an execute that
+                        // would have been deferred: flush the pending
+                        // prefix (its trailing BindComplete is this
+                        // execute's), then error here and skip the
+                        // rest of the pipeline until Sync.
+                        let (errored, _) = flush_deferred(&self.inner, client).await?;
+                        if errored {
+                            return Ok(());
+                        }
+                        lock_session(&session).deferred_binds_credit = 0;
+                        let _ = client
+                            .send(PgWireBackendMessage::ErrorResponse(info.into()))
+                            .await;
+                        {
+                            let mut g = lock_session(&session);
+                            g.skip_until_sync = true;
+                            g.deferred_no_data.clear();
+                        }
+                        if client.transaction_status() == TransactionStatus::Transaction {
+                            client.set_transaction_status(TransactionStatus::Error);
+                        }
+                        return Ok(());
+                    }
+                    Ok((values, hints)) => {
+                        let sql = portal.statement.statement.sql.clone();
+                        if deferred_sql_eligible_cached(&session, &sql, values.len()) {
+                            // Store or flush-then-store when the pending
+                            // batch is for a different statement/hints or
+                            // hit the cap.
+                            let needs_flush = {
+                                let g = lock_session(&session);
+                                match &g.deferred {
+                                    Some(d) => {
+                                        d.sql != sql
+                                            || d.param_oids != hints
+                                            || d.sets.len() >= DEFERRED_MAX_SETS
+                                    }
+                                    None => false,
+                                }
+                            };
+                            if needs_flush {
+                                let (errored, _) = flush_deferred(&self.inner, client).await?;
+                                if errored {
+                                    return Ok(());
+                                }
+                            }
+                            {
+                                let mut g = lock_session(&session);
+                                // BindCompletes sent by an intervening
+                                // flush (e.g. Describe) are credited to
+                                // the new batch created here.
+                                let binds_sent = if g.deferred.is_none() {
+                                    std::mem::take(&mut g.deferred_binds_credit)
+                                } else {
+                                    0
+                                };
+                                let first_seq = g.deferred_execute_seq;
+                                let d = g.deferred.get_or_insert_with(|| DeferredExecutes {
+                                    sql: sql.clone(),
+                                    param_oids: hints.clone(),
+                                    sets: Vec::new(),
+                                    binds_sent,
+                                    first_seq,
+                                });
+                                d.sets.push(values);
+                                g.deferred_execute_seq += 1;
+                            }
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Fall through: pending pairs (and this execute's suppressed
+        // BindComplete, if any) go out before the default execute.
+        let (errored, _) = flush_deferred(&self.inner, client).await?;
+        if errored {
+            return Ok(());
+        }
+        lock_session(&session).deferred_binds_credit = 0;
+        self._on_execute(client, message).await
+    }
+
+    async fn on_describe<C>(
+        &self,
+        client: &mut C,
+        message: pgwire::messages::extendedquery::Describe,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        wire_log(format_args!(
+            "Describe target_type={} name={:?}",
+            message.target_type, message.name
+        ));
+        // Pipeline aborted by an earlier deferred-batch error:
+        // remaining messages until Sync are consumed silently
+        // (PostgreSQL pipeline semantics), Describe included.
+        {
+            let session = session_state(client, &self.inner.config.user);
+            if lock_session(&session).skip_until_sync {
+                return Ok(());
+            }
+        }
+        // Deferred Describe(portal) (Phase 7d, Bug #16): the
+        // canonical pipelined shape is Bind -> Describe -> Execute
+        // per row against the unnamed portal. When this bind was
+        // suppressed and its statement is coalescing-eligible,
+        // queue the NoData instead of flushing the batch here;
+        // `flush_deferred` interleaves it in wire order. Every
+        // other Describe flushes first, exactly as before.
+        if message.target_type == b'P' && is_unnamed_portal(message.name.as_deref()) {
+            let session = session_state(client, &self.inner.config.user);
+            let defer = {
+                let g = lock_session(&session);
+                !g.skip_until_sync
+                    && g.deferred_binds > 0
+                    && client.transaction_status() != TransactionStatus::Error
+            };
+            if defer {
+                if let Some(Entry::Value(portal)) =
+                    client.portal_store().get_portal(pgwire::api::DEFAULT_NAME)
+                {
+                    if deferred_sql_eligible_cached(
+                        &session,
+                        &portal.statement.statement.sql,
+                        portal.parameters.len(),
+                    ) {
+                        let mut g = lock_session(&session);
+                        let seq = g.deferred_execute_seq;
+                        g.deferred_no_data.push_back(seq);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        flush_deferred(&self.inner, client).await?;
+        self._on_describe(client, message).await
+    }
+
+    async fn on_flush<C>(&self, client: &mut C, _message: Flush) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        wire_log(format_args!("Flush"));
+        flush_deferred(&self.inner, client).await?;
+        client.flush().await?;
+        Ok(())
+    }
+
+    async fn on_sync<C>(
+        &self,
+        client: &mut C,
+        _message: pgwire::messages::extendedquery::Sync,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        wire_log(format_args!("Sync"));
+        flush_deferred(&self.inner, client).await?;
+        {
+            let session = session_state(client, &self.inner.config.user);
+            let mut g = lock_session(&session);
+            g.skip_until_sync = false;
+            g.deferred_binds_credit = 0;
+            g.deferred_execute_seq = 0;
+            g.deferred_no_data.clear();
+        }
+        client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        client
+            .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
+                client.transaction_status(),
+            )))
+            .await?;
+        client.flush().await?;
+        Ok(())
+    }
+
+    async fn do_query<C>(
+        &self,
+        client: &mut C,
+        portal: &Portal<Self::Statement>,
+        _max_rows: usize,
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let parsed: PgStatement = portal.statement.statement.clone();
+        let params = match decode_params(portal) {
+            Ok(p) => Some(p),
+            Err(info) => return Ok(Response::Error(Box::new(info))),
+        };
+        let resp = handle_sql(
+            &self.inner,
+            client,
+            &parsed.sql,
+            params,
+            Some(&portal.result_column_format),
+        )
+        .await;
+        Ok(resp)
+    }
+}
+
+impl PgWireServerHandlers for Backend {
+    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+        Arc::new(Backend {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        Arc::new(Backend {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn startup_handler(&self) -> Arc<impl StartupHandler> {
+        Arc::new(EnumStartupHandler {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn copy_handler(&self) -> Arc<impl pgwire::api::copy::CopyHandler> {
+        Arc::new(EsuyoCopyHandler {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn cancel_handler(&self) -> Arc<impl pgwire::api::cancel::CancelHandler> {
+        Arc::new(DefaultCancelHandler::new(self.inner.manager.clone()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection handling
+// ---------------------------------------------------------------------------
+
+fn too_many_connections_frame() -> BytesMut {
+    let mut body = BytesMut::new();
+    let mut field = |tag: u8, value: &str| {
+        body.put_u8(tag);
+        body.put_slice(value.as_bytes());
+        body.put_u8(0);
+    };
+    field(b'S', SEVERITY_FATAL);
+    field(b'V', SEVERITY_FATAL);
+    field(b'C', "53300");
+    field(b'M', "too many connections");
+    body.put_u8(0);
+    let mut frame = BytesMut::new();
+    frame.put_u8(b'E');
+    frame.put_i32(i32::try_from(body.len() + 4).unwrap_or(i32::MAX));
+    frame.extend_from_slice(&body);
+    frame
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    inner: Arc<ServerInner>,
+    semaphore: Arc<Semaphore>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut shutdown_rx => break,
+            res = listener.accept() => res,
+        };
+        match accepted {
+            Ok((stream, _addr)) => match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    if inner.config.log_queries {
+                        eprintln!(
+                            "[esuyo-pg] connection acquired ({} permits left)",
+                            semaphore.available_permits()
+                        );
+                    }
+                    let inner_clone = inner.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_connection(stream, inner_clone).await;
+                    });
+                }
+                Err(_) => {
+                    if inner.config.log_queries {
+                        eprintln!("[esuyo-pg] connection limit reached; rejecting");
+                    }
+                    tokio::spawn(async move {
+                        let mut stream = stream;
+                        let frame = too_many_connections_frame();
+                        let _ = stream.write_all(&frame).await;
+                        let _ = stream.shutdown().await;
+                        // Drain whatever the client already sent (usually
+                        // its startup packet) before dropping the socket:
+                        // closing with unread receive data triggers a TCP
+                        // RST that can discard the 53300 frame above before
+                        // the client reads it.
+                        let mut buf = [0u8; 1024];
+                        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        })
+                        .await;
+                    });
+                }
+            },
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
+    let _ = tcp.set_nodelay(true);
+    let socket = match tokio::time::timeout(
+        STARTUP_TIMEOUT,
+        negotiate_tls::<PgStatement>(tcp, None),
+    )
+    .await
+    {
+        Ok(Ok(Some(socket))) => socket,
+        _ => return,
+    };
+    let mut socket = socket;
+    let backend = Arc::new(Backend {
+        inner: inner.clone(),
+    });
+    let startup_handler = Arc::new(EnumStartupHandler {
+        inner: inner.clone(),
+    });
+    let copy_handler = Arc::new(EsuyoCopyHandler {
+        inner: inner.clone(),
+    });
+    let cancel_handler = Arc::new(DefaultCancelHandler::new(inner.manager.clone()));
+    loop {
+        let awaiting_startup = matches!(
+            socket.codec().client_info.state,
+            pgwire::api::PgWireConnectionState::AwaitingStartup
+                | pgwire::api::PgWireConnectionState::AuthenticationInProgress
+        );
+        let idle = inner.config.idle_timeout_secs;
+        let next = socket.next();
+        let msg = if awaiting_startup {
+            match tokio::time::timeout(STARTUP_TIMEOUT, next).await {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        } else if idle > 0 {
+            match tokio::time::timeout(Duration::from_secs(idle), next).await {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        } else {
+            next.await
+        };
+        let msg = match msg {
+            Some(Ok(m)) => m,
+            _ => break,
+        };
+        if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
+            break;
+        }
+        let is_cancel = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
+        let is_extended = match socket.codec().client_info.state {
+            pgwire::api::PgWireConnectionState::CopyInProgress(b) => b,
+            _ => msg.is_extended_query(),
+        };
+        let result = process_message(
+            msg,
+            &mut socket,
+            startup_handler.clone(),
+            backend.clone(),
+            backend.clone(),
+            copy_handler.clone(),
+            cancel_handler.clone(),
+        )
+        .await;
+        if let Err(e) = result {
+            let fatal = e.is_fatal();
+            if process_error(&mut socket, e, is_extended).await.is_err() {
+                break;
+            }
+            if fatal {
+                break;
+            }
+        }
+        if is_cancel {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_respects_strings_and_comments() {
+        let parts = split_top_level("SELECT 1; SELECT ';x'; -- ;\n SELECT 3");
+        assert_eq!(parts.len(), 3);
+        let parts = split_top_level("SELECT $$a;b$$; SELECT 2");
+        assert_eq!(parts.len(), 2);
+        let parts = split_top_level("/* outer ; /* inner ; */ still ; */ SELECT 1");
+        assert_eq!(parts.len(), 1);
+        assert!(split_top_level(" ; ; ").is_empty());
+        assert!(split_top_level("").is_empty());
+    }
+
+    #[test]
+    fn classify_session_statements() {
+        assert!(matches!(classify("SET a = 1"), SessionCmd::Set(_)));
+        assert!(matches!(
+            classify("  /* c */ show foo"),
+            SessionCmd::Show(_)
+        ));
+        assert_eq!(classify("BEGIN"), SessionCmd::Begin);
+        assert_eq!(classify("start transaction"), SessionCmd::Begin);
+        assert_eq!(classify("COMMIT"), SessionCmd::Commit);
+        assert_eq!(classify("ROLLBACK TO s"), SessionCmd::Other);
+        assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
+        assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+    }
+
+    #[test]
+    fn binary_param_round_trips() {
+        assert_eq!(
+            decode_binary(20, &42i64.to_be_bytes()).ok(),
+            Some(Value::Long(42))
+        );
+        assert_eq!(
+            decode_binary(701, &1.5f64.to_be_bytes()).ok(),
+            Some(Value::Float(1.5))
+        );
+        let us: i64 = 0;
+        assert_eq!(
+            decode_binary(1114, &us.to_be_bytes()).ok(),
+            Some(Value::Timestamp(PG_EPOCH_US * 1000))
+        );
+        assert!(decode_binary(20, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn text_param_inference() {
+        assert_eq!(infer_text_value("AAPL"), Value::Text("AAPL".into()));
+        assert_eq!(infer_text_value("42"), Value::Long(42));
+        assert_eq!(infer_text_value("true"), Value::Bool(true));
+        assert!(matches!(
+            infer_text_value("2026-12-11 10:00:00"),
+            Value::Timestamp(_)
+        ));
+        assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
+        assert!(decode_text(Some(23), "nope").is_err());
+    }
+}

@@ -1,0 +1,750 @@
+//! Symbol-clustered ("parted") sealing (Phase 7a).
+//!
+//! A clustered table ([`crate::Table`] created with a `CLUSTER BY`
+//! symbol column, or a partition converted offline) rewrites each
+//! sealed partition's body rows sorted by `(sym, ts)` — symbol id
+//! ascending, NULL symbols last, timestamps ascending inside each
+//! symbol slice, original storage order breaking ties — so every
+//! symbol occupies one contiguous row slice described by a
+//! [`PartedIndex`](crate::attributes::PartedIndex).
+//!
+//! Crash protocol (see `docs/CLUSTERING.md`): the rewritten columns
+//! are written to a fresh generation directory, fsynced, then the
+//! partition's `CURRENT` marker is atomically flipped (temp file +
+//! fsync + rename) to name the new generation. The flip is the
+//! single commit point: readers resolving before it see the old
+//! layout, after it the new one. A crash before the flip leaves a
+//! `.seal-tmp-*` directory that recovery deletes; a crash after it
+//! leaves a superseded generation that recovery deletes. The
+//! protocol is deterministic: the permutation is a total order
+//! `(sym, ts, old_pos)`, so every node sealing the same partition
+//! produces byte-identical column and `.parted` files.
+//!
+//! Rows appended after sealing land in the tail segment
+//! `[body_rows, total)` of the same generation's column files and
+//! are unioned by the executor; the next seal merges body + tail.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
+use std::time::Instant;
+
+use memmap2::Mmap;
+use rayon::prelude::*;
+
+use crate::attributes::{self, PartedIndex};
+use crate::error::{Error, Result};
+use crate::partition::{generation_name, is_generation_name, resolve_storage_dir, CURRENT_FILE};
+use crate::types::{ColumnDef, ColumnType, Date, SYMBOL_NULL};
+
+/// Outcome of one partition seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealOutcome {
+    /// Partition date (`None` for a bare directory conversion).
+    pub date: Option<Date>,
+    /// Rows in the clustered body (== total rows at seal time).
+    pub rows: usize,
+    /// Symbol-id span of the parted index.
+    pub symbols: usize,
+    /// Generation directory name now live (`gen-000001`, …).
+    pub generation: String,
+    /// True when the partition already was sealed over exactly
+    /// these rows (idempotent no-op, possibly after a crash-retry).
+    pub already_sealed: bool,
+    /// Wall time of the seal (diagnostics / converter throughput).
+    pub elapsed_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Fault-injection checkpoints (test-only; mirrors the WAL fsync hook)
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)] // read only under cfg(test)/fault-inject
+static SEAL_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
+
+/// Arm a one-shot fault at consumer checkpoint `point` (0 = disarmed):
+/// 1 = after temp dir creation, 2 = after column files written,
+/// 3 = after `.parted` saved (before the `CURRENT` flip),
+/// 4 = after the flip (before `.attrs`), 5 = before old-gen cleanup.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_seal_fault(point: u32) {
+    SEAL_FAULT_POINT.store(point, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a seal fault is currently armed (test-only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn seal_fault_armed() -> bool {
+    SEAL_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
+
+fn fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if SEAL_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) == point {
+            SEAL_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::other(format!(
+                "injected seal fault at checkpoint {point}"
+            ))));
+        }
+    }
+    let _ = point;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Permutation
+// ---------------------------------------------------------------------------
+
+/// Compute the clustering permutation for `symbols`/`timestamps`:
+/// `perm[new_row] = old_row`, ordered by `(sym_id, ts, old_pos)` with
+/// NULL symbols last. Returns `(perm, offsets, num_symbols)` where
+/// `offsets` is the parted cumulative table.
+pub(crate) fn compute_perm(symbols: &[u32], timestamps: &[i64]) -> (Vec<u32>, Vec<u64>, usize) {
+    let rows = symbols.len();
+    let timestamps: &[i64] = if timestamps.len() == rows {
+        timestamps
+    } else {
+        &[]
+    };
+    let mut max_sym: i64 = -1;
+    for &s in symbols {
+        if s != SYMBOL_NULL && (s as i64) > max_sym {
+            max_sym = s as i64;
+        }
+    }
+    let num_symbols = if max_sym < 0 {
+        0
+    } else {
+        (max_sym as usize) + 1
+    };
+    // Segments per symbol id (storage order), NULL segment last.
+    let mut segments: Vec<Vec<u32>> = vec![Vec::new(); num_symbols + 1];
+    for (pos, &s) in symbols.iter().enumerate() {
+        let slot = if s == SYMBOL_NULL || (s as usize) >= num_symbols {
+            num_symbols
+        } else {
+            s as usize
+        };
+        segments[slot].push(pos as u32);
+    }
+    // Fast path: globally ts-sorted input needs no per-slice sort —
+    // storage order inside each slice is already ts ascending.
+    let globally_sorted = attributes::is_sorted(timestamps);
+    if !globally_sorted && !timestamps.is_empty() {
+        segments.par_iter_mut().for_each(|seg| {
+            seg.sort_unstable_by_key(|&p| (timestamps[p as usize], p));
+        });
+    }
+    let mut offsets = Vec::with_capacity(num_symbols + 2);
+    let mut perm: Vec<u32> = Vec::with_capacity(rows);
+    let mut running: u64 = 0;
+    for seg in &segments {
+        offsets.push(running);
+        running += seg.len() as u64;
+        perm.extend_from_slice(seg);
+    }
+    offsets.push(running);
+    debug_assert_eq!(perm.len(), rows);
+    (perm, offsets, num_symbols)
+}
+
+// ---------------------------------------------------------------------------
+// Column IO helpers
+// ---------------------------------------------------------------------------
+
+/// Map one column file (Phase 7c streaming seal, Bug #19: seal
+/// peak RSS must stay bounded at 100M-row partitions instead of
+/// materialising whole columns). Returns `None` for a missing or
+/// zero-length file (callers treat those rows as zeros, matching
+/// the old whole-file read). A present file whose length is not a
+/// multiple of `width` is corrupt, exactly as before.
+fn map_column(dir: &Path, name: &str, width: usize) -> Result<Option<Mmap>> {
+    let path = dir.join(name);
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            let len = meta.len();
+            if len == 0 {
+                return Ok(None);
+            }
+            if width > 0 && !len.is_multiple_of(width as u64) {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: length {} is not a multiple of width {width}",
+                    path.display(),
+                    len
+                )));
+            }
+            let file = std::fs::File::open(&path)?;
+            // SAFETY: the file was just opened read-only and its
+            // length checked non-zero and width-aligned; seal
+            // callers hold no writers on the source generation.
+            let mmap = unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+            Ok(Some(mmap))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// Reinterpret mmap bytes as a typed slice (same alignment/length
+/// contract as `Partition::cast_slice`).
+fn cast_mmap_slice<'a, T>(bytes: &'a [u8], what: &str) -> Result<&'a [T]> {
+    let size = std::mem::size_of::<T>();
+    debug_assert!(bytes.len().is_multiple_of(size));
+    if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        return Err(Error::CorruptColumnFile(format!(
+            "{what} mmap base is not aligned for its element type"
+        )));
+    }
+    // SAFETY: byte length is a multiple of the element size
+    // (checked by map_column's width validation) and the mmap
+    // base is page-aligned, far stricter than any element align.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, bytes.len() / size) })
+}
+
+/// Streaming equivalent of [`compute_perm`] (Phase 7c): identical
+/// `(perm, offsets, num_symbols)` for every input, but peak memory
+/// is the `u32` permutation plus one mmap at a time instead of
+/// materialised symbol/timestamp vectors and per-symbol segment
+/// vectors. A two-pass stable counting sort by symbol id puts
+/// rows in storage order inside each slice; when the ts column is
+/// not globally ascending, each slice is then sorted by
+/// `(ts, old_pos)` exactly as the old per-slice sort did (reading
+/// ts values for that slice only, through an mmap).
+fn compute_perm_streaming(
+    storage: &Path,
+    cluster_def: &ColumnDef,
+    ts_def: Option<&ColumnDef>,
+    rows: usize,
+) -> Result<(Vec<u32>, Vec<u64>, usize)> {
+    let sym_mmap = map_column(storage, &cluster_def.name, cluster_def.ty.width())?;
+    let symbols: &[u32] = match &sym_mmap {
+        Some(m) => cast_mmap_slice(m, &cluster_def.name)?,
+        None => &[],
+    };
+    let symbols = &symbols[..rows.min(symbols.len())];
+
+    let mut max_sym: i64 = -1;
+    for &s in symbols {
+        if s != SYMBOL_NULL && (s as i64) > max_sym {
+            max_sym = s as i64;
+        }
+    }
+    let num_symbols = if max_sym < 0 { 0 } else { max_sym as usize + 1 };
+
+    // Counting pass (extra slot = NULL symbols, last).
+    let mut counts: Vec<u64> = vec![0; num_symbols + 1];
+    for &s in symbols {
+        let slot = if s == SYMBOL_NULL || (s as usize) >= num_symbols {
+            num_symbols
+        } else {
+            s as usize
+        };
+        counts[slot] += 1;
+    }
+    let mut offsets: Vec<u64> = Vec::with_capacity(num_symbols + 2);
+    {
+        let mut running: u64 = 0;
+        for &c in &counts {
+            offsets.push(running);
+            running += c;
+        }
+        offsets.push(running);
+    }
+
+    // Stable fill: storage order within each slice.
+    let mut perm: Vec<u32> = vec![0; rows];
+    {
+        let mut cursors: Vec<usize> = offsets[..=num_symbols]
+            .iter()
+            .map(|&o| o as usize)
+            .collect();
+        for (pos, &s) in symbols.iter().enumerate() {
+            let slot = if s == SYMBOL_NULL || (s as usize) >= num_symbols {
+                num_symbols
+            } else {
+                s as usize
+            };
+            perm[cursors[slot]] = pos as u32;
+            cursors[slot] += 1;
+        }
+    }
+    drop(sym_mmap);
+
+    // Per-slice ts sort only when storage is not globally
+    // ts-ascending (the usual day-partition case needs nothing:
+    // stable counting sort already yields ts-ascending slices).
+    if let Some(def) = ts_def {
+        if let Some(ts_mmap) = map_column(storage, &def.name, def.ty.width())? {
+            let ts_all: &[i64] = cast_mmap_slice(&ts_mmap, &def.name)?;
+            if !attributes::is_sorted(ts_all) {
+                for slot in 0..=num_symbols {
+                    let range = offsets[slot] as usize..offsets[slot + 1] as usize;
+                    let seg = &mut perm[range];
+                    if seg.len() > 1 {
+                        let mut keyed: Vec<(i64, u32)> = seg
+                            .iter()
+                            .map(|&p| (ts_all.get(p as usize).copied().unwrap_or(0), p))
+                            .collect();
+                        keyed.sort_unstable();
+                        for (dst, &(_, p)) in seg.iter_mut().zip(keyed.iter()) {
+                            *dst = p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((perm, offsets, num_symbols))
+}
+
+/// Write one column permuted, streaming through an mmap of the
+/// source (dropped on return). Missing/short source rows read as
+/// zero bytes, matching the old whole-file behaviour.
+fn write_permuted_column(
+    storage: &Path,
+    def: &ColumnDef,
+    perm: &[u32],
+    out_path: &Path,
+) -> Result<()> {
+    let width = def.ty.width();
+    let mmap = map_column(storage, &def.name, width)?;
+    let file = std::fs::File::create(out_path)?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, file.try_clone()?);
+    const CHUNK_ROWS: usize = 1 << 20;
+    let mut buf: Vec<u8> = Vec::with_capacity(CHUNK_ROWS * width);
+    let zero_row = vec![0u8; width];
+    match &mmap {
+        Some(src) => {
+            for chunk in perm.chunks(CHUNK_ROWS) {
+                buf.clear();
+                for &old in chunk {
+                    let at = old as usize * width;
+                    match src.get(at..at + width) {
+                        Some(row) => buf.extend_from_slice(row),
+                        None => buf.extend_from_slice(&zero_row),
+                    }
+                }
+                writer.write_all(&buf)?;
+            }
+        }
+        None => {
+            buf.clear();
+            buf.resize(CHUNK_ROWS * width, 0);
+            let mut remaining = perm.len();
+            while remaining > 0 {
+                let n = remaining.min(CHUNK_ROWS);
+                writer.write_all(&buf[..n * width])?;
+                remaining -= n;
+            }
+        }
+    }
+    writer.flush()?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn fsync_dir(dir: &Path) {
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
+    let tmp = root.join("CURRENT.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(generation.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, root.join(CURRENT_FILE))?;
+    fsync_dir(root);
+    Ok(())
+}
+
+/// Next generation number for a partition root (1 for a first seal).
+fn next_generation(root: &Path) -> u64 {
+    let storage = resolve_storage_dir(root);
+    if let Some(name) = storage.file_name().and_then(|n| n.to_str()) {
+        if let Some(digits) = name.strip_prefix("gen-") {
+            if let Ok(n) = digits.parse::<u64>() {
+                return n + 1;
+            }
+        }
+    }
+    1
+}
+
+fn remove_generation_files(root: &Path, schema: &[ColumnDef], cluster_col: &str) {
+    for def in schema {
+        let _ = std::fs::remove_file(root.join(&def.name));
+        let _ = std::fs::remove_file(crate::attributes::GroupIndex::file_path(root, &def.name));
+    }
+    let _ = std::fs::remove_file(PartedIndex::file_path(root, cluster_col));
+}
+
+// ---------------------------------------------------------------------------
+// Sealing
+// ---------------------------------------------------------------------------
+
+/// Seal one partition directory (root = `<root>/<date>/<table>`) by
+/// rewriting its live generation clustered by `cluster_col`.
+///
+/// Idempotent: sealing an already-sealed partition whose body covers
+/// every row is a no-op (`already_sealed`). Sealing over a tail
+/// (rows appended after a previous seal) merges body + tail into a
+/// fresh clustered body.
+///
+/// The caller must ensure no writer has the partition's files open
+/// (writes would land in the old generation). Readers are safe: the
+/// `CURRENT` flip is atomic and snapshot handles keep their opened
+/// generation.
+pub fn seal_partition_dir(
+    root: &Path,
+    schema: &[ColumnDef],
+    cluster_col: &str,
+) -> Result<SealOutcome> {
+    let started = Instant::now();
+    let cluster_def = schema
+        .iter()
+        .find(|c| c.name == cluster_col)
+        .ok_or_else(|| Error::UnknownColumn(cluster_col.to_string()))?;
+    if cluster_def.ty != ColumnType::Symbol {
+        return Err(Error::ColumnTypeMismatch {
+            column: cluster_col.to_string(),
+            expected: ColumnType::Symbol,
+            found: cluster_def.ty,
+        });
+    }
+    let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
+    let storage = resolve_storage_dir(root);
+
+    // Row count from the cluster column file (recovery equalised all
+    // columns; a missing file means an empty partition).
+    let sym_width = cluster_def.ty.width();
+    let rows = match std::fs::metadata(storage.join(&cluster_def.name)) {
+        Ok(meta) => (meta.len() / sym_width as u64) as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(Error::Io(e)),
+    };
+
+    // Idempotent fast path.
+    if let Some(existing) = PartedIndex::load(&storage, cluster_col)? {
+        if existing.body_rows() == rows {
+            let generation = storage
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            return Ok(SealOutcome {
+                date: None,
+                rows,
+                symbols: existing.num_symbols(),
+                generation,
+                already_sealed: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
+    // Streaming permutation (Bug #19): counting sort over an mmap
+    // of the symbol column; the ts column is only touched when it
+    // is not globally ascending. Peak memory is the permutation
+    // itself plus one column mmap at a time.
+    let (perm, offsets, num_symbols) = compute_perm_streaming(&storage, cluster_def, ts_def, rows)?;
+
+    let gen_n = next_generation(root);
+    let generation = generation_name(gen_n);
+    let tmp_dir: PathBuf = root.join(format!(".seal-tmp-{generation}"));
+    if tmp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    fault_checkpoint(1)?;
+
+    // Rewrite every column permuted; drop stale grouped indexes
+    // (executor uses slices on clustered partitions; a `.gidx` is
+    // rebuilt lazily by `Partition::group_index` when needed).
+    for def in schema {
+        write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+    }
+    fault_checkpoint(2)?;
+
+    let parted = PartedIndex::new(offsets.clone(), rows, num_symbols).ok_or_else(|| {
+        Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
+    })?;
+    parted.save(&tmp_dir, cluster_col)?;
+    fsync_dir(&tmp_dir);
+    fault_checkpoint(3)?;
+
+    // Commit: move the generation into place, then flip CURRENT.
+    let gen_dir = root.join(&generation);
+    if gen_dir.exists() {
+        // Leftover from a crash after an earlier flip attempt with
+        // the same number; it is not live (CURRENT does not name
+        // it, or we'd have taken the idempotent path), so replace.
+        let _ = std::fs::remove_dir_all(&gen_dir);
+    }
+    std::fs::rename(&tmp_dir, &gen_dir)?;
+    fsync_dir(root);
+    atomic_write_current(root, &generation)?;
+    fault_checkpoint(4)?;
+
+    // `.attrs`: cluster line + exact global sorted flag of the new
+    // body (recompute over the permuted ts order cheaply by
+    // re-reading is avoided — the flag is false unless the body is
+    // trivially globally sorted: single non-empty slice whose rows
+    // were ts-sorted, which the per-slice sort guarantees; compute
+    // exactly from offsets + a permuted-ts scan is O(rows) but we
+    // dropped ts; use the slice-triviality rule).
+    let mut flags = attributes::read_attrs(root).unwrap_or_default();
+    if let Some(def) = ts_def {
+        let non_empty_slices = offsets.windows(2).filter(|w| w[1] > w[0]).count();
+        flags.insert(def.name.clone(), non_empty_slices <= 1);
+    }
+    attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
+    fault_checkpoint(5)?;
+
+    // Best-effort cleanup of the superseded generation. On Windows
+    // files still mmap'd by live readers resist deletion; they are
+    // orphaned and removed by the next recovery pass instead.
+    if storage != gen_dir {
+        if is_generation_name(
+            storage
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+        ) {
+            let _ = std::fs::remove_dir_all(&storage);
+        } else {
+            remove_generation_files(&storage, schema, cluster_col);
+        }
+    }
+
+    Ok(SealOutcome {
+        date: None,
+        rows,
+        symbols: num_symbols,
+        generation,
+        already_sealed: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Seal every existing partition of the table whose partition root is
+/// `table_root` (i.e. `<data-root>/<date>/<table>/…` siblings — pass
+/// the table's date-parent layout via `data_root` + `table`):
+/// iterates `<data_root>/<YYYY.MM.DD>/<table>` directories in date
+/// order and seals each. Used by the offline converter and by
+/// `SEAL TABLE` without `FOR DATE`. Returns one outcome per
+/// partition, in date order.
+pub fn seal_table_dir(
+    data_root: &Path,
+    table: &str,
+    cluster_col: &str,
+) -> Result<Vec<SealOutcome>> {
+    let mut outcomes = Vec::new();
+    let mut dates: Vec<(Date, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(data_root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Ok(date) = Date::parse(name) {
+            let part_root = entry.path().join(table);
+            if part_root.is_dir() {
+                dates.push((date, part_root));
+            }
+        }
+    }
+    dates.sort_by_key(|(d, _)| *d);
+    for (date, part_root) in dates {
+        let schema_path = part_root.join(".schema");
+        if !schema_path.exists() || crate::types::schema_file_is_empty(&schema_path) {
+            continue;
+        }
+        let schema = crate::types::read_schema_file(&schema_path)?;
+        let mut outcome = seal_partition_dir(&part_root, &schema, cluster_col)?;
+        outcome.date = Some(date);
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % (n.max(1) as u64)) as usize
+        }
+    }
+
+    fn write_col(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::write(dir.join(name), bytes).expect("write col");
+    }
+
+    fn le_u32(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+    fn le_i64(v: &[i64]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+    fn le_f64(v: &[f64]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// The streaming permutation must be byte-identical to the old
+    /// materialising `compute_perm` for every shape (sorted,
+    /// shuffled, tied and descending ts; NULL symbols; empty).
+    #[test]
+    fn streaming_perm_matches_compute_perm_randomized() {
+        let schema = [
+            ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+            ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+            ColumnDef::new("px", ColumnType::Float).unwrap(),
+        ];
+        let sym_def = &schema[1];
+        let ts_def = &schema[0];
+        let mut rng = Rng(0x5EED_7D00_1234_5678);
+        for case in 0..300 {
+            let n = [0usize, 1, 2, 17, 257, 1500][case % 6];
+            let syms: Vec<u32> = (0..n)
+                .map(|_| {
+                    if rng.below(7) == 0 {
+                        SYMBOL_NULL
+                    } else {
+                        rng.below(6) as u32
+                    }
+                })
+                .collect();
+            let mut tss: Vec<i64> = (0..n).map(|_| (rng.below(40) as i64) * 1000).collect();
+            match case % 4 {
+                0 => tss.sort_unstable(),
+                1 => {} // shuffled values with ties
+                2 => tss.reverse(),
+                _ => {
+                    for (i, t) in tss.iter_mut().enumerate() {
+                        *t = i as i64;
+                    }
+                }
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_col(dir.path(), "sym", &le_u32(&syms));
+            write_col(dir.path(), "ts", &le_i64(&tss));
+            let expected = compute_perm(&syms, &tss);
+            let got = compute_perm_streaming(dir.path(), sym_def, Some(ts_def), n)
+                .expect("streaming perm");
+            assert_eq!(got, expected, "case {case} n={n}");
+            // No-ts-column variant: storage order inside slices.
+            let got_no_ts =
+                compute_perm_streaming(dir.path(), sym_def, None, n).expect("streaming perm no ts");
+            let expected_no_ts = compute_perm(&syms, &[]);
+            assert_eq!(got_no_ts, expected_no_ts, "case {case} no-ts");
+        }
+    }
+
+    /// Sealed column bytes from the streaming writer must equal
+    /// the old permute-by-`compute_perm` output, including after a
+    /// late-tail append + re-seal.
+    #[test]
+    fn streaming_seal_bytes_match_old_permutation_incl_tail_reseal() {
+        let schema = [
+            ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+            ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+            ColumnDef::new("px", ColumnType::Float).unwrap(),
+        ];
+        let mut rng = Rng(42);
+        let root = tempfile::tempdir().expect("tempdir");
+        let part = root.path().join("2026.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        // Body rows (shuffled ts), then a tail appended post-seal.
+        let body: Vec<(i64, u32, f64)> = (0..400)
+            .map(|_| {
+                (
+                    (rng.below(500) as i64) * 1000,
+                    if rng.below(9) == 0 {
+                        SYMBOL_NULL
+                    } else {
+                        rng.below(5) as u32
+                    },
+                    rng.next() as f64 / 1e9,
+                )
+            })
+            .collect();
+        let write_rows = |part: &Path, rows: &[(i64, u32, f64)], append: bool| {
+            let mut opts = std::fs::OpenOptions::new();
+            if append {
+                opts.append(true);
+            } else {
+                opts.create(true).truncate(true);
+            }
+            opts.write(true);
+            for (name, bytes) in [
+                ("ts", le_i64(&rows.iter().map(|r| r.0).collect::<Vec<_>>())),
+                ("sym", le_u32(&rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+                ("px", le_f64(&rows.iter().map(|r| r.2).collect::<Vec<_>>())),
+            ] {
+                let mut f = opts.open(part.join(name)).expect("open");
+                f.write_all(&bytes).expect("write");
+            }
+        };
+        let expected_bytes = |rows: &[(i64, u32, f64)], part: &Path| {
+            let (perm, _, _) = compute_perm(
+                &rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                &rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            );
+            let storage = resolve_storage_dir(part);
+            let got_px = std::fs::read(storage.join("px")).expect("sealed px");
+            let mut want_px = Vec::new();
+            for &old in &perm {
+                want_px.extend_from_slice(&rows[old as usize].2.to_le_bytes());
+            }
+            assert_eq!(got_px, want_px, "sealed px bytes diverge");
+            let got_sym = std::fs::read(storage.join("sym")).expect("sealed sym");
+            let mut want_sym = Vec::new();
+            for &old in &perm {
+                want_sym.extend_from_slice(&rows[old as usize].1.to_le_bytes());
+            }
+            assert_eq!(got_sym, want_sym, "sealed sym bytes diverge");
+        };
+
+        write_rows(&part, &body, false);
+        let out = seal_partition_dir(&part, &schema, "sym").expect("seal body");
+        assert!(!out.already_sealed);
+        expected_bytes(&body, &part);
+
+        // Late tail: appends land after the sealed body in the live
+        // generation, then a re-seal merges body + tail.
+        let tail: Vec<(i64, u32, f64)> = (0..60)
+            .map(|_| {
+                (
+                    (rng.below(500) as i64) * 1000,
+                    rng.below(5) as u32,
+                    rng.next() as f64 / 1e9,
+                )
+            })
+            .collect();
+        let storage = resolve_storage_dir(&part);
+        write_rows(&storage, &tail, true);
+        let mut all = body.clone();
+        all.extend(tail.iter().copied());
+        let out = seal_partition_dir(&part, &schema, "sym").expect("re-seal");
+        assert!(!out.already_sealed);
+        assert_eq!(out.rows, all.len());
+        expected_bytes(&all, &part);
+
+        // Idempotent third seal is a no-op.
+        let out = seal_partition_dir(&part, &schema, "sym").expect("re-seal again");
+        assert!(out.already_sealed);
+    }
+}

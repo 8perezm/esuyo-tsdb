@@ -1,0 +1,200 @@
+# Subqueries (scalar / IN / EXISTS), derived tables, CTEs, UNION.
+
+statement ok
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+
+statement ok
+INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 10.0, 100), ('2026-12-11 10:01:00', 'AAPL', 20.0, 200), ('2026-12-11 10:02:00', 'MSFT', 30.0, 50), ('2026-12-11 10:03:00', 'NVDA', 40.0, 10)
+
+statement ok
+CREATE TABLE quotes (sym SYMBOL, bid DOUBLE, ask DOUBLE)
+
+statement ok
+INSERT INTO quotes VALUES ('AAPL', 9.0, 11.0), ('MSFT', 29.0, 31.0), ('TSLA', 99.0, 101.0)
+
+query R
+SELECT (SELECT MAX(px) FROM trades)
+----
+40
+
+query R
+SELECT (SELECT AVG(px) FROM trades WHERE sym = 'AAPL')
+----
+15
+
+query R
+SELECT (SELECT MAX(px) FROM trades WHERE sym = 'ZZZZ')
+----
+NULL
+
+query TR rowsort
+SELECT sym, px FROM trades WHERE px > (SELECT AVG(px) FROM trades)
+----
+MSFT	30
+NVDA	40
+
+query T rowsort
+SELECT sym FROM trades WHERE sym IN (SELECT sym FROM quotes)
+----
+AAPL
+AAPL
+MSFT
+
+query T rowsort
+SELECT sym FROM trades WHERE sym NOT IN (SELECT sym FROM quotes)
+----
+NVDA
+
+query T
+SELECT sym FROM quotes WHERE EXISTS (SELECT 1 FROM trades WHERE px > 35)
+----
+AAPL
+MSFT
+TSLA
+
+query T
+SELECT sym FROM quotes WHERE NOT EXISTS (SELECT 1 FROM trades WHERE px > 1000)
+----
+AAPL
+MSFT
+TSLA
+
+query T rowsort
+SELECT sym FROM trades WHERE qty IN (SELECT 100 UNION ALL SELECT 50)
+----
+AAPL
+MSFT
+
+query II rowsort
+SELECT qty, qty * 2 FROM trades WHERE px = (SELECT MAX(px) FROM trades)
+----
+10	20
+
+statement error
+SELECT (SELECT px FROM trades) FROM quotes
+
+statement error
+SELECT * FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym)
+
+statement error
+SELECT * FROM trades WHERE px > (SELECT sym FROM quotes LIMIT 1)
+
+query TR rowsort
+SELECT sym, px FROM (SELECT sym, px FROM trades WHERE qty >= 50) AS d ORDER BY px
+----
+AAPL	10
+AAPL	20
+MSFT	30
+
+query T rowsort
+SELECT s FROM (SELECT sym AS s, px FROM trades) AS d WHERE d.px > 35
+----
+NVDA
+
+query T rowsort
+WITH big AS (SELECT sym, px FROM trades WHERE px >= 20) SELECT sym FROM big ORDER BY px
+----
+AAPL
+MSFT
+NVDA
+
+query TR rowsort
+WITH a AS (SELECT sym, MAX(px) AS mx FROM trades GROUP BY sym), b AS (SELECT sym, mx * 2 AS dbl FROM a) SELECT sym, dbl FROM b
+----
+AAPL	40
+MSFT	60
+NVDA	80
+
+query T rowsort
+WITH trades AS (SELECT sym FROM quotes) SELECT sym FROM trades ORDER BY sym
+----
+AAPL
+MSFT
+TSLA
+
+query TR rowsort
+WITH x AS (SELECT sym, px FROM trades), y AS (SELECT sym, px FROM x WHERE px > 15) SELECT sym, px FROM y ORDER BY px
+----
+AAPL	20
+MSFT	30
+NVDA	40
+
+statement error
+WITH RECURSIVE r AS (SELECT 1 AS n) SELECT n FROM r
+
+query T rowsort
+SELECT sym FROM trades UNION ALL SELECT sym FROM quotes
+----
+AAPL
+AAPL
+MSFT
+NVDA
+AAPL
+MSFT
+TSLA
+
+query T rowsort
+SELECT sym FROM trades UNION SELECT sym FROM quotes
+----
+AAPL
+MSFT
+NVDA
+TSLA
+
+query TI rowsort
+SELECT sym, COUNT(*) FROM (SELECT sym FROM trades UNION ALL SELECT sym FROM quotes) AS u GROUP BY sym ORDER BY sym
+----
+AAPL	3
+MSFT	2
+NVDA	1
+TSLA	1
+
+query T
+SELECT sym FROM trades UNION SELECT sym FROM quotes ORDER BY sym
+----
+AAPL
+MSFT
+NVDA
+TSLA
+
+query T
+SELECT sym FROM trades UNION ALL SELECT sym FROM quotes ORDER BY sym DESC LIMIT 3
+----
+TSLA
+NVDA
+MSFT
+
+query I rowsort
+SELECT qty FROM trades UNION ALL SELECT qty FROM trades WHERE qty > 1000 ORDER BY qty
+----
+10
+50
+100
+200
+
+statement error
+SELECT sym FROM trades UNION SELECT px FROM trades
+
+statement error
+SELECT sym, px FROM trades UNION ALL SELECT sym FROM quotes
+
+query R
+SELECT px FROM trades UNION ALL SELECT bid FROM quotes ORDER BY px LIMIT 2
+----
+9
+10
+
+query TI rowsort
+SELECT sym, qty FROM trades WHERE sym IN (SELECT sym FROM quotes WHERE bid > 20) ORDER BY qty
+----
+MSFT	50
+
+query I
+SELECT COUNT(*) FROM quotes WHERE EXISTS (SELECT sym FROM trades)
+----
+3
+
+query I
+SELECT COUNT(*) FROM quotes WHERE EXISTS (SELECT sym FROM trades WHERE px > 1000)
+----
+0

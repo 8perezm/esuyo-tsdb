@@ -1,0 +1,337 @@
+# Phase 2b scalar functions / operators and stddev/var/median aggregates.
+
+query I
+SELECT GREATEST(1, 5, 3)
+----
+5
+
+query I
+SELECT LEAST(1, 5, 3)
+----
+1
+
+query I
+SELECT GREATEST(1, NULL, 3)
+----
+3
+
+query I
+SELECT GREATEST(NULL, NULL)
+----
+NULL
+
+query R
+SELECT GREATEST(1.5, 2)
+----
+2
+
+query T
+SELECT GREATEST('a', 'b', 'c')
+----
+c
+
+query I
+SELECT SIGN(-42)
+----
+-1
+
+query I
+SELECT SIGN(0)
+----
+0
+
+query R
+SELECT SIGN(2.5)
+----
+1
+
+query R
+SELECT SIGN(-0.25)
+----
+-1
+
+query I
+SELECT SIGN(NULL)
+----
+NULL
+
+query R
+SELECT TRUNC(1.9)
+----
+1
+
+query R
+SELECT TRUNC(-1.9)
+----
+-1
+
+query I
+SELECT TRUNC(12345, -2)
+----
+12300
+
+query R
+SELECT TRUNC(123.456, 1)
+----
+123.4
+
+query R
+SELECT LOG10(1000)
+----
+3
+
+query R
+SELECT LOG10(10)
+----
+1
+
+query R
+SELECT LOG10(NULL)
+----
+NULL
+
+query T
+SELECT SUBSTRING('hello', 2, 3)
+----
+ell
+
+query T
+SELECT SUBSTRING('hello', 2)
+----
+ello
+
+query T
+SELECT SUBSTR('hello', 1, 2)
+----
+he
+
+query T
+SELECT SUBSTRING('hello' FROM 3 FOR 2)
+----
+ll
+
+query T
+SELECT SUBSTRING('hello', 0, 3)
+----
+he
+
+query T
+SELECT SUBSTRING('hello', -2, 4)
+----
+h
+
+query T
+SELECT 'x' || SUBSTRING('hello', 10) || 'y'
+----
+xy
+
+query T
+SELECT SUBSTRING(NULL, 1, 2)
+----
+NULL
+
+query T
+SELECT REPLACE('aaa', 'a', 'bb')
+----
+bbbbbb
+
+query T
+SELECT REPLACE('hello', 'l', '')
+----
+heo
+
+query T
+SELECT REPLACE(NULL, 'a', 'b')
+----
+NULL
+
+query T
+SELECT TRIM('  hi  ')
+----
+hi
+
+query T
+SELECT TRIM(BOTH 'x' FROM 'xxhixx')
+----
+hi
+
+query T
+SELECT LTRIM('  hi  ')
+----
+hi  
+
+query T
+SELECT RTRIM('  hi  ')
+----
+  hi
+
+query T
+SELECT TRIM('xyhixy', 'xy')
+----
+hi
+
+query I
+SELECT STRPOS('hello', 'll')
+----
+3
+
+query I
+SELECT STRPOS('hello', 'z')
+----
+0
+
+query I
+SELECT POSITION('ll' IN 'hello')
+----
+3
+
+query T
+SELECT LEFT('hello', 2)
+----
+he
+
+query T
+SELECT RIGHT('hello', 2)
+----
+lo
+
+query T
+SELECT LEFT('hello', 99)
+----
+hello
+
+query T
+SELECT LEFT('hello', -1)
+----
+hell
+
+statement ok
+CREATE TABLE sm (ts TIMESTAMP, tag SYMBOL, v DOUBLE, n LONG)
+
+statement ok
+INSERT INTO sm VALUES ('2026-12-11 10:00:00', 'a', 2.0, 2), ('2026-12-11 10:01:00', 'a', 4.0, 4), ('2026-12-11 10:02:00', 'a', 4.0, 4), ('2026-12-11 10:03:00', 'd', 5.0, 5), ('2026-12-11 10:04:00', 'd', 5.0, NULL), ('2026-12-11 10:05:00', 'd', 7.0, 9), ('2026-12-11 10:06:00', 'd', 9.0, 9), ('2026-12-11 10:07:00', 's', 42.0, 1)
+
+query R
+SELECT ROUND(STDDEV_POP(v), 6) FROM sm WHERE tag = 'a'
+----
+0.942809
+
+query R
+SELECT ROUND(VAR_POP(v), 9) FROM sm WHERE tag = 'd'
+----
+2.75
+
+query R
+SELECT ROUND(STDDEV_SAMP(n), 6) FROM sm WHERE tag = 'd'
+----
+2.309401
+
+query R
+SELECT ROUND(VARIANCE(n), 6) FROM sm WHERE tag = 'd'
+----
+5.333333
+
+query R
+SELECT MEDIAN(v) FROM sm WHERE tag = 'd'
+----
+6
+
+query R
+SELECT MEDIAN(n) FROM sm WHERE tag = 'a'
+----
+4
+
+query R
+SELECT MEDIAN(v) FROM sm WHERE tag = 's'
+----
+42
+
+query R
+SELECT STDDEV_SAMP(v) FROM sm WHERE tag = 's'
+----
+NULL
+
+query R
+SELECT STDDEV_POP(v) FROM sm WHERE tag = 'missing'
+----
+NULL
+
+query R
+SELECT MEDIAN(v) FROM sm WHERE tag = 'missing'
+----
+NULL
+
+query TR rowsort
+SELECT tag, ROUND(STDDEV_POP(v), 6) FROM sm GROUP BY tag ORDER BY tag
+----
+a	0.942809
+d	1.658312
+s	0
+
+query B
+SELECT NULL IS DISTINCT FROM NULL
+----
+f
+
+query B
+SELECT NULL IS DISTINCT FROM 1
+----
+t
+
+query B
+SELECT 1 IS NOT DISTINCT FROM 1
+----
+t
+
+query B
+SELECT NULL IS NOT DISTINCT FROM NULL
+----
+t
+
+query B
+SELECT 1 IS DISTINCT FROM 2
+----
+t
+
+query B
+SELECT 'a' ILIKE 'A'
+----
+t
+
+query B
+SELECT 'abc' NOT ILIKE 'A%'
+----
+f
+
+query TR rowsort
+SELECT tag, v FROM sm WHERE tag ILIKE 'A' ORDER BY v
+----
+a	2
+a	4
+a	4
+
+query I
+SELECT COUNT(*) FROM sm WHERE n NOT IN (1, 2)
+----
+5
+
+query I
+SELECT COUNT(*) FROM sm WHERE n NOT BETWEEN 2 AND 4
+----
+4
+
+query B rowsort
+SELECT v IS DISTINCT FROM 4.0 FROM sm WHERE tag = 'a' ORDER BY v
+----
+t
+f
+f
+
+statement error
+SELECT STDDEV_SAMP(tag) FROM sm
+
+statement error
+SELECT LOG10(tag) FROM sm
+
+statement error
+SELECT SUBSTRING(v, 1) FROM sm

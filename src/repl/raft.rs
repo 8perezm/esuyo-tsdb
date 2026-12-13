@@ -1,0 +1,2811 @@
+//! Phase 6 Raft consensus (Openraft 0.9.26) over the existing WAL and
+//! TCP transport. See `docs/RAFT.md` for the design.
+//!
+//! Mapping maintained throughout this module:
+//! - Raft log index + 1 == WAL `seq` (Openraft indexes start at 0, WAL
+//!   seqs start at 1; both are contiguous). Status reporting converts
+//!   back to WAL-seq space so `commit_index`/`applied_seq` agree.
+//! - Raft entry term (`LogId.leader_id.term`) == WAL record `term`.
+//! - `applied_seq` mirrors the state machine's last-applied index; the
+//!   column store only ever contains committed entries because the
+//!   Openraft state machine applies nothing before `commit_index`.
+//!
+//! Entry/WAL encoding: `Normal(RaftData)` carries `[kind_byte][payload]`
+//! (the existing `RecordKind` encoding); a whole statement is a single
+//! `Batch` record exactly as in manual mode. `Blank` maps to `Noop`.
+//! `Membership(m)` maps to `RecordKind::RaftMembership` (serde JSON of
+//! the membership), a column-apply no-op.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Cursor, Write};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+
+use openraft::error::{
+    CheckIsLeaderError, ClientWriteError, Fatal, RPCError, RaftError, RemoteError, StreamingError,
+    Timeout as RaftTimeout, Unreachable,
+};
+use openraft::network::{Backoff, RPCOption, RPCTypes};
+use openraft::storage::{RaftLogStorage, RaftStateMachine};
+use openraft::{
+    BasicNode, CommittedLeaderId, Config, EntryPayload, LogId, Membership, RaftLogReader,
+    RaftNetwork, RaftNetworkFactory, RaftSnapshotBuilder, Snapshot, SnapshotMeta, SnapshotPolicy,
+    StorageError, StoredMembership, Vote,
+};
+
+use super::snapshot::{create_snapshot, SnapshotReceiver};
+
+use super::log::Wal;
+use super::net;
+use super::record::{decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind};
+use super::state::{RaftStatusInfo, ReplState, Role};
+use crate::error::{Error, Result};
+use crate::types::Date;
+
+/// Client request payload carried by Raft log entries: a single WAL
+/// record kind encoded as `[kind_byte][encode_payload(kind)]`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RaftData(pub Vec<u8>);
+
+openraft::declare_raft_types!(
+    pub TypeConfig:
+        D = RaftData,
+        R = u64,
+);
+
+pub type RaftHandle = openraft::Raft<TypeConfig>;
+pub type RaftEntry = openraft::Entry<TypeConfig>;
+
+/// Leader-read mode (`--raft-read-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RaftReadMode {
+    #[default]
+    ReadIndex,
+    Lease,
+    None,
+}
+impl RaftReadMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "readindex" => Some(RaftReadMode::ReadIndex),
+            "lease" => Some(RaftReadMode::Lease),
+            "none" => Some(RaftReadMode::None),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RaftReadMode::ReadIndex => "readindex",
+            RaftReadMode::Lease => "lease",
+            RaftReadMode::None => "none",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Fault injection (in-process tests): per directed-edge drop/delay,
+// apply pause, and a one-shot apply failure (crash-drop hook).
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EdgeFault {
+    drop: bool,
+    delay_ms: u64,
+}
+
+/// In-process network/apply fault control shared between the network
+/// layer, the state machine, and tests. Not used in production paths
+/// beyond an atomic-flag / map lookup per RPC.
+#[derive(Debug, Default)]
+pub struct FaultControl {
+    edges: Mutex<HashMap<(u64, u64), EdgeFault>>,
+    apply_paused: AtomicBool,
+    fail_next_apply: AtomicBool,
+}
+
+impl FaultControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set a fault on the directed edge `from -> to`.
+    pub fn set_edge(&self, from: u64, to: u64, drop: bool, delay_ms: u64) {
+        let mut g = match self.edges.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if drop || delay_ms > 0 {
+            g.insert((from, to), EdgeFault { drop, delay_ms });
+        } else {
+            g.remove(&(from, to));
+        }
+    }
+
+    /// Cut (drop all traffic) both directions between two nodes.
+    pub fn cut(&self, a: u64, b: u64) {
+        self.set_edge(a, b, true, 0);
+        self.set_edge(b, a, true, 0);
+    }
+
+    /// Heal a previously cut pair.
+    pub fn heal(&self, a: u64, b: u64) {
+        self.set_edge(a, b, false, 0);
+        self.set_edge(b, a, false, 0);
+    }
+
+    pub fn heal_all(&self) {
+        match self.edges.lock() {
+            Ok(mut g) => g.clear(),
+            Err(p) => p.into_inner().clear(),
+        }
+    }
+
+    fn edge(&self, from: u64, to: u64) -> EdgeFault {
+        let g = match self.edges.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.get(&(from, to)).copied().unwrap_or_default()
+    }
+
+    /// Pause state-machine apply (entries commit but do not apply
+    /// until resumed). Used to test commit-before-apply visibility.
+    pub fn set_apply_paused(&self, on: bool) {
+        self.apply_paused.store(on, Ordering::SeqCst);
+    }
+    pub fn apply_paused(&self) -> bool {
+        self.apply_paused.load(Ordering::SeqCst)
+    }
+
+    /// Arm a one-shot crash-drop: the next `apply()` applies its
+    /// entries and then fails with a storage error, which Openraft
+    /// treats as Fatal (the node fail-stops, simulating a crash-drop
+    /// of the apply path).
+    pub fn fail_next_apply(&self) {
+        self.fail_next_apply.store(true, Ordering::SeqCst);
+    }
+    fn take_fail_next_apply(&self) -> bool {
+        self.fail_next_apply.swap(false, Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RaftConfig {
+    pub raft_id: u64,
+    /// Membership peers: (raft id, advertised raft listen `host:port`).
+    pub peers: Vec<(u64, String)>,
+    /// Dial overrides (e.g. nemesis proxy addresses) per raft id.
+    pub dial_overrides: BTreeMap<u64, String>,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub heartbeat_ms: u64,
+    pub read_mode: RaftReadMode,
+    /// Client-write timeout in ms; 0 = derive from election timeouts.
+    pub write_timeout_ms: u64,
+    pub secret: Option<Vec<u8>>,
+    pub faults: Arc<FaultControl>,
+}
+
+impl RaftConfig {
+    pub fn write_timeout(&self) -> Duration {
+        if self.write_timeout_ms > 0 {
+            Duration::from_millis(self.write_timeout_ms)
+        } else {
+            // Generous: well above a healthy election+commit round,
+            // short enough that a partitioned leader's writes fail
+            // as OutcomeUnknown rather than hanging clients.
+            Duration::from_millis(self.election_timeout_max_ms.saturating_mul(4).max(2_000))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Raft meta file (vote / purged / committed / membership / snapshot),
+// a sibling of the data root so snapshot root-swaps never touch it.
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct RaftMeta {
+    vote: Option<Vote<u64>>,
+    purged: Option<LogId<u64>>,
+    committed: Option<LogId<u64>>,
+    membership: Option<StoredMembership<u64, BasicNode>>,
+    snapshot: Option<LogId<u64>>,
+    /// term -> leader node id, recorded on every log append BEFORE
+    /// the WAL write. WAL records carry only the term, but Openraft
+    /// `LogId`s also carry the proposing leader's node id and must
+    /// compare/hash identically after a restart.
+    #[serde(default)]
+    term_leaders: BTreeMap<u64, u64>,
+}
+
+impl RaftMeta {
+    fn leader_node(&self, term: u64) -> u64 {
+        self.term_leaders.get(&term).copied().unwrap_or(0)
+    }
+}
+
+pub(crate) struct RaftMetaFile {
+    path: PathBuf,
+    inner: Mutex<RaftMeta>,
+    counter: std::sync::atomic::AtomicU64,
+    /// `save_committed` calls since the last durable persist (tiered
+    /// persistence, Phase 7b): committed index advances on every
+    /// commit, but only the in-memory value is read back on the hot
+    /// path; the file is rewritten every 128 saves (and on any other
+    /// `update`, which persists the whole meta including committed).
+    /// A restart therefore replays at most 127 already-applied entries
+    /// idempotently through the positional apply.
+    committed_since_persist: std::sync::atomic::AtomicU64,
+}
+
+impl RaftMetaFile {
+    fn open(state: &ReplState) -> std::io::Result<Arc<Self>> {
+        let path = meta_path(state);
+        let meta = if path.exists() {
+            let bytes = std::fs::read(&path)?;
+            serde_json::from_slice::<RaftMeta>(&bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        } else {
+            RaftMeta::default()
+        };
+        Ok(Arc::new(RaftMetaFile {
+            path,
+            inner: Mutex::new(meta),
+            counter: std::sync::atomic::AtomicU64::new(0),
+            committed_since_persist: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    fn snapshot(&self) -> RaftMeta {
+        match self.inner.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    fn persist_locked(&self, meta: &RaftMeta) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let body = serde_json::to_vec(meta)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("tmp-{}-{n}", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    fn update<F: FnOnce(&mut RaftMeta)>(&self, f: F) -> std::io::Result<()> {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        f(&mut g);
+        let res = self.persist_locked(&g.clone());
+        if res.is_ok() {
+            self.committed_since_persist
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Tiered `save_committed` (Phase 7b): update the in-memory value
+    /// on every call; persist to disk every 128 calls (or when the
+    /// committed index clears). Vote/term-leader updates still persist
+    /// immediately via [`Self::update`].
+    fn update_committed(&self, committed: Option<LogId<u64>>) -> std::io::Result<()> {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.committed = committed;
+        let n = self
+            .committed_since_persist
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if committed.is_none() || n.is_multiple_of(128) {
+            let res = self.persist_locked(&g.clone());
+            if res.is_ok() {
+                self.committed_since_persist
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            return res;
+        }
+        Ok(())
+    }
+}
+
+fn meta_path(state: &ReplState) -> PathBuf {
+    let root = state.root();
+    if !root.as_os_str().is_empty() {
+        if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
+            return parent.join(format!("{}.raft_meta.json", name.to_string_lossy()));
+        }
+        return root.join(".raft_meta.json");
+    }
+    // In-memory engine with an explicit WAL dir: sibling of the wal dir.
+    let wal = state.wal_dir();
+    match (wal.parent(), wal.file_name()) {
+        (Some(p), Some(n)) => p.join(format!("{}.raft_meta.json", n.to_string_lossy())),
+        _ => PathBuf::from("raft_meta.json"),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Entry <-> WAL record conversion
+// ---------------------------------------------------------------------
+
+fn make_log_id(term: u64, leader_node: u64, index: u64) -> LogId<u64> {
+    LogId::new(CommittedLeaderId::new(term, leader_node), index)
+}
+
+#[allow(clippy::result_large_err)]
+fn entry_to_record(entry: &RaftEntry) -> std::result::Result<LogRecord, StorageError<u64>> {
+    let kind = match &entry.payload {
+        EntryPayload::Blank => RecordKind::Noop,
+        EntryPayload::Normal(data) => {
+            if data.0.is_empty() {
+                return Err(io_subject(
+                    openraft::ErrorSubject::Log(entry.log_id),
+                    openraft::ErrorVerb::Write,
+                    "empty RaftData payload".to_string(),
+                ));
+            }
+            let kind_byte = data.0[0];
+            decode_payload(kind_byte, &data.0[1..]).map_err(|e| {
+                io_subject(
+                    openraft::ErrorSubject::Log(entry.log_id),
+                    openraft::ErrorVerb::Write,
+                    format!("bad Normal payload: {e}"),
+                )
+            })?
+        }
+        EntryPayload::Membership(m) => {
+            let bytes = serde_json::to_vec(m).map_err(|e| {
+                io_subject(
+                    openraft::ErrorSubject::Log(entry.log_id),
+                    openraft::ErrorVerb::Write,
+                    format!("membership serialize: {e}"),
+                )
+            })?;
+            RecordKind::RaftMembership { bytes }
+        }
+    };
+    Ok(LogRecord::new(
+        entry.log_id.index.saturating_add(1),
+        entry.log_id.leader_id.term,
+        kind,
+    ))
+}
+
+#[allow(clippy::result_large_err)]
+fn record_to_entry(
+    rec: &LogRecord,
+    meta: &RaftMeta,
+) -> std::result::Result<RaftEntry, StorageError<u64>> {
+    let log_id = make_log_id(
+        rec.term,
+        meta.leader_node(rec.term),
+        rec.seq.saturating_sub(1),
+    );
+    let payload = match &rec.kind {
+        RecordKind::Noop => EntryPayload::Blank,
+        RecordKind::RaftMembership { bytes } => {
+            let m: Membership<u64, BasicNode> = serde_json::from_slice(bytes).map_err(|e| {
+                io_subject(
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Read,
+                    format!("membership deserialize: {e}"),
+                )
+            })?;
+            EntryPayload::Membership(m)
+        }
+        other => {
+            let body = encode_payload(other).map_err(|e| {
+                io_subject(
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Read,
+                    format!("encode record: {e}"),
+                )
+            })?;
+            let mut data = Vec::with_capacity(1 + body.len());
+            data.push(kind_byte_of(other));
+            data.extend_from_slice(&body);
+            EntryPayload::Normal(RaftData(data))
+        }
+    };
+    Ok(RaftEntry { log_id, payload })
+}
+
+fn io_subject(
+    subject: openraft::ErrorSubject<u64>,
+    verb: openraft::ErrorVerb,
+    msg: String,
+) -> StorageError<u64> {
+    StorageError::from_io_error(subject, verb, std::io::Error::other(msg))
+}
+
+fn map_storage_err(
+    e: Error,
+    subject: openraft::ErrorSubject<u64>,
+    verb: openraft::ErrorVerb,
+) -> StorageError<u64> {
+    match e {
+        Error::Io(ioe) => StorageError::from_io_error(subject, verb, ioe),
+        other => io_subject(subject, verb, other.to_string()),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn get_wal(state: &ReplState) -> std::result::Result<Arc<Wal>, StorageError<u64>> {
+    state.wal().ok_or_else(|| {
+        io_subject(
+            openraft::ErrorSubject::Store,
+            openraft::ErrorVerb::Read,
+            "WAL not open on this node".to_string(),
+        )
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn last_log_id_of(
+    state: &ReplState,
+    meta: &RaftMeta,
+) -> std::result::Result<Option<LogId<u64>>, StorageError<u64>> {
+    let wal = match state.wal() {
+        Some(w) => w,
+        None => return Ok(meta.purged.or(meta.snapshot)),
+    };
+    let last = wal.last_seq();
+    if last == 0 {
+        return Ok(meta.purged.or(meta.snapshot));
+    }
+    let term = wal.term_at(last).unwrap_or_else(|| state.term());
+    Ok(Some(make_log_id(
+        term,
+        meta.leader_node(term),
+        last.saturating_sub(1),
+    )))
+}
+
+#[allow(clippy::result_large_err)]
+fn purged_log_id_of(
+    state: &ReplState,
+    meta: &RaftMeta,
+) -> std::result::Result<Option<LogId<u64>>, StorageError<u64>> {
+    if let Some(p) = meta.purged {
+        return Ok(Some(p));
+    }
+    if let Some(s) = meta.snapshot {
+        // Snapshot installed (WAL reset to the snapshot seq) but the
+        // purged marker not yet persisted (crash window in
+        // install_snapshot): the wal floor then sits exactly one
+        // past the snapshot, i.e. raft index == first_seq - 2.
+        if let Some(wal) = state.wal() {
+            let first = wal.first_seq();
+            if first >= 2 && s.index == first - 2 {
+                return Ok(Some(s));
+            }
+        }
+    }
+    Ok(meta.purged)
+}
+
+/// Scan retained WAL entries for the newest membership at or below
+/// `upto`, seeded with the persisted membership. Used at startup and
+/// snapshot build so a crash between column-apply and meta persist
+/// still recovers the right membership from the log itself.
+fn scan_membership(
+    state: &ReplState,
+    meta: &RaftMeta,
+    upto: u64,
+) -> StoredMembership<u64, BasicNode> {
+    let mut best: StoredMembership<u64, BasicNode> = meta.membership.clone().unwrap_or_default();
+    let wal = match state.wal() {
+        Some(w) => w,
+        None => return best,
+    };
+    // `upto` is a WAL seq; scan wal seqs after the persisted
+    // membership's wal seq (= raft index + 1).
+    let mut seq = match best.log_id() {
+        Some(l) => l.index.saturating_add(2).max(wal.first_seq()),
+        None => wal.first_seq(),
+    };
+    while seq <= upto && seq <= wal.last_seq() {
+        match wal.read_at(seq) {
+            Ok(Some(rec)) => {
+                if let RecordKind::RaftMembership { bytes } = &rec.kind {
+                    if let Ok(m) = serde_json::from_slice::<Membership<u64, BasicNode>>(bytes) {
+                        best = StoredMembership::new(
+                            Some(make_log_id(
+                                rec.term,
+                                meta.leader_node(rec.term),
+                                rec.seq.saturating_sub(1),
+                            )),
+                            m,
+                        );
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+        seq += 1;
+    }
+    best
+}
+
+// ---------------------------------------------------------------------
+// Log store
+// ---------------------------------------------------------------------
+
+pub struct RaftLogStore {
+    state: Arc<ReplState>,
+    meta: Arc<RaftMetaFile>,
+}
+
+impl RaftLogStore {
+    pub(crate) fn new(state: Arc<ReplState>, meta: Arc<RaftMetaFile>) -> Self {
+        RaftLogStore { state, meta }
+    }
+
+    fn reader(&self) -> RaftLogReaderImpl {
+        RaftLogReaderImpl {
+            state: Arc::clone(&self.state),
+            meta: Arc::clone(&self.meta),
+        }
+    }
+}
+
+pub struct RaftLogReaderImpl {
+    state: Arc<ReplState>,
+    meta: Arc<RaftMetaFile>,
+}
+
+impl RaftLogReaderImpl {
+    #[allow(clippy::result_large_err)]
+    fn fetch_range(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+    ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
+        let wal = match self.state.wal() {
+            Some(w) => w,
+            None => return Ok(Vec::new()),
+        };
+        let meta = self.meta.snapshot();
+        // Range is in Raft indexes; WAL seq = index + 1. The first
+        // retained wal seq is max(purged raft index + 2, wal floor).
+        let purged_floor_wal = meta.purged.map(|l| l.index.saturating_add(2)).unwrap_or(1);
+        let floor = purged_floor_wal.max(wal.first_seq());
+        let from = start.saturating_add(1).max(floor);
+        let to = end_exclusive
+            .saturating_add(1)
+            .min(wal.last_seq().saturating_add(1));
+        let mut out = Vec::new();
+        let mut seq = from;
+        while seq < to {
+            match wal.read_at(seq) {
+                Ok(Some(rec)) => out.push(record_to_entry(&rec, &meta)?),
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(map_storage_err(
+                        e,
+                        openraft::ErrorSubject::LogIndex(seq),
+                        openraft::ErrorVerb::Read,
+                    ))
+                }
+            }
+            seq += 1;
+        }
+        Ok(out)
+    }
+}
+
+impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
+    async fn try_get_log_entries<
+        RB: std::ops::RangeBounds<u64> + Clone + std::fmt::Debug + openraft::OptionalSend,
+    >(
+        &mut self,
+        range: RB,
+    ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
+        let start = match range.start_bound() {
+            Bound::Included(&s) => s,
+            Bound::Excluded(&s) => s.saturating_add(1),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&e) => e.saturating_add(1),
+            Bound::Excluded(&e) => e,
+            Bound::Unbounded => u64::MAX,
+        };
+        self.fetch_range(start, end)
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
+        let capped = end.min(start.saturating_add(500));
+        self.fetch_range(start, capped)
+    }
+}
+
+impl RaftLogReader<TypeConfig> for RaftLogStore {
+    async fn try_get_log_entries<
+        RB: std::ops::RangeBounds<u64> + Clone + std::fmt::Debug + openraft::OptionalSend,
+    >(
+        &mut self,
+        range: RB,
+    ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
+        let mut reader = self.reader();
+        reader.try_get_log_entries(range).await
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
+        let mut reader = self.reader();
+        reader.limited_get_log_entries(start, end).await
+    }
+}
+
+impl RaftLogStorage<TypeConfig> for RaftLogStore {
+    type LogReader = RaftLogReaderImpl;
+
+    async fn get_log_state(
+        &mut self,
+    ) -> std::result::Result<openraft::LogState<TypeConfig>, StorageError<u64>> {
+        let meta = self.meta.snapshot();
+        let last = last_log_id_of(&self.state, &meta)?;
+        let purged = purged_log_id_of(&self.state, &meta)?;
+        Ok(openraft::LogState {
+            last_purged_log_id: purged,
+            last_log_id: last.or(purged),
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.reader()
+    }
+
+    async fn save_vote(&mut self, vote: &Vote<u64>) -> std::result::Result<(), StorageError<u64>> {
+        let v = *vote;
+        let term = v.leader_id().term;
+        let node = v.leader_id().node_id;
+        self.meta
+            .update(|m| {
+                m.vote = Some(v);
+                // Only a committed vote identifies the term's leader.
+                // Pre-votes (committed=false) are probes for candidates
+                // that may never lead; recording them would poison
+                // term_leaders and fabricate wrong LogIds for entries
+                // already in the WAL. Log append overwrites this from
+                // the entry's own leader id regardless.
+                if v.is_committed() {
+                    m.term_leaders.insert(term, node);
+                }
+            })
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Vote,
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
+            })
+    }
+
+    async fn read_vote(&mut self) -> std::result::Result<Option<Vote<u64>>, StorageError<u64>> {
+        Ok(self.meta.snapshot().vote)
+    }
+
+    async fn save_committed(
+        &mut self,
+        committed: Option<LogId<u64>>,
+    ) -> std::result::Result<(), StorageError<u64>> {
+        self.meta.update_committed(committed).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Store,
+                openraft::ErrorVerb::Write,
+                e,
+            )
+        })
+    }
+
+    async fn read_committed(
+        &mut self,
+    ) -> std::result::Result<Option<LogId<u64>>, StorageError<u64>> {
+        Ok(self.meta.snapshot().committed)
+    }
+
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: openraft::storage::LogFlushed<TypeConfig>,
+    ) -> std::result::Result<(), StorageError<u64>>
+    where
+        I: IntoIterator<Item = RaftEntry> + openraft::OptionalSend,
+        I::IntoIter: openraft::OptionalSend,
+    {
+        let entries: Vec<RaftEntry> = entries.into_iter().collect();
+        // Persist term -> leader node BEFORE the WAL write, so a
+        // restarted node reconstructs identical LogIds for entries
+        // that may already be durable in the WAL. Fail-stop on error:
+        // never let the WAL hold an entry we could not name correctly.
+        {
+            let cur = self.meta.snapshot();
+            let mut additions: Vec<(u64, u64)> = Vec::new();
+            for e in &entries {
+                let t = e.log_id.leader_id.term;
+                let n = e.log_id.leader_id.node_id;
+                if cur.leader_node(t) != n && !additions.iter().any(|&(at, _)| at == t) {
+                    additions.push((t, n));
+                }
+            }
+            if !additions.is_empty() {
+                let persist = self.meta.update(|m| {
+                    for (t, n) in &additions {
+                        m.term_leaders.insert(*t, *n);
+                    }
+                });
+                if let Err(e) = persist {
+                    let se = StorageError::from_io_error(
+                        openraft::ErrorSubject::Store,
+                        openraft::ErrorVerb::Write,
+                        e,
+                    );
+                    callback.log_io_completed(Err(std::io::Error::other(se.to_string())));
+                    return Err(se);
+                }
+            }
+        }
+        let wal = match get_wal(&self.state) {
+            Ok(w) => w,
+            Err(e) => {
+                callback.log_io_completed(Err(std::io::Error::other(e.to_string())));
+                return Err(e);
+            }
+        };
+        let do_append = |wal: &Wal| -> std::result::Result<(), Error> {
+            // Remember the pre-append tail so a failed append (e.g. an
+            // fsync failure after the frames were written) can be
+            // rolled back: fail-stop must never leave an unacked,
+            // unsynced batch in the log where a restarted node could
+            // later commit it. Entries already present before this
+            // call (append_at Ok(false)) are untouched.
+            let prev_last = wal.last_seq();
+            let mut failure: Option<Error> = None;
+            for entry in &entries {
+                let rec = match entry_to_record(entry) {
+                    Ok(r) => r,
+                    Err(se) => {
+                        failure = Some(Error::Io(std::io::Error::other(se.to_string())));
+                        break;
+                    }
+                };
+                if let Err(e) = wal.append_at(&rec) {
+                    failure = Some(e);
+                    break;
+                }
+            }
+            // Every quorum-counted entry must be fsynced before the
+            // callback (and therefore any AppendEntries success or
+            // commit advancement) reports it durable.
+            if failure.is_none() {
+                if let Err(e) = wal.sync() {
+                    failure = Some(e);
+                }
+            }
+            if let Some(e) = failure {
+                if wal.last_seq() > prev_last {
+                    let _ = wal.truncate_after(prev_last);
+                }
+                return Err(e);
+            }
+            Ok(())
+        };
+        match do_append(&wal) {
+            Ok(()) => {
+                callback.log_io_completed(Ok(()));
+                Ok(())
+            }
+            Err(e) => {
+                let ioe = match &e {
+                    Error::Io(ioe) => std::io::Error::new(
+                        ioe.kind(),
+                        format!("raft log append/sync failed: {ioe}"),
+                    ),
+                    other => std::io::Error::other(format!("raft log append/sync failed: {other}")),
+                };
+                let subject = entries
+                    .first()
+                    .map(|en| openraft::ErrorSubject::Log(en.log_id))
+                    .unwrap_or(openraft::ErrorSubject::Logs);
+                let se = StorageError::from_io_error(subject, openraft::ErrorVerb::Write, ioe);
+                callback.log_io_completed(Err(std::io::Error::other(se.to_string())));
+                Err(se)
+            }
+        }
+    }
+
+    async fn truncate(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
+        let wal = get_wal(&self.state)?;
+        // Already-purged region: nothing retained to truncate.
+        if let Some(w) = self.state.wal() {
+            if log_id.index + 1 < w.first_seq() {
+                return Ok(());
+            }
+        }
+        // Keep raft indexes < log_id.index == wal seqs <= log_id.index
+        // (wal seq = raft index + 1), i.e. truncate_after(log_id.index)
+        // in wal-seq terms; log_id.index == 0 clears the whole log.
+        wal.truncate_after(log_id.index).map_err(|e| {
+            map_storage_err(
+                e,
+                openraft::ErrorSubject::Log(log_id),
+                openraft::ErrorVerb::Delete,
+            )
+        })
+    }
+
+    async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
+        let wal = get_wal(&self.state)?;
+        // Phase 7f: persist the purged marker BEFORE compacting the
+        // WAL. The old order (compact, then persist) had a crash
+        // window: a kill between the two left meta.purged behind the
+        // WAL floor, and the restarted node failed startup with
+        // "expected log entries [purged+1, last], got [None, None)"
+        // (observed on a reused repro dir: purge to 391 compacted,
+        // kill landed before meta.purged=391 persisted, restart read
+        // meta.purged=327 against a WAL floored at 393). Meta ahead
+        // of the WAL is the safe direction: the records are still
+        // there on restart and a later purge reclaims them.
+        let lid = log_id;
+        self.meta.update(|m| m.purged = Some(lid)).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Log(log_id),
+                openraft::ErrorVerb::Write,
+                e,
+            )
+        })?;
+        // Purge raft indexes <= log_id.index == wal seqs <= index+1:
+        // compact_before deletes wal seqs < index+2.
+        wal.compact_before(log_id.index.saturating_add(2))
+            .map_err(|e| {
+                map_storage_err(
+                    e,
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Delete,
+                )
+            })
+    }
+}
+
+// ---------------------------------------------------------------------
+// State machine
+// ---------------------------------------------------------------------
+
+type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
+
+pub struct RaftSM {
+    engine: Arc<crate::Engine>,
+    state: Arc<ReplState>,
+    meta: Arc<RaftMetaFile>,
+    faults: Arc<FaultControl>,
+    cache: SnapshotCache,
+}
+
+impl RaftSM {
+    pub(crate) fn new(
+        engine: Arc<crate::Engine>,
+        state: Arc<ReplState>,
+        meta: Arc<RaftMetaFile>,
+        faults: Arc<FaultControl>,
+    ) -> Self {
+        RaftSM {
+            engine,
+            state,
+            meta,
+            faults,
+            cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn cache_write(&self, snap: Snapshot<TypeConfig>) {
+        match self.cache.write() {
+            Ok(mut g) => *g = Some(snap),
+            Err(p) => *p.into_inner() = Some(snap),
+        }
+    }
+}
+
+impl RaftStateMachine<TypeConfig> for RaftSM {
+    type SnapshotBuilder = SnapshotBuilderImpl;
+
+    async fn applied_state(
+        &mut self,
+    ) -> std::result::Result<
+        (Option<LogId<u64>>, StoredMembership<u64, BasicNode>),
+        StorageError<u64>,
+    > {
+        let meta = self.meta.snapshot();
+        let applied = self.state.applied_seq();
+        // `applied` is a WAL seq; the raft index is one less.
+        let last_applied = if applied == 0 {
+            None
+        } else {
+            let raft_index = applied - 1;
+            // Prefer a persisted whole LogId (snapshot/purged) when it
+            // covers exactly this index: it carries the true leader
+            // node id even if the WAL record itself was purged.
+            if let Some(l) = meta.snapshot.filter(|l| l.index == raft_index) {
+                Some(l)
+            } else if let Some(l) = meta.purged.filter(|l| l.index == raft_index) {
+                Some(l)
+            } else {
+                let term = self
+                    .state
+                    .wal()
+                    .and_then(|w| w.term_at(applied))
+                    .unwrap_or_else(|| self.state.term());
+                Some(make_log_id(term, meta.leader_node(term), raft_index))
+            }
+        };
+        let membership = scan_membership(&self.state, &meta, applied);
+        Ok((last_applied, membership))
+    }
+
+    async fn apply<I>(&mut self, entries: I) -> std::result::Result<Vec<u64>, StorageError<u64>>
+    where
+        I: IntoIterator<Item = RaftEntry> + openraft::OptionalSend,
+        I::IntoIter: openraft::OptionalSend,
+    {
+        // Fault-injection apply pause (tests only effect: blocks this
+        // dedicated SM worker task, never the Raft core).
+        while self.faults.apply_paused() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut responses = Vec::new();
+        for entry in entries {
+            let log_id = entry.log_id;
+            let rec = entry_to_record(&entry)?;
+            self.engine.apply_log_record(&rec).map_err(|e| {
+                map_storage_err(
+                    e,
+                    openraft::ErrorSubject::Apply(log_id),
+                    openraft::ErrorVerb::Write,
+                )
+            })?;
+            let _ = self.state.note_write(rec.seq);
+            if let EntryPayload::Membership(m) = &entry.payload {
+                let sm = StoredMembership::new(Some(log_id), m.clone());
+                self.meta
+                    .update(|meta| meta.membership = Some(sm))
+                    .map_err(|e| {
+                        StorageError::from_io_error(
+                            openraft::ErrorSubject::Apply(log_id),
+                            openraft::ErrorVerb::Write,
+                            e,
+                        )
+                    })?;
+            }
+            responses.push(log_id.index);
+        }
+        if self.faults.take_fail_next_apply() {
+            return Err(io_subject(
+                openraft::ErrorSubject::StateMachine,
+                openraft::ErrorVerb::Write,
+                "injected apply failure (fail_next_apply)".to_string(),
+            ));
+        }
+        Ok(responses)
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        SnapshotBuilderImpl {
+            engine: Arc::clone(&self.engine),
+            state: Arc::clone(&self.state),
+            meta: Arc::clone(&self.meta),
+            cache: Arc::clone(&self.cache),
+        }
+    }
+
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
+        Ok(Box::new(Cursor::new(Vec::new())))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        snapshot: Box<Cursor<Vec<u8>>>,
+    ) -> std::result::Result<(), StorageError<u64>> {
+        let bytes = snapshot.into_inner();
+        let (manifest, files) = unpackage_snapshot(&bytes).map_err(|e| {
+            io_subject(
+                openraft::ErrorSubject::Snapshot(Some(meta.signature())),
+                openraft::ErrorVerb::Read,
+                format!("bad raft snapshot package: {e}"),
+            )
+        })?;
+        // Persist snapshot identity/membership before the root swap so
+        // a crash mid-install still recovers the snapshot membership;
+        // purged is recorded after the swap completes.
+        let m_clone = meta.clone();
+        self.meta
+            .update(|m| {
+                m.snapshot = m_clone.last_log_id;
+                m.membership = Some(m_clone.last_membership.clone());
+            })
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Snapshot(None),
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
+            })?;
+        let engine = Arc::clone(&self.engine);
+        let state = Arc::clone(&self.state);
+        let install_res: Result<()> = (move || {
+            let receiver = SnapshotReceiver::new(engine, state, manifest.clone(), false)?;
+            for (path, data) in &files {
+                receiver.receive_file(path, data)?;
+            }
+            receiver.finish()
+        })();
+        install_res.map_err(|e| {
+            map_storage_err(
+                e,
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+            )
+        })?;
+        let purged = meta.last_log_id;
+        self.meta.update(|m| m.purged = purged).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+                e,
+            )
+        })?;
+        self.cache_write(Snapshot {
+            meta: meta.clone(),
+            snapshot: Box::new(Cursor::new(bytes)),
+        });
+        Ok(())
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<u64>> {
+        let g = match self.cache.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        Ok(g.clone())
+    }
+}
+
+pub struct SnapshotBuilderImpl {
+    engine: Arc<crate::Engine>,
+    state: Arc<ReplState>,
+    meta: Arc<RaftMetaFile>,
+    cache: SnapshotCache,
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
+    async fn build_snapshot(
+        &mut self,
+    ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<u64>> {
+        let engine = Arc::clone(&self.engine);
+        let state = Arc::clone(&self.state);
+        let root = self
+            .engine
+            .root()
+            .ok_or_else(|| {
+                io_subject(
+                    openraft::ErrorSubject::Snapshot(None),
+                    openraft::ErrorVerb::Read,
+                    "snapshots require an on-disk engine".to_string(),
+                )
+            })?
+            .to_path_buf();
+        let snap_dir = root.join(".snapshots").join(format!(
+            "raft-{}-{}",
+            std::process::id(),
+            hex_suffix(&net::random_nonce())
+        ));
+        let dir_clone = snap_dir.clone();
+        let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
+            tokio::task::spawn_blocking(move || {
+                let manifest = create_snapshot(&engine, &state, &dir_clone)?;
+                let pkg = package_snapshot(&dir_clone, &manifest)?;
+                Ok((manifest, pkg))
+            })
+            .await
+            .map_err(|e| {
+                io_subject(
+                    openraft::ErrorSubject::Snapshot(None),
+                    openraft::ErrorVerb::Write,
+                    format!("snapshot task failed: {e}"),
+                )
+            })?;
+        let (manifest, pkg) = built.map_err(|e| {
+            map_storage_err(
+                e,
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+            )
+        })?;
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        let meta_snapshot = self.meta.snapshot();
+        let seq = manifest.seq;
+        let membership = scan_membership(&self.state, &meta_snapshot, seq);
+        let term = self
+            .state
+            .wal()
+            .and_then(|w| w.term_at(seq))
+            .unwrap_or(manifest.term);
+        let last_log_id = if seq == 0 {
+            None
+        } else {
+            // manifest.seq is a WAL seq; raft index is one less.
+            Some(make_log_id(term, meta_snapshot.leader_node(term), seq - 1))
+        };
+        let meta = SnapshotMeta {
+            last_log_id,
+            last_membership: membership,
+            snapshot_id: format!(
+                "raft-{seq}-{term}-{}-{}",
+                std::process::id(),
+                hex_suffix(&net::random_nonce())
+            ),
+        };
+        if let Some(l) = last_log_id {
+            let _ = self.meta.update(|m| m.snapshot = Some(l));
+        }
+        let snap = Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(pkg)),
+        };
+        match self.cache.write() {
+            Ok(mut g) => *g = Some(snap.clone()),
+            Err(p) => *p.into_inner() = Some(snap.clone()),
+        }
+        Ok(snap)
+    }
+}
+
+fn hex_suffix(bytes: &[u8]) -> String {
+    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+// Snapshot package: [u32 manifest_text_len][manifest text][u32 count]
+// then per file [u32 path_len][path bytes][u64 len][bytes]. The
+// manifest text format matches `snapshot::write_manifest_file`.
+fn package_snapshot(
+    dir: &Path,
+    manifest: &crate::repl::snapshot::SnapshotManifest,
+) -> Result<Vec<u8>> {
+    let mut text = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
+    for e in &manifest.entries {
+        text.push_str(&format!("file {:08x} {} {}\n", e.crc, e.len, e.path));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(&(manifest.entries.len() as u32).to_le_bytes());
+    for e in &manifest.entries {
+        let bytes = std::fs::read(dir.join(&e.path))?;
+        out.extend_from_slice(&(e.path.len() as u32).to_le_bytes());
+        out.extend_from_slice(e.path.as_bytes());
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+type SnapshotPackage = (
+    crate::repl::snapshot::SnapshotManifest,
+    Vec<(String, Vec<u8>)>,
+);
+
+fn unpackage_snapshot(bytes: &[u8]) -> Result<SnapshotPackage> {
+    let mut pos = 0usize;
+    let take_u32 = |pos: &mut usize| -> Result<u32> {
+        if bytes.len().saturating_sub(*pos) < 4 {
+            return Err(Error::CorruptLog("snapshot package truncated".into()));
+        }
+        let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap_or([0; 4]));
+        *pos += 4;
+        Ok(v)
+    };
+    let text_len = take_u32(&mut pos)? as usize;
+    if text_len > 16 * 1024 * 1024 || bytes.len().saturating_sub(pos) < text_len {
+        return Err(Error::CorruptLog(
+            "snapshot manifest length out of range".into(),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes[pos..pos + text_len])
+        .map_err(|_| Error::CorruptLog("snapshot manifest not utf8".into()))?
+        .to_string();
+    pos += text_len;
+    let manifest = crate::repl::snapshot::parse_manifest(&text)?;
+    let count = take_u32(&mut pos)? as usize;
+    if count > 1_000_000 {
+        return Err(Error::CorruptLog("snapshot file count out of range".into()));
+    }
+    let mut files = Vec::with_capacity(count);
+    for _ in 0..count {
+        let plen = take_u32(&mut pos)? as usize;
+        if plen == 0 || plen > 4096 || bytes.len().saturating_sub(pos) < plen {
+            return Err(Error::CorruptLog(
+                "snapshot path length out of range".into(),
+            ));
+        }
+        let path = std::str::from_utf8(&bytes[pos..pos + plen])
+            .map_err(|_| Error::CorruptLog("snapshot path not utf8".into()))?
+            .to_string();
+        pos += plen;
+        if bytes.len().saturating_sub(pos) < 8 {
+            return Err(Error::CorruptLog("snapshot package truncated".into()));
+        }
+        let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap_or([0; 8])) as usize;
+        pos += 8;
+        if len > 512 * 1024 * 1024 || bytes.len().saturating_sub(pos) < len {
+            return Err(Error::CorruptLog(
+                "snapshot file length out of range".into(),
+            ));
+        }
+        files.push((path, bytes[pos..pos + len].to_vec()));
+        pos += len;
+    }
+    Ok((manifest, files))
+}
+
+// ---------------------------------------------------------------------
+// Network: RPCs over the Challenge/Hello(HMAC)/Welcome handshake.
+// Phase 7f (Bug #21): the peer session is cached and reused across
+// RPCs (the server loops for the next RPC on the connection); it is
+// dropped on any transport/protocol error and redialed next call.
+// ---------------------------------------------------------------------
+
+pub struct RaftNetworkFactoryImpl {
+    secret: Option<Vec<u8>>,
+    self_id: u64,
+    dial: BTreeMap<u64, String>,
+    faults: Arc<FaultControl>,
+    meta: Arc<RaftMetaFile>,
+}
+
+impl RaftNetworkFactory<TypeConfig> for RaftNetworkFactoryImpl {
+    type Network = RaftNetworkImpl;
+
+    async fn new_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        let addr = self
+            .dial
+            .get(&target)
+            .cloned()
+            .unwrap_or_else(|| node.addr.clone());
+        RaftNetworkImpl {
+            secret: self.secret.clone(),
+            self_id: self.self_id,
+            target,
+            addr,
+            faults: Arc::clone(&self.faults),
+            meta: Arc::clone(&self.meta),
+            session: None,
+        }
+    }
+}
+
+pub struct RaftNetworkImpl {
+    secret: Option<Vec<u8>>,
+    self_id: u64,
+    target: u64,
+    addr: String,
+    faults: Arc<FaultControl>,
+    meta: Arc<RaftMetaFile>,
+    /// Cached peer session, reused across RPCs (Phase 7f Bug #21).
+    /// Returned to the cache only after a fully successful RPC
+    /// round trip; dropped on any error so the next call redials.
+    session: Option<net::ClientSession>,
+}
+
+type RpcErr = RPCError<u64, BasicNode, RaftError<u64>>;
+
+impl RaftNetworkImpl {
+    fn unreachable(&self, msg: String) -> RpcErr {
+        RPCError::Unreachable(Unreachable::new(&Error::Repl(msg)))
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn connect(&self, ttl: Duration) -> std::result::Result<net::ClientSession, RpcErr> {
+        let stream = match tokio::time::timeout(ttl, tokio::net::TcpStream::connect(&self.addr))
+            .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(RPCError::Unreachable(Unreachable::new(&e)));
+            }
+            Err(_) => {
+                return Err(RPCError::Unreachable(Unreachable::new(
+                    &std::io::Error::new(std::io::ErrorKind::TimedOut, "raft rpc connect timeout"),
+                )));
+            }
+        };
+        let session = tokio::time::timeout(
+            ttl,
+            net::connect_client_on_stream(&self.secret, &self.self_id.to_string(), 0, stream),
+        )
+        .await;
+        match session {
+            Ok(Ok(s)) => {
+                if s.welcome_node_id != self.target.to_string() {
+                    return Err(self.unreachable(format!(
+                        "raft peer {} answered as node {:?} (wrong node)",
+                        self.target, s.welcome_node_id
+                    )));
+                }
+                Ok(s)
+            }
+            Ok(Err(e)) => Err(RPCError::Unreachable(Unreachable::new(&e))),
+            Err(_) => Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::new(std::io::ErrorKind::TimedOut, "raft rpc handshake timeout"),
+            ))),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn roundtrip<T>(
+        &mut self,
+        req_ty: u8,
+        resp_ty: u8,
+        payload: &[u8],
+        ttl: Duration,
+        action: RPCTypes,
+    ) -> std::result::Result<T, RpcErr>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let fault = self.faults.edge(self.self_id, self.target);
+        if fault.drop {
+            return Err(self.unreachable(format!(
+                "injected fault: edge {}->{} dropped",
+                self.self_id, self.target
+            )));
+        }
+        if fault.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(fault.delay_ms)).await;
+        }
+        // Reuse the cached peer session when present (Phase 7f);
+        // redial only when absent (first call, or a previous call
+        // failed and dropped it).
+        let mut session = match self.session.take() {
+            Some(s) => s,
+            None => self.connect(ttl).await?,
+        };
+        if let Err(e) = net::write_frame(&mut session.write, req_ty, payload).await {
+            return Err(self.unreachable(e.to_string()));
+        }
+        let frame = tokio::time::timeout(ttl, net::read_frame(&mut session.read)).await;
+        match frame {
+            Err(_) => Err(RPCError::Timeout(RaftTimeout {
+                action,
+                id: self.self_id,
+                target: self.target,
+                timeout: ttl,
+            })),
+            Ok(Err(e)) => Err(self.unreachable(e.to_string())),
+            Ok(Ok(None)) => Err(self.unreachable("raft peer closed connection".to_string())),
+            Ok(Ok(Some((ty, body)))) => {
+                if ty == net::MSG_ERROR {
+                    let mut r = net::Reader::new(&body);
+                    let msg = r.string().unwrap_or_else(|_| "raft rpc error".to_string());
+                    return Err(self.unreachable(msg));
+                }
+                if ty != resp_ty {
+                    return Err(self.unreachable(format!(
+                        "raft peer replied with unexpected frame type {ty}"
+                    )));
+                }
+                match serde_json::from_slice::<T>(&body) {
+                    Ok(v) => {
+                        // Fully successful round trip: the stream is
+                        // in sync — cache it for the next RPC.
+                        self.session = Some(session);
+                        Ok(v)
+                    }
+                    Err(e) => Err(self.unreachable(format!("bad raft rpc response: {e}"))),
+                }
+            }
+        }
+    }
+}
+
+impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
+    async fn append_entries(
+        &mut self,
+        rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RpcErr> {
+        let payload = serde_json::to_vec(&rpc)
+            .map_err(|e| self.unreachable(format!("serialize append-entries: {e}")))?;
+        let res: std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RaftError<u64>> =
+            self.roundtrip(
+                net::MSG_RAFT_APPEND_REQ,
+                net::MSG_RAFT_APPEND_RESP,
+                &payload,
+                option.hard_ttl(),
+                RPCTypes::AppendEntries,
+            )
+            .await?;
+        res.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: openraft::raft::VoteRequest<u64>,
+        option: RPCOption,
+    ) -> std::result::Result<openraft::raft::VoteResponse<u64>, RpcErr> {
+        let payload = serde_json::to_vec(&rpc)
+            .map_err(|e| self.unreachable(format!("serialize vote: {e}")))?;
+        type VoteRes = std::result::Result<openraft::raft::VoteResponse<u64>, RaftError<u64>>;
+        let res: VoteRes = self
+            .roundtrip(
+                net::MSG_RAFT_VOTE_REQ,
+                net::MSG_RAFT_VOTE_RESP,
+                &payload,
+                option.hard_ttl(),
+                RPCTypes::Vote,
+            )
+            .await?;
+        res.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote<u64>,
+        snapshot: Snapshot<TypeConfig>,
+        _cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> std::result::Result<
+        openraft::raft::SnapshotResponse<u64>,
+        StreamingError<TypeConfig, Fatal<u64>>,
+    > {
+        let meta = snapshot.meta.clone();
+        let data = snapshot.snapshot.into_inner();
+        let mut payload = Vec::with_capacity(data.len() + 1024);
+        let vote_json = serde_json::to_vec(&vote).unwrap_or_default();
+        let meta_json = serde_json::to_vec(&meta).unwrap_or_default();
+        payload.extend_from_slice(&(vote_json.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&vote_json);
+        payload.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&meta_json);
+        // Sender's term->leader map: the installer's WAL will hold
+        // entries from terms it may never have appended itself, and
+        // it must fabricate identical LogIds for them (including if
+        // it later becomes leader and replicates them).
+        let tl_json = serde_json::to_vec(&self.meta.snapshot().term_leaders).unwrap_or_default();
+        payload.extend_from_slice(&(tl_json.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&tl_json);
+        payload.extend_from_slice(&data);
+        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
+        let res: SnapRes = self
+            .roundtrip(
+                net::MSG_RAFT_SNAPSHOT_REQ,
+                net::MSG_RAFT_SNAPSHOT_RESP,
+                &payload,
+                option.hard_ttl(),
+                RPCTypes::InstallSnapshot,
+            )
+            .await
+            .map_err(|e| match e {
+                RPCError::Timeout(t) => StreamingError::Timeout(t),
+                RPCError::Unreachable(u) => StreamingError::Unreachable(u),
+                RPCError::Network(n) => StreamingError::Network(n),
+                RPCError::PayloadTooLarge(p) => StreamingError::Unreachable(Unreachable::new(
+                    &std::io::Error::other(p.to_string()),
+                )),
+                RPCError::RemoteError(r) => StreamingError::RemoteError(RemoteError {
+                    target: r.target,
+                    target_node: r.target_node,
+                    source: match r.source {
+                        RaftError::Fatal(f) => f,
+                        RaftError::APIError(_) => Fatal::Stopped,
+                    },
+                }),
+            })?;
+        res.map_err(|f| StreamingError::RemoteError(RemoteError::new(self.target, f)))
+    }
+
+    fn backoff(&self) -> Backoff {
+        Backoff::new(std::iter::repeat(Duration::from_millis(100)))
+    }
+}
+
+// ---------------------------------------------------------------------
+// Runtime: bridge proposer, watcher, RPC handlers, admin ops.
+// ---------------------------------------------------------------------
+
+enum BridgeMsg {
+    Write {
+        data: RaftData,
+        reply: std::sync::mpsc::Sender<Result<u64>>,
+    },
+    Read {
+        reply: std::sync::mpsc::Sender<Result<Option<LogId<u64>>>>,
+    },
+    Admin {
+        op: String,
+        arg: String,
+        reply: std::sync::mpsc::Sender<std::result::Result<String, String>>,
+    },
+}
+
+/// Per-(table, date) positional-append pipeline counters (Phase 7b
+/// Raft write pipelining). The state machine applies appends
+/// positionally (`start_row` must equal the visible row count, a
+/// partial overlap slices the tail, and `start_row > count` is a
+/// fatal `LogGap`), so the log order of pipelined appends for one
+/// partition MUST equal their `start_row` reservation order. That is
+/// guaranteed by reserving start rows AND enqueueing the write to the
+/// bridge under one short submit lock; the bridge loop issues
+/// `client_write_ff` sends in receive order and only the *replies*
+/// (commit+apply confirmation) run concurrently.
+#[derive(Debug, Default)]
+struct PipeEntry {
+    next_start: u64,
+    in_flight: u64,
+}
+
+#[derive(Debug, Default)]
+struct PipelineInner {
+    entries: HashMap<(String, Date), PipeEntry>,
+    /// Set by any failed in-flight write; the next reserver drains
+    /// the pipeline, waits for the SM to apply everything in the
+    /// log, clears counters, and only then reseeds from visible
+    /// counts. Cleared together with `entries` at that point.
+    poisoned: bool,
+    /// A DDL barrier (create/drop/seal/close) is active: reservers
+    /// wait until it drops.
+    barrier: bool,
+}
+
+impl PipelineInner {
+    fn total_in_flight(&self) -> u64 {
+        self.entries.values().map(|e| e.in_flight).sum()
+    }
+}
+
+/// RAII DDL barrier guard: while held, no new append may reserve
+/// pipeline slots (the guard owns the pipeline submit lock), and
+/// `barrier` is set so any reserver that slips past the submit lock
+/// waits on the condvar. Dropping it clears the barrier and wakes
+/// reservers. Constructed only by
+/// [`RaftRuntime::pipeline_barrier_begin`] after the pipeline has
+/// drained and the counters were cleared.
+pub struct PipelineBarrierGuard<'a> {
+    rt: &'a RaftRuntime,
+    _submit: MutexGuard<'a, ()>,
+}
+
+impl Drop for PipelineBarrierGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.rt.lock_pipeline_inner();
+        inner.barrier = false;
+        self.rt.pipeline_cond.notify_all();
+    }
+}
+
+pub struct RaftRuntime {
+    raft: RaftHandle,
+    self_id: u64,
+    peers: BTreeMap<u64, String>,
+    read_mode: RaftReadMode,
+    write_timeout: Duration,
+    election_timeout_min_ms: u64,
+    election_timeout_max_ms: u64,
+    write_gate: Mutex<()>,
+    pipeline_inner: Mutex<PipelineInner>,
+    pipeline_cond: Condvar,
+    pipeline_submit_lock: Mutex<()>,
+    bridge_tx: tokio::sync::mpsc::UnboundedSender<BridgeMsg>,
+    faults: Arc<FaultControl>,
+    failed: Arc<AtomicBool>,
+    failed_reason: Arc<RwLock<Option<String>>>,
+    meta: Arc<RaftMetaFile>,
+}
+
+impl RaftRuntime {
+    pub fn raft_handle(&self) -> RaftHandle {
+        self.raft.clone()
+    }
+
+    pub fn self_id(&self) -> u64 {
+        self.self_id
+    }
+
+    pub fn faults(&self) -> Arc<FaultControl> {
+        Arc::clone(&self.faults)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    pub fn failed_reason(&self) -> Option<String> {
+        match self.failed_reason.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Serialize leader proposals (plan -> propose -> ack) on the
+    /// synchronous engine thread. Held by exec.rs write paths.
+    pub fn lock_write_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.write_gate.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn lock_pipeline_inner(&self) -> MutexGuard<'_, PipelineInner> {
+        match self.pipeline_inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn wait_pipeline_inner<'a>(
+        &self,
+        inner: MutexGuard<'a, PipelineInner>,
+    ) -> MutexGuard<'a, PipelineInner> {
+        match self.pipeline_cond.wait(inner) {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Take the pipeline submit lock. The holder reserves `start_row`s
+    /// AND enqueues the write(s) to the bridge before releasing it,
+    /// which makes Raft log order equal reservation order (see the
+    /// `PipelineInner` docs). Held only for the (fast) reserve +
+    /// enqueue, never across the commit/apply wait.
+    pub fn lock_pipeline_submit(&self) -> MutexGuard<'_, ()> {
+        match self.pipeline_submit_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Leader/failed precheck shared by serial and pipelined writes.
+    pub fn ensure_leader_for_write(&self) -> Result<()> {
+        if self.is_failed() {
+            return Err(Error::NotLeader(format!(
+                "node {} is in raft failed-stop state ({}); writes refused",
+                self.self_id,
+                self.failed_reason()
+                    .unwrap_or_else(|| "unknown".to_string())
+            )));
+        }
+        if !matches!(
+            self.raft.metrics().borrow().state,
+            openraft::ServerState::Leader
+        ) {
+            return Err(self.not_leader_error());
+        }
+        Ok(())
+    }
+
+    /// Reserve positional `start_row`s for `partitions`
+    /// ((table, date, rows) each) and return one start row per
+    /// partition, in order. CALLER MUST HOLD
+    /// [`Self::lock_pipeline_submit`].
+    ///
+    /// Seeding a missing (table, date) counter — first write after
+    /// the pipeline went idle, after a poison drain, or for a newly
+    /// seen partition — first waits until this leader's SM has
+    /// applied its whole log, then reads the visible count via
+    /// `visible`. Counters are cleared whenever the pipeline drains
+    /// to zero in-flight (see [`Self::pipeline_complete`]), so a
+    /// stale counter from a previous leadership term can never be
+    /// reused without reseeding.
+    pub fn pipeline_reserve(
+        &self,
+        state: &ReplState,
+        partitions: &[(String, Date, u64)],
+        visible: &dyn Fn(&str, Date) -> Result<u64>,
+    ) -> Result<Vec<u64>> {
+        let mut inner = self.lock_pipeline_inner();
+        loop {
+            if inner.barrier {
+                inner = self.wait_pipeline_inner(inner);
+                continue;
+            }
+            if inner.poisoned && inner.total_in_flight() > 0 {
+                inner = self.wait_pipeline_inner(inner);
+                continue;
+            }
+            if inner.poisoned {
+                // Drained but poisoned: resync counters against the
+                // fully-applied log before anyone reserves again.
+                drop(inner);
+                self.wait_applied_through_log(state)?;
+                inner = self.lock_pipeline_inner();
+                if inner.barrier || (inner.poisoned && inner.total_in_flight() > 0) {
+                    continue;
+                }
+                inner.entries.clear();
+                inner.poisoned = false;
+                continue;
+            }
+            let missing = partitions
+                .iter()
+                .any(|(t, d, _)| !inner.entries.contains_key(&(t.clone(), *d)));
+            if !missing {
+                break;
+            }
+            // Seed missing counters from visible counts. The SM must
+            // first apply everything in the log (a just-elected leader
+            // may hold committed-but-unapplied entries): waiting here
+            // — under the submit lock, inner lock dropped — cannot
+            // deadlock because completers and the SM apply task need
+            // only the inner lock / no locks.
+            drop(inner);
+            self.wait_applied_through_log(state)?;
+            inner = self.lock_pipeline_inner();
+            if inner.barrier || inner.poisoned {
+                continue;
+            }
+            // Phase 7f F: collect every visible count BEFORE
+            // seeding any entry, so a count error (e.g. corrupt
+            // partition) fails the reservation with no partial
+            // counter state left behind.
+            let mut seeds: Vec<((String, Date), u64)> = Vec::with_capacity(partitions.len());
+            for (t, d, _) in partitions {
+                seeds.push(((t.clone(), *d), visible(t, *d)?));
+            }
+            for (key, next_start) in seeds {
+                inner.entries.entry(key).or_insert_with(|| PipeEntry {
+                    next_start,
+                    in_flight: 0,
+                });
+            }
+            break;
+        }
+        let mut starts = Vec::with_capacity(partitions.len());
+        for (t, d, rows) in partitions {
+            let e = inner
+                .entries
+                .get_mut(&(t.clone(), *d))
+                .expect("pipeline_reserve: key seeded or present");
+            starts.push(e.next_start);
+            e.next_start = e.next_start.saturating_add(*rows);
+            e.in_flight += 1;
+        }
+        Ok(starts)
+    }
+
+    /// Record completion of one reserved submission (one entry per
+    /// (table, date) key, duplicates allowed). `ok=false` poisons
+    /// the pipeline: the next reserver drains, resyncs via
+    /// `wait_applied_through_log`, clears counters, and reseeds.
+    /// When the last in-flight write completes the counters are
+    /// cleared unconditionally, so the next submission always
+    /// reseeds from visible counts after an applied-through-log wait.
+    pub fn pipeline_complete(&self, keys: &[(String, Date)], ok: bool) {
+        {
+            let mut inner = self.lock_pipeline_inner();
+            for key in keys {
+                if let Some(e) = inner.entries.get_mut(key) {
+                    e.in_flight = e.in_flight.saturating_sub(1);
+                }
+            }
+            if !ok {
+                inner.poisoned = true;
+            }
+            if inner.total_in_flight() == 0 {
+                inner.entries.clear();
+            }
+        }
+        self.pipeline_cond.notify_all();
+    }
+
+    /// Begin a DDL barrier: block new pipeline reservations, wait
+    /// for every in-flight pipelined append to complete, wait for
+    /// the SM to apply the whole log, and clear the counters. The
+    /// returned guard ends the barrier on drop (RAII, so early
+    /// returns in DDL planning still end it). Callers (CREATE /
+    /// DROP / SEAL / CLOSE) take the write gate first, then this
+    /// barrier, then propose serially via `propose_blocking` while
+    /// holding the guard — pipelined appends can neither slip a
+    /// stale `start_row` past the DDL nor interleave with it.
+    pub fn pipeline_barrier_begin(&self, state: &ReplState) -> Result<PipelineBarrierGuard<'_>> {
+        let submit = self.lock_pipeline_submit();
+        {
+            let mut inner = self.lock_pipeline_inner();
+            while inner.total_in_flight() > 0 {
+                inner = self.wait_pipeline_inner(inner);
+            }
+            inner.barrier = true;
+        }
+        if let Err(e) = self.wait_applied_through_log(state) {
+            let mut inner = self.lock_pipeline_inner();
+            inner.barrier = false;
+            self.pipeline_cond.notify_all();
+            return Err(e);
+        }
+        {
+            let mut inner = self.lock_pipeline_inner();
+            inner.entries.clear();
+            inner.poisoned = false;
+        }
+        Ok(PipelineBarrierGuard {
+            rt: self,
+            _submit: submit,
+        })
+    }
+
+    /// Enqueue one statement for pipelined proposal WITHOUT waiting
+    /// for commit/apply; returns the reply receiver. The bridge
+    /// issues `client_write_ff` sends in enqueue order, so callers
+    /// that reserve start rows under the submit lock keep log order
+    /// == reservation order. Await with
+    /// [`Self::await_pipeline_reply`].
+    pub fn pipeline_submit(
+        &self,
+        entries: Vec<RecordKind>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<u64>>> {
+        self.ensure_leader_for_write()?;
+        let kind = if entries.len() == 1 {
+            entries.into_iter().next().unwrap_or(RecordKind::Noop)
+        } else {
+            RecordKind::Batch { entries }
+        };
+        let body = encode_payload(&kind)?;
+        let mut data = Vec::with_capacity(1 + body.len());
+        data.push(kind_byte_of(&kind));
+        data.extend_from_slice(&body);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bridge_tx
+            .send(BridgeMsg::Write {
+                data: RaftData(data),
+                reply: tx,
+            })
+            .map_err(|_| {
+                Error::OutcomeUnknown("raft bridge loop stopped; outcome unknown".to_string())
+            })?;
+        Ok(rx)
+    }
+
+    /// Await a [`Self::pipeline_submit`] reply with the standard
+    /// write-confirmation timeout.
+    pub fn await_pipeline_reply(&self, rx: std::sync::mpsc::Receiver<Result<u64>>) -> Result<u64> {
+        match rx.recv_timeout(self.write_timeout + Duration::from_secs(30)) {
+            Ok(res) => res,
+            Err(_) => Err(Error::OutcomeUnknown(
+                "raft write confirmation timed out internally; outcome unknown — re-read the linearizable count before retrying".to_string(),
+            )),
+        }
+    }
+
+    fn leader_name(&self, leader_id: Option<u64>) -> String {
+        match leader_id {
+            Some(id) => match self.peers.get(&id) {
+                Some(addr) => format!("leader {id} at {addr}"),
+                None => format!("leader {id}"),
+            },
+            None => "leader unknown".to_string(),
+        }
+    }
+
+    fn not_leader_error(&self) -> Error {
+        let m = self.raft.metrics().borrow().clone();
+        Error::NotLeader(format!(
+            "node {} is not the raft leader (state={:?}); current {}",
+            self.self_id,
+            m.state,
+            self.leader_name(m.current_leader)
+        ))
+    }
+
+    /// Block until this leader's state machine has applied every
+    /// entry currently in its log. A newly elected leader may hold
+    /// committed-but-unapplied entries; planning a statement against
+    /// the visible catalog/row counts before they apply would compute
+    /// stale positional `start_row`s (the batch then applies as a
+    /// fully-overlapping skip — acked but silently lost) or stale
+    /// table-existence answers. Caller holds the write gate; the SM
+    /// apply task progresses independently of the gate.
+    pub fn wait_applied_through_log(&self, state: &ReplState) -> Result<()> {
+        let deadline = std::time::Instant::now() + self.write_timeout + Duration::from_secs(30);
+        loop {
+            let applied = state.applied_seq();
+            let last = state.wal().map(|w| w.last_seq()).unwrap_or(0);
+            if applied >= last {
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::OutcomeUnknown(format!(
+                    "leader state machine lagging (applied_seq={applied} < wal_last_seq={last}); \
+                     statement not proposed — retry after re-reading"
+                )));
+            }
+            // Phase 7b: condvar wait (set_applied notifies) instead of
+            // a 5 ms poll; slice the wait so a growing log tail is
+            // re-read promptly.
+            let remain = deadline - now;
+            state.wait_for_seq(last, remain.min(Duration::from_millis(200)));
+        }
+    }
+
+    /// Propose one statement (already-built `RecordKind` entries:
+    /// a single entry, or a `Batch` when several) and wait until it
+    /// is committed AND applied on this leader. Caller must hold the
+    /// write gate. Errors: `NotLeader` when this node is not (or is
+    /// no longer) the leader; `OutcomeUnknown` when the write may
+    /// have committed but confirmation timed out or the node failed.
+    pub fn propose_blocking(&self, entries: Vec<RecordKind>) -> Result<u64> {
+        let rx = self.pipeline_submit(entries)?;
+        self.await_pipeline_reply(rx)
+    }
+
+    /// Linearizable-leader-read gate for SELECTs. No-op on followers
+    /// and when read mode is `none`.
+    pub fn ensure_leader_read_blocking(&self) -> Result<()> {
+        if self.read_mode == RaftReadMode::None {
+            return Ok(());
+        }
+        if self.is_failed() {
+            return Err(Error::NotLeader(format!(
+                "node {} is in raft failed-stop state; reads refused",
+                self.self_id
+            )));
+        }
+        let m = self.raft.metrics().borrow().clone();
+        if !matches!(m.state, openraft::ServerState::Leader) {
+            return Ok(());
+        }
+        if self.read_mode == RaftReadMode::Lease {
+            if let Some(ms) = m.millis_since_quorum_ack {
+                if ms < (self.election_timeout_min_ms * 3 / 4).max(1) {
+                    return Ok(());
+                }
+            }
+            // Lease stale/absent: fall back to ReadIndex confirmation.
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.bridge_tx.send(BridgeMsg::Read { reply: tx }).is_err() {
+            return Err(Error::NotLeader("raft bridge loop stopped".to_string()));
+        }
+        let wait = self
+            .write_timeout
+            .max(Duration::from_millis(
+                self.election_timeout_max_ms.saturating_mul(2),
+            ))
+            .max(Duration::from_secs(2));
+        match rx.recv_timeout(wait + Duration::from_secs(10)) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::NotLeader(
+                "leader read confirmation timed out; refusing potentially stale read".to_string(),
+            )),
+        }
+    }
+
+    /// Blocking admin operation via the bridge loop (`add-node`,
+    /// `remove-node`, `snapshot`). Returns the reply text.
+    pub fn admin_blocking(&self, op: &str, arg: &str) -> std::result::Result<String, String> {
+        if self.is_failed() {
+            return Err(format!(
+                "error: node {} is in raft failed-stop state",
+                self.self_id
+            ));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bridge_tx
+            .send(BridgeMsg::Admin {
+                op: op.to_string(),
+                arg: arg.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| "error: raft bridge loop stopped".to_string())?;
+        match rx.recv_timeout(Duration::from_secs(150)) {
+            Ok(res) => res,
+            Err(_) => Err("error: raft admin operation timed out".to_string()),
+        }
+    }
+
+    pub async fn trigger_snapshot(&self) -> std::result::Result<(), String> {
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.raft.shutdown().await;
+    }
+
+    /// Server-side Raft RPC dispatch (one RPC per connection). Returns
+    /// `(response_frame_type, payload)`; payload is the serde JSON of
+    /// the openraft `Result<_, RaftError/Fatal>`.
+    pub async fn raft_rpc(
+        &self,
+        ty: u8,
+        body: &[u8],
+    ) -> std::result::Result<(u8, Vec<u8>), String> {
+        if ty == net::MSG_RAFT_APPEND_REQ {
+            let rpc: openraft::raft::AppendEntriesRequest<TypeConfig> =
+                serde_json::from_slice(body).map_err(|e| format!("bad append-entries rpc: {e}"))?;
+            let res = self.raft.append_entries(rpc).await;
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            Ok((net::MSG_RAFT_APPEND_RESP, payload))
+        } else if ty == net::MSG_RAFT_VOTE_REQ {
+            let rpc: openraft::raft::VoteRequest<u64> =
+                serde_json::from_slice(body).map_err(|e| format!("bad vote rpc: {e}"))?;
+            let res = self.raft.vote(rpc).await;
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            Ok((net::MSG_RAFT_VOTE_RESP, payload))
+        } else if ty == net::MSG_RAFT_SNAPSHOT_REQ {
+            if body.len() < 8 {
+                return Err("snapshot rpc too short".to_string());
+            }
+            let vote_len = u32::from_le_bytes(body[0..4].try_into().unwrap_or([0; 4])) as usize;
+            if body.len() < 4 + vote_len + 4 {
+                return Err("snapshot rpc truncated".to_string());
+            }
+            let vote: Vote<u64> = serde_json::from_slice(&body[4..4 + vote_len])
+                .map_err(|e| format!("bad snapshot vote: {e}"))?;
+            let meta_off = 4 + vote_len;
+            let meta_len =
+                u32::from_le_bytes(body[meta_off..meta_off + 4].try_into().unwrap_or([0; 4]))
+                    as usize;
+            if body.len() < meta_off + 4 + meta_len {
+                return Err("snapshot rpc truncated meta".to_string());
+            }
+            let meta: SnapshotMeta<u64, BasicNode> =
+                serde_json::from_slice(&body[meta_off + 4..meta_off + 4 + meta_len])
+                    .map_err(|e| format!("bad snapshot meta: {e}"))?;
+            let tl_off = meta_off + 4 + meta_len;
+            if body.len() < tl_off + 4 {
+                return Err("snapshot rpc truncated term_leaders".to_string());
+            }
+            let tl_len =
+                u32::from_le_bytes(body[tl_off..tl_off + 4].try_into().unwrap_or([0; 4])) as usize;
+            if body.len() < tl_off + 4 + tl_len {
+                return Err("snapshot rpc truncated term_leaders body".to_string());
+            }
+            let sender_term_leaders: std::collections::BTreeMap<u64, u64> =
+                serde_json::from_slice(&body[tl_off + 4..tl_off + 4 + tl_len])
+                    .map_err(|e| format!("bad snapshot term_leaders: {e}"))?;
+            // Merge BEFORE installing: the installed WAL holds entries
+            // whose terms this node may never have appended; the
+            // sender's map is authoritative for fabricating their
+            // LogIds. Persist failure aborts the RPC (fail-stop).
+            self.meta
+                .update(|m| {
+                    for (t, n) in &sender_term_leaders {
+                        m.term_leaders.insert(*t, *n);
+                    }
+                })
+                .map_err(|e| format!("persist snapshot term_leaders: {e}"))?;
+            let data = body[tl_off + 4 + tl_len..].to_vec();
+            let snapshot = Snapshot {
+                meta,
+                snapshot: Box::new(Cursor::new(data)),
+            };
+            let res = self.raft.install_full_snapshot(vote, snapshot).await;
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            Ok((net::MSG_RAFT_SNAPSHOT_RESP, payload))
+        } else {
+            Err(format!("unknown raft rpc frame type {ty}"))
+        }
+    }
+}
+
+/// Maximum number of queued bridge writes coalesced into one
+/// Raft log entry (Phase 7d item 6 leader batching). One log
+/// entry costs one WAL fsync per node plus one AppendEntries RPC
+/// round, and the leader's log store fsyncs serially, so under
+/// concurrent clients the fsync — not the clients — caps commit
+/// throughput. Coalescing up to this many writes into a single
+/// `Batch` entry cuts the fsync/RPC count per statement
+/// proportionally. `ESUYO_RAFT_WRITE_BATCH=0` disables.
+fn raft_write_batch_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("ESUYO_RAFT_WRITE_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// Group-commit collection window for bridge write batching
+/// (Phase 7d item 6): after the first write of a batch arrives,
+/// the bridge waits at most this long for more writes to queue
+/// before issuing. Each client thread has one outstanding write,
+/// so without a window the queue is usually empty at drain time
+/// and nothing batches; with a few-ms window the concurrent
+/// clients' writes land together. Costs up to this much added
+/// latency per write under load (nothing when idle past the
+/// first arrival). `ESUYO_RAFT_WRITE_BATCH_MS=0` = drain-only.
+fn raft_write_batch_window() -> Duration {
+    static WIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WIN.get_or_init(|| {
+        let ms = std::env::var("ESUYO_RAFT_WRITE_BATCH_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2);
+        Duration::from_millis(ms)
+    })
+}
+
+/// Coalesce encoded write payloads (`[kind_byte][payload]` per
+/// statement, as built by `pipeline_submit`) into one `Batch`
+/// log entry's payload. Nested `Batch` kinds are flattened —
+/// apply iterates entries in order either way. `None` on any
+/// decode/encode failure: the caller then issues the writes
+/// singly, exactly as before batching.
+fn combine_write_datas<'a>(datas: impl IntoIterator<Item = &'a RaftData>) -> Option<RaftData> {
+    let mut kinds: Vec<RecordKind> = Vec::new();
+    let mut n = 0usize;
+    for data in datas {
+        n += 1;
+        let (byte, payload) = data.0.split_first()?;
+        match decode_payload(*byte, payload).ok()? {
+            RecordKind::Batch { entries } => kinds.extend(entries),
+            other => kinds.push(other),
+        }
+    }
+    if n <= 1 {
+        return None;
+    }
+    if kinds.is_empty() {
+        return None;
+    }
+    let kind = RecordKind::Batch { entries: kinds };
+    let body = encode_payload(&kind).ok()?;
+    let mut data = Vec::with_capacity(1 + body.len());
+    data.push(kind_byte_of(&kind));
+    data.extend_from_slice(&body);
+    Some(RaftData(data))
+}
+
+/// Per-reply copy of a bridge write result. The bridge only
+/// produces `Ok` / `NotLeader` / `Repl` / `OutcomeUnknown`, all
+/// rebuilt here with their message preserved (`Error` itself is
+/// not `Clone`).
+fn clone_write_result(r: &Result<u64>) -> Result<u64> {
+    match r {
+        Ok(v) => Ok(*v),
+        Err(Error::NotLeader(m)) => Err(Error::NotLeader(m.clone())),
+        Err(Error::Repl(m)) => Err(Error::Repl(m.clone())),
+        Err(Error::OutcomeUnknown(m)) => Err(Error::OutcomeUnknown(m.clone())),
+        Err(e) => Err(Error::Repl(e.to_string())),
+    }
+}
+
+fn bridge_loop(
+    raft: RaftHandle,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<BridgeMsg>,
+    write_timeout: Duration,
+    self_id: u64,
+    peers: BTreeMap<u64, String>,
+    failed: Arc<AtomicBool>,
+    failed_reason: Arc<RwLock<Option<String>>>,
+) {
+    let rt = tokio::runtime::Handle::current();
+    let batch_max = raft_write_batch_max();
+    rt.clone().spawn(async move {
+        // Non-write messages pulled aside while draining a write
+        // batch are processed next, before any new recv, so
+        // bridge ordering is preserved.
+        let mut pending: std::collections::VecDeque<BridgeMsg> = std::collections::VecDeque::new();
+        // Adaptive batch window: on while batches form, off after
+        // 8 consecutive single-write batches so an idle/single
+        // client never pays the collection latency. A drain that
+        // finds >1 queued writes turns it back on immediately.
+        let mut window_on = true;
+        let mut single_streak: u32 = 0;
+        while let Some(msg) = match pending.pop_front() {
+            Some(m) => Some(m),
+            None => rx.recv().await,
+        } {
+            match msg {
+                BridgeMsg::Write { data, reply } => {
+                    // Phase 7b pipelining: issue the fire-forget send
+                    // HERE, in bridge receive order (this is what
+                    // makes Raft log order equal the callers'
+                    // start_row reservation order), then await
+                    // commit+apply concurrently per write in its own
+                    // task. The previous serial `client_write` await
+                    // head-of-line blocked every later write behind
+                    // the slowest commit.
+                    //
+                    // Phase 7d item 6 batching: coalesce writes
+                    // arriving within a short group-commit window
+                    // into ONE `Batch` log entry, so a contended
+                    // leader pays one WAL fsync + one AppendEntries
+                    // round per batch instead of per statement.
+                    // Receive order is preserved (entries flatten
+                    // in queue order), so reservation order == log
+                    // order still holds; every waiter in the batch
+                    // is answered with the batch entry's result.
+                    let mut batch: Vec<(RaftData, std::sync::mpsc::Sender<Result<u64>>)> =
+                        vec![(data, reply)];
+                    if batch_max > 1 {
+                        let window = if window_on {
+                            raft_write_batch_window()
+                        } else {
+                            Duration::ZERO
+                        };
+                        let deadline = tokio::time::Instant::now() + window;
+                        while batch.len() < batch_max {
+                            match rx.try_recv() {
+                                Ok(BridgeMsg::Write { data, reply }) => {
+                                    batch.push((data, reply));
+                                    continue;
+                                }
+                                Ok(other) => {
+                                    pending.push_back(other);
+                                    continue;
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    break;
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                            }
+                            if window.is_zero() {
+                                break;
+                            }
+                            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                                Ok(Some(BridgeMsg::Write { data, reply })) => {
+                                    batch.push((data, reply));
+                                }
+                                Ok(Some(other)) => pending.push_back(other),
+                                Ok(None) => break,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    // Adaptive window bookkeeping: a multi-write batch
+                    // proves contention (window on, streak reset);
+                    // 8 consecutive singles turn the window off so an
+                    // idle/single client pays no collection latency.
+                    // When off, the drain above still finds queued
+                    // writes and re-enables the window immediately.
+                    if batch.len() > 1 {
+                        window_on = true;
+                        single_streak = 0;
+                    } else {
+                        single_streak = single_streak.saturating_add(1);
+                        if single_streak >= 8 {
+                            window_on = false;
+                        }
+                    }
+                    let combined = if batch.len() > 1 {
+                        combine_write_datas(batch.iter().map(|(d, _)| d))
+                    } else {
+                        None
+                    };
+                    // (data to issue, replies to answer) groups: one
+                    // combined entry, or one entry per write when
+                    // batching is off/unavailable.
+                    let issues: Vec<(RaftData, Vec<std::sync::mpsc::Sender<Result<u64>>>)> =
+                        match combined {
+                            Some(data) => {
+                                vec![(data, batch.into_iter().map(|(_, r)| r).collect())]
+                            }
+                            None => batch
+                                .into_iter()
+                                .map(|(d, r)| (d, vec![r]))
+                                .collect(),
+                        };
+                    for (data, replies) in issues {
+                        let deadline = tokio::time::Instant::now() + write_timeout;
+                        match tokio::time::timeout_at(deadline, raft.client_write_ff(data)).await {
+                            Ok(Ok(rx)) => {
+                                let peers = peers.clone();
+                                let failed_c = Arc::clone(&failed);
+                                let failed_reason_c = Arc::clone(&failed_reason);
+                                rt.spawn(async move {
+                                    let res: Result<u64> =
+                                        match tokio::time::timeout_at(deadline, rx).await {
+                                            Ok(Ok(Ok(resp))) => Ok(resp.log_id.index),
+                                            Ok(Ok(Err(ClientWriteError::ForwardToLeader(f)))) => {
+                                                let who = match f.leader_id {
+                                                    Some(id) => match peers.get(&id) {
+                                                        Some(addr) => {
+                                                            format!("leader {id} at {addr}")
+                                                        }
+                                                        None => format!("leader {id}"),
+                                                    },
+                                                    None => "leader unknown".to_string(),
+                                                };
+                                                Err(Error::NotLeader(format!(
+                                                    "not leader; current {who}"
+                                                )))
+                                            }
+                                            Ok(Ok(Err(
+                                                ClientWriteError::ChangeMembershipError(e),
+                                            ))) => Err(Error::Repl(format!(
+                                                "membership write rejected: {e}"
+                                            ))),
+                                            Ok(Err(f)) => Err(Error::OutcomeUnknown(format!(
+                                                "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
+                                            ))),
+                                            Err(_) => Err(Error::OutcomeUnknown(format!(
+                                                "write timed out after {:?}; outcome unknown — it may or may not have committed; re-read the linearizable count before retrying",
+                                                write_timeout
+                                            ))),
+                                        };
+                                    if let Err(Error::OutcomeUnknown(m)) = &res {
+                                        if m.contains("raft fatal") {
+                                            failed_c.store(true, Ordering::SeqCst);
+                                            if let Ok(mut g) = failed_reason_c.write() {
+                                                *g = Some(m.clone());
+                                            }
+                                        }
+                                    }
+                                    let mut replies = replies.into_iter();
+                                    if let Some(first) = replies.next() {
+                                        for r in replies.by_ref() {
+                                            let _ = r.send(clone_write_result(&res));
+                                        }
+                                        let _ = first.send(res);
+                                    }
+                                });
+                            }
+                            Ok(Err(f)) => {
+                                let res: Result<u64> = Err(Error::OutcomeUnknown(format!(
+                                    "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
+                                )));
+                                if let Err(Error::OutcomeUnknown(m)) = &res {
+                                    if m.contains("raft fatal") {
+                                        failed.store(true, Ordering::SeqCst);
+                                        if let Ok(mut g) = failed_reason.write() {
+                                            *g = Some(m.clone());
+                                        }
+                                    }
+                                }
+                                let mut replies = replies.into_iter();
+                                if let Some(first) = replies.next() {
+                                    for r in replies.by_ref() {
+                                        let _ = r.send(clone_write_result(&res));
+                                    }
+                                    let _ = first.send(res);
+                                }
+                            }
+                            Err(_) => {
+                                let res: Result<u64> = Err(Error::OutcomeUnknown(format!(
+                                    "write timed out after {:?}; outcome unknown — it may or may not have committed; re-read the linearizable count before retrying",
+                                    write_timeout
+                                )));
+                                for r in replies {
+                                    let _ = r.send(clone_write_result(&res));
+                                }
+                            }
+                        }
+                    }
+                }
+                BridgeMsg::Read { reply } => {
+                    let res = read_once(&raft, write_timeout, self_id, &peers).await;
+                    let _ = reply.send(res);
+                }
+                BridgeMsg::Admin { op, arg, reply } => {
+                    let res = admin_once(&raft, &op, &arg).await;
+                    let _ = reply.send(res);
+                }
+            }
+        }
+    });
+}
+
+async fn read_once(
+    raft: &RaftHandle,
+    timeout: Duration,
+    self_id: u64,
+    peers: &BTreeMap<u64, String>,
+) -> Result<Option<LogId<u64>>> {
+    match tokio::time::timeout(timeout, raft.ensure_linearizable()).await {
+        Ok(Ok(id)) => Ok(id),
+        Ok(Err(e)) => {
+            let name = match &e {
+                RaftError::APIError(CheckIsLeaderError::ForwardToLeader(f)) => match f.leader_id {
+                    Some(id) => match peers.get(&id) {
+                        Some(addr) => format!("leader {id} at {addr}"),
+                        None => format!("leader {id}"),
+                    },
+                    None => "leader unknown".to_string(),
+                },
+                _ => "leader unknown".to_string(),
+            };
+            let _ = self_id;
+            match e {
+                RaftError::APIError(CheckIsLeaderError::ForwardToLeader(_)) => {
+                    Err(Error::NotLeader(format!("not leader; current {name}")))
+                }
+                RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(q)) => Err(
+                    Error::NotLeader(format!("leader lost quorum ({q}); current {name}")),
+                ),
+                RaftError::Fatal(f) => Err(Error::Repl(format!("raft fatal on leader read: {f}"))),
+            }
+        }
+        Err(_) => Err(Error::NotLeader(
+            "leader read confirmation timed out; refusing potentially stale read".to_string(),
+        )),
+    }
+}
+
+async fn admin_once(raft: &RaftHandle, op: &str, arg: &str) -> std::result::Result<String, String> {
+    let timeout = Duration::from_secs(120);
+    match op {
+        "add-node" => {
+            // arg: "<id>=<addr>"
+            let (id_s, addr) = arg
+                .split_once('=')
+                .ok_or_else(|| "error: add-node expects <id>=<addr>".to_string())?;
+            let id: u64 = id_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("error: bad raft node id {id_s:?}"))?;
+            let addr = addr.trim().to_string();
+            if addr.is_empty() {
+                return Err("error: add-node expects a non-empty address".to_string());
+            }
+            let node = BasicNode::new(addr.clone());
+            tokio::time::timeout(timeout, raft.add_learner(id, node.clone(), true))
+                .await
+                .map_err(|_| "error: add-node (learner) timed out".to_string())?
+                .map_err(|e| format!("error: add-node learner failed: {e}"))?;
+            let mut voters = BTreeMap::new();
+            voters.insert(id, node);
+            tokio::time::timeout(
+                timeout,
+                raft.change_membership(openraft::ChangeMembers::AddVoters(voters), false),
+            )
+            .await
+            .map_err(|_| "error: add-node (voter) timed out".to_string())?
+            .map_err(|e| format!("error: add-node voter failed: {e}"))?;
+            Ok(format!("added node {id} at {addr} as voter"))
+        }
+        "remove-node" => {
+            // arg: "<id>" (an "=addr" suffix is tolerated and ignored)
+            let id_s = arg.split('=').next().unwrap_or("").trim();
+            let id: u64 = id_s
+                .parse()
+                .map_err(|_| format!("error: bad raft node id {id_s:?}"))?;
+            let mut set = BTreeSet::new();
+            set.insert(id);
+            tokio::time::timeout(
+                timeout,
+                raft.change_membership(openraft::ChangeMembers::RemoveVoters(set), false),
+            )
+            .await
+            .map_err(|_| "error: remove-node timed out".to_string())?
+            .map_err(|e| format!("error: remove-node failed: {e}"))?;
+            Ok(format!("removed node {id}"))
+        }
+        "snapshot" | "compact" => {
+            tokio::time::timeout(timeout, async { raft.trigger().snapshot().await })
+                .await
+                .map_err(|_| "error: snapshot timed out".to_string())?
+                .map_err(|e| format!("error: snapshot failed: {e}"))?;
+            Ok("snapshot triggered".to_string())
+        }
+        other => Err(format!("error: unknown raft admin operation {other:?}")),
+    }
+}
+
+async fn watcher_loop(
+    raft: RaftHandle,
+    state: Arc<ReplState>,
+    self_id: u64,
+    peers: BTreeMap<u64, String>,
+    read_mode_str: String,
+    failed: Arc<AtomicBool>,
+    failed_reason: Arc<RwLock<Option<String>>>,
+) {
+    let mut rx = raft.metrics();
+    let mut elections: u64 = 0;
+    let mut last_leader_term: u64 = 0;
+    let mut last_role: Option<Role> = None;
+    let mut last_leader_addr: Option<String> = None;
+    let mut last_commit: u64 = 0;
+    let mut tick: u64 = 0;
+    loop {
+        let changed = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
+        tick += 1;
+        let m = rx.borrow().clone();
+        if changed.is_err() && !tick.is_multiple_of(3) {
+            // Periodic refresh at ~300ms even without metric changes so
+            // committed index / failure state stay current.
+            continue;
+        }
+        // Failure (fail-stop) detection.
+        let mut failed_now: Option<String> = None;
+        if let Err(f) = &m.running_state {
+            failed_now = Some(format!("{f}"));
+        }
+        let is_failed = failed.load(Ordering::SeqCst) || failed_now.is_some();
+        if let Some(reason) = &failed_now {
+            if !failed.swap(true, Ordering::SeqCst) {
+                match failed_reason.write() {
+                    Ok(mut g) => *g = Some(reason.clone()),
+                    Err(p) => *p.into_inner() = Some(reason.clone()),
+                }
+            }
+        }
+        // Election counting: new term in which this node is leader.
+        if matches!(m.state, openraft::ServerState::Leader)
+            && m.current_leader == Some(self_id)
+            && m.current_term > last_leader_term
+        {
+            last_leader_term = m.current_term;
+            elections += 1;
+        }
+        // Role mirror for gateway/PG.
+        let role = if is_failed {
+            Role::Replica
+        } else {
+            match m.state {
+                openraft::ServerState::Leader => Role::Leader,
+                _ => Role::Replica,
+            }
+        };
+        if last_role != Some(role) {
+            last_role = Some(role);
+            if state.role() != role {
+                let _ = state.set_role(role);
+            }
+        }
+        if m.current_term > state.term() {
+            let _ = state.set_term(m.current_term);
+        }
+        // Leader address mirror.
+        let leader_addr = m.current_leader.and_then(|id| {
+            m.membership_config
+                .membership()
+                .get_node(&id)
+                .map(|n| n.addr.clone())
+                .or_else(|| peers.get(&id).cloned())
+        });
+        let leader_changed = leader_addr != last_leader_addr;
+        if leader_changed {
+            last_leader_addr = leader_addr.clone();
+            let _ = state.set_leader_addr(leader_addr.clone());
+        }
+        // Commit index via raft state (throttled to the same loop).
+        // Reported in wal-seq space (raft index + 1) to match applied_seq.
+        if let Ok(Ok(Some(c))) = tokio::time::timeout(
+            Duration::from_millis(50),
+            raft.with_raft_state(|st| st.committed.map(|l| l.index)),
+        )
+        .await
+        {
+            last_commit = c.saturating_add(1);
+        }
+        let peers_status: Vec<(u64, u64)> = m
+            .replication
+            .as_ref()
+            .map(|rep| {
+                rep.iter()
+                    .map(|(id, matched)| {
+                        (*id, matched.map(|l| l.index.saturating_add(1)).unwrap_or(0))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raft_state = match m.state {
+            openraft::ServerState::Leader => "leader",
+            openraft::ServerState::Follower => "follower",
+            openraft::ServerState::Candidate => "candidate",
+            openraft::ServerState::Learner => "learner",
+            openraft::ServerState::Shutdown => "shutdown",
+        };
+        let info = RaftStatusInfo {
+            raft_state: raft_state.to_string(),
+            leader_id: m.current_leader,
+            leader_addr: leader_addr.unwrap_or_default(),
+            commit_index: last_commit,
+            last_log_index: m.last_log_index.map(|i| i.saturating_add(1)).unwrap_or(0),
+            peers: peers_status,
+            elections,
+            last_election_unix_ms: if elections > 0 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            failed: if is_failed {
+                failed_now.or_else(|| failed_reason.read().ok().and_then(|g| g.clone()))
+            } else {
+                None
+            },
+            read_mode: read_mode_str.clone(),
+        };
+        state.set_raft_info(info);
+        if let Ok(Err(_)) = &changed {
+            // Metrics sender dropped (raft core stopped): exit rather
+            // than spin.
+            break;
+        }
+    }
+}
+
+/// Start a Raft node on an engine whose `ReplState` is in Raft mode
+/// and whose WAL is open. The repl listener should already be running
+/// (`net::start_node` with the raft listen address; no follower loop).
+pub async fn start_raft_node(
+    engine: Arc<crate::Engine>,
+    state: Arc<ReplState>,
+    cfg: RaftConfig,
+) -> Result<Arc<RaftRuntime>> {
+    if !state.is_raft_mode() {
+        return Err(Error::Repl(
+            "start_raft_node requires a ReplState in raft mode (ReplConfig.mode = Raft)".into(),
+        ));
+    }
+    if state.config().wal_sync == crate::repl::WalSync::None {
+        return Err(Error::Repl(
+            "raft mode refuses --wal-sync none: quorum-counted log entries must be fsynced before acknowledgement".into(),
+        ));
+    }
+    if !matches!(state.config().ack_mode, crate::repl::AckMode::Local) {
+        return Err(Error::Repl(format!(
+            "raft mode refuses --ack-mode {}: Raft quorum commit replaces manual ack modes; use --ack-mode local",
+            state.config().ack_mode.as_str()
+        )));
+    }
+    let mut peers_map: BTreeMap<u64, BasicNode> = BTreeMap::new();
+    let mut peers_plain: BTreeMap<u64, String> = BTreeMap::new();
+    for (id, addr) in &cfg.peers {
+        peers_map.insert(*id, BasicNode::new(addr.clone()));
+        peers_plain.insert(*id, addr.clone());
+    }
+    if !peers_map.contains_key(&cfg.raft_id) {
+        return Err(Error::Repl(format!(
+            "raft peers do not include this node id {}",
+            cfg.raft_id
+        )));
+    }
+    if cfg.election_timeout_min_ms == 0
+        || cfg.election_timeout_max_ms <= cfg.election_timeout_min_ms
+    {
+        return Err(Error::Repl(format!(
+            "bad raft election timeout range {}-{}ms",
+            cfg.election_timeout_min_ms, cfg.election_timeout_max_ms
+        )));
+    }
+    engine.init_replication()?;
+    let meta = RaftMetaFile::open(&state).map_err(Error::Io)?;
+    let config = Config {
+        cluster_name: "esuyo".to_string(),
+        election_timeout_min: cfg.election_timeout_min_ms,
+        election_timeout_max: cfg.election_timeout_max_ms,
+        heartbeat_interval: cfg.heartbeat_ms.max(10),
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
+        replication_lag_threshold: 1000,
+        max_in_snapshot_log_to_keep: 100,
+        max_payload_entries: 300,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(|e| Error::Repl(format!("invalid raft config: {e}")))?;
+    let factory = RaftNetworkFactoryImpl {
+        secret: cfg.secret.clone(),
+        self_id: cfg.raft_id,
+        dial: cfg.dial_overrides.clone(),
+        faults: Arc::clone(&cfg.faults),
+        meta: Arc::clone(&meta),
+    };
+    let log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+    let sm = RaftSM::new(
+        Arc::clone(&engine),
+        Arc::clone(&state),
+        Arc::clone(&meta),
+        Arc::clone(&cfg.faults),
+    );
+    let raft = RaftHandle::new(cfg.raft_id, Arc::new(config), factory, log_store, sm)
+        .await
+        .map_err(|e| Error::Repl(format!("raft node failed to start: {e}")))?;
+    let (bridge_tx, bridge_rx) = tokio::sync::mpsc::unbounded_channel();
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed_reason: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let runtime = Arc::new(RaftRuntime {
+        raft: raft.clone(),
+        self_id: cfg.raft_id,
+        peers: peers_plain.clone(),
+        read_mode: cfg.read_mode,
+        write_timeout: cfg.write_timeout(),
+        election_timeout_min_ms: cfg.election_timeout_min_ms,
+        election_timeout_max_ms: cfg.election_timeout_max_ms,
+        write_gate: Mutex::new(()),
+        pipeline_inner: Mutex::new(PipelineInner::default()),
+        pipeline_cond: Condvar::new(),
+        pipeline_submit_lock: Mutex::new(()),
+        bridge_tx,
+        faults: Arc::clone(&cfg.faults),
+        failed: Arc::clone(&failed),
+        failed_reason: Arc::clone(&failed_reason),
+        meta: Arc::clone(&meta),
+    });
+    engine.set_raft_runtime(Arc::clone(&runtime));
+    bridge_loop(
+        raft.clone(),
+        bridge_rx,
+        runtime.write_timeout,
+        cfg.raft_id,
+        peers_plain.clone(),
+        Arc::clone(&failed),
+        Arc::clone(&failed_reason),
+    );
+    let watcher_state = Arc::clone(&state);
+    let watcher_failed = Arc::clone(&failed);
+    let watcher_reason = Arc::clone(&failed_reason);
+    let read_mode_str = cfg.read_mode.as_str().to_string();
+    tokio::spawn(watcher_loop(
+        raft.clone(),
+        watcher_state,
+        cfg.raft_id,
+        peers_plain,
+        read_mode_str,
+        watcher_failed,
+        watcher_reason,
+    ));
+    // Bootstrap: initialize a pristine cluster with the full peer set.
+    // ONLY the smallest-id peer calls initialize(): openraft's
+    // initialize puts the calling node into Candidate state, so every
+    // node initializing makes every node campaign in term 1 and
+    // transiently act as leader, appending conflicting Blank entries
+    // at the same indexes (fabricated LogIds then diverge across
+    // nodes). The designated initializer campaigns alone; the other
+    // pristine nodes stay learners and join via AppendEntries. If
+    // the smallest-id node is absent at first-ever bootstrap, start
+    // it once — after the cluster exists it is not needed.
+    let is_bootstrap_node = peers_map
+        .keys()
+        .next()
+        .map(|min_id| *min_id == cfg.raft_id)
+        .unwrap_or(false);
+    if is_bootstrap_node && !(raft.is_initialized().await.unwrap_or(false)) {
+        match raft.initialize(peers_map).await {
+            Ok(()) => {}
+            Err(RaftError::APIError(openraft::error::InitializeError::NotAllowed(_))) => {}
+            Err(e) => {
+                return Err(Error::Repl(format!(
+                    "raft cluster initialization failed: {e}"
+                )));
+            }
+        }
+    }
+    Ok(runtime)
+}

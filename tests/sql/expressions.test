@@ -1,0 +1,372 @@
+# Scalar expressions and functions (mostly FROM-less selects).
+
+query I
+SELECT 1 + 2 * 3
+----
+7
+
+query I
+SELECT (1 + 2) * 3
+----
+9
+
+query I
+SELECT 7 / 2
+----
+3
+
+query R
+SELECT 7.0 / 2
+----
+3.5
+
+query I
+SELECT 7 % 3
+----
+1
+
+query I
+SELECT -5 + 3
+----
+-2
+
+query R
+SELECT 1.5 + 2.25
+----
+3.75
+
+query R
+SELECT 10.0 - 0.5
+----
+9.5
+
+query I
+SELECT 2 * 3 + 4 * 5
+----
+26
+
+query B
+SELECT 1 < 2
+----
+t
+
+query B
+SELECT 1 >= 2
+----
+f
+
+query B
+SELECT 1 = 1 AND 2 = 3
+----
+f
+
+query B
+SELECT 1 = 1 OR 2 = 3
+----
+t
+
+query B
+SELECT NOT (1 = 2)
+----
+t
+
+query B
+SELECT NULL IS NULL
+----
+t
+
+query B
+SELECT 5 IS NOT NULL
+----
+t
+
+query B
+SELECT NULL IS NOT NULL
+----
+f
+
+query I
+SELECT NULL + 1
+----
+NULL
+
+query B
+SELECT NULL AND false
+----
+f
+
+query B
+SELECT NULL AND true
+----
+NULL
+
+query B
+SELECT NULL OR true
+----
+t
+
+query B
+SELECT NULL OR false
+----
+NULL
+
+query B
+SELECT true IS TRUE
+----
+t
+
+query B
+SELECT NULL IS TRUE
+----
+f
+
+query B
+SELECT false IS NOT TRUE
+----
+t
+
+query T
+SELECT CASE WHEN 1 > 2 THEN 'a' WHEN 2 > 1 THEN 'b' ELSE 'c' END
+----
+b
+
+query T
+SELECT CASE WHEN 1 > 2 THEN 'a' END
+----
+NULL
+
+query I
+SELECT CASE 2 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END
+----
+20
+
+query I
+SELECT CAST(1.9 AS LONG)
+----
+1
+
+query I
+SELECT CAST('42' AS LONG)
+----
+42
+
+query R
+SELECT CAST(3 AS DOUBLE)
+----
+3
+
+query T
+SELECT CAST(1.9 AS VARCHAR)
+----
+1.9
+
+query I
+SELECT abs(-4)
+----
+4
+
+query R
+SELECT abs(-4.5)
+----
+4.5
+
+query I
+SELECT floor(1.9)
+----
+1
+
+query I
+SELECT ceil(1.1)
+----
+2
+
+query R
+SELECT round(2.6)
+----
+3
+
+query R
+SELECT sqrt(16.0)
+----
+4
+
+query R
+SELECT ln(1.0)
+----
+0
+
+query R
+SELECT exp(0.0)
+----
+1
+
+query R
+SELECT power(2, 10)
+----
+1024
+
+query R
+SELECT 2 ^ 10
+----
+1024
+
+query I
+SELECT coalesce(NULL, 5)
+----
+5
+
+query I
+SELECT coalesce(NULL, NULL)
+----
+NULL
+
+query I
+SELECT nullif(3, 3)
+----
+NULL
+
+query I
+SELECT nullif(3, 4)
+----
+3
+
+query T
+SELECT lower('AbC')
+----
+abc
+
+query T
+SELECT upper('AbC')
+----
+ABC
+
+query I
+SELECT length('hello')
+----
+5
+
+query T
+SELECT concat('a', 'b')
+----
+ab
+
+query T
+SELECT 'a' || 'b' || 'c'
+----
+abc
+
+query B
+SELECT 1 IN (1, 2, 3)
+----
+t
+
+query B
+SELECT 4 IN (1, 2, 3)
+----
+f
+
+query B
+SELECT 1 IN (2, NULL)
+----
+NULL
+
+query B
+SELECT 2 BETWEEN 1 AND 3
+----
+t
+
+query B
+SELECT 5 BETWEEN 1 AND 3
+----
+f
+
+query B
+SELECT 'AAPL' LIKE 'AA%'
+----
+t
+
+query B
+SELECT 'AAPL' LIKE 'aa%'
+----
+f
+
+query B
+SELECT 'aapl' ILIKE 'AA%'
+----
+t
+
+query I
+SELECT extract(year FROM CAST('2026-12-11 10:00:00' AS TIMESTAMP))
+----
+2026
+
+query I
+SELECT extract(month FROM CAST('2026-12-11 10:00:00' AS TIMESTAMP))
+----
+12
+
+query I
+SELECT extract(day FROM CAST('2026-12-11 10:00:00' AS TIMESTAMP))
+----
+11
+
+query I
+SELECT extract(hour FROM CAST('2026-12-11 10:00:00' AS TIMESTAMP))
+----
+10
+
+query T
+SELECT date_trunc('day', CAST('2026-12-11 10:20:30' AS TIMESTAMP))
+----
+2026-12-11 00:00:00.000000
+
+query T
+SELECT date_trunc('hour', CAST('2026-12-11 10:20:30' AS TIMESTAMP))
+----
+2026-12-11 10:00:00.000000
+
+statement error
+SELECT 1 / 0
+
+statement error
+SELECT 1 % 0
+
+statement error
+SELECT 'a' + 1
+
+# Column expressions over a table.
+
+statement ok
+CREATE TABLE e (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+
+statement ok
+INSERT INTO e VALUES ('2026-12-11 10:00:00', 'AAPL', 10.5, 4), ('2026-12-11 11:00:00', 'MSFT', 20.0, NULL)
+
+query R
+SELECT px * 2 FROM e ORDER BY px
+----
+21
+40
+
+query I
+SELECT coalesce(qty, 0) FROM e ORDER BY ts
+----
+4
+0
+
+query TR
+SELECT sym, CASE WHEN qty IS NULL THEN 0.0 ELSE px END FROM e ORDER BY ts
+----
+AAPL	10.5
+MSFT	0
+
+query T
+SELECT upper(sym) FROM e WHERE sym = 'AAPL'
+----
+AAPL
+
+query I
+SELECT qty + 1 FROM e ORDER BY ts
+----
+5
+NULL

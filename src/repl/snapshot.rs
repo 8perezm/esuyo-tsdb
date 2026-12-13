@@ -1,0 +1,415 @@
+//! Snapshot creation, transfer bookkeeping and installation.
+//!
+//! A snapshot is a point-in-time copy of the data files (everything under
+//! the root except `wal/`, `.repl_state` and stray temp dirs) plus a
+//! manifest of `(path, len, crc32c)` entries at a given applied seq.
+//! Installation swaps directories on the same engine (Windows-safe:
+//! writers/mmaps/WAL are closed first, renames are retried, and the old
+//! root is deleted only after a successful reopen — or kept aside as
+//! `<root>.diverged-<ts>` when local divergent data must be preserved).
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::log::{crc32c, Wal};
+use super::state::ReplState;
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    pub path: String, // relative, '/'-separated
+    pub len: u64,
+    pub crc: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotManifest {
+    pub seq: u64,
+    pub term: u64,
+    pub entries: Vec<SnapshotEntry>,
+}
+
+fn ts_suffix() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{ms}-{}", std::process::id())
+}
+
+fn sibling_with_suffix(root: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", root.display()))
+}
+
+fn is_skipped_rel(rel: &Path) -> bool {
+    let Some(first) = rel.components().next() else {
+        return true;
+    };
+    let first_s = first.as_os_str().to_string_lossy();
+    if first_s == "wal"
+        || first_s == ".repl_state"
+        || first_s == ".repl_state.tmp"
+        || first_s == ".snapshots"
+        || first_s == "snapshot.manifest"
+    {
+        return true;
+    }
+    // Skip temp/diverged siblings that somehow nest inside root.
+    let name = rel.as_os_str().to_string_lossy();
+    name.contains(".incoming-") || name.contains(".old-") || name.contains(".diverged-")
+}
+
+fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out)?;
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    if root.is_dir() {
+        visit(root, &mut out)?;
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn rel_string(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Create a snapshot of `engine`'s data files into `dest_dir`, returning
+/// its manifest. The repl write lock is held for the copy so the seq in
+/// the manifest matches the files exactly.
+pub fn create_snapshot(
+    engine: &crate::Engine,
+    state: &ReplState,
+    dest_dir: &Path,
+) -> Result<SnapshotManifest> {
+    let root = engine
+        .root()
+        .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
+        .to_path_buf();
+    let _wlock = engine
+        .repl_write_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _gate = state.snapshot_gate_write();
+    let seq = state.applied_seq();
+    let term = state.term();
+    // Flush writers + symbol dictionary so files are complete.
+    {
+        let catalog = match engine.catalog().read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for handle in catalog.values() {
+            let _ = handle.flush_disk();
+        }
+    }
+    if let Some(_wal) = state.wal() {
+        let _ = _wal.sync();
+    }
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir)?;
+    }
+    fs::create_dir_all(dest_dir)?;
+    let mut entries = Vec::new();
+    for file in walk_files(&root)? {
+        let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
+        if is_skipped_rel(&rel) {
+            continue;
+        }
+        let rel_s = rel_string(&root, &file);
+        let bytes = fs::read(&file)?;
+        let crc = crc32c(&bytes);
+        let dest = dest_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, &bytes)?;
+        entries.push(SnapshotEntry {
+            path: rel_s,
+            len: bytes.len() as u64,
+            crc,
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let manifest = SnapshotManifest { seq, term, entries };
+    write_manifest_file(dest_dir, &manifest)?;
+    Ok(manifest)
+}
+
+pub fn write_manifest_file(dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
+    let mut body = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
+    for e in &manifest.entries {
+        body.push_str(&format!("file {:08x} {} {}\n", e.crc, e.len, e.path));
+    }
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("snapshot.manifest"), body)?;
+    Ok(())
+}
+
+pub fn read_manifest_file(dir: &Path) -> Result<SnapshotManifest> {
+    let text = fs::read_to_string(dir.join("snapshot.manifest"))?;
+    parse_manifest(&text)
+}
+
+pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
+    let mut seq = 0u64;
+    let mut term = 0u64;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("seq=") {
+            seq = v
+                .trim()
+                .parse()
+                .map_err(|_| Error::CorruptLog("bad snapshot seq".into()))?;
+        } else if let Some(v) = line.strip_prefix("term=") {
+            term = v
+                .trim()
+                .parse()
+                .map_err(|_| Error::CorruptLog("bad snapshot term".into()))?;
+        } else if let Some(rest) = line.strip_prefix("file ") {
+            let mut parts = rest.splitn(3, ' ');
+            let crc_s = parts.next().unwrap_or("");
+            let len_s = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            if path.is_empty() {
+                return Err(Error::CorruptLog(format!("bad manifest line: {line:?}")));
+            }
+            let crc = u32::from_str_radix(crc_s, 16)
+                .map_err(|_| Error::CorruptLog("bad manifest crc".into()))?;
+            let len: u64 = len_s
+                .parse()
+                .map_err(|_| Error::CorruptLog("bad manifest len".into()))?;
+            entries.push(SnapshotEntry {
+                path: path.to_string(),
+                len,
+                crc,
+            });
+        }
+    }
+    Ok(SnapshotManifest { seq, term, entries })
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..100 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Err(Error::Io(
+        last_err.unwrap_or_else(|| std::io::Error::other("rename failed")),
+    ))
+}
+
+fn verify_dir_against_manifest(dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
+    for e in &manifest.entries {
+        let rel = PathBuf::from(&e.path);
+        let path = dir.join(&rel);
+        let bytes = fs::read(&path).map_err(|err| {
+            Error::CorruptLog(format!(
+                "snapshot file {} missing/unreadable: {err}",
+                e.path
+            ))
+        })?;
+        if bytes.len() as u64 != e.len {
+            return Err(Error::CorruptLog(format!(
+                "snapshot file {} length {} != manifest {}",
+                e.path,
+                bytes.len(),
+                e.len
+            )));
+        }
+        if crc32c(&bytes) != e.crc {
+            return Err(Error::CorruptLog(format!(
+                "snapshot file {} crc mismatch",
+                e.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rel_path(p: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(p);
+    for c in path.components() {
+        match c {
+            Component::Normal(_) => {}
+            _ => return Err(Error::CorruptLog(format!("unsafe snapshot path {p:?}"))),
+        }
+    }
+    if p.split('/').any(|seg| {
+        seg == ".."
+            || seg.starts_with('.') && seg != ".schema" && seg != ".closed" && seg != ".attrs"
+    }) {
+        // Dotfiles inside partition dirs (.schema/.closed/.attrs) are fine;
+        // anything else starting with '.' at a segment is suspicious but
+        // only reject traversal, handled above. Keep permissive otherwise.
+        if p.split('/').any(|seg| seg == "..") {
+            return Err(Error::CorruptLog(format!("unsafe snapshot path {p:?}")));
+        }
+    }
+    Ok(path)
+}
+
+/// Install `incoming_dir` (a downloaded snapshot tree) as the engine's
+/// root. `preserve_diverged`: keep the old root as `<root>.diverged-<ts>`
+/// instead of deleting it.
+pub fn install_snapshot(
+    engine: &crate::Engine,
+    state: &ReplState,
+    incoming_dir: &Path,
+    manifest: &SnapshotManifest,
+    preserve_diverged: bool,
+) -> Result<()> {
+    let root = engine
+        .root()
+        .ok_or_else(|| Error::Repl("snapshot install requires an on-disk engine".into()))?
+        .to_path_buf();
+    verify_dir_against_manifest(incoming_dir, manifest)?;
+    let _wlock = engine
+        .repl_write_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // Close WAL writer + engine file handles before renames (Windows).
+    if let Some(wal) = state.wal() {
+        let _ = wal.close();
+        state.detach_wal();
+    }
+    engine.close_for_snapshot_swap()?;
+    let suffix = if preserve_diverged {
+        format!(".diverged-{}", ts_suffix())
+    } else {
+        format!(".old-{}", ts_suffix())
+    };
+    let aside = sibling_with_suffix(&root, &suffix);
+    let root_existed = root.exists();
+    if root_existed {
+        rename_with_retry(&root, &aside)?;
+    }
+    if let Err(e) = rename_with_retry(incoming_dir, &root) {
+        // Roll back.
+        if root_existed {
+            let _ = rename_with_retry(&aside, &root);
+            let _ = engine.reopen_after_snapshot_swap();
+        }
+        return Err(e);
+    }
+    // Reopen the WAL reset to the snapshot base and rediscover tables.
+    // applied_seq is advanced only after the catalog is whole again, so
+    // waiters never observe the snapshot seq against an empty catalog.
+    state.set_term(manifest.term)?;
+    let wal = Wal::open(state.wal_dir(), state.config().wal_config())?;
+    wal.reset_to(manifest.seq)?;
+    state.attach_wal(wal);
+    engine.reopen_after_snapshot_swap()?;
+    state.set_applied_persisted(manifest.seq)?;
+    // Success: remove the old root unless preserving divergence.
+    if root_existed && !preserve_diverged {
+        let _ = fs::remove_dir_all(&aside);
+    }
+    Ok(())
+}
+
+/// Streaming receiver used by the follower transport.
+pub struct SnapshotReceiver {
+    engine: std::sync::Arc<crate::Engine>,
+    state: std::sync::Arc<ReplState>,
+    pub incoming_dir: PathBuf,
+    pub manifest: SnapshotManifest,
+    preserve_diverged: bool,
+}
+
+impl SnapshotReceiver {
+    pub fn new(
+        engine: std::sync::Arc<crate::Engine>,
+        state: std::sync::Arc<ReplState>,
+        manifest: SnapshotManifest,
+        preserve_diverged: bool,
+    ) -> Result<Self> {
+        let root = engine
+            .root()
+            .ok_or_else(|| Error::Repl("snapshot receive requires an on-disk engine".into()))?
+            .to_path_buf();
+        let incoming = sibling_with_suffix(&root, &format!(".incoming-{}", ts_suffix()));
+        let _ = fs::remove_dir_all(&incoming);
+        fs::create_dir_all(&incoming)?;
+        Ok(SnapshotReceiver {
+            engine,
+            state,
+            incoming_dir: incoming,
+            manifest,
+            preserve_diverged,
+        })
+    }
+
+    pub fn receive_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        let rel = validate_rel_path(path)?;
+        let entry = self
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .ok_or_else(|| Error::CorruptLog(format!("unexpected snapshot file {path:?}")))?;
+        if bytes.len() as u64 != entry.len || crc32c(bytes) != entry.crc {
+            return Err(Error::CorruptLog(format!(
+                "snapshot file {path:?} crc/length mismatch on receive"
+            )));
+        }
+        let dest = self.incoming_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&dest)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<()> {
+        let dir = self.incoming_dir.clone();
+        let manifest = self.manifest.clone();
+        let engine = std::sync::Arc::clone(&self.engine);
+        let state = std::sync::Arc::clone(&self.state);
+        let preserve = self.preserve_diverged;
+        // Write manifest into incoming for debuggability (excluded from data paths on install since install verifies by manifest, and reopen treats it as a stray file at root — harmless: catalog discovery only looks at date dirs).
+        let _ = write_manifest_file(&dir, &manifest);
+        let _ = (engine, state);
+        install_snapshot(&self.engine, &self.state, &dir, &manifest, preserve)
+    }
+
+    pub fn abort(&self) {
+        let _ = fs::remove_dir_all(&self.incoming_dir);
+    }
+}
+
+/// Read a whole file (helper for tests / local snapshot copies).
+pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}

@@ -1,0 +1,899 @@
+//! Storage-side attributes.
+//!
+//! * **Sorted attribute**: a persisted per-partition flag (`.attrs` text
+//!   file next to `.schema`) recording that the designated timestamp
+//!   column is non-decreasing. Maintained incrementally on append in
+//!   O(batch); once false it stays false.
+//! * **Grouped attribute**: on symbol columns, an index
+//!   `symbol -> sorted row positions` per partition, persisted for
+//!   closed partitions as `<col>.gidx` (see [`GroupIndex`] for the file
+//!   format) and validated on load (a stale/corrupt file is rebuilt,
+//!   never trusted).
+//!
+//! Attributes never change query results, only speed; the SQL engine
+//! can disable them entirely via `EngineOptions { use_attributes: false }`.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+
+/// Verify that a timestamp column is non-decreasing (the `sorted` attribute).
+///
+/// Null timestamps are `i64::MIN`, which sorts before every real timestamp, so a
+/// leading run of nulls still passes this check.
+pub fn is_sorted(timestamps: &[i64]) -> bool {
+    timestamps.windows(2).all(|pair| pair[0] <= pair[1])
+}
+
+/// Alias for [`is_sorted`]: verify a timestamp column is non-decreasing.
+pub fn check_sorted(timestamps: &[i64]) -> bool {
+    is_sorted(timestamps)
+}
+
+/// Return the index range `[lo, hi)` of timestamps `t` with `ts_from <= t <= ts_to`
+/// (both bounds inclusive), found by binary search.
+///
+/// The column must be sorted (see [`is_sorted`]); on unsorted input the result
+/// is unspecified but the function never panics. An inverted range
+/// (`ts_from > ts_to`) yields an empty range at the insertion point of
+/// `ts_from`. Bounds outside the data clamp to `0..len`.
+pub fn binary_search_range(timestamps: &[i64], ts_from: i64, ts_to: i64) -> Range<usize> {
+    let start = timestamps.partition_point(|&t| t < ts_from);
+    if ts_from > ts_to {
+        return start..start;
+    }
+    let end = timestamps.partition_point(|&t| t <= ts_to);
+    if end < start {
+        return start..start;
+    }
+    start..end
+}
+
+// ---------------------------------------------------------------------------
+// `.attrs` file: persisted per-column `sorted` flags
+// ---------------------------------------------------------------------------
+
+/// Parse `.attrs` file contents: lines `sorted <column> <0|1>` (other
+/// lines, including `#` comments, are ignored).
+pub fn parse_attrs(text: &str) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some("sorted"), Some(col), Some(flag)) = (parts.next(), parts.next(), parts.next())
+        {
+            if flag == "1" || flag == "0" {
+                out.insert(col.to_string(), flag == "1");
+            }
+        }
+    }
+    out
+}
+
+/// Render `.attrs` file contents for the given sorted flags.
+#[allow(dead_code)] // public surface/format helper used by tests
+pub fn format_attrs(flags: &BTreeMap<String, bool>) -> String {
+    format_attrs_cluster(flags, None)
+}
+
+/// Render `.attrs` contents including an optional `cluster <col>` line
+/// (Phase 7a: marks the partition's body rows as symbol-clustered).
+pub fn format_attrs_cluster(flags: &BTreeMap<String, bool>, cluster: Option<&str>) -> String {
+    let mut out = String::from("# esuyo-tsdb partition attributes v1\n");
+    for (col, sorted) in flags {
+        out.push_str(&format!("sorted {col} {}\n", if *sorted { 1 } else { 0 }));
+    }
+    if let Some(col) = cluster {
+        out.push_str(&format!("cluster {col}\n"));
+    }
+    out
+}
+
+/// Cluster column recorded in `.attrs` text (`cluster <col>` line), if any.
+pub fn parse_cluster(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some("cluster"), Some(col)) = (parts.next(), parts.next()) {
+            if !col.is_empty() {
+                return Some(col.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read the cluster column from `dir/.attrs`, if recorded.
+pub fn read_cluster(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(".attrs")).ok()?;
+    parse_cluster(&text)
+}
+
+/// Read the `.attrs` flags in `dir` (`None` when the file is absent).
+pub fn read_attrs(dir: &Path) -> Option<BTreeMap<String, bool>> {
+    let text = std::fs::read_to_string(dir.join(".attrs")).ok()?;
+    Some(parse_attrs(&text))
+}
+
+/// Write `.attrs` in `dir` atomically (temp file + rename, so a crash
+/// mid-write cannot leave a torn file behind). A pre-existing
+/// `cluster <col>` line is preserved (sorted-flag maintenance must
+/// not silently un-mark a clustered partition).
+pub fn write_attrs_atomic(dir: &Path, flags: &BTreeMap<String, bool>) -> Result<()> {
+    let cluster = read_cluster(dir);
+    write_attrs_atomic_cluster(dir, flags, cluster.as_deref())
+}
+
+/// Write `.attrs` atomically with an explicit cluster column.
+pub fn write_attrs_atomic_cluster(
+    dir: &Path,
+    flags: &BTreeMap<String, bool>,
+    cluster: Option<&str>,
+) -> Result<()> {
+    let tmp = dir.join(".attrs.tmp");
+    std::fs::write(&tmp, format_attrs_cluster(flags, cluster))?;
+    std::fs::rename(&tmp, dir.join(".attrs"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Grouped attribute: symbol -> sorted row positions (`<col>.gidx`)
+// ---------------------------------------------------------------------------
+
+/// Magic bytes at the start of a `.gidx` file.
+pub const GIDX_MAGIC: &[u8; 8] = b"ESUYOGI1";
+/// `.gidx` header size in bytes (magic + fields, zero-padded).
+pub const GIDX_HEADER_LEN: usize = 64;
+
+/// In-memory grouped index for one symbol column of one partition:
+/// row positions grouped by symbol id, each group in storage order.
+///
+/// File format (`<col>.gidx`, all little-endian):
+/// ```text
+/// header (64 B): magic "ESUYOGI1" | version u32 = 1 | header_len u32 = 64
+///                | row_count u64 | num_symbols u64 | (zero padding)
+/// offsets: (num_symbols + 2) u64 — offsets[s] is the start of symbol
+///          s's positions; offsets[num_symbols] is the start of the
+///          NULL-symbol group; offsets[num_symbols + 1] == row_count.
+/// positions: row_count u32 — groups concatenated in symbol order,
+///          each group's positions in ascending storage order.
+/// ```
+/// A file is trusted only when the magic/version match, the file length
+/// is exactly `header_len + (num_symbols + 2) * 8 + row_count * 4`, the
+/// recorded row count matches the partition, and offsets are monotone
+/// starting at 0 and ending at `row_count`. Anything else is treated as
+/// absent and rebuilt.
+/// Position storage for a [`GroupIndex`]: either owned (built /
+/// extended in memory) or a read-only mmap of the persisted `.gidx`
+/// file (loaded at open). Holding the positions in an mmap means
+/// opening an index touches only the small offsets table — the
+/// position array (4 bytes/row) is paged in on demand by the OS for
+/// the few symbols a query actually touches, so a per-symbol probe
+/// costs O(symbols), not O(rows) (Phase 7a B1).
+#[derive(Debug, Clone)]
+enum PosStorage {
+    Owned(Vec<u32>),
+    Mapped {
+        map: std::sync::Arc<memmap2::Mmap>,
+        byte_offset: usize,
+        len: usize,
+    },
+}
+
+impl PosStorage {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            PosStorage::Owned(v) => v,
+            PosStorage::Mapped {
+                map,
+                byte_offset,
+                len,
+            } => {
+                // `byte_offset` is 64 + (num_symbols+2)*8, hence 8-byte
+                // aligned; the mmap base is page-aligned, so the cast
+                // target is 4-byte aligned. Length was validated
+                // against the file size at load time.
+                debug_assert_eq!(byte_offset % 4, 0);
+                let ptr = unsafe { map.as_ptr().add(*byte_offset) } as *const u32;
+                debug_assert_eq!(ptr.align_offset(4), 0);
+                if ptr.align_offset(4) != 0 || map.len() < byte_offset.saturating_add(len * 4) {
+                    return &[];
+                }
+                unsafe { std::slice::from_raw_parts(ptr, *len) }
+            }
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            PosStorage::Owned(v) => v.len(),
+            PosStorage::Mapped { len, .. } => *len,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupIndex {
+    /// Cumulative counts: `offsets[s]..offsets[s+1]` are symbol `s`'s
+    /// positions; the last group (`num_symbols`) holds NULL symbols.
+    offsets: Vec<u64>,
+    /// Row positions grouped by symbol.
+    positions: PosStorage,
+    /// Rows indexed (== `offsets.last()`).
+    row_count: usize,
+    /// Number of distinct symbol ids spanned (max symbol id + 1).
+    num_symbols: usize,
+}
+
+impl GroupIndex {
+    /// Build an index over a symbol column slice. O(rows + symbols).
+    pub fn build(symbols: &[u32]) -> GroupIndex {
+        let null_id = crate::types::SYMBOL_NULL;
+        let mut max_sym: i64 = -1;
+        for &s in symbols {
+            if s != null_id && (s as i64) > max_sym {
+                max_sym = s as i64;
+            }
+        }
+        let num_symbols = if max_sym < 0 {
+            0
+        } else {
+            (max_sym as usize) + 1
+        };
+        // Dense counts when the span is sane relative to row count;
+        // otherwise fall back to a hash map of counts.
+        let mut offsets = vec![0u64; num_symbols + 2];
+        if num_symbols <= symbols.len().saturating_mul(2).max(1024) {
+            for &s in symbols {
+                if s == null_id {
+                    offsets[num_symbols] += 1;
+                } else if (s as usize) < num_symbols {
+                    offsets[s as usize] += 1;
+                }
+            }
+        } else {
+            let mut counts: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+            for &s in symbols {
+                if s != null_id {
+                    *counts.entry(s).or_insert(0) += 1;
+                }
+            }
+            for (&s, &c) in &counts {
+                if (s as usize) < num_symbols {
+                    offsets[s as usize] = c;
+                }
+            }
+            offsets[num_symbols] =
+                (symbols.len() as u64).saturating_sub(counts.values().copied().sum::<u64>());
+        }
+        // Prefix sums -> scatter positions in storage order.
+        let mut running: u64 = 0;
+        for slot in offsets.iter_mut() {
+            let c = *slot;
+            *slot = running;
+            running += c;
+        }
+        let mut positions = vec![0u32; symbols.len()];
+        let mut cursor: Vec<u64> = offsets.clone();
+        for (i, &s) in symbols.iter().enumerate() {
+            let slot = if s == null_id || (s as usize) >= num_symbols {
+                num_symbols
+            } else {
+                s as usize
+            };
+            let at = cursor.get(slot).copied().unwrap_or(0);
+            if let Some(p) = positions.get_mut(at as usize) {
+                *p = i as u32;
+            }
+            if let Some(c) = cursor.get_mut(slot) {
+                *c += 1;
+            }
+        }
+        GroupIndex {
+            offsets,
+            positions: PosStorage::Owned(positions),
+            row_count: symbols.len(),
+            num_symbols,
+        }
+    }
+
+    /// A new index covering this index's rows plus `appended` (the
+    /// symbol column segment starting at row `start`, which must equal
+    /// `self.row_count()`). Only the appended segment is grouped; the
+    /// existing groups are carried over by position copy (no rescan of
+    /// the old symbol column, and this does not count as a rebuild).
+    pub fn extended(&self, appended: &[u32], start: usize) -> GroupIndex {
+        let null_id = crate::types::SYMBOL_NULL;
+        let mut max_sym: i64 = self.num_symbols as i64 - 1;
+        for &s in appended {
+            if s != null_id && (s as i64) > max_sym {
+                max_sym = s as i64;
+            }
+        }
+        let num_symbols = if max_sym < 0 {
+            0
+        } else {
+            (max_sym as usize) + 1
+        };
+        let slots = num_symbols + 1; // last slot = NULL group
+        let mut counts = vec![0u64; slots];
+        for (s, count) in counts
+            .iter_mut()
+            .take(self.num_symbols.min(slots))
+            .enumerate()
+        {
+            *count = self.offsets[s + 1] - self.offsets[s];
+        }
+        counts[num_symbols] += self.offsets[self.num_symbols + 1] - self.offsets[self.num_symbols];
+        for &s in appended {
+            let slot = if s == null_id || (s as usize) >= num_symbols {
+                num_symbols
+            } else {
+                s as usize
+            };
+            counts[slot] += 1;
+        }
+        let mut offsets = vec![0u64; slots + 1];
+        let mut running: u64 = 0;
+        for i in 0..slots {
+            offsets[i] = running;
+            running += counts[i];
+        }
+        offsets[slots] = running;
+        let total = (self.row_count + appended.len()) as u64;
+        let mut positions = vec![0u32; self.row_count + appended.len()];
+        // Copy existing groups.
+        for (s, &new_off) in offsets.iter().take(self.num_symbols).enumerate() {
+            let old_lo = self.offsets[s] as usize;
+            let old_hi = self.offsets[s + 1] as usize;
+            let new_lo = new_off as usize;
+            if let (Some(dst), Some(src)) = (
+                positions.get_mut(new_lo..new_lo + (old_hi - old_lo)),
+                self.positions.as_slice().get(old_lo..old_hi),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        {
+            let old_lo = self.offsets[self.num_symbols] as usize;
+            let old_hi = self.offsets[self.num_symbols + 1] as usize;
+            let new_lo = offsets[num_symbols] as usize;
+            if let (Some(dst), Some(src)) = (
+                positions.get_mut(new_lo..new_lo + (old_hi - old_lo)),
+                self.positions.as_slice().get(old_lo..old_hi),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        // Scatter appended positions after each group's existing rows.
+        let mut cursor: Vec<u64> = offsets.clone();
+        for (s, cur) in cursor.iter_mut().take(slots).enumerate() {
+            let old_count = if s < self.num_symbols {
+                self.offsets[s + 1] - self.offsets[s]
+            } else if s == num_symbols {
+                self.offsets[self.num_symbols + 1] - self.offsets[self.num_symbols]
+            } else {
+                0
+            };
+            *cur += old_count;
+        }
+        for (j, &s) in appended.iter().enumerate() {
+            let slot = if s == null_id || (s as usize) >= num_symbols {
+                num_symbols
+            } else {
+                s as usize
+            };
+            let at = cursor.get(slot).copied().unwrap_or(0) as usize;
+            if let Some(p) = positions.get_mut(at) {
+                *p = (start + j) as u32;
+            }
+            if let Some(c) = cursor.get_mut(slot) {
+                *c += 1;
+            }
+        }
+        debug_assert_eq!(offsets[slots], total);
+        GroupIndex {
+            offsets,
+            positions: PosStorage::Owned(positions),
+            row_count: self.row_count + appended.len(),
+            num_symbols,
+        }
+    }
+
+    /// Rows indexed by this index.
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Symbol-id span covered (`offsets` has one extra NULL group).
+    pub fn num_symbols(&self) -> usize {
+        self.num_symbols
+    }
+
+    /// Sorted storage positions of `symbol` (empty when absent).
+    pub fn positions(&self, symbol: u32) -> &[u32] {
+        if symbol == crate::types::SYMBOL_NULL || (symbol as usize) >= self.num_symbols {
+            return &[];
+        }
+        let (Some(&lo), Some(&hi)) = (
+            self.offsets.get(symbol as usize),
+            self.offsets.get(symbol as usize + 1),
+        ) else {
+            return &[];
+        };
+        self.positions
+            .as_slice()
+            .get(lo as usize..hi as usize)
+            .unwrap_or(&[])
+    }
+
+    /// Sorted storage positions of NULL-symbol rows.
+    pub fn null_positions(&self) -> &[u32] {
+        let lo = *self.offsets.get(self.num_symbols).unwrap_or(&0) as usize;
+        let hi = *self.offsets.get(self.num_symbols + 1).unwrap_or(&0) as usize;
+        self.positions.as_slice().get(lo..hi).unwrap_or(&[])
+    }
+
+    /// Number of rows carrying `symbol`.
+    pub fn count(&self, symbol: u32) -> usize {
+        self.positions(symbol).len()
+    }
+
+    /// Path of the `.gidx` file for `col` inside partition `dir`.
+    pub fn file_path(dir: &Path, col: &str) -> PathBuf {
+        dir.join(format!("{col}.gidx"))
+    }
+
+    /// Persist to `<dir>/<col>.gidx` atomically (temp + rename).
+    pub fn save(&self, dir: &Path, col: &str) -> Result<()> {
+        let mut bytes: Vec<u8> =
+            Vec::with_capacity(GIDX_HEADER_LEN + self.offsets.len() * 8 + self.positions.len() * 4);
+        let mut header = [0u8; GIDX_HEADER_LEN];
+        header[0..8].copy_from_slice(GIDX_MAGIC);
+        header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        header[12..16].copy_from_slice(&(GIDX_HEADER_LEN as u32).to_le_bytes());
+        header[16..24].copy_from_slice(&(self.row_count as u64).to_le_bytes());
+        header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        for &o in &self.offsets {
+            bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        for &p in self.positions.as_slice() {
+            bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        let tmp = dir.join(format!("{col}.gidx.tmp"));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, Self::file_path(dir, col))?;
+        Ok(())
+    }
+
+    /// Load and validate `<dir>/<col>.gidx`. Returns `None` when the
+    /// file is missing or fails validation (bad magic/version, wrong
+    /// length, row-count mismatch with `expected_rows`, or offsets that
+    /// are not a monotone 0..row_count partition) — callers rebuild.
+    pub fn load(dir: &Path, col: &str, expected_rows: usize) -> Option<GroupIndex> {
+        let path = Self::file_path(dir, col);
+        // mmap instead of reading the whole file: opening costs
+        // O(header + offsets) page-ins regardless of row count
+        // (Phase 7a B1 — per-symbol probes over 20 partitions used to
+        // pay a full 4 B/row read + conversion per partition).
+        let file = std::fs::File::open(&path).ok()?;
+        let map = unsafe { memmap2::Mmap::map(&file).ok()? };
+        let bytes: &[u8] = &map;
+        if bytes.len() < GIDX_HEADER_LEN {
+            return None;
+        }
+        if bytes.get(0..8)? != GIDX_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+        if version != 1 {
+            return None;
+        }
+        let header_len = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
+        if header_len != GIDX_HEADER_LEN {
+            return None;
+        }
+        let row_count = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?) as usize;
+        let num_symbols = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?) as usize;
+        if row_count != expected_rows {
+            return None;
+        }
+        let offsets_len = num_symbols.checked_add(2)?;
+        let expected_len = GIDX_HEADER_LEN
+            .checked_add(offsets_len.checked_mul(8)?)?
+            .checked_add(row_count.checked_mul(4)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut offsets: Vec<u64> = Vec::with_capacity(offsets_len);
+        for i in 0..offsets_len {
+            let at = GIDX_HEADER_LEN + i * 8;
+            offsets.push(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+        }
+        if offsets.first().copied() != Some(0) || offsets.last().copied() != Some(row_count as u64)
+        {
+            return None;
+        }
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            return None;
+        }
+        let pos_at = GIDX_HEADER_LEN + offsets_len * 8;
+        Some(GroupIndex {
+            offsets,
+            positions: PosStorage::Mapped {
+                map: std::sync::Arc::new(map),
+                byte_offset: pos_at,
+                len: row_count,
+            },
+            row_count,
+            num_symbols,
+        })
+    }
+
+    /// Corruption error helper kept for callers that prefer hard errors
+    /// (currently unused by the loader, which rebuilds instead).
+    pub fn corrupt(msg: &str) -> Error {
+        Error::CorruptColumnFile(format!("group index: {msg}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parted index: symbol -> contiguous row slice (`<col>.parted`)
+// ---------------------------------------------------------------------------
+
+/// Magic bytes at the start of a `.parted` file.
+pub const PARTED_MAGIC: &[u8; 8] = b"ESUYOPD1";
+/// `.parted` header size in bytes (same layout as `.gidx`).
+pub const PARTED_HEADER_LEN: usize = 64;
+
+/// Symbol-clustered ("parted") body layout for one partition.
+///
+/// Unlike the grouped index (which maps a symbol to scattered row
+/// positions), a parted partition's body rows are *physically*
+/// sorted by `(symbol, ts)`, so each symbol occupies one contiguous
+/// slice `offsets[s]..offsets[s+1]`. Rows at `[body_rows, total)`
+/// (when the partition later received appends) form the unordered
+/// tail segment.
+///
+/// File format (`<col>.parted`, all little-endian):
+/// ```text
+/// header (64 B): magic "ESUYOPD1" | version u32 = 1 | header_len u32 = 64
+///                | body_rows u64 | num_symbols u64 | (zero padding)
+/// offsets: (num_symbols + 2) u64 — last group is NULL symbols,
+///          offsets[num_symbols + 1] == body_rows.
+/// ```
+/// Validated exactly on load; any mismatch/missing-bytes is
+/// [`Error::CorruptColumnFile`] (never a panic, never silent wrong
+/// results). Size is O(num_symbols), so loads scale to 1M symbols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartedIndex {
+    offsets: Vec<u64>,
+    body_rows: usize,
+    num_symbols: usize,
+}
+
+impl PartedIndex {
+    /// Build from cumulative slice offsets (`len == num_symbols + 2`).
+    pub fn new(offsets: Vec<u64>, body_rows: usize, num_symbols: usize) -> Option<PartedIndex> {
+        if offsets.len() != num_symbols.checked_add(2)? {
+            return None;
+        }
+        if offsets.first().copied() != Some(0) || offsets.last().copied() != Some(body_rows as u64)
+        {
+            return None;
+        }
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            return None;
+        }
+        Some(PartedIndex {
+            offsets,
+            body_rows,
+            num_symbols,
+        })
+    }
+
+    /// Cumulative offsets (one extra NULL group at the end).
+    pub fn offsets(&self) -> &[u64] {
+        &self.offsets
+    }
+    /// Rows in the clustered body (rows after this are the tail).
+    pub fn body_rows(&self) -> usize {
+        self.body_rows
+    }
+    /// Symbol-id span covered.
+    pub fn num_symbols(&self) -> usize {
+        self.num_symbols
+    }
+    /// Contiguous body slice for `symbol` (empty when absent).
+    pub fn slice(&self, symbol: u32) -> Range<usize> {
+        if symbol == crate::types::SYMBOL_NULL || (symbol as usize) >= self.num_symbols {
+            return 0..0;
+        }
+        let s = symbol as usize;
+        self.offsets[s] as usize..self.offsets[s + 1] as usize
+    }
+    /// Contiguous body slice for NULL-symbol rows.
+    pub fn null_slice(&self) -> Range<usize> {
+        self.offsets[self.num_symbols] as usize..self.offsets[self.num_symbols + 1] as usize
+    }
+    /// Slices for each queried symbol id, in query order (absent
+    /// symbols yield empty ranges kept for positional pairing).
+    pub fn slices_for(&self, symbols: &[u32]) -> Vec<Range<usize>> {
+        symbols.iter().map(|&s| self.slice(s)).collect()
+    }
+
+    /// Path of the `.parted` file for `col` inside partition `dir`.
+    pub fn file_path(dir: &Path, col: &str) -> PathBuf {
+        dir.join(format!("{col}.parted"))
+    }
+
+    /// Persist deterministically (temp + fsync + rename).
+    pub fn save(&self, dir: &Path, col: &str) -> Result<()> {
+        let mut bytes: Vec<u8> = Vec::with_capacity(PARTED_HEADER_LEN + self.offsets.len() * 8);
+        let mut header = [0u8; PARTED_HEADER_LEN];
+        header[0..8].copy_from_slice(PARTED_MAGIC);
+        header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        header[12..16].copy_from_slice(&(PARTED_HEADER_LEN as u32).to_le_bytes());
+        header[16..24].copy_from_slice(&(self.body_rows as u64).to_le_bytes());
+        header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        for &o in &self.offsets {
+            bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        let tmp = dir.join(format!("{col}.parted.tmp"));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, Self::file_path(dir, col))?;
+        Ok(())
+    }
+
+    /// Load and validate `<dir>/<col>.parted`. `Ok(None)` when the
+    /// file is absent; `Err(CorruptColumnFile)` when present but
+    /// invalid (bad magic/version, wrong length vs header fields,
+    /// non-monotone offsets, or offsets not spanning 0..body_rows).
+    pub fn load(dir: &Path, col: &str) -> Result<Option<PartedIndex>> {
+        let path = Self::file_path(dir, col);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let corrupt = |msg: &str| Error::CorruptColumnFile(format!("parted index: {msg}"));
+        if bytes.len() < PARTED_HEADER_LEN {
+            return Err(corrupt("file shorter than header"));
+        }
+        if bytes.get(0..8) != Some(PARTED_MAGIC.as_ref()) {
+            return Err(corrupt("bad magic"));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != 1 {
+            return Err(corrupt("unsupported version"));
+        }
+        let header_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        if header_len != PARTED_HEADER_LEN {
+            return Err(corrupt("bad header length"));
+        }
+        let body_rows = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let num_symbols = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+        let offsets_len = num_symbols
+            .checked_add(2)
+            .ok_or_else(|| corrupt("num_symbols overflow"))?;
+        let expected_len = PARTED_HEADER_LEN
+            .checked_add(
+                offsets_len
+                    .checked_mul(8)
+                    .ok_or_else(|| corrupt("offsets overflow"))?,
+            )
+            .ok_or_else(|| corrupt("length overflow"))?;
+        if bytes.len() != expected_len {
+            return Err(corrupt("file length does not match header fields"));
+        }
+        let mut offsets: Vec<u64> = Vec::with_capacity(offsets_len);
+        for i in 0..offsets_len {
+            let at = PARTED_HEADER_LEN + i * 8;
+            offsets.push(u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()));
+        }
+        PartedIndex::new(offsets, body_rows, num_symbols)
+            .map(Some)
+            .ok_or_else(|| corrupt("offsets are not a monotone 0..body_rows partition"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorted_check() {
+        assert!(is_sorted(&[]));
+        assert!(is_sorted(&[7]));
+        assert!(is_sorted(&[1, 1, 2, 3, 3]));
+        assert!(check_sorted(&[i64::MIN, 0, 5]));
+        assert!(!is_sorted(&[1, 3, 2]));
+        assert!(!check_sorted(&[5, 4]));
+    }
+
+    #[test]
+    fn binary_search_bounds() {
+        let ts = [10, 20, 20, 30, 40];
+        assert_eq!(binary_search_range(&ts, 20, 30), 1..4);
+        assert_eq!(binary_search_range(&ts, 20, 20), 1..3);
+        assert_eq!(binary_search_range(&ts, 21, 29), 3..3, "empty interior gap");
+        assert_eq!(binary_search_range(&ts, 0, 5), 0..0, "before first");
+        assert_eq!(binary_search_range(&ts, 50, 60), 5..5, "after last");
+        assert_eq!(binary_search_range(&ts, 0, 100), 0..5, "full range");
+        assert_eq!(binary_search_range(&ts, 10, 40), 0..5);
+        assert_eq!(binary_search_range(&ts, 30, 20), 3..3, "inverted bounds");
+        assert_eq!(binary_search_range(&[], 0, 100), 0..0, "empty column");
+        assert_eq!(binary_search_range(&ts, i64::MIN, i64::MAX), 0..5);
+        // Applying the range yields exactly the matching values.
+        let range = binary_search_range(&ts, 20, 30);
+        assert_eq!(&ts[range], [20, 20, 30]);
+    }
+
+    #[test]
+    fn group_index_build_and_lookup() {
+        let syms = [5u32, 2, 5, crate::types::SYMBOL_NULL, 2, 5];
+        let gi = GroupIndex::build(&syms);
+        assert_eq!(gi.row_count(), 6);
+        assert_eq!(gi.num_symbols(), 6);
+        assert_eq!(gi.positions(5), &[0, 2, 5]);
+        assert_eq!(gi.positions(2), &[1, 4]);
+        assert_eq!(gi.positions(0), &[] as &[u32]);
+        assert_eq!(gi.positions(999), &[] as &[u32]);
+        assert_eq!(gi.positions(crate::types::SYMBOL_NULL), &[] as &[u32]);
+        assert_eq!(gi.null_positions(), &[3]);
+        assert_eq!(gi.count(5), 3);
+        // Every row appears exactly once across groups + nulls.
+        let total: usize =
+            (0..6).map(|s| gi.count(s as u32)).sum::<usize>() + gi.null_positions().len();
+        assert_eq!(total, 6);
+        // Sparse huge ids still work.
+        let sparse = GroupIndex::build(&[1_000_000u32, 7, 1_000_000]);
+        assert_eq!(sparse.positions(1_000_000), &[0, 2]);
+        assert_eq!(sparse.count(7), 1);
+    }
+
+    #[test]
+    fn group_index_extended_appends() {
+        let base = GroupIndex::build(&[5u32, 2, 5, crate::types::SYMBOL_NULL]);
+        let ext = base.extended(&[2, 9, crate::types::SYMBOL_NULL, 5], 4);
+        assert_eq!(ext.row_count(), 8);
+        assert_eq!(ext.positions(5), &[0, 2, 7]);
+        assert_eq!(ext.positions(2), &[1, 4]);
+        assert_eq!(ext.positions(9), &[5]);
+        assert_eq!(ext.null_positions(), &[3, 6]);
+        assert_eq!(ext.positions(0), &[] as &[u32]);
+        // Extended index must equal a fresh build over the concatenation.
+        let whole = GroupIndex::build(&[
+            5u32,
+            2,
+            5,
+            crate::types::SYMBOL_NULL,
+            2,
+            9,
+            crate::types::SYMBOL_NULL,
+            5,
+        ]);
+        for s in 0..10u32 {
+            assert_eq!(ext.positions(s), whole.positions(s), "symbol {s}");
+        }
+        assert_eq!(ext.null_positions(), whole.null_positions());
+    }
+
+    #[test]
+    fn group_index_persist_roundtrip_and_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let syms = [3u32, 1, 3, 3, 1];
+        let gi = GroupIndex::build(&syms);
+        gi.save(dir.path(), "sym").expect("save");
+        let loaded = GroupIndex::load(dir.path(), "sym", 5).expect("load");
+        assert_eq!(loaded.positions(3), &[0, 2, 3]);
+        assert_eq!(loaded.positions(1), &[1, 4]);
+        drop(loaded); // release the mmap before rewriting the file (Windows)
+                      // Wrong row count -> invalid.
+        assert!(GroupIndex::load(dir.path(), "sym", 4).is_none());
+        // Truncated file -> invalid.
+        let path = GroupIndex::file_path(dir.path(), "sym");
+        let bytes = std::fs::read(&path).expect("read gidx");
+        std::fs::write(&path, &bytes[..bytes.len() - 4]).expect("truncate");
+        assert!(GroupIndex::load(dir.path(), "sym", 5).is_none());
+        // Bad magic -> invalid.
+        std::fs::write(&path, b"NOTMAGIC-rest").expect("rewrite");
+        assert!(GroupIndex::load(dir.path(), "sym", 5).is_none());
+        // Missing -> invalid.
+        assert!(GroupIndex::load(dir.path(), "nope", 5).is_none());
+    }
+
+    #[test]
+    fn parted_index_roundtrip_and_corruption() {
+        use crate::error::Error;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // sym 0: rows 0..2, sym 1: empty, sym 2: rows 2..2, NULL: 2..3
+        let pi = PartedIndex {
+            offsets: vec![0, 2, 2, 2, 3],
+            body_rows: 3,
+            num_symbols: 3,
+        };
+        assert_eq!(pi.slice(0), 0..2);
+        assert_eq!(pi.slice(1), 2..2); // empty slice at the shared boundary
+        assert_eq!(pi.null_slice(), 2..3);
+        pi.save(dir.path(), "sym").expect("save");
+        let loaded = PartedIndex::load(dir.path(), "sym")
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded, pi);
+        assert_eq!(loaded.slices_for(&[0, 9, 2]), vec![0..2, 0..0, 2..2]);
+        // Missing file -> Ok(None).
+        assert!(PartedIndex::load(dir.path(), "nope").expect("ok").is_none());
+        let path = PartedIndex::file_path(dir.path(), "sym");
+        let bytes = std::fs::read(&path).expect("read parted");
+        // Truncated -> CorruptColumnFile, never panic.
+        std::fs::write(&path, &bytes[..bytes.len() - 4]).expect("write");
+        assert!(matches!(
+            PartedIndex::load(dir.path(), "sym"),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        // Bad magic -> corrupt.
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        std::fs::write(&path, &bad).expect("write");
+        assert!(matches!(
+            PartedIndex::load(dir.path(), "sym"),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        // Non-monotone offsets -> corrupt.
+        let mut bad2 = bytes.clone();
+        let at = PARTED_HEADER_LEN + 8;
+        bad2[at..at + 8].copy_from_slice(&999u64.to_le_bytes());
+        std::fs::write(&path, &bad2).expect("write");
+        assert!(matches!(
+            PartedIndex::load(dir.path(), "sym"),
+            Err(Error::CorruptColumnFile(_))
+        ));
+    }
+
+    #[test]
+    fn group_index_mmap_loaded_extended_matches_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let head = [3u32, 1, 3, 3, 1];
+        let tail = [2u32, 3, 1];
+        GroupIndex::build(&head)
+            .save(dir.path(), "sym")
+            .expect("save");
+        let loaded = GroupIndex::load(dir.path(), "sym", head.len()).expect("load");
+        assert!(matches!(loaded.positions, PosStorage::Mapped { .. }));
+        let ext = loaded.extended(&tail, head.len());
+        let mut whole = head.to_vec();
+        whole.extend_from_slice(&tail);
+        let reference = GroupIndex::build(&whole);
+        for s in 0..5u32 {
+            assert_eq!(ext.positions(s), reference.positions(s), "symbol {s}");
+        }
+        assert_eq!(ext.null_positions(), reference.null_positions());
+    }
+
+    #[test]
+    fn attrs_roundtrip() {
+        let mut flags = BTreeMap::new();
+        flags.insert("ts".to_string(), true);
+        flags.insert("ts2".to_string(), false);
+        let text = format_attrs(&flags);
+        let parsed = parse_attrs(&text);
+        assert_eq!(parsed.get("ts"), Some(&true));
+        assert_eq!(parsed.get("ts2"), Some(&false));
+        assert!(parse_attrs("# comment\n\n").is_empty());
+    }
+}

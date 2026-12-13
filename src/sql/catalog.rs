@@ -1,0 +1,1695 @@
+//! Table catalog and storage sources for the SQL engine.
+//!
+//! One executor serves both backends through [`PartitionSource`], which
+//! yields borrowed typed column slices per partition:
+//!
+//! * on-disk partitions borrow the Phase 1 lazy-mmap [`crate::Partition`]
+//!   (only referenced columns are opened — column pruning), and
+//! * in-memory partitions borrow owned column vectors.
+//!
+//! Locking discipline (the [`crate::Engine`] is `Send + Sync` and shared
+//! across threads): the catalog is an `RwLock` held only long enough to
+//! clone an `Arc<TableHandle>`; each table then synchronizes on its own
+//! lock (a `Mutex` for on-disk writers, an `RwLock` for in-memory data),
+//! so a long scan of one table never blocks work on another table.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use crate::database::Database;
+use crate::error::{Error, Result};
+use crate::partition::Partition;
+use crate::table::Table;
+use crate::types::{
+    Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL,
+    SYMBOL_NULL, TIMESTAMP_NULL,
+};
+
+use super::value::Value;
+
+// ---------------------------------------------------------------------------
+// Symbol dictionary (in-memory backend) and snapshots (both backends)
+// ---------------------------------------------------------------------------
+
+/// Mutable symbol dictionary for in-memory engines (interning on INSERT).
+/// Backed by the shared append-only arena, so snapshots are O(1).
+pub struct MemSymbols {
+    shared: Arc<crate::symbol::SharedSymbols>,
+}
+
+impl MemSymbols {
+    /// An empty dictionary.
+    pub fn new() -> Self {
+        MemSymbols {
+            shared: Arc::new(crate::symbol::SharedSymbols::new()),
+        }
+    }
+
+    /// Intern `symbol`, returning its index.
+    pub fn intern(&self, symbol: &str) -> Result<u32> {
+        self.shared.intern(symbol)
+    }
+
+    /// Resolve a symbol string to its index, if interned.
+    pub fn resolve(&self, symbol: &str) -> Option<u32> {
+        self.shared.resolve(symbol)
+    }
+
+    /// Immutable snapshot for one query (taken once, shared by all tasks;
+    /// symbols interned mid-query by a concurrent writer simply do not
+    /// resolve in that query — snapshot semantics). O(1): shares the
+    /// append-only arena plus a length watermark.
+    pub fn snapshot(&self) -> Arc<SymSnapshot> {
+        Arc::new(SymSnapshot::from_shared(
+            Arc::clone(&self.shared),
+            self.shared.len(),
+        ))
+    }
+}
+
+impl Default for MemSymbols {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Immutable string->index / index->string view of a symbol dictionary,
+/// captured once per query.
+///
+/// The snapshot is O(1) to take regardless of dictionary size: it holds
+/// an `Arc` to the shared append-only arena (chunked `Arc<str>`s plus a
+/// persistent hash map maintained incrementally on intern) and a length
+/// watermark taken at snapshot time. Interning new symbols stays
+/// O(new symbols); readers never block writers beyond a brief arena
+/// lock, and always see a consistent prefix of the dictionary.
+pub struct SymSnapshot {
+    shared: Arc<crate::symbol::SharedSymbols>,
+    len: usize,
+}
+
+impl SymSnapshot {
+    /// Build a snapshot from a symbol list in index order.
+    pub fn from_list(list: Vec<String>) -> Self {
+        let len = list.len();
+        SymSnapshot {
+            shared: Arc::new(crate::symbol::SharedSymbols::from_list(&list)),
+            len,
+        }
+    }
+
+    /// O(1) snapshot over a shared arena with an explicit watermark.
+    pub fn from_shared(shared: Arc<crate::symbol::SharedSymbols>, len: usize) -> Self {
+        SymSnapshot { shared, len }
+    }
+
+    /// Resolve a symbol string to its dictionary index.
+    pub fn resolve(&self, symbol: &str) -> Option<u32> {
+        self.shared.resolve_within(symbol, self.len)
+    }
+
+    /// Resolve a dictionary index to its string (borrowed).
+    pub fn get_str(&self, index: u32) -> Option<&str> {
+        if index == SYMBOL_NULL {
+            return None;
+        }
+        self.shared.get_str_within(index, self.len)
+    }
+
+    /// Resolve a dictionary index to an owned string.
+    pub fn get(&self, index: u32) -> Option<String> {
+        self.get_str(index).map(ToOwned::to_owned)
+    }
+
+    /// All symbols in index order (owned; only used off hot paths).
+    pub fn list(&self) -> Vec<String> {
+        self.shared.collect_within(self.len)
+    }
+
+    /// Number of symbols in the snapshot.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the dictionary snapshot is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory table storage
+// ---------------------------------------------------------------------------
+
+/// One owned column vector of an in-memory partition.
+#[derive(Debug, Clone)]
+pub enum MemColumn {
+    /// Bool bytes (0/1).
+    Bool(Vec<u8>),
+    /// Long values (`i64::MIN` is NULL).
+    Long(Vec<i64>),
+    /// Float values (NaN is NULL).
+    Float(Vec<f64>),
+    /// Symbol dictionary indexes (`u32::MAX` is NULL).
+    Symbol(Vec<u32>),
+    /// Timestamp values (ns since epoch; `i64::MIN` is NULL).
+    Timestamp(Vec<i64>),
+}
+
+impl MemColumn {
+    /// Number of values.
+    pub fn len(&self) -> usize {
+        match self {
+            MemColumn::Bool(v) => v.len(),
+            MemColumn::Long(v) => v.len(),
+            MemColumn::Float(v) => v.len(),
+            MemColumn::Symbol(v) => v.len(),
+            MemColumn::Timestamp(v) => v.len(),
+        }
+    }
+
+    /// Borrow this vector as a [`ColumnSlice`].
+    pub fn as_slice(&self) -> ColumnSlice<'_> {
+        match self {
+            MemColumn::Bool(v) => ColumnSlice::Bool(v),
+            MemColumn::Long(v) => ColumnSlice::Long(v),
+            MemColumn::Float(v) => ColumnSlice::Float(v),
+            MemColumn::Symbol(v) => ColumnSlice::Symbol(v),
+            MemColumn::Timestamp(v) => ColumnSlice::Timestamp(v),
+        }
+    }
+
+    /// Copy reordered by `perm` (`out[i] = in[perm[i]]`).
+    pub fn permuted(&self, perm: &[u32]) -> MemColumn {
+        match self {
+            MemColumn::Bool(v) => MemColumn::Bool(perm.iter().map(|&i| v[i as usize]).collect()),
+            MemColumn::Long(v) => MemColumn::Long(perm.iter().map(|&i| v[i as usize]).collect()),
+            MemColumn::Float(v) => MemColumn::Float(perm.iter().map(|&i| v[i as usize]).collect()),
+            MemColumn::Symbol(v) => {
+                MemColumn::Symbol(perm.iter().map(|&i| v[i as usize]).collect())
+            }
+            MemColumn::Timestamp(v) => {
+                MemColumn::Timestamp(perm.iter().map(|&i| v[i as usize]).collect())
+            }
+        }
+    }
+
+    fn extend_from(&mut self, other: MemColumn) {
+        match (self, other) {
+            (MemColumn::Bool(a), MemColumn::Bool(b)) => a.extend(b),
+            (MemColumn::Long(a), MemColumn::Long(b)) => a.extend(b),
+            (MemColumn::Float(a), MemColumn::Float(b)) => a.extend(b),
+            (MemColumn::Symbol(a), MemColumn::Symbol(b)) => a.extend(b),
+            (MemColumn::Timestamp(a), MemColumn::Timestamp(b)) => a.extend(b),
+            _ => {}
+        }
+    }
+
+    fn empty_for(ty: ColumnType) -> Self {
+        match ty {
+            ColumnType::Bool => MemColumn::Bool(Vec::new()),
+            ColumnType::Long => MemColumn::Long(Vec::new()),
+            ColumnType::Float => MemColumn::Float(Vec::new()),
+            ColumnType::Symbol => MemColumn::Symbol(Vec::new()),
+            ColumnType::Timestamp => MemColumn::Timestamp(Vec::new()),
+        }
+    }
+}
+
+/// In-memory table data: partitions by date. A table may hold several
+/// daily partitions (keyed by the designated timestamp's UTC date, exactly
+/// like on-disk tables) or just one.
+pub struct MemTable {
+    partitions: RwLock<BTreeMap<Date, Vec<MemColumn>>>,
+    /// `sorted` attribute per partition date (designated ts column),
+    /// maintained incrementally on append like the on-disk `.attrs`.
+    sorted: RwLock<std::collections::HashMap<Date, bool>>,
+    last_ts: RwLock<std::collections::HashMap<Date, i64>>,
+    /// Cached grouped indexes per (date, column); invalidated on append.
+    gidx_cache:
+        RwLock<std::collections::HashMap<(Date, usize), Arc<crate::attributes::GroupIndex>>>,
+    /// Parted indexes per (date, cluster column idx) after a seal;
+    /// appends afterwards form the tail `[body_rows, total)`.
+    parted_cache:
+        RwLock<std::collections::HashMap<(Date, usize), Arc<crate::attributes::PartedIndex>>>,
+}
+
+impl MemTable {
+    /// An empty in-memory table.
+    pub fn new() -> Self {
+        MemTable {
+            partitions: RwLock::new(BTreeMap::new()),
+            sorted: RwLock::new(std::collections::HashMap::new()),
+            last_ts: RwLock::new(std::collections::HashMap::new()),
+            gidx_cache: RwLock::new(std::collections::HashMap::new()),
+            parted_cache: RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<Date, Vec<MemColumn>>> {
+        match self.partitions.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<Date, Vec<MemColumn>>> {
+        match self.partitions.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn dates(&self) -> Vec<Date> {
+        self.read().keys().copied().collect()
+    }
+
+    fn append(&self, schema: &[ColumnDef], date: Date, columns: Vec<MemColumn>) {
+        // Maintain the sorted attribute for the designated ts column
+        // in O(batch) before moving the columns in.
+        let designated = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        if let Some(ts_idx) = designated {
+            if let Some(MemColumn::Timestamp(values)) = columns.get(ts_idx) {
+                if !values.is_empty() {
+                    let mut sorted_map = match self.sorted.write() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let mut last_map = match self.last_ts.write() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let mut ok = sorted_map.get(&date).copied().unwrap_or(true);
+                    if ok {
+                        if let Some(&last) = last_map.get(&date) {
+                            if let Some(&first) = values.first() {
+                                if first < last {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if ok {
+                            for w in values.windows(2) {
+                                if w[0] > w[1] {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    sorted_map.insert(date, ok);
+                    if let Some(&last) = values.last() {
+                        last_map.insert(date, last);
+                    }
+                    drop(last_map);
+                    drop(sorted_map);
+                }
+            }
+        }
+        {
+            let mut cache = match self.gidx_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cache.retain(|(d, _), _| *d != date);
+        }
+        let mut partitions = self.write();
+        let entry = partitions
+            .entry(date)
+            .or_insert_with(|| schema.iter().map(|c| MemColumn::empty_for(c.ty)).collect());
+        for (dst, src) in entry.iter_mut().zip(columns) {
+            dst.extend_from(src);
+        }
+    }
+
+    /// `sorted` attribute for `date` (in-memory). Unknown dates are
+    /// treated as sorted (empty partitions are trivially sorted).
+    fn sorted_flag(&self, date: Date) -> bool {
+        match self.sorted.read() {
+            Ok(g) => g.get(&date).copied().unwrap_or(true),
+            Err(p) => p.into_inner().get(&date).copied().unwrap_or(true),
+        }
+    }
+
+    /// Grouped index for one in-memory column (cached until append).
+    fn group_index_cached(
+        &self,
+        date: Date,
+        col_idx: usize,
+        symbols: &[u32],
+    ) -> Arc<crate::attributes::GroupIndex> {
+        {
+            let cache = match self.gidx_cache.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(gi) = cache.get(&(date, col_idx)) {
+                return Arc::clone(gi);
+            }
+        }
+        let gi = Arc::new(crate::attributes::GroupIndex::build(symbols));
+        let mut cache = match self.gidx_cache.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(existing) = cache.get(&(date, col_idx)) {
+            return Arc::clone(existing);
+        }
+        cache.insert((date, col_idx), Arc::clone(&gi));
+        gi
+    }
+
+    /// Parted index for a sealed in-memory partition, if any.
+    pub(crate) fn parted_index(
+        &self,
+        date: Date,
+        col_idx: usize,
+    ) -> Option<Arc<crate::attributes::PartedIndex>> {
+        let cache = match self.parted_cache.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        cache.get(&(date, col_idx)).map(Arc::clone)
+    }
+
+    /// Seal one in-memory partition clustered by column `col_idx`
+    /// (must be a Symbol column): reorder every column vector by
+    /// `(sym, ts, old_pos)` and record the parted index. Later
+    /// appends form the tail. Returns `(rows, symbols)`.
+    pub(crate) fn seal_partition(
+        &self,
+        schema: &[ColumnDef],
+        date: Date,
+        col_idx: usize,
+    ) -> Result<(usize, usize)> {
+        let symbols: Vec<u32> = {
+            let partitions = self.read();
+            let cols = partitions
+                .get(&date)
+                .ok_or_else(|| Error::TypeError(format!("no in-memory partition {date}")))?;
+            match cols.get(col_idx) {
+                Some(MemColumn::Symbol(v)) => v.clone(),
+                _ => {
+                    return Err(Error::ColumnTypeMismatch {
+                        column: schema
+                            .get(col_idx)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default(),
+                        expected: ColumnType::Symbol,
+                        found: schema
+                            .get(col_idx)
+                            .map(|c| c.ty)
+                            .unwrap_or(ColumnType::Long),
+                    })
+                }
+            }
+        };
+        let timestamps: Vec<i64> = {
+            let partitions = self.read();
+            let cols = partitions.get(&date).expect("partition checked above");
+            match schema
+                .iter()
+                .position(|c| c.ty == ColumnType::Timestamp)
+                .and_then(|i| cols.get(i))
+            {
+                Some(MemColumn::Timestamp(v)) => v.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let rows = symbols.len();
+        // Idempotent: already sealed over exactly these rows.
+        if let Some(existing) = self.parted_index(date, col_idx) {
+            if existing.body_rows() == rows {
+                return Ok((rows, existing.num_symbols()));
+            }
+        }
+        let (perm, offsets, num_symbols) = crate::cluster::compute_perm(&symbols, &timestamps);
+        let parted = crate::attributes::PartedIndex::new(offsets, rows, num_symbols)
+            .ok_or_else(|| Error::CorruptColumnFile("internal: parted offsets".into()))?;
+        {
+            let mut partitions = self.write();
+            let cols = partitions.get_mut(&date).expect("partition checked above");
+            for col in cols.iter_mut() {
+                *col = col.permuted(&perm);
+            }
+            // Recompute sorted/last_ts over the rewritten storage.
+            if let Some(ts_idx) = schema.iter().position(|c| c.ty == ColumnType::Timestamp) {
+                if let Some(MemColumn::Timestamp(v)) = cols.get(ts_idx) {
+                    let sorted = crate::attributes::is_sorted(v);
+                    let last = v.last().copied();
+                    drop(partitions);
+                    {
+                        let mut sm = match self.sorted.write() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        sm.insert(date, sorted);
+                    }
+                    {
+                        let mut lm = match self.last_ts.write() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        match last {
+                            Some(vv) => {
+                                lm.insert(date, vv);
+                            }
+                            None => {
+                                lm.remove(&date);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut cache = match self.gidx_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cache.retain(|(d, _), _| *d != date);
+        }
+        {
+            let mut cache = match self.parted_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cache.insert((date, col_idx), Arc::new(parted));
+        }
+        Ok((rows, num_symbols))
+    }
+}
+
+impl Default for MemTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// On-disk table handle: the Phase 1 [`Table`] behind a writer mutex,
+/// plus a per-table partition cache (LRU by last use, bounded by
+/// `EngineOptions::partition_cache_capacity`). Cached templates share
+/// lazily-mapped columns and grouped indexes across queries; each query
+/// takes a snapshot clone with a row-count watermark, so appends after
+/// the snapshot are invisible to it. Writers bump the per-date
+/// generation on append; snapshot acquisition validates generation +
+/// live row count + closed flag and refreshes (extending cached grouped
+/// indexes over the appended segment) when they diverge.
+pub struct DiskTable {
+    table: std::sync::Mutex<Table>,
+    cache: std::sync::Mutex<PartitionCacheState>,
+    capacity: usize,
+}
+
+#[derive(Default)]
+struct PartitionCacheState {
+    entries: HashMap<Date, CachedPartition>,
+    generations: HashMap<Date, u64>,
+    clock: u64,
+    /// Cached `Table::partitions()` listing (Phase 7c Q12: a
+    /// `read_dir` per query cost tens of µs even when warm). Cleared
+    /// on every append/seal/invalidation — all catalog write paths
+    /// bump generations there — and on cache clear. Partition dirs
+    /// added by another process while the engine runs are picked up
+    /// on reopen (single-writer contract).
+    dates: Option<Vec<Date>>,
+}
+
+struct CachedPartition {
+    template: Arc<Partition>,
+    row_count: usize,
+    generation: u64,
+    closed: bool,
+    last_used: u64,
+}
+
+/// A consistent on-disk partition snapshot for one query.
+pub(crate) struct DiskSnapshot {
+    pub partition: Arc<Partition>,
+    pub row_count: usize,
+}
+
+impl DiskTable {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
+        crate::lock(&self.table)
+    }
+
+    fn note_append(&self, date: Date) {
+        let mut cache = crate::lock(&self.cache);
+        *cache.generations.entry(date).or_insert(0) += 1;
+        cache.dates = None;
+    }
+
+    fn clear_cache(&self) {
+        let mut cache = crate::lock(&self.cache);
+        cache.entries.clear();
+        cache.generations.clear();
+        cache.dates = None;
+    }
+
+    fn invalidate_date(&self, date: Date) {
+        let mut cache = crate::lock(&self.cache);
+        cache.entries.remove(&date);
+        *cache.generations.entry(date).or_insert(0) += 1;
+        cache.dates = None;
+    }
+
+    /// Partition dates, cached across queries (Phase 7c Q12: a
+    /// `read_dir` per query dominated point lookups). Invalidated on
+    /// every catalog write path above; see `PartitionCacheState::dates`.
+    fn dates(&self) -> Result<Vec<Date>> {
+        {
+            let cache = crate::lock(&self.cache);
+            if let Some(dates) = &cache.dates {
+                return Ok(dates.clone());
+            }
+        }
+        let dates = self.lock().partitions()?;
+        let mut cache = crate::lock(&self.cache);
+        // A concurrent write may have invalidated while we listed;
+        // only populate when still empty.
+        if cache.dates.is_none() {
+            cache.dates = Some(dates.clone());
+        }
+        Ok(dates)
+    }
+
+    fn snapshot(&self, date: Date) -> Result<DiskSnapshot> {
+        if self.capacity == 0 {
+            // Hold the disk lock across the row-count read: unlocked,
+            // it can race a concurrent column flush and observe torn
+            // file lengths (Phase 7e flake).
+            let table = self.lock();
+            let p = table.partition(date)?;
+            let rc = p.row_count()?;
+            drop(table);
+            p.set_row_count_hint(rc);
+            return Ok(DiskSnapshot {
+                partition: Arc::new(p),
+                row_count: rc,
+            });
+        }
+        // Fast path: cached template still current.
+        {
+            let mut cache = crate::lock(&self.cache);
+            let gen = cache.generations.get(&date).copied().unwrap_or(0);
+            cache.clock += 1;
+            let used = cache.clock;
+            if let Some(entry) = cache.entries.get_mut(&date) {
+                // Closed partitions are immutable under the engine
+                // contract: appends to them fail, and every in-process
+                // seal/close bumps this date's generation via
+                // `invalidate_date`, so a closed entry at the current
+                // generation needs no filesystem revalidation
+                // (Phase 7c Q12: CURRENT read + per-column metadata +
+                // `.closed` probe cost ~150-260µs/query warm). Open
+                // partitions keep the full check below (also catches
+                // the Table-level auto-seal, which flips CURRENT for
+                // older partitions without a catalog generation bump).
+                let closed_current = entry.closed && entry.generation == gen;
+                // `storage_dir` check: a seal flips CURRENT to a new
+                // generation under the same row count — the template
+                // must be refreshed when the live generation moved.
+                if closed_current
+                    || (entry.generation == gen
+                        && crate::partition::resolve_storage_dir(entry.template.path())
+                            == entry.template.storage_dir()
+                        && entry.template.live_row_count().ok() == Some(entry.row_count)
+                        && entry.template.is_closed() == entry.closed)
+                {
+                    entry.last_used = used;
+                    let snap = entry.template.snapshot_clone(entry.row_count);
+                    let rc = entry.row_count;
+                    return Ok(DiskSnapshot {
+                        partition: Arc::new(snap),
+                        row_count: rc,
+                    });
+                }
+            }
+        }
+        // Refresh path: flush writers and build a new template.
+        // The row count is read while still holding the disk lock —
+        // after `partition()` returns the lock would be dropped and
+        // the unlocked length read could race a concurrent flush
+        // (torn lengths, Phase 7e flake).
+        let (fresh, rc) = {
+            let table = self.lock();
+            let fresh = table.partition(date)?;
+            let rc = fresh.row_count()?;
+            (fresh, rc)
+        };
+        let closed = fresh.is_closed();
+        let mut cache = crate::lock(&self.cache);
+        let gen = cache.generations.get(&date).copied().unwrap_or(0);
+        if let Some(entry) = cache.entries.get(&date) {
+            if entry.row_count == rc && entry.generation == gen && entry.closed == closed {
+                cache.clock += 1;
+                let used = cache.clock;
+                let entry = cache.entries.get_mut(&date).ok_or_else(|| {
+                    Error::TypeError("internal: partition cache entry vanished".into())
+                })?;
+                entry.last_used = used;
+                let snap = entry.template.snapshot_clone(rc);
+                return Ok(DiskSnapshot {
+                    partition: Arc::new(snap),
+                    row_count: rc,
+                });
+            }
+            if !closed && !entry.closed && rc >= entry.row_count {
+                let old_rows = entry.row_count;
+                for (col, gi) in entry.template.cached_group_indexes() {
+                    if gi.row_count() != old_rows {
+                        continue;
+                    }
+                    if rc == old_rows {
+                        fresh.seed_group_index(&col, gi);
+                    } else if let Ok(syms) = fresh.symbol_column(&col) {
+                        let seg = &syms[old_rows..rc.min(syms.len())];
+                        if seg.len() == rc - old_rows {
+                            fresh.seed_group_index(&col, Arc::new(gi.extended(seg, old_rows)));
+                        }
+                    }
+                }
+            }
+        }
+        fresh.set_row_count_hint(rc);
+        let template = Arc::new(fresh);
+        cache.clock += 1;
+        let used = cache.clock;
+        cache.entries.insert(
+            date,
+            CachedPartition {
+                template: Arc::clone(&template),
+                row_count: rc,
+                generation: gen,
+                closed,
+                last_used: used,
+            },
+        );
+        while cache.entries.len() > self.capacity {
+            let lru = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(d, _)| *d);
+            match lru {
+                Some(d) => {
+                    cache.entries.remove(&d);
+                }
+                None => break,
+            }
+        }
+        let snap = template.snapshot_clone(rc);
+        Ok(DiskSnapshot {
+            partition: Arc::new(snap),
+            row_count: rc,
+        })
+    }
+}
+
+/// The storage kind behind a [`TableHandle`].
+pub enum TableKind {
+    /// Owned column vectors.
+    Mem(Arc<MemTable>),
+    /// Phase 1 mmap column files.
+    Disk(Arc<DiskTable>),
+}
+
+/// A catalog entry: a table name, its schema and its storage.
+pub struct TableHandle {
+    name: String,
+    schema: Vec<ColumnDef>,
+    kind: TableKind,
+    /// `CLUSTER BY` symbol column (Phase 7a), when configured.
+    cluster_by: Option<String>,
+}
+
+impl TableHandle {
+    /// Table name (as created; lookups are case-insensitive).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Table schema, in column order.
+    pub fn schema(&self) -> &[ColumnDef] {
+        &self.schema
+    }
+
+    /// Whether this is an in-memory table.
+    pub fn is_in_memory(&self) -> bool {
+        matches!(self.kind, TableKind::Mem(_))
+    }
+
+    /// The `CLUSTER BY` symbol column, when configured.
+    pub fn cluster_by(&self) -> Option<&str> {
+        self.cluster_by.as_deref()
+    }
+
+    /// Index of the cluster column in the schema, when configured.
+    pub fn cluster_col_idx(&self) -> Option<usize> {
+        let col = self.cluster_by.as_ref()?;
+        self.schema.iter().position(|c| &c.name == col)
+    }
+
+    /// Parted index of a sealed partition (cluster column), in
+    /// memory or on disk. `None` = partition not (yet) clustered.
+    pub fn parted_index_for(
+        &self,
+        date: Date,
+    ) -> Result<Option<Arc<crate::attributes::PartedIndex>>> {
+        let Some(col_idx) = self.cluster_col_idx() else {
+            // Offline-converted partitions: detect via `.attrs`
+            // cluster line on disk even without table config.
+            return match &self.kind {
+                TableKind::Disk(disk) => {
+                    let snap = disk.snapshot(date)?;
+                    Ok(snap.partition.cluster_parted_index()?.map(|(_, pi)| pi))
+                }
+                TableKind::Mem(_) => Ok(None),
+            };
+        };
+        match &self.kind {
+            TableKind::Mem(mem) => Ok(mem.parted_index(date, col_idx)),
+            TableKind::Disk(disk) => {
+                let col = self.cluster_by.clone().expect("checked above");
+                let snap = disk.snapshot(date)?;
+                Ok(snap.partition.parted_index(&col)?)
+            }
+        }
+    }
+
+    /// Seal one partition clustered by the table's `CLUSTER BY`
+    /// column (no-op outcome on in-memory tables without one).
+    pub fn seal_partition_date(&self, date: Date) -> Result<crate::cluster::SealOutcome> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let col_idx = self.cluster_col_idx().ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "table {:?} has no CLUSTER BY column configured",
+                        self.name
+                    ))
+                })?;
+                // Missing partition: sealing an absent date is a
+                // no-op success (mirrors disk behaviour for empty
+                // partitions created by SEAL).
+                if !mem.dates().contains(&date) {
+                    return Ok(crate::cluster::SealOutcome {
+                        date: Some(date),
+                        rows: 0,
+                        symbols: 0,
+                        generation: "mem".to_string(),
+                        already_sealed: true,
+                        elapsed_ms: 0,
+                    });
+                }
+                let already = mem.parted_index(date, col_idx).is_some_and(|pi| {
+                    pi.body_rows()
+                        == mem
+                            .read()
+                            .get(&date)
+                            .and_then(|c| c.first())
+                            .map_or(0, MemColumn::len)
+                });
+                let (rows, symbols) = mem.seal_partition(&self.schema, date, col_idx)?;
+                Ok(crate::cluster::SealOutcome {
+                    date: Some(date),
+                    rows,
+                    symbols,
+                    generation: "mem".to_string(),
+                    already_sealed: already,
+                    elapsed_ms: 0,
+                })
+            }
+            TableKind::Disk(disk) => {
+                // Phase 7f Bug #19: drop this partition's cached
+                // template BEFORE sealing. A scan-warmed cache
+                // holds every opened column mmap (plus grouped
+                // indexes) resident; the seal then re-mmaps the
+                // same source files column by column, double-
+                // counting resident pages toward peak RSS (dev-02
+                // @100M rows: 3.58 GB scan-warmed SQL seal vs
+                // 1.16 GB offline). Dropping the cache entry first
+                // bounds the seal to its own streaming mmaps (one
+                // column at a time, dropped per column inside
+                // `seal_partition_dir`), like `admin cluster`.
+                // In-flight snapshots keep their own clones of the
+                // old generation; the CURRENT flip remains the
+                // single commit point.
+                disk.invalidate_date(date);
+                let outcome = {
+                    let table = disk.lock();
+                    table.seal_partition(date)?
+                };
+                disk.invalidate_date(date);
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Index of the designated timestamp column: the table's first
+    /// `TIMESTAMP` column, which keys the daily partitions.
+    pub fn designated_ts_index(&self) -> Option<usize> {
+        self.schema
+            .iter()
+            .position(|c| c.ty == ColumnType::Timestamp)
+    }
+
+    /// Existing partition dates, ascending.
+    pub fn list_dates(&self) -> Result<Vec<Date>> {
+        match &self.kind {
+            TableKind::Mem(mem) => Ok(mem.dates()),
+            TableKind::Disk(disk) => disk.dates(),
+        }
+    }
+
+    /// Hold the in-memory partitions read lock for a whole query scan
+    /// (in-memory tables only). The guard borrows the table's partitions;
+    /// writers block until the scan finishes, giving snapshot reads.
+    pub(crate) fn mem_guard(
+        &self,
+    ) -> Option<std::sync::RwLockReadGuard<'_, BTreeMap<Date, Vec<MemColumn>>>> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(mem.read()),
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Open a consistent snapshot [`Partition`] for `date` (on-disk
+    /// tables only), via the per-table partition cache when enabled.
+    /// The table mutex is held only for the call itself (which flushes
+    /// buffered appends for that date first).
+    pub(crate) fn disk_snapshot(&self, date: Date) -> Result<DiskSnapshot> {
+        match &self.kind {
+            TableKind::Disk(disk) => disk.snapshot(date),
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "in-memory table has no disk partition".into(),
+            )),
+        }
+    }
+
+    /// In-memory `sorted` attribute for `date` (designated ts column).
+    /// On-disk handles report via `Partition::sorted_attr` instead.
+    pub fn mem_sorted_flag(&self, date: Date) -> bool {
+        match &self.kind {
+            TableKind::Mem(mem) => mem.sorted_flag(date),
+            TableKind::Disk(_) => true,
+        }
+    }
+
+    /// Grouped index over an in-memory symbol column slice (cached).
+    pub fn mem_group_index(
+        &self,
+        date: Date,
+        col_idx: usize,
+        symbols: &[u32],
+    ) -> Option<Arc<crate::attributes::GroupIndex>> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(mem.group_index_cached(date, col_idx, symbols)),
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Whether the partition for `date` is sealed (on-disk only; in-memory
+    /// partitions are never closed).
+    pub fn is_closed(&self, date: Date) -> bool {
+        match &self.kind {
+            TableKind::Mem(_) => false,
+            TableKind::Disk(disk) => disk.lock().is_closed(date),
+        }
+    }
+
+    /// Build a virtual in-memory table (used for `pg_catalog` /
+    /// `information_schema` compatibility views). `rows` are
+    /// schema-ordered [`Value`] rows; text/symbol values are interned
+    /// through `intern` so indexes match the active query dictionary.
+    pub fn virtual_mem<F>(
+        name: String,
+        schema: Vec<ColumnDef>,
+        rows: Vec<Vec<Value>>,
+        intern: F,
+    ) -> Result<Arc<TableHandle>>
+    where
+        F: Fn(&str) -> Result<u32>,
+    {
+        let columns = build_mem_columns_interner(&schema, &rows, &intern)?;
+        let mem = Arc::new(MemTable::new());
+        if !rows.is_empty() || !columns.is_empty() {
+            let date = Date::new(2026, 1, 1)?;
+            mem.append(&schema, date, columns);
+        }
+        Ok(Arc::new(TableHandle {
+            name,
+            schema,
+            kind: TableKind::Mem(mem),
+            cluster_by: None,
+        }))
+    }
+
+    /// Best-effort total row count across partitions (0 on error).
+    pub fn row_count_total(&self) -> usize {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                guard
+                    .values()
+                    .map(|cols| cols.first().map_or(0, MemColumn::len))
+                    .sum()
+            }
+            TableKind::Disk(disk) => {
+                let dates = match disk.dates() {
+                    Ok(d) => d,
+                    Err(_) => return 0,
+                };
+                let mut total = 0usize;
+                for date in dates {
+                    if let Ok(snap) = disk.snapshot(date) {
+                        total = total.saturating_add(snap.row_count);
+                    }
+                }
+                total
+            }
+        }
+    }
+
+    /// Append fully-materialized, schema-ordered `rows` to the partition
+    /// for `date`, creating it if needed. Returns the row count appended.
+    /// On-disk appends go through Phase 1 [`Table::append`] and are then
+    /// flushed to the OS so a subsequent read on this engine sees them.
+    pub fn append_rows(
+        &self,
+        date: Date,
+        rows: &[Vec<Value>],
+        mem_symbols: Option<&MemSymbols>,
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                let columns = build_disk_columns(&self.schema, rows)?;
+                let appended = {
+                    let mut table = disk.lock();
+                    let appended = table.append(date, Batch::new(columns))?;
+                    table.flush_partition_buffers_and_symbols(date)?;
+                    appended
+                };
+                disk.note_append(date);
+                Ok(appended)
+            }
+            TableKind::Mem(mem) => {
+                let symbols = mem_symbols.ok_or_else(|| {
+                    Error::TypeError("internal: in-memory append without a symbol store".into())
+                })?;
+                let columns = build_mem_columns(&self.schema, rows, symbols)?;
+                mem.append(&self.schema, date, columns);
+                Ok(rows.len())
+            }
+        }
+    }
+
+    /// Current row count of one partition (0 when absent).
+    /// Errors propagate (Phase 7f F): callers use this value as the
+    /// positional append `start_row`, where a silently-wrong 0 on a
+    /// corrupt/torn partition would corrupt replication positions.
+    /// Absent partitions still report `Ok(0)`.
+    pub fn row_count_for_date(&self, date: Date) -> Result<usize> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                Ok(guard
+                    .get(&date)
+                    .map(|cols| cols.first().map_or(0, MemColumn::len))
+                    .unwrap_or(0))
+            }
+            TableKind::Disk(disk) => {
+                let table = disk.lock();
+                table.row_count(date)
+            }
+        }
+    }
+
+    /// Append typed column vectors directly (replication positional apply).
+    /// Symbols arrive as `SymbolStr` (or raw validated indexes).
+    pub fn append_columns_data(
+        &self,
+        date: Date,
+        columns: Vec<ColumnData>,
+        mem_symbols: Option<&MemSymbols>,
+    ) -> Result<usize> {
+        if columns.is_empty() {
+            return Err(Error::TypeError("append with no columns".into()));
+        }
+        let rows = columns.first().map_or(0, ColumnData::len);
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                let appended = {
+                    let mut table = disk.lock();
+                    let a = table.append(date, Batch::new(columns))?;
+                    table.flush_partition_buffers_and_symbols(date)?;
+                    a
+                };
+                disk.note_append(date);
+                Ok(appended)
+            }
+            TableKind::Mem(mem) => {
+                let symbols = mem_symbols.ok_or_else(|| {
+                    Error::TypeError("internal: in-memory append without a symbol store".into())
+                })?;
+                let mem_cols = data_to_mem_columns(&self.schema, columns, symbols)?;
+                mem.append(&self.schema, date, mem_cols);
+                Ok(rows)
+            }
+        }
+    }
+
+    /// Ensure an (empty) epoch partition exists so a created table is
+    /// discoverable on disk after reopen/snapshot even with zero rows.
+    pub fn ensure_epoch_partition(&self) -> Result<()> {
+        let epoch = Date::new(1970, 1, 1)?;
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                // If a partition for the epoch already has a schema, nothing
+                // to do; Table::append with an empty batch creates it.
+                let exists = disk.dates().map(|ds| ds.contains(&epoch)).unwrap_or(false);
+                if exists {
+                    return Ok(());
+                }
+                let empty: Vec<ColumnData> = self
+                    .schema
+                    .iter()
+                    .map(|c| match c.ty {
+                        ColumnType::Bool => ColumnData::Bool(Vec::new()),
+                        ColumnType::Long => ColumnData::Long(Vec::new()),
+                        ColumnType::Float => ColumnData::Float(Vec::new()),
+                        ColumnType::Symbol => ColumnData::SymbolStr(Vec::new()),
+                        ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
+                    })
+                    .collect();
+                {
+                    let mut table = disk.lock();
+                    table.append(epoch, Batch::new(empty))?;
+                    table.flush_buffers()?;
+                }
+                // Invalidate the cached date listing (this path
+                // bypasses `append_rows`).
+                disk.note_append(epoch);
+                Ok(())
+            }
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                if guard.contains_key(&epoch) {
+                    return Ok(());
+                }
+                drop(guard);
+                let empty: Vec<MemColumn> = self
+                    .schema
+                    .iter()
+                    .map(|c| MemColumn::empty_for(c.ty))
+                    .collect();
+                mem.append(&self.schema, epoch, empty);
+                Ok(())
+            }
+        }
+    }
+
+    /// Seal one partition (replication `ClosePartition` apply).
+    pub fn close_partition_date(&self, date: Date) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(()),
+            TableKind::Disk(disk) => {
+                {
+                    let table = disk.lock();
+                    table.close_partition(date)?;
+                }
+                disk.invalidate_date(date);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn flush_disk(&self) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(()),
+            TableKind::Disk(disk) => disk.lock().flush(),
+        }
+    }
+
+    pub(crate) fn clear_disk_cache(&self) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.clear_cache();
+        }
+    }
+
+    /// Remove every on-disk partition directory of this table (DROP TABLE).
+    /// In-memory tables are a no-op here (dropping the handle drops the data).
+    pub fn remove_disk_partitions(&self, root: &Path) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(()),
+            TableKind::Disk(disk) => {
+                // Release cached templates (and their mmaps) before
+                // removing directories: on Windows a mapped file cannot
+                // be deleted. In-flight query snapshots hold their own
+                // `Arc`s and are unaffected (they are dropped at query
+                // end; sequential DROP after queries releases cleanly).
+                disk.clear_cache();
+                let dates = self.list_dates()?;
+                for date in dates {
+                    let dir = root.join(date.to_string()).join(&self.name);
+                    if dir.exists() {
+                        std::fs::remove_dir_all(&dir).map_err(|e| {
+                            Error::Io(std::io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "failed to remove dropped table directory {} (files may \
+                                     still be mapped by a concurrent query): {e}",
+                                    dir.display()
+                                ),
+                            ))
+                        })?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) fn data_to_mem_columns(
+    schema: &[ColumnDef],
+    columns: Vec<ColumnData>,
+    symbols: &MemSymbols,
+) -> Result<Vec<MemColumn>> {
+    if columns.len() != schema.len() {
+        return Err(Error::TypeError(format!(
+            "column count {} does not match schema {}",
+            columns.len(),
+            schema.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(columns.len());
+    for (def, col) in schema.iter().zip(columns) {
+        let mem = match (def.ty, col) {
+            (ColumnType::Bool, ColumnData::Bool(v)) => MemColumn::Bool(v),
+            (ColumnType::Long, ColumnData::Long(v)) => MemColumn::Long(v),
+            (ColumnType::Float, ColumnData::Float(v)) => MemColumn::Float(v),
+            (ColumnType::Timestamp, ColumnData::Timestamp(v)) => MemColumn::Timestamp(v),
+            (ColumnType::Symbol, ColumnData::Symbol(v)) => MemColumn::Symbol(v),
+            (ColumnType::Symbol, ColumnData::SymbolStr(v)) => {
+                // Per-batch repeat cache (Phase 7b): ingest batches
+                // repeat a small symbol set heavily; a capped linear
+                // cache avoids a dictionary lock+hash per row. Misses
+                // fall through to the shared dictionary intern.
+                let mut cache: Vec<(&str, u32)> = Vec::new();
+                let mut indexes = Vec::with_capacity(v.len());
+                for item in &v {
+                    match item {
+                        Some(s) => {
+                            let idx = match cache.iter().find(|(c, _)| *c == s.as_str()) {
+                                Some((_, idx)) => *idx,
+                                None => {
+                                    let idx = symbols.intern(s)?;
+                                    if cache.len() < 64 {
+                                        cache.push((s.as_str(), idx));
+                                    }
+                                    idx
+                                }
+                            };
+                            indexes.push(idx);
+                        }
+                        None => indexes.push(SYMBOL_NULL),
+                    }
+                }
+                MemColumn::Symbol(indexes)
+            }
+            _ => {
+                return Err(Error::TypeError(format!(
+                    "column {:?} type mismatch in replication apply",
+                    def.name
+                )))
+            }
+        };
+        out.push(mem);
+    }
+    Ok(out)
+}
+
+pub(crate) fn build_disk_columns(
+    schema: &[ColumnDef],
+    rows: &[Vec<Value>],
+) -> Result<Vec<ColumnData>> {
+    let mut columns = Vec::with_capacity(schema.len());
+    for (idx, def) in schema.iter().enumerate() {
+        let column = match def.ty {
+            ColumnType::Bool => ColumnData::Bool(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
+                        Value::Null => Err(Error::TypeError(format!(
+                            "cannot insert NULL into BOOLEAN column {:?}",
+                            def.name
+                        ))),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into BOOLEAN column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<u8>>>()?,
+            ),
+            ColumnType::Long => ColumnData::Long(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(LONG_NULL),
+                        Value::Long(v) => Ok(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into LONG column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i64>>>()?,
+            ),
+            ColumnType::Float => ColumnData::Float(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(FLOAT_NULL),
+                        Value::Float(v) => Ok(*v),
+                        Value::Long(v) => Ok(*v as f64),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into DOUBLE column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<f64>>>()?,
+            ),
+            ColumnType::Symbol => ColumnData::SymbolStr(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(None),
+                        Value::Text(s) => Ok(Some(s.clone())),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into SYMBOL column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<Option<String>>>>()?,
+            ),
+            ColumnType::Timestamp => ColumnData::Timestamp(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(TIMESTAMP_NULL),
+                        Value::Timestamp(v) => Ok(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into TIMESTAMP column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i64>>>()?,
+            ),
+        };
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+fn build_mem_columns(
+    schema: &[ColumnDef],
+    rows: &[Vec<Value>],
+    symbols: &MemSymbols,
+) -> Result<Vec<MemColumn>> {
+    build_mem_columns_interner(schema, rows, &|s: &str| symbols.intern(s))
+}
+
+fn build_mem_columns_interner(
+    schema: &[ColumnDef],
+    rows: &[Vec<Value>],
+    intern: &dyn Fn(&str) -> Result<u32>,
+) -> Result<Vec<MemColumn>> {
+    let mut columns = Vec::with_capacity(schema.len());
+    for (idx, def) in schema.iter().enumerate() {
+        let column = match def.ty {
+            ColumnType::Bool => MemColumn::Bool(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
+                        Value::Null => Err(Error::TypeError(format!(
+                            "cannot insert NULL into BOOLEAN column {:?}",
+                            def.name
+                        ))),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into BOOLEAN column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<u8>>>()?,
+            ),
+            ColumnType::Long => MemColumn::Long(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(LONG_NULL),
+                        Value::Long(v) => Ok(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into LONG column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i64>>>()?,
+            ),
+            ColumnType::Float => MemColumn::Float(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(FLOAT_NULL),
+                        Value::Float(v) => Ok(*v),
+                        Value::Long(v) => Ok(*v as f64),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into DOUBLE column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<f64>>>()?,
+            ),
+            ColumnType::Symbol => {
+                let mut indexes = Vec::with_capacity(rows.len());
+                for row in rows {
+                    match &row[idx] {
+                        Value::Null => indexes.push(SYMBOL_NULL),
+                        Value::Text(s) => indexes.push(intern(s)?),
+                        other => {
+                            return Err(Error::TypeError(format!(
+                                "cannot insert {} into SYMBOL column {:?}",
+                                value_desc(other),
+                                def.name
+                            )))
+                        }
+                    }
+                }
+                MemColumn::Symbol(indexes)
+            }
+            ColumnType::Timestamp => MemColumn::Timestamp(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(TIMESTAMP_NULL),
+                        Value::Timestamp(v) => Ok(*v),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into TIMESTAMP column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<i64>>>()?,
+            ),
+        };
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+fn value_desc(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NULL",
+        Value::Bool(_) => "boolean",
+        Value::Long(_) => "long",
+        Value::Float(_) => "double",
+        Value::Text(_) => "text",
+        Value::Timestamp(_) => "timestamp",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partition sources: the column-slice abstraction over both backends
+// ---------------------------------------------------------------------------
+
+/// A borrowed view of one partition's columns, used by the executor's
+/// 64Ki-row chunk tasks. On-disk variants borrow a fresh
+/// [`Partition`] created per query (so rows appended since the last query
+/// are visible even though earlier queries mmap'd the same files);
+/// slices are truncated to the row-count snapshot taken when the
+/// partition was prepared, so a concurrent append cannot tear a scan.
+pub enum PartitionSource<'a> {
+    /// On-disk mmap partition.
+    Disk {
+        /// The partition (lazy per-column mmaps).
+        partition: &'a Partition,
+        /// Row-count snapshot for this scan.
+        row_count: usize,
+    },
+    /// In-memory owned columns (guard held by the caller for the scan).
+    Mem {
+        /// Schema-ordered column vectors.
+        columns: &'a [MemColumn],
+        /// Rows in the partition.
+        row_count: usize,
+    },
+    /// The single pseudo-row of a `FROM`-less SELECT.
+    Empty {
+        /// Always 1.
+        row_count: usize,
+    },
+}
+
+impl<'a> PartitionSource<'a> {
+    /// Rows available in this snapshot.
+    pub fn row_count(&self) -> usize {
+        match self {
+            PartitionSource::Disk { row_count, .. } => *row_count,
+            PartitionSource::Mem { row_count, .. } => *row_count,
+            PartitionSource::Empty { row_count } => *row_count,
+        }
+    }
+
+    /// Borrow schema column `idx` as a typed slice (truncated to the
+    /// snapshot row count). On disk this opens (mmaps) exactly that one
+    /// column file — the column-pruning hook.
+    pub fn column_slice(&self, schema: &[ColumnDef], idx: usize) -> Result<ColumnSlice<'a>> {
+        let truncate = self.row_count();
+        let slice = match self {
+            PartitionSource::Disk { partition, .. } => {
+                let def = schema.get(idx).ok_or_else(|| {
+                    Error::UnknownColumn(format!("column index {idx} out of range"))
+                })?;
+                partition.column(&def.name)?
+            }
+            PartitionSource::Mem { columns, .. } => {
+                let column = columns.get(idx).ok_or_else(|| {
+                    Error::UnknownColumn(format!("column index {idx} out of range"))
+                })?;
+                column.as_slice()
+            }
+            PartitionSource::Empty { .. } => {
+                return Err(Error::UnknownColumn(format!("column index {idx}")));
+            }
+        };
+        Ok(truncate_slice(slice, truncate))
+    }
+
+    /// Opened column files so far (on-disk sources; empty otherwise).
+    pub fn opened_columns(&self) -> Vec<String> {
+        match self {
+            PartitionSource::Disk { partition, .. } => partition.opened_columns(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
+    match slice {
+        ColumnSlice::Bool(v) => ColumnSlice::Bool(&v[..n.min(v.len())]),
+        ColumnSlice::Long(v) => ColumnSlice::Long(&v[..n.min(v.len())]),
+        ColumnSlice::Float(v) => ColumnSlice::Float(&v[..n.min(v.len())]),
+        ColumnSlice::Symbol(v) => ColumnSlice::Symbol(&v[..n.min(v.len())]),
+        ColumnSlice::Timestamp(v) => ColumnSlice::Timestamp(&v[..n.min(v.len())]),
+    }
+}
+
+/// Engine backend: in-memory-only or on-disk (wrapping a Phase 1
+/// [`Database`]). An engine never mixes the two.
+pub(crate) enum Backend {
+    /// In-memory tables plus their symbol dictionary.
+    Mem {
+        /// Shared symbol dictionary.
+        symbols: Arc<MemSymbols>,
+    },
+    /// On-disk tables under a database root.
+    Disk {
+        /// The Phase 1 database.
+        db: Database,
+    },
+}
+
+impl Backend {
+    pub(crate) fn is_disk(&self) -> bool {
+        matches!(self, Backend::Disk { .. })
+    }
+
+    pub(crate) fn root(&self) -> Option<&Path> {
+        match self {
+            Backend::Disk { db } => Some(db.root()),
+            Backend::Mem { .. } => None,
+        }
+    }
+}
+
+impl crate::Engine {
+    pub(crate) fn lookup_table(&self, name: &str) -> Result<Arc<TableHandle>> {
+        let key = name.to_ascii_lowercase();
+        let catalog = match self.catalog().read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        catalog
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| Error::TableNotFound(name.to_string()))
+    }
+
+    pub(crate) fn table_exists(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let catalog = match self.catalog().read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        catalog.contains_key(&key)
+    }
+
+    /// Register a freshly built handle unless the name is taken.
+    /// Returns `false` when the table already existed.
+    pub(crate) fn register_table(&self, handle: Arc<TableHandle>) -> bool {
+        let key = handle.name().to_ascii_lowercase();
+        let mut catalog = match self.catalog().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if catalog.contains_key(&key) {
+            return false;
+        }
+        catalog.insert(key, handle);
+        true
+    }
+
+    pub(crate) fn remove_table(&self, name: &str) -> Option<Arc<TableHandle>> {
+        let key = name.to_ascii_lowercase();
+        let mut catalog = match self.catalog().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        catalog.remove(&key)
+    }
+
+    #[allow(dead_code)] // kept as the unclustered convenience constructor
+    pub(crate) fn make_table_handle(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster(name, schema, None)
+    }
+
+    pub(crate) fn make_table_handle_cluster(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+    ) -> Result<Arc<TableHandle>> {
+        let kind = match self.backend() {
+            Backend::Mem { .. } => TableKind::Mem(Arc::new(MemTable::new())),
+            Backend::Disk { db } => {
+                let table =
+                    db.create_table_with_options(&name, schema.clone(), cluster_by.clone())?;
+                TableKind::Disk(Arc::new(DiskTable {
+                    table: std::sync::Mutex::new(table),
+                    cache: std::sync::Mutex::new(PartitionCacheState::default()),
+                    capacity: self.options.partition_cache_capacity,
+                }))
+            }
+        };
+        Ok(Arc::new(TableHandle {
+            name,
+            schema,
+            kind,
+            cluster_by,
+        }))
+    }
+
+    /// Symbol dictionary snapshot for one query.
+    pub(crate) fn symbol_snapshot(&self) -> Arc<SymSnapshot> {
+        match self.backend() {
+            Backend::Mem { symbols } => symbols.snapshot(),
+            Backend::Disk { db } => {
+                let (shared, len) = db.symbol_snapshot_parts();
+                Arc::new(SymSnapshot::from_shared(shared, len))
+            }
+        }
+    }
+
+    pub(crate) fn mem_symbols(&self) -> Option<Arc<MemSymbols>> {
+        match self.backend() {
+            Backend::Mem { symbols } => Some(Arc::clone(symbols)),
+            Backend::Disk { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use std::io::Write as _;
+
+    /// Phase 7f F: `row_count_for_date` must propagate disk errors
+    /// instead of masking them as 0 — callers use the value as the
+    /// positional append `start_row`, where a silent 0 against a
+    /// corrupt partition would corrupt replication positions.
+    /// Absent partitions still report `Ok(0)`.
+    #[test]
+    fn row_count_for_date_propagates_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let absent = Date::new(2026, 12, 12).expect("date");
+        {
+            let engine = Engine::open(&root).expect("open");
+            engine
+                .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+                .expect("create");
+            engine
+                .execute(
+                    "INSERT INTO trades VALUES \
+                     ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2)",
+                )
+                .expect("insert");
+            let handle = engine.lookup_table("trades").expect("lookup");
+            assert_eq!(handle.row_count_for_date(date).expect("count ok"), 2);
+            assert_eq!(
+                handle.row_count_for_date(absent).expect("absent ok"),
+                0,
+                "absent partition must still report 0"
+            );
+        }
+        // Corrupt the ts column file: one stray byte makes its
+        // length a non-multiple of the Timestamp width — a
+        // persistent mismatch, not a transient torn flush.
+        let col = root.join(date.to_string()).join("trades").join("ts");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&col)
+            .unwrap_or_else(|e| panic!("open {}: {e}", col.display()));
+        f.write_all(&[0u8]).expect("append stray byte");
+        drop(f);
+
+        let engine = Engine::open(&root).expect("reopen");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let counted = handle.row_count_for_date(date);
+        assert!(
+            matches!(counted, Err(Error::CorruptColumnFile(_))),
+            "corrupt partition count must propagate, got {counted:?}"
+        );
+        // Absent partitions are unaffected by the corruption.
+        assert_eq!(handle.row_count_for_date(absent).expect("absent ok"), 0);
+    }
+}

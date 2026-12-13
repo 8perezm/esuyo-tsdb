@@ -1,0 +1,103 @@
+# DDL and INSERT variants.
+
+statement ok
+CREATE TABLE IF NOT EXISTS t (ts TIMESTAMP, sym VARCHAR, px FLOAT, qty BIGINT)
+
+statement ok
+CREATE TABLE IF NOT EXISTS t (ts TIMESTAMP, sym VARCHAR, px FLOAT, qty BIGINT)
+
+statement error
+CREATE TABLE t (ts TIMESTAMP)
+
+statement ok
+INSERT INTO t (ts, px) VALUES ('2026-12-11 10:00:00', 3.5)
+
+query TIR
+SELECT ts, sym, qty FROM t
+----
+2026-12-11 10:00:00.000000	NULL	NULL
+
+statement ok
+INSERT INTO t VALUES ('2026-12-11 11:00:00', 'AAPL', 1.5, 7)
+
+query TI
+SELECT sym, qty FROM t ORDER BY ts
+----
+NULL	NULL
+AAPL	7
+
+statement ok
+CREATE TABLE t2 (ts TIMESTAMP, sym TEXT, px DOUBLE, qty INT)
+
+statement ok
+INSERT INTO t2 SELECT * FROM t
+
+query TI
+SELECT COUNT(*), SUM(qty) FROM t2
+----
+2	7
+
+statement ok
+INSERT INTO t2 SELECT * FROM t2 WHERE sym = 'AAPL'
+
+query I
+SELECT COUNT(*) FROM t2
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE t (ts TIMESTAMP, px DOUBLE)
+
+query I
+SELECT COUNT(*) FROM t
+----
+0
+
+statement ok
+INSERT INTO t VALUES ('2026-12-11 10:00:00', 9.5)
+
+query R
+SELECT px FROM t
+----
+9.5
+
+statement error
+INSERT INTO t VALUES (NULL, 1.0)
+
+statement error
+INSERT INTO t VALUES ('2026-12-11 10:00:00', 'not-a-float')
+
+statement error
+INSERT INTO nope VALUES (1)
+
+statement error
+INSERT INTO t VALUES ('2026-12-11 10:00:00')
+
+statement ok
+DROP TABLE t2
+
+statement error
+DROP TABLE t2
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE t
+
+# A table without any TIMESTAMP column.
+
+statement ok
+CREATE TABLE plain (sym SYMBOL, v LONG)
+
+statement ok
+INSERT INTO plain VALUES ('AAPL', 1), ('MSFT', 2)
+
+query TI
+SELECT sym, v FROM plain ORDER BY v
+----
+AAPL	1
+MSFT	2
+
+statement ok
+DROP TABLE plain

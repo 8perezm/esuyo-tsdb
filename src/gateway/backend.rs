@@ -1,0 +1,514 @@
+//! Gateway -> cluster-node PostgreSQL connections: startup, the
+//! backend auth handshake (SCRAM-SHA-256 client implemented here on
+//! `sha2`/`hmac`/`pbkdf2`, plus cleartext, MD5, trust), internal
+//! `esuyo_wait_for_seq` verification queries, and prepared-statement
+//! replay onto a backend that doesn't have the statement yet.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
+use super::proto::{
+    self, cstr_bytes, md5_password_response, read_cstr, scram_client_final, scram_client_first,
+    scram_verify_server_final, GwError, ScramClientState,
+};
+use super::GatewayConfig;
+use crate::error::Error as EngineError;
+use crate::pg::AuthMode;
+
+pub type BackendResult<T> = Result<T, GwError>;
+
+/// Failure modes of the COPY-in pump (see
+/// [`BackendConn::read_message_pumping_client`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PumpError {
+    ClientGone,
+    TransportFailed,
+}
+
+fn protocol(msg: impl Into<String>) -> GwError {
+    GwError::Protocol(msg.into())
+}
+
+/// Startup parameters the gateway sends to a backend on behalf of one
+/// client session (filtered from the client's own startup packet).
+#[derive(Debug, Clone, Default)]
+pub struct BackendStartParams {
+    pub database: Option<String>,
+    pub application_name: Option<String>,
+    /// `-c name=value` options minus `esuyo.consistency` (gateway-internal).
+    pub options: String,
+    pub client_encoding: Option<String>,
+}
+
+/// Remove `esuyo.consistency` from a PG `options` startup string
+/// (`-c name=value -c name2 value2 …`), keeping everything else.
+pub fn filter_options(options: &str) -> String {
+    let tokens: Vec<&str> = options.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-c" && i + 1 < tokens.len() {
+            let assign = tokens[i + 1];
+            let (name, value) = match assign.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (assign, tokens.get(i + 2).copied()),
+            };
+            if !name.eq_ignore_ascii_case("esuyo.consistency") {
+                out.push("-c".to_string());
+                match value {
+                    Some(v) => out.push(format!("{name}={v}")),
+                    None => out.push(name.to_string()),
+                }
+            }
+            i += if assign.contains('=') { 2 } else { 3 };
+        } else {
+            out.push(tokens[i].to_string());
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
+/// Parse an ErrorResponse payload into (sqlstate, message).
+pub fn parse_error_fields(payload: &[u8]) -> (String, String) {
+    let mut pos = 0;
+    let mut code = String::new();
+    let mut message = String::new();
+    while pos < payload.len() && payload[pos] != 0 {
+        let field = payload[pos];
+        pos += 1;
+        let Some(value) = read_cstr(payload, &mut pos) else {
+            break;
+        };
+        match field {
+            b'C' => code = value,
+            b'M' => message = value,
+            _ => {}
+        }
+    }
+    (code, message)
+}
+
+pub struct BackendConn {
+    // Buffered: relay reads are per-row frames; an unbuffered
+    // OwnedReadHalf would syscall on every 1-byte tag read.
+    read: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write: tokio::net::tcp::OwnedWriteHalf,
+    pub backend_pid: i32,
+    pub backend_secret: i32,
+    /// Statement names known present on this connection ("" = unnamed).
+    pub statements: HashSet<String>,
+    /// Latest ParameterStatus values reported by this backend.
+    pub params: HashMap<String, String>,
+    max_frame: usize,
+}
+
+impl BackendConn {
+    pub async fn connect(
+        _node_idx: usize,
+        pg_addr: std::net::SocketAddr,
+        config: &GatewayConfig,
+        start: &BackendStartParams,
+    ) -> BackendResult<Self> {
+        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(pg_addr))
+            .await
+            .map_err(|_| protocol(format!("connect to {pg_addr} timed out")))?
+            .map_err(GwError::Io)?;
+        let _ = stream.set_nodelay(true);
+        let (read, write) = stream.into_split();
+        let mut conn = BackendConn {
+            read: tokio::io::BufReader::with_capacity(64 * 1024, read),
+            write,
+            backend_pid: 0,
+            backend_secret: 0,
+            statements: HashSet::new(),
+            params: HashMap::new(),
+            max_frame: config.max_frame_bytes,
+        };
+        conn.handshake(config, start).await?;
+        Ok(conn)
+    }
+
+    fn startup_packet(&self, config: &GatewayConfig, start: &BackendStartParams) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        let mut push = |k: &str, v: &str| {
+            body.extend_from_slice(&cstr_bytes(k));
+            body.extend_from_slice(&cstr_bytes(v));
+        };
+        push("user", &config.backend_user);
+        push(
+            "database",
+            start.database.as_deref().unwrap_or(&config.backend_user),
+        );
+        if let Some(app) = &start.application_name {
+            push("application_name", app);
+        } else {
+            push("application_name", "esuyo-gateway");
+        }
+        push(
+            "client_encoding",
+            start.client_encoding.as_deref().unwrap_or("UTF8"),
+        );
+        if !start.options.is_empty() {
+            push("options", &start.options);
+        }
+        body.push(0);
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    async fn handshake(
+        &mut self,
+        config: &GatewayConfig,
+        start: &BackendStartParams,
+    ) -> BackendResult<()> {
+        let packet = self.startup_packet(config, start);
+        self.write.write_all(&packet).await.map_err(GwError::Io)?;
+        self.write.flush().await.map_err(GwError::Io)?;
+        let password = config.backend_password.clone().unwrap_or_default();
+        let mut scram_state: Option<ScramClientState> = None;
+        loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(15),
+                proto::read_frame(&mut self.read, self.max_frame),
+            )
+            .await
+            .map_err(|_| protocol("backend auth handshake timed out"))??;
+            let (tag, payload) = match frame {
+                Some(f) => f,
+                None => return Err(GwError::Closed),
+            };
+            match tag {
+                b'R' => {
+                    if payload.len() < 4 {
+                        return Err(protocol("short Authentication payload from backend"));
+                    }
+                    let code = i32::from_be_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
+                    let rest = &payload[4..];
+                    match code {
+                        0 => { /* AuthenticationOk: keep reading to Ready */ }
+                        3 => {
+                            // CleartextPassword
+                            if config.backend_auth != AuthMode::Cleartext
+                                && config.backend_auth != AuthMode::Trust
+                            {
+                                // Server asked cleartext regardless of our
+                                // configured preference: answering is the
+                                // only way forward (mirrors libpq behaviour
+                                // of prompting with what we have).
+                            }
+                            self.send_password(&password).await?;
+                        }
+                        5 => {
+                            if rest.len() < 4 {
+                                return Err(protocol("short MD5 salt from backend"));
+                            }
+                            let mut salt = [0u8; 4];
+                            salt.copy_from_slice(&rest[..4]);
+                            let resp =
+                                md5_password_response(&config.backend_user, &password, &salt);
+                            self.send_password(&resp).await?;
+                        }
+                        10 => {
+                            // SASL mechanisms list, NUL-terminated strings + empty.
+                            let mut pos = 0;
+                            let mut found = false;
+                            while let Some(mech) = read_cstr(rest, &mut pos) {
+                                if mech.is_empty() {
+                                    break;
+                                }
+                                if mech == "SCRAM-SHA-256" {
+                                    found = true;
+                                }
+                            }
+                            if !found {
+                                return Err(protocol("backend offers no SCRAM-SHA-256 mechanism"));
+                            }
+                            let (first, state) = scram_client_first(&config.backend_user, 0);
+                            scram_state = Some(state);
+                            let mut p = cstr_bytes("SCRAM-SHA-256");
+                            p.extend_from_slice(&(first.len() as i32).to_be_bytes());
+                            p.extend_from_slice(first.as_bytes());
+                            self.write_frame(b'p', &p).await?;
+                        }
+                        11 => {
+                            let state = scram_state.as_mut().ok_or_else(|| {
+                                protocol("SASLContinue without SASLInitialResponse")
+                            })?;
+                            let server_first = String::from_utf8_lossy(rest).into_owned();
+                            let fin = scram_client_final(state, &server_first, &password)?;
+                            self.write_frame(b'p', fin.as_bytes()).await?;
+                        }
+                        12 => {
+                            let state = scram_state
+                                .as_ref()
+                                .ok_or_else(|| protocol("SASLFinal without handshake"))?;
+                            let fin = String::from_utf8_lossy(rest).into_owned();
+                            if !scram_verify_server_final(state, &fin) {
+                                return Err(protocol("SCRAM server signature mismatch"));
+                            }
+                        }
+                        other => {
+                            return Err(protocol(format!(
+                                "unsupported backend authentication request {other}"
+                            )));
+                        }
+                    }
+                }
+                b'S' => {
+                    if let Some((k, v)) = proto::parse_parameter_status(&payload) {
+                        self.params.insert(k, v);
+                    }
+                }
+                b'K' => {
+                    if payload.len() >= 8 {
+                        self.backend_pid =
+                            i32::from_be_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
+                        self.backend_secret =
+                            i32::from_be_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                    }
+                }
+                b'Z' => return Ok(()),
+                b'E' => {
+                    let (code, msg) = parse_error_fields(&payload);
+                    return Err(protocol(format!("backend startup refused ({code}): {msg}")));
+                }
+                b'N' => { /* notice: ignore at startup */ }
+                other => {
+                    return Err(protocol(format!(
+                        "unexpected backend message '{}' during startup",
+                        other as char
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn send_password(&mut self, password: &str) -> BackendResult<()> {
+        self.write_frame(b'p', &cstr_bytes(password)).await
+    }
+
+    pub async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> BackendResult<()> {
+        proto::write_frame(&mut self.write, tag, payload).await?;
+        Ok(())
+    }
+
+    pub async fn write_raw(&mut self, bytes: &[u8]) -> BackendResult<()> {
+        self.write.write_all(bytes).await.map_err(GwError::Io)?;
+        self.write.flush().await.map_err(GwError::Io)
+    }
+
+    pub async fn read_message(&mut self) -> BackendResult<Option<(u8, Vec<u8>)>> {
+        proto::read_frame(&mut self.read, self.max_frame).await
+    }
+
+    /// Read the next backend frame while concurrently pumping client
+    /// frames (`d`/`c`/`f`/`S`/`H`) into this backend connection.
+    /// Used only during COPY-in, after the backend's `G`
+    /// (CopyInResponse): the client streams CopyData/CopyDone (and
+    /// eventually Sync) while the backend streams nothing until
+    /// CommandComplete/ReadyForQuery — a sequential relay (backend
+    /// frames to client, then client frames to backend) deadlocks
+    /// against clients that wait for CommandComplete before Sync.
+    /// Err(ClientGone) = the client vanished mid-copy (discard this
+    /// backend connection); Err(TransportFailed) = backend trouble.
+    pub async fn read_message_pumping_client<R>(
+        &mut self,
+        client: &mut R,
+        client_max_frame: usize,
+    ) -> Result<(u8, Vec<u8>), PumpError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let max_frame = self.max_frame;
+        enum Sel {
+            Backend(BackendResult<Option<(u8, Vec<u8>)>>),
+            Client(BackendResult<Option<(u8, Vec<u8>)>>),
+        }
+        loop {
+            let sel = tokio::select! {
+                msg = proto::read_frame(&mut self.read, max_frame) => Sel::Backend(msg),
+                frame = proto::read_frame(client, client_max_frame) => Sel::Client(frame),
+            };
+            match sel {
+                Sel::Backend(Ok(Some(frame))) => return Ok(frame),
+                Sel::Backend(_) => return Err(PumpError::TransportFailed),
+                Sel::Client(Ok(Some((tag, payload)))) => {
+                    if tag == b'X' {
+                        return Err(PumpError::ClientGone);
+                    }
+                    if matches!(tag, b'd' | b'c' | b'f' | b'S' | b'H') {
+                        proto::write_frame(&mut self.write, tag, &payload)
+                            .await
+                            .map_err(|_| PumpError::TransportFailed)?;
+                    }
+                    // Other frontend tags are swallowed during copy-in
+                    // (PostgreSQL likewise ignores them mid-COPY).
+                }
+                Sel::Client(_) => return Err(PumpError::ClientGone),
+            }
+        }
+    }
+
+    /// Run an internal simple query and drain to ReadyForQuery,
+    /// returning all messages (the caller inspects DataRows). On any
+    /// transport failure the connection should be discarded.
+    pub async fn internal_simple_query(
+        &mut self,
+        sql: &str,
+        timeout: Duration,
+    ) -> BackendResult<Vec<(u8, Vec<u8>)>> {
+        self.write_frame(b'Q', &cstr_bytes(sql)).await?;
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                return Err(protocol("internal query timed out; dropping backend"));
+            }
+            let frame =
+                tokio::time::timeout(remain, proto::read_frame(&mut self.read, self.max_frame))
+                    .await
+                    .map_err(|_| protocol("internal query timed out; dropping backend"))??;
+            let (tag, payload) = match frame {
+                Some(f) => f,
+                None => return Err(GwError::Closed),
+            };
+            if tag == b'Z' {
+                break;
+            }
+            if tag == b'S' {
+                if let Some((k, v)) = proto::parse_parameter_status(&payload) {
+                    self.params.insert(k, v);
+                }
+            }
+            out.push((tag, payload));
+        }
+        Ok(out)
+    }
+
+    /// `SELECT esuyo_wait_for_seq(seq, timeout_ms)` — true iff the
+    /// backend reached `seq` within the timeout. The reply is consumed
+    /// here and never reaches the client.
+    pub async fn wait_for_seq(&mut self, seq: u64, timeout_ms: u64) -> BackendResult<bool> {
+        let sql = format!("SELECT esuyo_wait_for_seq({seq}, {})", timeout_ms.max(1));
+        let timeout = Duration::from_millis(timeout_ms + 2000);
+        let messages = self.internal_simple_query(&sql, timeout).await?;
+        for (tag, payload) in &messages {
+            if *tag == b'E' {
+                return Ok(false);
+            }
+            if *tag == b'D' {
+                // First cell: one byte 't'/'f'.
+                if payload.len() >= 7 && payload.get(6) == Some(&b't') {
+                    return Ok(true);
+                }
+                if payload.len() >= 7 && payload.get(6) == Some(&b'f') {
+                    return Ok(false);
+                }
+                // Fallback: scan for the bool byte after the first
+                // column-length prefix (2-byte count + 4-byte len).
+                if let Some(&b) = payload.get(6) {
+                    return Ok(b == b't');
+                }
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Ensure a recorded client `Parse` exists on this backend:
+    /// send it + Flush and swallow the ParseComplete. No-op when the
+    /// statement is already present here.
+    pub async fn ensure_statement(&mut self, name: &str, parse_frame: &[u8]) -> BackendResult<()> {
+        if self.statements.contains(name) {
+            return Ok(());
+        }
+        self.write_raw(parse_frame).await?;
+        self.write_frame(b'H', &[]).await?;
+        loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(15),
+                proto::read_frame(&mut self.read, self.max_frame),
+            )
+            .await
+            .map_err(|_| protocol("statement replay timed out; dropping backend"))??;
+            let (tag, payload) = match frame {
+                Some(f) => f,
+                None => return Err(GwError::Closed),
+            };
+            match tag {
+                b'1' => {
+                    self.statements.insert(name.to_string());
+                    return Ok(());
+                }
+                b'E' => {
+                    let (code, msg) = parse_error_fields(&payload);
+                    // Drain to the Sync-less flush boundary: the
+                    // backend only sends ParseComplete/ErrorResponse
+                    // for a Parse+Flush, no Ready follows a Flush.
+                    return Err(protocol(format!(
+                        "statement replay rejected ({code}): {msg}"
+                    )));
+                }
+                b'S' => {
+                    if let Some((k, v)) = proto::parse_parameter_status(&payload) {
+                        self.params.insert(k, v);
+                    }
+                }
+                b'N' => {}
+                _ => {
+                    return Err(protocol(format!(
+                        "unexpected message '{}' during statement replay",
+                        tag as char
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Close this connection's write side (drop semantics for the rest).
+    pub async fn close(&mut self) {
+        let _ = self.write.shutdown().await;
+    }
+}
+
+impl From<GwError> for EngineError {
+    fn from(e: GwError) -> Self {
+        EngineError::Repl(format!("gateway backend: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_filter_removes_consistency() {
+        assert_eq!(
+            filter_options("-c esuyo.consistency=leader -c work_mem=64MB"),
+            "-c work_mem=64MB"
+        );
+        assert_eq!(
+            filter_options("-c search_path=public"),
+            "-c search_path=public"
+        );
+        assert_eq!(filter_options(""), "");
+    }
+
+    #[test]
+    fn error_fields_parse() {
+        let frame = proto::msg_error_response("42P01", "ERROR", "missing");
+        let payload = &frame[5..];
+        assert_eq!(
+            parse_error_fields(payload),
+            ("42P01".to_string(), "missing".to_string())
+        );
+    }
+}

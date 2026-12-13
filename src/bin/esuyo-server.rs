@@ -1,0 +1,1123 @@
+//! `esuyo-server`: serve the esuyo-tsdb engine over the PostgreSQL wire
+//! protocol. See `docs/PROTOCOL.md` for the supported surface and
+//! deviations from a real PostgreSQL backend.
+//!
+//! Usage:
+//!   esuyo-server --data-dir <path|:memory:> [--listen 127.0.0.1:5432]
+//!                [--user esuyo] [--password-file <path>]
+//!                [--auth scram|md5|cleartext|trust]
+//!                [--max-connections 100] [--idle-timeout-secs N]
+//!                [--statement-timeout-ms N] [--max-message-bytes N]
+//!                [--log-queries]
+//!
+//! The password comes from `--password-file` (trailing newline stripped)
+//! or the `ESUYO_PASSWORD` environment variable. `--data-dir :memory:`
+//! runs an in-memory engine (data lost on exit), intended for tests and
+//! demos. Press Ctrl-C for graceful shutdown.
+
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use esuyo_tsdb::pg::{serve, AuthMode, PgConfig};
+use esuyo_tsdb::repl::net::{admin_command, read_secret_file, start_node, NodeConfig};
+use esuyo_tsdb::repl::raft::{start_raft_node, FaultControl, RaftConfig, RaftReadMode};
+use esuyo_tsdb::{AckMode, Engine, EngineOptions, ReplConfig, ReplMode, ReplState, Role, WalSync};
+
+const USAGE: &str = "\
+Usage: esuyo-server --data-dir <path|:memory:> [options]
+
+Options:
+  --data-dir <path>        Data directory (created if needed), or :memory:
+  --listen <addr>          Listen address (default 127.0.0.1:5432)
+  --user <name>            Accepted user name (default esuyo)
+  --password-file <path>   File holding the password (one trailing newline stripped)
+  --auth <mode>            scram|md5|cleartext|trust (default scram; trust is loopback-only)
+  --max-connections <n>    Maximum concurrent connections (default 100)
+  --idle-timeout-secs <n>  Close connections idle this long; 0 disables (default 0)
+  --statement-timeout-ms <n> Best-effort per-statement timeout; 0 disables (default 0)
+  --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
+  --copy-chunk-rows <n>    Rows per atomic chunk during COPY FROM STDIN (default 100000; earlier chunks stay committed if a later row fails)
+  --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
+  --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
+  --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)
+  --follow <addr>          Follow the leader at repl address host:port (implies replica)
+  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth
+  --node-id <id>           Node identity persisted in .repl_state
+  --wal-sync <always|batch|none>  WAL fsync policy (default batch)
+  --wal-dir <path>         WAL directory override (default <data-dir>/wal)
+  --wal-segment-bytes <n>  WAL segment rotation size (default 67108864)
+  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; 0 = unlimited
+  --wal-retain-segments <n> Retain at least n WAL segments; 0 = no minimum
+  --ack-mode <local|replicas=N>  Leader ack mode (default local; raft mode requires local)
+  --ack-timeout-ms <n>     Ack-mode timeout (default 5000)
+  --raft-id <n>            Raft node id (u64); enables Raft mode (automatic leader election, no --role/--follow)
+  --raft-peer <id>=<pg_host:port>@<raft_host:port>  Cluster peer (repeatable; @pg part optional); advertised raft addr is the right side
+  --raft-listen <addr>     Raft RPC bind address (default: this node's raft-peer addr, else --repl-listen)
+  --raft-proxy-peer <id>=<addr>  Dial override for a peer (repeatable; used by scripts/raft_nemesis.py proxies)
+  --raft-election-timeout-ms <min>-<max>  Randomized election timeout range (default 500-1000)
+  --raft-heartbeat-ms <n>  Raft heartbeat interval (default 150)
+  --raft-read-mode <readindex|lease|none>  Leader read mode (default readindex)
+  --raft-write-timeout-ms <n>  Write confirmation timeout; 0 = derived from election timeouts
+  -h, --help               Show this help
+
+Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
+
+Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snapshot|add-node|remove-node> [arg]
+       [--cluster-secret-file <path>] [--node-id <id>]
+       (raft mode: promote/demote disabled; add-node takes <id>=<raft-addr>, remove-node takes <id>)
+
+Offline clustering converter (Phase 7a; no running node needed — stop the
+server first; see docs/CLUSTERING.md):
+  esuyo-server admin cluster <data-dir> --table <name> [--column <sym-col>]
+       Rewrites every partition of the table into symbol-clustered
+       (parted) layout. --column defaults to the table's persisted
+       CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
+       Crash-safe and idempotent; prints per-partition throughput.
+";
+
+struct Args {
+    data_dir: Option<String>,
+    listen: SocketAddr,
+    user: String,
+    password_file: Option<String>,
+    auth: AuthMode,
+    max_connections: usize,
+    idle_timeout_secs: u64,
+    statement_timeout_ms: u64,
+    max_message_bytes: usize,
+    copy_chunk_rows: usize,
+    log_queries: bool,
+    help: bool,
+    role: Option<Role>,
+    repl_listen: Option<String>,
+    follow: Option<String>,
+    cluster_secret_file: Option<String>,
+    node_id: Option<String>,
+    wal_sync: Option<WalSync>,
+    wal_dir: Option<String>,
+    wal_segment_bytes: Option<u64>,
+    wal_retain_bytes: Option<u64>,
+    wal_retain_segments: Option<usize>,
+    ack_mode: Option<AckMode>,
+    ack_timeout_ms: Option<u64>,
+    raft_id: Option<u64>,
+    raft_peers: Vec<String>,
+    raft_proxy_peers: Vec<String>,
+    raft_listen: Option<String>,
+    raft_election_timeout_ms: Option<(u64, u64)>,
+    raft_heartbeat_ms: Option<u64>,
+    raft_read_mode: Option<RaftReadMode>,
+    raft_write_timeout_ms: Option<u64>,
+}
+
+/// Parse `--raft-peer <id>=<pg>@<raft>` (or `<id>=<raft>`): returns
+/// (id, raft advertised addr). The pg part, when present, is validated
+/// only as non-empty; clients/gateway discover nodes separately.
+fn parse_raft_peer(v: &str) -> Result<(u64, String), String> {
+    let (id_s, rest) = v
+        .split_once('=')
+        .ok_or_else(|| format!("--raft-peer expects <id>=<pg>@<raft>, got {v}"))?;
+    let id: u64 = id_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("--raft-peer bad node id {id_s:?}"))?;
+    let raft_addr = match rest.split_once('@') {
+        Some((pg, raft)) => {
+            if pg.trim().is_empty() || raft.trim().is_empty() || raft.contains('@') {
+                return Err(format!("--raft-peer expects <id>=<pg>@<raft>, got {v}"));
+            }
+            raft.trim().to_string()
+        }
+        None => rest.trim().to_string(),
+    };
+    if raft_addr.is_empty() {
+        return Err(format!("--raft-peer expects a raft addr, got {v}"));
+    }
+    Ok((id, raft_addr))
+}
+
+fn parse_id_addr(v: &str, flag: &str) -> Result<(u64, String), String> {
+    let (id_s, addr) = v
+        .split_once('=')
+        .ok_or_else(|| format!("{flag} expects <id>=<addr>, got {v}"))?;
+    let id: u64 = id_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("{flag} bad node id {id_s:?}"))?;
+    // Tolerate an @-separated advertised form; dial addr is the right side.
+    let addr = match addr.split_once('@') {
+        Some((_, right)) => right.trim().to_string(),
+        None => addr.trim().to_string(),
+    };
+    if addr.is_empty() {
+        return Err(format!("{flag} expects a non-empty addr, got {v}"));
+    }
+    Ok((id, addr))
+}
+
+fn parse_election_timeout(v: &str) -> Result<(u64, u64), String> {
+    let err = || format!("--raft-election-timeout-ms expects <min>-<max>, got {v}");
+    if let Some((a, b)) = v.split_once('-') {
+        let min: u64 = a.trim().parse().map_err(|_| err())?;
+        let max: u64 = b.trim().parse().map_err(|_| err())?;
+        if min == 0 || max <= min {
+            return Err(err());
+        }
+        Ok((min, max))
+    } else {
+        let n: u64 = v.trim().parse().map_err(|_| err())?;
+        if n == 0 {
+            return Err(err());
+        }
+        Ok((n, n.saturating_mul(2).max(n + 1)))
+    }
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut args = Args {
+        data_dir: None,
+        listen: "127.0.0.1:5432"
+            .parse()
+            .map_err(|e| format!("bad default listen: {e}"))?,
+        user: "esuyo".to_string(),
+        password_file: None,
+        auth: AuthMode::Scram,
+        max_connections: 100,
+        idle_timeout_secs: 0,
+        statement_timeout_ms: 0,
+        max_message_bytes: 16 * 1024 * 1024,
+        copy_chunk_rows: 100_000,
+        log_queries: false,
+        help: false,
+        role: None,
+        repl_listen: None,
+        follow: None,
+        cluster_secret_file: None,
+        node_id: None,
+        wal_sync: None,
+        wal_dir: None,
+        wal_segment_bytes: None,
+        wal_retain_bytes: None,
+        wal_retain_segments: None,
+        ack_mode: None,
+        ack_timeout_ms: None,
+        raft_id: None,
+        raft_peers: Vec::new(),
+        raft_proxy_peers: Vec::new(),
+        raft_listen: None,
+        raft_election_timeout_ms: None,
+        raft_heartbeat_ms: None,
+        raft_read_mode: None,
+        raft_write_timeout_ms: None,
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        let flag = argv[i].as_str();
+        let take_value = |i: &mut usize| -> Result<String, String> {
+            if *i + 1 >= argv.len() {
+                return Err(format!("missing value for {}", argv[*i]));
+            }
+            *i += 1;
+            Ok(argv[*i].clone())
+        };
+        match flag {
+            "-h" | "--help" => args.help = true,
+            "--log-queries" => args.log_queries = true,
+            "--data-dir" => args.data_dir = Some(take_value(&mut i)?),
+            "--listen" => {
+                let v = take_value(&mut i)?;
+                args.listen = v
+                    .parse()
+                    .map_err(|_| format!("--listen expects host:port, got {v}"))?;
+            }
+            "--user" => args.user = take_value(&mut i)?,
+            "--password-file" => args.password_file = Some(take_value(&mut i)?),
+            "--auth" => {
+                let v = take_value(&mut i)?;
+                args.auth = AuthMode::parse(&v)
+                    .ok_or_else(|| format!("--auth expects scram|md5|cleartext|trust, got {v}"))?;
+            }
+            "--max-connections" => {
+                let v = take_value(&mut i)?;
+                args.max_connections = v
+                    .parse()
+                    .map_err(|_| format!("--max-connections expects a number, got {v}"))?;
+            }
+            "--idle-timeout-secs" => {
+                let v = take_value(&mut i)?;
+                args.idle_timeout_secs = v
+                    .parse()
+                    .map_err(|_| format!("--idle-timeout-secs expects a number, got {v}"))?;
+            }
+            "--statement-timeout-ms" => {
+                let v = take_value(&mut i)?;
+                args.statement_timeout_ms = v
+                    .parse()
+                    .map_err(|_| format!("--statement-timeout-ms expects a number, got {v}"))?;
+            }
+            "--max-message-bytes" => {
+                let v = take_value(&mut i)?;
+                args.max_message_bytes = v
+                    .parse()
+                    .map_err(|_| format!("--max-message-bytes expects a number, got {v}"))?;
+            }
+            "--copy-chunk-rows" => {
+                let v = take_value(&mut i)?;
+                args.copy_chunk_rows = v
+                    .parse()
+                    .map_err(|_| format!("--copy-chunk-rows expects a number, got {v}"))?;
+            }
+            "--role" => {
+                let v = take_value(&mut i)?;
+                args.role =
+                    Some(Role::parse(&v).ok_or_else(|| {
+                        format!("--role expects leader|replica|standalone, got {v}")
+                    })?);
+            }
+            "--repl-listen" => args.repl_listen = Some(take_value(&mut i)?),
+            "--follow" => args.follow = Some(take_value(&mut i)?),
+            "--cluster-secret-file" => args.cluster_secret_file = Some(take_value(&mut i)?),
+            "--node-id" => args.node_id = Some(take_value(&mut i)?),
+            "--wal-sync" => {
+                let v = take_value(&mut i)?;
+                args.wal_sync = Some(
+                    WalSync::parse(&v)
+                        .ok_or_else(|| format!("--wal-sync expects always|batch|none, got {v}"))?,
+                );
+            }
+            "--wal-dir" => args.wal_dir = Some(take_value(&mut i)?),
+            "--wal-segment-bytes" => {
+                let v = take_value(&mut i)?;
+                args.wal_segment_bytes = Some(
+                    v.parse()
+                        .map_err(|_| format!("--wal-segment-bytes expects a number, got {v}"))?,
+                );
+            }
+            "--wal-retain-bytes" => {
+                let v = take_value(&mut i)?;
+                args.wal_retain_bytes = Some(
+                    v.parse()
+                        .map_err(|_| format!("--wal-retain-bytes expects a number, got {v}"))?,
+                );
+            }
+            "--wal-retain-segments" => {
+                let v = take_value(&mut i)?;
+                args.wal_retain_segments = Some(
+                    v.parse()
+                        .map_err(|_| format!("--wal-retain-segments expects a number, got {v}"))?,
+                );
+            }
+            "--ack-mode" => {
+                let v = take_value(&mut i)?;
+                args.ack_mode = Some(
+                    AckMode::parse(&v)
+                        .ok_or_else(|| format!("--ack-mode expects local|replicas=N, got {v}"))?,
+                );
+            }
+            "--ack-timeout-ms" => {
+                let v = take_value(&mut i)?;
+                args.ack_timeout_ms = Some(
+                    v.parse()
+                        .map_err(|_| format!("--ack-timeout-ms expects a number, got {v}"))?,
+                );
+            }
+            "--raft-id" => {
+                let v = take_value(&mut i)?;
+                args.raft_id = Some(
+                    v.parse()
+                        .map_err(|_| format!("--raft-id expects a number, got {v}"))?,
+                );
+            }
+            "--raft-peer" => args.raft_peers.push(take_value(&mut i)?),
+            "--raft-proxy-peer" => args.raft_proxy_peers.push(take_value(&mut i)?),
+            "--raft-listen" => args.raft_listen = Some(take_value(&mut i)?),
+            "--raft-election-timeout-ms" => {
+                let v = take_value(&mut i)?;
+                args.raft_election_timeout_ms = Some(parse_election_timeout(&v)?);
+            }
+            "--raft-heartbeat-ms" => {
+                let v = take_value(&mut i)?;
+                args.raft_heartbeat_ms = Some(
+                    v.parse()
+                        .map_err(|_| format!("--raft-heartbeat-ms expects a number, got {v}"))?,
+                );
+            }
+            "--raft-read-mode" => {
+                let v = take_value(&mut i)?;
+                args.raft_read_mode = Some(RaftReadMode::parse(&v).ok_or_else(|| {
+                    format!("--raft-read-mode expects readindex|lease|none, got {v}")
+                })?);
+            }
+            "--raft-write-timeout-ms" => {
+                let v = take_value(&mut i)?;
+                args.raft_write_timeout_ms =
+                    Some(v.parse().map_err(|_| {
+                        format!("--raft-write-timeout-ms expects a number, got {v}")
+                    })?);
+            }
+            other if other.starts_with("--") => {
+                // Support --flag=value forms for value flags.
+                if let Some(eq) = other.find('=') {
+                    let (name, value) = other.split_at(eq);
+                    let value = &value[1..];
+                    match name {
+                        "--data-dir" => args.data_dir = Some(value.to_string()),
+                        "--listen" => {
+                            args.listen = value
+                                .parse()
+                                .map_err(|_| format!("--listen expects host:port, got {value}"))?;
+                        }
+                        "--user" => args.user = value.to_string(),
+                        "--password-file" => args.password_file = Some(value.to_string()),
+                        "--auth" => {
+                            args.auth = AuthMode::parse(value).ok_or_else(|| {
+                                format!("--auth expects scram|md5|cleartext|trust, got {value}")
+                            })?;
+                        }
+                        "--max-connections" => {
+                            args.max_connections = value.parse().map_err(|_| {
+                                format!("--max-connections expects a number, got {value}")
+                            })?;
+                        }
+                        "--idle-timeout-secs" => {
+                            args.idle_timeout_secs = value.parse().map_err(|_| {
+                                format!("--idle-timeout-secs expects a number, got {value}")
+                            })?;
+                        }
+                        "--statement-timeout-ms" => {
+                            args.statement_timeout_ms = value.parse().map_err(|_| {
+                                format!("--statement-timeout-ms expects a number, got {value}")
+                            })?;
+                        }
+                        "--max-message-bytes" => {
+                            args.max_message_bytes = value.parse().map_err(|_| {
+                                format!("--max-message-bytes expects a number, got {value}")
+                            })?;
+                        }
+                        "--copy-chunk-rows" => {
+                            args.copy_chunk_rows = value.parse().map_err(|_| {
+                                format!("--copy-chunk-rows expects a number, got {value}")
+                            })?;
+                        }
+                        "--role" => {
+                            args.role = Some(Role::parse(value).ok_or_else(|| {
+                                format!("--role expects leader|replica|standalone, got {value}")
+                            })?)
+                        }
+                        "--repl-listen" => args.repl_listen = Some(value.to_string()),
+                        "--follow" => args.follow = Some(value.to_string()),
+                        "--cluster-secret-file" => {
+                            args.cluster_secret_file = Some(value.to_string())
+                        }
+                        "--node-id" => args.node_id = Some(value.to_string()),
+                        "--wal-sync" => {
+                            args.wal_sync = Some(WalSync::parse(value).ok_or_else(|| {
+                                format!("--wal-sync expects always|batch|none, got {value}")
+                            })?)
+                        }
+                        "--wal-dir" => args.wal_dir = Some(value.to_string()),
+                        "--wal-segment-bytes" => {
+                            args.wal_segment_bytes = Some(value.parse().map_err(|_| {
+                                format!("--wal-segment-bytes expects a number, got {value}")
+                            })?)
+                        }
+                        "--wal-retain-bytes" => {
+                            args.wal_retain_bytes = Some(value.parse().map_err(|_| {
+                                format!("--wal-retain-bytes expects a number, got {value}")
+                            })?)
+                        }
+                        "--wal-retain-segments" => {
+                            args.wal_retain_segments = Some(value.parse().map_err(|_| {
+                                format!("--wal-retain-segments expects a number, got {value}")
+                            })?)
+                        }
+                        "--ack-mode" => {
+                            args.ack_mode = Some(AckMode::parse(value).ok_or_else(|| {
+                                format!("--ack-mode expects local|replicas=N, got {value}")
+                            })?)
+                        }
+                        "--ack-timeout-ms" => {
+                            args.ack_timeout_ms = Some(value.parse().map_err(|_| {
+                                format!("--ack-timeout-ms expects a number, got {value}")
+                            })?)
+                        }
+                        "--raft-id" => {
+                            args.raft_id =
+                                Some(value.parse().map_err(|_| {
+                                    format!("--raft-id expects a number, got {value}")
+                                })?)
+                        }
+                        "--raft-peer" => args.raft_peers.push(value.to_string()),
+                        "--raft-proxy-peer" => args.raft_proxy_peers.push(value.to_string()),
+                        "--raft-listen" => args.raft_listen = Some(value.to_string()),
+                        "--raft-election-timeout-ms" => {
+                            args.raft_election_timeout_ms = Some(parse_election_timeout(value)?)
+                        }
+                        "--raft-heartbeat-ms" => {
+                            args.raft_heartbeat_ms = Some(value.parse().map_err(|_| {
+                                format!("--raft-heartbeat-ms expects a number, got {value}")
+                            })?)
+                        }
+                        "--raft-read-mode" => {
+                            args.raft_read_mode =
+                                Some(RaftReadMode::parse(value).ok_or_else(|| {
+                                    format!(
+                                        "--raft-read-mode expects readindex|lease|none, got {value}"
+                                    )
+                                })?)
+                        }
+                        "--raft-write-timeout-ms" => {
+                            args.raft_write_timeout_ms = Some(value.parse().map_err(|_| {
+                                format!("--raft-write-timeout-ms expects a number, got {value}")
+                            })?)
+                        }
+                        _ => return Err(format!("unknown option {name}")),
+                    }
+                } else {
+                    return Err(format!("unknown option {other}"));
+                }
+            }
+            other => return Err(format!("unexpected argument {other}")),
+        }
+        i += 1;
+    }
+    Ok(args)
+}
+
+fn read_password(args: &Args) -> Result<Option<String>, String> {
+    if let Some(path) = &args.password_file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read --password-file {path}: {e}"))?;
+        // Strip one trailing newline (CRLF or LF), keep the rest verbatim.
+        let pw = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(&raw);
+        return Ok(Some(pw.to_string()));
+    }
+    Ok(std::env::var("ESUYO_PASSWORD").ok())
+}
+
+/// Offline clustering converter: `esuyo-server admin cluster <data-dir>
+/// --table <name> [--column <sym-col>]`. Runs directly on the data
+/// directory (the server must be stopped — single-writer assumption,
+/// see docs/CLUSTERING.md) and seals every partition of the table via
+/// `esuyo_tsdb::cluster::seal_table_dir` (crash-safe, idempotent).
+fn run_offline_cluster(argv: &[String]) -> ExitCode {
+    let mut data_dir: Option<String> = None;
+    let mut table: Option<String> = None;
+    let mut column: Option<String> = None;
+    let mut i = 3usize; // argv[0]=exe, [1]=admin, [2]=cluster
+    while i < argv.len() {
+        let tok = argv[i].clone();
+        let take = |i: &mut usize| -> Result<String, String> {
+            if *i + 1 >= argv.len() {
+                let f = argv[*i].clone();
+                return Err(format!("missing value for {f}"));
+            }
+            *i += 1;
+            Ok(argv[*i].clone())
+        };
+        if let Some(v) = tok.strip_prefix("--table=") {
+            table = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("--column=") {
+            column = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("--col=") {
+            column = Some(v.to_string());
+        } else if tok == "--table" {
+            match take(&mut i) {
+                Ok(v) => table = Some(v),
+                Err(e) => {
+                    eprintln!("esuyo-server admin cluster: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if tok == "--column" || tok == "--col" {
+            match take(&mut i) {
+                Ok(v) => column = Some(v),
+                Err(e) => {
+                    eprintln!("esuyo-server admin cluster: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if tok == "-h" || tok == "--help" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        } else if tok.starts_with('-') {
+            eprintln!("esuyo-server admin cluster: unknown option {tok}\n{USAGE}");
+            return ExitCode::from(2);
+        } else if data_dir.is_none() {
+            data_dir = Some(tok);
+        } else {
+            eprintln!("esuyo-server admin cluster: unexpected argument {tok}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+    let (Some(data_dir), Some(table)) = (data_dir, table) else {
+        eprintln!(
+            "esuyo-server admin cluster: <data-dir> and --table <name> are required\n{USAGE}"
+        );
+        return ExitCode::from(2);
+    };
+    let root = std::path::Path::new(&data_dir);
+    // Column resolution: flag > persisted CLUSTER BY config
+    // (<data-dir>/<table>.cluster) > `sym`.
+    let column = match column {
+        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+        _ => {
+            let cfg = root.join(format!("{table}.cluster"));
+            match std::fs::read_to_string(&cfg) {
+                Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => "sym".to_string(),
+            }
+        }
+    };
+    match esuyo_tsdb::cluster::seal_table_dir(root, &table, &column) {
+        Ok(outcomes) => {
+            let mut total_rows: usize = 0;
+            let mut total_ms: u64 = 0;
+            for o in &outcomes {
+                total_rows += o.rows;
+                total_ms += o.elapsed_ms;
+                let secs = o.elapsed_ms as f64 / 1000.0;
+                let rps = if secs > 0.0 {
+                    (o.rows as f64 / secs) as u64
+                } else {
+                    0
+                };
+                println!(
+                    "SEAL table={table} date={} column={column} rows={} symbols={} gen={} already_sealed={} secs={secs:.3} rows_per_s={rps}",
+                    o.date
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    o.rows,
+                    o.symbols,
+                    o.generation,
+                    o.already_sealed,
+                );
+            }
+            if outcomes.is_empty() {
+                eprintln!(
+                    "esuyo-server admin cluster: no partitions of table {table:?} under {}",
+                    root.display()
+                );
+                return ExitCode::from(1);
+            }
+            let total_secs = total_ms as f64 / 1000.0;
+            let rps = if total_secs > 0.0 {
+                (total_rows as f64 / total_secs) as u64
+            } else {
+                0
+            };
+            println!(
+                "CLUSTERED table={table} column={column} partitions={} rows={total_rows} secs={total_secs:.3} rows_per_s={rps}",
+                outcomes.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("esuyo-server admin cluster: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+struct AdminArgs {
+    addr: String,
+    op: String,
+    arg: String,
+    secret_file: Option<String>,
+    node_id: Option<String>,
+}
+
+fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
+    let mut addr: Option<String> = None;
+    let mut secret_file: Option<String> = None;
+    let mut node_id: Option<String> = None;
+    let mut leader_arg: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 2usize;
+    while i < argv.len() {
+        let tok = argv[i].clone();
+        let take = |i: &mut usize| -> Result<String, String> {
+            if *i + 1 >= argv.len() {
+                return Err(format!("missing value for {}", argv[*i]));
+            }
+            *i += 1;
+            Ok(argv[*i].clone())
+        };
+        if let Some(v) = tok.strip_prefix("--addr=") {
+            addr = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("--repl-addr=") {
+            addr = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("--cluster-secret-file=") {
+            secret_file = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("--node-id=") {
+            node_id = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("--leader=") {
+            leader_arg = Some(v.to_string());
+        } else {
+            match tok.as_str() {
+                "--addr" | "--repl-addr" => addr = Some(take(&mut i)?),
+                "--cluster-secret-file" => secret_file = Some(take(&mut i)?),
+                "--node-id" => node_id = Some(take(&mut i)?),
+                "--leader" => leader_arg = Some(take(&mut i)?),
+                "-h" | "--help" => positional.push("help".to_string()),
+                other if other.starts_with("--") => return Err(format!("unknown option {other}")),
+                other => positional.push(other.to_string()),
+            }
+        }
+        i += 1;
+    }
+    if positional.first().map(|s| s.as_str()) == Some("help") || positional.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    let ops = [
+        "status",
+        "promote",
+        "demote",
+        "compact",
+        "snapshot",
+        "add-node",
+        "remove-node",
+    ];
+    let op_idx = positional.iter().position(|p| ops.contains(&p.as_str()));
+    let Some(op_idx) = op_idx else {
+        return Err(format!(
+            "admin expects one of status|promote|demote|compact|snapshot|add-node|remove-node, got {:?}",
+            positional.first().unwrap_or(&String::new())
+        ));
+    };
+    let op = positional[op_idx].clone();
+    // Address: flag wins; else a positional that is not the op (before or after).
+    // Tokens containing '=' (raft add-node args like "4=127.0.0.1:7001") are
+    // never the node address.
+    if addr.is_none() {
+        for (idx, p) in positional.iter().enumerate() {
+            if idx != op_idx && p.contains(':') && !p.contains('=') {
+                addr = Some(p.clone());
+                break;
+            }
+        }
+    }
+    if leader_arg.is_none() {
+        for (idx, p) in positional.iter().enumerate() {
+            if idx != op_idx && Some(p) != addr.as_ref() {
+                leader_arg = Some(p.clone());
+                break;
+            }
+        }
+    }
+    Ok(AdminArgs {
+        addr: addr.unwrap_or_else(|| "127.0.0.1:5433".to_string()),
+        op,
+        arg: leader_arg.unwrap_or_default(),
+        secret_file,
+        node_id,
+    })
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("admin")
+        && argv.get(2).map(|s| s.as_str()) == Some("cluster")
+    {
+        return run_offline_cluster(&argv);
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("admin") {
+        let admin = match parse_admin(&argv) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("esuyo-server admin: {e}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        let secret = match &admin.secret_file {
+            Some(path) => match read_secret_file(std::path::Path::new(path)) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("esuyo-server admin: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        let label = admin
+            .node_id
+            .clone()
+            .unwrap_or_else(|| format!("admin-{}", std::process::id()));
+        return match admin_command(&admin.addr, &secret, &label, &admin.op, &admin.arg).await {
+            Ok(reply) => {
+                println!("{reply}");
+                if reply.starts_with("error:") {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                eprintln!("esuyo-server admin: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let args = match parse_args(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("esuyo-server: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.help {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let data_dir = match &args.data_dir {
+        Some(d) => d.clone(),
+        None => {
+            eprintln!("esuyo-server: --data-dir is required\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let password = match read_password(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("esuyo-server: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.auth != AuthMode::Trust && password.as_deref().map(|p| p.is_empty()).unwrap_or(true) {
+        eprintln!(
+            "esuyo-server: a password is required for --auth {} (use --password-file or ESUYO_PASSWORD)",
+            args.auth.as_str()
+        );
+        return ExitCode::from(2);
+    }
+
+    // --- Phase 6 Raft mode discipline --------------------------------
+    // Raft mode is opt-in via --raft-id and never mixable with the
+    // manual leader/replica mode on one data dir.
+    let raft_mode = args.raft_id.is_some();
+    if raft_mode {
+        if args.role.is_some() {
+            eprintln!("esuyo-server: --raft-id cannot be combined with --role (raft mode has automatic leader election; no manual role)");
+            return ExitCode::from(2);
+        }
+        if args.follow.is_some() {
+            eprintln!("esuyo-server: --raft-id cannot be combined with --follow (raft mode discovers peers via --raft-peer)");
+            return ExitCode::from(2);
+        }
+        if args.wal_sync == Some(WalSync::None) {
+            eprintln!("esuyo-server: raft mode refuses --wal-sync none (quorum-counted entries must be fsynced)");
+            return ExitCode::from(2);
+        }
+        if matches!(args.ack_mode, Some(AckMode::Replicas(_))) {
+            eprintln!("esuyo-server: raft mode refuses --ack-mode replicas=N (raft quorum commit replaces manual ack modes; use --ack-mode local)");
+            return ExitCode::from(2);
+        }
+        if let Some(nid) = &args.node_id {
+            if nid != &args.raft_id.unwrap().to_string() {
+                eprintln!("esuyo-server: --node-id {nid} conflicts with --raft-id {} (in raft mode node_id is the raft id)", args.raft_id.unwrap());
+                return ExitCode::from(2);
+            }
+        }
+        // Validate peer spellings early (before opening the data dir).
+        for raw in &args.raft_peers {
+            if let Err(e) = parse_raft_peer(raw) {
+                eprintln!("esuyo-server: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        for raw in &args.raft_proxy_peers {
+            if let Err(e) = parse_id_addr(raw, "--raft-proxy-peer") {
+                eprintln!("esuyo-server: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let raft_peers_parsed: Vec<(u64, String)> = if raft_mode {
+        args.raft_peers
+            .iter()
+            .filter_map(|raw| parse_raft_peer(raw).ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let raft_proxy_parsed: std::collections::BTreeMap<u64, String> = if raft_mode {
+        args.raft_proxy_peers
+            .iter()
+            .filter_map(|raw| parse_id_addr(raw, "--raft-proxy-peer").ok())
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    // --- Replication setup -------------------------------------------
+    // Disk-backed servers always run with a WAL (standalone by default);
+    // in-memory servers only when replication flags are given.
+    let is_memory = data_dir == ":memory:";
+    let repl_flags_given = raft_mode
+        || args.role.is_some()
+        || args.repl_listen.is_some()
+        || args.follow.is_some()
+        || args.wal_dir.is_some();
+    let want_repl = !is_memory || repl_flags_given;
+    let secret: Option<Vec<u8>> = match &args.cluster_secret_file {
+        Some(path) => match read_secret_file(std::path::Path::new(path)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("esuyo-server: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let repl_state: Option<Arc<ReplState>> = if want_repl {
+        let mut rcfg = ReplConfig::default();
+        if let Some(s) = args.wal_sync {
+            rcfg.wal_sync = s;
+        }
+        if let Some(v) = args.wal_segment_bytes {
+            rcfg.wal_segment_bytes = v;
+        }
+        if let Some(v) = args.wal_retain_bytes {
+            rcfg.wal_retain_bytes = v;
+        }
+        if let Some(v) = args.wal_retain_segments {
+            rcfg.wal_retain_segments = v;
+        }
+        if let Some(v) = args.ack_mode {
+            rcfg.ack_mode = v;
+        }
+        if let Some(v) = args.ack_timeout_ms {
+            rcfg.ack_timeout_ms = v;
+        }
+        if let Some(id) = &args.node_id {
+            rcfg.node_id = id.clone();
+        }
+        if raft_mode {
+            // Raft node identity is the raft id string (peers verify it
+            // from the repl Welcome frame); role is mirrored by the
+            // Raft watcher, never set from CLI.
+            rcfg.mode = ReplMode::Raft;
+            rcfg.node_id = args.raft_id.unwrap().to_string();
+            rcfg.initial_role = Some(Role::Replica);
+        }
+        rcfg.leader_addr = if raft_mode { None } else { args.follow.clone() };
+        rcfg.wal_dir = args.wal_dir.as_ref().map(std::path::PathBuf::from);
+        rcfg.initial_role = if raft_mode {
+            rcfg.initial_role
+        } else {
+            args.role
+        };
+        let root = if is_memory {
+            std::path::PathBuf::new()
+        } else {
+            std::path::PathBuf::from(&data_dir)
+        };
+        match ReplState::new(root, rcfg) {
+            Ok(s) => {
+                if let Some(r) = args.role {
+                    let _ = s.set_role(r);
+                } else if args.follow.is_some() {
+                    let _ = s.set_role(Role::Replica);
+                }
+                if let Some(id) = &args.node_id {
+                    let _ = s.set_node_id(id.clone());
+                }
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("esuyo-server: cannot init replication state: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let engine = if is_memory {
+        if let Some(state) = &repl_state {
+            Arc::new(Engine::in_memory_with_options(EngineOptions {
+                replication: Some(Arc::clone(state)),
+                ..EngineOptions::default()
+            }))
+        } else {
+            Arc::new(Engine::in_memory())
+        }
+    } else {
+        let opts = EngineOptions {
+            replication: repl_state.clone(),
+            ..EngineOptions::default()
+        };
+        match Engine::open_with_options(&data_dir, opts) {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                eprintln!("esuyo-server: cannot open data dir {data_dir}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    // Repl listener / follower plan.
+    let effective_role = repl_state.as_ref().map(|s| s.role());
+    // Raft listen address: explicit --raft-listen, else --repl-listen,
+    // else this node's own advertised raft-peer address, else the
+    // historical default. Raft mode never runs the manual follower loop.
+    let raft_listen_addr: Option<String> = if raft_mode {
+        let self_id = args.raft_id.unwrap();
+        let own_peer = raft_peers_parsed
+            .iter()
+            .find(|(id, _)| *id == self_id)
+            .map(|(_, addr)| addr.clone());
+        match (&args.raft_listen, &args.repl_listen) {
+            (Some(v), _) => Some(v.clone()),
+            (None, Some(v)) if v != "off" => Some(v.clone()),
+            (None, _) => Some(own_peer.unwrap_or_else(|| "127.0.0.1:5433".to_string())),
+        }
+    } else {
+        None
+    };
+    let listen_addr: Option<String> = if raft_mode {
+        raft_listen_addr.clone()
+    } else {
+        match &args.repl_listen {
+            Some(v) if v == "off" => None,
+            Some(v) => Some(v.clone()),
+            None => match effective_role {
+                Some(Role::Leader) | Some(Role::Replica) => Some("127.0.0.1:5433".to_string()),
+                _ => None,
+            },
+        }
+    };
+    let follow_addr: Option<String> = if raft_mode {
+        None
+    } else {
+        args.follow.clone().or_else(|| match effective_role {
+            Some(Role::Replica) => repl_state.as_ref().and_then(|s| s.leader_addr()),
+            _ => None,
+        })
+    };
+    let mut node_handle = None;
+    if let Some(state) = &repl_state {
+        if listen_addr.is_some() || follow_addr.is_some() {
+            let ncfg = NodeConfig {
+                secret: secret.clone(),
+                listen_addr: listen_addr.clone(),
+                follow_addr: follow_addr.clone(),
+            };
+            match start_node(Arc::clone(&engine), Arc::clone(state), ncfg).await {
+                Ok(h) => node_handle = Some(h),
+                Err(e) => {
+                    eprintln!("esuyo-server: cannot start replication node: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    // Phase 6: start Raft on top of the repl listener (no follower loop).
+    let mut raft_runtime = None;
+    if raft_mode {
+        let state = repl_state
+            .clone()
+            .expect("raft mode always creates repl state");
+        let self_id = args.raft_id.unwrap();
+        let mut peers = raft_peers_parsed.clone();
+        if peers.is_empty() {
+            // Single-node convenience cluster.
+            peers.push((
+                self_id,
+                raft_listen_addr
+                    .clone()
+                    .unwrap_or_else(|| "127.0.0.1:5433".to_string()),
+            ));
+        }
+        if !peers.iter().any(|(id, _)| *id == self_id) {
+            eprintln!(
+                "esuyo-server: --raft-peer list does not include this node's --raft-id {self_id}"
+            );
+            return ExitCode::from(2);
+        }
+        // Phase 7f Bug #23: defaults (500, 1000), halved from
+        // (1000, 2000). openraft derives leader_lease =
+        // election_timeout_max and followers campaign only after
+        // lease + rand(min..max), so detection was ~3-4 s at the
+        // old defaults. Halved: ~1.5-2.0 s, lease = 6.7 heartbeats
+        // at the 150 ms default heartbeat.
+        let (election_min, election_max) = args.raft_election_timeout_ms.unwrap_or((500, 1000));
+        let rcfg = RaftConfig {
+            raft_id: self_id,
+            peers,
+            dial_overrides: raft_proxy_parsed.clone(),
+            election_timeout_min_ms: election_min,
+            election_timeout_max_ms: election_max,
+            heartbeat_ms: args.raft_heartbeat_ms.unwrap_or(150),
+            read_mode: args.raft_read_mode.unwrap_or(RaftReadMode::ReadIndex),
+            write_timeout_ms: args.raft_write_timeout_ms.unwrap_or(0),
+            secret: secret.clone(),
+            faults: Arc::new(FaultControl::new()),
+        };
+        match start_raft_node(Arc::clone(&engine), state, rcfg).await {
+            Ok(rt) => raft_runtime = Some(rt),
+            Err(e) => {
+                eprintln!("esuyo-server: cannot start raft node: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let config = PgConfig {
+        listen: args.listen,
+        user: args.user.clone(),
+        password,
+        auth: args.auth,
+        max_connections: args.max_connections,
+        idle_timeout_secs: args.idle_timeout_secs,
+        statement_timeout_ms: args.statement_timeout_ms,
+        max_message_bytes: args.max_message_bytes,
+        copy_chunk_rows: args.copy_chunk_rows,
+        log_queries: args.log_queries,
+        replication: repl_state.clone(),
+    };
+
+    eprintln!(
+        "esuyo-server listening on {} (user {}, auth {}, data {})",
+        config.listen,
+        config.user,
+        config.auth.as_str(),
+        if data_dir == ":memory:" {
+            ":memory:".to_string()
+        } else {
+            data_dir
+        }
+    );
+
+    let shutdown = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {}
+            Err(e) => eprintln!("esuyo-server: failed to install Ctrl-C handler: {e}"),
+        }
+    };
+    let outcome = match serve(engine, config, shutdown).await {
+        Ok(()) => {
+            eprintln!("esuyo-server: shut down");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("esuyo-server: server error: {e}");
+            ExitCode::from(1)
+        }
+    };
+    if let Some(rt) = raft_runtime.take() {
+        rt.shutdown().await;
+    }
+    if let Some(h) = node_handle.take() {
+        h.shutdown();
+    }
+    outcome
+}

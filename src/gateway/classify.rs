@@ -1,0 +1,608 @@
+//! Statement classification for gateway routing.
+//!
+//! A routing unit is one statement batch (a simple `Query`, or an
+//! extended-protocol sequence up to `Sync`). Classification is by first
+//! keyword after stripping leading comments/whitespace, with a
+//! per-statement comment hint (`/*+ leader */`, `/*+ eventual */`,
+//! `/*+ seq:<n> */`) taking precedence. Anything unrecognised routes
+//! to the leader — the safe default.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consistency {
+    Eventual,
+    ReadYourWrites,
+    Leader,
+    Seq(u64),
+}
+
+impl Consistency {
+    pub fn parse(s: &str) -> Option<Self> {
+        let v = s.trim().trim_matches('\'').trim().to_ascii_lowercase();
+        match v.as_str() {
+            "eventual" => Some(Consistency::Eventual),
+            "read_your_writes" | "ryw" => Some(Consistency::ReadYourWrites),
+            "leader" => Some(Consistency::Leader),
+            _ => {
+                if let Some(n) = v.strip_prefix("seq:") {
+                    n.trim().parse::<u64>().ok().map(Consistency::Seq)
+                } else if let Some(n) = v.strip_prefix("seq=") {
+                    n.trim().parse::<u64>().ok().map(Consistency::Seq)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> String {
+        match self {
+            Consistency::Eventual => "eventual".to_string(),
+            Consistency::ReadYourWrites => "read_your_writes".to_string(),
+            Consistency::Leader => "leader".to_string(),
+            Consistency::Seq(n) => format!("seq:{n}"),
+        }
+    }
+
+    /// The seq a read must observe to be served by a replica, given the
+    /// session's last-write seq.
+    pub fn required_seq(&self, session_seq: u64) -> u64 {
+        match self {
+            Consistency::Seq(n) => (*n).max(session_seq),
+            _ => session_seq,
+        }
+    }
+}
+
+/// Per-statement routing hint from a `/*+ … */` comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hint {
+    Leader,
+    Eventual,
+    Seq(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Read-eligible (any replica within lag limits, subject to the
+    /// session consistency mode).
+    Read,
+    /// Must go to the leader.
+    Write,
+    /// Session-level statement (SET/SHOW/RESET/DEALLOCATE…): applied to
+    /// the chosen backend and replayed onto later backend connections.
+    Session,
+    Begin {
+        read_only: bool,
+    },
+    Commit,
+    Rollback,
+}
+
+impl Class {
+    pub fn is_read(self) -> bool {
+        matches!(self, Class::Read)
+    }
+    /// Whether retrying this batch on another node after a backend
+    /// death with nothing forwarded is safe.
+    pub fn is_retryable_read(self) -> bool {
+        matches!(self, Class::Read)
+    }
+}
+
+/// Strip leading `--` and (nested) `/* */` comments + whitespace.
+pub fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(pos) => &rest[(pos + 1).min(rest.len())..],
+                None => "",
+            };
+        } else if trimmed.starts_with("/*") {
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = trimmed.len();
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            sql = &trimmed[end.min(trimmed.len())..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn first_word(s: &str) -> (String, &str) {
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (s[..end].to_ascii_uppercase(), &s[end..])
+}
+
+fn next_token(s: &str) -> (String, &str) {
+    let trimmed = s.trim_start();
+    let mut end = 0usize;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (trimmed[..end].to_string(), &trimmed[end..])
+}
+
+/// Extract a `/*+ … */` hint anywhere in the statement (first one wins).
+pub fn extract_hint(sql: &str) -> Option<Hint> {
+    let lower = sql.to_ascii_lowercase();
+    let start = lower.find("/*+")?;
+    let rest = &sql[start + 3..];
+    let end = rest.find("*/")?;
+    let body = rest[..end].trim().to_ascii_lowercase();
+    for word in body.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        match word {
+            "leader" => return Some(Hint::Leader),
+            "eventual" => return Some(Hint::Eventual),
+            _ => {
+                if let Some(Consistency::Seq(n)) = Consistency::parse(word) {
+                    return Some(Hint::Seq(n));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn contains_word(haystack_lower: &str, word: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == word)
+}
+
+/// Classify one SQL statement (already split if multi-statement).
+pub fn classify_one(sql: &str) -> Class {
+    let s = strip_leading_comments(sql);
+    let (word, rest) = first_word(s);
+    let upper_rest = rest.to_ascii_uppercase();
+    match word.as_str() {
+        "" => Class::Read,
+        "SELECT" | "VALUES" => {
+            let lower = s.to_ascii_lowercase();
+            // Admin/promote-like esuyo_* calls go to the leader.
+            if lower.contains("esuyo_promote")
+                || lower.contains("esuyo_demote")
+                || lower.contains("esuyo_compact")
+                || lower.contains("esuyo_admin")
+            {
+                Class::Write
+            } else {
+                Class::Read
+            }
+        }
+        "WITH" => {
+            let lower = s.to_ascii_lowercase();
+            if contains_word(&lower, "insert")
+                || contains_word(&lower, "update")
+                || contains_word(&lower, "delete")
+            {
+                Class::Write
+            } else {
+                Class::Read
+            }
+        }
+        "SHOW" | "EXPLAIN" => Class::Read,
+        "BEGIN" => Class::Begin {
+            read_only: upper_rest.contains("READ ONLY"),
+        },
+        "START" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "TRANSACTION" {
+                Class::Begin {
+                    read_only: upper_rest.contains("READ ONLY"),
+                }
+            } else {
+                Class::Write
+            }
+        }
+        "COMMIT" | "END" => Class::Commit,
+        "ROLLBACK" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "TO" {
+                // ROLLBACK TO SAVEPOINT: stays in the transaction.
+                Class::Write
+            } else {
+                Class::Rollback
+            }
+        }
+        "SET" | "RESET" => Class::Session,
+        "DISCARD" | "DEALLOCATE" => Class::Session,
+        "INSERT" | "CREATE" | "DROP" | "ALTER" | "UPDATE" | "DELETE" | "TRUNCATE" | "COPY"
+        | "GRANT" | "REVOKE" | "VACUUM" | "ANALYZE" | "CLUSTER" | "REINDEX" | "COMMENT"
+        | "LOCK" | "REFRESH" | "MERGE" | "PREPARE" | "EXECUTE" | "CALL" | "DO" | "LISTEN"
+        | "UNLISTEN" | "NOTIFY" | "CHECKPOINT" => Class::Write,
+        _ => Class::Write,
+    }
+}
+
+/// Classify a (possibly multi-statement) simple-query string: any
+/// write/transaction statement makes the whole batch leader-bound.
+pub fn classify_query(sql: &str) -> Class {
+    let pieces = split_statements(sql);
+    if pieces.is_empty() {
+        return Class::Read;
+    }
+    let mut result = Class::Read;
+    for piece in &pieces {
+        match classify_one(piece) {
+            Class::Write => return Class::Write,
+            Class::Begin { .. } | Class::Commit | Class::Rollback => {
+                // Multi-statement batches containing tx control go to
+                // the leader whole (pinning is per-batch; see docs).
+                return Class::Write;
+            }
+            Class::Session => result = Class::Session,
+            Class::Read => {}
+        }
+    }
+    result
+}
+
+/// Split on top-level semicolons, respecting strings, quoted
+/// identifiers, line/block comments and dollar-quoting.
+pub fn split_statements(sql: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    fn dollar_tag_len(bytes: &[u8], start: usize) -> Option<usize> {
+        // $tag$ where tag is [A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]* or empty
+        let mut i = start + 1;
+        if i < bytes.len() && bytes[i] == b'$' {
+            return Some(i - start + 1);
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'$' {
+                return Some(i - start + 1);
+            }
+            if !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80) {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+    let bytes = sql.as_bytes();
+    let mut state = State::Normal;
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            State::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = State::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = State::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = State::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    if let Some(tag_len) = dollar_tag_len(bytes, i) {
+                        state = State::Dollar(bytes[i..i + tag_len].to_vec());
+                        i += tag_len;
+                    } else {
+                        i += 1;
+                    }
+                } else if b == b';' {
+                    let piece = sql[start..i].trim();
+                    if !piece.is_empty() {
+                        pieces.push(piece.to_string());
+                    }
+                    i += 1;
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Single => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::Double => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(*depth + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    let d = *depth - 1;
+                    state = if d == 0 {
+                        State::Normal
+                    } else {
+                        State::BlockComment(d)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Dollar(tag) => {
+                if bytes[i..].starts_with(tag) {
+                    i += tag.len();
+                    state = State::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let piece = sql[start..].trim();
+    if !piece.is_empty() {
+        pieces.push(piece.to_string());
+    }
+    pieces
+}
+
+/// Parse `SET [LOCAL|SESSION] <name> [=|TO] <value>` into
+/// (lowercased name, unquoted value).
+pub fn parse_set_assignment(sql: &str) -> Option<(String, String)> {
+    let s = strip_leading_comments(sql);
+    let (word, mut rest) = first_word(s);
+    if word != "SET" {
+        return None;
+    }
+    for _ in 0..2 {
+        let (w, after) = first_word(rest.trim_start());
+        if w == "LOCAL" || w == "SESSION" {
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    let (name, after_name) = next_token(rest);
+    if name.is_empty() {
+        return None;
+    }
+    let mut value_part = after_name.trim_start();
+    if let Some(stripped) = value_part.strip_prefix('=') {
+        value_part = stripped;
+    } else {
+        let (w, after) = first_word(value_part);
+        if w == "TO" {
+            value_part = after;
+        }
+    }
+    let value = value_part.trim().trim_end_matches(';').trim();
+    let unquoted = if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_string()
+    };
+    Some((name.to_ascii_lowercase(), unquoted))
+}
+
+// ---------------------------------------------------------------------
+// Gateway-answered virtual queries
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualQuery {
+    /// `SHOW esuyo.consistency`
+    ConsistencyShow,
+    /// `SET esuyo.consistency = ...` (parsed mode, if valid)
+    ConsistencySet(Option<Consistency>),
+    /// `RESET esuyo.consistency`
+    ConsistencyReset,
+    /// `SHOW esuyo_gateway`
+    GatewayShow,
+    /// `SELECT * FROM esuyo_gateway_nodes`
+    GatewayNodes,
+    /// `SELECT * FROM esuyo_gateway`
+    GatewayStatus,
+}
+
+/// Detect statements the gateway answers itself (never forwarded).
+/// Only single statements qualify; multi-statement batches that merely
+/// contain one are forwarded whole (documented limitation).
+pub fn detect_virtual(sql: &str) -> Option<VirtualQuery> {
+    let pieces = split_statements(sql);
+    if pieces.len() != 1 {
+        return None;
+    }
+    let piece = &pieces[0];
+    let s = strip_leading_comments(piece);
+    let (word, rest) = first_word(s);
+    match word.as_str() {
+        "SHOW" => {
+            let (name, _) = next_token(rest);
+            match name.to_ascii_lowercase().as_str() {
+                "esuyo.consistency" => Some(VirtualQuery::ConsistencyShow),
+                "esuyo_gateway" => Some(VirtualQuery::GatewayShow),
+                _ => None,
+            }
+        }
+        "SET" => {
+            let (name, value) = parse_set_assignment(piece)?;
+            if name == "esuyo.consistency" {
+                Some(VirtualQuery::ConsistencySet(Consistency::parse(&value)))
+            } else {
+                None
+            }
+        }
+        "RESET" => {
+            let mut r = rest.trim_start();
+            for _ in 0..2 {
+                let (w, after) = first_word(r);
+                if w == "LOCAL" || w == "SESSION" {
+                    r = after.trim_start();
+                } else {
+                    break;
+                }
+            }
+            let (name, _) = next_token(r);
+            if name.eq_ignore_ascii_case("esuyo.consistency") {
+                Some(VirtualQuery::ConsistencyReset)
+            } else {
+                None
+            }
+        }
+        "SELECT" => {
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("from esuyo_gateway_nodes") {
+                Some(VirtualQuery::GatewayNodes)
+            } else if lower.contains("from esuyo_gateway") {
+                Some(VirtualQuery::GatewayStatus)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_basics() {
+        assert_eq!(classify_one("SELECT * FROM t"), Class::Read);
+        assert_eq!(
+            classify_one("  -- hi\n INSERT INTO t VALUES (1)"),
+            Class::Write
+        );
+        assert_eq!(
+            classify_one("/* outer /* inner */ still */ UPDATE t SET x=1"),
+            Class::Write
+        );
+        assert_eq!(
+            classify_one("WITH x AS (SELECT 1) SELECT * FROM x"),
+            Class::Read
+        );
+        assert_eq!(
+            classify_one("WITH x AS (SELECT 1) DELETE FROM t RETURNING *"),
+            Class::Write
+        );
+        assert_eq!(classify_one("SHOW application_name"), Class::Read);
+        assert_eq!(classify_one("EXPLAIN SELECT 1"), Class::Read);
+        assert_eq!(
+            classify_one("BEGIN READ ONLY"),
+            Class::Begin { read_only: true }
+        );
+        assert_eq!(
+            classify_one("START TRANSACTION"),
+            Class::Begin { read_only: false }
+        );
+        assert_eq!(classify_one("COMMIT"), Class::Commit);
+        assert_eq!(classify_one("ROLLBACK"), Class::Rollback);
+        assert_eq!(classify_one("SET x = 1"), Class::Session);
+        assert_eq!(classify_one("SELECT esuyo_promote()"), Class::Write);
+        assert_eq!(
+            classify_one("SELECT esuyo_wait_for_seq(3, 100)"),
+            Class::Read
+        );
+        assert_eq!(classify_one("SAMPLE nonsense"), Class::Write); // unknown -> leader
+        assert_eq!(classify_query("SELECT 1; SELECT 2"), Class::Read);
+        assert_eq!(
+            classify_query("SELECT 1; INSERT INTO t VALUES (1)"),
+            Class::Write
+        );
+    }
+
+    #[test]
+    fn hints_and_consistency_parse() {
+        assert_eq!(extract_hint("/*+ leader */ SELECT 1"), Some(Hint::Leader));
+        assert_eq!(extract_hint("SELECT /*+eventual*/ 1"), Some(Hint::Eventual));
+        assert_eq!(extract_hint("SELECT 1"), None);
+        assert_eq!(Consistency::parse("'seq:42'"), Some(Consistency::Seq(42)));
+        assert_eq!(Consistency::parse("leader"), Some(Consistency::Leader));
+        assert_eq!(Consistency::parse("bogus"), None);
+        assert_eq!(Consistency::Seq(5).required_seq(9), 9);
+    }
+
+    #[test]
+    fn virtual_detection() {
+        assert_eq!(
+            detect_virtual("SHOW esuyo.consistency"),
+            Some(VirtualQuery::ConsistencyShow)
+        );
+        assert_eq!(
+            detect_virtual("SET esuyo.consistency = 'eventual'"),
+            Some(VirtualQuery::ConsistencySet(Some(Consistency::Eventual)))
+        );
+        assert_eq!(
+            detect_virtual("SET esuyo.consistency TO 'seq:7'"),
+            Some(VirtualQuery::ConsistencySet(Some(Consistency::Seq(7))))
+        );
+        assert_eq!(detect_virtual("SELECT 1; SHOW esuyo_gateway"), None);
+        assert_eq!(
+            detect_virtual("SELECT * FROM esuyo_gateway_nodes"),
+            Some(VirtualQuery::GatewayNodes)
+        );
+        assert_eq!(detect_virtual("SELECT * FROM trades"), None);
+        assert_eq!(
+            parse_set_assignment("SET application_name = 'x'"),
+            Some(("application_name".to_string(), "x".to_string()))
+        );
+    }
+
+    #[test]
+    fn split_respects_strings() {
+        let pieces = split_statements("SELECT ';'; SELECT 2 -- ;\n; INSERT INTO t VALUES ('a;b')");
+        assert_eq!(pieces.len(), 3);
+    }
+}

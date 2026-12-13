@@ -1,0 +1,10 @@
+target/
+bench-private/
+work*/
+*.seg
+# secrets and private benchmark material: never commit
+kdb.md
+*.lic
+.env
+__pycache__/
+*.pyc

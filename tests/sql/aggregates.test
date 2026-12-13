@@ -1,0 +1,172 @@
+# Aggregates, GROUP BY, HAVING.
+
+statement ok
+CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+
+statement ok
+INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 10.0, 100), ('2026-12-11 10:01:00', 'AAPL', 20.0, NULL), ('2026-12-11 10:02:00', 'MSFT', 30.0, 50), ('2026-12-11 10:03:00', 'MSFT', NULL, 70), ('2026-12-11 10:04:00', 'TSLA', NULL, NULL)
+
+statement ok
+INSERT INTO t VALUES ('2026-12-12 09:00:00', 'AAPL', 5.0, 10)
+
+query I
+SELECT COUNT(*) FROM t
+----
+6
+
+query III
+SELECT COUNT(*), COUNT(px), COUNT(qty) FROM t
+----
+6	4	4
+
+query I
+SELECT COUNT(DISTINCT sym) FROM t
+----
+3
+
+query R
+SELECT SUM(px) FROM t
+----
+65
+
+query I
+SELECT SUM(qty) FROM t
+----
+230
+
+query R
+SELECT MIN(px) FROM t
+----
+5
+
+query R
+SELECT MAX(px) FROM t
+----
+30
+
+query R
+SELECT AVG(px) FROM t
+----
+16.25
+
+query T
+SELECT FIRST(sym) FROM t
+----
+AAPL
+
+query T
+SELECT LAST(sym) FROM t
+----
+AAPL
+
+query T
+SELECT MIN(sym) FROM t
+----
+AAPL
+
+query TI
+SELECT sym, COUNT(*) FROM t GROUP BY sym ORDER BY sym
+----
+AAPL	3
+MSFT	2
+TSLA	1
+
+query TIR
+SELECT sym, COUNT(px), SUM(px) FROM t GROUP BY sym ORDER BY sym
+----
+AAPL	3	35
+MSFT	1	30
+TSLA	0	NULL
+
+query TR
+SELECT sym, AVG(px) FROM t GROUP BY sym ORDER BY sym
+----
+AAPL	11.666666666666666
+MSFT	30
+TSLA	NULL
+
+query T
+SELECT sym FROM t GROUP BY sym HAVING COUNT(*) > 1 ORDER BY sym
+----
+AAPL
+MSFT
+
+query T
+SELECT sym FROM t GROUP BY sym HAVING SUM(px) IS NULL
+----
+TSLA
+
+query TI rowsort
+SELECT sym, COUNT(*) FROM t GROUP BY sym
+----
+AAPL	3
+MSFT	2
+TSLA	1
+
+query TI
+SELECT sym, COUNT(*) AS n FROM t GROUP BY sym ORDER BY n DESC, sym ASC LIMIT 2
+----
+AAPL	3
+MSFT	2
+
+query TI
+SELECT sym, COUNT(DISTINCT px) FROM t GROUP BY sym ORDER BY sym
+----
+AAPL	3
+MSFT	1
+TSLA	0
+
+query TR
+SELECT sym, SUM(qty) FROM t WHERE qty IS NOT NULL GROUP BY sym ORDER BY sym
+----
+AAPL	110
+MSFT	120
+
+query TI
+SELECT UPPER(sym), COUNT(*) FROM t GROUP BY UPPER(sym) ORDER BY 1
+----
+AAPL	3
+MSFT	2
+TSLA	1
+
+query TI
+SELECT CAST('2026-12-11' AS TIMESTAMP) AS d, COUNT(*) FROM t WHERE ts < '2026-12-12 00:00:00' GROUP BY d
+----
+2026-12-11 00:00:00.000000	5
+
+# Grouping by a truncated timestamp expression over both days.
+
+query TI
+SELECT date_trunc('day', ts) AS d, COUNT(*) FROM t GROUP BY d ORDER BY d
+----
+2026-12-11 00:00:00.000000	5
+2026-12-12 00:00:00.000000	1
+
+# Aggregates over an empty table: one row without GROUP BY, none with.
+
+statement ok
+CREATE TABLE empty_t (ts TIMESTAMP, px DOUBLE)
+
+query IIR
+SELECT COUNT(*), SUM(px), AVG(px) FROM empty_t
+----
+0	NULL	NULL
+
+query IR
+SELECT px, COUNT(*) FROM empty_t GROUP BY px
+----
+
+query I
+SELECT COUNT(*) FROM t WHERE sym = 'NOPE'
+----
+0
+
+query T
+SELECT sym FROM t WHERE sym = 'NOPE' GROUP BY sym ORDER BY sym
+----
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP TABLE empty_t

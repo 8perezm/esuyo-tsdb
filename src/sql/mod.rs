@@ -1,0 +1,524 @@
+//! Phase 2a SQL engine: `sqlparser` planning, a column-slice executor
+//! over in-memory and on-disk tables, `CREATE`/`DROP TABLE`, `INSERT`
+//! (`VALUES` and `INSERT ... SELECT`) and `SELECT` with filtering,
+//! grouping/aggregation, ordering, distinct and limits.
+//!
+//! ```no_run
+//! use esuyo_tsdb::{Engine, QueryResult};
+//!
+//! # fn main() -> Result<(), esuyo_tsdb::Error> {
+//! let engine = Engine::in_memory();
+//! engine.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")?;
+//! engine.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5)")?;
+//! match engine.execute("SELECT sym, px FROM t")? {
+//!     QueryResult::Rows(rs) => assert_eq!(rs.to_text_rows(), vec![vec![Some("AAPL".into()), Some("191.5".into())]]),
+//!     QueryResult::Command { .. } => (),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The [`Engine`] is `Send + Sync`: the catalog lock is held only to
+//! clone a table handle, each table synchronizes separately, and every
+//! query works on its own symbol-dictionary snapshot and `now()` value.
+//! Unsupported SQL yields [`crate::Error::Unsupported`] (or a parse/type
+//! error) rather than panicking.
+
+pub(crate) mod catalog;
+pub(crate) mod exec;
+pub(crate) mod expr;
+pub(crate) mod pg_catalog_schema;
+pub mod pg_compat;
+pub(crate) mod plan;
+pub(crate) mod ts_syntax;
+pub mod value;
+
+pub use catalog::TableHandle;
+pub use pg_compat::{Prepared, ResultColumnDesc};
+pub use value::{ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value};
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
+
+use crate::database::Database;
+use crate::error::{Error, Result};
+
+use catalog::{Backend, MemSymbols};
+
+/// Options for an [`Engine`].
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    /// Use storage attributes (persisted `sorted` flag for binary-search
+    /// timestamp narrowing and the grouped symbol index) in query
+    /// execution. Attributes never change results, only speed; disabling
+    /// them forces plain scans so tests can assert identical results
+    /// with and without attributes.
+    pub use_attributes: bool,
+    /// Maximum number of disk partitions cached per table (partition
+    /// handle + grouped indexes), LRU-evicted. `0` disables the cache.
+    /// Default 1024 so a year of daily partitions (365) stays
+    /// resident during full-history grouped queries instead of
+    /// thrashing the LRU (Phase 7f E, Q3cold fixed-overhead hunt;
+    /// the pre-7f default of 128 sat below one year of dailies).
+    pub partition_cache_capacity: usize,
+    /// Replication state, when this engine is a replicated node.
+    ///
+    /// When present on a disk engine, opening replays the WAL after
+    /// torn-append recovery; writes are logged before apply (leader) or
+    /// rejected (replica). `None` keeps the pre-Phase-5 behaviour.
+    pub replication: Option<std::sync::Arc<crate::repl::ReplState>>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions {
+            use_attributes: true,
+            partition_cache_capacity: 1024,
+            replication: None,
+        }
+    }
+}
+
+/// The SQL engine: a table catalog plus one storage backend
+/// (in-memory tables, or on-disk tables under a Phase 1 [`Database`]
+/// root). An engine never mixes the two.
+///
+/// `Engine` is `Send + Sync` and may be shared across threads.
+pub struct Engine {
+    catalog: RwLock<BTreeMap<String, Arc<TableHandle>>>,
+    backend: Backend,
+    options: EngineOptions,
+    /// Serializes leader log+apply per statement (and follower apply).
+    repl_write_lock: std::sync::Mutex<()>,
+    /// Opens the WAL at most once (explicit `init_replication` or lazily).
+    repl_init: std::sync::Once,
+    /// Raft runtime (Phase 6), attached after engine creation by
+    /// `repl::raft::start_raft_node`.
+    #[cfg(feature = "server")]
+    raft_runtime: RwLock<Option<std::sync::Arc<crate::repl::raft::RaftRuntime>>>,
+}
+
+impl Engine {
+    /// An engine holding tables in memory only.
+    pub fn in_memory() -> Self {
+        Self::in_memory_with_options(EngineOptions::default())
+    }
+
+    /// An in-memory engine with explicit options.
+    pub fn in_memory_with_options(options: EngineOptions) -> Self {
+        Engine {
+            catalog: RwLock::new(BTreeMap::new()),
+            backend: Backend::Mem {
+                symbols: Arc::new(MemSymbols::new()),
+            },
+            options,
+            repl_write_lock: std::sync::Mutex::new(()),
+            repl_init: std::sync::Once::new(),
+            #[cfg(feature = "server")]
+            raft_runtime: RwLock::new(None),
+        }
+    }
+
+    /// Open (creating if necessary) an on-disk engine rooted at `root`,
+    /// discovering every table that already has a partition `.schema`
+    /// file under the root.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(root, EngineOptions::default())
+    }
+
+    /// Like [`Engine::open`], with explicit options.
+    pub fn open_with_options(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::open(&root_buf)?;
+        let engine = Engine {
+            catalog: RwLock::new(BTreeMap::new()),
+            backend: Backend::Disk { db },
+            options,
+            repl_write_lock: std::sync::Mutex::new(()),
+            repl_init: std::sync::Once::new(),
+            #[cfg(feature = "server")]
+            raft_runtime: RwLock::new(None),
+        };
+        engine.discover_disk_tables()?;
+        if engine.replication().is_some() {
+            engine.init_replication()?;
+        }
+        Ok(engine)
+    }
+
+    /// (Re)discover disk tables into an empty catalog.
+    pub(crate) fn discover_disk_tables(&self) -> Result<()> {
+        let names = match self.backend() {
+            Backend::Disk { db } => db.tables()?,
+            Backend::Mem { .. } => Vec::new(),
+        };
+        for name in names {
+            let (schema, cluster_by) = match self.backend() {
+                Backend::Disk { db } => {
+                    let table = db.table(&name)?;
+                    (
+                        table.schema().to_vec(),
+                        table.cluster_by().map(str::to_string),
+                    )
+                }
+                Backend::Mem { .. } => (Vec::new(), None),
+            };
+            let handle = self.make_table_handle_cluster(name, schema, cluster_by)?;
+            self.register_table(handle);
+        }
+        Ok(())
+    }
+
+    /// Replication state, if this engine is a replicated node.
+    pub fn replication(&self) -> Option<std::sync::Arc<crate::repl::ReplState>> {
+        self.options.replication.clone()
+    }
+
+    pub(crate) fn repl_write_lock(&self) -> &std::sync::Mutex<()> {
+        &self.repl_write_lock
+    }
+
+    /// Raft runtime attached to this engine, if in Raft mode.
+    #[cfg(feature = "server")]
+    pub fn raft_runtime(&self) -> Option<std::sync::Arc<crate::repl::raft::RaftRuntime>> {
+        match self.raft_runtime.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_raft_runtime(&self, rt: std::sync::Arc<crate::repl::raft::RaftRuntime>) {
+        match self.raft_runtime.write() {
+            Ok(mut g) => *g = Some(rt),
+            Err(p) => *p.into_inner() = Some(rt),
+        }
+    }
+
+    /// Whether this engine runs in Raft mode.
+    pub fn is_raft_mode(&self) -> bool {
+        self.replication()
+            .map(|s| s.is_raft_mode())
+            .unwrap_or(false)
+    }
+
+    /// Open the WAL (once), recover torn appends, and replay unapplied
+    /// records. Disk engines call this from `open_with_options` when
+    /// replication is configured; in-memory engines call it on first use
+    /// when a `wal_dir` is configured.
+    pub fn init_replication(&self) -> Result<()> {
+        let mut first_err: Option<Error> = None;
+        self.repl_init.call_once(|| {
+            if let Err(e) = self.init_replication_inner() {
+                first_err = Some(e);
+            }
+        });
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn init_replication_inner(&self) -> Result<()> {
+        let state = match self.replication() {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        let is_disk = self.is_on_disk();
+        if is_disk {
+            // Torn column-append recovery before WAL replay.
+            if let Backend::Disk { db } = self.backend() {
+                let _ = db.recover_all()?;
+            }
+        } else if state.config().wal_dir.is_none() {
+            // In-memory without an explicit WAL dir: log-less replication
+            // state only (apply-driven tests use the follower path).
+            return Ok(());
+        }
+        if state.wal().is_none() {
+            let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
+            state.attach_wal(wal);
+        }
+        if state.is_raft_mode() {
+            // Raft mode: never replay the WAL wholesale at startup —
+            // an uncommitted tail must not be applied. Openraft's
+            // state machine recovers `applied_state` and re-applies
+            // committed entries above it (positional apply makes any
+            // overlap with already-applied column data idempotent).
+            return Ok(());
+        }
+        self.replay_wal()?;
+        let _ = state.apply_retention();
+        Ok(())
+    }
+
+    /// Close handles for a root-directory swap (snapshot install), then
+    /// rediscover tables after the swap. Catalog handles are dropped so
+    /// mmaps/writers release the old files (required on Windows).
+    pub(crate) fn close_for_snapshot_swap(&self) -> Result<()> {
+        {
+            let mut catalog = match self.catalog.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            for handle in catalog.values() {
+                handle.clear_disk_cache();
+            }
+            catalog.clear();
+        }
+        if let Backend::Disk { db } = self.backend() {
+            db.close_symbol_writer()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reopen_after_snapshot_swap(&self) -> Result<()> {
+        if let Backend::Disk { db } = self.backend() {
+            db.reload_symbols()?;
+        }
+        self.discover_disk_tables()
+    }
+
+    /// This engine's options.
+    pub fn options(&self) -> EngineOptions {
+        self.options.clone()
+    }
+
+    /// Whether storage attributes may be used by this engine's queries.
+    pub fn use_attributes(&self) -> bool {
+        self.options.use_attributes
+    }
+
+    /// Whether this engine's tables live on disk.
+    pub fn is_on_disk(&self) -> bool {
+        self.backend.is_disk()
+    }
+
+    /// The on-disk root, if this is an on-disk engine.
+    pub fn root(&self) -> Option<&Path> {
+        self.backend.root()
+    }
+
+    pub(crate) fn catalog(&self) -> &RwLock<BTreeMap<String, Arc<TableHandle>>> {
+        &self.catalog
+    }
+
+    pub(crate) fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// Parse and execute exactly one SQL statement.
+    pub fn execute(&self, sql: &str) -> Result<QueryResult> {
+        Ok(self.execute_with_stats(sql)?.0)
+    }
+
+    /// Like [`Engine::execute`], also returning per-query execution
+    /// statistics (partitions scanned after pruning, rows scanned,
+    /// columns opened).
+    pub fn execute_with_stats(&self, sql: &str) -> Result<(QueryResult, ExecStats)> {
+        if let Some(r) = self.try_repl_show(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
+        if let Some(r) = self.try_wait_for_seq_text(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
+        // Phase 7b fast INSERT: literal VALUES templates bypass
+        // sqlparser/planner and append straight into typed columns.
+        // Shapes outside the template grammar fall back below.
+        if let Some(res) = exec::try_fast_insert(self, sql, &[], &[]) {
+            let rows = res?;
+            return Ok((
+                QueryResult::Command {
+                    tag: "INSERT".to_string(),
+                    rows_affected: rows,
+                },
+                ExecStats::default(),
+            ));
+        }
+        let (mut stmt, extras) = self.parse_one(sql)?;
+        pg_compat::maybe_refresh(self, sql)?;
+        pg_compat::rewrite_statement(self, &mut stmt)?;
+        self.execute_parsed(&stmt, extras)
+    }
+
+    /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
+    /// at the engine level (the PG server handles SHOW itself too).
+    fn try_repl_show(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("show") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
+        }
+        let name = rest.trim().trim_matches('"');
+        if !matches!(
+            name,
+            "esuyo_applied_seq"
+                | "esuyo_last_write_seq"
+                | "esuyo_status"
+                | "esuyo_role"
+                | "esuyo_term"
+                | "esuyo_replication"
+        ) {
+            return Ok(None);
+        }
+        let value = match self.replication() {
+            Some(s) => match name {
+                "esuyo_applied_seq" => s.applied_seq().to_string(),
+                "esuyo_last_write_seq" => s.last_write_seq().to_string(),
+                "esuyo_role" => s.role().as_str().to_string(),
+                "esuyo_term" => s.term().to_string(),
+                _ => s.status_text(),
+            },
+            None => match name {
+                "esuyo_applied_seq" | "esuyo_last_write_seq" | "esuyo_term" => "0".to_string(),
+                "esuyo_role" => "standalone".to_string(),
+                _ => "role=standalone".to_string(),
+            },
+        };
+        let rs = ResultSet::from_rows(
+            vec![name.to_string()],
+            &[SqlType::Text],
+            vec![vec![Value::Text(value)]],
+        )?;
+        Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// `SELECT esuyo_wait_for_seq(seq, timeout_ms)` interception.
+    fn try_wait_for_seq_text(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let lower = sql.to_ascii_lowercase();
+        if !lower.contains("esuyo_wait_for_seq") {
+            return Ok(None);
+        }
+        let Some(open) = sql.find('(') else {
+            return Ok(None);
+        };
+        let Some(close_rel) = sql[open..].find(')') else {
+            return Ok(None);
+        };
+        let inner = &sql[open + 1..open + close_rel];
+        let mut parts = inner.split(',').map(|p| p.trim());
+        let Some(seq_s) = parts.next() else {
+            return Ok(None);
+        };
+        let seq: u64 = match seq_s.split("::").next().unwrap_or("").trim().parse() {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let timeout_ms: u64 = match parts.next() {
+            Some(t) => match t.split("::").next().unwrap_or("").trim().parse() {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            None => 0,
+        };
+        let reached = match self.replication() {
+            Some(s) => s.wait_for_seq(seq, std::time::Duration::from_millis(timeout_ms)),
+            None => seq == 0,
+        };
+        let rs = ResultSet::from_rows(
+            vec!["esuyo_wait_for_seq".to_string()],
+            &[SqlType::Bool],
+            vec![vec![Value::Bool(reached)]],
+        )?;
+        Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// Pre-parse (time-series clauses) and parse exactly one statement.
+    pub(crate) fn parse_one(
+        &self,
+        sql: &str,
+    ) -> Result<(sqlparser::ast::Statement, ts_syntax::TsExtras)> {
+        let preparsed = ts_syntax::preparse(sql)?;
+        let statements = Parser::parse_sql(&GenericDialect {}, &preparsed.sql)
+            .map_err(|e| Error::Parse(e.to_string()))?;
+        if statements.len() != 1 {
+            return Err(Error::Parse(format!(
+                "expected exactly one SQL statement, got {}",
+                statements.len()
+            )));
+        }
+        let stmt = statements
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Parse("expected exactly one SQL statement".into()))?;
+        Ok((stmt, preparsed.extras))
+    }
+
+    /// Plan a parsed statement without executing it (describe path).
+    pub(crate) fn plan_parsed(
+        &self,
+        stmt: &sqlparser::ast::Statement,
+        extras: ts_syntax::TsExtras,
+    ) -> Result<plan::LogicalPlan> {
+        let mut extras = extras;
+        if let Some(seal) = extras.seal.take() {
+            return Ok(plan::LogicalPlan::Seal {
+                table: seal.table,
+                date: seal.date,
+            });
+        }
+        let ts_cursor =
+            std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
+        let planned = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
+        ts_syntax::lock_cursor(&ts_cursor).finish()?;
+        Ok(planned)
+    }
+
+    /// Execute an already-parsed (and possibly rewritten/substituted)
+    /// statement.
+    pub(crate) fn execute_parsed(
+        &self,
+        stmt: &sqlparser::ast::Statement,
+        extras: ts_syntax::TsExtras,
+    ) -> Result<(QueryResult, ExecStats)> {
+        // Parameter-substituted path (PG extended protocol) reaches here
+        // directly; intercept esuyo_wait_for_seq on the rendered SQL.
+        let rendered = stmt.to_string();
+        if rendered.to_ascii_lowercase().contains("esuyo_wait_for_seq") {
+            if let Some(r) = self.try_wait_for_seq_text(&rendered)? {
+                return Ok((r, ExecStats::default()));
+            }
+        }
+        let dict = self.symbol_snapshot();
+        let now_ns = value::now_ns();
+        let mut stats = ExecStats::default();
+        let mut extras = extras;
+        // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
+        // pre-parser; dispatch it as its own plan kind here.
+        if let Some(seal) = extras.seal.take() {
+            let plan = plan::LogicalPlan::Seal {
+                table: seal.table,
+                date: seal.date,
+            };
+            let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+            return Ok((result, stats));
+        }
+        let ts_cursor =
+            std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
+        let plan = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
+        ts_syntax::lock_cursor(&ts_cursor).finish()?;
+        let result = match &plan {
+            plan::LogicalPlan::Select(select) => {
+                #[cfg(feature = "server")]
+                if let Some(rt) = self.raft_runtime() {
+                    // Raft mode leader reads must be linearizable: a
+                    // deposed leader that does not know it was deposed
+                    // must not serve stale data (ReadIndex / lease per
+                    // --raft-read-mode; `none` skips the check).
+                    rt.ensure_leader_read_blocking()?;
+                }
+                let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                QueryResult::Rows(rs)
+            }
+            _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
+        };
+        Ok((result, stats))
+    }
+}

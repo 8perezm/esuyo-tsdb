@@ -1,0 +1,184 @@
+# Joins: INNER / LEFT OUTER / CROSS / comma, USING, ON + residual,
+# chained joins, derived tables, qualified wildcards, pushdown.
+
+statement ok
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+
+statement ok
+INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 10.0, 100), ('2026-12-11 10:01:00', 'AAPL', 20.0, 200), ('2026-12-11 10:02:00', 'MSFT', 30.0, 50), ('2026-12-11 10:03:00', 'NVDA', 40.0, 10), ('2026-12-11 10:04:00', NULL, 99.0, 1)
+
+statement ok
+CREATE TABLE quotes (sym SYMBOL, bid DOUBLE, ask DOUBLE)
+
+statement ok
+INSERT INTO quotes VALUES ('AAPL', 9.0, 11.0), ('MSFT', 29.0, 31.0), ('TSLA', 99.0, 101.0)
+
+statement ok
+CREATE TABLE levels (qty LONG, note SYMBOL)
+
+statement ok
+INSERT INTO levels VALUES (100, 'L100'), (200, 'L200'), (50, 'L50')
+
+query TTR rowsort
+SELECT t.sym, t.px, q.bid FROM trades t JOIN quotes q ON t.sym = q.sym
+----
+AAPL	10	9
+AAPL	20	9
+MSFT	30	29
+
+query TTR rowsort
+SELECT t.sym, t.px, q.bid FROM trades t INNER JOIN quotes q ON t.sym = q.sym
+----
+AAPL	10	9
+AAPL	20	9
+MSFT	30	29
+
+query TTR rowsort
+SELECT t.sym, t.px, q.bid FROM trades t LEFT JOIN quotes q ON t.sym = q.sym
+----
+AAPL	10	9
+AAPL	20	9
+MSFT	30	29
+NVDA	40	NULL
+NULL	99	NULL
+
+query TTR rowsort
+SELECT t.sym, t.px, q.bid FROM trades t LEFT OUTER JOIN quotes q ON t.sym = q.sym
+----
+AAPL	10	9
+AAPL	20	9
+MSFT	30	29
+NVDA	40	NULL
+NULL	99	NULL
+
+query TR rowsort
+SELECT q.sym, t.px FROM quotes q LEFT JOIN trades t ON q.sym = t.sym
+----
+AAPL	10
+AAPL	20
+MSFT	30
+TSLA	NULL
+
+query TR rowsort
+SELECT t.sym, q.ask FROM trades t JOIN quotes q ON t.sym = q.sym AND t.px < q.ask
+----
+AAPL	11
+MSFT	31
+
+query I
+SELECT COUNT(*) FROM quotes q, trades t
+----
+15
+
+query TTI rowsort
+SELECT q.sym, t.sym, t.qty FROM quotes q, trades t WHERE q.sym = t.sym
+----
+AAPL	AAPL	100
+AAPL	AAPL	200
+MSFT	MSFT	50
+
+query TTI rowsort
+SELECT t.sym, l.note, t.qty FROM trades t JOIN quotes q ON t.sym = q.sym JOIN levels l ON t.qty = l.qty
+----
+AAPL	L100	100
+AAPL	L200	200
+MSFT	L50	50
+
+query TTR rowsort
+SELECT sym, px, bid FROM trades JOIN quotes USING (sym)
+----
+AAPL	10	9
+AAPL	20	9
+MSFT	30	29
+
+query T rowsort
+SELECT note FROM trades t JOIN levels l ON t.qty = l.qty
+----
+L100
+L200
+L50
+
+query TR rowsort
+SELECT t.sym, SUM(t.qty) FROM trades t JOIN quotes q ON t.sym = q.sym GROUP BY t.sym ORDER BY 1
+----
+AAPL	300
+MSFT	50
+
+query TR rowsort
+SELECT t.sym, t.px FROM trades t JOIN quotes q ON t.sym = q.sym WHERE t.qty > 75
+----
+AAPL	10
+AAPL	20
+
+query TT rowsort
+SELECT t.ts, t.sym FROM trades t JOIN trades u ON t.ts = u.ts WHERE u.qty = 50
+----
+2026-12-11 10:02:00.000000	MSFT
+
+query TT rowsort
+SELECT a.sym, b.px FROM trades a JOIN trades b ON a.sym = b.sym AND a.ts < b.ts
+----
+AAPL	20
+
+query TTR rowsort
+SELECT d.sym, d.mx, q.bid FROM (SELECT sym, MAX(px) AS mx FROM trades GROUP BY sym) AS d JOIN quotes q ON d.sym = q.sym
+----
+AAPL	20	9
+MSFT	30	29
+
+query TR rowsort
+SELECT q.bid, q.ask FROM trades t CROSS JOIN quotes q WHERE t.sym = 'NVDA' ORDER BY 1
+----
+9	11
+29	31
+99	101
+
+query TRR rowsort
+SELECT q.* FROM trades t JOIN quotes q ON t.sym = q.sym WHERE t.sym = 'MSFT'
+----
+MSFT	29	31
+
+query RRR rowsort
+SELECT t.px, q.bid, q.ask FROM trades t JOIN quotes q ON t.sym = q.sym AND t.px > q.bid AND t.px < q.ask
+----
+10	9	11
+30	29	31
+
+query TI rowsort
+SELECT t.sym, COUNT(*) FROM trades t LEFT JOIN quotes q ON t.sym = q.sym GROUP BY t.sym ORDER BY 1
+----
+AAPL	2
+MSFT	1
+NVDA	1
+NULL	1
+
+query TR rowsort
+SELECT t.sym, l.note FROM trades t JOIN levels l ON t.qty = l.qty + 0
+----
+AAPL	L100
+AAPL	L200
+MSFT	L50
+
+statement error
+SELECT qty FROM trades t JOIN levels l ON t.qty = l.qty
+
+statement error
+SELECT * FROM trades t RIGHT JOIN quotes q ON t.sym = q.sym
+
+statement error
+SELECT * FROM trades t NATURAL JOIN quotes q
+
+query I
+SELECT COUNT(*) FROM trades t LEFT JOIN quotes q ON t.sym = q.sym WHERE q.bid > 20
+----
+1
+
+query T
+SELECT sym FROM (SELECT sym, px FROM trades WHERE qty > 150) AS d
+----
+AAPL
+
+query TR rowsort
+SELECT s, p FROM (SELECT sym, px FROM trades) AS d(s, p) WHERE s = 'MSFT'
+----
+MSFT	30

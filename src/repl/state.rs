@@ -1,0 +1,834 @@
+//! Replication node state: role, term, applied/last-write seqs, replica
+//! ack tracking, snapshot gate, and the persisted `<root>/.repl_state`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::log::{Wal, WalConfig, WalSync};
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Leader,
+    Replica,
+    Standalone,
+    Fenced,
+}
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Leader => "leader",
+            Role::Replica => "replica",
+            Role::Standalone => "standalone",
+            Role::Fenced => "fenced",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "leader" => Some(Role::Leader),
+            "replica" => Some(Role::Replica),
+            "standby" | "follower" => Some(Role::Replica),
+            "standalone" => Some(Role::Standalone),
+            "fenced" => Some(Role::Fenced),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckMode {
+    Local,
+    Replicas(usize),
+}
+impl AckMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim().to_ascii_lowercase();
+        if t == "local" || t == "none" || t == "0" {
+            return Some(AckMode::Local);
+        }
+        if let Some(rest) = t.strip_prefix("replicas=") {
+            return rest.trim().parse::<usize>().ok().map(AckMode::Replicas);
+        }
+        if t == "replicas" {
+            return Some(AckMode::Replicas(1));
+        }
+        None
+    }
+    pub fn as_str(&self) -> String {
+        match self {
+            AckMode::Local => "local".to_string(),
+            AckMode::Replicas(n) => format!("replicas={n}"),
+        }
+    }
+}
+
+/// Which replication discipline a data directory belongs to. Manual
+/// (Phases 5a/5b leader/replica over the ordered WAL log) or Raft
+/// (Phase 6, Openraft consensus). The modes are never mixed on one
+/// data dir: startup refuses a dir persisted in the other mode with
+/// data in it (see `docs/RAFT.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplMode {
+    #[default]
+    Manual,
+    Raft,
+}
+impl ReplMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReplMode::Manual => "manual",
+            ReplMode::Raft => "raft",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "manual" => Some(ReplMode::Manual),
+            "raft" => Some(ReplMode::Raft),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot of Raft observability state, maintained by the Raft
+/// runtime's watcher task and merged into `status_rows`.
+#[derive(Debug, Clone, Default)]
+pub struct RaftStatusInfo {
+    pub raft_state: String,
+    pub leader_id: Option<u64>,
+    pub leader_addr: String,
+    pub commit_index: u64,
+    pub last_log_index: u64,
+    /// (peer id, match_index) per peer, leader's view.
+    pub peers: Vec<(u64, u64)>,
+    pub elections: u64,
+    pub last_election_unix_ms: u128,
+    pub failed: Option<String>,
+    pub read_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplConfig {
+    /// Manual vs Raft discipline for this node (default Manual).
+    pub mode: ReplMode,
+    pub wal_sync: WalSync,
+    pub wal_segment_bytes: u64,
+    /// Retain at most this many bytes of sealed WAL segments (0 = unlimited).
+    pub wal_retain_bytes: u64,
+    /// Retain at least this many sealed segments (0 = no minimum).
+    pub wal_retain_segments: usize,
+    pub ack_mode: AckMode,
+    pub ack_timeout_ms: u64,
+    pub node_id: String,
+    /// Leader address for followers: `host:port` of the repl listener.
+    pub leader_addr: Option<String>,
+    /// Repl listener bind address, when this node serves followers/admin.
+    pub listen_addr: Option<String>,
+    /// WAL directory override (in-memory engines); defaults to `<root>/wal`.
+    pub wal_dir: Option<PathBuf>,
+    /// Role hint applied when no persisted state exists yet.
+    pub initial_role: Option<Role>,
+}
+
+impl Default for ReplConfig {
+    fn default() -> Self {
+        ReplConfig {
+            mode: ReplMode::Manual,
+            wal_sync: WalSync::Batch,
+            wal_segment_bytes: 64 * 1024 * 1024,
+            wal_retain_bytes: 0,
+            wal_retain_segments: 0,
+            ack_mode: AckMode::Local,
+            ack_timeout_ms: 5_000,
+            node_id: default_node_id(),
+            leader_addr: None,
+            listen_addr: None,
+            wal_dir: None,
+            initial_role: None,
+        }
+    }
+}
+
+pub fn default_node_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("node-{}-{:x}", std::process::id(), nanos)
+}
+
+impl ReplConfig {
+    pub fn wal_config(&self) -> WalConfig {
+        WalConfig {
+            segment_bytes: if self.wal_segment_bytes == 0 {
+                64 * 1024 * 1024
+            } else {
+                self.wal_segment_bytes
+            },
+            sync: self.wal_sync,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplicaInfo {
+    pub node_id: String,
+    pub acked_seq: u64,
+    pub term: u64,
+    pub last_seen_ms: u128,
+}
+
+struct Inner {
+    mode: ReplMode,
+    role: Role,
+    term: u64,
+    node_id: String,
+    applied_seq: u64,
+    last_write_seq: u64,
+    leader_addr: Option<String>,
+    replicas: BTreeMap<String, ReplicaInfo>,
+    wal: Option<Arc<Wal>>,
+}
+
+impl std::fmt::Debug for ReplState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.lock_inner();
+        f.debug_struct("ReplState")
+            .field("root", &self.root)
+            .field("role", &g.role)
+            .field("term", &g.term)
+            .field("node_id", &g.node_id)
+            .field("applied_seq", &g.applied_seq)
+            .finish()
+    }
+}
+
+pub struct ReplState {
+    root: PathBuf, // empty for in-memory
+    config: ReplConfig,
+    inner: Mutex<Inner>,
+    raft_info: RwLock<RaftStatusInfo>,
+    changed: Condvar,
+    /// Apply (read) vs snapshot metadata (write) gate.
+    snapshot_gate: RwLock<()>,
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+impl ReplState {
+    pub fn new(root: PathBuf, config: ReplConfig) -> Result<Arc<Self>> {
+        let mut inner = Inner {
+            mode: config.mode,
+            role: Role::Standalone,
+            term: 1,
+            node_id: config.node_id.clone(),
+            applied_seq: 0,
+            last_write_seq: 0,
+            leader_addr: config.leader_addr.clone(),
+            replicas: BTreeMap::new(),
+            wal: None,
+        };
+        if !config.node_id.trim().is_empty() {
+            inner.node_id = config.node_id.clone();
+        }
+        let state = Arc::new(ReplState {
+            root: root.clone(),
+            config: config.clone(),
+            inner: Mutex::new(inner),
+            raft_info: RwLock::new(RaftStatusInfo::default()),
+            changed: Condvar::new(),
+            snapshot_gate: RwLock::new(()),
+        });
+        if !root.as_os_str().is_empty() {
+            let had_file = state.state_path().exists();
+            state.load_persisted()?;
+            // Mode discipline (Phase 6): never mix manual and Raft on
+            // one data dir. A Raft dir opened manually is always an
+            // error; a manual dir with data (applied/last-write seqs or
+            // WAL records) opened in Raft mode is an error too.
+            {
+                let g = state.lock_inner();
+                let persisted = g.mode;
+                if config.mode == ReplMode::Manual && persisted == ReplMode::Raft {
+                    return Err(Error::Repl(
+                        "data dir is a Raft-mode cluster dir (mode=raft in .repl_state); \
+                         refusing to open it in manual replication mode"
+                            .into(),
+                    ));
+                }
+                if config.mode == ReplMode::Raft
+                    && persisted == ReplMode::Manual
+                    && (g.applied_seq > 0 || g.last_write_seq > 0 || state.wal_has_records())
+                {
+                    return Err(Error::Repl(
+                        "data dir contains manual-mode replication data; refusing to open \
+                         it in Raft mode (start a fresh cluster dir, or keep manual mode)"
+                            .into(),
+                    ));
+                }
+            }
+            if !had_file {
+                if let Some(r) = config.initial_role {
+                    let _ = state.set_role(r);
+                }
+            }
+        } else if let Some(r) = config.initial_role {
+            let _ = state.set_role(r);
+        }
+        Ok(state)
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn config(&self) -> &ReplConfig {
+        &self.config
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.root.join(".repl_state")
+    }
+
+    fn load_persisted(&self) -> Result<()> {
+        let path = self.state_path();
+        if !path.exists() {
+            return Ok(());
+        }
+        let text = fs::read_to_string(&path)?;
+        let mut g = self.lock_inner();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "mode" => {
+                    if let Some(m) = ReplMode::parse(v) {
+                        g.mode = m;
+                    }
+                }
+                "role" => {
+                    if let Some(r) = Role::parse(v) {
+                        g.role = r;
+                    }
+                }
+                "term" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.term = n;
+                    }
+                }
+                "node_id" => {
+                    if !v.trim().is_empty() {
+                        g.node_id = v.trim().to_string();
+                    }
+                }
+                "applied_seq" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.applied_seq = n;
+                    }
+                }
+                "last_write_seq" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.last_write_seq = n;
+                    }
+                }
+                "leader" => {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        g.leader_addr = Some(t.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_locked(&self, g: &Inner) -> Result<()> {
+        if self.root.as_os_str().is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.root)?;
+        let tmp = self.root.join(".repl_state.tmp");
+        let body = format!(
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nlast_write_seq={}\nleader={}\n",
+            g.mode.as_str(),
+            g.role.as_str(),
+            g.term,
+            g.node_id,
+            g.applied_seq,
+            g.last_write_seq,
+            g.leader_addr.clone().unwrap_or_default()
+        );
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, self.state_path())?;
+        Ok(())
+    }
+
+    // --- WAL -----------------------------------------------------------
+    pub fn attach_wal(&self, wal: Arc<Wal>) {
+        let mut g = self.lock_inner();
+        g.wal = Some(wal);
+    }
+    pub fn wal(&self) -> Option<Arc<Wal>> {
+        self.lock_inner().wal.clone()
+    }
+    pub fn detach_wal(&self) {
+        self.lock_inner().wal = None;
+    }
+    pub fn wal_dir(&self) -> PathBuf {
+        if let Some(d) = &self.config.wal_dir {
+            return d.clone();
+        }
+        if self.root.as_os_str().is_empty() {
+            PathBuf::from("wal")
+        } else {
+            self.root.join("wal")
+        }
+    }
+
+    fn wal_has_records(&self) -> bool {
+        let dir = self.wal_dir();
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "seg").unwrap_or(false)
+                && fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    // --- Accessors -----------------------------------------------------
+    pub fn mode(&self) -> ReplMode {
+        if self.config.mode == ReplMode::Raft {
+            return ReplMode::Raft;
+        }
+        self.lock_inner().mode
+    }
+    pub fn is_raft_mode(&self) -> bool {
+        self.mode() == ReplMode::Raft
+    }
+    pub fn set_raft_info(&self, info: RaftStatusInfo) {
+        match self.raft_info.write() {
+            Ok(mut g) => *g = info,
+            Err(p) => *p.into_inner() = info,
+        }
+    }
+    pub fn raft_info(&self) -> RaftStatusInfo {
+        match self.raft_info.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+    pub fn role(&self) -> Role {
+        self.lock_inner().role
+    }
+    pub fn term(&self) -> u64 {
+        self.lock_inner().term
+    }
+    pub fn node_id(&self) -> String {
+        self.lock_inner().node_id.clone()
+    }
+    pub fn applied_seq(&self) -> u64 {
+        self.lock_inner().applied_seq
+    }
+    pub fn last_write_seq(&self) -> u64 {
+        self.lock_inner().last_write_seq
+    }
+    pub fn leader_addr(&self) -> Option<String> {
+        self.lock_inner()
+            .leader_addr
+            .clone()
+            .or_else(|| self.config.leader_addr.clone())
+    }
+    pub fn is_write_allowed(&self) -> bool {
+        matches!(self.role(), Role::Leader | Role::Standalone)
+    }
+    pub fn read_only_error(&self) -> Error {
+        match self.leader_addr() {
+            Some(a) => Error::ReadOnlyReplica(format!(
+                "writes rejected: role={} leader={a}",
+                self.role().as_str()
+            )),
+            None => {
+                Error::ReadOnlyReplica(format!("writes rejected: role={}", self.role().as_str()))
+            }
+        }
+    }
+
+    // --- Mutations -----------------------------------------------------
+    pub fn set_role(&self, role: Role) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.role = role;
+            self.persist_locked(&g)?;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+    pub fn set_term(&self, term: u64) -> Result<()> {
+        let mut changed = false;
+        {
+            let mut g = self.lock_inner();
+            if term > g.term {
+                g.term = term;
+                changed = true;
+                // Term changes are rare (promote / new leader term) and
+                // must be durable; equal-term calls are pure no-ops and
+                // used to fsync the state file on every applied record.
+                self.persist_locked(&g)?;
+            }
+        }
+        if changed {
+            self.changed.notify_all();
+        }
+        Ok(())
+    }
+    pub fn bump_term(&self) -> Result<u64> {
+        let t = {
+            let mut g = self.lock_inner();
+            g.term = g.term.saturating_add(1);
+            let t = g.term;
+            self.persist_locked(&g)?;
+            t
+        };
+        self.changed.notify_all();
+        Ok(t)
+    }
+    pub fn set_leader_addr(&self, addr: Option<String>) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.leader_addr = addr;
+            self.persist_locked(&g)?;
+        }
+        Ok(())
+    }
+    pub fn set_node_id(&self, id: String) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.node_id = id;
+            self.persist_locked(&g)?;
+        }
+        Ok(())
+    }
+    /// Advance `applied_seq` in memory only. The persisted value is
+    /// written lazily (role/term changes, snapshot install, replay
+    /// completion, explicit [`Self::persist_state`]): the WAL is the
+    /// authoritative record and replay is positional/idempotent, so
+    /// crash recovery never depends on a per-record state fsync.
+    /// (Phase 5a fsynced + renamed `.repl_state` up to three times per
+    /// applied record, which dominated single-statement latency.)
+    pub fn set_applied(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            if seq > g.applied_seq {
+                g.applied_seq = seq;
+            }
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Advance applied + last-write seqs together, in memory only.
+    pub fn set_applied_and_last_write(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            if seq > g.applied_seq {
+                g.applied_seq = seq;
+            }
+            if seq > g.last_write_seq {
+                g.last_write_seq = seq;
+            }
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Advance `applied_seq` and fsync the persisted state. Used by
+    /// snapshot install, where the snapshot seq becomes the new base
+    /// and a stale persisted value would misdirect replay.
+    pub fn set_applied_persisted(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            if seq > g.applied_seq {
+                g.applied_seq = seq;
+            }
+            self.persist_locked(&g)?;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Fsync the current in-memory state to `.repl_state`.
+    pub fn persist_state(&self) -> Result<()> {
+        let g = self.lock_inner();
+        self.persist_locked(&g)
+    }
+
+    pub fn note_write(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            if seq > g.last_write_seq {
+                g.last_write_seq = seq;
+            }
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+    pub fn fence(&self) -> Result<()> {
+        self.set_role(Role::Fenced)
+    }
+    pub fn unfence(&self, role: Role) -> Result<()> {
+        self.set_role(role)
+    }
+
+    /// Wait until applied_seq >= seq or timeout. Returns whether reached.
+    pub fn wait_for_seq(&self, seq: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.lock_inner();
+        loop {
+            if g.applied_seq >= seq {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return g.applied_seq >= seq;
+            }
+            let remain = deadline - now;
+            let (g2, _) = match self.changed.wait_timeout(g, remain) {
+                Ok(x) => x,
+                Err(p) => p.into_inner(),
+            };
+            g = g2;
+        }
+    }
+
+    /// Wait until at least `n` replicas have acked >= seq.
+    pub fn wait_for_replica_acks(&self, seq: u64, n: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.lock_inner();
+        loop {
+            let count = g.replicas.values().filter(|r| r.acked_seq >= seq).count();
+            if count >= n {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return count >= n;
+            }
+            let remain = deadline - now;
+            let (g2, _) = match self.changed.wait_timeout(g, remain) {
+                Ok(x) => x,
+                Err(p) => p.into_inner(),
+            };
+            g = g2;
+        }
+    }
+
+    pub fn note_replica_ack(&self, node_id: &str, acked_seq: u64, term: u64) {
+        {
+            let mut g = self.lock_inner();
+            let e = g
+                .replicas
+                .entry(node_id.to_string())
+                .or_insert(ReplicaInfo {
+                    node_id: node_id.to_string(),
+                    acked_seq: 0,
+                    term,
+                    last_seen_ms: now_ms(),
+                });
+            if acked_seq > e.acked_seq {
+                e.acked_seq = acked_seq;
+            }
+            e.term = term;
+            e.last_seen_ms = now_ms();
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn replica_acks(&self) -> Vec<ReplicaInfo> {
+        self.lock_inner().replicas.values().cloned().collect()
+    }
+
+    pub fn min_replica_acked(&self) -> Option<u64> {
+        let g = self.lock_inner();
+        g.replicas.values().map(|r| r.acked_seq).min()
+    }
+
+    /// Fresh replicas (seen within `within_ms`).
+    pub fn fresh_replica_count(&self, within_ms: u128) -> usize {
+        let g = self.lock_inner();
+        let now = now_ms();
+        g.replicas
+            .values()
+            .filter(|r| now.saturating_sub(r.last_seen_ms) <= within_ms)
+            .count()
+    }
+
+    // --- Snapshot gate -------------------------------------------------
+    pub fn snapshot_gate_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        match self.snapshot_gate.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+    pub fn snapshot_gate_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        match self.snapshot_gate.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    // --- Retention -----------------------------------------------------
+    pub fn apply_retention(&self) -> Result<()> {
+        let wal = match self.wal() {
+            Some(w) => w,
+            None => return Ok(()),
+        };
+        let retain_bytes = self.config.wal_retain_bytes;
+        let applied = self.applied_seq();
+        if retain_bytes == 0 {
+            // Segment-count retention only.
+            if self.config.wal_retain_segments > 0 {
+                let infos = wal.segment_infos();
+                if infos.len() > self.config.wal_retain_segments {
+                    let cut_idx = infos.len() - self.config.wal_retain_segments;
+                    if let Some(&(_, last, _)) = infos.get(cut_idx.saturating_sub(1)) {
+                        // Compact before first retained segment's first seq.
+                        let before = infos.get(cut_idx).map(|(f, _, _)| *f).unwrap_or(last + 1);
+                        wal.compact_before(before)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let infos = wal.segment_infos();
+        let total: u64 = infos.iter().map(|(_, _, l)| *l).sum();
+        if total <= retain_bytes {
+            return Ok(());
+        }
+        // Delete oldest sealed segments while over budget, but never a
+        // segment reaching beyond applied_seq, and keep at least
+        // wal_retain_segments segments.
+        let mut remaining = total;
+        let mut before: Option<u64> = None;
+        for (idx, (first, last, len)) in infos.iter().enumerate() {
+            if remaining <= retain_bytes {
+                break;
+            }
+            if infos.len() - idx <= self.config.wal_retain_segments.max(1) {
+                break;
+            }
+            if *last >= applied && applied != 0 {
+                break;
+            }
+            // next segment's first seq becomes the new floor
+            let next_first = infos.get(idx + 1).map(|(f, _, _)| *f).unwrap_or(*last + 1);
+            before = Some(next_first);
+            remaining = remaining.saturating_sub(*len);
+            let _ = first;
+        }
+        if let Some(b) = before {
+            wal.compact_before(b)?;
+        }
+        let _ = applied;
+        Ok(())
+    }
+
+    // --- Status --------------------------------------------------------
+    pub fn status_rows(&self) -> Vec<(String, String)> {
+        let g = self.lock_inner();
+        let (wal_first, wal_last) = match &g.wal {
+            Some(w) => (w.first_seq(), w.last_seq()),
+            None => (0, 0),
+        };
+        let mut rows = vec![
+            ("role".to_string(), g.role.as_str().to_string()),
+            ("term".to_string(), g.term.to_string()),
+            ("node_id".to_string(), g.node_id.clone()),
+            ("applied_seq".to_string(), g.applied_seq.to_string()),
+            ("last_write_seq".to_string(), g.last_write_seq.to_string()),
+            ("wal_first_seq".to_string(), wal_first.to_string()),
+            ("wal_last_seq".to_string(), wal_last.to_string()),
+            (
+                "leader".to_string(),
+                g.leader_addr.clone().unwrap_or_default(),
+            ),
+            ("ack_mode".to_string(), self.config.ack_mode.as_str()),
+            ("replica_count".to_string(), g.replicas.len().to_string()),
+        ];
+        for r in g.replicas.values() {
+            rows.push((
+                format!("replica:{}:acked_seq", r.node_id),
+                r.acked_seq.to_string(),
+            ));
+            rows.push((format!("replica:{}:term", r.node_id), r.term.to_string()));
+        }
+        drop(g);
+        let info = self.raft_info();
+        if !info.raft_state.is_empty() {
+            rows.push(("raft_state".to_string(), info.raft_state.clone()));
+            rows.push((
+                "leader_id".to_string(),
+                info.leader_id.map(|i| i.to_string()).unwrap_or_default(),
+            ));
+            rows.push(("commit_index".to_string(), info.commit_index.to_string()));
+            rows.push((
+                "last_log_index".to_string(),
+                info.last_log_index.to_string(),
+            ));
+            rows.push(("elections".to_string(), info.elections.to_string()));
+            rows.push((
+                "last_election_time_ms".to_string(),
+                info.last_election_unix_ms.to_string(),
+            ));
+            rows.push(("raft_read_mode".to_string(), info.read_mode.clone()));
+            if let Some(f) = &info.failed {
+                rows.push(("raft_failed".to_string(), f.clone()));
+            }
+            for (id, matched) in &info.peers {
+                rows.push((format!("peer:{id}:match_index"), matched.to_string()));
+                rows.push((
+                    format!("peer:{id}:next_index"),
+                    matched.saturating_add(1).to_string(),
+                ));
+            }
+        }
+        rows
+    }
+
+    pub fn status_text(&self) -> String {
+        self.status_rows()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}

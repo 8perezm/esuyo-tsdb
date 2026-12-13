@@ -1,0 +1,230 @@
+# PostgreSQL read gateway (`esuyo-gateway`, Phase 5b)
+
+`esuyo-gateway` is a message-level PostgreSQL proxy in front of an
+esuyo-tsdb cluster (1 leader + N replicas). Clients connect to the
+gateway exactly as they would to `esuyo-server` — psycopg 3 and pgjdbc
+pass their real-client checks unchanged against it (see
+`scripts/real_client_gateway_check.py`). The gateway terminates client
+authentication, discovers the current leader dynamically, routes each
+statement batch by class and per-session consistency mode, preserves
+extended-protocol prepared statements and portal suspension across
+backends, and pins transactions to one backend connection.
+
+```sh
+esuyo-gateway --listen 127.0.0.1:6543 \
+  --node 127.0.0.1:5432@127.0.0.1:5433 \
+  --node 127.0.0.1:5442@127.0.0.1:5443 \
+  --cluster-secret-file secret.txt \
+  --auth scram --password-file client-pw.txt \
+  --backend-auth scram --backend-password-file backend-pw.txt
+```
+
+All options accept `--flag value` and `--flag=value`; `esuyo-gateway
+--help` lists them. Key flags: `--listen`, `--node <pg@repl>`
+(repeatable, required), `--user`, `--password-file` (else
+`$ESUYO_PASSWORD`), `--auth`, `--backend-user`, `--backend-password-file`
+(else `$ESUYO_BACKEND_PASSWORD`), `--backend-auth`, `--cluster-secret-file`,
+`--max-lag-records` (default 1000), `--max-lag-ms`, `--poll-interval-ms`
+(default 250), `--wait-for-seq-timeout-ms` (default 2000),
+`--max-connections` (default 100), `--idle-timeout-secs`,
+`--max-frame-bytes`, `--log-routing`. Ctrl-C shuts down gracefully.
+
+## Authentication
+
+Client side is terminated at the gateway (one accepted user name,
+`--user`, default `esuyo`): SCRAM-SHA-256, MD5, cleartext, or `trust`
+(loopback only). An empty SCRAM username in the client-first message
+means "use the startup-packet user" (tokio-postgres does this).
+
+Backend side, the gateway connects to each `esuyo-server` as
+`--backend-user` with a hand-rolled SCRAM-SHA-256 client
+(`sha2`/`hmac`/`pbkdf2`); MD5, cleartext and trust backends are also
+supported (`--backend-auth`). The cluster secret authenticates the
+replication-admin status polling described below.
+
+## Leader discovery
+
+Every `--poll-interval-ms` the gateway polls each node's replication
+admin `status` (HMAC-authenticated with the cluster secret when
+configured). The leader is the **healthy node reporting role `Leader`
+with the highest term**; fenced nodes and stale-term former leaders
+are never chosen. After an operator promotes a replica
+(`esuyo-server admin … promote`), the gateway switches writes to the
+new leader within ~2 poll intervals, with no restart and no client
+reconnect. Unhealthy/no-status nodes are excluded from routing.
+Against a Raft cluster (Phase 6a, `--raft-id` nodes) the same polling
+works unchanged: the Raft watcher mirrors Leader→`role=Leader`
+(everything else `Replica`) plus `raft_state`/`term` into admin
+status, so after an automatic election the gateway likewise switches
+within ~2 polls — no operator promote involved. See
+[`docs/RAFT.md`](RAFT.md); verified unchanged by
+`scripts/real_client_gateway_check.py --raft` (psycopg + pgjdbc
+through the gateway against a 3-node Raft cluster).
+
+Phase 7f failover fast-path: a leader-bound batch that fails
+*before anything was forwarded* (backend connection refused) or is
+definitively refused with `25006` (read-only replica / not leader —
+the error is intercepted before any reply bytes reach the client, so
+the batch provably did not execute) triggers **immediate on-demand
+re-discovery** instead of waiting for the next poll tick: the
+gateway polls node status right away (serialized across sessions
+through a poll lock, so concurrent sessions share one in-flight
+round) with bounded backoff, within a 3 s per-batch budget (soft by
+one poll round, since a round snapshots state at issue and can
+straddle the election), and retries the batch on the new leader.
+Batches pinned to a node (open transaction or suspended portal)
+never move, and a batch whose outcome is unknown is never
+auto-retried (below). Covered by
+`gateway_write_across_leader_kill_no_client_retry`.
+
+## Routing
+
+A *batch* is everything up to and including a simple `Query` or the
+extended-protocol `Sync`. The gateway classifies the batch (statement
+classes of `Parse` messages are remembered per statement name; `Bind`/
+`Describe`/`Execute` inherit them) and routes:
+
+| batch content | destination |
+|---|---|
+| writes, DDL, admin (`esuyo_*`) calls, transaction control | leader |
+| reads/selects (incl. `SHOW`, catalog queries) | eligible replica per consistency mode (below), else leader |
+| unknown/unclassifiable | leader (safe default) |
+| close-only batches (`Close`+`Sync`, as tokio-postgres sends after each execute) | leader, uncounted |
+
+Eligible replicas are healthy and within `--max-lag-records` (and
+`--max-lag-ms`) of the leader's last seq. Reads spread round-robin
+over eligible replicas. A suspended portal or an open transaction pin
+overrides classification (below). Relayed output is buffered and
+flushed in 64 KiB chunks / at portal suspension / at `ReadyForQuery`,
+so streamed fetches cost ~1.1× direct (see `BENCHMARKS.md`). Backend
+`ParameterStatus` chatter is stripped except `esuyo_last_write_seq`,
+which is forwarded and tracked per session.
+
+Failures mid-batch: a backend dying mid-batch surfaces to the client
+as SQLSTATE **`08006`** (connection failure). Exactly **one**
+transparent retry is attempted, only for read-class, unpinned batches
+where nothing was forwarded to the client yet. Writes follow the
+same provably-not-executed rule (Phase 7f): an unpinned leader-bound
+batch is retried on the newly discovered leader only when nothing
+was forwarded, or when the backend's `25006` refusal was intercepted
+before any reply reached the client; a batch whose bytes may have
+reached a backend (outcome unknown) is **never** auto-retried — it
+surfaces `08006` and the client decides (replay would be safe
+because apply is positional/idempotent, but only the client knows
+whether to retry). Pinned batches (transaction / suspended portal)
+never move nodes. With no leader available, writes fail with
+**`57P03`** ("no leader available"); writes sent to a replica anyway
+would return `25006` from the backend. Client `CancelRequest`s are translated to the
+pooled backend connection's pid/secret and forwarded, so a cancelled
+statement aborts on the backend with `57014`. (Note the cancel packet
+carries its 4-byte length prefix — omitting it silently loses cancels.)
+
+### COPY pass-through (Phase 7b)
+
+`COPY … FROM STDIN` / `TO STDOUT` are write-class and therefore
+leader-bound. A COPY batch terminates at `Flush` rather than `Sync`
+(clients flush to start the copy phase), so classification looks at
+the buffered frames (Parse statement class or a simple-query COPY)
+and ends the batch there. The gateway then flushes its buffered
+frames to the backend and pumps both directions
+(`BackendConn::read_message_pumping_client`): client
+CopyData/CopyDone/CopyFail/Flush/Sync frames are forwarded to the
+backend while backend output is relayed back, with relay flushes at
+CopyDone/CopyFail boundaries so chunked COPY responses stream
+instead of buffering to end-of-copy. A transaction pin or suspended
+portal overrides as usual (COPY inside a transaction stays on the
+pinned backend). Covered by
+`tests/gateway.rs::copy_in_out_through_gateway` and the real-client
+gateway checks (manual and Raft) in `scripts/check_psycopg.py` /
+`scripts/JdbcCheck.java`.
+
+## Consistency modes
+
+Per session, default **`read_your_writes`**. Set via
+`SET esuyo.consistency = 'eventual'|'read_your_writes'|'leader'|'seq:<n>'`
+(or `TO`), `SHOW esuyo.consistency`, `RESET esuyo.consistency`
+(back to `read_your_writes`), a startup-packet `options` entry
+(`options=-c esuyo.consistency=eventual` style filtering applies), or
+a per-statement comment hint `/*+ leader */` / `/*+ eventual */` /
+`/*+ seq:<n> */`, which overrides the session mode for that statement.
+
+- `eventual` — any eligible replica, no seq check (stale reads possible).
+- `read_your_writes` — the session's last write seq (from backend
+  `ParameterStatus`) must be applied by the chosen replica; verified
+  with `SELECT esuyo_wait_for_seq(seq, …)` on that replica within
+  `--wait-for-seq-timeout-ms`. On timeout the read **falls back to the
+  leader** (logged/counted).
+- `leader` — always the leader.
+- `seq:<n>` — like read-your-writes against an explicit seq `n`.
+
+## Prepared statements, portals, transactions
+
+Extended-protocol state is gateway-managed: `Parse` definitions are
+recorded per client session and **replayed** (`Parse`+`Flush`, with
+`ParseComplete` swallowed) onto any backend that lacks them, so named
+statements survive routing changes, replica spread and failover.
+Client session `SET`/`RESET` statements are likewise kept in sync on
+**every** backend connection the session uses: a fresh connection
+replays the recorded sets, and an already-connected backend receives
+the missing tail, in order, before the next client batch runs on it
+(Phase 7e — previously only fresh connections were synced, so a
+`SHOW` read-routed to a pre-existing backend could return that
+backend's startup default instead of the client's `SET` value).
+`Describe`-before-`Bind` and error-at-`Sync` recovery behave as a
+direct connection. A portal suspended by `Execute` with `max_rows`
+stays pinned to the backend executing it until it completes.
+
+Transactions pin the session: `BEGIN` (read-write) pins to the leader;
+`BEGIN READ ONLY` pins to one eligible replica (or the leader if none).
+While pinned — including the aborted (`E`) state after an error —
+every batch goes to that backend until `ROLLBACK`/`COMMIT`, and the
+session recovers normally afterwards. Two engine behaviours are
+inherited, not gateway semantics: the engine has no MVCC undo, so a
+write before an error stays visible after `ROLLBACK`; and
+`BEGIN READ ONLY` is not enforced by the engine, so a write inside a
+read-only transaction may still apply on whichever backend received
+it. JSON/shaped caveats aside, psycopg/pgjdbc transaction flows pass.
+
+## Gateway-answered queries
+
+These never reach a backend (both simple and extended protocols):
+
+- `SHOW esuyo_gateway` / `SELECT * FROM esuyo_gateway` — one-line
+  cluster summary (leader, per-node role/health/seq/lag/read/write counts).
+- `SELECT * FROM esuyo_gateway_nodes` — columns `node, role, healthy,
+  applied_seq, lag_records, reads, writes`.
+- `SET`/`SHOW`/`RESET esuyo.consistency` (above).
+
+## Limits and robustness
+
+Per-message frame limit (`--max-frame-bytes`, default 64 MiB) on both
+sides, `--max-connections` cap (overflow connections refused),
+optional idle timeout. Garbage/short/huge frames close only that
+session — the gateway never panics on network or disk input and
+leaves no tasks behind when a session ends (backends are closed in
+the session cleanup path). Covered by `tests/gateway.rs` (fuzz
+robustness, auth matrix, read spread, consistency/hints, lag
+exclusion, prepared/portal replay, transaction pinning, cancel
+forwarding, COPY pass-through, failover with fenced old leader).
+
+## Operational notes
+
+- Followers capture their leader's address at startup; admin
+  `demote` on a *running* follower does not retarget it. After
+  promoting a new leader, restart each surviving replica with
+  `--follow <new-leader-repl>` (the chaos harness does exactly this),
+  and re-add the old leader with `--role replica --follow …` — the
+  CLI `--role` explicitly re-sets the persisted role.
+- Run leaders that must not lose acknowledged writes on leader kill
+  with `--ack-mode replicas=1` on `esuyo-server`; the default
+  `--ack-mode local` acknowledges before replication, so the tail a
+  replica never received is lost with the leader (by design). In Raft
+  mode (`--raft-id`) this is moot: writes are acked only after
+  majority commit + apply, `--ack-mode` is refused unless `local`,
+  leader/follower changes need no `--follow` retargeting or restart,
+  and the "restart followers after promote" note above does not
+  apply.
+- The gateway binary and library live in `src/bin/esuyo-gateway.rs`
+  and `src/gateway/` (`proto`, `classify`, `backend`, `session`,
+  `mod`); tests in `tests/gateway.rs`; end-to-end chaos in
+  `scripts/chaos_cluster.py` (≥3 seeds).

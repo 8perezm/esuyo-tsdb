@@ -1,0 +1,317 @@
+//! `esuyo-gateway`: PostgreSQL read gateway in front of an
+//! esuyo-tsdb cluster (1 leader + N replicas). Client authentication
+//! terminates here; statements are routed by class and session
+//! consistency mode to the leader or an eligible replica. See
+//! `docs/GATEWAY.md`.
+//!
+//! Usage:
+//!   esuyo-gateway --listen 127.0.0.1:6543
+//!                 --node 127.0.0.1:5432@127.0.0.1:5433 [--node ...]
+//!                 [--cluster-secret-file <path>]
+//!                 [--user esuyo] [--password-file <path>] [--auth scram]
+//!                 [--backend-user esuyo] [--backend-password-file <path>]
+//!                 [--backend-auth scram] [--max-lag-records 1000]
+//!                 [--poll-interval-ms 250] [--wait-for-seq-timeout-ms 2000]
+//!                 [--max-connections 100] [--idle-timeout-secs N]
+//!                 [--log-routing]
+//!
+//! All `--flag value` options also accept the `--flag=value` form.
+//! Press Ctrl-C for graceful shutdown.
+
+use std::net::SocketAddr;
+use std::process::ExitCode;
+
+use esuyo_tsdb::gateway::{start, GatewayConfig, NodeSpec};
+use esuyo_tsdb::pg::AuthMode;
+use esuyo_tsdb::repl::net::read_secret_file;
+
+const USAGE: &str = "\
+Usage: esuyo-gateway --listen <addr> --node <pg@repl> [options]
+
+Options:
+  --listen <addr>            Listen address (default 127.0.0.1:5432)
+  --node <pg@repl>           Cluster node: pg host:port @ repl host:port (repeatable, required)
+  --user <name>              Accepted client user name (default esuyo)
+  --password-file <path>     Client password file (one trailing newline stripped); else $ESUYO_PASSWORD
+  --auth <mode>              Client auth: scram|md5|cleartext|trust (default scram; trust loopback-only)
+  --cluster-secret-file <p>  Cluster secret for the replication status protocol
+  --backend-user <name>      User the gateway connects to backends as (default esuyo)
+  --backend-password-file <p> Backend password file; else $ESUYO_BACKEND_PASSWORD
+  --backend-auth <mode>      Backend auth expectation: scram|md5|cleartext|trust (default scram)
+  --max-lag-records <n>      Exclude replicas lagging the leader by more records (default 1000)
+  --max-lag-ms <n>           Exclude replicas lagging by more ms (0 disables, default 0)
+  --poll-interval-ms <n>     Node status poll interval (default 250)
+  --wait-for-seq-timeout-ms <n>  read-your-writes verification budget (default 2000)
+  --max-connections <n>      Maximum concurrent client connections (default 100)
+  --idle-timeout-secs <n>    Close idle client connections after n seconds; 0 disables (default 0)
+  --max-frame-bytes <n>      Per-message size bound, frontend and backend (default 67108864)
+  --log-routing              Log every routing decision to stderr
+  -h, --help                 Show this help
+";
+
+struct Args {
+    listen: SocketAddr,
+    nodes: Vec<NodeSpec>,
+    user: String,
+    password_file: Option<String>,
+    auth: AuthMode,
+    cluster_secret_file: Option<String>,
+    backend_user: String,
+    backend_password_file: Option<String>,
+    backend_auth: AuthMode,
+    max_lag_records: u64,
+    max_lag_ms: u64,
+    poll_interval_ms: u64,
+    wait_for_seq_timeout_ms: u64,
+    max_connections: usize,
+    idle_timeout_secs: u64,
+    max_frame_bytes: usize,
+    log_routing: bool,
+    help: bool,
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    // Accept both `--flag value` and `--flag=value`.
+    let mut expanded: Vec<String> = Vec::with_capacity(argv.len());
+    for (i, a) in argv.iter().enumerate() {
+        if i > 0 && a.starts_with("--") {
+            if let Some((k, v)) = a.split_once('=') {
+                expanded.push(k.to_string());
+                expanded.push(v.to_string());
+                continue;
+            }
+        }
+        expanded.push(a.clone());
+    }
+    let argv = &expanded;
+
+    let mut args = Args {
+        listen: "127.0.0.1:5432"
+            .parse()
+            .map_err(|e| format!("bad default listen: {e}"))?,
+        nodes: Vec::new(),
+        user: "esuyo".to_string(),
+        password_file: None,
+        auth: AuthMode::Scram,
+        cluster_secret_file: None,
+        backend_user: "esuyo".to_string(),
+        backend_password_file: None,
+        backend_auth: AuthMode::Scram,
+        max_lag_records: 1000,
+        max_lag_ms: 0,
+        poll_interval_ms: 250,
+        wait_for_seq_timeout_ms: 2000,
+        max_connections: 100,
+        idle_timeout_secs: 0,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+        log_routing: false,
+        help: false,
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        let flag = argv[i].as_str();
+        let take_value = |i: &mut usize| -> Result<String, String> {
+            if *i + 1 >= argv.len() {
+                return Err(format!("missing value for {}", argv[*i]));
+            }
+            *i += 1;
+            Ok(argv[*i].clone())
+        };
+        let take_num = |i: &mut usize, name: &str| -> Result<String, String> {
+            let v = take_value(i)?;
+            if v.parse::<u64>().is_err() {
+                return Err(format!("{name} expects a number, got {v}"));
+            }
+            Ok(v)
+        };
+        match flag {
+            "-h" | "--help" => args.help = true,
+            "--log-routing" => args.log_routing = true,
+            "--listen" => {
+                let v = take_value(&mut i)?;
+                args.listen = v
+                    .parse()
+                    .map_err(|_| format!("--listen expects host:port, got {v}"))?;
+            }
+            "--node" => {
+                let v = take_value(&mut i)?;
+                args.nodes
+                    .push(NodeSpec::parse(&v).map_err(|e| format!("--node: {e}"))?);
+            }
+            "--user" => args.user = take_value(&mut i)?,
+            "--password-file" => args.password_file = Some(take_value(&mut i)?),
+            "--cluster-secret-file" => args.cluster_secret_file = Some(take_value(&mut i)?),
+            "--backend-user" => args.backend_user = take_value(&mut i)?,
+            "--backend-password-file" => args.backend_password_file = Some(take_value(&mut i)?),
+            "--auth" => {
+                let v = take_value(&mut i)?;
+                args.auth = AuthMode::parse(&v)
+                    .ok_or_else(|| format!("--auth expects scram|md5|cleartext|trust, got {v}"))?;
+            }
+            "--backend-auth" => {
+                let v = take_value(&mut i)?;
+                args.backend_auth = AuthMode::parse(&v).ok_or_else(|| {
+                    format!("--backend-auth expects scram|md5|cleartext|trust, got {v}")
+                })?;
+            }
+            "--max-lag-records" => {
+                args.max_lag_records = take_num(&mut i, "--max-lag-records")?
+                    .parse()
+                    .unwrap_or(1000)
+            }
+            "--max-lag-ms" => {
+                args.max_lag_ms = take_num(&mut i, "--max-lag-ms")?.parse().unwrap_or(0)
+            }
+            "--poll-interval-ms" => {
+                args.poll_interval_ms = take_num(&mut i, "--poll-interval-ms")?
+                    .parse()
+                    .unwrap_or(500)
+            }
+            "--wait-for-seq-timeout-ms" => {
+                args.wait_for_seq_timeout_ms = take_num(&mut i, "--wait-for-seq-timeout-ms")?
+                    .parse()
+                    .unwrap_or(2000)
+            }
+            "--max-connections" => {
+                args.max_connections = take_num(&mut i, "--max-connections")?
+                    .parse()
+                    .unwrap_or(100)
+            }
+            "--idle-timeout-secs" => {
+                args.idle_timeout_secs = take_num(&mut i, "--idle-timeout-secs")?
+                    .parse()
+                    .unwrap_or(0)
+            }
+            "--max-frame-bytes" => {
+                args.max_frame_bytes = take_num(&mut i, "--max-frame-bytes")?
+                    .parse()
+                    .unwrap_or(esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES)
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 1;
+    }
+    Ok(args)
+}
+
+fn read_password_file(path: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read password file {path:?}: {e}"))?;
+    // One trailing newline stripped (matches esuyo-server).
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    Ok(text.to_string())
+}
+
+fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, String> {
+    if let Some(p) = file {
+        return read_password_file(p).map(Some);
+    }
+    Ok(std::env::var(env).ok().filter(|s| !s.is_empty()))
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    let args = match parse_args(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("esuyo-gateway: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.help {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.nodes.is_empty() {
+        eprintln!("esuyo-gateway: at least one --node <pg@repl> is required\n{USAGE}");
+        return ExitCode::from(2);
+    }
+
+    let password = match resolve_password(&args.password_file, "ESUYO_PASSWORD") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("esuyo-gateway: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.auth != AuthMode::Trust && password.is_none() {
+        eprintln!(
+            "esuyo-gateway: a client password is required for --auth {} \
+             (use --password-file or $ESUYO_PASSWORD, or --auth trust on loopback)",
+            args.auth.as_str()
+        );
+        return ExitCode::from(2);
+    }
+    let backend_password =
+        match resolve_password(&args.backend_password_file, "ESUYO_BACKEND_PASSWORD") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("esuyo-gateway: {e}");
+                return ExitCode::from(2);
+            }
+        };
+    let cluster_secret = match &args.cluster_secret_file {
+        Some(path) => match read_secret_file(std::path::Path::new(path)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("esuyo-gateway: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let config = GatewayConfig {
+        listen: args.listen,
+        user: args.user,
+        password,
+        auth: args.auth,
+        nodes: args.nodes.clone(),
+        cluster_secret,
+        backend_user: args.backend_user,
+        backend_password,
+        backend_auth: args.backend_auth,
+        max_lag_records: args.max_lag_records,
+        max_lag_ms: args.max_lag_ms,
+        poll_interval_ms: args.poll_interval_ms,
+        wait_for_seq_timeout_ms: args.wait_for_seq_timeout_ms,
+        max_connections: args.max_connections,
+        idle_timeout_secs: args.idle_timeout_secs,
+        log_routing: args.log_routing,
+        max_frame_bytes: args.max_frame_bytes,
+    };
+
+    let handle = match start(config).await {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("esuyo-gateway: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!(
+        "[gateway] listening on {} with {} node(s): {}",
+        handle.local_addr(),
+        args.nodes.len(),
+        args.nodes
+            .iter()
+            .map(|n| n.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {
+            eprintln!("[gateway] shutting down");
+            handle.shutdown().await;
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("[gateway] signal handling failed: {e}");
+            handle.shutdown().await;
+            ExitCode::from(1)
+        }
+    }
+}

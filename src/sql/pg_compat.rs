@@ -1,0 +1,4757 @@
+//! PostgreSQL-compatibility layer for the SQL engine: parameter
+//! substitution (`$1..` / `?` placeholders as typed literal AST nodes),
+//! PG-ism rewrites (regex operators via planner handling, `COLLATE`
+//! unwrapping, `= ANY(array)` to `IN`, `::regclass` resolution,
+//! `current_user`-style keywords), plan-only `prepare`/describe, and
+//! live virtual `pg_catalog` / `information_schema` tables built from
+//! the engine catalog.
+//!
+//! Parameter values are substituted as typed AST literal nodes — never
+//! by SQL string concatenation — so client input cannot change the
+//! shape of the parsed statement.
+
+use std::collections::HashSet;
+
+use sqlparser::ast as sast;
+
+use crate::error::{Error, Result};
+use crate::types::{ColumnDef, ColumnType};
+
+use super::catalog::{Backend, TableHandle};
+use super::pg_catalog_schema::{CATALOG_COLUMNS, CATALOG_NAMES};
+use super::plan::LogicalPlan;
+use super::value::{format_float, format_timestamp_ns, QueryResult, SqlType, Value};
+
+/// One described result column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultColumnDesc {
+    /// Output column name.
+    pub name: String,
+    /// Output column type.
+    pub ty: SqlType,
+}
+
+/// Result of [`Engine::prepare`]: parameter count/types plus the
+/// planned output columns (empty for non-SELECT statements).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// Number of parameters (`max $n`, or the count of `?`).
+    pub param_count: usize,
+    /// Per-parameter client type OIDs (`None` = unknown/inferred),
+    /// padded to `param_count`.
+    pub param_types: Vec<Option<u32>>,
+    /// Output columns for `SELECT` (empty otherwise).
+    pub result_columns: Vec<ResultColumnDesc>,
+}
+
+// PostgreSQL type OIDs used as substitution hints.
+const OID_BOOL: u32 = 16;
+const OID_INT2: u32 = 21;
+const OID_INT4: u32 = 23;
+const OID_INT8: u32 = 20;
+#[allow(dead_code)]
+const OID_OID: u32 = 26;
+const OID_FLOAT4: u32 = 700;
+const OID_FLOAT8: u32 = 701;
+const OID_TEXT: u32 = 25;
+const OID_VARCHAR: u32 = 1043;
+const OID_BPCHAR: u32 = 1042;
+const OID_TIMESTAMP: u32 = 1114;
+const OID_TIMESTAMPTZ: u32 = 1184;
+const OID_DATE: u32 = 1082;
+
+fn is_int_oid(oid: Option<u32>) -> bool {
+    matches!(
+        oid,
+        Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID)
+    )
+}
+
+fn is_float_oid(oid: Option<u32>) -> bool {
+    matches!(oid, Some(OID_FLOAT4) | Some(OID_FLOAT8))
+}
+
+fn is_text_oid(oid: Option<u32>) -> bool {
+    matches!(
+        oid,
+        Some(OID_TEXT) | Some(OID_VARCHAR) | Some(OID_BPCHAR) | Some(19)
+    )
+}
+
+fn is_ts_oid(oid: Option<u32>) -> bool {
+    matches!(
+        oid,
+        Some(OID_TIMESTAMP) | Some(OID_TIMESTAMPTZ) | Some(OID_DATE)
+    )
+}
+
+/// Namespace OIDs for the virtual catalogs.
+pub(crate) const NS_PG_CATALOG: i64 = 11;
+pub(crate) const NS_PUBLIC: i64 = 2200;
+pub(crate) const NS_INFO_SCHEMA: i64 = 16385;
+
+/// User-table OIDs are derived from a stable FNV-1a hash of the table
+/// name into `[USER_OID_BASE, USER_OID_BASE + USER_OID_RANGE)`, with
+/// linear probing (in sorted-name order) to resolve collisions within
+/// the current table set. A table's oid therefore stays the same while
+/// it exists, regardless of other tables being created/dropped, and
+/// always fits in an unsigned 32-bit PostgreSQL oid. The range avoids
+/// built-in type oids (< 16384), namespace oids (11 / 2200 / 16385),
+/// the `pg_database` oid (16384) and the virtual-catalog range
+/// (100000+). `0` denotes an unknown table.
+pub(crate) const USER_OID_BASE: i64 = 20_000;
+const USER_OID_RANGE: i64 = 80_000;
+
+fn fnv1a_oid(name: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    USER_OID_BASE + (h % USER_OID_RANGE as u64) as i64
+}
+
+/// Assign collision-free user-table oids for `names` (any order; the
+/// assignment is deterministic in sorted-name order).
+fn assign_user_oids(names: &[String]) -> std::collections::HashMap<String, i64> {
+    let mut sorted: Vec<String> = names.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut used: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut out = std::collections::HashMap::new();
+    for name in sorted {
+        let mut cand = fnv1a_oid(&name);
+        while used.contains(&cand) {
+            cand += 1;
+            if cand >= USER_OID_BASE + USER_OID_RANGE {
+                cand = USER_OID_BASE;
+            }
+        }
+        used.insert(cand);
+        out.insert(name, cand);
+    }
+    out
+}
+
+/// Stable OID for a user table (see [`assign_user_oids`]). `0` when the
+/// table is unknown.
+pub fn table_oid(engine: &crate::Engine, name: &str) -> i64 {
+    let key = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    let names = user_table_names(engine);
+    if let Some(oid) = assign_user_oids(&names).get(&key) {
+        return *oid;
+    }
+    virtual_oid(&key)
+}
+
+/// Lowercased user-table names in catalog (sorted) order.
+pub(crate) fn user_table_names(engine: &crate::Engine) -> Vec<String> {
+    let catalog = match engine.catalog().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    catalog
+        .keys()
+        .filter(|k| !is_virtual_name(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+impl crate::Engine {
+    /// Plan-only preparation: counts parameters and resolves output
+    /// columns without executing. `SELECT` against catalog tables
+    /// works because virtual catalogs are refreshed first when the
+    /// SQL mentions them.
+    pub fn prepare(&self, sql: &str) -> Result<Prepared> {
+        self.prepare_typed(sql, &[])
+    }
+
+    /// Like [`Engine::prepare`], with client-supplied parameter type
+    /// OID hints (`None` per slot = unknown).
+    pub fn prepare_typed(&self, sql: &str, param_oids: &[Option<u32>]) -> Result<Prepared> {
+        let (stmt, extras) = self.parse_one(sql)?;
+        maybe_refresh(self, sql)?;
+        let param_count = placeholder_count(&stmt);
+        let hints: Vec<Option<u32>> = (0..param_count)
+            .map(|i| param_oids.get(i).copied().flatten())
+            .collect();
+        // Plan with dummy literals; unknown-typed slots are tried as
+        // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
+        // and `LIMIT $1` plan successfully.
+        let mut first_err: Option<Error> = None;
+        let mut plan: Option<LogicalPlan> = None;
+        for mode in 0..4u8 {
+            let dummies: Vec<Value> = (0..param_count)
+                .map(|i| {
+                    let hint = hints.get(i).copied().flatten();
+                    match dummy_value(hint) {
+                        Value::Null => match mode {
+                            1 => Value::Long(0),
+                            2 => Value::Text(String::new()),
+                            3 => Value::Timestamp(0),
+                            _ => Value::Null,
+                        },
+                        other => other,
+                    }
+                })
+                .collect();
+            let mut attempt = stmt.clone();
+            if substitute_params(&mut attempt, &dummies, &hints).is_err() {
+                continue;
+            }
+            rewrite_statement(self, &mut attempt)?;
+            match self.plan_parsed(&attempt, extras.clone()) {
+                Ok(p) => {
+                    plan = Some(p);
+                    break;
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        let plan = match plan {
+            Some(p) => p,
+            None => {
+                return Err(first_err
+                    .unwrap_or_else(|| Error::TypeError("could not plan statement".to_string())));
+            }
+        };
+        let result_columns = match &plan {
+            LogicalPlan::Select(qp) => qp
+                .output_names()
+                .into_iter()
+                .zip(qp.output_types())
+                .map(|(name, ty)| ResultColumnDesc { name, ty })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(Prepared {
+            param_count,
+            param_types: hints,
+            result_columns,
+        })
+    }
+
+    /// Execute `sql` with `$1..` (or `?`) parameters substituted as
+    /// typed AST literals.
+    pub fn execute_params(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        self.execute_params_typed(sql, params, &[])
+    }
+
+    /// Like [`Engine::execute_params`], with per-parameter client type
+    /// OID hints.
+    pub fn execute_params_typed(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+    ) -> Result<QueryResult> {
+        // Phase 7b fast INSERT for prepared/extended executes:
+        // literal+placeholder templates append directly. Parameter
+        // count mismatches and other shapes fall back to the AST
+        // substitution path below (which produces the proper error).
+        if let Some(res) = super::exec::try_fast_insert(self, sql, params, param_oids) {
+            let rows = res?;
+            return Ok(QueryResult::Command {
+                tag: "INSERT".to_string(),
+                rows_affected: rows,
+            });
+        }
+        let (mut stmt, extras) = self.parse_one(sql)?;
+        maybe_refresh(self, sql)?;
+        let param_count = placeholder_count(&stmt);
+        if params.len() != param_count {
+            return Err(Error::TypeError(format!(
+                "bind supplies {} parameters, but prepared statement requires {param_count}",
+                params.len()
+            )));
+        }
+        let hints: Vec<Option<u32>> = (0..param_count)
+            .map(|i| param_oids.get(i).copied().flatten())
+            .collect();
+        substitute_params(&mut stmt, params, &hints)?;
+        rewrite_statement(self, &mut stmt)?;
+        Ok(self.execute_parsed(&stmt, extras)?.0)
+    }
+}
+
+fn dummy_value(oid: Option<u32>) -> Value {
+    match oid {
+        Some(OID_BOOL) => Value::Bool(false),
+        Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
+        Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
+        Some(OID_TIMESTAMP) | Some(OID_TIMESTAMPTZ) | Some(OID_DATE) => Value::Timestamp(0),
+        Some(OID_TEXT) | Some(OID_VARCHAR) | Some(OID_BPCHAR) | Some(19) => {
+            Value::Text(String::new())
+        }
+        _ => Value::Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Placeholder substitution / PG rewrites (hand walkers over the AST that
+// the planner supports; exotic nodes are left for the planner to reject).
+// ---------------------------------------------------------------------------
+
+fn placeholder_index(text: &str) -> Option<usize> {
+    let t = text.trim();
+    if t == "?" {
+        return None; // sequential, handled by caller state
+    }
+    t.strip_prefix('$').and_then(|n| n.parse::<usize>().ok())
+}
+
+fn is_placeholder(text: &str) -> bool {
+    let t = text.trim();
+    t == "?" || (t.starts_with('$') && t[1..].chars().all(|c| c.is_ascii_digit()) && t.len() > 1)
+}
+
+/// Maximum `$n` (or count of `?`) in the statement.
+pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
+    let mut max_n = 0usize;
+    let mut q_count = 0usize;
+    let _ = walk_statement(stmt, &mut |expr: &sast::Expr| {
+        if let sast::Expr::Value(v) = expr {
+            if let sast::Value::Placeholder(p) = &v.value {
+                if p.trim() == "?" {
+                    q_count += 1;
+                } else if let Some(n) = placeholder_index(p) {
+                    max_n = max_n.max(n);
+                }
+            }
+        }
+        Ok(())
+    });
+    if q_count > 0 {
+        q_count
+    } else {
+        max_n
+    }
+}
+
+fn substitute_params(
+    stmt: &mut sast::Statement,
+    params: &[Value],
+    hints: &[Option<u32>],
+) -> Result<()> {
+    let mut seq = 0usize; // next index for `?` placeholders
+    walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
+        let placeholder: Option<String> = match expr {
+            sast::Expr::Value(v) => match &v.value {
+                sast::Value::Placeholder(p) if is_placeholder(p) => Some(p.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(p) = placeholder {
+            let idx = if p.trim() == "?" {
+                let i = seq;
+                seq += 1;
+                i + 1 // 1-based
+            } else {
+                placeholder_index(&p).unwrap_or(0)
+            };
+            if idx == 0 {
+                return Err(Error::Parse(format!("invalid parameter placeholder {p:?}")));
+            }
+            let slot = idx - 1;
+            let value = params.get(slot).cloned().ok_or_else(|| {
+                Error::TypeError(format!(
+                    "bind supplies {} parameters, but prepared statement requires a value for ${idx}",
+                    params.len()
+                ))
+            })?;
+            let hint = hints.get(slot).copied().flatten();
+            *expr = value_to_ast_expr(&value, hint);
+        }
+        Ok(())
+    })
+}
+
+fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
+    fn string_value(text: &str) -> sast::Expr {
+        sast::Expr::Value(sast::Value::SingleQuotedString(text.to_string()).into())
+    }
+    fn number_value(text: &str) -> sast::Expr {
+        sast::Expr::Value(sast::Value::Number(text.to_string(), false).into())
+    }
+    fn cast_expr(inner: sast::Expr, data_type: sast::DataType) -> sast::Expr {
+        sast::Expr::Cast {
+            kind: sast::CastKind::DoubleColon,
+            expr: Box::new(inner),
+            data_type,
+            format: None,
+        }
+    }
+    match value {
+        Value::Null => sast::Expr::Value(sast::Value::Null.into()),
+        Value::Bool(b) => sast::Expr::Value(sast::Value::Boolean(*b).into()),
+        Value::Long(v) => {
+            if is_text_oid(hint) {
+                string_value(&v.to_string())
+            } else {
+                number_value(&v.to_string())
+            }
+        }
+        Value::Float(f) => {
+            if is_text_oid(hint) {
+                string_value(&format_float(*f))
+            } else {
+                number_value(&format_float(*f))
+            }
+        }
+        Value::Text(s) => {
+            if is_ts_oid(hint) {
+                sast::Expr::TypedString(sast::TypedString {
+                    data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
+                    value: sast::Value::SingleQuotedString(s.clone()).into(),
+                    uses_odbc_syntax: false,
+                })
+            } else if is_int_oid(hint) {
+                cast_expr(string_value(s), sast::DataType::BigInt(None))
+            } else if is_float_oid(hint) {
+                cast_expr(
+                    string_value(s),
+                    sast::DataType::Double(sast::ExactNumberInfo::None),
+                )
+            } else if hint == Some(OID_BOOL) {
+                cast_expr(string_value(s), sast::DataType::Boolean)
+            } else {
+                string_value(s)
+            }
+        }
+        Value::Timestamp(ns) => {
+            let text = format_ts_full(*ns);
+            sast::Expr::TypedString(sast::TypedString {
+                data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
+                value: sast::Value::SingleQuotedString(text).into(),
+                uses_odbc_syntax: false,
+            })
+        }
+    }
+}
+
+/// Format `ns` with up to nanosecond precision (µs base + extra digits).
+fn format_ts_full(ns: i64) -> String {
+    let base = format_timestamp_ns(ns);
+    let extra = ns.rem_euclid(1_000);
+    if extra == 0 {
+        base
+    } else {
+        format!("{base}{extra:03}")
+    }
+}
+
+/// Apply PG-ism rewrites in place. Idempotent; safe on plain engine SQL.
+pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Statement) -> Result<()> {
+    let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    collect_table_aliases_stmt(stmt, &mut alias_map);
+    walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
+        rewrite_expr(engine, expr, &alias_map);
+        Ok(())
+    })?;
+    rewrite_generate_series(stmt);
+    rewrite_correlated(stmt);
+    Ok(())
+}
+
+/// Collect `alias -> base table name` (lowercased) for base-table
+/// FROM factors anywhere in the statement (used to resolve the PG
+/// system column `tableoid`). Derived/CTE aliases are not recorded --
+/// their `tableoid` is a real output column. First mapping wins.
+fn collect_table_aliases_stmt(
+    stmt: &sast::Statement,
+    map: &mut std::collections::HashMap<String, String>,
+) {
+    match stmt {
+        sast::Statement::Query(q) => collect_aliases_query(q, map),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &ins.source {
+                collect_aliases_query(src, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_aliases_query(q: &sast::Query, map: &mut std::collections::HashMap<String, String>) {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            collect_aliases_query(&cte.query, map);
+        }
+    }
+    collect_aliases_set_expr(&q.body, map);
+}
+
+fn collect_aliases_set_expr(
+    body: &sast::SetExpr,
+    map: &mut std::collections::HashMap<String, String>,
+) {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            for tfj in &sel.from {
+                collect_aliases_twj(tfj, map);
+            }
+            for item in &sel.projection {
+                match item {
+                    sast::SelectItem::UnnamedExpr(e)
+                    | sast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                        collect_aliases_expr(e, map);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(e) = &sel.selection {
+                collect_aliases_expr(e, map);
+            }
+            if let Some(e) = &sel.having {
+                collect_aliases_expr(e, map);
+            }
+        }
+        sast::SetExpr::Query(q) => collect_aliases_query(q, map),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            collect_aliases_set_expr(left, map);
+            collect_aliases_set_expr(right, map);
+        }
+        _ => {}
+    }
+}
+
+fn collect_aliases_twj(
+    tfj: &sast::TableWithJoins,
+    map: &mut std::collections::HashMap<String, String>,
+) {
+    collect_aliases_tf(&tfj.relation, map);
+    for j in &tfj.joins {
+        collect_aliases_tf(&j.relation, map);
+        if let sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+        | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+        | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+        | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) = &j.join_operator
+        {
+            collect_aliases_expr(e, map);
+        }
+    }
+}
+
+fn collect_aliases_tf(tf: &sast::TableFactor, map: &mut std::collections::HashMap<String, String>) {
+    match tf {
+        sast::TableFactor::Table { name, alias, .. } => {
+            if let Some(sast::ObjectNamePart::Identifier(id)) = name.0.last() {
+                let base = id.value.to_ascii_lowercase();
+                let key = alias
+                    .as_ref()
+                    .map_or_else(|| base.clone(), |a| a.name.value.to_ascii_lowercase());
+                map.entry(key).or_insert(base);
+            }
+        }
+        sast::TableFactor::Derived { subquery, .. } => {
+            collect_aliases_query(subquery, map);
+        }
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_aliases_twj(table_with_joins, map),
+        sast::TableFactor::TableFunction { expr, .. } => collect_aliases_expr(expr, map),
+        _ => {}
+    }
+}
+
+fn collect_aliases_expr(expr: &sast::Expr, map: &mut std::collections::HashMap<String, String>) {
+    let mut clone = expr.clone();
+    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+        match e {
+            sast::Expr::Subquery(q) => collect_aliases_query(q, map),
+            sast::Expr::Exists { subquery, .. } => collect_aliases_query(subquery, map),
+            _ => {}
+        }
+        Ok(())
+    });
+}
+
+fn literal_int(expr: &sast::Expr) -> Option<i64> {
+    match expr {
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::Number(s, _) => s.parse::<i64>().ok(),
+            _ => None,
+        },
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            expr: inner,
+        } => literal_int(inner).map(|n| -n),
+        sast::Expr::Nested(inner) => literal_int(inner),
+        _ => None,
+    }
+}
+
+/// `generate_series(lo, hi[, step])` with literal integer bounds becomes
+/// a derived `VALUES` table. Table-valued functions in FROM are otherwise
+/// unsupported by the planner; pgjdbc's type-cache query
+/// (`FROM generate_series(1, array_upper(current_schemas(false), 1))`)
+/// needs exactly this. Bounds are capped so adversarial SQL cannot force
+/// a huge expansion (non-literal or oversized calls are left to fail in
+/// the planner with the usual unsupported error).
+fn fn_arg_ints(args: &sast::FunctionArguments) -> Option<Vec<i64>> {
+    let sast::FunctionArguments::List(list) = args else {
+        return None;
+    };
+    fn_arg_slice_ints(&list.args)
+}
+
+fn fn_arg_slice_ints(args: &[sast::FunctionArg]) -> Option<Vec<i64>> {
+    let mut nums: Vec<i64> = Vec::new();
+    for a in args {
+        match a {
+            sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                nums.push(literal_int(e)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(nums)
+}
+
+fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
+    if nums.len() != 2 && nums.len() != 3 {
+        return None;
+    }
+    let (lo, hi) = (nums[0], nums[1]);
+    let step: i64 = if nums.len() == 3 { nums[2] } else { 1 };
+    if step == 0 || (hi - lo).abs() / step.abs() > 10_000 {
+        return None;
+    }
+    let mut rows: Vec<String> = Vec::new();
+    let mut v = lo;
+    loop {
+        rows.push(format!("SELECT {v}"));
+        if step > 0 && v >= hi {
+            break;
+        }
+        if step < 0 && v <= hi {
+            break;
+        }
+        v += step;
+        if rows.len() > 10_000 {
+            return None;
+        }
+    }
+    // UNION ALL of SELECTs (bare VALUES bodies are not plannable).
+    let sql = rows.join(" UNION ALL ");
+    let dialect = sqlparser::dialect::GenericDialect {};
+    let parsed = sqlparser::parser::Parser::parse_sql(&dialect, &sql).ok()?;
+    match parsed.into_iter().next()? {
+        sast::Statement::Query(q) => Some(*q),
+        _ => None,
+    }
+}
+
+fn generate_series_values(expr: &sast::Expr) -> Option<sast::Query> {
+    let sast::Expr::Function(f) = expr else {
+        return None;
+    };
+    if func_last_name(f) != "generate_series" {
+        return None;
+    }
+    let nums = fn_arg_ints(&f.args)?;
+    generate_series_values_from_nums(&nums)
+}
+
+fn rewrite_generate_series(stmt: &mut sast::Statement) {
+    match stmt {
+        sast::Statement::Query(q) => tf_walk_query(q),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &mut ins.source {
+                tf_walk_query(src);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tf_walk_query(q: &mut sast::Query) {
+    if let Some(with) = &mut q.with {
+        for cte in with.cte_tables.iter_mut() {
+            tf_walk_query(&mut cte.query);
+        }
+    }
+    tf_walk_set_expr(&mut q.body);
+}
+
+fn tf_walk_set_expr(body: &mut sast::SetExpr) {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            for tfj in sel.from.iter_mut() {
+                tf_walk_twj(tfj);
+            }
+        }
+        sast::SetExpr::Query(q) => tf_walk_query(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            tf_walk_set_expr(left);
+            tf_walk_set_expr(right);
+        }
+        _ => {}
+    }
+}
+
+fn tf_walk_twj(tfj: &mut sast::TableWithJoins) {
+    tf_walk_tf(&mut tfj.relation);
+    for j in tfj.joins.iter_mut() {
+        tf_walk_tf(&mut j.relation);
+    }
+}
+
+fn tf_walk_tf(tf: &mut sast::TableFactor) {
+    match tf {
+        sast::TableFactor::TableFunction { expr, alias } => {
+            if let Some(values_q) = generate_series_values(expr) {
+                let taken_alias = alias.take();
+                *tf = sast::TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(values_q),
+                    alias: taken_alias,
+                    sample: None,
+                };
+            }
+        }
+        // sqlparser 0.64 parses `FROM generate_series(1, 3) AS s(r)` as a
+        // Table factor with `args` (a table-valued function call), not
+        // TableFunction.
+        sast::TableFactor::Table {
+            name, alias, args, ..
+        } => {
+            let is_gs = matches!(name.0.last(), Some(sast::ObjectNamePart::Identifier(id)) if id.value.eq_ignore_ascii_case("generate_series"));
+            if is_gs {
+                if let Some(targs) = args.as_ref() {
+                    if let Some(nums) = fn_arg_slice_ints(&targs.args) {
+                        if let Some(values_q) = generate_series_values_from_nums(&nums) {
+                            let taken_alias = alias.take();
+                            *tf = sast::TableFactor::Derived {
+                                lateral: false,
+                                subquery: Box::new(values_q),
+                                alias: taken_alias,
+                                sample: None,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        sast::TableFactor::Derived { subquery, .. } => tf_walk_query(subquery),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => tf_walk_twj(table_with_joins),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Correlated scalar / EXISTS subqueries -> LEFT JOIN derived tables
+//
+// The planner rejects correlated subqueries, but psql's describe queries
+// use narrow, predictable shapes, e.g.
+//   (SELECT pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+//      FROM pg_catalog.pg_attrdef ad
+//     WHERE ad.adrelid = a.attrelid AND ad.adnum = a.attnum)
+//   NOT EXISTS (SELECT 1 FROM pg_type el
+//                WHERE el.oid = t.typelem AND el.typarray = t.oid)
+// (SELECT c.relkind = 'c' FROM pg_class c WHERE c.oid = t.typrelid)
+//
+// For a SELECT, each such subquery whose WHERE is a conjunction of
+// inner-only conjuncts and `inner = outer` equalities is rewritten to a
+// LEFT JOIN against a derived table built from the subquery with the
+// correlated conjuncts removed; equality columns are projected from the
+// derived table and matched in the JOIN ... ON. The subquery expression
+// becomes a qualified derived column (scalar) or
+// `__pg_exists IS [NOT] NULL` (EXISTS). Uncorrelated subqueries are left
+// alone (the
+// planner handles those). Shapes outside this pattern are left to fail
+// with the usual unsupported error. Derived-row multiplication can only
+// occur when several inner rows match the same outer row; for the
+// catalog lookups psql performs the correlated columns are unique keys
+// (oids / (relid, attnum)), so this does not arise in practice.
+// ---------------------------------------------------------------------------
+
+struct CorrPlan {
+    derived: sast::Query,
+    on: sast::Expr,
+    alias: String,
+    replacement: sast::Expr,
+}
+
+fn corr_aliases_of_tf(tf: &sast::TableFactor, out: &mut HashSet<String>) {
+    match tf {
+        sast::TableFactor::Table { name, alias, .. } => {
+            if let Some(a) = alias {
+                out.insert(a.name.value.to_ascii_lowercase());
+            } else if let Some(sast::ObjectNamePart::Identifier(id)) = name.0.last() {
+                out.insert(id.value.to_ascii_lowercase());
+            }
+        }
+        sast::TableFactor::Derived { alias: Some(a), .. } => {
+            out.insert(a.name.value.to_ascii_lowercase());
+        }
+        sast::TableFactor::TableFunction { alias: Some(a), .. } => {
+            out.insert(a.name.value.to_ascii_lowercase());
+        }
+        sast::TableFactor::Function { name, alias, .. } => {
+            if let Some(a) = alias {
+                out.insert(a.name.value.to_ascii_lowercase());
+            } else if let Some(sast::ObjectNamePart::Identifier(id)) = name.0.last() {
+                out.insert(id.value.to_ascii_lowercase());
+            }
+        }
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => corr_aliases_of_twj(table_with_joins, out),
+        _ => {}
+    }
+}
+
+fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
+    corr_aliases_of_tf(&tfj.relation, out);
+    for j in &tfj.joins {
+        corr_aliases_of_tf(&j.relation, out);
+    }
+}
+
+fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
+    match expr {
+        sast::Expr::BinaryOp {
+            left,
+            op: sast::BinaryOperator::And,
+            right,
+        } => {
+            corr_split_and(left, out);
+            corr_split_and(right, out);
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
+    let mut iter = exprs.into_iter();
+    let first = iter.next()?;
+    Some(iter.fold(first, |acc, e| sast::Expr::BinaryOp {
+        left: Box::new(acc),
+        op: sast::BinaryOperator::And,
+        right: Box::new(e),
+    }))
+}
+
+/// (qualified first-components, unqualified identifiers) referenced.
+fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
+    let mut qualified: HashSet<String> = HashSet::new();
+    let mut unqualified: Vec<String> = Vec::new();
+    let mut clone = expr.clone();
+    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+        match e {
+            sast::Expr::CompoundIdentifier(parts) => {
+                if let Some(first) = parts.first() {
+                    // Only the qualifier counts when the identifier is
+                    // actually qualified (2+ parts).
+                    if parts.len() > 1 {
+                        qualified.insert(first.value.to_ascii_lowercase());
+                    } else {
+                        unqualified.push(first.value.to_ascii_lowercase());
+                    }
+                }
+            }
+            sast::Expr::Identifier(id) => {
+                unqualified.push(id.value.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    (qualified, unqualified)
+}
+
+fn corr_qualified_ref(
+    expr: &sast::Expr,
+    inner: &HashSet<String>,
+    outer: &HashSet<String>,
+) -> (bool, bool, bool) {
+    // (has_inner, has_outer, unqualified_only)
+    let (qualified, unqualified) = corr_refs(expr);
+    let has_inner = qualified.iter().any(|q| inner.contains(q));
+    let has_outer = qualified.iter().any(|q| outer.contains(q));
+    let unqualified_only = qualified.is_empty() && !unqualified.is_empty();
+    (has_inner, has_outer, unqualified_only)
+}
+
+#[allow(clippy::too_many_lines)]
+fn corr_analyze(
+    q: &sast::Query,
+    outer: &HashSet<String>,
+    alias: &str,
+    exists_negated: Option<bool>,
+) -> Option<CorrPlan> {
+    if q.with.is_some() {
+        return None;
+    }
+    let sast::SetExpr::Select(inner_sel0) = q.body.as_ref() else {
+        return None;
+    };
+    let mut inner_aliases: HashSet<String> = HashSet::new();
+    for tfj in &inner_sel0.from {
+        corr_aliases_of_twj(tfj, &mut inner_aliases);
+    }
+    if inner_aliases.is_empty() || inner_aliases.iter().any(|a| outer.contains(a)) {
+        return None;
+    }
+    // Unrewritten table-valued functions in the subquery FROM (e.g.
+    // `generate_series(0, array_upper(pr.prattrs, 1))` in psql's
+    // publications query — non-literal bounds survive
+    // `rewrite_generate_series`) cannot survive the JOIN rewrite:
+    // the derived table would still carry the SRF factor and fail
+    // planning. Bail so the caller degrades the whole correlated
+    // catalog subquery to NULL instead.
+    fn tf_is_srf(tf: &sast::TableFactor) -> bool {
+        match tf {
+            sast::TableFactor::TableFunction { .. } => true,
+            sast::TableFactor::Table { args, .. } => {
+                matches!(args, Some(a) if !a.args.is_empty())
+            }
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                tf_is_srf(&table_with_joins.relation)
+                    || table_with_joins
+                        .joins
+                        .iter()
+                        .any(|j| tf_is_srf(&j.relation))
+            }
+            _ => false,
+        }
+    }
+    if inner_sel0
+        .from
+        .iter()
+        .any(|tfj| tf_is_srf(&tfj.relation) || tfj.joins.iter().any(|j| tf_is_srf(&j.relation)))
+    {
+        return None;
+    }
+    let mut conjuncts: Vec<sast::Expr> = Vec::new();
+    if let Some(sel) = &inner_sel0.selection {
+        corr_split_and(sel, &mut conjuncts);
+    }
+    let mut inner_only: Vec<sast::Expr> = Vec::new();
+    let mut corr_pairs: Vec<(sast::Expr, sast::Expr)> = Vec::new();
+    for c in &conjuncts {
+        let sast::Expr::BinaryOp {
+            left,
+            op: sast::BinaryOperator::Eq,
+            right,
+        } = c
+        else {
+            // Non-equality conjunct referencing the outer query: bail.
+            let (_, has_outer, _) = corr_qualified_ref(c, &inner_aliases, outer);
+            if has_outer {
+                return None;
+            }
+            inner_only.push(c.clone());
+            continue;
+        };
+        let (li, lo, lu) = corr_qualified_ref(left, &inner_aliases, outer);
+        let (ri, ro, ru) = corr_qualified_ref(right, &inner_aliases, outer);
+        if (li && lo) || (ri && ro) {
+            return None; // side mixes inner and outer refs
+        }
+        let left_inner = li && !lo;
+        let right_inner = ri && !ro;
+        let left_outer_qualified = lo && !li;
+        let right_outer_qualified = ro && !ri;
+        if left_inner && right_outer_qualified {
+            corr_pairs.push(((**left).clone(), (**right).clone()));
+        } else if right_inner && left_outer_qualified {
+            corr_pairs.push(((**right).clone(), (**left).clone()));
+        } else if lu && right_outer_qualified && !ri {
+            // Unqualified (inner) column = outer column.
+            corr_pairs.push(((**left).clone(), (**right).clone()));
+        } else if ru && left_outer_qualified && !li {
+            corr_pairs.push(((**right).clone(), (**left).clone()));
+        } else if li || ri || lo || ro {
+            // References one side only (or unqualified): inner-only.
+            if lo || ro {
+                return None;
+            }
+            inner_only.push(c.clone());
+        } else {
+            inner_only.push(c.clone());
+        }
+    }
+    if corr_pairs.is_empty() {
+        return None;
+    }
+    // Build the derived query from a clone of the subquery.
+    let mut derived_sel = inner_sel0.clone();
+    let mut proj: Vec<sast::SelectItem> = Vec::new();
+    let out_name = match exists_negated {
+        None => {
+            let only = match derived_sel.projection.as_slice() {
+                [sast::SelectItem::UnnamedExpr(e)] => e.clone(),
+                _ => return None,
+            };
+            proj.push(sast::SelectItem::ExprWithAlias {
+                expr: only,
+                alias: sast::Ident::new("__pg_subq_out"),
+            });
+            "__pg_subq_out"
+        }
+        Some(_) => {
+            proj.push(sast::SelectItem::ExprWithAlias {
+                expr: sast::Expr::Value(sast::Value::Number("1".to_string(), false).into()),
+                alias: sast::Ident::new("__pg_exists"),
+            });
+            "__pg_exists"
+        }
+    };
+    let mut on_parts: Vec<sast::Expr> = Vec::new();
+    for (k, (inner_e, outer_e)) in corr_pairs.iter().enumerate() {
+        let corr_name = format!("__pg_corr_{k}");
+        proj.push(sast::SelectItem::ExprWithAlias {
+            expr: inner_e.clone(),
+            alias: sast::Ident::new(corr_name.clone()),
+        });
+        on_parts.push(sast::Expr::BinaryOp {
+            left: Box::new(sast::Expr::CompoundIdentifier(vec![
+                sast::Ident::new(alias.to_string()),
+                sast::Ident::new(corr_name),
+            ])),
+            op: sast::BinaryOperator::Eq,
+            right: Box::new(outer_e.clone()),
+        });
+    }
+    derived_sel.projection = proj;
+    derived_sel.selection = corr_and_of(inner_only);
+    let mut derived = q.clone();
+    derived.body = Box::new(sast::SetExpr::Select(derived_sel));
+    let qualified_out = sast::Expr::CompoundIdentifier(vec![
+        sast::Ident::new(alias.to_string()),
+        sast::Ident::new(out_name),
+    ]);
+    let replacement = match exists_negated {
+        None => qualified_out,
+        Some(false) => sast::Expr::IsNotNull(Box::new(qualified_out)),
+        Some(true) => sast::Expr::IsNull(Box::new(qualified_out)),
+    };
+    Some(CorrPlan {
+        derived,
+        on: corr_and_of(on_parts)?,
+        alias: alias.to_string(),
+        replacement,
+    })
+}
+
+fn corr_find(
+    expr: &sast::Expr,
+    outer: &HashSet<String>,
+    alias: &str,
+) -> Option<(String, CorrPlan)> {
+    let mut found: Option<(String, CorrPlan)> = None;
+    let mut clone = expr.clone();
+    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+        if found.is_some() {
+            return Ok(());
+        }
+        match e {
+            sast::Expr::Subquery(q) => {
+                if let Some(plan) = corr_analyze(q, outer, alias, None) {
+                    found = Some((e.to_string(), plan));
+                }
+            }
+            sast::Expr::Exists { subquery, negated } => {
+                if let Some(plan) = corr_analyze(subquery, outer, alias, Some(*negated)) {
+                    found = Some((e.to_string(), plan));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    found
+}
+
+fn corr_replace_once(expr: &mut sast::Expr, text: &str, replacement: &sast::Expr) {
+    let mut done = false;
+    let _ = walk_expr_mut(expr, &mut |e: &mut sast::Expr| {
+        if !done && e.to_string() == text {
+            *e = replacement.clone();
+            done = true;
+        }
+        Ok(())
+    });
+}
+
+fn corr_push_join(sel: &mut sast::Select, plan: CorrPlan) {
+    if let Some(first) = sel.from.first_mut() {
+        first.joins.push(sast::Join {
+            relation: sast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(plan.derived),
+                alias: Some(sast::TableAlias {
+                    explicit: false,
+                    name: sast::Ident::new(plan.alias),
+                    columns: Vec::new(),
+                    at: None,
+                }),
+                sample: None,
+            },
+            global: false,
+            join_operator: sast::JoinOperator::Left(sast::JoinConstraint::On(plan.on)),
+        });
+    }
+}
+
+fn text_refs_alias(text: &str, alias: &str) -> bool {
+    let needle = format!("{alias}.");
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = text[start..].find(&needle) {
+        let at = start + pos;
+        let prev_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        if prev_ok {
+            return true;
+        }
+        start = at + needle.len();
+    }
+    false
+}
+
+/// Fallback for correlated catalog subqueries whose shape the JOIN
+/// rewrite cannot handle (e.g. psql's `\dD` collation lookup with a
+/// `<>` conjunct mixing outer and inner columns): degrade to NULL
+/// (scalar) / the empty-table EXISTS outcome. Scoped to subqueries
+/// whose FROM tables are all virtual catalogs and which reference an
+/// outer alias -- user-table correlated subqueries stay Unsupported.
+fn corr_find_catalog_correlated(
+    expr: &sast::Expr,
+    outer: &HashSet<String>,
+) -> Option<(String, sast::Expr)> {
+    let mut found: Option<(String, sast::Expr)> = None;
+    let mut clone = expr.clone();
+    let _ = walk_expr_mut(&mut clone, &mut |e: &mut sast::Expr| {
+        if found.is_some() {
+            return Ok(());
+        }
+        let (q_owned, replacement) = match e {
+            sast::Expr::Subquery(q) => ((**q).clone(), sast::Expr::Value(sast::Value::Null.into())),
+            sast::Expr::Exists { subquery, negated } => (
+                (**subquery).clone(),
+                sast::Expr::Value(sast::Value::Boolean(*negated).into()),
+            ),
+            _ => return Ok(()),
+        };
+        let q = &q_owned;
+        let mut bases: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        collect_aliases_query(q, &mut bases);
+        let all_catalog = !bases.is_empty()
+            && bases.values().all(|b| {
+                is_virtual_name(b.as_str())
+                    || b.starts_with("pg_")
+                    // Table-valued functions (e.g. the publications
+                    // query's `generate_series(0, array_upper(...)) s`)
+                    // are not relations; their alias mapping must not
+                    // defeat the all-catalog check.
+                    || matches!(
+                        b.as_str(),
+                        "generate_series"
+                            | "unnest"
+                            | "pg_partition_ancestors"
+                            | "pg_partition_tree"
+                            | "pg_options_to_table"
+                            | "ts_token_type"
+                    )
+            });
+        if !all_catalog {
+            return Ok(());
+        }
+        let text_all = q.to_string().to_ascii_lowercase();
+        if outer.iter().any(|a| text_refs_alias(&text_all, a)) {
+            found = Some((e.to_string(), replacement));
+        }
+        Ok(())
+    });
+    found
+}
+
+fn corr_degrade_expr(expr: &mut sast::Expr, outer: &HashSet<String>) -> bool {
+    let Some((text, replacement)) = corr_find_catalog_correlated(expr, outer) else {
+        return false;
+    };
+    corr_replace_once(expr, &text, &replacement);
+    true
+}
+
+fn corr_apply_to_expr(
+    expr: &mut sast::Expr,
+    outer: &HashSet<String>,
+    alias: &str,
+) -> Option<CorrPlan> {
+    let (text, plan) = corr_find(expr, outer, alias)?;
+    corr_replace_once(expr, &text, &plan.replacement);
+    Some(plan)
+}
+
+fn corr_transform_select(sel: &mut sast::Select) {
+    if sel.from.is_empty() {
+        return;
+    }
+    // Wildcard projections (`SELECT *`, `SELECT t.*`) would leak the
+    // derived rewrite columns (`__pg_subq_*`/`__pg_corr_*`) into the
+    // result, so leave those selects untouched (the planner then
+    // reports the correlated subquery as Unsupported, as before).
+    // psql describe queries always use explicit projections.
+    if sel.projection.iter().any(|item| {
+        matches!(
+            item,
+            sast::SelectItem::Wildcard(_) | sast::SelectItem::QualifiedWildcard(_, _)
+        )
+    }) {
+        return;
+    }
+    let mut outer: HashSet<String> = HashSet::new();
+    for tfj in &sel.from {
+        corr_aliases_of_twj(tfj, &mut outer);
+    }
+    let mut applied = 0usize;
+    'outer_loop: for _ in 0..16 {
+        let alias = format!("__pg_subq_{applied}");
+        for item in sel.projection.iter_mut() {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e) => Some(e),
+                sast::SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+                _ => None,
+            };
+            if let Some(e) = e {
+                if let Some(plan) = corr_apply_to_expr(e, &outer, &alias) {
+                    corr_push_join(sel, plan);
+                    applied += 1;
+                    continue 'outer_loop;
+                }
+            }
+        }
+        if let Some(e) = &mut sel.selection {
+            if let Some(plan) = corr_apply_to_expr(e, &outer, &alias) {
+                corr_push_join(sel, plan);
+                applied += 1;
+                continue;
+            }
+        }
+        if let Some(e) = &mut sel.having {
+            if let Some(plan) = corr_apply_to_expr(e, &outer, &alias) {
+                corr_push_join(sel, plan);
+                applied += 1;
+                continue;
+            }
+        }
+        // No JOIN-rewritable subquery left: degrade any remaining
+        // correlated *catalog* subquery to NULL / empty-EXISTS so
+        // psql describe listings still render (see
+        // corr_find_catalog_correlated).
+        let mut degraded = false;
+        for item in sel.projection.iter_mut() {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e) => Some(e),
+                sast::SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+                _ => None,
+            };
+            if let Some(e) = e {
+                degraded |= corr_degrade_expr(e, &outer);
+            }
+        }
+        if let Some(e) = &mut sel.selection {
+            degraded |= corr_degrade_expr(e, &outer);
+        }
+        if let Some(e) = &mut sel.having {
+            degraded |= corr_degrade_expr(e, &outer);
+        }
+        if degraded {
+            applied += 1;
+            continue;
+        }
+        let _ = applied;
+        break;
+    }
+}
+
+fn corr_walk_expr_subqueries(expr: &mut sast::Expr) {
+    let _ = walk_expr_mut(expr, &mut |e: &mut sast::Expr| {
+        match e {
+            sast::Expr::Subquery(q) => corr_walk_query(q),
+            sast::Expr::Exists { subquery, .. } => corr_walk_query(subquery),
+            _ => {}
+        }
+        Ok(())
+    });
+}
+
+fn corr_walk_tf(tf: &mut sast::TableFactor) {
+    match tf {
+        sast::TableFactor::Derived { subquery, .. } => corr_walk_query(subquery),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            corr_walk_tf(&mut table_with_joins.relation);
+            for j in table_with_joins.joins.iter_mut() {
+                corr_walk_tf(&mut j.relation);
+            }
+        }
+        sast::TableFactor::TableFunction { expr, .. } => corr_walk_expr_subqueries(expr),
+        _ => {}
+    }
+}
+
+fn corr_walk_set_expr(body: &mut sast::SetExpr) {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            corr_transform_select(sel);
+            for tfj in sel.from.iter_mut() {
+                corr_walk_tf(&mut tfj.relation);
+                for j in tfj.joins.iter_mut() {
+                    corr_walk_tf(&mut j.relation);
+                }
+            }
+            for item in sel.projection.iter_mut() {
+                match item {
+                    sast::SelectItem::UnnamedExpr(e)
+                    | sast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                        corr_walk_expr_subqueries(e);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(e) = &mut sel.selection {
+                corr_walk_expr_subqueries(e);
+            }
+            if let Some(e) = &mut sel.having {
+                corr_walk_expr_subqueries(e);
+            }
+        }
+        sast::SetExpr::Query(q) => corr_walk_query(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            corr_walk_set_expr(left);
+            corr_walk_set_expr(right);
+        }
+        _ => {}
+    }
+}
+
+fn corr_walk_query(q: &mut sast::Query) {
+    if let Some(with) = &mut q.with {
+        for cte in with.cte_tables.iter_mut() {
+            corr_walk_query(&mut cte.query);
+        }
+    }
+    corr_walk_set_expr(&mut q.body);
+}
+
+fn rewrite_correlated(stmt: &mut sast::Statement) {
+    match stmt {
+        sast::Statement::Query(q) => corr_walk_query(q),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &mut ins.source {
+                corr_walk_query(src);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn func_last_name(func: &sast::Function) -> String {
+    match func.name.0.last() {
+        Some(sast::ObjectNamePart::Identifier(id)) => id.value.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn fn_first_array_arg(func: &sast::Function) -> Option<usize> {
+    if let sast::FunctionArguments::List(list) = &func.args {
+        if let Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(sast::Expr::Array(
+            arr,
+        )))) = list.args.first()
+        {
+            return Some(arr.elem.len());
+        }
+    }
+    None
+}
+
+fn rewrite_expr(
+    engine: &crate::Engine,
+    expr: &mut sast::Expr,
+    alias_map: &std::collections::HashMap<String, String>,
+) {
+    // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
+    // the system column `tableoid`, but our virtual catalogs have no
+    // such column. When the qualifier maps to a base table, substitute
+    // that table's catalog oid as a literal (describe queries compare
+    // it against pg_description.classoid).
+    if let sast::Expr::CompoundIdentifier(parts) = expr {
+        if parts.len() >= 2
+            && parts[parts.len() - 1]
+                .value
+                .eq_ignore_ascii_case("tableoid")
+        {
+            let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
+            if let Some(base) = alias_map.get(&qual) {
+                let oid = if is_virtual_name(base.as_str()) {
+                    virtual_oid(base)
+                } else {
+                    table_oid(engine, base)
+                };
+                *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                return;
+            }
+        }
+    }
+    // `ARRAY(SELECT ...)` (psql parses this as a function call with a
+    // subquery argument): describe queries use it inside
+    // `array_to_string(ARRAY(SELECT ...), ...)` over catalog stubs
+    // (column privileges, policies, toast options, event-trigger
+    // tags) whose real result is an empty array. We have no array
+    // subquery evaluation, so degrade to NULL — `array_to_string`
+    // and `||` both propagate NULL, which psql renders as a blank
+    // cell, exactly like the empty array. User-table ARRAY subqueries
+    // are likewise unsupported by the planner today.
+    if let sast::Expr::Function(f) = expr {
+        if func_last_name(f).eq_ignore_ascii_case("array")
+            && matches!(f.args, sast::FunctionArguments::Subquery(_))
+        {
+            *expr = sast::Expr::Value(sast::Value::Null.into());
+            return;
+        }
+    }
+    // pgjdbc getTypeInfo shape:
+    //   ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
+    //        FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
+    // Correlated scalar subqueries are unsupported by the planner. Every
+    // row of our virtual pg_type has typrelid = 0 (base types only, no
+    // composites), so the subquery arm is never the deciding one; answer
+    // `false` and let the `typrelid = 0` arm carry the predicate.
+    if let sast::Expr::Subquery(q) = expr {
+        let text = q.to_string().to_ascii_lowercase();
+        if text.contains("relkind") && text.contains("typrelid") && text.contains("pg_class") {
+            *expr = sast::Expr::Value(sast::Value::Boolean(false).into());
+            return;
+        }
+    }
+    // `(pg_catalog.current_schemas(true))[1]` and friends: our search path
+    // is just "$user", public, so any element resolves to 'public' for the
+    // identity comparisons pgjdbc/psql make.
+    if let sast::Expr::CompoundFieldAccess { root, .. } = expr {
+        // Children are rewritten first, so `current_schemas(...)` may
+        // already have become ARRAY['pg_catalog','public'] by now.
+        fn is_cs_expr(e: &sast::Expr) -> bool {
+            match e {
+                sast::Expr::Function(f) => func_last_name(f) == "current_schemas",
+                sast::Expr::Nested(inner) => is_cs_expr(inner),
+                sast::Expr::Array(arr) => {
+                    let texts: Vec<String> = arr
+                        .elem
+                        .iter()
+                        .filter_map(|x| match x {
+                            sast::Expr::Value(v) => v.value.clone().into_string(),
+                            _ => None,
+                        })
+                        .collect();
+                    texts.len() == 2 && texts[0] == "pg_catalog" && texts[1] == "public"
+                }
+                _ => false,
+            }
+        }
+        let is_cs = is_cs_expr(root);
+        if is_cs {
+            *expr = sast::Expr::Value(sast::Value::SingleQuotedString("public".to_string()).into());
+            return;
+        }
+    }
+    // Bare `current_schemas(...)` (e.g. `= ANY(current_schemas(true))`):
+    // a two-element literal array; the ANY rewrite below turns it into IN.
+    if let sast::Expr::Function(f) = expr {
+        let name = func_last_name(f);
+        if name == "current_schemas" {
+            *expr = sast::Expr::Array(sast::Array {
+                elem: vec![
+                    sast::Expr::Value(
+                        sast::Value::SingleQuotedString("pg_catalog".to_string()).into(),
+                    ),
+                    sast::Expr::Value(sast::Value::SingleQuotedString("public".to_string()).into()),
+                ],
+                named: true,
+            });
+            return;
+        }
+        if name == "array_upper" {
+            if let Some(n) = fn_first_array_arg(f) {
+                *expr = sast::Expr::Value(sast::Value::Number(n.to_string(), false).into());
+                return;
+            }
+        }
+    }
+    // COLLATE pg_catalog.default (and any collation) is ignored.
+    if let sast::Expr::Collate { expr: inner, .. } = expr {
+        let taken = (**inner).clone();
+        *expr = taken;
+        return;
+    }
+    // `'name'::regclass` -> oid literal; other ::oid/::name casts keep
+    // planner handling (Long/Text).
+    if let sast::Expr::Cast {
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    {
+        let printed = data_type.to_string().to_ascii_uppercase();
+        let head_full = printed.split('(').next().unwrap_or("").trim();
+        // Schema-qualified casts (`::pg_catalog.regclass`) resolve by
+        // their final component.
+        let head = head_full.rsplit('.').next().unwrap_or(head_full).trim();
+        // `'pg_catalog.array_in'::regproc`: pgjdbc compares catalog
+        // function-oid columns (all 0 in our virtual catalogs) against
+        // regproc literals. No function has a real oid here, so a
+        // never-equal sentinel (-1) preserves the comparison outcome.
+        if head == "REGPROC" {
+            if let sast::Expr::Value(v) = inner.as_ref() {
+                if let Some(text) = v.value.clone().into_string() {
+                    if text.contains('.') {
+                        // Schema-qualified builtin names (pgjdbc
+                        // catalog comparisons): keep the never-equal
+                        // sentinel so comparisons against our all-zero
+                        // function-oid columns stay false.
+                        *expr = sast::Expr::UnaryOp {
+                            op: sast::UnaryOperator::Minus,
+                            expr: Box::new(sast::Expr::Value(
+                                sast::Value::Number("1".to_string(), false).into(),
+                            )),
+                        };
+                    } else {
+                        // Bare unknown function name (psql `\sf nosuch`
+                        // sends `'nosuch'::regproc::oid`): no function
+                        // exists in the empty pg_proc, so error exactly
+                        // like PG's regproc input function. Routing
+                        // through pg_get_functiondef keeps the -1
+                        // sentinel from wrapping to 4294967295 in psql.
+                        *expr = make_one_arg_call(
+                            "pg_get_functiondef",
+                            sast::Expr::Value(sast::Value::SingleQuotedString(text).into()),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        if head == "REGCLASS" {
+            if let sast::Expr::Value(v) = inner.as_ref() {
+                if let Some(text) = v.value.clone().into_string() {
+                    // Strip any schema qualifier / quotes inside.
+                    let name = text.rsplit('.').next().unwrap_or(&text).trim_matches('"');
+                    let oid = table_oid(engine, name);
+                    *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                    return;
+                }
+            }
+        }
+    }
+    // `x = ANY(ARRAY[...])` / `x = ANY('{..}'::text[])` -> IN list.
+    if let sast::Expr::AnyOp {
+        left,
+        compare_op,
+        right,
+        ..
+    } = expr
+    {
+        if matches!(compare_op, sast::BinaryOperator::Eq) {
+            if let Some(elems) = any_array_elems(right) {
+                let taken_left = (**left).clone();
+                *expr = sast::Expr::In {
+                    expr: Box::new(taken_left),
+                    target: sast::InTarget::List(elems),
+                    negated: false,
+                    global: false,
+                };
+                return;
+            }
+        }
+    }
+    // current_user / session_user / user / current_schema keywords.
+    if let sast::Expr::Identifier(ident) = expr {
+        if ident.quote_style.is_none() {
+            let lower = ident.value.to_ascii_lowercase();
+            let fname = match lower.as_str() {
+                "current_user" | "session_user" | "user" => Some("current_user"),
+                "current_schema" => Some("current_schema"),
+                "current_catalog" => Some("current_database"),
+                _ => None,
+            };
+            if let Some(fname) = fname {
+                *expr = make_zero_arg_call(fname);
+            }
+        }
+    }
+}
+
+fn make_one_arg_call(fname: &str, arg: sast::Expr) -> sast::Expr {
+    sast::Expr::Function(sast::Function {
+        name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(sast::Ident::new(
+            fname.to_string(),
+        ))]),
+        args: sast::FunctionArguments::List(sast::FunctionArgumentList {
+            args: vec![sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg))],
+            clauses: Vec::new(),
+            duplicate_treatment: None,
+        }),
+        over: None,
+        filter: None,
+        within_group: Vec::new(),
+        null_treatment: None,
+        parameters: sast::FunctionArguments::None,
+        uses_odbc_syntax: false,
+    })
+}
+
+fn make_zero_arg_call(fname: &str) -> sast::Expr {
+    sast::Expr::Function(sast::Function {
+        name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(sast::Ident::new(
+            fname.to_string(),
+        ))]),
+        args: sast::FunctionArguments::List(sast::FunctionArgumentList {
+            args: Vec::new(),
+            clauses: Vec::new(),
+            duplicate_treatment: None,
+        }),
+        over: None,
+        filter: None,
+        within_group: Vec::new(),
+        null_treatment: None,
+        parameters: sast::FunctionArguments::None,
+        uses_odbc_syntax: false,
+    })
+}
+
+fn any_array_elems(right: &sast::Expr) -> Option<Vec<sast::Expr>> {
+    match right {
+        sast::Expr::Array(arr) => Some(arr.elem.clone()),
+        sast::Expr::Tuple(elems) => Some(elems.clone()),
+        sast::Expr::Value(v) => {
+            let text = v.value.clone().into_string()?;
+            parse_pg_array_literal(&text)
+        }
+        sast::Expr::Cast { expr: inner, .. } => any_array_elems(inner),
+        sast::Expr::Nested(inner) => any_array_elems(inner),
+        _ => None,
+    }
+}
+
+fn parse_pg_array_literal(text: &str) -> Option<Vec<sast::Expr>> {
+    let t = text.trim();
+    let inner = t.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for token in inner.split(',') {
+        let tok = token.trim().trim_matches('"');
+        if tok.eq_ignore_ascii_case("null") {
+            out.push(sast::Expr::Value(sast::Value::Null.into()));
+        } else if let Ok(i) = tok.parse::<i64>() {
+            out.push(sast::Expr::Value(
+                sast::Value::Number(i.to_string(), false).into(),
+            ));
+        } else if let Ok(f) = tok.parse::<f64>() {
+            out.push(sast::Expr::Value(
+                sast::Value::Number(f.to_string(), false).into(),
+            ));
+        } else if tok.eq_ignore_ascii_case("true") || tok.eq_ignore_ascii_case("false") {
+            out.push(sast::Expr::Value(
+                sast::Value::Boolean(tok.eq_ignore_ascii_case("true")).into(),
+            ));
+        } else {
+            out.push(sast::Expr::Value(
+                sast::Value::SingleQuotedString(tok.to_string()).into(),
+            ));
+        }
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// AST walkers (shared by substitution and rewriting)
+// ---------------------------------------------------------------------------
+
+fn walk_statement<F>(stmt: &sast::Statement, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    // Read-only walk via a clone-free traversal: reuse the mutable
+    // walker on a shallow approach by converting through a helper that
+    // only reads. Simplest correct route: implement read traversal
+    // alongside the mutable one below by walking the same shapes.
+    walk_stmt_read(stmt, f)
+}
+
+fn walk_stmt_read<F>(stmt: &sast::Statement, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    match stmt {
+        sast::Statement::Query(q) => walk_query_read(q, f),
+        sast::Statement::Insert(ins) => {
+            walk_insert_source_read(ins, f)?;
+            if let Some(ret) = &ins.returning {
+                for item in ret {
+                    if let sast::SelectItem::ExprWithAlias { expr, .. } = item {
+                        walk_expr_read(expr, f)?;
+                    } else if let sast::SelectItem::UnnamedExpr(e) = item {
+                        walk_expr_read(e, f)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        sast::Statement::Explain { statement, .. } => walk_stmt_read(statement, f),
+        _ => Ok(()),
+    }
+}
+
+fn walk_insert_source_read<F>(ins: &sast::Insert, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    match &ins.source {
+        Some(q) => walk_query_read(q, f),
+        None => Ok(()),
+    }
+}
+
+fn walk_query_read<F>(q: &sast::Query, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            walk_query_read(&cte.query, f)?;
+        }
+    }
+    walk_set_expr_read(&q.body, f)?;
+    if let Some(order_by) = &q.order_by {
+        if let sast::OrderByKind::Expressions(items) = &order_by.kind {
+            for item in items {
+                walk_expr_read(&item.expr, f)?;
+            }
+        }
+    }
+    if let Some(lc) = &q.limit_clause {
+        walk_limit_read(lc, f)?;
+    }
+    Ok(())
+}
+
+fn walk_limit_read<F>(lc: &sast::LimitClause, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    match lc {
+        sast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        } => {
+            if let Some(e) = limit {
+                walk_expr_read(e, f)?;
+            }
+            if let Some(off) = offset {
+                walk_expr_read(&off.value, f)?;
+            }
+            for e in limit_by {
+                walk_expr_read(e, f)?;
+            }
+            Ok(())
+        }
+        sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+            walk_expr_read(offset, f)?;
+            walk_expr_read(limit, f)
+        }
+    }
+}
+
+fn walk_set_expr_read<F>(body: &sast::SetExpr, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    match body {
+        sast::SetExpr::Select(sel) => walk_select_read(sel, f),
+        sast::SetExpr::Query(q) => walk_query_read(q, f),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            walk_set_expr_read(left, f)?;
+            walk_set_expr_read(right, f)
+        }
+        sast::SetExpr::Values(values) => {
+            for row in &values.rows {
+                for e in row.content.iter() {
+                    walk_expr_read(e, f)?;
+                }
+            }
+            Ok(())
+        }
+        sast::SetExpr::Table(tbl) => {
+            let _ = tbl;
+            Ok(())
+        }
+        sast::SetExpr::Insert(_)
+        | sast::SetExpr::Update(_)
+        | sast::SetExpr::Delete(_)
+        | sast::SetExpr::Merge(_) => Ok(()),
+    }
+}
+
+fn walk_select_read<F>(sel: &sast::Select, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    for item in &sel.projection {
+        match item {
+            sast::SelectItem::UnnamedExpr(e) => walk_expr_read(e, f)?,
+            sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_read(expr, f)?,
+            _ => {}
+        }
+    }
+    if let Some(sel_e) = &sel.selection {
+        walk_expr_read(sel_e, f)?;
+    }
+    for tfj in &sel.from {
+        walk_table_with_joins_read(tfj, f)?;
+    }
+    match &sel.group_by {
+        sast::GroupByExpr::Expressions(exprs, _) => {
+            for e in exprs {
+                walk_expr_read(e, f)?;
+            }
+        }
+        sast::GroupByExpr::All(_) => {}
+    }
+    if let Some(h) = &sel.having {
+        walk_expr_read(h, f)?;
+    }
+    if let Some(q) = &sel.qualify {
+        walk_expr_read(q, f)?;
+    }
+    Ok(())
+}
+
+fn walk_table_with_joins_read<F>(tfj: &sast::TableWithJoins, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    walk_table_factor_read(&tfj.relation, f)?;
+    for join in &tfj.joins {
+        walk_table_factor_read(&join.relation, f)?;
+        walk_join_operator_read(&join.join_operator, f)?;
+    }
+    Ok(())
+}
+
+fn walk_join_operator_read<F>(op: &sast::JoinOperator, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    use sast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c) => walk_join_constraint_read(c, f),
+        J::CrossApply | J::OuterApply | J::ArrayJoin | J::LeftArrayJoin | J::InnerArrayJoin => {
+            Ok(())
+        }
+        J::AsOf {
+            match_condition,
+            constraint,
+        } => {
+            walk_expr_read(match_condition, f)?;
+            walk_join_constraint_read(constraint, f)
+        }
+    }
+}
+
+fn walk_join_constraint_read<F>(c: &sast::JoinConstraint, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    match c {
+        sast::JoinConstraint::On(e) => walk_expr_read(e, f),
+        sast::JoinConstraint::Using(_) | sast::JoinConstraint::UsingAlias(_, _) => Ok(()),
+        sast::JoinConstraint::Natural => Ok(()),
+        sast::JoinConstraint::None => Ok(()),
+    }
+}
+
+fn walk_table_factor_read<F>(tf: &sast::TableFactor, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    match tf {
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => walk_table_with_joins_read(table_with_joins, f),
+        sast::TableFactor::Derived { subquery, .. } => walk_query_read(subquery, f),
+        sast::TableFactor::TableFunction { expr, .. } => walk_expr_read(expr, f),
+        sast::TableFactor::Function { args, .. } => {
+            for a in args {
+                if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                    walk_expr_read(e, f)?;
+                }
+            }
+            Ok(())
+        }
+        sast::TableFactor::Table { args, .. } => {
+            if let Some(targs) = args.as_ref() {
+                for a in &targs.args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        walk_expr_read(e, f)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
+where
+    F: FnMut(&sast::Expr) -> Result<()>,
+{
+    for child in expr_children_read(expr) {
+        walk_expr_read(child, f)?;
+    }
+    f(expr)
+}
+
+fn expr_children_read(expr: &sast::Expr) -> Vec<&sast::Expr> {
+    let mut out: Vec<&sast::Expr> = Vec::new();
+    collect_children_read(expr, &mut out);
+    out
+}
+
+fn collect_children_read<'a>(expr: &'a sast::Expr, out: &mut Vec<&'a sast::Expr>) {
+    match expr {
+        sast::Expr::BinaryOp { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        sast::Expr::UnaryOp { expr: inner, .. } => out.push(inner),
+        sast::Expr::Nested(inner) => out.push(inner),
+        sast::Expr::IsNull(inner)
+        | sast::Expr::IsNotNull(inner)
+        | sast::Expr::IsTrue(inner)
+        | sast::Expr::IsNotTrue(inner)
+        | sast::Expr::IsFalse(inner)
+        | sast::Expr::IsNotFalse(inner)
+        | sast::Expr::IsUnknown(inner)
+        | sast::Expr::IsNotUnknown(inner) => out.push(inner),
+        sast::Expr::In {
+            expr: inner,
+            target,
+            ..
+        } => {
+            out.push(inner);
+            if let sast::InTarget::List(elems) = target {
+                for e in elems {
+                    out.push(e);
+                }
+            }
+        }
+        sast::Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            out.push(inner);
+            out.push(low);
+            out.push(high);
+        }
+        sast::Expr::Like {
+            expr: inner,
+            pattern,
+            escape_char,
+            ..
+        }
+        | sast::Expr::ILike {
+            expr: inner,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            out.push(inner);
+            out.push(pattern);
+            if let Some(e) = escape_char {
+                out.push(e);
+            }
+        }
+        sast::Expr::AnyOp { left, right, .. } | sast::Expr::AllOp { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        sast::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                out.push(o);
+            }
+            for c in conditions {
+                out.push(&c.condition);
+                out.push(&c.result);
+            }
+            if let Some(e) = else_result {
+                out.push(e);
+            }
+        }
+        sast::Expr::Cast { expr: inner, .. }
+        | sast::Expr::Extract { expr: inner, .. }
+        | sast::Expr::Ceil { expr: inner, .. }
+        | sast::Expr::Floor { expr: inner, .. }
+        | sast::Expr::Collate { expr: inner, .. }
+        | sast::Expr::AtTimeZone {
+            timestamp: inner, ..
+        } => {
+            out.push(inner);
+            if let sast::Expr::AtTimeZone { time_zone, .. } = expr {
+                out.push(time_zone);
+            }
+        }
+        sast::Expr::Function(func) => {
+            if let sast::FunctionArguments::List(list) = &func.args {
+                for a in &list.args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        out.push(e);
+                    }
+                }
+            }
+            if let Some(sast::WindowType::WindowSpec(spec)) = &func.over {
+                for e in &spec.partition_by {
+                    out.push(e);
+                }
+                for ob in &spec.order_by {
+                    out.push(&ob.expr);
+                }
+            }
+        }
+        sast::Expr::Substring {
+            expr: inner,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            out.push(inner);
+            if let Some(e) = substring_from {
+                out.push(e);
+            }
+            if let Some(e) = substring_for {
+                out.push(e);
+            }
+        }
+        sast::Expr::Trim {
+            trim_what,
+            expr: inner,
+            trim_characters,
+            ..
+        } => {
+            if let Some(e) = trim_what {
+                out.push(e);
+            }
+            out.push(inner);
+            if let Some(list) = trim_characters {
+                for e in list {
+                    out.push(e);
+                }
+            }
+        }
+        sast::Expr::Position { expr: inner, r#in } => {
+            out.push(inner);
+            out.push(r#in);
+        }
+        sast::Expr::Array(arr) => {
+            for e in &arr.elem {
+                out.push(e);
+            }
+        }
+        sast::Expr::Tuple(elems) => {
+            for e in elems {
+                out.push(e);
+            }
+        }
+        sast::Expr::IsDistinctFrom(a, b) | sast::Expr::IsNotDistinctFrom(a, b) => {
+            out.push(a);
+            out.push(b);
+        }
+        sast::Expr::Lambda(l) => out.push(&l.body),
+        sast::Expr::MemberOf(m) => {
+            out.push(&m.value);
+            out.push(&m.array);
+        }
+        sast::Expr::Overlay {
+            expr: inner,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            out.push(inner);
+            out.push(overlay_what);
+            out.push(overlay_from);
+            if let Some(e) = overlay_for {
+                out.push(e);
+            }
+        }
+        sast::Expr::Exists { .. } | sast::Expr::Subquery(_) => {}
+        _ => {}
+    }
+}
+
+// Mutable walker (post-order), mirroring the read walker shapes.
+
+fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match stmt {
+        sast::Statement::Query(q) => walk_query_mut(q, f),
+        sast::Statement::Insert(ins) => {
+            walk_insert_source_mut(ins, f)?;
+            if let Some(ret) = &mut ins.returning {
+                for item in ret.iter_mut() {
+                    match item {
+                        sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,
+                        sast::SelectItem::UnnamedExpr(e) => walk_expr_mut(e, f)?,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        sast::Statement::Explain { statement, .. } => walk_statement_mut(statement, f),
+        _ => Ok(()),
+    }
+}
+
+fn walk_insert_source_mut<F>(ins: &mut sast::Insert, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match &mut ins.source {
+        Some(q) => walk_query_mut(q, f),
+        None => Ok(()),
+    }
+}
+
+fn walk_query_mut<F>(q: &mut sast::Query, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    if let Some(with) = &mut q.with {
+        for cte in with.cte_tables.iter_mut() {
+            walk_query_mut(&mut cte.query, f)?;
+        }
+    }
+    walk_set_expr_mut(&mut q.body, f)?;
+    if let Some(order_by) = &mut q.order_by {
+        if let sast::OrderByKind::Expressions(items) = &mut order_by.kind {
+            for item in items.iter_mut() {
+                walk_expr_mut(&mut item.expr, f)?;
+            }
+        }
+    }
+    if let Some(lc) = &mut q.limit_clause {
+        walk_limit_mut(lc, f)?;
+    }
+    Ok(())
+}
+
+fn walk_limit_mut<F>(lc: &mut sast::LimitClause, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match lc {
+        sast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        } => {
+            if let Some(e) = limit {
+                walk_expr_mut(e, f)?;
+            }
+            if let Some(off) = offset {
+                walk_expr_mut(&mut off.value, f)?;
+            }
+            for e in limit_by.iter_mut() {
+                walk_expr_mut(e, f)?;
+            }
+            Ok(())
+        }
+        sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+            walk_expr_mut(offset, f)?;
+            walk_expr_mut(limit, f)
+        }
+    }
+}
+
+fn walk_set_expr_mut<F>(body: &mut sast::SetExpr, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match body {
+        sast::SetExpr::Select(sel) => walk_select_mut(sel, f),
+        sast::SetExpr::Query(q) => walk_query_mut(q, f),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            walk_set_expr_mut(left, f)?;
+            walk_set_expr_mut(right, f)
+        }
+        sast::SetExpr::Values(values) => {
+            for row in values.rows.iter_mut() {
+                for e in row.content.iter_mut() {
+                    walk_expr_mut(e, f)?;
+                }
+            }
+            Ok(())
+        }
+        sast::SetExpr::Table(_) => Ok(()),
+        sast::SetExpr::Insert(_)
+        | sast::SetExpr::Update(_)
+        | sast::SetExpr::Delete(_)
+        | sast::SetExpr::Merge(_) => Ok(()),
+    }
+}
+
+fn walk_select_mut<F>(sel: &mut sast::Select, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    for item in sel.projection.iter_mut() {
+        match item {
+            sast::SelectItem::UnnamedExpr(e) => walk_expr_mut(e, f)?,
+            sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,
+            _ => {}
+        }
+    }
+    if let Some(sel_e) = &mut sel.selection {
+        walk_expr_mut(sel_e, f)?;
+    }
+    for tfj in sel.from.iter_mut() {
+        walk_table_with_joins_mut(tfj, f)?;
+    }
+    match &mut sel.group_by {
+        sast::GroupByExpr::Expressions(exprs, _) => {
+            for e in exprs.iter_mut() {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        sast::GroupByExpr::All(_) => {}
+    }
+    if let Some(h) = &mut sel.having {
+        walk_expr_mut(h, f)?;
+    }
+    if let Some(q) = &mut sel.qualify {
+        walk_expr_mut(q, f)?;
+    }
+    Ok(())
+}
+
+fn walk_table_with_joins_mut<F>(tfj: &mut sast::TableWithJoins, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    walk_table_factor_mut(&mut tfj.relation, f)?;
+    for join in tfj.joins.iter_mut() {
+        walk_table_factor_mut(&mut join.relation, f)?;
+        walk_join_operator_mut(&mut join.join_operator, f)?;
+    }
+    Ok(())
+}
+
+fn walk_join_operator_mut<F>(op: &mut sast::JoinOperator, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    use sast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c) => walk_join_constraint_mut(c, f),
+        J::CrossApply | J::OuterApply | J::ArrayJoin | J::LeftArrayJoin | J::InnerArrayJoin => {
+            Ok(())
+        }
+        J::AsOf {
+            match_condition,
+            constraint,
+        } => {
+            walk_expr_mut(match_condition, f)?;
+            walk_join_constraint_mut(constraint, f)
+        }
+    }
+}
+
+fn walk_join_constraint_mut<F>(c: &mut sast::JoinConstraint, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match c {
+        sast::JoinConstraint::On(e) => walk_expr_mut(e, f),
+        sast::JoinConstraint::Using(_) | sast::JoinConstraint::UsingAlias(_, _) => Ok(()),
+        sast::JoinConstraint::Natural => Ok(()),
+        sast::JoinConstraint::None => Ok(()),
+    }
+}
+
+fn walk_table_factor_mut<F>(tf: &mut sast::TableFactor, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match tf {
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => walk_table_with_joins_mut(table_with_joins, f),
+        sast::TableFactor::Derived { subquery, .. } => walk_query_mut(subquery, f),
+        sast::TableFactor::TableFunction { expr, .. } => walk_expr_mut(expr, f),
+        sast::TableFactor::Function { args, .. } => {
+            for a in args.iter_mut() {
+                if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                    walk_expr_mut(e, f)?;
+                }
+            }
+            Ok(())
+        }
+        // Table-valued function call form: `FROM generate_series(1, $1)`.
+        sast::TableFactor::Table { args, .. } => {
+            if let Some(targs) = args.as_mut() {
+                for a in targs.args.iter_mut() {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        walk_expr_mut(e, f)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    collect_children_mut(expr, f)?;
+    f(expr)
+}
+
+fn collect_children_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut sast::Expr) -> Result<()>,
+{
+    match expr {
+        sast::Expr::BinaryOp { left, right, .. } => {
+            walk_expr_mut(left, f)?;
+            walk_expr_mut(right, f)?;
+        }
+        sast::Expr::UnaryOp { expr: inner, .. } => walk_expr_mut(inner, f)?,
+        sast::Expr::Nested(inner) => walk_expr_mut(inner, f)?,
+        sast::Expr::IsNull(inner)
+        | sast::Expr::IsNotNull(inner)
+        | sast::Expr::IsTrue(inner)
+        | sast::Expr::IsNotTrue(inner)
+        | sast::Expr::IsFalse(inner)
+        | sast::Expr::IsNotFalse(inner)
+        | sast::Expr::IsUnknown(inner)
+        | sast::Expr::IsNotUnknown(inner) => walk_expr_mut(inner, f)?,
+        sast::Expr::In {
+            expr: inner,
+            target,
+            ..
+        } => {
+            walk_expr_mut(inner, f)?;
+            if let sast::InTarget::List(elems) = target {
+                for e in elems.iter_mut() {
+                    walk_expr_mut(e, f)?;
+                }
+            }
+        }
+        sast::Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            walk_expr_mut(inner, f)?;
+            walk_expr_mut(low, f)?;
+            walk_expr_mut(high, f)?;
+        }
+        sast::Expr::Like {
+            expr: inner,
+            pattern,
+            escape_char,
+            ..
+        }
+        | sast::Expr::ILike {
+            expr: inner,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            walk_expr_mut(inner, f)?;
+            walk_expr_mut(pattern, f)?;
+            if let Some(e) = escape_char {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        sast::Expr::AnyOp { left, right, .. } | sast::Expr::AllOp { left, right, .. } => {
+            walk_expr_mut(left, f)?;
+            walk_expr_mut(right, f)?;
+        }
+        sast::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                walk_expr_mut(o, f)?;
+            }
+            for c in conditions.iter_mut() {
+                walk_expr_mut(&mut c.condition, f)?;
+                walk_expr_mut(&mut c.result, f)?;
+            }
+            if let Some(e) = else_result {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        sast::Expr::Cast { expr: inner, .. }
+        | sast::Expr::Extract { expr: inner, .. }
+        | sast::Expr::Ceil { expr: inner, .. }
+        | sast::Expr::Floor { expr: inner, .. }
+        | sast::Expr::Collate { expr: inner, .. } => {
+            walk_expr_mut(inner, f)?;
+        }
+        sast::Expr::AtTimeZone {
+            timestamp: inner,
+            time_zone,
+        } => {
+            walk_expr_mut(inner, f)?;
+            walk_expr_mut(time_zone, f)?;
+        }
+        sast::Expr::Function(func) => {
+            if let sast::FunctionArguments::List(list) = &mut func.args {
+                for a in list.args.iter_mut() {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        walk_expr_mut(e, f)?;
+                    }
+                }
+            }
+            if let Some(sast::WindowType::WindowSpec(spec)) = &mut func.over {
+                for e in spec.partition_by.iter_mut() {
+                    walk_expr_mut(e, f)?;
+                }
+                for ob in spec.order_by.iter_mut() {
+                    walk_expr_mut(&mut ob.expr, f)?;
+                }
+            }
+        }
+        sast::Expr::Substring {
+            expr: inner,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            walk_expr_mut(inner, f)?;
+            if let Some(e) = substring_from {
+                walk_expr_mut(e, f)?;
+            }
+            if let Some(e) = substring_for {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        sast::Expr::Trim {
+            trim_what,
+            expr: inner,
+            trim_characters,
+            ..
+        } => {
+            if let Some(e) = trim_what {
+                walk_expr_mut(e, f)?;
+            }
+            walk_expr_mut(inner, f)?;
+            if let Some(list) = trim_characters {
+                for e in list.iter_mut() {
+                    walk_expr_mut(e, f)?;
+                }
+            }
+        }
+        sast::Expr::Position { expr: inner, r#in } => {
+            walk_expr_mut(inner, f)?;
+            walk_expr_mut(r#in, f)?;
+        }
+        sast::Expr::Array(arr) => {
+            for e in arr.elem.iter_mut() {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        sast::Expr::Tuple(elems) => {
+            for e in elems.iter_mut() {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        sast::Expr::IsDistinctFrom(a, b) | sast::Expr::IsNotDistinctFrom(a, b) => {
+            walk_expr_mut(a, f)?;
+            walk_expr_mut(b, f)?;
+        }
+        sast::Expr::CompoundFieldAccess { root, access_chain } => {
+            walk_expr_mut(root, f)?;
+            for acc in access_chain.iter_mut() {
+                let inner: Option<&mut sast::Expr> = match acc {
+                    sast::AccessExpr::Dot(e) => Some(e),
+                    sast::AccessExpr::Subscript(sast::Subscript::Index { index }) => Some(index),
+                    sast::AccessExpr::Subscript(sast::Subscript::Slice {
+                        lower_bound,
+                        stride,
+                        ..
+                    }) => {
+                        // Walk bounds best-effort via the root-style helper
+                        // below by chaining through a temp list.
+                        let mut first: Option<&mut sast::Expr> = None;
+                        if let Some(lb) = lower_bound {
+                            first = Some(lb);
+                        } else if let Some(st) = stride {
+                            first = Some(st);
+                        }
+                        first
+                    }
+                };
+                if let Some(inner) = inner {
+                    walk_expr_mut(inner, f)?;
+                }
+            }
+        }
+        sast::Expr::Lambda(l) => walk_expr_mut(&mut l.body, f)?,
+        sast::Expr::MemberOf(m) => {
+            walk_expr_mut(&mut m.value, f)?;
+            walk_expr_mut(&mut m.array, f)?;
+        }
+        sast::Expr::Overlay {
+            expr: inner,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            walk_expr_mut(inner, f)?;
+            walk_expr_mut(overlay_what, f)?;
+            walk_expr_mut(overlay_from, f)?;
+            if let Some(e) = overlay_for {
+                walk_expr_mut(e, f)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Virtual catalogs
+// ---------------------------------------------------------------------------
+
+/// Names of virtual tables (also the registered bare aliases).
+const VIRTUAL_NAMES: &[&str] = &[
+    "pg_namespace",
+    "pg_class",
+    "pg_attribute",
+    "pg_type",
+    "pg_database",
+    "pg_roles",
+    "pg_user",
+    "pg_settings",
+    "pg_proc",
+    "pg_index",
+    "pg_constraint",
+    "pg_description",
+    "pg_attrdef",
+    "pg_am",
+    "pg_tablespace",
+    "pg_tables",
+    "pg_extension",
+    "pg_views",
+    "pg_indexes",
+    "pg_matviews",
+    "pg_trigger",
+    "pg_rewrite",
+    "pg_policy",
+    "pg_inherits",
+    "pg_statistic_ext",
+    "pg_publication",
+    "pg_publication_rel",
+    "tables",
+    "columns",
+    "schemata",
+    // Appended after the information-schema aliases so existing
+    // virtual oids (100000 + index) stay stable.
+    "pg_operator",
+    "pg_cast",
+    "pg_language",
+    "pg_collation",
+    "pg_conversion",
+    "pg_aggregate",
+    "pg_ts_config",
+    "pg_ts_dict",
+    "pg_ts_parser",
+    "pg_ts_template",
+    "pg_foreign_data_wrapper",
+    "pg_foreign_server",
+    "pg_user_mapping",
+    "pg_event_trigger",
+    "pg_subscription",
+    "pg_largeobject_metadata",
+    "pg_foreign_table",
+    "pg_db_role_setting",
+    "pg_opclass",
+    "pg_opfamily",
+    // Follow-up #3: remaining describeOneTableDetails stages.
+    "pg_statistic_ext_data",
+    "pg_publication_namespace",
+    "pg_depend",
+    // Follow-up #4: system views psql references (empty stubs).
+    "pg_shadow",
+    "pg_group",
+    "pg_policies",
+    "pg_rules",
+    "pg_user_mappings",
+    // Phase 5a: replication status view (appended last; oid stable).
+    "esuyo_replication",
+];
+
+/// Whether `name` is a virtual catalog/view relation (legacy list or
+/// any generated PG16 catalog).
+fn is_virtual_name(name: &str) -> bool {
+    VIRTUAL_NAMES.contains(&name) || CATALOG_NAMES.contains(&name)
+}
+
+/// All virtual relation names: the legacy list first (preserving the
+/// historical `100000 + index` oids), then generated PG16 catalogs not
+/// already listed.
+fn all_virtual_names() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = VIRTUAL_NAMES.to_vec();
+    for name in CATALOG_NAMES {
+        if !out.contains(name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Engine column schema for a PG16 catalog, generated from the
+/// upstream headers (`super::pg_catalog_schema`), plus any legacy
+/// extra columns in [`catalog_extra_columns`].
+fn generated_catalog_schema(name: &str) -> Option<Vec<ColumnDef>> {
+    let cols = CATALOG_COLUMNS.iter().find(|(t, _)| *t == name)?.1;
+    let mut out: Vec<ColumnDef> = cols
+        .iter()
+        .map(|(n, ty)| {
+            col(
+                n,
+                match *ty {
+                    "Bool" => ColumnType::Bool,
+                    "Long" => ColumnType::Long,
+                    "Float" => ColumnType::Float,
+                    "Timestamp" => ColumnType::Timestamp,
+                    _ => ColumnType::Symbol,
+                },
+            )
+        })
+        .collect();
+    for (n, ty) in catalog_extra_columns(name) {
+        if !out.iter().any(|c| c.name == n) {
+            out.push(col(n, ty));
+        }
+    }
+    Some(out)
+}
+
+/// Legacy columns retained on top of the generated PG16 header schema
+/// (appended at the end). Currently none are required — add entries
+/// here when a query needs a column the PG16.16 header does not have.
+fn catalog_extra_columns(_name: &str) -> Vec<(&'static str, ColumnType)> {
+    Vec::new()
+}
+
+/// Re-express rows built against `old` schema under `new` schema
+/// (matched by column name; columns absent from `old` get the type's
+/// BKI-style zero default — bool columns reject NULL in a virtual
+/// table, so `false`/`0`/`0.0` stand in, text/timestamp stay NULL).
+fn reorder_rows(
+    old: &[ColumnDef],
+    rows: Vec<Vec<Value>>,
+    new_schema: &[ColumnDef],
+) -> Vec<Vec<Value>> {
+    rows.into_iter()
+        .map(|row| {
+            new_schema
+                .iter()
+                .map(|c| match old.iter().position(|o| o.name == c.name) {
+                    Some(i) => row.get(i).cloned().unwrap_or(Value::Null),
+                    None => match c.ty {
+                        ColumnType::Bool => Value::Bool(false),
+                        ColumnType::Long => Value::Long(0),
+                        ColumnType::Float => Value::Float(0.0),
+                        ColumnType::Symbol | ColumnType::Timestamp => Value::Null,
+                    },
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn col(name: &str, ty: ColumnType) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        ty,
+    }
+}
+
+fn txt(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+fn lng(v: i64) -> Value {
+    Value::Long(v)
+}
+
+fn boolean(v: bool) -> Value {
+    Value::Bool(v)
+}
+
+fn nul() -> Value {
+    Value::Null
+}
+
+fn flt(v: f64) -> Value {
+    Value::Float(v)
+}
+
+fn pg_type_oid(ty: ColumnType) -> i64 {
+    match ty {
+        ColumnType::Bool => 16,
+        ColumnType::Long => 20,
+        ColumnType::Float => 701,
+        ColumnType::Symbol => 1043,
+        ColumnType::Timestamp => 1114,
+    }
+}
+
+fn pg_type_name(ty: ColumnType) -> &'static str {
+    match ty {
+        ColumnType::Bool => "bool",
+        ColumnType::Long => "int8",
+        ColumnType::Float => "float8",
+        ColumnType::Symbol => "varchar",
+        ColumnType::Timestamp => "timestamp",
+    }
+}
+
+fn pg_data_type(ty: ColumnType) -> &'static str {
+    match ty {
+        ColumnType::Bool => "boolean",
+        ColumnType::Long => "bigint",
+        ColumnType::Float => "double precision",
+        ColumnType::Symbol => "character varying",
+        ColumnType::Timestamp => "timestamp without time zone",
+    }
+}
+
+fn typlen(ty: ColumnType) -> i64 {
+    match ty {
+        ColumnType::Bool => 1,
+        ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => 8,
+        ColumnType::Symbol => -1,
+    }
+}
+
+struct UserInfo {
+    name: String,
+    oid: i64,
+    schema: Vec<ColumnDef>,
+    row_count: usize,
+}
+
+fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
+    let snapshot: Vec<(String, std::sync::Arc<TableHandle>)> = {
+        let catalog = match engine.catalog().read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        catalog
+            .iter()
+            .filter(|(k, _)| !is_virtual_name(k.as_str()))
+            .map(|(k, v)| (k.clone(), std::sync::Arc::clone(v)))
+            .collect()
+    };
+    let oid_map = assign_user_oids(&snapshot.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+    snapshot
+        .into_iter()
+        .map(|(name, handle)| UserInfo {
+            row_count: handle.row_count_total(),
+            schema: handle.schema().to_vec(),
+            oid: oid_map.get(&name).copied().unwrap_or(0),
+            name,
+        })
+        .collect()
+}
+
+fn virtual_oid(name: &str) -> i64 {
+    if let Some(pos) = VIRTUAL_NAMES.iter().position(|v| *v == name) {
+        return 100_000 + pos as i64;
+    }
+    CATALOG_NAMES
+        .iter()
+        .position(|v| *v == name)
+        .map_or(0, |p| 200_000 + p as i64)
+}
+
+/// Refresh virtual catalog tables when `sql` likely references them.
+/// Cheap no-op otherwise (substring scan of the SQL text).
+pub(crate) fn maybe_refresh(engine: &crate::Engine, sql: &str) -> Result<()> {
+    let lower = sql.to_ascii_lowercase();
+    let needs = lower.contains("pg_")
+        || lower.contains("information_schema")
+        || lower.contains("pgcatalog")
+        || lower.contains("esuyo_replication")
+        || sql_mentions_bare_catalog(&lower);
+    if !needs {
+        return Ok(());
+    }
+    refresh(engine)
+}
+
+fn sql_mentions_bare_catalog(lower: &str) -> bool {
+    // `tables` / `columns` / `schemata` as bare relations are common in
+    // information_schema queries written without the schema qualifier.
+    // A cheap word-boundary-ish scan avoids refreshing on every query
+    // that merely contains those substrings inside longer identifiers
+    // is not attempted; refreshing is idempotent anyway.
+    [
+        "from tables",
+        "from columns",
+        "from schemata",
+        "join tables",
+        "join columns",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn refresh(engine: &crate::Engine) -> Result<()> {
+    let users = gather_users(engine);
+    let user_names: HashSet<String> = users.iter().map(|u| u.name.clone()).collect();
+    let defs = build_virtual_defs(engine, &users);
+    // Intern closure matching the active dictionary.
+    let mem_symbols = match engine.backend() {
+        Backend::Mem { symbols } => Some(std::sync::Arc::clone(symbols)),
+        Backend::Disk { .. } => None,
+    };
+    let disk_db = match engine.backend() {
+        Backend::Disk { db } => Some(db),
+        Backend::Mem { .. } => None,
+    };
+    let mut handles: Vec<(String, std::sync::Arc<TableHandle>)> = Vec::new();
+    for (name, schema, rows) in defs {
+        if user_names.contains(&name) {
+            continue; // a user table with this name wins
+        }
+        let handle = TableHandle::virtual_mem(name.clone(), schema, rows, |s: &str| {
+            if let Some(ms) = &mem_symbols {
+                ms.intern(s)
+            } else if let Some(db) = disk_db {
+                db.intern_symbol(s)
+            } else {
+                Err(Error::TypeError(
+                    "virtual catalog without a symbol dictionary".into(),
+                ))
+            }
+        })?;
+        handles.push((name, handle));
+    }
+    {
+        let mut catalog = match engine.catalog().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for (name, handle) in handles {
+            catalog.insert(name, handle);
+        }
+    }
+    Ok(())
+}
+
+type VDef = (String, Vec<ColumnDef>, Vec<Vec<Value>>);
+
+fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
+    let mut defs: Vec<VDef> = Vec::new();
+
+    // --- pg_namespace ---
+    defs.push((
+        "pg_namespace".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("nspname", ColumnType::Symbol),
+            col("nspowner", ColumnType::Long),
+            col("nspacl", ColumnType::Symbol),
+        ],
+        vec![
+            vec![lng(NS_PG_CATALOG), txt("pg_catalog"), lng(10), nul()],
+            vec![lng(NS_PUBLIC), txt("public"), lng(10), nul()],
+            vec![
+                lng(NS_INFO_SCHEMA),
+                txt("information_schema"),
+                lng(10),
+                nul(),
+            ],
+        ],
+    ));
+
+    // All relations (users + virtuals) for pg_class / pg_attribute.
+    #[derive(Clone)]
+    struct RelInfo {
+        name: String,
+        oid: i64,
+        namespace: i64,
+        kind: &'static str,
+        schema: Vec<ColumnDef>,
+        rows: usize,
+    }
+    let mut rels: Vec<RelInfo> = users
+        .iter()
+        .map(|u| RelInfo {
+            name: u.name.clone(),
+            oid: u.oid,
+            namespace: NS_PUBLIC,
+            kind: "r",
+            schema: u.schema.clone(),
+            rows: u.row_count,
+        })
+        .collect();
+    for vname in all_virtual_names() {
+        if vname == "tables" || vname == "columns" || vname == "schemata" {
+            continue; // bare aliases share the info-schema relations below
+        }
+        // All virtual relations live in pg_catalog: none of them may
+        // appear as user objects in `public` (psql \dt visibility).
+        let ns = NS_PG_CATALOG;
+        rels.push(RelInfo {
+            name: vname.to_string(),
+            oid: virtual_oid(vname),
+            namespace: ns,
+            kind: "r",
+            schema: virtual_schema(vname),
+            rows: 0,
+        });
+    }
+    // info-schema relations themselves, in their schema
+    for vname in ["tables", "columns", "schemata"] {
+        rels.push(RelInfo {
+            name: vname.to_string(),
+            oid: virtual_oid(vname),
+            namespace: NS_INFO_SCHEMA,
+            kind: "r",
+            schema: virtual_schema(vname),
+            rows: 0,
+        });
+    }
+
+    // --- pg_class ---
+    defs.push((
+        "pg_class".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("relname", ColumnType::Symbol),
+            col("relnamespace", ColumnType::Long),
+            col("reltype", ColumnType::Long),
+            col("reloftype", ColumnType::Long),
+            col("relowner", ColumnType::Long),
+            col("relam", ColumnType::Long),
+            col("relfilenode", ColumnType::Long),
+            col("reltablespace", ColumnType::Long),
+            col("relpages", ColumnType::Long),
+            col("reltuples", ColumnType::Float),
+            col("relallvisible", ColumnType::Long),
+            col("relallfrozen", ColumnType::Long),
+            col("reltoastrelid", ColumnType::Long),
+            col("relhasindex", ColumnType::Bool),
+            col("relisshared", ColumnType::Bool),
+            col("relpersistence", ColumnType::Symbol),
+            col("relkind", ColumnType::Symbol),
+            col("relnatts", ColumnType::Long),
+            col("relchecks", ColumnType::Long),
+            col("relhasrules", ColumnType::Bool),
+            col("relhastriggers", ColumnType::Bool),
+            col("relhassubclass", ColumnType::Bool),
+            col("relrowsecurity", ColumnType::Bool),
+            col("relforcerowsecurity", ColumnType::Bool),
+            col("relfrozenxid", ColumnType::Long),
+            col("relminmxid", ColumnType::Long),
+            col("relispopulated", ColumnType::Bool),
+            col("relreplident", ColumnType::Symbol),
+            col("relispartition", ColumnType::Bool),
+            col("relrewrite", ColumnType::Long),
+            col("relacl", ColumnType::Symbol),
+            col("reloptions", ColumnType::Symbol),
+        ],
+        rels.iter()
+            .map(|r| {
+                vec![
+                    lng(r.oid),
+                    txt(&r.name),
+                    lng(r.namespace),
+                    lng(0),
+                    lng(0),
+                    lng(10),
+                    lng(2),
+                    lng(r.oid),
+                    lng(0),
+                    lng(0),
+                    flt(r.rows as f64),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    boolean(false),
+                    boolean(false),
+                    txt("p"),
+                    txt(r.kind),
+                    lng(r.schema.len() as i64),
+                    lng(0),
+                    boolean(false),
+                    boolean(false),
+                    boolean(false),
+                    boolean(false),
+                    boolean(false),
+                    lng(0),
+                    lng(0),
+                    boolean(true),
+                    txt("d"),
+                    boolean(false),
+                    lng(0),
+                    nul(),
+                    nul(),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- pg_attribute ---
+    let mut attr_rows: Vec<Vec<Value>> = Vec::new();
+    for rel in &rels {
+        for (i, cdef) in rel.schema.iter().enumerate() {
+            attr_rows.push(vec![
+                lng(rel.oid),
+                txt(&cdef.name),
+                lng(i as i64 + 1),
+                boolean(false),
+                lng(pg_type_oid(cdef.ty)),
+                lng(typlen(cdef.ty)),
+                txt(if cdef.ty == ColumnType::Symbol {
+                    "x"
+                } else {
+                    "p"
+                }),
+                boolean(cdef.ty != ColumnType::Symbol),
+                txt("i"),
+                lng(0),
+                lng(0),
+                lng(-1),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                lng(-1),
+                lng(0),
+                txt(""),
+                txt(""),
+                txt(""),
+                boolean(false),
+                boolean(true),
+                lng(0),
+                boolean(false),
+            ]);
+        }
+    }
+    defs.push((
+        "pg_attribute".into(),
+        vec![
+            col("attrelid", ColumnType::Long),
+            col("attname", ColumnType::Symbol),
+            col("attnum", ColumnType::Long),
+            col("attnotnull", ColumnType::Bool),
+            col("atttypid", ColumnType::Long),
+            col("attlen", ColumnType::Long),
+            col("attstorage", ColumnType::Symbol),
+            col("attbyval", ColumnType::Bool),
+            col("attalign", ColumnType::Symbol),
+            col("attndims", ColumnType::Long),
+            col("attcollation", ColumnType::Long),
+            col("attstattarget", ColumnType::Long),
+            col("attacl", ColumnType::Symbol),
+            col("attoptions", ColumnType::Symbol),
+            col("attfdwoptions", ColumnType::Symbol),
+            col("attmissingval", ColumnType::Symbol),
+            col("atttypmod", ColumnType::Long),
+            col("attcacheoff", ColumnType::Long),
+            col("attcompression", ColumnType::Symbol),
+            col("attgenerated", ColumnType::Symbol),
+            col("attidentity", ColumnType::Symbol),
+            col("attisdropped", ColumnType::Bool),
+            col("attislocal", ColumnType::Bool),
+            col("attinhcount", ColumnType::Long),
+            col("atthasdef", ColumnType::Bool),
+        ],
+        attr_rows,
+    ));
+
+    // --- pg_type ---
+    let builtin_types: [(i64, &str, i64, &str); 14] = [
+        (16, "bool", 1, "B"),
+        (20, "int8", 8, "N"),
+        (21, "int2", 2, "N"),
+        (23, "int4", 4, "N"),
+        (25, "text", -1, "S"),
+        (700, "float4", 4, "N"),
+        (701, "float8", 8, "N"),
+        (1042, "bpchar", -1, "S"),
+        (1043, "varchar", -1, "S"),
+        (1114, "timestamp", 8, "D"),
+        (1184, "timestamptz", 8, "D"),
+        (19, "name", 64, "S"),
+        (26, "oid", 4, "N"),
+        (2205, "regclass", 4, "N"),
+    ];
+    defs.push((
+        "pg_type".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("typname", ColumnType::Symbol),
+            col("typnamespace", ColumnType::Long),
+            col("typowner", ColumnType::Long),
+            col("typlen", ColumnType::Long),
+            col("typbyval", ColumnType::Bool),
+            col("typtype", ColumnType::Symbol),
+            col("typcategory", ColumnType::Symbol),
+            col("typispreferred", ColumnType::Bool),
+            col("typisdefined", ColumnType::Bool),
+            col("typdelim", ColumnType::Symbol),
+            col("typrelid", ColumnType::Long),
+            col("typelem", ColumnType::Long),
+            col("typarray", ColumnType::Long),
+            col("typinput", ColumnType::Long),
+            col("typoutput", ColumnType::Long),
+            col("typreceive", ColumnType::Long),
+            col("typsend", ColumnType::Long),
+            col("typmodin", ColumnType::Long),
+            col("typmodout", ColumnType::Long),
+            col("typanalyze", ColumnType::Long),
+            col("typalign", ColumnType::Symbol),
+            col("typstorage", ColumnType::Symbol),
+            col("typnotnull", ColumnType::Bool),
+            col("typbasetype", ColumnType::Long),
+            col("typtypmod", ColumnType::Long),
+            col("typndims", ColumnType::Long),
+            col("typcollation", ColumnType::Long),
+            col("typdefaultbin", ColumnType::Symbol),
+            col("typdefault", ColumnType::Symbol),
+            col("typacl", ColumnType::Symbol),
+        ],
+        builtin_types
+            .iter()
+            .map(|(oid, name, len, cat)| {
+                vec![
+                    lng(*oid),
+                    txt(name),
+                    lng(NS_PG_CATALOG),
+                    lng(10),
+                    lng(*len),
+                    boolean(*len > 0),
+                    txt("b"),
+                    txt(cat),
+                    boolean(false),
+                    boolean(true),
+                    txt(","),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    txt("i"),
+                    txt("p"),
+                    boolean(false),
+                    lng(0),
+                    lng(-1),
+                    lng(0),
+                    lng(0),
+                    nul(),
+                    nul(),
+                    nul(),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- pg_database ---
+    defs.push((
+        "pg_database".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("datname", ColumnType::Symbol),
+            col("datdba", ColumnType::Long),
+            col("encoding", ColumnType::Long),
+            col("datlocprovider", ColumnType::Symbol),
+            col("datistemplate", ColumnType::Bool),
+            col("datallowconn", ColumnType::Bool),
+            col("datconnlimit", ColumnType::Long),
+            col("dattablespace", ColumnType::Long),
+            col("datcollate", ColumnType::Symbol),
+            col("datctype", ColumnType::Symbol),
+            col("datcollversion", ColumnType::Symbol),
+            col("datacl", ColumnType::Symbol),
+            col("daticulocale", ColumnType::Symbol),
+            col("daticurules", ColumnType::Symbol),
+        ],
+        vec![vec![
+            lng(16384),
+            txt("esuyo"),
+            lng(10),
+            lng(6),
+            txt("c"),
+            boolean(false),
+            boolean(true),
+            lng(-1),
+            lng(1663),
+            txt("C.UTF-8"),
+            txt("C.UTF-8"),
+            nul(),
+            nul(),
+            nul(),
+            nul(),
+        ]],
+    ));
+
+    // --- pg_roles / pg_user ---
+    let rolename = "esuyo";
+    defs.push((
+        "pg_roles".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("rolname", ColumnType::Symbol),
+            col("rolsuper", ColumnType::Bool),
+            col("rolinherit", ColumnType::Bool),
+            col("rolcreaterole", ColumnType::Bool),
+            col("rolcreatedb", ColumnType::Bool),
+            col("rolcanlogin", ColumnType::Bool),
+            col("rolreplication", ColumnType::Bool),
+            col("rolconnlimit", ColumnType::Long),
+            col("rolpassword", ColumnType::Symbol),
+            col("rolvaliduntil", ColumnType::Timestamp),
+            col("rolbypassrls", ColumnType::Bool),
+            col("rolconfig", ColumnType::Symbol),
+        ],
+        vec![vec![
+            lng(10),
+            txt(rolename),
+            boolean(true),
+            boolean(true),
+            boolean(false),
+            boolean(false),
+            boolean(true),
+            boolean(false),
+            lng(-1),
+            nul(),
+            nul(),
+            boolean(false),
+            nul(),
+        ]],
+    ));
+    defs.push((
+        "pg_user".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("usename", ColumnType::Symbol),
+            col("usesysid", ColumnType::Long),
+            col("usecreatedb", ColumnType::Bool),
+            col("usesuper", ColumnType::Bool),
+            col("userepl", ColumnType::Bool),
+            col("usepassword", ColumnType::Symbol),
+            col("usebypassrls", ColumnType::Bool),
+            col("passwd", ColumnType::Symbol),
+            col("valuntil", ColumnType::Timestamp),
+            col("useconfig", ColumnType::Symbol),
+        ],
+        vec![vec![
+            lng(10),
+            txt(rolename),
+            lng(10),
+            boolean(false),
+            boolean(true),
+            boolean(false),
+            nul(),
+            boolean(false),
+            nul(),
+            nul(),
+            nul(),
+        ]],
+    ));
+
+    // --- pg_settings ---
+    let settings: [(&str, &str, &str); 15] = [
+        ("server_version", "16.0 (esuyo-tsdb 0.1)", "string"),
+        ("server_encoding", "UTF8", "string"),
+        ("client_encoding", "UTF8", "string"),
+        ("DateStyle", "ISO, MDY", "string"),
+        ("TimeZone", "UTC", "string"),
+        ("integer_datetimes", "on", "bool"),
+        ("standard_conforming_strings", "on", "bool"),
+        ("search_path", "\"$user\", public", "string"),
+        ("application_name", "", "string"),
+        ("is_superuser", "on", "bool"),
+        ("IntervalStyle", "postgres", "string"),
+        ("default_transaction_read_only", "off", "bool"),
+        ("max_index_keys", "32", "int"),
+        ("default_transaction_isolation", "read committed", "string"),
+        ("transaction_isolation", "read committed", "string"),
+    ];
+    defs.push((
+        "pg_settings".into(),
+        vec![
+            col("name", ColumnType::Symbol),
+            col("setting", ColumnType::Symbol),
+            col("unit", ColumnType::Symbol),
+            col("category", ColumnType::Symbol),
+            col("short_desc", ColumnType::Symbol),
+            col("extra_desc", ColumnType::Symbol),
+            col("context", ColumnType::Symbol),
+            col("vartype", ColumnType::Symbol),
+            col("source", ColumnType::Symbol),
+            col("min_val", ColumnType::Symbol),
+            col("max_val", ColumnType::Symbol),
+            col("enumvals", ColumnType::Symbol),
+            col("boot_val", ColumnType::Symbol),
+            col("reset_val", ColumnType::Symbol),
+            col("sourcefile", ColumnType::Symbol),
+            col("sourceline", ColumnType::Long),
+        ],
+        settings
+            .iter()
+            .map(|(n, v, t)| {
+                vec![
+                    txt(n),
+                    txt(v),
+                    nul(),
+                    txt("Client Connection Defaults"),
+                    txt(n),
+                    nul(),
+                    txt("user"),
+                    txt(t),
+                    txt("default"),
+                    nul(),
+                    nul(),
+                    nul(),
+                    txt(v),
+                    txt(v),
+                    nul(),
+                    nul(),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- empty stubs with the right columns ---
+    defs.push((
+        "pg_proc".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("proname", ColumnType::Symbol),
+            col("pronamespace", ColumnType::Long),
+            col("proowner", ColumnType::Long),
+            col("prolang", ColumnType::Long),
+            col("procost", ColumnType::Float),
+            col("prorows", ColumnType::Float),
+            col("proparallel", ColumnType::Symbol),
+            col("pronargs", ColumnType::Long),
+            col("pronargtypes", ColumnType::Symbol),
+            col("proargtypes", ColumnType::Symbol),
+            col("proallargtypes", ColumnType::Symbol),
+            col("proargmodes", ColumnType::Symbol),
+            col("proargnames", ColumnType::Symbol),
+            col("proargdefaults", ColumnType::Symbol),
+            col("protrftypes", ColumnType::Symbol),
+            col("prorettype", ColumnType::Long),
+            col("prosupport", ColumnType::Long),
+            col("prokind", ColumnType::Symbol),
+            col("prosecdef", ColumnType::Bool),
+            col("proleakproof", ColumnType::Bool),
+            col("proisstrict", ColumnType::Bool),
+            col("proretset", ColumnType::Bool),
+            col("provolatile", ColumnType::Symbol),
+            col("prosrc", ColumnType::Symbol),
+            col("probin", ColumnType::Symbol),
+            col("proconfig", ColumnType::Symbol),
+            col("proacl", ColumnType::Symbol),
+        ],
+        Vec::new(),
+    ));
+    defs.push((
+        "pg_index".into(),
+        vec![
+            col("indexrelid", ColumnType::Long),
+            col("indrelid", ColumnType::Long),
+            col("indnatts", ColumnType::Long),
+            col("indnattsprops", ColumnType::Long),
+            col("indisunique", ColumnType::Bool),
+            col("indisprimary", ColumnType::Bool),
+            col("indisexclusion", ColumnType::Bool),
+            col("indimmediate", ColumnType::Bool),
+            col("indisclustered", ColumnType::Bool),
+            col("indisvalid", ColumnType::Bool),
+            col("indcheckxmin", ColumnType::Bool),
+            col("indisready", ColumnType::Bool),
+            col("indislive", ColumnType::Bool),
+            col("indisreplident", ColumnType::Bool),
+            col("indkey", ColumnType::Symbol),
+            col("indcollation", ColumnType::Symbol),
+            col("indclass", ColumnType::Symbol),
+            col("indexprs", ColumnType::Symbol),
+            col("indpred", ColumnType::Symbol),
+        ],
+        Vec::new(),
+    ));
+    defs.push((
+        "pg_constraint".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("conname", ColumnType::Symbol),
+            col("connamespace", ColumnType::Long),
+            col("contype", ColumnType::Symbol),
+            col("condeferrable", ColumnType::Bool),
+            col("condeferred", ColumnType::Bool),
+            col("convalidated", ColumnType::Bool),
+            col("conrelid", ColumnType::Long),
+            col("contypid", ColumnType::Long),
+            col("conindid", ColumnType::Long),
+            col("conparentid", ColumnType::Long),
+            col("confrelid", ColumnType::Long),
+            col("confupdtype", ColumnType::Symbol),
+            col("confdeltype", ColumnType::Symbol),
+            col("confmatchtype", ColumnType::Symbol),
+            col("conislocal", ColumnType::Bool),
+            col("coninhcount", ColumnType::Long),
+            col("connoinherit", ColumnType::Bool),
+            col("conkey", ColumnType::Symbol),
+        ],
+        Vec::new(),
+    ));
+    defs.push((
+        "pg_description".into(),
+        vec![
+            col("objoid", ColumnType::Long),
+            col("classoid", ColumnType::Long),
+            col("objsubid", ColumnType::Long),
+            col("description", ColumnType::Symbol),
+        ],
+        Vec::new(),
+    ));
+    defs.push((
+        "pg_attrdef".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("adrelid", ColumnType::Long),
+            col("adnum", ColumnType::Long),
+            col("adbin", ColumnType::Symbol),
+        ],
+        Vec::new(),
+    ));
+
+    // --- pg_am / pg_tablespace ---
+    defs.push((
+        "pg_am".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("amname", ColumnType::Symbol),
+            col("amhandler", ColumnType::Long),
+            col("amtype", ColumnType::Symbol),
+        ],
+        vec![vec![lng(2), txt("heap"), lng(0), txt("t")]],
+    ));
+    defs.push((
+        "pg_tablespace".into(),
+        vec![
+            col("oid", ColumnType::Long),
+            col("spcname", ColumnType::Symbol),
+            col("spcowner", ColumnType::Long),
+            col("spcacl", ColumnType::Symbol),
+            col("spcoptions", ColumnType::Symbol),
+        ],
+        vec![
+            vec![lng(1663), txt("pg_default"), lng(10), nul(), nul()],
+            vec![lng(1664), txt("pg_global"), lng(10), nul(), nul()],
+        ],
+    ));
+
+    // --- pg_tables view rows ---
+    defs.push((
+        "pg_tables".into(),
+        vec![
+            col("schemaname", ColumnType::Symbol),
+            col("tablename", ColumnType::Symbol),
+            col("tableowner", ColumnType::Symbol),
+            col("tablespace", ColumnType::Symbol),
+            col("hasindexes", ColumnType::Bool),
+            col("hasrules", ColumnType::Bool),
+            col("hastriggers", ColumnType::Bool),
+            col("rowsecurity", ColumnType::Bool),
+        ],
+        users
+            .iter()
+            .map(|u| {
+                vec![
+                    txt("public"),
+                    txt(&u.name),
+                    txt("esuyo"),
+                    nul(),
+                    boolean(false),
+                    boolean(false),
+                    boolean(false),
+                    boolean(false),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- information_schema.tables / columns / schemata ---
+    let tables_schema = vec![
+        col("table_catalog", ColumnType::Symbol),
+        col("table_schema", ColumnType::Symbol),
+        col("table_name", ColumnType::Symbol),
+        col("table_type", ColumnType::Symbol),
+        col("self_referencing_column_name", ColumnType::Symbol),
+        col("reference_generation", ColumnType::Symbol),
+        col("user_defined_type_catalog", ColumnType::Symbol),
+        col("user_defined_type_schema", ColumnType::Symbol),
+        col("user_defined_type_name", ColumnType::Symbol),
+        col("is_insertable_into", ColumnType::Symbol),
+        col("is_typed", ColumnType::Symbol),
+        col("commit_action", ColumnType::Symbol),
+    ];
+    let table_rows: Vec<Vec<Value>> = users
+        .iter()
+        .map(|u| {
+            vec![
+                txt("esuyo"),
+                txt("public"),
+                txt(&u.name),
+                txt("BASE TABLE"),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                txt("YES"),
+                txt("NO"),
+                nul(),
+            ]
+        })
+        .collect();
+    defs.push(("tables".into(), tables_schema, table_rows.clone()));
+
+    let columns_schema = vec![
+        col("table_catalog", ColumnType::Symbol),
+        col("table_schema", ColumnType::Symbol),
+        col("table_name", ColumnType::Symbol),
+        col("column_name", ColumnType::Symbol),
+        col("ordinal_position", ColumnType::Long),
+        col("column_default", ColumnType::Symbol),
+        col("is_nullable", ColumnType::Symbol),
+        col("data_type", ColumnType::Symbol),
+        col("character_maximum_length", ColumnType::Long),
+        col("character_octet_length", ColumnType::Long),
+        col("numeric_precision", ColumnType::Long),
+        col("numeric_precision_radix", ColumnType::Long),
+        col("numeric_scale", ColumnType::Long),
+        col("datetime_precision", ColumnType::Long),
+        col("interval_type", ColumnType::Symbol),
+        col("interval_precision", ColumnType::Long),
+        col("character_set_catalog", ColumnType::Symbol),
+        col("character_set_schema", ColumnType::Symbol),
+        col("character_set_name", ColumnType::Symbol),
+        col("collation_catalog", ColumnType::Symbol),
+        col("collation_schema", ColumnType::Symbol),
+        col("collation_name", ColumnType::Symbol),
+        col("udt_catalog", ColumnType::Symbol),
+        col("udt_schema", ColumnType::Symbol),
+        col("udt_name", ColumnType::Symbol),
+        col("is_updatable", ColumnType::Symbol),
+        col("is_insertable", ColumnType::Symbol),
+        col("is_generated", ColumnType::Symbol),
+        col("generation_expression", ColumnType::Symbol),
+        col("is_self_referencing", ColumnType::Symbol),
+        col("is_identity", ColumnType::Symbol),
+        col("identity_generation", ColumnType::Symbol),
+        col("identity_start", ColumnType::Symbol),
+        col("identity_increment", ColumnType::Symbol),
+        col("identity_maximum", ColumnType::Symbol),
+        col("identity_minimum", ColumnType::Symbol),
+        col("identity_cycle", ColumnType::Symbol),
+    ];
+    let mut column_rows: Vec<Vec<Value>> = Vec::new();
+    for u in users {
+        for (i, cdef) in u.schema.iter().enumerate() {
+            let is_num = matches!(cdef.ty, ColumnType::Long | ColumnType::Float);
+            column_rows.push(vec![
+                txt("esuyo"),
+                txt("public"),
+                txt(&u.name),
+                txt(&cdef.name),
+                lng(i as i64 + 1),
+                nul(),
+                txt("YES"),
+                txt(pg_data_type(cdef.ty)),
+                nul(),
+                nul(),
+                if cdef.ty == ColumnType::Long {
+                    lng(64)
+                } else if cdef.ty == ColumnType::Float {
+                    lng(53)
+                } else {
+                    nul()
+                },
+                if is_num { lng(2) } else { nul() },
+                if is_num { lng(0) } else { nul() },
+                if cdef.ty == ColumnType::Timestamp {
+                    lng(6)
+                } else {
+                    nul()
+                },
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                txt("pg_catalog"),
+                txt("pg_catalog"),
+                txt(pg_type_name(cdef.ty)),
+                txt("YES"),
+                txt("YES"),
+                txt("NEVER"),
+                nul(),
+                txt("NO"),
+                txt("NO"),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ]);
+        }
+    }
+    defs.push(("columns".into(), columns_schema, column_rows));
+
+    let schemata_schema = vec![
+        col("catalog_name", ColumnType::Symbol),
+        col("schema_name", ColumnType::Symbol),
+        col("schema_owner", ColumnType::Symbol),
+        col("default_character_set_catalog", ColumnType::Symbol),
+        col("default_character_set_name", ColumnType::Symbol),
+        col("default_character_set_schema", ColumnType::Symbol),
+        col("sql_path", ColumnType::Symbol),
+    ];
+    defs.push((
+        "schemata".into(),
+        schemata_schema,
+        vec![
+            vec![
+                txt("esuyo"),
+                txt("public"),
+                txt("esuyo"),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ],
+            vec![
+                txt("esuyo"),
+                txt("information_schema"),
+                txt("esuyo"),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ],
+            vec![
+                txt("esuyo"),
+                txt("pg_catalog"),
+                txt("esuyo"),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ],
+        ],
+    ));
+
+    // --- esuyo_replication (Phase 5a) ----------------------------------
+    {
+        let schema = vec![
+            col("name", ColumnType::Symbol),
+            col("value", ColumnType::Symbol),
+            col("role", ColumnType::Symbol),
+            col("term", ColumnType::Long),
+            col("node_id", ColumnType::Symbol),
+            col("leader", ColumnType::Symbol),
+            col("applied_seq", ColumnType::Long),
+            col("last_write_seq", ColumnType::Long),
+            col("wal_first_seq", ColumnType::Long),
+            col("wal_last_seq", ColumnType::Long),
+            col("ack_mode", ColumnType::Symbol),
+            col("replica_count", ColumnType::Long),
+        ];
+        let get = |k: &str, rows: &[(String, String)]| -> String {
+            rows.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let parse_i = |s: &str| -> i64 { s.parse::<i64>().unwrap_or(0) };
+        let rows: Vec<Vec<Value>> = match engine.replication() {
+            Some(state) => {
+                let status = state.status_rows();
+                let role_s = get("role", &status);
+                let term_v = parse_i(&get("term", &status));
+                let node_s = get("node_id", &status);
+                let leader_s = get("leader", &status);
+                let applied_v = parse_i(&get("applied_seq", &status));
+                let last_write_v = parse_i(&get("last_write_seq", &status));
+                let first_v = parse_i(&get("wal_first_seq", &status));
+                let last_v = parse_i(&get("wal_last_seq", &status));
+                let ack_s = get("ack_mode", &status);
+                let replicas_v = parse_i(&get("replica_count", &status));
+                status
+                    .iter()
+                    .map(|(k, v)| {
+                        vec![
+                            txt(k),
+                            txt(v),
+                            txt(&role_s),
+                            lng(term_v),
+                            txt(&node_s),
+                            txt(&leader_s),
+                            lng(applied_v),
+                            lng(last_write_v),
+                            lng(first_v),
+                            lng(last_v),
+                            txt(&ack_s),
+                            lng(replicas_v),
+                        ]
+                    })
+                    .collect()
+            }
+            None => vec![vec![
+                txt("role"),
+                txt("standalone"),
+                txt("standalone"),
+                lng(0),
+                txt(""),
+                txt(""),
+                lng(0),
+                lng(0),
+                lng(0),
+                lng(0),
+                txt("local"),
+                lng(0),
+            ]],
+        };
+        defs.push(("esuyo_replication".into(), schema, rows));
+    }
+
+    // --- empty catalog/view stubs -------------------------------------
+    // Every generated PG16 catalog (and legacy stub) not already
+    // defined above gets an empty virtual table with the generated
+    // header schema.
+    for name in all_virtual_names() {
+        if defs.iter().any(|(n, _, _)| n == name) {
+            continue;
+        }
+        defs.push((name.to_string(), virtual_schema(name), Vec::new()));
+    }
+
+    let _ = engine;
+
+    // Re-express every catalog def under its generated PG16 header
+    // schema (header order, superset of the legacy columns): rows are
+    // remapped by column name, columns the header lacks are dropped,
+    // header-only columns become NULL. Views/info-schema relations
+    // keep their hand-built schemas.
+    defs.into_iter()
+        .map(
+            |(name, schema, rows)| match generated_catalog_schema(&name) {
+                Some(final_schema) => {
+                    let rows = reorder_rows(&schema, rows, &final_schema);
+                    (name, final_schema, rows)
+                }
+                None => (name, schema, rows),
+            },
+        )
+        .collect()
+}
+
+fn virtual_schema(name: &str) -> Vec<ColumnDef> {
+    // PG16 catalogs: generated from the upstream headers.
+    if let Some(schema) = generated_catalog_schema(name) {
+        return schema;
+    }
+    // Views / information-schema relations and legacy fallbacks
+    // (column lists mirroring build_virtual_defs for pg_class rows).
+    match name {
+        "pg_namespace" => vec![
+            col("oid", ColumnType::Long),
+            col("nspname", ColumnType::Symbol),
+            col("nspowner", ColumnType::Long),
+            col("nspacl", ColumnType::Symbol),
+        ],
+        "pg_class" => vec![
+            col("oid", ColumnType::Long),
+            col("relname", ColumnType::Symbol),
+            col("relnamespace", ColumnType::Long),
+            col("reltype", ColumnType::Long),
+            col("reloftype", ColumnType::Long),
+            col("relowner", ColumnType::Long),
+            col("relam", ColumnType::Long),
+            col("relfilenode", ColumnType::Long),
+            col("reltablespace", ColumnType::Long),
+            col("relpages", ColumnType::Long),
+            col("reltuples", ColumnType::Float),
+            col("relallvisible", ColumnType::Long),
+            col("relallfrozen", ColumnType::Long),
+            col("reltoastrelid", ColumnType::Long),
+            col("relhasindex", ColumnType::Bool),
+            col("relisshared", ColumnType::Bool),
+            col("relpersistence", ColumnType::Symbol),
+            col("relkind", ColumnType::Symbol),
+            col("relnatts", ColumnType::Long),
+            col("relchecks", ColumnType::Long),
+            col("relhasrules", ColumnType::Bool),
+            col("relhastriggers", ColumnType::Bool),
+            col("relhassubclass", ColumnType::Bool),
+            col("relrowsecurity", ColumnType::Bool),
+            col("relforcerowsecurity", ColumnType::Bool),
+            col("relfrozenxid", ColumnType::Long),
+            col("relminmxid", ColumnType::Long),
+            col("relispopulated", ColumnType::Bool),
+            col("relreplident", ColumnType::Symbol),
+            col("relispartition", ColumnType::Bool),
+            col("relrewrite", ColumnType::Long),
+            col("relacl", ColumnType::Symbol),
+            col("reloptions", ColumnType::Symbol),
+        ],
+        "pg_attribute" => vec![
+            col("attrelid", ColumnType::Long),
+            col("attname", ColumnType::Symbol),
+            col("attnum", ColumnType::Long),
+            col("attnotnull", ColumnType::Bool),
+            col("atttypid", ColumnType::Long),
+            col("attlen", ColumnType::Long),
+            col("attstorage", ColumnType::Symbol),
+            col("attbyval", ColumnType::Bool),
+            col("attalign", ColumnType::Symbol),
+            col("attndims", ColumnType::Long),
+            col("attcollation", ColumnType::Long),
+            col("attstattarget", ColumnType::Long),
+            col("attacl", ColumnType::Symbol),
+            col("attoptions", ColumnType::Symbol),
+            col("attfdwoptions", ColumnType::Symbol),
+            col("attmissingval", ColumnType::Symbol),
+            col("atttypmod", ColumnType::Long),
+            col("attcacheoff", ColumnType::Long),
+            col("attcompression", ColumnType::Symbol),
+            col("attgenerated", ColumnType::Symbol),
+            col("attidentity", ColumnType::Symbol),
+            col("attisdropped", ColumnType::Bool),
+            col("attislocal", ColumnType::Bool),
+            col("attinhcount", ColumnType::Long),
+            col("atthasdef", ColumnType::Bool),
+        ],
+        "pg_type" => vec![
+            col("oid", ColumnType::Long),
+            col("typname", ColumnType::Symbol),
+            col("typnamespace", ColumnType::Long),
+            col("typowner", ColumnType::Long),
+            col("typlen", ColumnType::Long),
+            col("typbyval", ColumnType::Bool),
+            col("typtype", ColumnType::Symbol),
+            col("typcategory", ColumnType::Symbol),
+            col("typispreferred", ColumnType::Bool),
+            col("typisdefined", ColumnType::Bool),
+            col("typdelim", ColumnType::Symbol),
+            col("typrelid", ColumnType::Long),
+            col("typelem", ColumnType::Long),
+            col("typarray", ColumnType::Long),
+            col("typinput", ColumnType::Long),
+            col("typoutput", ColumnType::Long),
+            col("typreceive", ColumnType::Long),
+            col("typsend", ColumnType::Long),
+            col("typmodin", ColumnType::Long),
+            col("typmodout", ColumnType::Long),
+            col("typanalyze", ColumnType::Long),
+            col("typalign", ColumnType::Symbol),
+            col("typstorage", ColumnType::Symbol),
+            col("typnotnull", ColumnType::Bool),
+            col("typbasetype", ColumnType::Long),
+            col("typtypmod", ColumnType::Long),
+            col("typndims", ColumnType::Long),
+            col("typcollation", ColumnType::Long),
+            col("typdefaultbin", ColumnType::Symbol),
+            col("typdefault", ColumnType::Symbol),
+            col("typacl", ColumnType::Symbol),
+        ],
+        "pg_database" => vec![
+            col("oid", ColumnType::Long),
+            col("datname", ColumnType::Symbol),
+            col("datdba", ColumnType::Long),
+            col("encoding", ColumnType::Long),
+            col("datlocprovider", ColumnType::Symbol),
+            col("datistemplate", ColumnType::Bool),
+            col("datallowconn", ColumnType::Bool),
+            col("datconnlimit", ColumnType::Long),
+            col("dattablespace", ColumnType::Long),
+            col("datcollate", ColumnType::Symbol),
+            col("datctype", ColumnType::Symbol),
+            col("datcollversion", ColumnType::Symbol),
+            col("datacl", ColumnType::Symbol),
+            col("daticulocale", ColumnType::Symbol),
+            col("daticurules", ColumnType::Symbol),
+        ],
+        "pg_roles" => vec![
+            col("oid", ColumnType::Long),
+            col("rolname", ColumnType::Symbol),
+            col("rolsuper", ColumnType::Bool),
+            col("rolinherit", ColumnType::Bool),
+            col("rolcreaterole", ColumnType::Bool),
+            col("rolcreatedb", ColumnType::Bool),
+            col("rolcanlogin", ColumnType::Bool),
+            col("rolreplication", ColumnType::Bool),
+            col("rolconnlimit", ColumnType::Long),
+            col("rolpassword", ColumnType::Symbol),
+            col("rolvaliduntil", ColumnType::Timestamp),
+            col("rolbypassrls", ColumnType::Bool),
+        ],
+        "pg_user" => vec![
+            col("oid", ColumnType::Long),
+            col("usename", ColumnType::Symbol),
+            col("usesysid", ColumnType::Long),
+            col("usecreatedb", ColumnType::Bool),
+            col("usesuper", ColumnType::Bool),
+            col("userepl", ColumnType::Bool),
+            col("usepassword", ColumnType::Symbol),
+        ],
+        "pg_settings" => vec![
+            col("name", ColumnType::Symbol),
+            col("setting", ColumnType::Symbol),
+            col("unit", ColumnType::Symbol),
+            col("category", ColumnType::Symbol),
+            col("short_desc", ColumnType::Symbol),
+            col("extra_desc", ColumnType::Symbol),
+            col("context", ColumnType::Symbol),
+            col("vartype", ColumnType::Symbol),
+            col("source", ColumnType::Symbol),
+            col("min_val", ColumnType::Symbol),
+            col("max_val", ColumnType::Symbol),
+            col("enumvals", ColumnType::Symbol),
+            col("boot_val", ColumnType::Symbol),
+            col("reset_val", ColumnType::Symbol),
+            col("sourcefile", ColumnType::Symbol),
+            col("sourceline", ColumnType::Long),
+        ],
+        "pg_proc" => vec![
+            col("oid", ColumnType::Long),
+            col("proname", ColumnType::Symbol),
+            col("pronamespace", ColumnType::Long),
+            col("proowner", ColumnType::Long),
+            col("prolang", ColumnType::Long),
+            col("procost", ColumnType::Float),
+            col("prorows", ColumnType::Float),
+            col("proparallel", ColumnType::Symbol),
+            col("pronargs", ColumnType::Long),
+            col("pronargtypes", ColumnType::Symbol),
+            col("proargtypes", ColumnType::Symbol),
+            col("proallargtypes", ColumnType::Symbol),
+            col("proargmodes", ColumnType::Symbol),
+            col("proargnames", ColumnType::Symbol),
+            col("proargdefaults", ColumnType::Symbol),
+            col("protrftypes", ColumnType::Symbol),
+            col("prorettype", ColumnType::Long),
+            col("prosupport", ColumnType::Long),
+            col("prokind", ColumnType::Symbol),
+            col("prosecdef", ColumnType::Bool),
+            col("proleakproof", ColumnType::Bool),
+            col("proisstrict", ColumnType::Bool),
+            col("proretset", ColumnType::Bool),
+            col("provolatile", ColumnType::Symbol),
+            col("prosrc", ColumnType::Symbol),
+            col("probin", ColumnType::Symbol),
+            col("proconfig", ColumnType::Symbol),
+            col("proacl", ColumnType::Symbol),
+        ],
+        "pg_index" => vec![
+            col("indexrelid", ColumnType::Long),
+            col("indrelid", ColumnType::Long),
+            col("indnatts", ColumnType::Long),
+            col("indnattsprops", ColumnType::Long),
+            col("indisunique", ColumnType::Bool),
+            col("indisprimary", ColumnType::Bool),
+            col("indisexclusion", ColumnType::Bool),
+            col("indimmediate", ColumnType::Bool),
+            col("indisclustered", ColumnType::Bool),
+            col("indisvalid", ColumnType::Bool),
+            col("indcheckxmin", ColumnType::Bool),
+            col("indisready", ColumnType::Bool),
+            col("indislive", ColumnType::Bool),
+            col("indisreplident", ColumnType::Bool),
+            col("indkey", ColumnType::Symbol),
+            col("indcollation", ColumnType::Symbol),
+            col("indclass", ColumnType::Symbol),
+            col("indexprs", ColumnType::Symbol),
+            col("indpred", ColumnType::Symbol),
+        ],
+        "pg_constraint" => vec![
+            col("oid", ColumnType::Long),
+            col("conname", ColumnType::Symbol),
+            col("connamespace", ColumnType::Long),
+            col("contype", ColumnType::Symbol),
+            col("condeferrable", ColumnType::Bool),
+            col("condeferred", ColumnType::Bool),
+            col("convalidated", ColumnType::Bool),
+            col("conrelid", ColumnType::Long),
+            col("contypid", ColumnType::Long),
+            col("conindid", ColumnType::Long),
+            col("conparentid", ColumnType::Long),
+            col("confrelid", ColumnType::Long),
+            col("confupdtype", ColumnType::Symbol),
+            col("confdeltype", ColumnType::Symbol),
+            col("confmatchtype", ColumnType::Symbol),
+            col("conislocal", ColumnType::Bool),
+            col("coninhcount", ColumnType::Long),
+            col("connoinherit", ColumnType::Bool),
+            col("conkey", ColumnType::Symbol),
+        ],
+        "pg_description" => vec![
+            col("objoid", ColumnType::Long),
+            col("classoid", ColumnType::Long),
+            col("objsubid", ColumnType::Long),
+            col("description", ColumnType::Symbol),
+        ],
+        "pg_attrdef" => vec![
+            col("oid", ColumnType::Long),
+            col("adrelid", ColumnType::Long),
+            col("adnum", ColumnType::Long),
+            col("adbin", ColumnType::Symbol),
+        ],
+        "pg_am" => vec![
+            col("oid", ColumnType::Long),
+            col("amname", ColumnType::Symbol),
+            col("amhandler", ColumnType::Long),
+            col("amtype", ColumnType::Symbol),
+        ],
+        "pg_tablespace" => vec![
+            col("oid", ColumnType::Long),
+            col("spcname", ColumnType::Symbol),
+            col("spcowner", ColumnType::Long),
+            col("spcacl", ColumnType::Symbol),
+            col("spcoptions", ColumnType::Symbol),
+        ],
+        "pg_tables" => vec![
+            col("schemaname", ColumnType::Symbol),
+            col("tablename", ColumnType::Symbol),
+            col("tableowner", ColumnType::Symbol),
+            col("tablespace", ColumnType::Symbol),
+            col("hasindexes", ColumnType::Bool),
+            col("hasrules", ColumnType::Bool),
+            col("hastriggers", ColumnType::Bool),
+            col("rowsecurity", ColumnType::Bool),
+        ],
+        "tables" => vec![
+            col("table_catalog", ColumnType::Symbol),
+            col("table_schema", ColumnType::Symbol),
+            col("table_name", ColumnType::Symbol),
+            col("table_type", ColumnType::Symbol),
+            col("self_referencing_column_name", ColumnType::Symbol),
+            col("reference_generation", ColumnType::Symbol),
+            col("user_defined_type_catalog", ColumnType::Symbol),
+            col("user_defined_type_schema", ColumnType::Symbol),
+            col("user_defined_type_name", ColumnType::Symbol),
+            col("is_insertable_into", ColumnType::Symbol),
+            col("is_typed", ColumnType::Symbol),
+            col("commit_action", ColumnType::Symbol),
+        ],
+        "columns" => vec![
+            col("table_catalog", ColumnType::Symbol),
+            col("table_schema", ColumnType::Symbol),
+            col("table_name", ColumnType::Symbol),
+            col("column_name", ColumnType::Symbol),
+            col("ordinal_position", ColumnType::Long),
+        ],
+        "schemata" => vec![
+            col("catalog_name", ColumnType::Symbol),
+            col("schema_name", ColumnType::Symbol),
+            col("schema_owner", ColumnType::Symbol),
+        ],
+        "pg_extension" => vec![
+            col("oid", ColumnType::Long),
+            col("extname", ColumnType::Symbol),
+            col("extowner", ColumnType::Long),
+            col("extnamespace", ColumnType::Long),
+            col("extrelocatable", ColumnType::Bool),
+            col("extversion", ColumnType::Symbol),
+            col("extconfig", ColumnType::Symbol),
+            col("extcondition", ColumnType::Symbol),
+        ],
+        "pg_views" => vec![
+            col("schemaname", ColumnType::Symbol),
+            col("viewname", ColumnType::Symbol),
+            col("viewowner", ColumnType::Symbol),
+            col("definition", ColumnType::Symbol),
+        ],
+        "pg_indexes" => vec![
+            col("schemaname", ColumnType::Symbol),
+            col("tablename", ColumnType::Symbol),
+            col("indexname", ColumnType::Symbol),
+            col("tablespace", ColumnType::Symbol),
+            col("indexdef", ColumnType::Symbol),
+        ],
+        "pg_matviews" => vec![
+            col("schemaname", ColumnType::Symbol),
+            col("matviewname", ColumnType::Symbol),
+            col("matviewowner", ColumnType::Symbol),
+            col("tablespace", ColumnType::Symbol),
+            col("hasindexes", ColumnType::Bool),
+            col("ispopulated", ColumnType::Bool),
+            col("definition", ColumnType::Symbol),
+        ],
+        "pg_trigger" => vec![
+            col("oid", ColumnType::Long),
+            col("tgname", ColumnType::Symbol),
+            col("tgrelid", ColumnType::Long),
+            col("tgparentid", ColumnType::Long),
+            col("tgfoid", ColumnType::Long),
+            col("tgtype", ColumnType::Long),
+            col("tgenabled", ColumnType::Symbol),
+            col("tgisinternal", ColumnType::Bool),
+            col("tgconstrrelid", ColumnType::Long),
+            col("tgconstrindid", ColumnType::Long),
+            col("tgconstraint", ColumnType::Long),
+            col("tgdeferrable", ColumnType::Bool),
+            col("tginitdeferred", ColumnType::Bool),
+            col("tgnargs", ColumnType::Long),
+            col("tgattr", ColumnType::Symbol),
+            col("tgargs", ColumnType::Symbol),
+            col("tgqual", ColumnType::Symbol),
+            col("tgoldtable", ColumnType::Symbol),
+            col("tgnewtable", ColumnType::Symbol),
+        ],
+        "pg_rewrite" => vec![
+            col("oid", ColumnType::Long),
+            col("rulename", ColumnType::Symbol),
+            col("ev_class", ColumnType::Long),
+            col("ev_type", ColumnType::Symbol),
+            col("ev_enabled", ColumnType::Symbol),
+            col("is_instead", ColumnType::Bool),
+            col("ev_qual", ColumnType::Symbol),
+            col("ev_action", ColumnType::Symbol),
+        ],
+        "pg_policy" => vec![
+            col("oid", ColumnType::Long),
+            col("polname", ColumnType::Symbol),
+            col("polrelid", ColumnType::Long),
+            col("polcmd", ColumnType::Symbol),
+            col("polpermissive", ColumnType::Bool),
+            col("polroles", ColumnType::Symbol),
+            col("polqual", ColumnType::Symbol),
+            col("polwithcheck", ColumnType::Symbol),
+        ],
+        "pg_inherits" => vec![
+            col("inhrelid", ColumnType::Long),
+            col("inhparent", ColumnType::Long),
+            col("inhseqno", ColumnType::Long),
+            col("inhdetachpending", ColumnType::Bool),
+        ],
+        "pg_statistic_ext" => vec![
+            col("oid", ColumnType::Long),
+            col("stxname", ColumnType::Symbol),
+            col("stxnamespace", ColumnType::Long),
+            col("stxowner", ColumnType::Long),
+            col("stxrelid", ColumnType::Long),
+            col("stxstattarget", ColumnType::Long),
+            col("stxattrnum", ColumnType::Symbol),
+            col("stxdexprs", ColumnType::Symbol),
+            col("stxexprs", ColumnType::Symbol),
+            col("stxkind", ColumnType::Symbol),
+        ],
+        "pg_statistic_ext_data" => vec![
+            col("stxoid", ColumnType::Long),
+            col("stxdstats", ColumnType::Symbol),
+        ],
+        "pg_publication_namespace" => vec![
+            col("pnpubid", ColumnType::Long),
+            col("pnnamespace", ColumnType::Long),
+        ],
+        "pg_depend" => vec![
+            col("classid", ColumnType::Long),
+            col("objid", ColumnType::Long),
+            col("objsubid", ColumnType::Long),
+            col("refclassid", ColumnType::Long),
+            col("refobjid", ColumnType::Long),
+            col("refobjsubid", ColumnType::Long),
+            col("deptype", ColumnType::Symbol),
+        ],
+        "pg_publication" => vec![
+            col("oid", ColumnType::Long),
+            col("pubname", ColumnType::Symbol),
+            col("pubowner", ColumnType::Long),
+            col("puballtables", ColumnType::Bool),
+            col("pubinsert", ColumnType::Bool),
+            col("pubupdate", ColumnType::Bool),
+            col("pubdelete", ColumnType::Bool),
+            col("pubtruncate", ColumnType::Bool),
+            col("pubviaroot", ColumnType::Bool),
+            col("pubgenerated", ColumnType::Symbol),
+        ],
+        "pg_publication_rel" => vec![
+            col("prrelid", ColumnType::Long),
+            col("prpubid", ColumnType::Long),
+            col("prqual", ColumnType::Symbol),
+            col("prattrs", ColumnType::Symbol),
+        ],
+        // Broader psql describe net (\\do, \\dc, \\dL, \\dC, \\da,
+        // text-search \\dA*, FDW \\de*, \\dy, \\dRp/\\dRs, \\d...):
+        // empty stubs with PG16 column sets.
+        "pg_operator" => vec![
+            col("oid", ColumnType::Long),
+            col("oprname", ColumnType::Symbol),
+            col("oprnamespace", ColumnType::Long),
+            col("oprkind", ColumnType::Symbol),
+            col("oprcanmerge", ColumnType::Bool),
+            col("oprcanhash", ColumnType::Bool),
+            col("oprleft", ColumnType::Long),
+            col("oprright", ColumnType::Long),
+            col("oprresult", ColumnType::Long),
+            col("oprcom", ColumnType::Long),
+            col("oprnegate", ColumnType::Long),
+            col("oprcode", ColumnType::Long),
+            col("oprrest", ColumnType::Long),
+            col("oprjoin", ColumnType::Long),
+        ],
+        "pg_cast" => vec![
+            col("castsource", ColumnType::Long),
+            col("casttarget", ColumnType::Long),
+            col("castfunc", ColumnType::Long),
+            col("castcontext", ColumnType::Symbol),
+            col("castmethod", ColumnType::Symbol),
+        ],
+        "pg_language" => vec![
+            col("oid", ColumnType::Long),
+            col("lanname", ColumnType::Symbol),
+            col("lanowner", ColumnType::Long),
+            col("lanispltrusted", ColumnType::Bool),
+            col("lanpltrusted", ColumnType::Bool),
+            col("lanplcallfoid", ColumnType::Long),
+            col("laninline", ColumnType::Long),
+            col("lanvalidator", ColumnType::Long),
+            col("lanacl", ColumnType::Symbol),
+        ],
+        "pg_collation" => vec![
+            col("oid", ColumnType::Long),
+            col("collname", ColumnType::Symbol),
+            col("collnamespace", ColumnType::Long),
+            col("collowner", ColumnType::Long),
+            col("collprovider", ColumnType::Symbol),
+            col("collisdeterministic", ColumnType::Bool),
+            col("collencoding", ColumnType::Long),
+            col("collcollate", ColumnType::Symbol),
+            col("collctype", ColumnType::Symbol),
+            col("colliculocale", ColumnType::Symbol),
+            col("collicurules", ColumnType::Symbol),
+            col("collversion", ColumnType::Symbol),
+        ],
+        "pg_conversion" => vec![
+            col("oid", ColumnType::Long),
+            col("conname", ColumnType::Symbol),
+            col("connamespace", ColumnType::Long),
+            col("conowner", ColumnType::Long),
+            col("conforserver", ColumnType::Bool),
+            col("conproc", ColumnType::Long),
+            col("condefault", ColumnType::Bool),
+            col("conforencoding", ColumnType::Long),
+            col("contoencoding", ColumnType::Long),
+        ],
+        "pg_aggregate" => vec![
+            col("oid", ColumnType::Long),
+            col("aggfnoid", ColumnType::Long),
+            col("aggkind", ColumnType::Symbol),
+            col("aggnumdirectargs", ColumnType::Long),
+            col("aggtransfn", ColumnType::Long),
+            col("aggfinalfn", ColumnType::Long),
+            col("aggcombinefn", ColumnType::Long),
+            col("aggserialfn", ColumnType::Long),
+            col("aggdeserialfn", ColumnType::Long),
+            col("aggfinalextra", ColumnType::Bool),
+            col("aggfinalmodify", ColumnType::Symbol),
+            col("aggsortop", ColumnType::Long),
+            col("aggtranstype", ColumnType::Long),
+            col("aggtransspace", ColumnType::Long),
+            col("aggmtransfn", ColumnType::Long),
+            col("aggminputfn", ColumnType::Long),
+            col("aggminvtransfn", ColumnType::Long),
+            col("aggmfinalfn", ColumnType::Long),
+            col("aggfinalspace", ColumnType::Long),
+            col("aggmtransspace", ColumnType::Long),
+            col("agginitval", ColumnType::Symbol),
+            col("aggminitval", ColumnType::Symbol),
+        ],
+        "pg_ts_config" => vec![
+            col("oid", ColumnType::Long),
+            col("cfgname", ColumnType::Symbol),
+            col("cfgnamespace", ColumnType::Long),
+            col("cfgowner", ColumnType::Long),
+            col("cfgparser", ColumnType::Long),
+        ],
+        "pg_ts_dict" => vec![
+            col("oid", ColumnType::Long),
+            col("dictname", ColumnType::Symbol),
+            col("dictnamespace", ColumnType::Long),
+            col("dictowner", ColumnType::Long),
+            col("dicttemplate", ColumnType::Long),
+            col("dictinitoption", ColumnType::Symbol),
+        ],
+        "pg_ts_parser" => vec![
+            col("oid", ColumnType::Long),
+            col("prsname", ColumnType::Symbol),
+            col("prsnamespace", ColumnType::Long),
+            col("prsstart", ColumnType::Long),
+            col("prstoken", ColumnType::Long),
+            col("prsend", ColumnType::Long),
+            col("prsheadline", ColumnType::Long),
+            col("prslextype", ColumnType::Long),
+        ],
+        "pg_ts_template" => vec![
+            col("oid", ColumnType::Long),
+            col("tmplname", ColumnType::Symbol),
+            col("tmplnamespace", ColumnType::Long),
+            col("tmplinit", ColumnType::Long),
+            col("tmpllexize", ColumnType::Long),
+        ],
+        "pg_foreign_data_wrapper" => vec![
+            col("oid", ColumnType::Long),
+            col("fdwname", ColumnType::Symbol),
+            col("fdwowner", ColumnType::Long),
+            col("fdwhandler", ColumnType::Long),
+            col("fdwvalidator", ColumnType::Long),
+            col("fdwacl", ColumnType::Symbol),
+            col("fdwoptions", ColumnType::Symbol),
+        ],
+        "pg_foreign_server" => vec![
+            col("oid", ColumnType::Long),
+            col("srvname", ColumnType::Symbol),
+            col("srvowner", ColumnType::Long),
+            col("srvfdw", ColumnType::Long),
+            col("srvtype", ColumnType::Symbol),
+            col("srvversion", ColumnType::Symbol),
+            col("srvacl", ColumnType::Symbol),
+            col("srvoptions", ColumnType::Symbol),
+        ],
+        "pg_user_mapping" => vec![
+            col("oid", ColumnType::Long),
+            col("umuser", ColumnType::Long),
+            col("umserver", ColumnType::Long),
+            col("umoptions", ColumnType::Symbol),
+        ],
+        "pg_event_trigger" => vec![
+            col("oid", ColumnType::Long),
+            col("evtname", ColumnType::Symbol),
+            col("evtevent", ColumnType::Symbol),
+            col("evtowner", ColumnType::Long),
+            col("evtenabled", ColumnType::Symbol),
+            col("evtfoid", ColumnType::Long),
+            col("evttags", ColumnType::Symbol),
+        ],
+        "pg_subscription" => vec![
+            col("oid", ColumnType::Long),
+            col("subdbid", ColumnType::Long),
+            col("subname", ColumnType::Symbol),
+            col("subowner", ColumnType::Long),
+            col("subenabled", ColumnType::Bool),
+            col("subbinary", ColumnType::Bool),
+            col("substream", ColumnType::Symbol),
+            col("subtwophasestate", ColumnType::Symbol),
+            col("subdisableonerr", ColumnType::Bool),
+            col("subconninfo", ColumnType::Symbol),
+            col("subslotname", ColumnType::Symbol),
+            col("subsynccommit", ColumnType::Symbol),
+            col("subpublications", ColumnType::Symbol),
+        ],
+        "pg_largeobject_metadata" => vec![
+            col("oid", ColumnType::Long),
+            col("lomowner", ColumnType::Long),
+            col("lomacl", ColumnType::Symbol),
+        ],
+        "pg_foreign_table" => vec![
+            col("ftrelid", ColumnType::Long),
+            col("ftserver", ColumnType::Long),
+            col("ftoptions", ColumnType::Symbol),
+        ],
+        "pg_db_role_setting" => vec![
+            col("setdatabase", ColumnType::Long),
+            col("setrole", ColumnType::Long),
+            col("setconfig", ColumnType::Symbol),
+        ],
+        "pg_opclass" => vec![
+            col("oid", ColumnType::Long),
+            col("opcname", ColumnType::Symbol),
+            col("opcnamespace", ColumnType::Long),
+            col("opcowner", ColumnType::Long),
+            col("opcmethod", ColumnType::Long),
+            col("opcdefault", ColumnType::Bool),
+            col("opckeytype", ColumnType::Long),
+        ],
+        "pg_opfamily" => vec![
+            col("oid", ColumnType::Long),
+            col("opfname", ColumnType::Symbol),
+            col("opfnamespace", ColumnType::Long),
+            col("opfowner", ColumnType::Long),
+            col("opfmethod", ColumnType::Long),
+        ],
+        // system_views.sql views handled as empty stubs (pg_roles /
+        // pg_user / pg_tables / pg_settings are populated in
+        // build_virtual_defs instead).
+        "pg_shadow" => vec![
+            col("usename", ColumnType::Symbol),
+            col("usesysid", ColumnType::Long),
+            col("usecreatedb", ColumnType::Bool),
+            col("usesuper", ColumnType::Bool),
+            col("userepl", ColumnType::Bool),
+            col("usebypassrls", ColumnType::Bool),
+            col("passwd", ColumnType::Symbol),
+            col("valuntil", ColumnType::Timestamp),
+            col("useconfig", ColumnType::Symbol),
+        ],
+        "pg_group" => vec![
+            col("groname", ColumnType::Symbol),
+            col("grosysid", ColumnType::Long),
+            col("grolist", ColumnType::Symbol),
+        ],
+        "pg_policies" => vec![
+            col("schemaname", ColumnType::Symbol),
+            col("tablename", ColumnType::Symbol),
+            col("policyname", ColumnType::Symbol),
+            col("permissive", ColumnType::Symbol),
+            col("roles", ColumnType::Symbol),
+            col("cmd", ColumnType::Symbol),
+            col("qual", ColumnType::Symbol),
+            col("with_check", ColumnType::Symbol),
+        ],
+        "pg_rules" => vec![
+            col("schemaname", ColumnType::Symbol),
+            col("tablename", ColumnType::Symbol),
+            col("rulename", ColumnType::Symbol),
+            col("definition", ColumnType::Symbol),
+        ],
+        // system_views.sql view over pg_user_mapping/pg_foreign_server
+        // (referenced by describe.c's \des listing); empty stub.
+        "pg_user_mappings" => vec![
+            col("umid", ColumnType::Long),
+            col("srvid", ColumnType::Long),
+            col("srvname", ColumnType::Symbol),
+            col("umuser", ColumnType::Long),
+            col("usename", ColumnType::Symbol),
+            col("umoptions", ColumnType::Symbol),
+        ],
+        _ => vec![col("oid", ColumnType::Long)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_count_variants() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        let p = e
+            .prepare("SELECT x FROM t WHERE ts > $1 AND x < $2")
+            .expect("prepare");
+        assert_eq!(p.param_count, 2);
+        let p2 = e
+            .prepare("SELECT x FROM t LIMIT $1")
+            .expect("limit prepare");
+        assert_eq!(p2.param_count, 1);
+    }
+
+    #[test]
+    fn execute_params_typed_literals() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 1.5)")
+            .expect("insert");
+        let r = e
+            .execute_params(
+                "SELECT px FROM t WHERE sym = $1 AND px > $2",
+                &[Value::Text("AAPL".into()), Value::Float(1.0)],
+            )
+            .expect("exec params");
+        match r {
+            QueryResult::Rows(rs) => {
+                assert_eq!(rs.row_count(), 1);
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("1.5".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        // Timestamp-typed parameter via hint.
+        let r2 = e
+            .execute_params_typed(
+                "SELECT count(*) FROM t WHERE ts >= $1",
+                &[Value::Timestamp(0)],
+                &[Some(OID_TIMESTAMP)],
+            )
+            .expect("exec ts param");
+        match r2 {
+            QueryResult::Rows(rs) => assert_eq!(rs.row_count(), 1),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        // Wrong arity is an error, not a panic.
+        assert!(e
+            .execute_params("SELECT $1, $2", &[Value::Long(1)])
+            .is_err());
+    }
+
+    #[test]
+    fn virtual_catalog_tables() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        match e.execute("SELECT relname FROM pg_class WHERE relname = 't'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("t".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match e.execute(
+            "SELECT attname FROM pg_attribute WHERE attrelid = 't'::regclass ORDER BY attnum",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                assert_eq!(rows.len(), 2);
+            }
+            other => panic!("expected attribute rows, got {other:?}"),
+        }
+        let oid = table_oid(&e, "t");
+        assert!(
+            (USER_OID_BASE..USER_OID_BASE + USER_OID_RANGE).contains(&oid),
+            "user oid in u32-safe range: {oid}"
+        );
+        assert!((0..4_294_967_295).contains(&oid));
+        // Stable while the table exists, even if an earlier-sorting
+        // table appears afterwards.
+        e.execute("CREATE TABLE aaa (ts TIMESTAMP, x LONG)")
+            .expect("create aaa");
+        assert_eq!(table_oid(&e, "t"), oid);
+        assert_ne!(table_oid(&e, "aaa"), oid);
+    }
+
+    #[test]
+    fn pg_isms() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 1.0), ('2026-12-11 10:01:00', 'MSFT', 2.0)")
+            .expect("insert");
+        // regex match via ~ operator
+        match e.execute("SELECT sym FROM t WHERE sym ~ '^AA'") {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+            other => panic!("regex: {other:?}"),
+        }
+        // = ANY(literal array)
+        match e.execute("SELECT count(*) FROM t WHERE sym = ANY(ARRAY['AAPL','MSFT'])") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("2".into())]])
+            }
+            other => panic!("any: {other:?}"),
+        }
+        // extract epoch is float seconds
+        match e.execute("SELECT extract(epoch FROM ts) FROM t ORDER BY ts LIMIT 1") {
+            Ok(QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                assert_eq!(rows.len(), 1);
+                let v: f64 = rows[0][0].as_deref().unwrap_or("").parse().unwrap_or(0.0);
+                assert!(v > 0.0, "epoch {v}");
+            }
+            other => panic!("epoch: {other:?}"),
+        }
+        // COLLATE ignored
+        match e.execute("SELECT sym FROM t WHERE sym = 'AAPL' COLLATE pg_catalog.default") {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+            other => panic!("collate: {other:?}"),
+        }
+        // pgjdbc getSchemas/getTypeInfo shapes: current_schemas subscript
+        // and ANY(current_schemas(...)).
+        match e.execute(
+            "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname <> 'pg_toast' \
+             AND (nspname !~ '^pg_temp_' OR nspname = (pg_catalog.current_schemas(true))[1]) \
+             AND (nspname !~ '^pg_toast_temp_' \
+             OR nspname = replace((pg_catalog.current_schemas(true))[1], 'pg_temp_', 'pg_toast_temp_'))",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                assert!(
+                    rows.iter().any(|r| r[0].as_deref() == Some("public")),
+                    "schemas: {rows:?}"
+                );
+            }
+            other => panic!("current_schemas subscript: {other:?}"),
+        }
+        match e.execute(
+            "SELECT typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n \
+             ON t.typnamespace = n.oid WHERE t.typname = 'float8' \
+             AND (n.nspname = 'pg_catalog' OR n.nspname = ANY(current_schemas(true)))",
+        ) {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+            other => panic!("ANY current_schemas: {other:?}"),
+        }
+        // pgjdbc getColumns shape pieces: attisdropped filter + nullif.
+        match e.execute(
+            "SELECT attname FROM pg_attribute WHERE NOT attisdropped AND attnum > 0 ORDER BY attnum",
+        ) {
+            Ok(QueryResult::Rows(rs)) => assert!(rs.row_count() >= 3),
+            other => panic!("attisdropped: {other:?}"),
+        }
+        match e.execute("SELECT nullif(attidentity, '') FROM pg_attribute LIMIT 1") {
+            Ok(QueryResult::Rows(_)) => {}
+            other => panic!("nullif: {other:?}"),
+        }
+        // generate_series table function + cacheSQLTypes shape.
+        match e.execute("SELECT r FROM generate_series(1, 3) AS s(r) ORDER BY r") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(
+                    rs.to_text_rows(),
+                    vec![
+                        vec![Some("1".into())],
+                        vec![Some("2".into())],
+                        vec![Some("3".into())]
+                    ]
+                );
+            }
+            other => panic!("generate_series: {other:?}"),
+        }
+        match e.execute(
+            "SELECT typinput='pg_catalog.array_in'::regproc AS is_array, typtype, typname, pg_type.oid \
+             FROM pg_catalog.pg_type \
+             LEFT JOIN (SELECT ns.oid AS nspoid, ns.nspname, r.r FROM pg_namespace AS ns \
+             JOIN (SELECT s.r, (current_schemas(false))[s.r] AS nspname \
+             FROM generate_series(1, array_upper(current_schemas(false), 1)) AS s(r)) AS r \
+             USING (nspname)) AS sp ON sp.nspoid = typnamespace \
+             ORDER BY pg_type.oid DESC",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                assert!(rs.row_count() >= 14, "cache rows {}", rs.row_count());
+            }
+            other => panic!("cacheSQLTypes shape: {other:?}"),
+        }
+        // pgjdbc getTypeInfo shape: correlated relkind subquery on typrelid.
+        match e.execute(
+            "SELECT t.typname, t.oid FROM pg_catalog.pg_type t \
+             JOIN pg_catalog.pg_namespace n ON (t.typnamespace = n.oid) \
+             WHERE n.nspname != 'pg_toast' AND (t.typrelid = 0 OR \
+             (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid)) \
+             AND has_type_privilege(t.oid, 'USAGE')",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                assert!(rs.row_count() >= 14, "typeinfo rows {}", rs.row_count());
+            }
+            other => panic!("getTypeInfo shape: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn correlated_subquery_rewrite_and_wildcard_guard() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 2)")
+            .expect("insert");
+        // Explicit projection: narrow correlated EXISTS (the psql
+        // describe shape) is rewritten and returns only named columns.
+        match e
+            .execute("SELECT x.sym FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)")
+        {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(
+                    rs.column_names()
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    vec!["sym"]
+                );
+                assert_eq!(rs.row_count(), 1);
+            }
+            other => panic!("explicit correlated EXISTS: {other:?}"),
+        }
+        // Wildcard projection: rewrite is skipped so the derived
+        // helper columns cannot leak; the planner reports Unsupported.
+        match e.execute("SELECT * FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)") {
+            Err(crate::Error::Unsupported(_)) => {}
+            other => panic!("wildcard correlated EXISTS must be Unsupported, got {other:?}"),
+        }
+    }
+}

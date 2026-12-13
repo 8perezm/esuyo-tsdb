@@ -1,0 +1,2024 @@
+//! Per-client gateway sessions: startup packet + client auth
+//! termination (SCRAM-SHA-256 server, MD5, cleartext, trust), then a
+//! batch loop. A *batch* is a simple `Query`, or the extended-protocol
+//! messages up to and including `Sync`. Each batch is classified,
+//! routed (leader / eligible replica / pinned backend), replayed onto
+//! the chosen backend (prepared statements + session SETs), and the
+//! backend's messages are streamed back verbatim — except
+//! `ParameterStatus`, of which only `esuyo_last_write_seq` is
+//! forwarded (and remembered for read-your-writes verification).
+//!
+//! Failure semantics: a read-class unpinned batch whose backend dies
+//! before anything was forwarded to the client is retried once on
+//! another node; writes are never retried; a dead backend mid-batch
+//! after forwarding yields SQLSTATE `08006`; no eligible leader for a
+//! leader-bound batch yields `57P03`.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use super::backend::{filter_options, BackendConn, BackendStartParams, PumpError};
+use super::classify::{
+    classify_one, detect_virtual, extract_hint, split_statements, Class, Consistency, Hint,
+    VirtualQuery,
+};
+use super::proto::{
+    self, md5_password_response, parse_bind, parse_close, parse_describe, parse_execute,
+    parse_parameter_status, parse_parse, parse_query, read_cstr, GwError, GwResult,
+};
+use super::{CancelRegistry, CancelTarget, ClusterState, GatewayConfig, NodeInfo, PidAllocator};
+use crate::pg::AuthMode;
+
+// ---------------------------------------------------------------------
+// Wire-level batch representation
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct FrontendMsg {
+    tag: u8,
+    payload: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedStmt {
+    /// Full Parse frame (tag + length + payload) for replay.
+    frame: Vec<u8>,
+    class: Class,
+    hint: Option<Hint>,
+    virtual_kind: Option<VirtualQuery>,
+    hash: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PortalInfo {
+    statement: String,
+    node: Option<usize>,
+    suspended: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RouteDecision {
+    /// Any node per consistency rules (reads, session SETs, BEGIN READ ONLY).
+    ReadRoute,
+    /// Must go to the leader.
+    LeaderBound,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct BatchPlan {
+    decision: RouteDecision,
+    hint: Option<Hint>,
+    /// Execute of a suspended portal pins the batch to that node.
+    suspended_pin: Option<usize>,
+    /// Portal executed by this batch (for suspension bookkeeping).
+    execute_portal: Option<String>,
+    /// All executed/referenced statements are gateway-virtual.
+    virtual_batch: bool,
+    /// Batch actually executes something (Execute or simple Query) —
+    /// gates the per-node read/write counters.
+    executes: bool,
+    /// Batch contains a Parse (prepare-only batches).
+    has_parse: bool,
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+// ---------------------------------------------------------------------
+// Session state
+// ---------------------------------------------------------------------
+
+struct Session {
+    cluster: std::sync::Arc<ClusterState>,
+    cfg: std::sync::Arc<GatewayConfig>,
+    registry: CancelRegistry,
+    backends: HashMap<usize, BackendConn>,
+    /// Per-backend prepared-statement definitions (name -> query hash)
+    /// as last known on that connection.
+    backend_stmt_hashes: HashMap<usize, HashMap<String, u64>>,
+    statements: HashMap<String, RecordedStmt>,
+    portals: HashMap<String, PortalInfo>,
+    tx_status: u8,
+    tx_pin: Option<usize>,
+    consistency: Consistency,
+    last_write_seq: u64,
+    /// Raw SQL of session SETs to replay onto backend connections.
+    /// Append-only (consecutive duplicates coalesced): replay order
+    /// must end at the client's latest value for every parameter.
+    session_sets: Vec<String>,
+    /// Per-backend count of `session_sets` already applied on that
+    /// backend connection (Phase 7e). Fresh connections replay all
+    /// recorded sets in `get_backend`; already-connected backends
+    /// are synced with the missing tail in `attempt_on_node` before
+    /// the client batch is sent. Without this, a SHOW/SELECT routed
+    /// to a pre-existing backend connection returned that backend's
+    /// startup/default session state, not the client's SETs.
+    backend_sets_applied: HashMap<usize, usize>,
+    start_params: BackendStartParams,
+    pid: i32,
+    spread_counter: u64,
+}
+
+impl Session {
+    fn log(&self, msg: &str) {
+        if self.cfg.log_routing {
+            eprintln!("[gateway] {msg}");
+        }
+    }
+
+    fn pick(&mut self, candidates: &[usize]) -> Option<usize> {
+        if candidates.is_empty() {
+            return None;
+        }
+        self.spread_counter = self.spread_counter.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mix = nanos ^ self.spread_counter.rotate_left(23);
+        candidates.get((mix as usize) % candidates.len()).copied()
+    }
+
+    /// Node spec for routing results of a fresh snapshot.
+    fn leader(&self, infos: &[NodeInfo]) -> Option<usize> {
+        ClusterState::leader_from(infos)
+    }
+
+    async fn get_backend(&mut self, node: usize) -> GwResult<BackendConn> {
+        if let Some(conn) = self.backends.remove(&node) {
+            return Ok(conn);
+        }
+        let spec = self
+            .cluster
+            .node_spec(node)
+            .ok_or_else(|| GwError::Protocol(format!("unknown node {node}")))?;
+        let sets = self.session_sets.clone();
+        let mut conn =
+            BackendConn::connect(node, spec.pg_addr, &self.cfg, &self.start_params).await?;
+        // Replay session SETs recorded from the client.
+        for sql in &sets {
+            match conn
+                .internal_simple_query(sql, Duration::from_secs(5))
+                .await
+            {
+                Ok(_) => {}
+                Err(GwError::Closed) | Err(GwError::Io(_)) => {
+                    return Err(GwError::Closed);
+                }
+                Err(_) => { /* SQL-level refusal: ignore, best effort */ }
+            }
+        }
+        self.backend_stmt_hashes.entry(node).or_default();
+        self.backend_sets_applied.insert(node, sets.len());
+        Ok(conn)
+    }
+
+    /// Apply any recorded session SETs this backend connection has
+    /// not seen yet (in record order), before a client batch runs on
+    /// it. `Err(())` = transport failure (caller treats the attempt
+    /// as transport-failed before anything was forwarded).
+    async fn sync_session_sets(&mut self, node: usize, conn: &mut BackendConn) -> Result<(), ()> {
+        let applied = self.backend_sets_applied.get(&node).copied().unwrap_or(0);
+        if applied >= self.session_sets.len() {
+            return Ok(());
+        }
+        let tail: Vec<String> = self.session_sets[applied..].to_vec();
+        for sql in &tail {
+            match conn
+                .internal_simple_query(sql, Duration::from_secs(5))
+                .await
+            {
+                Ok(_) => {}
+                Err(GwError::Closed) | Err(GwError::Io(_)) => return Err(()),
+                Err(_) => { /* SQL-level refusal: ignore, best effort (as connect replay) */ }
+            }
+        }
+        let total = self.session_sets.len();
+        self.backend_sets_applied.insert(node, total);
+        Ok(())
+    }
+
+    fn put_backend(&mut self, node: usize, conn: BackendConn) {
+        self.backends.insert(node, conn);
+    }
+
+    async fn discard_backend(&mut self, node: usize, conn: BackendConn) {
+        self.backend_sets_applied.remove(&node);
+        let mut c = conn;
+        c.close().await;
+    }
+
+    /// Verify `seq` is visible on `node` (snapshot fast-path, else the
+    /// backend's `esuyo_wait_for_seq`). Returns true when verified.
+    async fn verify_seq(&mut self, node: usize, seq: u64, infos: &[NodeInfo]) -> bool {
+        if info_applied(infos, node) >= seq && seq > 0 {
+            return true;
+        }
+        let budget_ms = self.cfg.wait_for_seq_timeout_ms;
+        match self.get_backend(node).await {
+            Ok(mut conn) => {
+                let res = conn.wait_for_seq(seq, budget_ms).await;
+                match res {
+                    Ok(true) => {
+                        self.put_backend(node, conn);
+                        true
+                    }
+                    Ok(false) => {
+                        self.put_backend(node, conn);
+                        false
+                    }
+                    Err(_) => {
+                        self.cluster.mark_unhealthy(node).await;
+                        self.discard_backend(node, conn).await;
+                        self.backend_stmt_hashes.remove(&node);
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn info_applied(infos: &[NodeInfo], idx: usize) -> u64 {
+    infos
+        .iter()
+        .find(|i| i.idx == idx)
+        .map(|i| i.applied_seq)
+        .unwrap_or(0)
+}
+
+/// Extract `-c esuyo.consistency=<v>` from a startup `options` string.
+fn extract_consistency_option(options: &str) -> Option<String> {
+    let tokens: Vec<&str> = options.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-c" {
+            if let Some(assign) = tokens.get(i + 1) {
+                if let Some((name, value)) = assign.split_once('=') {
+                    if name.eq_ignore_ascii_case("esuyo.consistency") {
+                        return Some(value.trim_matches('\'').to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if assign.eq_ignore_ascii_case("esuyo.consistency") {
+                    if let Some(v) = tokens.get(i + 2) {
+                        return Some(v.trim_matches('\'').to_string());
+                    }
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------
+// Connection entry: startup negotiation + auth termination
+// ---------------------------------------------------------------------
+
+struct StartupParams {
+    user: String,
+    database: Option<String>,
+    application_name: Option<String>,
+    client_encoding: Option<String>,
+    options: String,
+}
+
+pub async fn handle_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    cluster: std::sync::Arc<ClusterState>,
+    cfg: std::sync::Arc<GatewayConfig>,
+    registry: CancelRegistry,
+    pid_alloc: std::sync::Arc<PidAllocator>,
+) -> GwResult<()> {
+    // ---- negotiation loop (TLS/GSS are refused with 'N') ----
+    let params = loop {
+        let mut len_buf = [0u8; 4];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(GwError::Io(e)),
+        }
+        let len = i32::from_be_bytes(len_buf);
+        if len < 4 || len as usize > 1_048_576 {
+            return Err(GwError::Protocol(format!(
+                "absurd startup packet length {len}"
+            )));
+        }
+        let mut body = vec![0u8; (len - 4) as usize];
+        stream.read_exact(&mut body).await.map_err(GwError::Io)?;
+        if body.len() < 4 {
+            return Err(GwError::Protocol("short startup packet".into()));
+        }
+        let code = i32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4]));
+        match code {
+            80877103 | 80877104 => {
+                // SSLRequest / GSSENCRequest: we do not offer TLS.
+                stream.write_all(b"N").await.map_err(GwError::Io)?;
+                stream.flush().await.map_err(GwError::Io)?;
+                continue;
+            }
+            80877102 => {
+                // CancelRequest: [len][code][pid][secret]
+                if body.len() >= 12 {
+                    let cpid = i32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4]));
+                    let csecret = i32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4]));
+                    super::try_cancel(&mut stream, cpid, csecret, &registry).await;
+                }
+                return Ok(());
+            }
+            196608 => {
+                let mut pos = 4usize;
+                let mut map: HashMap<String, String> = HashMap::new();
+                while pos < body.len() {
+                    let Some(k) = read_cstr(&body, &mut pos) else {
+                        break;
+                    };
+                    if k.is_empty() {
+                        break;
+                    }
+                    let v = read_cstr(&body, &mut pos).unwrap_or_default();
+                    map.insert(k, v);
+                }
+                break StartupParams {
+                    user: map.remove("user").unwrap_or_default(),
+                    database: map.remove("database"),
+                    application_name: map.remove("application_name"),
+                    client_encoding: map.remove("client_encoding"),
+                    options: map.remove("options").unwrap_or_default(),
+                };
+            }
+            other => {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "08P01",
+                        "FATAL",
+                        &format!("unsupported frontend protocol version {other:#x}"),
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    };
+
+    // Only the configured user may terminate at the gateway.
+    if params.user != cfg.user {
+        let _ = proto::write_raw(
+            &mut stream,
+            &proto::msg_error_response(
+                "28000",
+                "FATAL",
+                &format!("role \"{}\" does not exist", params.user),
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+
+    // ---- consistency from startup options (validated eagerly) ----
+    let mut consistency = Consistency::ReadYourWrites;
+    if let Some(v) = extract_consistency_option(&params.options) {
+        match Consistency::parse(&v) {
+            Some(c) => consistency = c,
+            None => {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "08P01",
+                        "FATAL",
+                        &format!("invalid esuyo.consistency value \"{v}\""),
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
+
+    let password = cfg.password.clone().unwrap_or_default();
+
+    // ---- auth termination ----
+    match cfg.auth {
+        AuthMode::Trust => {
+            if !peer.ip().is_loopback() {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "28000",
+                        "FATAL",
+                        "trust authentication is only permitted from loopback",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            proto::write_raw(&mut stream, &proto::msg_authentication_ok())
+                .await
+                .map_err(|_| GwError::Closed)?;
+        }
+        AuthMode::Cleartext => {
+            proto::write_raw(&mut stream, &proto::msg_authentication_cleartext())
+                .await
+                .map_err(|_| GwError::Closed)?;
+            match read_password(&mut stream, cfg.max_frame_bytes).await {
+                Some(got) if got == password => {
+                    let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
+                }
+                _ => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_error_response(
+                            "28P01",
+                            "FATAL",
+                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+        AuthMode::Md5 => {
+            let rb = proto::random_bytes(4);
+            let mut salt = [0u8; 4];
+            salt.copy_from_slice(&rb[..4.min(rb.len())]);
+            proto::write_raw(&mut stream, &proto::msg_authentication_md5(&salt))
+                .await
+                .map_err(|_| GwError::Closed)?;
+            let expected = md5_password_response(&cfg.user, &password, &salt);
+            match read_password(&mut stream, cfg.max_frame_bytes).await {
+                Some(got) if got == expected => {
+                    let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
+                }
+                _ => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_error_response(
+                            "28P01",
+                            "FATAL",
+                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+        AuthMode::Scram => {
+            if cfg.password.is_none() {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "28000",
+                        "FATAL",
+                        "gateway SCRAM authentication requires a configured password",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            proto::write_raw(&mut stream, &proto::msg_authentication_sasl())
+                .await
+                .map_err(|_| GwError::Closed)?;
+            let (mech, initial) = match read_frame_payload(&mut stream, cfg.max_frame_bytes).await {
+                Some(p) => {
+                    let mut pos = 0;
+                    let mech = read_cstr(&p, &mut pos).unwrap_or_default();
+                    let data = if p.len() >= pos + 4 {
+                        let n = i32::from_be_bytes(p[pos..pos + 4].try_into().unwrap_or([0; 4]))
+                            as usize;
+                        p.get(pos + 4..pos + 4 + n).unwrap_or(&[]).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    (mech, data)
+                }
+                None => return Ok(()),
+            };
+            if mech != "SCRAM-SHA-256" {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "28000",
+                        "FATAL",
+                        "SCRAM-SHA-256 is the only supported SASL mechanism",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            let Some((gs2, bare, scram_user, nonce)) = proto::parse_client_first(&initial) else {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "28000",
+                        "FATAL",
+                        "malformed SCRAM client-first message",
+                    ),
+                )
+                .await;
+                return Ok(());
+            };
+            // Empty SCRAM username = use the startup-packet user
+            // (already validated against cfg.user above).
+            if !scram_user.is_empty() && scram_user != cfg.user {
+                let _ = proto::write_raw(
+                    &mut stream,
+                    &proto::msg_error_response(
+                        "28000",
+                        "FATAL",
+                        &format!("role \"{scram_user}\" does not exist"),
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            let (server_first, state) = proto::scram_server_first(&password, &nonce, &bare, &gs2);
+            proto::write_raw(
+                &mut stream,
+                &proto::msg_authentication_sasl_continue(&server_first),
+            )
+            .await
+            .map_err(|_| GwError::Closed)?;
+            let final_msg = match read_frame_payload(&mut stream, cfg.max_frame_bytes).await {
+                Some(p) => p,
+                None => return Ok(()),
+            };
+            match proto::scram_verify_client_final2(&state, &server_first, &final_msg) {
+                Some(server_final) => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_authentication_sasl_final(&server_final),
+                    )
+                    .await;
+                    let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
+                }
+                None => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_error_response(
+                            "28P01",
+                            "FATAL",
+                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // ---- session identity + greeting ----
+    let (pid, secret) = pid_alloc.alloc();
+    {
+        let mut reg = registry.lock().await;
+        reg.insert(pid, None);
+    }
+    let mut greeting: Vec<u8> = Vec::new();
+    greeting.extend_from_slice(&proto::msg_parameter_status("server_version", "16.0"));
+    greeting.extend_from_slice(&proto::msg_parameter_status("server_encoding", "UTF8"));
+    greeting.extend_from_slice(&proto::msg_parameter_status(
+        "client_encoding",
+        params.client_encoding.as_deref().unwrap_or("UTF8"),
+    ));
+    greeting.extend_from_slice(&proto::msg_parameter_status(
+        "application_name",
+        params.application_name.as_deref().unwrap_or(""),
+    ));
+    greeting.extend_from_slice(&proto::msg_parameter_status("DateStyle", "ISO, MDY"));
+    greeting.extend_from_slice(&proto::msg_parameter_status("integer_datetimes", "on"));
+    greeting.extend_from_slice(&proto::msg_parameter_status(
+        "standard_conforming_strings",
+        "on",
+    ));
+    greeting.extend_from_slice(&proto::msg_backend_key_data(pid, secret));
+    greeting.extend_from_slice(&proto::msg_ready_for_query(b'I'));
+    if proto::write_raw(&mut stream, &greeting).await.is_err() {
+        registry.lock().await.remove(&pid);
+        return Ok(());
+    }
+
+    let _ = stream.set_nodelay(true);
+    let (read_half, mut write) = stream.into_split();
+    let mut read = tokio::io::BufReader::with_capacity(64 * 1024, read_half);
+
+    let mut session = Session {
+        cluster,
+        cfg,
+        registry: registry.clone(),
+        backends: HashMap::new(),
+        backend_stmt_hashes: HashMap::new(),
+        statements: HashMap::new(),
+        portals: HashMap::new(),
+        tx_status: b'I',
+        tx_pin: None,
+        consistency,
+        last_write_seq: 0,
+        session_sets: Vec::new(),
+        backend_sets_applied: HashMap::new(),
+        start_params: BackendStartParams {
+            database: params.database.clone(),
+            application_name: params.application_name.clone(),
+            options: filter_options(&params.options),
+            client_encoding: params.client_encoding.clone(),
+        },
+        pid,
+        spread_counter: 0x2545_F491_4F6C_DD1D,
+    };
+
+    // ---- batch loop ----
+    let result = session.run(&mut read, &mut write).await;
+
+    // ---- cleanup (no leaked tasks: backends closed here) ----
+    registry.lock().await.remove(&pid);
+    for (_, mut conn) in session.backends.drain() {
+        conn.close().await;
+    }
+    result
+}
+
+async fn read_password<R>(reader: &mut R, max_frame: usize) -> Option<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let (tag, payload) = proto::read_frame(reader, max_frame).await.ok().flatten()?;
+    if tag != b'p' {
+        return None;
+    }
+    let mut pos = 0;
+    read_cstr(&payload, &mut pos)
+}
+
+async fn read_frame_payload<R>(reader: &mut R, max_frame: usize) -> Option<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    match proto::read_frame(reader, max_frame).await {
+        Ok(Some((b'p', payload))) => Some(payload),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Batch reading
+// ---------------------------------------------------------------------
+
+/// Heuristic for `read_batch`: does this frontend message carry a
+/// COPY statement (Parse query or simple Query text)?
+fn batch_msg_is_copy(msg: &FrontendMsg) -> bool {
+    let sql = match msg.tag {
+        b'P' => parse_parse(&msg.payload).map(|(_, q)| q),
+        b'Q' => parse_query(&msg.payload),
+        _ => None,
+    };
+    sql.is_some_and(|q| looks_like_copy(&q))
+}
+
+fn looks_like_copy(sql: &str) -> bool {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(i) => rest[i + 1..].trim_start(),
+                None => return false,
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(i) => rest[i + 2..].trim_start(),
+                None => return false,
+            };
+        } else {
+            break;
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("copy")
+        && !lower[4..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+async fn read_batch<R>(
+    reader: &mut R,
+    max_frame: usize,
+    idle_timeout_secs: u64,
+) -> GwResult<Option<Vec<FrontendMsg>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut msgs: Vec<FrontendMsg> = Vec::new();
+    loop {
+        let frame = if idle_timeout_secs > 0 {
+            let dur = Duration::from_secs(idle_timeout_secs);
+            match tokio::time::timeout(dur, proto::read_frame(reader, max_frame)).await {
+                Ok(f) => f?,
+                Err(_) => {
+                    if msgs.is_empty() {
+                        return Ok(None); // idle at batch boundary: close
+                    }
+                    return Err(GwError::Protocol("idle timeout mid-batch".into()));
+                }
+            }
+        } else {
+            proto::read_frame(reader, max_frame).await?
+        };
+        let (tag, payload) = match frame {
+            Some(f) => f,
+            None => {
+                if msgs.is_empty() {
+                    return Ok(None);
+                }
+                return Err(GwError::Closed);
+            }
+        };
+        let raw = proto::frame_bytes(tag, &payload);
+        let terminate = tag == b'X';
+        msgs.push(FrontendMsg { tag, payload, raw });
+        if terminate || tag == b'Q' || tag == b'S' {
+            return Ok(Some(msgs));
+        }
+        // pgjdbc flushes (instead of syncing) after Execute for COPY,
+        // then waits for CopyInResponse before sending CopyData:
+        // a batch carrying a COPY statement must end at Flush or the
+        // copy-in pump (in attempt_on_node) can never start.
+        if tag == b'H' && msgs.iter().any(batch_msg_is_copy) {
+            return Ok(Some(msgs));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Planning: classification, statement/portal bookkeeping
+// ---------------------------------------------------------------------
+
+/// Combine per-statement classes into a routing decision. Any write
+/// or plain BEGIN makes the batch leader-bound; BEGIN READ ONLY stays
+/// read-routed; session statements ride along on any node.
+fn combine(acc: RouteDecision, class: Class) -> RouteDecision {
+    match class {
+        Class::Write | Class::Begin { read_only: false } | Class::Commit | Class::Rollback => {
+            RouteDecision::LeaderBound
+        }
+        Class::Begin { read_only: true } | Class::Session | Class::Read => {
+            if acc == RouteDecision::Other {
+                RouteDecision::ReadRoute
+            } else {
+                acc
+            }
+        }
+    }
+}
+
+impl Session {
+    fn record_session_set(&mut self, sql: &str) {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Only SET/RESET carry replayable session state. DISCARD /
+        // DEALLOCATE are recorded nowhere: replaying DISCARD ALL
+        // onto an existing backend would wipe its prepared
+        // statements behind the gateway's back (hashes would desync),
+        // and a fresh backend has nothing to discard. (Phase 7e.)
+        let word_end = trimmed
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+            .unwrap_or(trimmed.len());
+        let word = &trimmed[..word_end];
+        if !word.eq_ignore_ascii_case("SET") && !word.eq_ignore_ascii_case("RESET") {
+            return;
+        }
+        // Append-only, coalescing only *consecutive* duplicates:
+        // SET x='a'; SET x='b'; SET x='a' must replay ending at 'a',
+        // which the old anywhere-dedup broke ('a' was dropped).
+        if self
+            .session_sets
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+        {
+            return;
+        }
+        self.session_sets.push(trimmed.to_string());
+    }
+
+    /// Walk one batch: record/forget statements and portals, compute
+    /// the routing plan.
+    fn plan_batch(&mut self, msgs: &[FrontendMsg]) -> BatchPlan {
+        let mut plan = BatchPlan::default();
+        let mut any_virtual_ref = false;
+        let mut any_nonvirtual_exec = false;
+        let mut any_exec = false;
+
+        for msg in msgs {
+            match msg.tag {
+                b'P' => {
+                    plan.has_parse = true;
+                    if let Some((name, query)) = parse_parse(&msg.payload) {
+                        let class = classify_one(&query);
+                        let hint = extract_hint(&query);
+                        let virtual_kind = detect_virtual(&query);
+                        if virtual_kind.is_none() && matches!(class, Class::Session) {
+                            self.record_session_set(&query);
+                        }
+                        self.statements.insert(
+                            name.clone(),
+                            RecordedStmt {
+                                frame: msg.raw.clone(),
+                                hash: hash_str(&query),
+                                class,
+                                hint,
+                                virtual_kind,
+                            },
+                        );
+                        plan.decision = combine(plan.decision, class);
+                        if plan.hint.is_none() {
+                            plan.hint = hint;
+                        }
+                    } else {
+                        plan.decision = RouteDecision::LeaderBound;
+                    }
+                }
+                b'B' => {
+                    if let Some((portal, stmt)) = parse_bind(&msg.payload) {
+                        if let Some(rec) = self.statements.get(&stmt) {
+                            plan.decision = combine(plan.decision, rec.class);
+                            if plan.hint.is_none() {
+                                plan.hint = rec.hint;
+                            }
+                            if rec.virtual_kind.is_some() {
+                                any_virtual_ref = true;
+                            }
+                        } else {
+                            // Unknown statement: let the backend produce
+                            // the error (leader is the safe route).
+                            plan.decision = RouteDecision::LeaderBound;
+                        }
+                        self.portals.insert(
+                            portal,
+                            PortalInfo {
+                                statement: stmt,
+                                node: None,
+                                suspended: false,
+                            },
+                        );
+                    }
+                }
+                b'D' => {
+                    if let Some((kind, name)) = parse_describe(&msg.payload) {
+                        let stmt_name = if kind == b'P' {
+                            self.portals
+                                .get(&name)
+                                .map(|p| p.statement.clone())
+                                .unwrap_or_default()
+                        } else {
+                            name.clone()
+                        };
+                        if let Some(rec) = self.statements.get(&stmt_name) {
+                            if rec.virtual_kind.is_some() {
+                                any_virtual_ref = true;
+                            }
+                        }
+                    }
+                }
+                b'E' => {
+                    plan.executes = true;
+                    if let Some((portal, _)) = parse_execute(&msg.payload) {
+                        any_exec = true;
+                        plan.execute_portal = Some(portal.clone());
+                        let stmt_name = self
+                            .portals
+                            .get(&portal)
+                            .map(|p| p.statement.clone())
+                            .unwrap_or_default();
+                        if let Some(p) = self.portals.get(&portal) {
+                            if p.suspended {
+                                plan.suspended_pin = p.node;
+                            }
+                        }
+                        match self.statements.get(&stmt_name) {
+                            Some(rec) => {
+                                plan.decision = combine(plan.decision, rec.class);
+                                if plan.hint.is_none() {
+                                    plan.hint = rec.hint;
+                                }
+                                if rec.virtual_kind.is_none() {
+                                    any_nonvirtual_exec = true;
+                                }
+                            }
+                            None => {
+                                any_nonvirtual_exec = true;
+                                plan.decision = RouteDecision::LeaderBound;
+                            }
+                        }
+                    }
+                }
+                b'C' => {
+                    if let Some((kind, name)) = parse_close(&msg.payload) {
+                        match kind {
+                            b'S' => {
+                                self.statements.remove(&name);
+                            }
+                            b'P' => {
+                                self.portals.remove(&name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                b'Q' => {
+                    plan.executes = true;
+                    let text = parse_query(&msg.payload).unwrap_or_default();
+                    let virtual_kind = detect_virtual(&text);
+                    if virtual_kind.is_some() {
+                        plan.virtual_batch = true;
+                        any_virtual_ref = true;
+                    }
+                    if plan.hint.is_none() {
+                        plan.hint = extract_hint(&text);
+                    }
+                    // Per-piece classification (classify_query collapses
+                    // any tx control to Write, which would defeat
+                    // BEGIN READ ONLY replica pinning).
+                    let pieces = split_statements(&text);
+                    if pieces.is_empty() {
+                        plan.decision = combine(plan.decision, Class::Read);
+                    }
+                    for piece in &pieces {
+                        let c = classify_one(piece);
+                        if virtual_kind.is_none() && matches!(c, Class::Session) {
+                            self.record_session_set(piece);
+                        }
+                        plan.decision = combine(plan.decision, c);
+                    }
+                }
+                b'p' => {
+                    plan.decision = RouteDecision::LeaderBound;
+                }
+                _ => {}
+            }
+        }
+
+        if plan.decision == RouteDecision::Other {
+            // Close/Sync/Flush-only batch (e.g. tokio-postgres closes
+            // the statement after every execute): a no-op on any
+            // backend; send it to the leader uncounted rather than
+            // paying replica verification for it.
+            plan.decision = RouteDecision::LeaderBound;
+        }
+        if !plan.virtual_batch && any_virtual_ref && !(any_exec && any_nonvirtual_exec) {
+            plan.virtual_batch = true;
+        }
+        plan
+    }
+
+    fn effective_consistency(&self, plan: &BatchPlan) -> Consistency {
+        match plan.hint {
+            Some(Hint::Leader) => Consistency::Leader,
+            Some(Hint::Eventual) => Consistency::Eventual,
+            Some(Hint::Seq(n)) => Consistency::Seq(n),
+            None => self.consistency,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Virtual (gateway-answered) queries
+// ---------------------------------------------------------------------
+
+struct VirtualResult {
+    columns: Vec<(String, u32)>, // empty = NoData (SET/RESET)
+    rows: Vec<Vec<Option<Vec<u8>>>>,
+    tag: String,
+}
+
+impl Session {
+    async fn virtual_result(&mut self, kind: &VirtualQuery) -> Result<VirtualResult, String> {
+        match kind {
+            VirtualQuery::ConsistencyShow => Ok(VirtualResult {
+                columns: vec![("esuyo.consistency".to_string(), 25)],
+                rows: vec![vec![Some(self.consistency.as_str().into_bytes())]],
+                tag: "SHOW".to_string(),
+            }),
+            VirtualQuery::ConsistencySet(Some(mode)) => {
+                self.consistency = *mode;
+                Ok(VirtualResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    tag: "SET".to_string(),
+                })
+            }
+            VirtualQuery::ConsistencySet(None) => Err(
+                "invalid value for parameter \"esuyo.consistency\": expected \
+                 eventual, read_your_writes, leader or seq:<n>"
+                    .to_string(),
+            ),
+            VirtualQuery::ConsistencyReset => {
+                self.consistency = Consistency::ReadYourWrites;
+                Ok(VirtualResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    tag: "RESET".to_string(),
+                })
+            }
+            VirtualQuery::GatewayShow | VirtualQuery::GatewayStatus => {
+                let text = self.cluster.summary_text().await;
+                Ok(VirtualResult {
+                    columns: vec![("esuyo_gateway".to_string(), 25)],
+                    rows: vec![vec![Some(text.into_bytes())]],
+                    tag: if matches!(kind, VirtualQuery::GatewayShow) {
+                        "SHOW".to_string()
+                    } else {
+                        "SELECT 1".to_string()
+                    },
+                })
+            }
+            VirtualQuery::GatewayNodes => {
+                let infos = self.cluster.snapshot().await;
+                let mut rows = Vec::new();
+                for i in &infos {
+                    rows.push(vec![
+                        Some(i.spec.label().into_bytes()),
+                        Some(
+                            i.role
+                                .map(|r| r.as_str().to_string())
+                                .unwrap_or_else(|| "unknown".to_string())
+                                .into_bytes(),
+                        ),
+                        Some(if i.healthy {
+                            b"t".to_vec()
+                        } else {
+                            b"f".to_vec()
+                        }),
+                        Some(i.applied_seq.to_string().into_bytes()),
+                        Some(i.lag_records.to_string().into_bytes()),
+                        Some(i.reads.to_string().into_bytes()),
+                        Some(i.writes.to_string().into_bytes()),
+                    ]);
+                }
+                let count = rows.len();
+                Ok(VirtualResult {
+                    columns: vec![
+                        ("node".to_string(), 25),
+                        ("role".to_string(), 25),
+                        ("healthy".to_string(), 16),
+                        ("applied_seq".to_string(), 20),
+                        ("lag_records".to_string(), 20),
+                        ("reads".to_string(), 20),
+                        ("writes".to_string(), 20),
+                    ],
+                    rows,
+                    tag: format!("SELECT {count}"),
+                })
+            }
+        }
+    }
+
+    /// Answer a simple-query virtual statement.
+    async fn answer_simple_virtual<W>(&mut self, write: &mut W, kind: &VirtualQuery) -> GwResult<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut out: Vec<u8> = Vec::new();
+        match self.virtual_result(kind).await {
+            Ok(res) => {
+                if !res.columns.is_empty() {
+                    out.extend_from_slice(&proto::msg_row_description(&res.columns));
+                    for row in &res.rows {
+                        out.extend_from_slice(&proto::msg_data_row(row));
+                    }
+                }
+                out.extend_from_slice(&proto::msg_command_complete(&res.tag));
+            }
+            Err(msg) => {
+                out.extend_from_slice(&proto::msg_error_response("22023", "ERROR", &msg));
+            }
+        }
+        out.extend_from_slice(&proto::msg_ready_for_query(self.tx_status));
+        proto::write_raw(write, &out).await
+    }
+
+    /// Answer an extended-protocol batch whose executions are all
+    /// gateway-virtual. State changes (SET esuyo.consistency) apply
+    /// at Execute time, mirroring backend semantics.
+    async fn answer_extended_virtual<W>(
+        &mut self,
+        write: &mut W,
+        msgs: &[FrontendMsg],
+    ) -> GwResult<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut out: Vec<u8> = Vec::new();
+        let mut failed = false;
+        for msg in msgs {
+            if failed && msg.tag != b'S' {
+                continue; // extended protocol: skip to Sync after an error
+            }
+            match msg.tag {
+                b'P' => out.extend_from_slice(&proto::msg_parse_complete()),
+                b'B' => out.extend_from_slice(&proto::msg_bind_complete()),
+                b'D' => {
+                    if let Some((kind_byte, name)) = parse_describe(&msg.payload) {
+                        let stmt_name = if kind_byte == b'P' {
+                            self.portals
+                                .get(&name)
+                                .map(|p| p.statement.clone())
+                                .unwrap_or_default()
+                        } else {
+                            name.clone()
+                        };
+                        let vq = self
+                            .statements
+                            .get(&stmt_name)
+                            .and_then(|r| r.virtual_kind.clone());
+                        if kind_byte == b'S' {
+                            out.extend_from_slice(&proto::msg_parameter_description(0));
+                        }
+                        match vq {
+                            Some(VirtualQuery::ConsistencySet(_))
+                            | Some(VirtualQuery::ConsistencyReset) => {
+                                out.extend_from_slice(&proto::msg_no_data());
+                            }
+                            Some(other) => {
+                                let cols = virtual_columns(&other);
+                                out.extend_from_slice(&proto::msg_row_description(&cols));
+                            }
+                            None => out.extend_from_slice(&proto::msg_no_data()),
+                        }
+                    }
+                }
+                b'E' => {
+                    if let Some((portal, _)) = parse_execute(&msg.payload) {
+                        let stmt_name = self
+                            .portals
+                            .get(&portal)
+                            .map(|p| p.statement.clone())
+                            .unwrap_or_default();
+                        let vq = self
+                            .statements
+                            .get(&stmt_name)
+                            .and_then(|r| r.virtual_kind.clone());
+                        match vq {
+                            Some(kind) => match self.virtual_result(&kind).await {
+                                Ok(res) => {
+                                    for row in &res.rows {
+                                        out.extend_from_slice(&proto::msg_data_row(row));
+                                    }
+                                    out.extend_from_slice(&proto::msg_command_complete(&res.tag));
+                                }
+                                Err(e) => {
+                                    out.extend_from_slice(&proto::msg_error_response(
+                                        "22023", "ERROR", &e,
+                                    ));
+                                    failed = true;
+                                }
+                            },
+                            None => {
+                                out.extend_from_slice(&proto::msg_error_response(
+                                    "42601",
+                                    "ERROR",
+                                    "gateway cannot execute this statement virtually",
+                                ));
+                                failed = true;
+                            }
+                        }
+                        if let Some(p) = self.portals.get_mut(&portal) {
+                            p.suspended = false;
+                        }
+                    }
+                }
+                b'C' => out.extend_from_slice(&proto::msg_close_complete()),
+                b'S' => {
+                    out.extend_from_slice(&proto::msg_ready_for_query(self.tx_status));
+                }
+                b'H' => {}
+                _ => {
+                    out.extend_from_slice(&proto::msg_error_response(
+                        "08P01",
+                        "ERROR",
+                        "unexpected frontend message in virtual batch",
+                    ));
+                    failed = true;
+                }
+            }
+        }
+        proto::write_raw(write, &out).await
+    }
+}
+
+fn virtual_columns(kind: &VirtualQuery) -> Vec<(String, u32)> {
+    match kind {
+        VirtualQuery::ConsistencyShow => vec![("esuyo.consistency".to_string(), 25)],
+        VirtualQuery::GatewayShow | VirtualQuery::GatewayStatus => {
+            vec![("esuyo_gateway".to_string(), 25)]
+        }
+        VirtualQuery::GatewayNodes => vec![
+            ("node".to_string(), 25),
+            ("role".to_string(), 25),
+            ("healthy".to_string(), 16),
+            ("applied_seq".to_string(), 20),
+            ("lag_records".to_string(), 20),
+            ("reads".to_string(), 20),
+            ("writes".to_string(), 20),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Backend execution (one attempt on one node)
+// ---------------------------------------------------------------------
+
+/// Total budget (Phase 7f Bug #23) for re-discovering a leader
+/// within one batch: on-demand polls with backoff, shared across
+/// retries of the same batch. Bounds how long a write waits out an
+/// election instead of failing fast with `57P03`.
+const LEADER_RETRY_BUDGET: Duration = Duration::from_secs(3);
+
+enum AttemptOutcome {
+    Success,
+    /// Transport failed; `forwarded` = anything already sent to client.
+    TransportFailed {
+        forwarded: bool,
+    },
+    /// Backend refused the batch with SQLSTATE 25006 (read-only /
+    /// not-leader): definitively not applied on that node, and
+    /// nothing was forwarded to the client — safe to retry on the
+    /// rediscovered leader (Phase 7f Bug #23).
+    RefusedNotLeader,
+    ClientGone,
+}
+
+impl Session {
+    /// Ensure every statement bound by this batch (but not parsed in
+    /// it) exists on `conn` with the recorded definition. Stale
+    /// definitions force a reconnect (fresh statement store).
+    async fn ensure_batch_statements(
+        &mut self,
+        node: usize,
+        conn: &mut BackendConn,
+        msgs: &[FrontendMsg],
+    ) -> Result<(), StatementStateError> {
+        let mut parsed_here: HashSet<String> = HashSet::new();
+        for m in msgs {
+            if m.tag == b'P' {
+                if let Some((name, _)) = parse_parse(&m.payload) {
+                    parsed_here.insert(name);
+                }
+            }
+        }
+        let mut binds: Vec<String> = Vec::new();
+        for m in msgs {
+            if m.tag == b'B' {
+                if let Some((_, stmt)) = parse_bind(&m.payload) {
+                    if !parsed_here.contains(&stmt) && !binds.contains(&stmt) {
+                        binds.push(stmt);
+                    }
+                }
+            }
+        }
+        for stmt in binds {
+            let Some(rec) = self.statements.get(&stmt).cloned() else {
+                continue; // unknown here: backend will error, as direct
+            };
+            if rec.virtual_kind.is_some() {
+                continue; // virtual batches never reach a backend
+            }
+            let known = self
+                .backend_stmt_hashes
+                .get(&node)
+                .and_then(|m| m.get(&stmt))
+                .copied();
+            if known.is_some() && known != Some(rec.hash) {
+                return Err(StatementStateError::Stale);
+            }
+            if known.is_none() {
+                conn.ensure_statement(&stmt, &rec.frame)
+                    .await
+                    .map_err(|_| StatementStateError::Transport)?;
+                self.backend_stmt_hashes
+                    .entry(node)
+                    .or_default()
+                    .insert(stmt, rec.hash);
+            }
+        }
+        // Parses in this batch define statements on this backend.
+        for m in msgs {
+            if m.tag == b'P' {
+                if let Some((name, query)) = parse_parse(&m.payload) {
+                    self.backend_stmt_hashes
+                        .entry(node)
+                        .or_default()
+                        .insert(name, hash_str(&query));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn attempt_on_node<R, W>(
+        &mut self,
+        node: usize,
+        msgs: &[FrontendMsg],
+        plan: &BatchPlan,
+        read: &mut R,
+        write: &mut W,
+        suppress_not_leader: bool,
+    ) -> AttemptOutcome
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let spec = match self.cluster.node_spec(node) {
+            Some(s) => s,
+            None => return AttemptOutcome::TransportFailed { forwarded: false },
+        };
+        let mut conn = match self.get_backend(node).await {
+            Ok(c) => c,
+            Err(_) => {
+                self.cluster.mark_unhealthy(node).await;
+                return AttemptOutcome::TransportFailed { forwarded: false };
+            }
+        };
+        match self.ensure_batch_statements(node, &mut conn, msgs).await {
+            Ok(()) => {}
+            Err(StatementStateError::Stale) => {
+                // This backend holds a different definition under a
+                // reused name: reconnect with a clean statement store
+                // and replay the recorded definitions.
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+                match self.get_backend(node).await {
+                    Ok(mut fresh) => {
+                        if self
+                            .ensure_batch_statements(node, &mut fresh, msgs)
+                            .await
+                            .is_err()
+                        {
+                            self.cluster.mark_unhealthy(node).await;
+                            self.discard_backend(node, fresh).await;
+                            self.backend_stmt_hashes.remove(&node);
+                            return AttemptOutcome::TransportFailed { forwarded: false };
+                        }
+                        conn = fresh;
+                    }
+                    Err(_) => {
+                        self.cluster.mark_unhealthy(node).await;
+                        return AttemptOutcome::TransportFailed { forwarded: false };
+                    }
+                }
+            }
+            Err(StatementStateError::Transport) => {
+                self.cluster.mark_unhealthy(node).await;
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+                return AttemptOutcome::TransportFailed { forwarded: false };
+            }
+        }
+        // Session-state sync (Phase 7e): this backend connection may
+        // predate SETs recorded since it was established. Apply the
+        // missing tail, in order, before the client batch runs here —
+        // for every batch, whatever backend serves it.
+        if self.sync_session_sets(node, &mut conn).await.is_err() {
+            self.cluster.mark_unhealthy(node).await;
+            self.discard_backend(node, conn).await;
+            self.backend_stmt_hashes.remove(&node);
+            return AttemptOutcome::TransportFailed { forwarded: false };
+        }
+        // Cancel forwarding target for the duration of the batch.
+        {
+            let mut reg = self.registry.lock().await;
+            reg.insert(
+                self.pid,
+                Some(CancelTarget {
+                    pg_addr: spec.pg_addr,
+                    backend_pid: conn.backend_pid,
+                    backend_secret: conn.backend_secret,
+                }),
+            );
+        }
+        self.cluster.in_flight_inc(node);
+        if plan.decision == RouteDecision::ReadRoute && plan.executes {
+            self.cluster.note_read_routed(node);
+        } else if plan.decision == RouteDecision::LeaderBound && (plan.executes || plan.has_parse) {
+            self.cluster.note_write_routed(node);
+        }
+
+        let mut raw: Vec<u8> = Vec::new();
+        for m in msgs {
+            raw.extend_from_slice(&m.raw);
+        }
+        let mut forwarded = false;
+        let mut saw_not_leader = false;
+        let mut outcome = AttemptOutcome::Success;
+        if conn.write_raw(&raw).await.is_err() {
+            outcome = AttemptOutcome::TransportFailed { forwarded };
+        } else {
+            // Buffer relayed frames and flush in chunks (64 KiB, at
+            // portal suspension, and at ReadyForQuery): flushing per
+            // DataRow made streamed fetches ~20x slower than direct
+            // (one flush syscall + tiny packet per row).
+            let mut out: Vec<u8> = Vec::new();
+            // COPY-in: set when the backend sends CopyInResponse
+            // ('G'); from then on the client pump forwards CopyData/
+            // CopyDone/Sync concurrently (see BackendConn).
+            let mut copy_phase = false;
+            loop {
+                let next = if copy_phase {
+                    match conn
+                        .read_message_pumping_client(read, self.cfg.max_frame_bytes)
+                        .await
+                    {
+                        Ok(frame) => Ok(Some(frame)),
+                        Err(PumpError::ClientGone) => {
+                            outcome = AttemptOutcome::ClientGone;
+                            break;
+                        }
+                        Err(PumpError::TransportFailed) => {
+                            outcome = AttemptOutcome::TransportFailed { forwarded };
+                            break;
+                        }
+                    }
+                } else {
+                    conn.read_message().await
+                };
+                match next {
+                    Ok(Some((tag, payload))) => {
+                        match tag {
+                            b'S' => {
+                                if let Some((k, v)) = parse_parameter_status(&payload) {
+                                    conn.params.insert(k.clone(), v.clone());
+                                    if k == "esuyo_last_write_seq" {
+                                        if let Ok(seq) = v.parse::<u64>() {
+                                            self.last_write_seq = seq;
+                                        }
+                                        proto::append_frame(&mut out, b'S', &payload);
+                                    }
+                                }
+                                continue;
+                            }
+                            b'E' => {
+                                // Phase 7f Bug #23: a 25006 (read-only
+                                // replica / not leader) means this
+                                // backend definitively did not apply
+                                // the batch. Remember it so the reply
+                                // can be suppressed at 'Z' and the
+                                // batch retried on the real leader.
+                                if suppress_not_leader
+                                    && proto::parse_error_sqlstate(&payload).as_deref()
+                                        == Some("25006")
+                                {
+                                    saw_not_leader = true;
+                                }
+                            }
+                            b'Z' => {
+                                if !payload.is_empty() {
+                                    self.tx_status = payload[0];
+                                }
+                                proto::append_frame(&mut out, b'Z', &payload);
+                                if suppress_not_leader && saw_not_leader && !forwarded {
+                                    outcome = AttemptOutcome::RefusedNotLeader;
+                                } else if proto::write_raw(write, &out).await.is_err() {
+                                    outcome = AttemptOutcome::ClientGone;
+                                }
+                                break;
+                            }
+                            b's' => {
+                                if let Some(portal) = &plan.execute_portal {
+                                    if let Some(p) = self.portals.get_mut(portal) {
+                                        p.suspended = true;
+                                        p.node = Some(node);
+                                    }
+                                }
+                            }
+                            b'C' => {
+                                if let Some(portal) = &plan.execute_portal {
+                                    if let Some(p) = self.portals.get_mut(portal) {
+                                        p.suspended = false;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        proto::append_frame(&mut out, tag, &payload);
+                        if tag == b'G' {
+                            // CopyInResponse: flush everything buffered
+                            // (incl. BindComplete) so the client starts
+                            // streaming CopyData, then pump.
+                            copy_phase = true;
+                        }
+                        // Flush at CommandComplete during copy-in too:
+                        // extended-protocol clients may wait for it
+                        // before sending Sync (no ReadyForQuery yet).
+                        if tag == b's'
+                            || tag == b'G'
+                            || (copy_phase && tag == b'C')
+                            || out.len() >= 64 * 1024
+                        {
+                            if proto::write_raw(write, &out).await.is_err() {
+                                outcome = AttemptOutcome::ClientGone;
+                                break;
+                            }
+                            out.clear();
+                            forwarded = true;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        outcome = AttemptOutcome::TransportFailed { forwarded };
+                        break;
+                    }
+                }
+            }
+        }
+
+        {
+            let mut reg = self.registry.lock().await;
+            reg.insert(self.pid, None);
+        }
+        self.cluster.in_flight_dec(node);
+
+        match outcome {
+            AttemptOutcome::Success => {
+                // The batch's own session SETs (recorded at plan time
+                // and synced above) are applied on this backend.
+                let total = self.session_sets.len();
+                self.backend_sets_applied.insert(node, total);
+                // Bindings made by this batch live on this node.
+                for m in msgs {
+                    if m.tag == b'B' {
+                        if let Some((portal, _)) = parse_bind(&m.payload) {
+                            if let Some(p) = self.portals.get_mut(&portal) {
+                                if p.node.is_none() {
+                                    p.node = Some(node);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.put_backend(node, conn);
+            }
+            AttemptOutcome::ClientGone => {
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+            }
+            AttemptOutcome::TransportFailed { .. } => {
+                self.cluster.mark_unhealthy(node).await;
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+            }
+            AttemptOutcome::RefusedNotLeader => {
+                // Backend alive but not leader: keep the connection
+                // (valid for reads), drop its stale leader claim
+                // until the next poll refreshes roles.
+                self.cluster.mark_unhealthy(node).await;
+                self.put_backend(node, conn);
+            }
+        }
+        outcome
+    }
+
+    /// Pick a node for a read-routed batch under `consistency`,
+    /// verifying read-your-writes / seq requirements (.fallback to
+    /// the leader is counted via the routed-reads counters + log).
+    async fn choose_read_node(
+        &mut self,
+        consistency: Consistency,
+        infos: &[NodeInfo],
+        leader: Option<usize>,
+    ) -> Option<usize> {
+        let eligible = self.cluster.eligible_replicas(infos);
+        match consistency {
+            Consistency::Leader => leader,
+            Consistency::Eventual => self.pick(&eligible).or(leader),
+            Consistency::ReadYourWrites | Consistency::Seq(_) => {
+                let need = consistency.required_seq(self.last_write_seq);
+                if need == 0 {
+                    return self.pick(&eligible).or(leader);
+                }
+                let pick = self.pick(&eligible);
+                match pick {
+                    Some(idx) => {
+                        let leader_last = leader
+                            .and_then(|l| infos.iter().find(|i| i.idx == l))
+                            .map(|i| i.last_seq)
+                            .unwrap_or(0);
+                        if leader_last < need {
+                            // The leader itself has not reached seq
+                            // (cannot happen for committed writes, but
+                            // polls can be stale): serving anywhere
+                            // would violate the guarantee; leader is
+                            // still the best available answer.
+                            self.log("ryw: leader behind required seq; using leader anyway");
+                            return leader.or(Some(idx));
+                        }
+                        if self.verify_seq(idx, need, infos).await {
+                            Some(idx)
+                        } else {
+                            self.log(&format!(
+                                "ryw: replica node {idx} did not reach seq {need}; falling back to leader"
+                            ));
+                            leader
+                        }
+                    }
+                    None => leader,
+                }
+            }
+        }
+    }
+
+    async fn respond_error<W>(
+        &self,
+        write: &mut W,
+        sqlstate: &str,
+        severity: &str,
+        message: &str,
+    ) -> GwResult<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut out = proto::msg_error_response(sqlstate, severity, message);
+        out.extend_from_slice(&proto::msg_ready_for_query(self.tx_status));
+        proto::write_raw(write, &out).await
+    }
+
+    async fn run<R, W>(&mut self, read: &mut R, write: &mut W) -> GwResult<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        loop {
+            let msgs = match read_batch(read, self.cfg.max_frame_bytes, self.cfg.idle_timeout_secs)
+                .await
+            {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    self.log(&format!("batch read failed: {e}"));
+                    return Ok(());
+                }
+            };
+            if msgs.iter().any(|m| m.tag == b'X') {
+                return Ok(());
+            }
+            self.execute_batch(read, &msgs, write).await;
+        }
+    }
+
+    async fn execute_batch<R, W>(&mut self, read: &mut R, msgs: &[FrontendMsg], write: &mut W)
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let plan = self.plan_batch(msgs);
+
+        // --- gateway-virtual batches ---
+        if plan.virtual_batch {
+            let is_simple = msgs.iter().any(|m| m.tag == b'Q');
+            if is_simple {
+                if let Some(m) = msgs.iter().find(|m| m.tag == b'Q') {
+                    let text = parse_query(&m.payload).unwrap_or_default();
+                    if let Some(kind) = detect_virtual(&text) {
+                        let _ = self.answer_simple_virtual(write, &kind).await;
+                        return;
+                    }
+                }
+            } else {
+                let _ = self.answer_extended_virtual(write, msgs).await;
+                return;
+            }
+        }
+
+        let infos = self.cluster.snapshot().await;
+        let leader = self.leader(&infos);
+        let consistency = self.effective_consistency(&plan);
+        let pinned = self.tx_pin.or(plan.suspended_pin);
+        let retryable = plan.decision == RouteDecision::ReadRoute && pinned.is_none();
+        // Phase 7f Bug #23: an unpinned leader-bound (write) batch is
+        // retried across a leader change — on a transport failure
+        // before anything was forwarded, or a definitive 25006
+        // refusal — by re-polling for the new leader immediately and
+        // re-attempting within a bounded budget. Pinned batches
+        // (inside a transaction / suspended portal) never move.
+        let leader_wait = plan.decision == RouteDecision::LeaderBound && pinned.is_none();
+        let mut leader_deadline: Option<std::time::Instant> = None;
+
+        // --- routing ---
+        let mut node = if let Some(p) = pinned {
+            Some(p)
+        } else if plan.decision == RouteDecision::LeaderBound {
+            leader
+        } else {
+            self.choose_read_node(consistency, &infos, leader).await
+        };
+
+        if node.is_none() && leader_wait {
+            // No leader in the last poll (election in flight?):
+            // discover on demand with backoff instead of failing
+            // the batch outright.
+            node = self.wait_for_leader(None, &mut leader_deadline).await;
+        }
+
+        let Some(mut node) = node else {
+            let msg = if plan.decision == RouteDecision::LeaderBound {
+                "no leader available"
+            } else {
+                "no eligible node available"
+            };
+            let _ = self.respond_error(write, "57P03", "ERROR", msg).await;
+            return;
+        };
+
+        self.log(&format!(
+            "route decision={:?} consistency={} pinned={:?} -> node {node} (leader {:?})",
+            plan.decision,
+            consistency.as_str(),
+            pinned,
+            leader
+        ));
+
+        let mut tried: HashSet<usize> = HashSet::new();
+        let mut attempts = 0u32;
+        loop {
+            tried.insert(node);
+            let outcome = self
+                .attempt_on_node(node, msgs, &plan, read, write, leader_wait)
+                .await;
+            match outcome {
+                AttemptOutcome::Success => {
+                    if self.tx_status == b'I' {
+                        self.tx_pin = None;
+                    } else if self.tx_pin.is_none() {
+                        self.tx_pin = Some(node);
+                    }
+                    return;
+                }
+                AttemptOutcome::ClientGone => return,
+                AttemptOutcome::RefusedNotLeader => {
+                    attempts += 1;
+                    self.log(&format!(
+                        "batch refused 25006 by node {node}; leader_wait={leader_wait}"
+                    ));
+                    if leader_wait {
+                        if let Some(next) =
+                            self.wait_for_leader(Some(node), &mut leader_deadline).await
+                        {
+                            node = next;
+                            continue;
+                        }
+                    }
+                    let _ = self
+                        .respond_error(write, "57P03", "ERROR", "no leader available")
+                        .await;
+                    return;
+                }
+                AttemptOutcome::TransportFailed { forwarded } => {
+                    attempts += 1;
+                    let can_retry = retryable && !forwarded && attempts == 1;
+                    if can_retry {
+                        if let Some(alt) = self.alternate_node(node, &tried).await {
+                            node = alt;
+                            continue;
+                        }
+                    }
+                    self.log(&format!(
+                        "batch transport-failed on node {node} forwarded={forwarded}; \
+                         leader_wait={leader_wait}"
+                    ));
+                    if leader_wait && !forwarded {
+                        if let Some(next) =
+                            self.wait_for_leader(Some(node), &mut leader_deadline).await
+                        {
+                            node = next;
+                            continue;
+                        }
+                    }
+                    // Terminal failure for this batch.
+                    if self.tx_pin == Some(node) {
+                        self.tx_pin = None;
+                    }
+                    if self.tx_status == b'T' {
+                        self.tx_status = b'E';
+                    }
+                    for p in self.portals.values_mut() {
+                        p.suspended = false;
+                    }
+                    let _ = self
+                        .respond_error(
+                            write,
+                            "08006",
+                            "ERROR",
+                            "connection to backend lost during batch execution",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Phase 7f Bug #23: bounded leader re-discovery for an unpinned
+    /// leader-bound batch. Polls cluster state on demand (serialized
+    /// through `ClusterState::poll_lock`, so concurrent sessions
+    /// wait for one in-flight round rather than stampeding every
+    /// backend) with backoff until a leader other than `exclude`
+    /// appears or the shared `deadline` expires. The first call
+    /// arms the deadline (`LEADER_RETRY_BUDGET`); later calls for
+    /// the same batch reuse it, so retries across one leader
+    /// change share a single budget (soft by one poll round: a
+    /// single extra round issued after the deadline is allowed,
+    /// since rounds snapshot state at issue and can straddle the
+    /// election). `None` = budget exhausted with no (other) leader.
+    async fn wait_for_leader(
+        &mut self,
+        exclude: Option<usize>,
+        deadline: &mut Option<std::time::Instant>,
+    ) -> Option<usize> {
+        let started = std::time::Instant::now();
+        let dl = match deadline {
+            Some(d) => *d,
+            None => {
+                let d = started + LEADER_RETRY_BUDGET;
+                *deadline = Some(d);
+                d
+            }
+        };
+        self.log(&format!(
+            "wait_for_leader exclude={exclude:?} budget_left_ms={}",
+            dl.saturating_duration_since(started).as_millis()
+        ));
+        let mut backoff = Duration::from_millis(25);
+        // Poll rounds reflect node state at round issue, and one
+        // round can overrun the deadline by its full duration
+        // (e.g. a dead node's admin connect taking ~2s on Windows).
+        // Allow exactly one extra round issued after the deadline
+        // before giving up, so a round that straddled the election
+        // cannot doom the batch; the bound stays soft by one round.
+        let mut polls_after_deadline = 0u32;
+        loop {
+            let now0 = std::time::Instant::now();
+            if now0 >= dl && polls_after_deadline >= 1 {
+                self.log(&format!(
+                    "wait_for_leader exhausted after {}ms (no leader != {exclude:?})",
+                    started.elapsed().as_millis()
+                ));
+                return None;
+            }
+            // Fast path: a background poll (or another session's
+            // on-demand round) may already have found the leader.
+            {
+                let infos = self.cluster.snapshot().await;
+                if let Some(l) = self.leader(&infos) {
+                    if Some(l) != exclude {
+                        self.log(&format!(
+                            "wait_for_leader found node {l} after {}ms (snapshot)",
+                            started.elapsed().as_millis()
+                        ));
+                        return Some(l);
+                    }
+                }
+            }
+            let poll_past_deadline = now0 >= dl;
+            self.cluster.poll_once().await;
+            if poll_past_deadline {
+                polls_after_deadline += 1;
+            }
+            {
+                let infos = self.cluster.snapshot().await;
+                if let Some(l) = self.leader(&infos) {
+                    if Some(l) != exclude {
+                        self.log(&format!(
+                            "wait_for_leader found node {l} after {}ms (polled)",
+                            started.elapsed().as_millis()
+                        ));
+                        return Some(l);
+                    }
+                }
+            }
+            let now = std::time::Instant::now();
+            if now >= dl && polls_after_deadline >= 1 {
+                self.log(&format!(
+                    "wait_for_leader exhausted after {}ms (no leader != {exclude:?})",
+                    started.elapsed().as_millis()
+                ));
+                return None;
+            }
+            let remaining = dl.saturating_duration_since(now);
+            tokio::time::sleep(backoff.min(remaining)).await;
+            backoff = (backoff * 2).min(Duration::from_millis(250));
+        }
+    }
+
+    /// Another node for the single permitted read retry: prefer an
+    /// untried eligible replica, else the leader.
+    async fn alternate_node(&mut self, _failed: usize, tried: &HashSet<usize>) -> Option<usize> {
+        let infos = self.cluster.snapshot().await;
+        let replicas: Vec<usize> = self
+            .cluster
+            .eligible_replicas(&infos)
+            .into_iter()
+            .filter(|i| !tried.contains(i))
+            .collect();
+        if let Some(p) = self.pick(&replicas) {
+            return Some(p);
+        }
+        self.leader(&infos).filter(|l| !tried.contains(l))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatementStateError {
+    /// Backend holds a different definition under the same name:
+    /// reconnecting (clean store) + replay fixes it.
+    Stale,
+    Transport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consistency_option_parsing() {
+        assert_eq!(
+            extract_consistency_option("-c esuyo.consistency=leader"),
+            Some("leader".to_string())
+        );
+        assert_eq!(
+            extract_consistency_option("-c work_mem=64MB -c esuyo.consistency='seq:42'"),
+            Some("seq:42".to_string())
+        );
+        assert_eq!(extract_consistency_option("-c work_mem=64MB"), None);
+        assert_eq!(extract_consistency_option(""), None);
+    }
+
+    #[test]
+    fn error_sqlstate_parsing() {
+        // ErrorResponse ('E') payload: sequence of field-code byte +
+        // NUL-terminated value, terminated by a zero byte. The 'C'
+        // field carries the SQLSTATE the Bug #23 retry keys on.
+        let mut payload = Vec::new();
+        for (code, val) in [
+            (b'S', "ERROR"),
+            (b'V', "ERROR"),
+            (b'C', "25006"),
+            (b'M', "cannot execute INSERT in a read-only transaction"),
+        ] {
+            payload.push(code);
+            payload.extend_from_slice(val.as_bytes());
+            payload.push(0);
+        }
+        payload.push(0);
+        assert_eq!(
+            proto::parse_error_sqlstate(&payload).as_deref(),
+            Some("25006")
+        );
+        // Empty and truncated payloads: no SQLSTATE, never a panic.
+        assert_eq!(proto::parse_error_sqlstate(&[]), None);
+        assert_eq!(proto::parse_error_sqlstate(&[b'C', b'2']), None);
+        assert_eq!(proto::parse_error_sqlstate(&[0]), None);
+    }
+
+    #[test]
+    fn combine_rules() {
+        assert_eq!(
+            combine(RouteDecision::Other, Class::Read),
+            RouteDecision::ReadRoute
+        );
+        assert_eq!(
+            combine(RouteDecision::Other, Class::Write),
+            RouteDecision::LeaderBound
+        );
+        assert_eq!(
+            combine(RouteDecision::ReadRoute, Class::Begin { read_only: true }),
+            RouteDecision::ReadRoute
+        );
+        assert_eq!(
+            combine(RouteDecision::Other, Class::Begin { read_only: false }),
+            RouteDecision::LeaderBound
+        );
+        assert_eq!(
+            combine(RouteDecision::ReadRoute, Class::Session),
+            RouteDecision::ReadRoute
+        );
+    }
+}

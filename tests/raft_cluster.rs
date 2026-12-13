@@ -1,0 +1,2569 @@
+//! Phase 6a Raft consensus tests: in-process 1/3/5-node clusters over
+//! the real TCP transport (port 0 allocated first), an in-process
+//! per-edge fault layer (drop/delay/partition/heal, apply pause), and
+//! kill/restart at seeded points.
+//!
+//! Ignored soak variants (documented long runs):
+//!   cargo test --features server --test raft_cluster -- --ignored
+//! These repeat the acked-writes-survive-leader-kill loop with many
+//! more seeds / longer churn and are excluded from the default
+//! (<180s debug) suite.
+
+#![cfg(feature = "server")]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use esuyo_tsdb::gateway::{start as gw_start, GatewayConfig, NodeSpec};
+use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig, ServerHandle};
+use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
+use esuyo_tsdb::repl::raft::{
+    start_raft_node, FaultControl, RaftConfig, RaftReadMode, RaftRuntime,
+};
+use esuyo_tsdb::{
+    Engine, EngineOptions, Error, QueryResult, ReplConfig, ReplMode, ReplState, Role, Value,
+    WalSync,
+};
+
+const ELECTION_MIN_MS: u64 = 300;
+const ELECTION_MAX_MS: u64 = 600;
+const HEARTBEAT_MS: u64 = 60;
+const SECRET: &[u8] = b"raft-cluster-test-secret";
+
+fn free_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+    let addr = l.local_addr().expect("local addr").to_string();
+    drop(l);
+    addr
+}
+
+fn make_engine(root: &Path, id: u64) -> (Arc<Engine>, Arc<ReplState>) {
+    let rcfg = ReplConfig {
+        mode: ReplMode::Raft,
+        node_id: id.to_string(),
+        initial_role: Some(Role::Replica),
+        wal_sync: WalSync::Batch,
+        wal_segment_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), rcfg).expect("raft repl state");
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine =
+        Engine::open_with_options(root.to_str().expect("root utf8"), opts).expect("engine open");
+    (Arc::new(engine), state)
+}
+
+struct RNode {
+    id: u64,
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    engine: Option<Arc<Engine>>,
+    state: Option<Arc<ReplState>>,
+    faults: Arc<FaultControl>,
+    raft_addr: String,
+    secret: Option<Vec<u8>>,
+    node_handle: Option<NodeHandle>,
+    runtime: Option<Arc<RaftRuntime>>,
+    pg: Option<ServerHandle>,
+    pg_addr: Option<std::net::SocketAddr>,
+}
+
+impl RNode {
+    fn eng(&self) -> Arc<Engine> {
+        Arc::clone(self.engine.as_ref().expect("engine present"))
+    }
+    fn st(&self) -> Arc<ReplState> {
+        Arc::clone(self.state.as_ref().expect("state present"))
+    }
+    fn raft_state(&self) -> String {
+        self.st().raft_info().raft_state
+    }
+    fn diag(&self) -> String {
+        let mut s = format!(
+            "node {} raft_state={} term={} applied={} failed={:?} status_rows={:?}",
+            self.id,
+            self.raft_state(),
+            self.st().term(),
+            self.applied(),
+            self.st().raft_info().failed,
+            self.st().status_rows()
+        );
+        if let Some(rt) = &self.runtime {
+            let h = rt.raft_handle();
+            let rx = h.metrics();
+            let m = rx.borrow();
+            s.push_str(&format!(
+                " core(state={:?} term={} leader={:?} running={:?} last_log={:?} last_applied={:?}) runtime_failed={} reason={:?}",
+                m.state,
+                m.current_term,
+                m.current_leader,
+                m.running_state,
+                m.last_log_index,
+                m.last_applied,
+                rt.is_failed(),
+                rt.failed_reason()
+            ));
+        }
+        s
+    }
+    fn is_leader(&self) -> bool {
+        // Prefer the Raft core's live metrics (updated immediately)
+        // over the watcher's mirrored raft_state (refreshed ~300ms).
+        if let Some(rt) = &self.runtime {
+            let rx = rt.raft_handle().metrics();
+            let m = rx.borrow();
+            return format!("{:?}", m.state) == "Leader" && m.current_leader == Some(self.id);
+        }
+        self.raft_state() == "leader"
+    }
+    fn applied(&self) -> u64 {
+        self.st().applied_seq()
+    }
+}
+
+struct Cluster {
+    nodes: Vec<RNode>,
+    peers: Vec<(u64, String)>,
+    read_mode: RaftReadMode,
+}
+
+impl Cluster {
+    async fn start(n: usize, read_mode: RaftReadMode, secret: Option<Vec<u8>>) -> Cluster {
+        let mut nodes = Vec::new();
+        let mut peers = Vec::new();
+        for i in 0..n {
+            let id = (i + 1) as u64;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("data");
+            std::fs::create_dir_all(&root).expect("root");
+            let (engine, state) = make_engine(&root, id);
+            let raft_addr = free_addr();
+            peers.push((id, raft_addr.clone()));
+            nodes.push(RNode {
+                id,
+                _dir: dir,
+                root,
+                engine: Some(engine),
+                state: Some(state),
+                faults: Arc::new(FaultControl::new()),
+                raft_addr,
+                secret: secret.clone(),
+                node_handle: None,
+                runtime: None,
+                pg: None,
+                pg_addr: None,
+            });
+        }
+        let mut cluster = Cluster {
+            nodes,
+            peers,
+            read_mode,
+        };
+        for idx in 0..cluster.nodes.len() {
+            cluster.start_runtime(idx).await;
+        }
+        cluster
+    }
+
+    async fn start_runtime(&mut self, idx: usize) {
+        // (Re)bind the repl listener (retry: a socket we just aborted
+        // may linger in TIME_WAIT for a moment), then start Raft.
+        let peers = self.peers.clone();
+        let (mut handle, id, raft_addr, secret, faults, read_mode) = {
+            let node = &self.nodes[idx];
+            (
+                None,
+                node.id,
+                node.raft_addr.clone(),
+                node.secret.clone(),
+                Arc::clone(&node.faults),
+                self.read_mode,
+            )
+        };
+        let mut last_err = String::new();
+        for _attempt in 0..150 {
+            let node = &self.nodes[idx];
+            let res = start_node(
+                node.eng(),
+                node.st(),
+                NodeConfig {
+                    secret: secret.clone(),
+                    listen_addr: Some(raft_addr.clone()),
+                    follow_addr: None,
+                },
+            )
+            .await;
+            match res {
+                Ok(h) => {
+                    handle = Some(h);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        let handle =
+            handle.unwrap_or_else(|| panic!("repl listener start addr={raft_addr}: {last_err}"));
+        let node = &self.nodes[idx];
+        let rcfg = RaftConfig {
+            raft_id: id,
+            peers,
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: ELECTION_MIN_MS,
+            election_timeout_max_ms: ELECTION_MAX_MS,
+            heartbeat_ms: HEARTBEAT_MS,
+            read_mode,
+            // Explicit generous timeout: the derived default
+            // (4x election_max = 2.4s here) is too tight for a commit
+            // round under parallel-suite CPU contention.
+            write_timeout_ms: 10_000,
+            secret: secret.clone(),
+            faults,
+        };
+        let runtime = start_raft_node(node.eng(), node.st(), rcfg)
+            .await
+            .expect("start raft node");
+        let node = &mut self.nodes[idx];
+        node.node_handle = Some(handle);
+        node.runtime = Some(runtime);
+    }
+
+    /// Simulate a crash of one node: shut its Raft core down and abort
+    /// its listener. The engine/state (disk data) survive, exactly as
+    /// files survive a process kill; a cold restart is `restart_cold`.
+    async fn kill(&mut self, idx: usize) {
+        let node = &mut self.nodes[idx];
+        if let Some(pg) = node.pg.take() {
+            pg.shutdown().await;
+            node.pg_addr = None;
+        }
+        if let Some(rt) = node.runtime.take() {
+            rt.shutdown().await;
+        }
+        if let Some(h) = node.node_handle.take() {
+            h.shutdown();
+        }
+    }
+
+    /// Warm restart: same in-memory engine, new Raft core + listener.
+    async fn restart_warm(&mut self, idx: usize) {
+        self.start_runtime(idx).await;
+    }
+
+    /// Cold restart: drop engine/state entirely, reopen from disk.
+    async fn restart_cold(&mut self, idx: usize) {
+        self.kill(idx).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (root, id) = {
+            let node = &self.nodes[idx];
+            (node.root.clone(), node.id)
+        };
+        {
+            let node = &mut self.nodes[idx];
+            let old_engine = node.engine.take();
+            let old_state = node.state.take();
+            drop(old_engine);
+            drop(old_state);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (engine, state) = make_engine(&root, id);
+        let node = &mut self.nodes[idx];
+        node.engine = Some(engine);
+        node.state = Some(state);
+        self.start_runtime(idx).await;
+    }
+
+    async fn stop_all(&mut self) {
+        for idx in 0..self.nodes.len() {
+            self.kill(idx).await;
+        }
+    }
+
+    fn leader_idx(&self) -> Option<usize> {
+        self.nodes.iter().position(|n| n.is_leader())
+    }
+
+    async fn wait_leader(&self, timeout: Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(i) = self.leader_idx() {
+                return i;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no raft leader elected within {timeout:?}: {}",
+                self.nodes
+                    .iter()
+                    .map(|n| n.diag())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_leader_excluding(&self, exclude: usize, timeout: Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            for (i, n) in self.nodes.iter().enumerate() {
+                if i != exclude && n.is_leader() {
+                    return i;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no new leader elected within {timeout:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Create the `trades` table on whoever is currently leader,
+    /// retrying across (rare, under parallel load) leader changes
+    /// between election observation and the first write. Returns the
+    /// leader index that acked the create.
+    async fn create_trades_on_leader(&self) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if let Some(idx) = self.leader_idx() {
+                match self.nodes[idx]
+                    .eng()
+                    .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+                {
+                    Ok(_) => return idx,
+                    // A previous attempt whose ack was lost may have
+                    // committed; the retry then reports TableExists.
+                    Err(Error::TableExists(_)) => return idx,
+                    Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                    Err(e) => panic!("create trades: {e:?}"),
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "create trades never succeeded on a leader: {}",
+                self.nodes
+                    .iter()
+                    .map(|n| n.diag())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Insert one batch on whoever is leader right now, retrying
+    /// across leader changes (routine under parallel-suite load: the
+    /// observed leader can step down between `leader_idx()` and the
+    /// propose). `OutcomeUnknown` is settled against the current
+    /// leader's linearizable count before any retry, exactly like a
+    /// real client must. Returns the leader index that acked.
+    async fn insert_batch_on_leader(&self, start_n: i64, count: usize) -> usize {
+        let want = start_n + count as i64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(idx) = self.leader_idx() {
+                match insert_batch(&self.nodes[idx].eng(), start_n, count) {
+                    Ok(()) => return idx,
+                    Err(Error::NotLeader(_)) => {}
+                    Err(Error::OutcomeUnknown(_)) => {
+                        let settle = std::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            if let Some(lidx) = self.leader_idx() {
+                                if let Some(n) = try_count(&self.nodes[lidx].eng()) {
+                                    if n >= want {
+                                        return lidx;
+                                    }
+                                }
+                            }
+                            if std::time::Instant::now() >= settle {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                    Err(e) => panic!("insert on leader: {e:?}"),
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "insert_batch_on_leader never acked start={start_n} count={count}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Cut all traffic between node `idx` and every other node
+    /// (directed-edge faults in both directions).
+    fn partition(&self, idx: usize) {
+        let id = self.nodes[idx].id;
+        for (i, other) in self.nodes.iter().enumerate() {
+            if i == idx {
+                continue;
+            }
+            self.nodes[idx].faults.cut(id, other.id);
+            self.nodes[i].faults.set_edge(other.id, id, true, 0);
+        }
+    }
+
+    fn heal_all(&self) {
+        for n in &self.nodes {
+            n.faults.heal_all();
+        }
+    }
+
+    async fn start_pg(&mut self, idx: usize) {
+        let node = &mut self.nodes[idx];
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            user: "esuyo".to_string(),
+            password: None,
+            auth: AuthMode::Trust,
+            max_connections: 50,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: Some(node.st()),
+            copy_chunk_rows: 100_000,
+        };
+        let server = pg_start(node.eng(), cfg).await.expect("pg start");
+        let node = &mut self.nodes[idx];
+        node.pg_addr = Some(server.local_addr());
+        node.pg = Some(server);
+    }
+}
+
+// ---------------------------------------------------------------------
+// SQL helpers
+// ---------------------------------------------------------------------
+
+fn create_table(engine: &Engine) {
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+        .expect("create trades");
+}
+
+fn insert_batch_sql(start_n: i64, count: usize) -> String {
+    let mut values = String::new();
+    for i in 0..count {
+        let n = start_n + i as i64;
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!(
+            "('2026-12-11 10:{:02}:{:02}', {})",
+            (n / 60) % 60,
+            n % 60,
+            n
+        ));
+    }
+    format!("INSERT INTO trades VALUES {values}")
+}
+
+fn insert_batch(engine: &Engine, start_n: i64, count: usize) -> Result<(), Error> {
+    engine
+        .execute(&insert_batch_sql(start_n, count))
+        .map(|_| ())
+}
+
+fn try_count(engine: &Engine) -> Option<i64> {
+    match engine.execute("SELECT COUNT(*) FROM trades") {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => Some(*n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn count(engine: &Engine) -> i64 {
+    // Retry through transient leader-read errors (election churn
+    // under parallel-suite load): the value itself is still asserted
+    // exactly once a read succeeds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(n) = try_count(engine) {
+            return n;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "count never succeeded within 20s"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+async fn wait_count(node: &RNode, want: i64, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    let engine = node.eng();
+    loop {
+        let last_seen = try_count(&engine);
+        if let Some(n) = last_seen {
+            if n >= want {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node {} count never reached {want} (last={last_seen:?}): {}",
+            node.id,
+            node.diag()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_applied(node: &RNode, want: u64, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if node.applied() >= want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node {} applied never reached {want}: {}",
+            node.id,
+            node.diag()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn values(engine: &Engine) -> Vec<i64> {
+    // Retry through transient leader-read errors (see count()).
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match engine.execute("SELECT n FROM trades") {
+            Ok(result) => break values_from_result(result),
+            Err(e) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "select n never succeeded within 20s: {e:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn values_from_result(result: QueryResult) -> Vec<i64> {
+    match result {
+        QueryResult::Rows(rs) => {
+            let mut out: Vec<i64> = rs
+                .rows()
+                .iter()
+                .map(|r| match r.first() {
+                    Some(Value::Long(n)) => *n,
+                    other => panic!("unexpected value {other:?}"),
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        }
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+fn assert_prefix(vals: &[i64], expected_len: usize) {
+    assert_eq!(
+        vals.len(),
+        expected_len,
+        "row count mismatch (vals tail: {:?})",
+        &vals[vals.len().saturating_sub(10)..]
+    );
+    for (i, v) in vals.iter().enumerate() {
+        assert_eq!(*v, i as i64, "values are not the exact prefix 0..N at {i}");
+    }
+}
+
+/// Recursive digest of every state-machine file under an engine root
+/// (WAL, snapshots and repl-state bookkeeping excluded: those are
+/// node-local metadata, not state machine contents).
+fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(dir: &Path, base: &Path, map: &mut BTreeMap<String, Vec<u8>>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if name == "wal" || name == ".snapshots" {
+                    continue;
+                }
+                walk(&path, base, map);
+            } else if name != ".repl_state" && name != "snapshot.manifest" {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("rel")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Ok(bytes) = std::fs::read(&path) {
+                    map.insert(rel, bytes);
+                }
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+async fn assert_byte_identical(cluster: &Cluster) {
+    // Give page-cache writes a moment to settle, then compare.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let first = state_digest(&cluster.nodes[0].root);
+    for node in &cluster.nodes[1..] {
+        let other = state_digest(&node.root);
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            other.keys().collect::<Vec<_>>(),
+            "file sets differ between node 1 and node {} ({first:?} vs {other:?})",
+            node.id
+        );
+        for (k, v) in &first {
+            assert_eq!(
+                v, &other[k],
+                "file {k} differs between node 1 and node {}",
+                node.id
+            );
+        }
+    }
+}
+
+fn default_secret() -> Option<Vec<u8>> {
+    Some(SECRET.to_vec())
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_node_raft_and_restart() {
+    let mut cluster = Cluster::start(1, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    assert_eq!(leader, 0);
+    let engine = cluster.nodes[0].eng();
+    create_table(&engine);
+    insert_batch(&engine, 0, 10).expect("insert");
+    assert_eq!(count(&engine), 10);
+
+    // Cold restart: data + raft hard state survive, node re-elects
+    // itself and keeps accepting writes.
+    cluster.restart_cold(0).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[0].eng();
+    assert_eq!(count(&engine), 10);
+    insert_batch(&engine, 10, 5).expect("insert after restart");
+    assert_eq!(count(&engine), 15);
+    assert_prefix(&values(&engine), 15);
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn election_write_path_byte_identical_and_follower_reject() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let mut leader = cluster.create_trades_on_leader().await;
+    for batch in 0..6 {
+        leader = cluster.insert_batch_on_leader(batch * 10, 10).await;
+    }
+    let leader_engine = cluster.nodes[leader].eng();
+    let leader_applied = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+        }
+    }
+    assert_byte_identical(&cluster).await;
+
+    // Follower writes are rejected 25006 (Error::NotLeader) naming the
+    // current leader (id and raft address).
+    let (follower_idx, _) = cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(i, _)| *i != leader)
+        .expect("a follower");
+    let follower_engine = cluster.nodes[follower_idx].eng();
+    let err = insert_batch(&follower_engine, 10_000, 5).expect_err("follower write must fail");
+    match &err {
+        Error::NotLeader(msg) => {
+            let leader_id = cluster.nodes[leader].id;
+            let leader_addr = &cluster.peers[leader].1;
+            assert!(
+                msg.contains(&leader_id.to_string()) || msg.contains(leader_addr.as_str()),
+                "NotLeader message {msg:?} must name the leader ({leader_id} at {leader_addr})"
+            );
+        }
+        other => panic!("expected NotLeader (SQLSTATE 25006), got {other:?}"),
+    }
+    // No data reached the follower's state machine from the rejected write.
+    assert_eq!(count(&leader_engine), 60);
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejoin_catch_up_after_follower_restart() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("insert 1");
+
+    let follower = (0..3).find(|&i| i != leader).expect("follower");
+    cluster.kill(follower).await;
+    for batch in 0..4 {
+        cluster.insert_batch_on_leader(10 + batch * 10, 10).await;
+    }
+    cluster.restart_cold(follower).await;
+    wait_count(&cluster.nodes[follower], 50, Duration::from_secs(25)).await;
+    let leader_applied = cluster.nodes[leader].applied();
+    wait_applied(
+        &cluster.nodes[follower],
+        leader_applied,
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_prefix(&values(&cluster.nodes[follower].eng()), 50);
+    cluster.stop_all().await;
+}
+
+async fn acked_survive_leader_kill_once(kill_after_batches: usize, inflight_kill: bool) {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let mut leader = cluster.create_trades_on_leader().await;
+
+    let mut acked_rows: i64 = 0;
+    for _ in 0..kill_after_batches {
+        // Acked = committed+applied (helper settles OutcomeUnknown
+        // against the leader count) — the invariant counted below.
+        leader = cluster.insert_batch_on_leader(acked_rows, 5).await;
+        acked_rows += 5;
+    }
+    let leader_engine = cluster.nodes[leader].eng();
+
+    if inflight_kill {
+        // Writer thread hammering the leader while we kill it: acked
+        // batches must survive; the in-flight batch is all-or-nothing.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<i64>();
+        let writer_engine = Arc::clone(&leader_engine);
+        let writer_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut next = 0i64;
+            loop {
+                if writer_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match insert_batch(&writer_engine, next, 5) {
+                    Ok(()) => {
+                        next += 5;
+                        if tx.send(next).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+            next
+        });
+        // Let it ack several batches, then kill the leader mid-stream.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cluster.kill(leader).await;
+        let mut final_acked = acked_rows;
+        while let Ok(v) = rx.try_recv() {
+            final_acked = v;
+        }
+        let _ = writer.join();
+        acked_rows = final_acked;
+    } else {
+        // One refused write against the about-to-be-killed leader
+        // would never be acked; kill first, then prove the dead
+        // leader rejects writes instead of acking them.
+        cluster.kill(leader).await;
+        let err = insert_batch(&leader_engine, acked_rows, 5);
+        assert!(err.is_err(), "dead leader acked a write: {err:?}");
+    }
+
+    // Automatic election among the survivors.
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    let new_leader_engine = cluster.nodes[new_leader].eng();
+    // All-or-nothing: whatever the in-flight batch did, the count on
+    // the new leader is a whole number of batches, at least the acked
+    // prefix, with no partial batch.
+    let committed = count(&new_leader_engine);
+    assert_eq!(committed % 5, 0, "partial batch visible: {committed}");
+    assert!(
+        committed >= acked_rows,
+        "acked writes lost: committed {committed} < acked {acked_rows}"
+    );
+    assert_prefix(&values(&new_leader_engine), committed as usize);
+
+    // Resume on the new leader from the linearizable count.
+    let mut next = committed;
+    for _ in 0..5 {
+        insert_batch(&new_leader_engine, next, 5).expect("resume insert");
+        next += 5;
+    }
+
+    // The old leader rejoins and converges byte-for-byte.
+    cluster.restart_warm(leader).await;
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        wait_count(node, next, Duration::from_secs(25)).await;
+        assert_prefix(&values(&node.eng()), next as usize);
+        let _ = i;
+    }
+    let leader_applied = cluster.nodes[new_leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+    }
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acked_writes_survive_leader_kill_loop() {
+    // >=8 seeded kill points: 0..7 batches acked before the kill,
+    // plus a mid-stream in-flight kill.
+    for kill_after in 0..7usize {
+        acked_survive_leader_kill_once(kill_after, false).await;
+    }
+    acked_survive_leader_kill_once(0, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "soak variant: run with `cargo test --features server --test raft_cluster -- --ignored`"]
+async fn acked_writes_survive_leader_kill_soak() {
+    for kill_after in 0..20usize {
+        acked_survive_leader_kill_once(kill_after % 9, kill_after % 3 == 2).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minority_leader_partition_never_acks_and_heal_truncates() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed insert");
+
+    // Partition the leader away from the quorum.
+    cluster.partition(leader);
+    // The majority side elects a new leader on its own.
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+
+    // Writes to the isolated old leader must fail (never acked).
+    let err = insert_batch(&leader_engine, 10_000, 5);
+    assert!(err.is_err(), "partitioned leader acked a write: {err:?}");
+    match &err.unwrap_err() {
+        Error::OutcomeUnknown(_) | Error::NotLeader(_) => {}
+        other => panic!("partitioned write error shape changed: {other:?}"),
+    }
+
+    // Majority-side writes proceed on the new leader.
+    let new_leader_engine = cluster.nodes[new_leader].eng();
+    insert_batch(&new_leader_engine, 10, 5).expect("majority insert");
+
+    // Heal: the uncommitted tail on the old leader is truncated by
+    // Raft rules; its batch (n=10000..) is absent everywhere and all
+    // state machines converge byte-for-byte.
+    cluster.heal_all();
+    let expected_applied = cluster.nodes[new_leader].applied();
+    for node in &cluster.nodes {
+        wait_count(node, 15, Duration::from_secs(25)).await;
+        wait_applied(node, expected_applied, Duration::from_secs(20)).await;
+    }
+    // Give the old leader a chance to receive the truncating entries,
+    // then verify convergence + absence of the partitioned batch.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for node in &cluster.nodes {
+        let vals = values(&node.eng());
+        assert_prefix(&vals, 15);
+        assert!(
+            !vals.iter().any(|v| *v >= 10_000),
+            "uncommitted partitioned write became visible on node {}",
+            node.id
+        );
+    }
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_read_safety_readindex_vs_none() {
+    // ReadIndex: a partitioned ex-leader must not serve a stale count
+    // while it still believes it is leader.
+    {
+        let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+        let leader = cluster.create_trades_on_leader().await;
+        let leader_engine = cluster.nodes[leader].eng();
+        insert_batch(&leader_engine, 0, 10).expect("seed");
+        cluster.partition(leader);
+        let new_leader = cluster
+            .wait_leader_excluding(leader, Duration::from_secs(25))
+            .await;
+        insert_batch(&cluster.nodes[new_leader].eng(), 10, 5).expect("majority write");
+        match leader_engine.execute("SELECT COUNT(*) FROM trades") {
+            Err(Error::NotLeader(_)) => {}
+            Ok(QueryResult::Rows(rs)) => {
+                let n = match rs.rows().first().and_then(|r| r.first()) {
+                    Some(Value::Long(n)) => *n,
+                    other => panic!("unexpected {other:?}"),
+                };
+                // Served only if it has (correctly) stepped down, or
+                // the count is the fresh one.
+                assert!(
+                    n == 15 || !cluster.nodes[leader].is_leader(),
+                    "readindex leader served stale count {n} while still leader"
+                );
+            }
+            other => panic!("unexpected read result {other:?}"),
+        }
+        cluster.stop_all().await;
+    }
+    // None: stale reads are explicitly allowed (documented semantics).
+    {
+        let mut cluster = Cluster::start(3, RaftReadMode::None, default_secret()).await;
+        let leader = cluster.create_trades_on_leader().await;
+        let leader_engine = cluster.nodes[leader].eng();
+        insert_batch(&leader_engine, 0, 10).expect("seed");
+        cluster.partition(leader);
+        let new_leader = cluster
+            .wait_leader_excluding(leader, Duration::from_secs(25))
+            .await;
+        insert_batch(&cluster.nodes[new_leader].eng(), 10, 5).expect("majority write");
+        // 'none' mode: the partitioned ex-leader returns its stale
+        // local count without any quorum confirmation.
+        match leader_engine.execute("SELECT COUNT(*) FROM trades") {
+            Ok(QueryResult::Rows(rs)) => {
+                let n = match rs.rows().first().and_then(|r| r.first()) {
+                    Some(Value::Long(n)) => *n,
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert_eq!(n, 10, "none mode should serve the stale local count");
+            }
+            Err(e) => panic!("none mode read must not be gated, got {e:?}"),
+            Ok(other) => panic!("unexpected result {other:?}"),
+        }
+        cluster.stop_all().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_catch_up_after_purge() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed");
+
+    let follower = (0..3).find(|&i| i != leader).expect("follower");
+    cluster.kill(follower).await;
+
+    // Advance the log well past the snapshot keep-window so the
+    // leader purges entries the rejoined follower needs: catch-up
+    // then has to come from a snapshot. Purge progress is judged by
+    // the persisted purged LogId in the leader's raft meta file —
+    // the WAL deletes at segment granularity, so wal.first_seq()
+    // alone does not move while the active segment is retained.
+    let mut next: i64 = 10;
+    let leader_root = cluster.nodes[leader].root.clone();
+    let leader_meta_path = leader_root.parent().expect("root parent").join(format!(
+        "{}.raft_meta.json",
+        leader_root
+            .file_name()
+            .expect("root name")
+            .to_string_lossy()
+    ));
+    let leader_purged = |path: &PathBuf| -> u64 {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        let Some(at) = text.find("\"purged\":{") else {
+            return 0;
+        };
+        let tail = &text[at..];
+        let Some(iat) = tail.find("\"index\":") else {
+            return 0;
+        };
+        let num: String = tail[iat + 8..]
+            .chars()
+            .skip_while(|c| *c == ' ')
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        num.parse().unwrap_or(0)
+    };
+    for round in 0..10 {
+        for _ in 0..40 {
+            insert_batch(&leader_engine, next, 1).expect("advance log");
+            next += 1;
+        }
+        if let Some(rt) = &cluster.nodes[leader].runtime {
+            let _ = rt.trigger_snapshot().await;
+        }
+        // Purge runs asynchronously after the snapshot; poll briefly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if leader_purged(&leader_meta_path) > 20 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if leader_purged(&leader_meta_path) > 20 {
+            break;
+        }
+        assert!(
+            round < 9,
+            "leader never purged log entries (purged index={})",
+            leader_purged(&leader_meta_path)
+        );
+    }
+    assert!(
+        leader_purged(&leader_meta_path) > 20,
+        "expected purged log on leader, purged index={}",
+        leader_purged(&leader_meta_path)
+    );
+
+    cluster.restart_warm(follower).await;
+    wait_count(&cluster.nodes[follower], next, Duration::from_secs(30)).await;
+    wait_applied(
+        &cluster.nodes[follower],
+        cluster.nodes[leader].applied(),
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_prefix(&values(&cluster.nodes[follower].eng()), next as usize);
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hard_state_vote_persistence_across_restart() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed");
+
+    let follower = (0..3).find(|&i| i != leader).expect("follower");
+    let term_before = cluster.nodes[follower].st().term();
+    let applied_before = cluster.nodes[follower].applied();
+
+    // The vote must be durable in the sibling raft meta file before
+    // any election response was acknowledged.
+    let root = cluster.nodes[follower].root.clone();
+    let meta_path = root.parent().expect("root parent").join(format!(
+        "{}.raft_meta.json",
+        root.file_name().expect("root name").to_string_lossy()
+    ));
+    assert!(
+        meta_path.exists(),
+        "raft meta file missing at {meta_path:?}"
+    );
+    let meta_text = std::fs::read_to_string(&meta_path).expect("meta text");
+    assert!(
+        meta_text.contains("vote"),
+        "meta file has no vote: {meta_text}"
+    );
+
+    cluster.restart_cold(follower).await;
+    // Term + applied progress survive the cold restart.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let node = &cluster.nodes[follower];
+        if node.st().term() >= term_before && node.applied() >= applied_before {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "term/applied not recovered after cold restart (term={} want>={term_before}, applied={} want>={applied_before})",
+            node.st().term(),
+            node.applied()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // And the restarted node rejoins and catches up new writes.
+    insert_batch(&leader_engine, 10, 5).expect("post-restart write");
+    wait_count(&cluster.nodes[follower], 15, Duration::from_secs(25)).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_pause_commit_before_apply_not_visible() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed");
+    let applied_before = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, applied_before, Duration::from_secs(20)).await;
+    }
+
+    // Pause apply on every state machine: the next entry can be
+    // logged and committed cluster-wide, but must not become visible
+    // anywhere until apply resumes.
+    for node in &cluster.nodes {
+        node.faults.set_apply_paused(true);
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+    let writer_engine = Arc::clone(&leader_engine);
+    std::thread::spawn(move || {
+        let res = insert_batch(&writer_engine, 10, 5).map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for (i, node) in cluster.nodes.iter().enumerate() {
+            // Leader SELECTs are not asserted here: linearizable reads
+            // queue behind the in-flight paused write in the bridge
+            // task, so a leader SELECT may legitimately time out while
+            // paused. Followers serve local reads and must not see the
+            // unapplied entry; every node's applied_seq must stay put.
+            if i != leader {
+                assert_eq!(
+                    try_count(&node.eng()),
+                    Some(10),
+                    "unapplied (paused) entry visible on node {}",
+                    node.id
+                );
+            }
+            assert_eq!(node.applied(), applied_before);
+        }
+    }
+
+    for node in &cluster.nodes {
+        node.faults.set_apply_paused(false);
+    }
+    rx.recv_timeout(Duration::from_secs(15))
+        .expect("writer thread result")
+        .expect("paused write eventually acks");
+    for node in &cluster.nodes {
+        wait_count(node, 15, Duration::from_secs(20)).await;
+    }
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lagging_leader_plans_after_apply_catchup() {
+    // Regression: a newly elected leader whose state machine has not
+    // yet applied its committed log tail must not plan a positional
+    // insert against stale row counts (the batch would apply as a
+    // fully-overlapping skip: acked but silently lost).
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed batch");
+    for node in &cluster.nodes {
+        wait_count(node, 10, Duration::from_secs(20)).await;
+    }
+    // Freeze follower apply: the next acked batch commits to the log
+    // but stays unapplied on both followers.
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            node.faults.set_apply_paused(true);
+        }
+    }
+    insert_batch(&leader_engine, 10, 10).expect("batch acked while followers paused");
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    // Unpause apply shortly after the first post-election insert
+    // attempt begins; the insert must wait for catch-up, then plan
+    // start_row against the fully applied state.
+    let faults: Vec<Arc<FaultControl>> = cluster
+        .nodes
+        .iter()
+        .map(|n| Arc::clone(&n.faults))
+        .collect();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        for f in &faults {
+            f.set_apply_paused(false);
+        }
+    });
+    let new_leader_engine = cluster.nodes[new_leader].eng();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match insert_batch(&new_leader_engine, 20, 10) {
+            Ok(()) => break,
+            Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "post-election insert never acked"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("post-election insert: {e:?}"),
+        }
+    }
+    cluster.restart_warm(leader).await;
+    for node in &cluster.nodes {
+        wait_count(node, 30, Duration::from_secs(20)).await;
+    }
+    assert_prefix(&values(&new_leader_engine), 30);
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn five_node_election_and_leader_kill() {
+    let mut cluster = Cluster::start(5, RaftReadMode::ReadIndex, default_secret()).await;
+    let mut leader = cluster.create_trades_on_leader().await;
+    for batch in 0..3 {
+        leader = cluster.insert_batch_on_leader(batch * 5, 5).await;
+    }
+    cluster.kill(leader).await;
+    cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    cluster.insert_batch_on_leader(15, 5).await;
+    cluster.restart_warm(leader).await;
+    // Custom wait so a timeout dumps every node's diag (leader's
+    // per-peer match/next included), not just the lagging node's.
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        if cluster
+            .nodes
+            .iter()
+            .all(|n| try_count(&n.eng()) == Some(20))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "five-node cluster never converged to 20: {}",
+            cluster_diag(&cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for node in &cluster.nodes {
+        assert_prefix(&values(&node.eng()), 20);
+    }
+    cluster.stop_all().await;
+}
+
+fn cluster_diag(cluster: &Cluster) -> String {
+    cluster
+        .nodes
+        .iter()
+        .map(|n| n.diag())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "soak variant: run with `cargo test --features server --test raft_cluster -- --ignored`"]
+async fn five_node_churn_soak() {
+    // Repeated leader kills with automatic re-election.
+    for round in 0..6 {
+        let mut cluster = Cluster::start(5, RaftReadMode::ReadIndex, default_secret()).await;
+        let mut leader = cluster.create_trades_on_leader().await;
+        let mut next: i64 = 0;
+        for _ in 0..3 {
+            leader = cluster.insert_batch_on_leader(next, 5).await;
+            next += 5;
+        }
+        for _ in 0..round {
+            cluster.kill(leader).await;
+            cluster
+                .wait_leader_excluding(leader, Duration::from_secs(25))
+                .await;
+            leader = cluster.insert_batch_on_leader(next, 5).await;
+            next += 5;
+        }
+        for node in &cluster.nodes {
+            wait_count(node, next, Duration::from_secs(25)).await;
+        }
+        cluster.stop_all().await;
+    }
+}
+
+async fn gw_connect(port: u16) -> std::result::Result<tokio_postgres::Client, String> {
+    use tokio_postgres::NoTls;
+    let (client, conn) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=esuyo dbname=esuyo"),
+        NoTls,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_through_automatic_election() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    for idx in 0..3 {
+        cluster.start_pg(idx).await;
+    }
+    let specs: Vec<NodeSpec> = cluster
+        .nodes
+        .iter()
+        .map(|n| NodeSpec {
+            pg_addr: n.pg_addr.expect("pg addr"),
+            repl_addr: n.raft_addr.parse().expect("repl addr"),
+        })
+        .collect();
+    let gw = gw_start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("gw listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        nodes: specs,
+        cluster_secret: Some(SECRET.to_vec()),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 0,
+        max_lag_ms: 0,
+        poll_interval_ms: 100,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    })
+    .await
+    .expect("gateway start");
+    let gw_port = gw.local_addr().port();
+
+    // Ingest through the gateway against the Raft cluster. The
+    // gateway's leader discovery polls node roles, so the first write
+    // may briefly land on a just-deposed leader (25006) under load:
+    // poll-retry like the post-election phase below, using the
+    // linearizable count to avoid duplicating an ambiguous insert.
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway never completed initial create+insert"
+            );
+            let mut done = false;
+            if let Ok(client) = gw_connect(gw_port).await {
+                match client
+                    .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)", &[])
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) if e.to_string().contains("already exists") => {}
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                }
+                match client.query("SELECT COUNT(*) FROM trades", &[]).await {
+                    Ok(rows) if rows[0].get::<_, i64>(0) == 10 => done = true,
+                    Ok(rows)
+                        if rows[0].get::<_, i64>(0) == 0
+                            && client.execute(&insert_batch_sql(0, 10), &[]).await.is_ok() =>
+                    {
+                        done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // Poll: a fresh gateway session may read a lagging replica
+        // until it catches up; the count must converge to exactly 10.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = match gw_connect(gw_port).await {
+                Ok(client) => client
+                    .query("SELECT COUNT(*) FROM trades", &[])
+                    .await
+                    .ok()
+                    .map(|rows| rows[0].get::<_, i64>(0)),
+                Err(_) => None,
+            };
+            if got == Some(10) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway initial count never reached 10 (last={got:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    // Kill the leader node outright (no operator promote): the
+    // gateway must rediscover the automatically elected leader.
+    cluster.kill(leader).await;
+
+    let mut successes: i64 = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while successes < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gateway never reached the new leader (successes={successes})"
+        );
+        if let Ok(client) = gw_connect(gw_port).await {
+            let sql = insert_batch_sql(10 + successes, 1);
+            if client.execute(&sql, &[]).await.is_ok() {
+                successes += 1;
+            }
+        }
+        if successes < 3 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    {
+        // Poll: this fresh session has no read-your-writes seq yet, so
+        // the count may transiently come from a not-yet-caught-up
+        // replica; it must converge to exactly 10 + successes.
+        let want = 10 + successes;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = match gw_connect(gw_port).await {
+                Ok(client) => client
+                    .query("SELECT COUNT(*) FROM trades", &[])
+                    .await
+                    .ok()
+                    .map(|rows| rows[0].get::<_, i64>(0)),
+                Err(_) => None,
+            };
+            if got == Some(want) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway count never reached {want} (last={got:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    gw.shutdown().await;
+
+    // The killed leader rejoins (warm) and converges.
+    cluster.restart_warm(leader).await;
+    for node in &cluster.nodes {
+        wait_count(node, 10 + successes, Duration::from_secs(25)).await;
+    }
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_write_across_leader_kill_no_client_retry() {
+    // Phase 7f Bug #23 regression: a single unpinned leader-bound
+    // execute on an EXISTING gateway connection, issued while the
+    // leader is dead and its replacement is still electing, must
+    // succeed with NO client retry. Pre-fix the gateway failed the
+    // batch immediately (57P03 "no leader available" / 08006), so
+    // clients needed their own retry loop across every election
+    // (see gateway_through_automatic_election). The gateway now
+    // re-discovers the leader on demand within a bounded budget
+    // and retries only when nothing was forwarded to the client
+    // or the backend definitively refused with 25006.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let _leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    cluster.create_trades_on_leader().await;
+    let leader = cluster.insert_batch_on_leader(0, 10).await;
+    for idx in 0..3 {
+        cluster.start_pg(idx).await;
+    }
+    let specs: Vec<NodeSpec> = cluster
+        .nodes
+        .iter()
+        .map(|n| NodeSpec {
+            pg_addr: n.pg_addr.expect("pg addr"),
+            repl_addr: n.raft_addr.parse().expect("repl addr"),
+        })
+        .collect();
+    let gw = gw_start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("gw listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        nodes: specs,
+        cluster_secret: Some(SECRET.to_vec()),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 0,
+        max_lag_ms: 0,
+        poll_interval_ms: 100,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    })
+    .await
+    .expect("gateway start");
+    let gw_port = gw.local_addr().port();
+
+    // One existing client connection; a warm write through it
+    // establishes this session's pooled backend connection to the
+    // leader, so the cross-kill execute below starts from the
+    // realistic mid-session state (dead cached backend).
+    let client = gw_connect(gw_port).await.expect("gw connect");
+    {
+        // Setup only: poll-retry until the warm write lands exactly
+        // once (count-check before any re-execute avoids duplicates
+        // if an attempt's ack is ever ambiguous).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "warm write never landed"
+            );
+            match client.execute(&insert_batch_sql(10, 1), &[]).await {
+                Ok(_) => break,
+                Err(_) => {
+                    if let Ok(rows) = client.query("SELECT COUNT(*) FROM trades", &[]).await {
+                        if rows[0].get::<_, i64>(0) == 11 {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+
+    // Kill the leader outright. The successor is still electing
+    // (test timeouts: lease 600ms + rand 300-600ms) when the single
+    // execute below is issued on the same connection.
+    cluster.kill(leader).await;
+
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.execute(&insert_batch_sql(11, 1), &[]),
+    )
+    .await
+    .expect("single execute across leader kill hung past 20s");
+    let rows = res.unwrap_or_else(|e| {
+        panic!(
+            "single execute across leader kill failed with no client retry \
+             (Bug #23 regression): {e}"
+        )
+    });
+    assert_eq!(rows, 1);
+    eprintln!(
+        "[bug23] cross-kill execute acked after {:?} (single attempt, no client retry)",
+        started.elapsed()
+    );
+
+    // Applied exactly once: 10 seeded + warm (n=10) + cross-kill
+    // (n=11) = the 12-row prefix, converged on every node after
+    // the old leader rejoins.
+    drop(client);
+    gw.shutdown().await;
+    cluster.restart_warm(leader).await;
+    for node in &cluster.nodes {
+        wait_count(node, 12, Duration::from_secs(25)).await;
+    }
+    for node in &cluster.nodes {
+        assert_prefix(&values(&node.eng()), 12);
+    }
+    cluster.stop_all().await;
+}
+
+fn frame_bytes(ty: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+    out.push(ty);
+    out.extend_from_slice(payload);
+    out
+}
+
+async fn read_raw_frame(
+    stream: &mut tokio::net::TcpStream,
+    timeout: Duration,
+) -> Option<(u8, Vec<u8>)> {
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(timeout, stream.read_exact(&mut len_buf))
+        .await
+        .ok()?
+        .ok()?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 1024 * 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    tokio::time::timeout(timeout, stream.read_exact(&mut body))
+        .await
+        .ok()?
+        .ok()?;
+    Some((body[0], body[1..].to_vec()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decoder_robustness_fuzz_no_panic() {
+    // Single node with no cluster secret (loopback): lets the test
+    // drive the framing/handshake/RPC decoders directly.
+    let mut cluster = Cluster::start(1, RaftReadMode::ReadIndex, None).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[0].eng();
+    create_table(&engine);
+    insert_batch(&engine, 0, 5).expect("seed");
+    let addr = cluster.nodes[0].raft_addr.clone();
+
+    // Deterministic pseudo-random garbage (LCG).
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut next_byte = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state & 0xff) as u8
+    };
+
+    // 1) Raw pre-handshake garbage: random bytes, bogus length
+    // prefixes (0, huge), truncated frames.
+    for _ in 0..12 {
+        if let Ok(mut s) = tokio::net::TcpStream::connect(&addr).await {
+            let n = 1 + (next_byte() as usize % 200);
+            let junk: Vec<u8> = (0..n).map(|_| next_byte()).collect();
+            let _ = s.write_all(&junk).await;
+            let _ = s.shutdown().await;
+        }
+    }
+    for hdr in [
+        vec![0u8; 4],
+        vec![0xff, 0xff, 0xff, 0xff],
+        vec![0x00, 0x00, 0x01, 0x00], // 65536 declared, never sent
+        vec![5, 0, 0, 0, 20, 1, 2],
+    ] {
+        if let Ok(mut s) = tokio::net::TcpStream::connect(&addr).await {
+            let _ = s.write_all(&hdr).await;
+            let _ = s.shutdown().await;
+        }
+    }
+
+    // 2) Post-handshake garbage Raft RPC payloads: every one must
+    // get an error reply or a clean close, never a panic/hang.
+    let garbage_payloads: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"not json".to_vec(),
+        b"{\"vote\":".to_vec(),
+        b"{}".to_vec(),
+        b"[]".to_vec(),
+        vec![0xff; 64],
+        vec![0u8; 128],
+        // Truncated snapshot envelope: huge vote_len.
+        vec![0xff, 0xff, 0xff, 0x7f, 1, 2, 3],
+        // Random blobs.
+        (0..300).map(|_| next_byte()).collect(),
+        (0..5000).map(|_| next_byte()).collect(),
+    ];
+    for ty in [20u8, 22, 24] {
+        for payload in &garbage_payloads {
+            let Ok(mut s) = tokio::net::TcpStream::connect(&addr).await else {
+                continue;
+            };
+            // Challenge.
+            let _ = read_raw_frame(&mut s, Duration::from_secs(2)).await;
+            // Hello: proto=1, term=0, empty proof, node_id="fuzz".
+            let mut hello = Vec::new();
+            hello.extend_from_slice(&1u32.to_le_bytes());
+            hello.extend_from_slice(&0u64.to_le_bytes());
+            hello.extend_from_slice(&0u32.to_le_bytes());
+            hello.extend_from_slice(&4u32.to_le_bytes());
+            hello.extend_from_slice(b"fuzz");
+            if s.write_all(&frame_bytes(2, &hello)).await.is_err() {
+                continue;
+            }
+            // Welcome.
+            let _ = read_raw_frame(&mut s, Duration::from_secs(2)).await;
+            if s.write_all(&frame_bytes(ty, payload)).await.is_err() {
+                continue;
+            }
+            // Any outcome is acceptable (error frame, EOF) as long as
+            // it arrives/closes promptly.
+            let _ = read_raw_frame(&mut s, Duration::from_millis(500)).await;
+        }
+    }
+
+    // The node survived the storm: still leader, still serving.
+    let status = admin_command(&addr, &None, "fuzz", "status", "")
+        .await
+        .expect("admin status after fuzz");
+    assert!(
+        status.contains("leader"),
+        "status after fuzz should report raft leader: {status}"
+    );
+    insert_batch(&engine, 5, 5).expect("insert after fuzz");
+    assert_eq!(count(&engine), 10);
+    cluster.stop_all().await;
+}
+
+#[test]
+fn mode_mixing_refused() {
+    // Raft dir opened in manual mode: always refused.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let rcfg = ReplConfig {
+            mode: ReplMode::Raft,
+            node_id: "7".to_string(),
+            initial_role: Some(Role::Replica),
+            ..Default::default()
+        };
+        let _state = ReplState::new(root.clone(), rcfg).expect("raft state");
+        drop(_state);
+        match ReplState::new(root.clone(), ReplConfig::default()) {
+            Err(Error::Repl(msg)) => {
+                assert!(msg.contains("Raft"), "unexpected message: {msg}");
+            }
+            other => panic!("manual open of raft dir must fail, got {other:?}"),
+        }
+    }
+    // Manual dir with data opened in Raft mode: refused.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        {
+            let rcfg = ReplConfig {
+                node_id: "manual1".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            };
+            let state = ReplState::new(root.clone(), rcfg).expect("manual state");
+            let opts = EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..EngineOptions::default()
+            };
+            let engine =
+                Engine::open_with_options(root.to_str().expect("utf8"), opts).expect("engine");
+            create_table(&engine);
+            insert_batch(&engine, 0, 3).expect("manual insert");
+        }
+        let rcfg = ReplConfig {
+            mode: ReplMode::Raft,
+            node_id: "3".to_string(),
+            initial_role: Some(Role::Replica),
+            ..Default::default()
+        };
+        match ReplState::new(root.clone(), rcfg) {
+            Err(Error::Repl(msg)) => {
+                assert!(msg.contains("Raft"), "unexpected message: {msg}");
+            }
+            other => panic!("raft open of manual dir must fail, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+async fn wait_node_failed(node: &RNode, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let runtime_failed = node
+            .runtime
+            .as_ref()
+            .map(|rt| rt.is_failed())
+            .unwrap_or(false);
+        let info_failed = node.st().raft_info().failed.is_some();
+        if runtime_failed || info_failed {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node {} never entered failed-stop (raft_state={})",
+            node.id,
+            node.raft_state()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_stop_on_injected_fsync_failure() {
+    // Leader fail-stop: an fsync failure on the leader's WAL must
+    // fail-stop the node (loud failed status, writes refused, the
+    // unacked batch never applied) instead of acking unsynced data.
+    {
+        let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+        let leader = cluster.create_trades_on_leader().await;
+        let leader_engine = cluster.nodes[leader].eng();
+        insert_batch(&leader_engine, 0, 10).expect("seed");
+        for node in &cluster.nodes {
+            wait_count(node, 10, Duration::from_secs(20)).await;
+        }
+        let applied_before = cluster.nodes[leader].applied();
+
+        cluster.nodes[leader]
+            .st()
+            .wal()
+            .expect("leader wal")
+            .set_fault_fsync(true);
+        let err = insert_batch(&leader_engine, 100, 5);
+        assert!(err.is_err(), "leader acked despite fsync failure: {err:?}");
+        wait_node_failed(&cluster.nodes[leader], Duration::from_secs(20)).await;
+        let reason = cluster.nodes[leader]
+            .runtime
+            .as_ref()
+            .expect("runtime")
+            .failed_reason()
+            .or_else(|| cluster.nodes[leader].st().raft_info().failed.clone());
+        assert!(
+            reason.as_deref().unwrap_or("").contains("fatal")
+                || reason.as_deref().unwrap_or("").contains("Fatal")
+                || reason.as_deref().unwrap_or("").contains("storage")
+                || reason.as_deref().unwrap_or("").contains("Storage"),
+            "failed-stop reason should name the fatal storage error, got {reason:?}"
+        );
+        // The failed batch never applied and further writes refuse.
+        assert_eq!(cluster.nodes[leader].applied(), applied_before);
+        assert!(insert_batch(&leader_engine, 200, 5).is_err());
+
+        // Disarm + restart: the uncommitted tail (n=100..) is gone
+        // everywhere after the node rejoins under the new leader.
+        cluster.nodes[leader]
+            .st()
+            .wal()
+            .expect("leader wal")
+            .set_fault_fsync(false);
+        cluster.kill(leader).await;
+        cluster.restart_warm(leader).await;
+        let _new_leader = cluster.wait_leader(Duration::from_secs(25)).await;
+        for node in &cluster.nodes {
+            wait_count(node, 10, Duration::from_secs(20)).await;
+            let vals = values(&node.eng());
+            assert_prefix(&vals, 10);
+        }
+        // Retry across a possible leader change between observing
+        // the leader and proposing (routine under full-suite load;
+        // the failed node's rejoin can force one re-election).
+        cluster.insert_batch_on_leader(10, 5).await;
+        for node in &cluster.nodes {
+            wait_count(node, 15, Duration::from_secs(25)).await;
+        }
+        cluster.stop_all().await;
+    }
+
+    // Follower fail-stop: the same fault on a follower fail-stops
+    // only that follower (quorum writes still ack on the leader);
+    // after disarm + restart it catches up.
+    {
+        let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+        let leader = cluster.create_trades_on_leader().await;
+        let leader_engine = cluster.nodes[leader].eng();
+        insert_batch(&leader_engine, 0, 10).expect("seed");
+
+        let follower = (0..3).find(|&i| i != leader).expect("follower");
+        let follower_applied_before = cluster.nodes[follower].applied();
+        cluster.nodes[follower]
+            .st()
+            .wal()
+            .expect("follower wal")
+            .set_fault_fsync(true);
+        // Quorum (leader + other follower) still acks.
+        insert_batch(&leader_engine, 10, 5).expect("quorum write acks");
+        wait_node_failed(&cluster.nodes[follower], Duration::from_secs(20)).await;
+        assert!(
+            cluster.nodes[follower].applied() < cluster.nodes[leader].applied(),
+            "failed follower must not have applied the quorum batch"
+        );
+        let _ = follower_applied_before;
+
+        cluster.nodes[follower]
+            .st()
+            .wal()
+            .expect("follower wal")
+            .set_fault_fsync(false);
+        cluster.kill(follower).await;
+        cluster.restart_warm(follower).await;
+        wait_count(&cluster.nodes[follower], 15, Duration::from_secs(25)).await;
+        assert_prefix(&values(&cluster.nodes[follower].eng()), 15);
+        cluster.stop_all().await;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Phase 7b Raft write-pipelining safety tests. Concurrent writers on
+// the leader exercise `pipeline_reserve`/`client_write_ff`: their
+// `start_row` reservations and bridge enqueues interleave freely,
+// yet the SM must apply whole batches in an order consistent with
+// the reservations (no lost rows, no duplicates, no partial batch,
+// no `LogGap`).
+// ---------------------------------------------------------------------
+
+/// Spawn `workers` threads that allocate disjoint value ranges from a
+/// shared counter starting at `alloc_start` and insert
+/// `batch_rows`-row batches on `engine` until the allocation reaches
+/// `alloc_max` (or `stop` is set / a write errors). Acked batch bases
+/// are reported on the returned channel; each handle returns
+/// `(acked_batches, failed)`.
+fn start_writers(
+    engine: Arc<Engine>,
+    workers: usize,
+    batch_rows: i64,
+    alloc_start: i64,
+    alloc_max: i64,
+    stop: Arc<AtomicBool>,
+) -> (
+    Vec<std::thread::JoinHandle<(u64, bool)>>,
+    std::sync::mpsc::Receiver<i64>,
+) {
+    let alloc = Arc::new(AtomicI64::new(alloc_start));
+    let (tx, rx) = std::sync::mpsc::channel::<i64>();
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let eng = Arc::clone(&engine);
+        let alloc = Arc::clone(&alloc);
+        let tx = tx.clone();
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut acked: u64 = 0;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let base = alloc.fetch_add(batch_rows, Ordering::SeqCst);
+                if base >= alloc_max {
+                    break;
+                }
+                match insert_batch(&eng, base, batch_rows as usize) {
+                    Ok(()) => {
+                        acked += 1;
+                        let _ = tx.send(base);
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    Err(_) => return (acked, true),
+                }
+            }
+            (acked, false)
+        }));
+    }
+    drop(tx);
+    (handles, rx)
+}
+
+fn drain_acked(rx: &std::sync::mpsc::Receiver<i64>) -> Vec<i64> {
+    let mut out = Vec::new();
+    while let Ok(base) = rx.try_recv() {
+        out.push(base);
+    }
+    out
+}
+
+/// Every aligned range `[start, start+batch)` (step `batch`) is
+/// either fully present or fully absent in `vals` (sorted), values
+/// are unique, and every base in `acked` is fully present.
+fn assert_batches_atomic(
+    vals: &[i64],
+    range_start: i64,
+    range_end: i64,
+    batch: i64,
+    acked: &[i64],
+) {
+    for w in vals.windows(2) {
+        assert!(w[0] < w[1], "duplicate rows in values: {:?}", w);
+    }
+    let mut start = range_start;
+    while start < range_end {
+        let present = (0..batch)
+            .filter(|i| vals.binary_search(&(start + i)).is_ok())
+            .count();
+        assert!(
+            present == 0 || present as i64 == batch,
+            "partial batch at base {start}: {present}/{batch} rows present"
+        );
+        start += batch;
+    }
+    for &base in acked {
+        for i in 0..batch {
+            assert!(
+                vals.binary_search(&(base + i)).is_ok(),
+                "acked batch at {base} lost row {}",
+                base + i
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_concurrent_writers_linearizable() {
+    // 6 concurrent writers on the leader, 10-row batches, disjoint
+    // value ranges allocated atomically: afterwards the table is
+    // exactly the prefix 0..600 (no lost/duplicated rows despite
+    // pipelined reservations interleaving), and a concurrent reader
+    // only ever observes whole-batch counts, non-decreasing.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let samples: Arc<std::sync::Mutex<Vec<i64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = {
+        let eng = Arc::clone(&leader_engine);
+        let stop = Arc::clone(&stop);
+        let samples = Arc::clone(&samples);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if let Some(n) = try_count(&eng) {
+                    samples.lock().expect("samples lock").push(n);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+
+    let (handles, rx) = start_writers(leader_engine.clone(), 6, 10, 0, 600, Arc::clone(&stop));
+    let mut total_acked: u64 = 0;
+    let mut any_failed = false;
+    for h in handles {
+        let (acked, failed) = h.join().expect("writer join");
+        total_acked += acked;
+        any_failed |= failed;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = reader.join();
+    assert!(!any_failed, "a pipelined write failed on a stable leader");
+    assert_eq!(total_acked, 60, "expected 60 acked 10-row batches");
+
+    let acked_bases = drain_acked(&rx);
+    assert_eq!(acked_bases.len(), 60);
+    let mut sorted = acked_bases.clone();
+    sorted.sort_unstable();
+    let expected: Vec<i64> = (0..600i64).step_by(10).collect();
+    assert_eq!(sorted, expected, "acked ranges must tile 0..600 exactly");
+
+    let samples = samples.lock().expect("samples lock").clone();
+    for w in samples.windows(2) {
+        assert!(w[1] >= w[0], "leader count went backwards: {}", w[0]);
+    }
+    for &s in &samples {
+        assert_eq!(s % 10, 0, "observed partial batch count {s}");
+        assert!(s <= 600);
+    }
+
+    assert_eq!(count(&leader_engine), 600);
+    assert_prefix(&values(&leader_engine), 600);
+    for node in &cluster.nodes {
+        wait_count(node, 600, Duration::from_secs(25)).await;
+    }
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_leader_kill_at_seeded_points() {
+    // >=10 seeded kill points with a concurrent pipelined writer
+    // stream in flight on the leader: batches acked before the kill
+    // survive on the new leader, each in-flight batch is
+    // all-or-nothing, and the restarted old leader converges.
+    for seed in 0..10i64 {
+        let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+        let mut leader = cluster.create_trades_on_leader().await;
+        let prefix_batches = (seed % 4) as usize;
+        let mut acked_rows: i64 = 0;
+        for _ in 0..prefix_batches {
+            leader = cluster.insert_batch_on_leader(acked_rows, 5).await;
+            acked_rows += 5;
+        }
+        let leader_engine = cluster.nodes[leader].eng();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stream_max = acked_rows + 300;
+        let (handles, rx) = start_writers(
+            leader_engine.clone(),
+            3,
+            5,
+            acked_rows,
+            stream_max,
+            Arc::clone(&stop),
+        );
+        // Seeded kill delay: 120ms..~930ms of pipelined stream.
+        tokio::time::sleep(Duration::from_millis(120 + (seed as u64) * 90)).await;
+        cluster.kill(leader).await;
+        stop.store(true, Ordering::SeqCst);
+        for h in handles {
+            let _ = h.join();
+        }
+        let acked_bases = drain_acked(&rx);
+
+        let new_leader = cluster
+            .wait_leader_excluding(leader, Duration::from_secs(25))
+            .await;
+        let new_engine = cluster.nodes[new_leader].eng();
+        let vals = values(&new_engine);
+        // Sequential prefix intact, stream batches atomic, acked
+        // stream batches present.
+        assert_prefix(
+            &vals[..vals.len().min(acked_rows as usize)],
+            acked_rows as usize,
+        );
+        assert_batches_atomic(&vals, acked_rows, stream_max, 5, &acked_bases);
+
+        // Resume on the new leader with fresh high ranges.
+        let resume_base = 900_000 + seed * 1_000;
+        for i in 0..4 {
+            insert_batch(&new_engine, resume_base + i * 5, 5).expect("resume insert");
+        }
+        let total_after = (vals.len() + 20) as i64;
+
+        cluster.restart_warm(leader).await;
+        for node in &cluster.nodes {
+            wait_count(node, total_after, Duration::from_secs(25)).await;
+        }
+        let leader_applied = cluster.nodes[new_leader].applied();
+        for node in &cluster.nodes {
+            wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+        }
+        assert_byte_identical(&cluster).await;
+        cluster.stop_all().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_leader_stepdown_mid_stream() {
+    // Partitioning the leader away mid-pipeline: in-flight writes
+    // on the old leader must fail (never ack), acked batches survive
+    // on the majority leader, and after healing the NEW leader
+    // accepts a fresh pipelined stream (counters were poisoned and
+    // reseeded, not stale).
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed insert");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (handles, rx) = start_writers(leader_engine.clone(), 3, 5, 10, 410, Arc::clone(&stop));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    cluster.partition(leader);
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    stop.store(true, Ordering::SeqCst);
+    for h in handles {
+        let _ = h.join();
+    }
+    let acked_bases = drain_acked(&rx);
+
+    let new_engine = cluster.nodes[new_leader].eng();
+    let vals = values(&new_engine);
+    assert_batches_atomic(&vals, 0, 410, 5, &acked_bases);
+    let present_after_partition = vals.len() as i64;
+
+    // Heal and run a fresh concurrent stream on the new leader:
+    // every batch must ack (exercises post-poison reseeding).
+    cluster.heal_all();
+    let (handles2, rx2) = start_writers(
+        new_engine.clone(),
+        3,
+        10,
+        500_000,
+        500_000 + 200,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut any_failed = false;
+    for h in handles2 {
+        let (_, failed) = h.join().expect("phase2 writer join");
+        any_failed |= failed;
+    }
+    assert!(!any_failed, "post-stepdown pipelined writes failed");
+    let acked2 = drain_acked(&rx2);
+    assert_eq!(acked2.len(), 20, "phase2 must ack all 20 batches");
+
+    let total = present_after_partition + 200;
+    for node in &cluster.nodes {
+        wait_count(node, total, Duration::from_secs(25)).await;
+    }
+    let leader_applied = cluster.nodes[new_leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+    }
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_follower_restart_mid_stream() {
+    // Kill + warm-restart a follower while pipelined writes stream
+    // to the leader: the stream must not stall or lose rows (the
+    // remaining quorum commits), and the restarted follower catches
+    // up byte-for-byte.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    let follower = (leader + 1) % 3;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (handles, rx) = start_writers(leader_engine.clone(), 3, 10, 0, 600, Arc::clone(&stop));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    cluster.kill(follower).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    cluster.restart_warm(follower).await;
+
+    let mut any_failed = false;
+    for h in handles {
+        let (_, failed) = h.join().expect("writer join");
+        any_failed |= failed;
+    }
+    assert!(!any_failed, "stream failed while a follower was down");
+    let acked_bases = drain_acked(&rx);
+    assert_eq!(acked_bases.len(), 60);
+
+    assert_eq!(count(&leader_engine), 600);
+    assert_prefix(&values(&leader_engine), 600);
+    for node in &cluster.nodes {
+        wait_count(node, 600, Duration::from_secs(25)).await;
+    }
+    let leader_applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+    }
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+// ---------------------------------------------------------------------
+// Phase 7d item 6: failover latency + heal-disruption safety.
+// ---------------------------------------------------------------------
+
+/// Live Raft core term (not the watcher mirror): reads the openraft
+/// metrics directly, like `RNode::is_leader`.
+fn core_term(node: &RNode) -> u64 {
+    if let Some(rt) = &node.runtime {
+        return rt.raft_handle().metrics().borrow().current_term;
+    }
+    node.st().term()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failover_unavailability_breakdown() {
+    // Timestamped failover budget: last ack before the kill -> leader
+    // process down -> new leader visible in core metrics -> first
+    // acked write on the new leader. This harness runs scaled-down
+    // election timeouts (300-600ms vs production 1000-2000ms), so the
+    // full last-ack->first-ack unavailability must land well inside
+    // the 3s production budget (asserted at 3s here). The segment
+    // timings are printed (`--nocapture`) for the manual record:
+    // detection is bounded by the election-timeout max, the ack wait
+    // by one commit round, and in production the gateway adds at
+    // most ~2 status polls (500ms at the 250ms default poll).
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed insert");
+    for node in &cluster.nodes {
+        wait_count(node, 10, Duration::from_secs(20)).await;
+    }
+    let last_ack = std::time::Instant::now();
+
+    let kill_start = std::time::Instant::now();
+    cluster.kill(leader).await;
+    let killed = std::time::Instant::now();
+
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(20))
+        .await;
+    let new_leader_ready = std::time::Instant::now();
+
+    // First acked write on the new leader. NotLeader retries are
+    // safe (rejected before propose); an OutcomeUnknown is settled
+    // against the linearizable count before any retry, exactly like
+    // a real client must.
+    let new_engine = cluster.nodes[new_leader].eng();
+    let first_ack = loop {
+        match insert_batch(&new_engine, 10, 5) {
+            Ok(()) => break std::time::Instant::now(),
+            Err(Error::NotLeader(_)) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(Error::OutcomeUnknown(_)) => {
+                let settle = std::time::Instant::now() + Duration::from_secs(5);
+                let mut settled_at = None;
+                loop {
+                    if try_count(&new_engine) == Some(15) {
+                        settled_at = Some(std::time::Instant::now());
+                        break;
+                    }
+                    if std::time::Instant::now() >= settle {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if let Some(t) = settled_at {
+                    break t;
+                }
+            }
+            Err(e) => panic!("post-failover insert: {e:?}"),
+        }
+    };
+
+    let kill_ms = killed.duration_since(kill_start).as_millis();
+    let detection_ms = new_leader_ready.duration_since(killed).as_millis();
+    let ack_wait_ms = first_ack.duration_since(new_leader_ready).as_millis();
+    let unavailability_ms = first_ack.duration_since(last_ack).as_millis();
+    eprintln!(
+        "failover breakdown (scaled election {ELECTION_MIN_MS}-{ELECTION_MAX_MS}ms): \
+         kill={kill_ms}ms detection={detection_ms}ms ack_wait={ack_wait_ms}ms \
+         unavailability(last_ack->first_ack)={unavailability_ms}ms"
+    );
+    assert!(
+        detection_ms <= 3_000,
+        "detection segment {detection_ms}ms exceeds the 3s budget"
+    );
+    assert!(
+        unavailability_ms <= 3_000,
+        "total unavailability {unavailability_ms}ms exceeds the 3s budget"
+    );
+    assert_eq!(count(&new_engine), 15);
+    assert_prefix(&values(&new_engine), 15);
+
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_follower_heal_converges_no_data_loss() {
+    // Phase 7d item 6 disruption safety. openraft 0.9.26 has NO
+    // pre-vote (verified in its sources: no PreCandidate state), so a
+    // follower cut off for >4 election rounds (2.5s here vs 600ms max
+    // timeout) inflates its term campaigning alone — observed term
+    // 1 -> 6. The properties that must still hold:
+    //   * while partitioned, the healthy leader is undisturbed (same
+    //     term, still leader) and quorum writes keep acking;
+    //   * on heal, the inflated term may force at most one disruptive
+    //     re-election, but safety is unaffected (election restriction:
+    //     the stale-log node cannot win; log matching truncates
+    //     nothing committed) — the cluster converges byte-identical
+    //     with no acked write lost.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed insert");
+    for node in &cluster.nodes {
+        wait_count(node, 10, Duration::from_secs(20)).await;
+    }
+    let follower = (0..3).find(|&i| i != leader).expect("follower");
+    let leader_term0 = core_term(&cluster.nodes[leader]);
+
+    cluster.partition(follower);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    let isolated_term = core_term(&cluster.nodes[follower]);
+    let leader_term_iso = core_term(&cluster.nodes[leader]);
+    eprintln!(
+        "isolated follower term={isolated_term} leader term={leader_term_iso} (baseline leader term={leader_term0})"
+    );
+    // Documented 0.9.26 behaviour: term inflation while isolated.
+    // (If a future openraft adds pre-vote this flips and docs/RAFT.md
+    // must be updated together with this assertion.)
+    assert!(
+        isolated_term > leader_term_iso,
+        "expected term inflation without pre-vote: isolated={isolated_term} leader={leader_term_iso}"
+    );
+    assert_eq!(
+        leader_term_iso, leader_term0,
+        "healthy leader term changed during follower isolation"
+    );
+    assert!(
+        cluster.nodes[leader].is_leader(),
+        "healthy leader stepped down during follower isolation: {}",
+        cluster.nodes[leader].diag()
+    );
+
+    // Quorum writes continue on the original leader during isolation.
+    insert_batch(&leader_engine, 10, 5).expect("quorum write during isolation");
+
+    cluster.heal_all();
+    // The stale node's inflated term forces the old leader down on
+    // heal (it learns the higher term from the vote RPC even while
+    // denying the vote on log freshness), so a brief leaderless
+    // window and one re-election at a higher term are expected. A
+    // fresh-log node then wins (election restriction), the stale
+    // node catches up via AppendEntries, and the term stabilises —
+    // inserts retrying across leaders must ack throughout.
+    cluster.insert_batch_on_leader(15, 5).await;
+    for node in &cluster.nodes {
+        wait_count(node, 20, Duration::from_secs(20)).await;
+    }
+    let healed_leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    let healed_engine = cluster.nodes[healed_leader].eng();
+    // Term must be stable across >2 election rounds: no loop.
+    let stable_term = core_term(&cluster.nodes[healed_leader]);
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert!(
+        cluster.nodes[healed_leader].is_leader(),
+        "leader lost leadership after stabilising: {}",
+        cluster.nodes[healed_leader].diag()
+    );
+    assert_eq!(
+        core_term(&cluster.nodes[healed_leader]),
+        stable_term,
+        "term still churning after heal: {}",
+        cluster.nodes[healed_leader].diag()
+    );
+    insert_batch(&healed_engine, 20, 5).expect("write on stabilised leader");
+
+    // No acked write lost; every node converges to the exact prefix.
+    for node in &cluster.nodes {
+        wait_count(node, 25, Duration::from_secs(20)).await;
+    }
+    assert_prefix(&values(&healed_engine), 25);
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_gateway_session_sets_survive_leader_change() {
+    // Phase 7e regression (Raft flavour): session SET/SHOW through
+    // the gateway must agree on every backend, including across a
+    // leader kill mid-loop. Pre-fix, SHOW read-routed to a
+    // pre-existing backend connection returned that backend's
+    // startup default ('esuyo-gateway') ~1/3 of runs.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    for idx in 0..3 {
+        cluster.start_pg(idx).await;
+    }
+    let specs: Vec<NodeSpec> = cluster
+        .nodes
+        .iter()
+        .map(|n| NodeSpec {
+            pg_addr: n.pg_addr.expect("pg addr"),
+            repl_addr: n.raft_addr.parse().expect("repl addr"),
+        })
+        .collect();
+    let gw = gw_start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("gw listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        nodes: specs,
+        cluster_secret: Some(SECRET.to_vec()),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 0,
+        max_lag_ms: 0,
+        poll_interval_ms: 100,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    })
+    .await
+    .expect("gateway start");
+    let gw_port = gw.local_addr().port();
+
+    let client = gw_connect(gw_port).await.expect("gateway connect");
+    // DDL + seed through the gateway, retrying across any brief
+    // leader-discovery churn (writes are leader-bound).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match client
+            .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)", &[])
+            .await
+        {
+            Ok(_) => break,
+            Err(e) if e.to_string().contains("already exists") => break,
+            Err(_) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "gateway never completed create"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match client.execute(&insert_batch_sql(0, 10), &[]).await {
+            Ok(_) => break,
+            Err(_) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "gateway never completed seed insert"
+                );
+                let _ = try_count(&cluster.nodes[leader].eng());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    client
+        .query("SET esuyo.consistency = 'eventual'", &[])
+        .await
+        .expect("set eventual");
+
+    // Spread eventual reads across both followers first, so backend
+    // connections exist on them before any session SET is recorded.
+    for _ in 0..80 {
+        let rows = client
+            .query("SELECT COUNT(*) FROM trades", &[])
+            .await
+            .expect("spread read");
+        assert_eq!(rows[0].get::<_, i64>(0), 10);
+    }
+
+    // SET/SHOW loop with a leader kill in the middle. In eventual
+    // mode the follower backends serve throughout the election.
+    for i in 0..60i64 {
+        if i == 30 {
+            cluster.kill(leader).await;
+        }
+        let val = format!("raft-{i}");
+        client
+            .execute(&format!("SET application_name = '{val}'"), &[])
+            .await
+            .unwrap_or_else(|e| panic!("SET round {i}: {e}"));
+        let rows = client
+            .query("SHOW application_name", &[])
+            .await
+            .unwrap_or_else(|e| panic!("SHOW round {i}: {e}"));
+        assert_eq!(
+            rows[0].get::<_, String>(0),
+            val,
+            "SHOW application_name round {i}; old leader diag: {}",
+            cluster.nodes[leader].diag()
+        );
+    }
+
+    // New leader serves writes again through the gateway.
+    cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match client.execute(&insert_batch_sql(10, 5), &[]).await {
+            Ok(_) => break,
+            Err(_) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "gateway never reached the new leader for writes"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    let rows = client
+        .query("SHOW application_name", &[])
+        .await
+        .expect("final SHOW");
+    assert_eq!(rows[0].get::<_, String>(0), "raft-59");
+
+    gw.shutdown().await;
+    cluster.stop_all().await;
+}

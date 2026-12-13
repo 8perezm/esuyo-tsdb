@@ -1,0 +1,167 @@
+//! Error type for the storage engine.
+
+use crate::types::Date;
+
+/// Errors returned by esuyo-tsdb operations.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// An underlying I/O error.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// A memory-map creation error (rendered as text, as `memmap2` error types differ across versions).
+    #[error("mmap error: {0}")]
+    Mmap(String),
+
+    /// A table or column name is empty, contains path separators/control characters, or is otherwise unsafe.
+    #[error("invalid table or column name: {0:?}")]
+    InvalidName(String),
+
+    /// A date string or (year, month, day) triple is not a valid calendar date.
+    #[error("invalid date: {0:?}")]
+    InvalidDate(String),
+
+    /// A column type string is not one of `bool`, `long`, `float`, `symbol`, `timestamp`.
+    #[error("invalid column type: {0:?}")]
+    InvalidColumnType(String),
+
+    /// Two columns in a schema share the same name.
+    #[error("duplicate column: {0:?}")]
+    DuplicateColumn(String),
+
+    /// A schema must declare at least one column.
+    #[error("empty schema")]
+    EmptySchema,
+
+    /// No on-disk partition carries a `.schema` file for this table.
+    #[error("table not found: {0:?}")]
+    TableNotFound(String),
+
+    /// A column accessor was asked for a column that is not in the schema.
+    #[error("unknown column: {0:?}")]
+    UnknownColumn(String),
+
+    /// A column was touched through an accessor (or supplied in a batch) of the wrong type.
+    #[error("column type mismatch for {column:?}: expected {expected}, found {found}")]
+    ColumnTypeMismatch {
+        /// Column name.
+        column: String,
+        /// Type declared in the schema.
+        expected: crate::types::ColumnType,
+        /// Type actually found.
+        found: crate::types::ColumnType,
+    },
+
+    /// A batch did not supply exactly one vector per schema column.
+    #[error("batch column count mismatch: expected {expected} columns, got {found}")]
+    BatchColumnCountMismatch {
+        /// Number of schema columns.
+        expected: usize,
+        /// Number of columns supplied in the batch.
+        found: usize,
+    },
+
+    /// Columns within a batch did not all have the same length.
+    #[error("batch column length mismatch for {column:?}: expected {expected} rows, got {found}")]
+    BatchLengthMismatch {
+        /// Name of the offending column.
+        column: String,
+        /// Length of the first column (the expected row count).
+        expected: usize,
+        /// Length of the offending column.
+        found: usize,
+    },
+
+    /// The partition has been closed (sealed) and no longer accepts appends.
+    #[error("partition {0} is closed")]
+    PartitionClosed(Date),
+
+    /// A symbol contained a newline (or the dictionary grew past `u32` indexes).
+    #[error("invalid symbol: {0:?}")]
+    InvalidSymbol(String),
+
+    /// A raw symbol index was neither the null sentinel nor a known dictionary entry.
+    #[error("symbol index out of range: {0}")]
+    SymbolIndexOutOfRange(u32),
+
+    /// A bool value was neither 0 nor 1.
+    #[error("invalid bool value: {0} (expected 0 or 1)")]
+    InvalidBoolValue(u8),
+
+    /// The `.schema` file found on disk disagrees with the in-memory schema.
+    #[error("schema mismatch: {0}")]
+    SchemaMismatch(String),
+
+    /// A `.schema` file could not be read or parsed.
+    #[error("invalid schema file: {0}")]
+    InvalidSchemaFile(String),
+
+    /// A column file length is not a multiple of its fixed width, or columns disagree on row count.
+    #[error("corrupt column file: {0}")]
+    CorruptColumnFile(String),
+
+    /// SQL text could not be parsed.
+    #[error("parse error: {0}")]
+    Parse(String),
+
+    /// SQL constructs that are syntactically valid but not supported by the
+    /// Phase 2a SQL engine (joins, subqueries, window functions, ...).
+    #[error("unsupported SQL: {0}")]
+    Unsupported(String),
+
+    /// A SQL type error detected at plan time (or a failed runtime cast into
+    /// a column). Reported instead of ever panicking on bad SQL input.
+    #[error("type error: {0}")]
+    TypeError(String),
+
+    /// Integer division (or modulo) by zero. Float division follows IEEE-754.
+    #[error("division by zero")]
+    DivisionByZero,
+
+    /// An integer arithmetic or aggregate result overflowed `i64`.
+    #[error("integer overflow: {0}")]
+    Overflow(String),
+
+    /// A `CREATE TABLE` named a table that already exists (and neither
+    /// `IF NOT EXISTS` nor `OR REPLACE` was given).
+    #[error("table already exists: {0:?}")]
+    TableExists(String),
+
+    /// A replication log record cannot be applied at the current store
+    /// position (`start_row` is ahead of the rows present): a gap in the
+    /// ordered log. Applying never guesses across a gap.
+    #[error("replication log gap: {0}")]
+    LogGap(String),
+
+    /// WAL / snapshot bytes are corrupt (bad CRC, torn framing in a sealed
+    /// segment, undecodable payload, …). Returned as an error, never a panic.
+    #[error("corrupt replication log: {0}")]
+    CorruptLog(String),
+
+    /// A write was attempted on a read-only replica / fenced node. The
+    /// message names the leader address when known.
+    #[error("read-only replica: {0}")]
+    ReadOnlyReplica(String),
+
+    /// Replication could not complete an operation (ack-mode timeout,
+    /// WAL disabled for a leader, snapshot on an in-memory engine, …).
+    #[error("replication error: {0}")]
+    Repl(String),
+
+    /// Raft mode: this node is not the leader (or a deposed leader that
+    /// lost quorum). The message names the current leader when known.
+    /// Surfaced over PostgreSQL as SQLSTATE `25006`.
+    #[error("not leader: {0}")]
+    NotLeader(String),
+
+    /// Raft mode: a write was proposed but its outcome is unknown — it
+    /// may or may not have been committed before a leader change or
+    /// timeout. It was definitely NOT acknowledged as committed; the
+    /// client must re-read (linearizable) and decide whether to retry.
+    /// Surfaced over PostgreSQL as SQLSTATE `40001`.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
+}
+
+/// Convenience alias used throughout the crate.
+pub type Result<T> = std::result::Result<T, Error>;

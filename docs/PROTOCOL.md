@@ -1,0 +1,385 @@
+# PostgreSQL wire protocol (Phase 4)
+
+`esuyo-server` speaks just enough of the PostgreSQL frontend/backend
+protocol (3.0) for psql, JDBC (pgjdbc), psycopg 3 and Grafana's
+PostgreSQL data source to work against the existing storage/SQL engine.
+The server layer lives in `src/pg/mod.rs` (built on `pgwire` 0.43 +
+tokio) and runs the synchronous engine via `tokio::task::spawn_blocking`
+on a shared `Arc<Engine>`. The library API is also usable in-process:
+
+```rust
+let engine = std::sync::Arc::new(esuyo_tsdb::Engine::open("db")?);
+let handle = esuyo_tsdb::pg::start(engine, config).await?; // port 0 ok
+let addr = handle.local_addr();
+handle.shutdown().await;
+```
+
+## Running the server
+
+```sh
+cargo build --bin esuyo-server
+ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
+    --data-dir ./db --listen 127.0.0.1:5432
+```
+
+| flag | default | notes |
+|---|---|---|
+| `--data-dir <path>` | *(required)* | engine data root; `:memory:` for an in-memory engine |
+| `--listen <addr>` | `127.0.0.1:5432` | `IP:port` |
+| `--user <name>` | `esuyo` | the single accepted user name |
+| `--password-file <path>` / `ESUYO_PASSWORD` | — | required unless `--auth trust` |
+| `--auth scram\|md5\|cleartext\|trust` | `scram` | SCRAM-SHA-256 (4096 iterations), MD5, cleartext, or trust; trust is refused on non-loopback listen addresses |
+| `--max-connections <n>` | `100` | excess connections get FATAL `53300` |
+| `--idle-timeout-secs <n>` | `0` (off) | closes idle connections |
+| `--statement-timeout-ms <n>` | `0` (off) | best effort (see deviations) |
+| `--max-message-bytes <n>` | `16777216` (16 MiB) | handler-level query/parse size cap (`54000` on excess) |
+| `--log-queries` | off | one stderr line per statement (for capturing real-client SQL, e.g. what `psql -E` sends for a meta-command) |
+| `-h` / `--help` | | |
+
+Graceful shutdown on Ctrl-C. `SSLRequest` and `GSSENCRequest` are
+answered `N` (no TLS — see deviations).
+
+## Protocol support
+
+- Startup 3.0, ParameterStatus (`server_version` = `16.0 (esuyo-tsdb 0.1)`,
+  `server_encoding`/`client_encoding` = UTF8, `DateStyle=ISO, MDY`,
+  `integer_datetimes=on`, `standard_conforming_strings=on`,
+  `TimeZone=UTC`, `application_name` echoed, `port`), BackendKeyData,
+  ReadyForQuery with transaction status byte (`I`/`T`/`E`).
+- Simple query protocol: multiple `;`-separated statements in one `Q`
+  message each produce their own result (splitting respects strings,
+  quoted identifiers, line/block comments and dollar-quoting);
+  `EmptyQueryResponse` for empty queries; errors carry SQLSTATEs
+  (syntax `42601`, undefined table `42P01`, undefined column `42703`,
+  division by zero `22012`, overflow `22003`, type mismatch `42804`,
+  unsupported `0A000`, internal `XX000`, …) and the connection stays
+  usable afterwards.
+- Extended protocol: Parse/Bind/Describe (statement and portal)/
+  Execute/Close/Sync/Flush, named and unnamed statements, portal
+  suspension honoured (`max_rows`), and errors discard pending input
+  until Sync. Describe-before-Bind returns ParameterDescription /
+  RowDescription from a plan-only engine prepare and never executes.
+- Parameters `$1..$n` are substituted as typed AST literal nodes
+  (never string concatenation). Text and binary formats are accepted
+  for int2/int4/int8, float4/float8, bool, text/varchar and
+  timestamp/timestamptz; OID 0 (unspecified) parameters are inferred
+  from their text (integer → float → bool → timestamp → text).
+- Session statements answered in the server layer: `SET` (any parameter;
+  known ones are remembered per connection), `RESET`, `SHOW <param>`
+  (unknown parameter → `42704`), `SHOW ALL`, `DISCARD ALL`,
+  `DEALLOCATE [ALL]`, `version()`, `current_database()`,
+  `current_schema()`, `current_user`/`session_user`, `pg_backend_pid()`,
+  `SELECT 1`. `LISTEN`/`NOTIFY` and psycopg server-side cursors
+  (`DECLARE`) are rejected with `0A000`.
+- `COPY t [(cols)] FROM STDIN|TO STDOUT` (Phase 7b): text, CSV and
+  binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
+  ESCAPE, HEADER …)` and old-style `WITH CSV HEADER` syntaxes.
+  Rows are appended in chunks of `--copy-chunk-rows` (default
+  100,000). **Chunk-prefix commit semantics** (deviation from
+  PostgreSQL's atomic COPY): chunks committed before a failing
+  chunk stay committed, and within the failing chunk only rows
+  before the bad row commit; the error is reported at CopyDone.
+  Unsupported (`0A000`): `COPY (SELECT …)`, server-side files,
+  `FORCE_NULL`/`FORCE_NOT_NULL` and other options. Details and
+  limits in `docs/INGEST.md`.
+- Pipelined `executemany` (Phase 7b): consecutive Bind/Execute pairs
+  for one fast INSERT on the unnamed portal are deferred and
+  coalesced into a single append at Flush/Sync, then answered in
+  order. An error at execute *s* commits the prefix `< s` and
+  discards the rest of the pipeline until Sync. See
+  `docs/INGEST.md` for the exact wire-order semantics.
+- Engine SQL extensions pass through unchanged on both protocols,
+  including Phase 7a clustering DDL: `CREATE TABLE t (...) CLUSTER BY
+  (sym)` and `SEAL TABLE t [FOR DATE 'YYYY-MM-DD']` (see
+  `docs/CLUSTERING.md`). `SEAL` on a replicated leader is logged and
+  applied like any other statement (record kind 9).
+- `CancelRequest` is accepted and the connection is closed (best
+  effort: the blocking engine call keeps running detached; see
+  deviations).
+- Robustness: startup slow-loris timeout (30s), connection limit with
+  `53300`, idle timeout, message-size cap, streamed result encoding,
+  and a fuzz test (200 abrupt garbage/truncated connections) proving
+  the server keeps serving.
+
+### Type mapping
+
+| engine type | wire OID (text format) | binary result |
+|---|---|---|
+| `bool` | 16 bool | 1 byte |
+| `long` | 20 int8 | i64 big-endian |
+| `float` | 701 float8 | f64 big-endian |
+| `symbol` / `varchar` / `text` | 1043 varchar / 25 text | UTF-8 bytes |
+| `timestamp` | 1114 timestamp | i64 µs since 2000-01-01 |
+
+NULL is length −1 in both formats. Timestamps render in text format as
+`YYYY-MM-DD HH:MM:SS.ffffff` (always six fractional digits, UTC;
+nanoseconds are truncated toward −∞ to microseconds). Binary results
+are offered for int8/float8/bool/text/varchar/timestamp; other types
+are always sent as text. Command tags: `SELECT n`, `INSERT 0 n`,
+`CREATE TABLE`, `DROP TABLE`, `SET`, `BEGIN`/`COMMIT`/`ROLLBACK`.
+
+### Catalog stubs
+
+Virtual, read-only catalogs are built live from the engine catalog and
+resolve as `pg_catalog.x`, `information_schema.x` or bare `x`:
+`pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, `pg_database`
+(including the psql 16 `daticulocale`/`daticurules` columns),
+`pg_roles`/`pg_user` (including `rolbypassrls`), `pg_settings`, empty
+`pg_proc`/`pg_index`/`pg_constraint`/`pg_description`/`pg_attrdef`
+(with the usual columns), basic `pg_am`/`pg_tablespace`, and
+`information_schema.tables` / `.columns` / `.schemata`. User table
+`oid`s are a stable FNV-1a hash of the table name into
+20000..100000 (collision-probed within the current table set), so a
+table's oid stays fixed while it exists and always fits unsigned
+32 bits; virtual catalog oids are 100000+. `public` is namespace
+2200, `information_schema` 16385, `pg_catalog` 11. All virtual relations live in `pg_catalog` — none is
+listed as a `public` user object (`\dt` shows only real user tables);
+virtuals are reachable only by qualified/bare catalog name.
+
+**Catalog schemas are generated, not hand-written.** Every PG16
+system catalog (`CATALOG(...)` blocks in the upstream headers under
+`tests/fixtures/pg16_src/catalog/pg_*.h` — 64 catalogs, 597 columns)
+is registered as a virtual table (populated where the engine has
+rows, empty otherwise) with the exact header column order and engine
+types mapped from the C types (`Oid`/`reg*`/`int*` → `Long`,
+`float*` → `Float`, `bool` → `Bool`, `timestamptz` → `Timestamp`,
+everything else including array/vector/`pg_node_tree` types →
+text). The checked-in generator is
+`scripts/generate_pg_catalog.py` →
+`src/sql/pg_catalog_schema.rs`; regenerate after updating the
+fixtures with:
+
+```sh
+python scripts/generate_pg_catalog.py
+```
+
+Populated catalogs keep a superset schema in header order (rows are
+remapped by column name; header-only columns get type-zero defaults,
+e.g. `false` for bool). Views psql references are empty stubs with
+the `system_views.sql` column sets unless populated above
+(`pg_tables`, `pg_roles`, `pg_user`, `pg_settings`): `pg_views`,
+`pg_indexes`, `pg_matviews`, `pg_shadow`, `pg_group`, `pg_policies`,
+`pg_rules`, `pg_user_mappings` (`pg_stat_*` views are not provided).
+`tests/pg_catalog_coverage.rs` proves this from source: it parses
+the headers itself and probes every column, scans `describe.c` for
+every referenced relation/function, and checks `<alias>.<column>`
+references block by block.
+PG-isms needed by real clients are rewritten in the compatibility
+layer: regex operators (`~`, `~*`, `!~`, `!~*`, `OPERATOR(pg_catalog.~)`),
+`COLLATE pg_catalog.default` (ignored), casts to `regclass`/`oid`/
+`name`/`text`/`int4` (including schema-qualified spellings such as
+`::pg_catalog.oid` and `::pg_catalog.regclass`),
+`pg_table_is_visible`/`pg_type_is_visible`/`pg_function_is_visible`/
+`pg_operator_is_visible`/`has_*_privilege` = true,
+`pg_get_userbyid`, `format_type`, `array_to_string`, `current_setting`,
+`obj_description`/`col_description`/`shobj_description` = NULL,
+`quote_ident`/`quote_literal`, `format(...)` (`%s`/`%I`/`%L`/`%%`),
+`concat_ws(...)` (NULL components skipped), `btrim`/`lower`/`upper`,
+`pg_relation_is_publishable`/`pg_has_role` (true for non-NULL),
+`pg_describe_object`/`pg_partition_ancestors` (NULL scalar stubs),
+`= ANY(ARRAY[...])` and `= ANY(array_column)` (elementwise over the
+PG array-literal text stored in array-valued catalog columns, e.g.
+psql's `'d' = any(stxkind)`), `array_agg` (real aggregate returning a
+PG array literal; NULL over empty input), `string_agg` (real
+aggregate, literal delimiter), `array_upper` (dimension 1 over the
+array-literal text), `current_schemas(...)` /
+`(current_schemas(...))[1]`, `array_upper`, `generate_series(lo, hi)`
+with literal bounds, correlated scalar/`EXISTS` subqueries of the
+narrow psql-describe shape (inner-only conjuncts plus `inner = outer`
+equalities) rewritten to `LEFT JOIN` derived tables, `nullif`, and
+`version()`/`current_database()`/`current_schema()`/`pg_backend_pid()`.
+Unknown-typed text literals coerce in comparisons against
+numeric/bool operands (`oid = '16385'`, `qty = '5'` — psql passes
+oids as quoted literals; unparseable literals error with
+`invalid input syntax for type bigint: "abc"`, and column-vs-column
+typed mismatches stay strict). The system column `alias.tableoid`
+resolves to the base table's catalog oid, `ARRAY(SELECT ...)`
+degrades to NULL (blank in `array_to_string` describe listings),
+and correlated subqueries over catalog tables whose shape the JOIN
+rewrite cannot handle degrade to NULL/empty-`EXISTS`.
+`pg_get_functiondef` on an unknown oid errors informatively, and an
+unknown bare `::regproc` literal errors as
+`function "nosuch" does not exist` (`\sf nosuch`);
+`pg_get_function_result`/`pg_get_function_arguments`/
+`pg_get_function_identity_arguments`/`pg_get_triggerdef`/
+`pg_get_ruledef`/`pg_get_viewdef`/`pg_get_statisticsobjdef_columns`/
+`pg_get_partkeydef`/`pg_get_partition_constraintdef`/
+`pg_get_serial_sequence` (all three-argument `pg_get_expr` and
+two-argument `pg_relation_size` forms included) return NULL, as PG
+does for objects that have none of the described property. A
+`psql16_describe_function_coverage` test probes every helper
+describe.c calls with plausible arguments and fails on any
+`unsupported function` result.
+
+The Time-series extensions (`SAMPLE BY`, `LATEST ON`, `ASOF JOIN`,
+window functions) and the Grafana query shapes both work over simple
+and extended protocols, including through parameter binding:
+`extract(epoch from ts)` / `date_part('epoch', ts)` return float8
+seconds, `to_timestamp(double)` converts back, `floor(...) * 60` is
+float8, and `::timestamp` / `::timestamptz` casts are accepted
+(timestamptz is treated as UTC).
+
+## Verified clients
+
+`tests/pg_protocol.rs` (28 tests) runs the server in-process on port 0
+and covers auth modes, simple/extended protocols, typed parameters
+(text+binary, NULL), portal suspension, transaction status bytes,
+catalog joins, psql-16 introspection SQL (`\l`/`\dt`/`\d t`/`\dn`/
+`\conninfo` equivalents), time-series SQL, Grafana shapes, 16
+concurrent SCRAM clients, a 1M+ row streamed result, the connection
+limit, idle timeout, and fuzzing. `tests/pg_psql16_meta.rs` (8 tests)
+sends the verbatim psql 16.16 fixture queries (see the
+meta-command coverage list below). `tests/pg_catalog_coverage.rs`
+(4 tests) derives its expectations from the PG16.16 sources in
+`tests/fixtures/pg16_src/` (headers + `psql/describe.c`) rather than
+captured transcripts.
+
+Real-client scripts in `scripts/` were run against a live
+`esuyo-server` (SCRAM, `--log-queries`):
+
+```sh
+# psycopg 3 (python -m pip install "psycopg[binary]" in a venv)
+ESUYO_PASSWORD=esuyo-test-pw python scripts/check_psycopg.py \
+  "host=127.0.0.1 port=55443 dbname=esuyo user=esuyo password=esuyo-test-pw"
+# -> all checks PASS, ending "ALL PSYCOPG CHECKS PASSED"
+# covers: typed %s params, cur.description OIDs (varchar 1043, float8 701),
+# fetchmany, executemany, COPY IN (text + CSV/HEADER), COPY OUT, COPY
+# bad-row recovery (chunk-prefix semantics), SAMPLE BY / LATEST ON /
+# ASOF JOIN, Grafana epoch query [(1796983200.0, 191.75), ...], SET/SHOW,
+# pg_class, information_schema, 42P01 recovery, tx commit/rollback
+# deviation, DECLARE rejected 0A000, sql.Identifier quoting.
+
+# pgjdbc 42.7.4
+javac -cp postgresql-42.7.4.jar -d classes scripts/JdbcCheck.java
+java -cp postgresql-42.7.4.jar:classes JdbcCheck 127.0.0.1 55450 esuyo esuyo-test-pw
+# -> all checks PASS, ending "ALL JDBC CHECKS PASSED"
+# covers: PreparedStatement typed params, executeBatch, CopyManager
+# copyIn (text + CSV), copyOut, COPY bad-row recovery, DatabaseMetaData
+# getTables/getColumns/getSchemas/getTypeInfo, ResultSet getters + column
+# types (DOUBLE/BIGINT), autocommit=false + commit, rollback deviation,
+# SAMPLE BY, Grafana query, 42P01 via getSQLState, recovery.
+```
+
+`scripts/check_psql.sh` runs the reviewer fixtures
+`tests/fixtures/psql16/session.sql` + `meta.sql` + `meta2.sql` +
+`meta3.sql` verbatim under real psql 16 (`-f`, no `ON_ERROR_STOP`),
+asserts the key rendered lines (`List of relations`,
+`Table "public.trades"`, `Access method: heap`,
+`Did not find any relation named "nosuch"`, …) and fails on any
+unexpected `ERROR:` (allowlisting only the fixtures' intentional
+errors: `session.sql` lines 20/21/23 and `\sf nosuch` at
+`meta.sql` line 15; `meta2.sql` and `meta3.sql` must produce no
+errors). It was not run during development because psql exists only
+inside WSL on the development machine, where reaching the
+Windows-hosted server is blocked; the identical SQL is covered
+in-process by `tests/pg_psql16_meta.rs` (fixture queries extracted to
+`tests/fixtures/psql16/q_*.sql`, ground truth in
+`meta_commands_with_E.txt`, `meta_commands_stage2_with_E.txt`,
+`meta2_commands_with_E.txt` and `describe_stage3_with_E.txt`,
+replayed in order with live-oid substitution). Run it from WSL
+against a live server started with `--log-queries` if you also want
+the captured SQL.
+
+### psql meta-command coverage
+
+Verified against real psql 16.16 SQL (reviewer fixtures in
+`tests/fixtures/psql16/`, replayed in order with live-oid
+substitution by `tests/pg_psql16_meta.rs`):
+from `meta_commands_with_E.txt` + `meta_commands_stage2_with_E.txt`:
+`\l`, `\dn`, `\dt`, `\dt+`, `\d`, `\d trades` (stages 1–2: lookup +
+rel-info by quoted oid), `\d+ quotes` (stages 1–2), `\dT`, `\du`,
+`\di`, `\dv`, `\df`, `\dx`, `\d nosuch` (zero rows, so psql prints
+`Did not find any relation named "nosuch".`), and `\sf nosuch`
+(`'nosuch'::regproc` errors `function "nosuch" does not exist`).
+From `meta2_commands_with_E.txt`: `\dS`, `\d+ trades` (stages 1–2),
+`\dp`, `\db`, `\dD`, `\dC`, `\dd`, `\dg`, `\dL`, `\do`, `\dF`, `\dFd`,
+`\dc`, `\des`, `\det`, `\drds`, `\dRp`, `\dO`, `\dy`, `\dP`, `\da`,
+`\d trades` (stages 1–2), `\d quotes` (stages 1–2), `\dt trade*`,
+`\dt+ public.*`, `\d+ pg_class` (stages 1–2).
+From `describe_stage3_with_E.txt`: `\d trades`, `\d+ trades`,
+`\d quotes`, `\d+ quotes` through the columns, policies and
+extended-statistics stages (all 20 blocks). The column rows are
+asserted exactly in `psql16_describe_columns_exact_shape` (ts/sym/
+px/qty with types `timestamp without time zone` / `character
+varying` / `double precision` / `bigint`, blank Default/Collation,
+nullable; `\d+` storage `p`/`x`/`p`/`p` (`x` = extended, per
+describe.c's attstorage mapping), blank stats target and
+description). The stages *after* extended statistics (indexes,
+check/FK constraints, referenced-by, policies, rules, publications,
+inheritance/child tables) were never reached by psql in that
+transcript — it died at the statistics stage — so the exact
+describe.c queries for them are exercised in-process in
+`psql16_describe_later_stages` (empty results, NULL helper stubs),
+together with `psql16_describe_function_coverage` and the
+source-derived `tests/pg_catalog_coverage.rs` (header-column probes
+for all 64 catalogs, describe.c relation/function scan, alias.column
+extraction, and replay of the main `\dt`/`\dS`/`\di`/`\dv`/`\ds`/
+`\df`/`\dn`/`\du`/`\dp`/`\l`/`\dT`/`\dx` listing queries). Two
+describe.c forms are gated off for ordinary heap tables and are
+therefore not reconstructed: the exact trigger query (its
+`pg_partition_ancestors(...) WITH ORDINALITY` parent subquery is
+only sent when `hastriggers`, and the `pg_partition_*`/`ts_token_type`/
+`pg_options_to_table` SRFs have scalar NULL stubs only, no
+FROM-position evaluation) and the sequence "Owned by" query
+(relkind `S` only). The publications query's correlated
+column-list subquery (over `generate_series` + subscript) degrades
+to NULL over the empty publication stubs, which is the correct
+result when no publications exist.
+
+Best-effort (describe.c-shaped queries written from psql knowledge,
+NOT captured from a live psql 16.16 run; exercised only as
+no-error/no-panic smoke shapes in `psql16_broader_describe_shapes`):
+`\dFp`, `\dFt`, `\dew`, `\deu`, `\dRs`, `\sv`, `\dAc`, `\dAf`,
+`\dAo`, `\dAp`, and the later `\d <table>` detail stages noted
+above. These rely on the empty/system catalog stubs above; any
+shape outside the supported rewrite set returns an informative SQL
+error (connection stays usable) rather than panicking. Treat this
+list as unverified until re-captured with `psql -E` the same way as
+the fixture set.
+
+## Deviations / limitations
+
+- **No TLS**: `SSLRequest`/`GSSENCRequest` are refused (`N`).
+- **COPY commit semantics are chunk-prefix, not atomic** (Phase 7b):
+  a failing COPY leaves earlier `--copy-chunk-rows` chunks — and,
+  within the failing chunk, the rows before the bad row — committed.
+  A zero-row `COPY … TO STDOUT` with header/binary framing can
+  report a tag count off by one (pgwire counts the CopyData
+  framing messages).
+- **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`.
+- **Transactions are fake (autocommit underneath)**: writes apply
+  immediately; `ROLLBACK` does not undo them (a WARNING notice is sent
+  when rolling back after a write in the transaction, and the
+  ReadyForQuery status bytes `I`/`T`/`E` are tracked honestly,
+  including `25P02` rejection inside a failed transaction until
+  ROLLBACK). Client-side `commit()` therefore behaves correctly; only
+  rollback/undo is a no-op. Verified with both psycopg and pgjdbc.
+- **Microsecond timestamps**: engine nanoseconds are truncated toward
+  −∞ to µs on the wire (text always shows six fractional digits;
+  binary is µs since 2000-01-01).
+- **`SET`/`SHOW` vs `current_setting()`**: server-layer `SET` values
+  are remembered per connection for `SHOW`, but the SQL function
+  `current_setting()` reads a static default table — the two do not
+  share state.
+- **`::timestamptz` is treated as UTC**; numeric timezone offsets in
+  timestamp literals (`+00:00`, `+0000`, `Z`, …) are converted to UTC.
+  `interval` arithmetic (e.g. `ts + interval '1 day'`) is not supported
+  by the engine.
+- **Statement timeout is best effort**: on timeout the client gets
+  `57014`, but the blocking engine call continues detached on its
+  thread (it cannot be cancelled safely).
+- **CancelRequest** closes the connection; the in-flight engine call
+  likewise continues detached.
+- **Message-size cap is handler-level**: pgwire's codec allows ~1 GiB
+  frames; `--max-message-bytes` is enforced when the query/parse
+  message is handled (`54000` statement-too-complex).
+- **Virtual catalog quirks**: bool catalog columns are never NULL;
+  a user table named `tables`/`columns`/`schemata` shadows the bare
+  information-schema aliases; `generate_series` rewrites only support
+  literal integer bounds (≤10,000 rows) — non-literal bounds in FROM
+  position (e.g. psql's publications query) degrade the enclosing
+  correlated catalog subquery to NULL instead of evaluating; the
+  correlated
+  `relkind`-on-`typrelid` subquery in pgjdbc's `getTypeInfo` is
+  rewritten to `false` (every virtual `pg_type` row has
+  `typrelid = 0`, so the outcome is unchanged).

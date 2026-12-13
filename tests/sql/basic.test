@@ -1,0 +1,205 @@
+# Basic CRUD, filtering, ordering, distinct, limits.
+# Rows: 2 trading days, 5 rows, one NULL symbol, one NULL qty.
+
+statement ok
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, up BOOLEAN)
+
+statement ok
+INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5, 100, true), ('2026-12-11 10:01:00', 'MSFT', 402.25, 50, false), ('2026-12-11 10:02:00', 'AAPL', 193.0, 200, true)
+
+statement ok
+INSERT INTO trades VALUES ('2026-12-12 09:30:00', 'TSLA', 250.5, NULL, false), ('2026-12-12 09:31:00', NULL, 10.0, 5, true)
+
+query TTRIT
+SELECT * FROM trades ORDER BY ts
+----
+2026-12-11 10:00:00.000000	AAPL	191.5	100	t
+2026-12-11 10:01:00.000000	MSFT	402.25	50	f
+2026-12-11 10:02:00.000000	AAPL	193	200	t
+2026-12-12 09:30:00.000000	TSLA	250.5	NULL	f
+2026-12-12 09:31:00.000000	NULL	10	5	t
+
+query T
+SELECT sym FROM trades WHERE sym = 'AAPL'
+----
+AAPL
+AAPL
+
+query T
+SELECT sym FROM trades WHERE sym <> 'AAPL' ORDER BY ts
+----
+MSFT
+TSLA
+
+query I
+SELECT qty FROM trades WHERE qty > 100
+----
+200
+
+query I
+SELECT qty FROM trades WHERE qty >= 100 ORDER BY qty
+----
+100
+200
+
+query I
+SELECT qty FROM trades WHERE qty < 100
+----
+50
+5
+
+query I
+SELECT qty FROM trades WHERE qty <= 50 ORDER BY qty
+----
+5
+50
+
+query T
+SELECT sym FROM trades WHERE sym = 'AAPL' AND qty > 150
+----
+AAPL
+
+query T
+SELECT sym FROM trades WHERE sym = 'AAPL' OR qty = 50 ORDER BY ts
+----
+AAPL
+MSFT
+AAPL
+
+query T
+SELECT sym FROM trades WHERE NOT (sym = 'AAPL') ORDER BY ts
+----
+MSFT
+TSLA
+
+query T
+SELECT sym FROM trades WHERE qty IS NULL
+----
+TSLA
+
+query T
+SELECT sym FROM trades WHERE sym IS NULL
+----
+NULL
+
+query I
+SELECT qty FROM trades WHERE qty IS NOT NULL ORDER BY qty
+----
+5
+50
+100
+200
+
+query T rowsort
+SELECT DISTINCT sym FROM trades
+----
+AAPL
+MSFT
+NULL
+TSLA
+
+query T
+SELECT DISTINCT sym FROM trades WHERE sym IS NOT NULL ORDER BY sym
+----
+AAPL
+MSFT
+TSLA
+
+query T
+SELECT sym FROM trades WHERE sym IN ('AAPL', 'TSLA') ORDER BY ts
+----
+AAPL
+AAPL
+TSLA
+
+query T
+SELECT sym FROM trades WHERE sym NOT IN ('AAPL', 'TSLA') ORDER BY ts
+----
+MSFT
+
+query I
+SELECT qty FROM trades WHERE qty BETWEEN 50 AND 150 ORDER BY qty
+----
+50
+100
+
+query I
+SELECT qty FROM trades WHERE qty NOT BETWEEN 50 AND 150 ORDER BY qty
+----
+5
+200
+
+query T
+SELECT sym FROM trades WHERE sym LIKE 'AA%'
+----
+AAPL
+AAPL
+
+query T
+SELECT sym FROM trades WHERE sym LIKE '%S%'
+----
+MSFT
+TSLA
+
+query T
+SELECT sym FROM trades WHERE sym ILIKE 'aa%'
+----
+AAPL
+AAPL
+
+query T
+SELECT sym FROM trades WHERE sym NOT LIKE 'AA%' ORDER BY ts
+----
+MSFT
+TSLA
+
+query IR
+SELECT qty, px FROM trades ORDER BY px DESC LIMIT 2
+----
+50	402.25
+NULL	250.5
+
+query IR
+SELECT qty, px FROM trades ORDER BY px ASC LIMIT 1 OFFSET 1
+----
+100	191.5
+
+query I
+SELECT qty FROM trades ORDER BY qty DESC LIMIT 2 OFFSET 1
+----
+200
+100
+
+query T
+SELECT sym FROM trades ORDER BY sym ASC, ts DESC
+----
+AAPL
+AAPL
+MSFT
+TSLA
+NULL
+
+query R
+SELECT px * 2 FROM trades WHERE sym = 'AAPL' ORDER BY px
+----
+383
+386
+
+query TR
+SELECT sym AS s, px AS price FROM trades WHERE qty = 100
+----
+AAPL	191.5
+
+query T
+SELECT ts FROM trades WHERE ts >= '2026-12-12 00:00:00' ORDER BY ts
+----
+2026-12-12 09:30:00.000000
+2026-12-12 09:31:00.000000
+
+query I
+SELECT COUNT(*) FROM trades
+----
+5
+
+statement ok
+DROP TABLE trades

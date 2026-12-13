@@ -1,0 +1,4154 @@
+//! Typed expressions and vectorised evaluation over column slices.
+//!
+//! The planner ([`super::plan`]) turns `sqlparser` AST nodes into the
+//! typed [`Expr`] tree defined here (resolving columns to schema indexes,
+//! checking types, registering aggregates). The executor then calls
+//! [`eval_expr`] per 64Ki-row chunk: column references borrow the
+//! partition's typed slices directly (`&[i64]`, `&[f64]`, `&[u32]`, ...),
+//! operators loop over those slices producing one owned vector per
+//! intermediate result, and no per-row `Value` boxing or allocation
+//! happens on the hot paths (symbol equality resolves its literal to a
+//! dictionary index once per chunk and compares `u32`s). Scalar helpers
+//! ([`ScalarRef`], [`apply_binary_scalar`], [`apply_function_scalar`])
+//! are shared between vector evaluation and grouped-expression
+//! evaluation ([`eval_group_expr`]).
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use crate::error::{Error, Result};
+use crate::types::{ColumnSlice, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL};
+
+use super::catalog::SymSnapshot;
+use super::value::{
+    date_trunc_ns, extract_part_ns, float_to_i64_trunc, parse_timestamp_ns, SqlType, Value,
+};
+
+/// Unary operators in the typed expression tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    /// `-x`
+    Minus,
+    /// `+x`
+    Plus,
+    /// `NOT x`
+    Not,
+}
+
+/// Binary operators in the typed expression tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    /// `a + b`
+    Plus,
+    /// `a - b`
+    Minus,
+    /// `a * b`
+    Multiply,
+    /// `a / b` (integer division by zero is an error; floats are IEEE)
+    Divide,
+    /// `a % b`
+    Modulo,
+    /// `a || b` (string concatenation; NULL propagates, unlike `concat()`)
+    StringConcat,
+    /// `a = b`
+    Eq,
+    /// `a <> b`
+    NotEq,
+    /// `a < b`
+    Lt,
+    /// `a <= b`
+    LtEq,
+    /// `a > b`
+    Gt,
+    /// `a >= b`
+    GtEq,
+    /// `a AND b` (three-valued logic)
+    And,
+    /// `a OR b` (three-valued logic)
+    Or,
+}
+
+/// Aggregate functions recognised by the planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggFunc {
+    /// `count(*)` / `count(col)` / `count(DISTINCT col)`
+    Count,
+    /// `sum(col)` (numeric only; integer sums accumulate in `i128`)
+    Sum,
+    /// `min(col)`
+    Min,
+    /// `max(col)`
+    Max,
+    /// `avg(col)` (numeric only; carried as (sum, count) for merging)
+    Avg,
+    /// `first(col)` in storage order (first non-NULL)
+    First,
+    /// `last(col)` in storage order (last non-NULL)
+    Last,
+    /// `stddev_samp(col)` / `stddev(col)` (sample, n-1 denominator)
+    StddevSamp,
+    /// `stddev_pop(col)` (population, n denominator)
+    StddevPop,
+    /// `var_samp(col)` / `variance(col)` (sample, n-1 denominator)
+    VarSamp,
+    /// `var_pop(col)` (population, n denominator)
+    VarPop,
+    /// `median(col)` (middle value; average of the two middles for even n)
+    Median,
+    /// `array_agg(col)` (PostgreSQL array literal text, generic path only)
+    ArrayAgg,
+    /// `string_agg(col, delim)` (literal delimiter only, generic path)
+    StringAgg,
+}
+
+impl AggFunc {
+    /// Canonical function name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AggFunc::Count => "count",
+            AggFunc::Sum => "sum",
+            AggFunc::Min => "min",
+            AggFunc::Max => "max",
+            AggFunc::Avg => "avg",
+            AggFunc::First => "first",
+            AggFunc::Last => "last",
+            AggFunc::StddevSamp => "stddev_samp",
+            AggFunc::StddevPop => "stddev_pop",
+            AggFunc::VarSamp => "var_samp",
+            AggFunc::VarPop => "var_pop",
+            AggFunc::Median => "median",
+            AggFunc::ArrayAgg => "array_agg",
+            AggFunc::StringAgg => "string_agg",
+        }
+    }
+
+    /// Parse a (lowercased) function name as an aggregate.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "count" => Some(AggFunc::Count),
+            "sum" => Some(AggFunc::Sum),
+            "min" => Some(AggFunc::Min),
+            "max" => Some(AggFunc::Max),
+            "avg" => Some(AggFunc::Avg),
+            "first" => Some(AggFunc::First),
+            "last" => Some(AggFunc::Last),
+            "stddev_samp" | "stddev" => Some(AggFunc::StddevSamp),
+            "stddev_pop" => Some(AggFunc::StddevPop),
+            "var_samp" | "variance" => Some(AggFunc::VarSamp),
+            "var_pop" => Some(AggFunc::VarPop),
+            "median" => Some(AggFunc::Median),
+            "array_agg" => Some(AggFunc::ArrayAgg),
+            "string_agg" => Some(AggFunc::StringAgg),
+            _ => None,
+        }
+    }
+}
+
+/// A typed, planned expression. Column references are schema indexes;
+/// aggregates are ids into the owning `SelectPlan`'s registry and carry
+/// their result type inline so [`Expr::ty`] works without the registry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A constant literal.
+    Literal(Value),
+    /// A schema column (`idx` into the table schema).
+    Column {
+        /// Schema column index.
+        idx: usize,
+        /// Column name (for diagnostics / output naming).
+        name: String,
+        /// Column type.
+        ty: SqlType,
+    },
+    /// Unary operation.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        expr: Box<Expr>,
+        /// Result type.
+        ty: SqlType,
+    },
+    /// Binary operation.
+    Binary {
+        /// Operator.
+        op: BinaryOp,
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+        /// Result type.
+        ty: SqlType,
+    },
+    /// `expr IS [NOT] NULL`
+    IsNull {
+        /// Operand.
+        expr: Box<Expr>,
+        /// Whether `NOT` is present.
+        negated: bool,
+    },
+    /// `expr [NOT] IN (list)`
+    InList {
+        /// Left-hand expression.
+        expr: Box<Expr>,
+        /// Candidate values.
+        list: Vec<Expr>,
+        /// Whether `NOT` is present.
+        negated: bool,
+    },
+    /// `expr [NOT] BETWEEN low AND high`
+    Between {
+        /// Expression being compared.
+        expr: Box<Expr>,
+        /// Lower bound.
+        low: Box<Expr>,
+        /// Upper bound.
+        high: Box<Expr>,
+        /// Whether `NOT` is present.
+        negated: bool,
+    },
+    /// `expr [NOT] LIKE pattern` (or `ILIKE`)
+    Like {
+        /// Expression being tested.
+        expr: Box<Expr>,
+        /// Pattern expression (`%` / `_` wildcards).
+        pattern: Box<Expr>,
+        /// Whether `NOT` is present.
+        negated: bool,
+        /// Case-insensitive (`ILIKE`).
+        case_insensitive: bool,
+    },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
+    Case {
+        /// Optional simple-case operand.
+        operand: Option<Box<Expr>>,
+        /// (condition, result) pairs.
+        whens: Vec<(Expr, Expr)>,
+        /// Optional else result.
+        else_result: Option<Box<Expr>>,
+        /// Unified result type.
+        ty: SqlType,
+    },
+    /// `CAST(expr AS target)`
+    Cast {
+        /// Operand.
+        expr: Box<Expr>,
+        /// Target type.
+        target: SqlType,
+    },
+    /// A scalar function call (aggregates are [`Expr::Aggregate`]).
+    Function {
+        /// Lowercased function name.
+        name: String,
+        /// Arguments.
+        args: Vec<Expr>,
+        /// Result type.
+        ty: SqlType,
+    },
+    /// `EXTRACT(field FROM expr)`
+    Extract {
+        /// Lowercased field name.
+        field: String,
+        /// Timestamp expression.
+        expr: Box<Expr>,
+    },
+    /// An aggregate reference (id into the plan's aggregate registry).
+    Aggregate {
+        /// Registry index.
+        id: usize,
+        /// Result type.
+        ty: SqlType,
+    },
+    /// `left IS [NOT] DISTINCT FROM right` (null-safe inequality).
+    IsDistinctFrom {
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+        /// `true` for `IS NOT DISTINCT FROM` (null-safe equality).
+        negated: bool,
+    },
+    /// `(SELECT ...)` scalar subquery (uncorrelated; rewritten to a
+    /// literal by the executor before evaluation).
+    ScalarSubquery {
+        /// Inner query plan.
+        plan: Box<super::plan::QueryPlan>,
+        /// Result type (first output column of the inner query).
+        ty: SqlType,
+    },
+    /// `expr [NOT] IN (SELECT ...)` (uncorrelated; rewritten to an
+    /// [`Expr::InList`] of literals by the executor).
+    InSubquery {
+        /// Left-hand expression.
+        expr: Box<Expr>,
+        /// Inner query plan.
+        plan: Box<super::plan::QueryPlan>,
+        /// Whether `NOT` is present.
+        negated: bool,
+    },
+    /// A window-function reference (id into the owning `SelectPlan`'s
+    /// window registry). The executor computes window columns over the
+    /// base relation and rewrites these to plain column references
+    /// before any chunk evaluation, so evaluating one directly is an
+    /// error.
+    Window {
+        /// Registry index.
+        id: usize,
+        /// Result type.
+        ty: SqlType,
+    },
+    /// `[NOT] EXISTS (SELECT ...)` (uncorrelated; rewritten to a
+    /// boolean literal by the executor).
+    Exists {
+        /// Inner query plan.
+        plan: Box<super::plan::QueryPlan>,
+        /// Whether `NOT` is present.
+        negated: bool,
+    },
+}
+
+impl Expr {
+    /// The planned result type of this expression.
+    pub fn ty(&self) -> SqlType {
+        match self {
+            Expr::Literal(v) => match v {
+                Value::Null => SqlType::Null,
+                Value::Bool(_) => SqlType::Bool,
+                Value::Long(_) => SqlType::Long,
+                Value::Float(_) => SqlType::Float,
+                Value::Text(_) => SqlType::Text,
+                Value::Timestamp(_) => SqlType::Timestamp,
+            },
+            Expr::Column { ty, .. } => *ty,
+            Expr::Unary { ty, .. } => *ty,
+            Expr::Binary { ty, .. } => *ty,
+            Expr::IsNull { .. }
+            | Expr::InList { .. }
+            | Expr::Between { .. }
+            | Expr::Like { .. } => SqlType::Bool,
+            Expr::Case { ty, .. } => *ty,
+            Expr::Cast { target, .. } => *target,
+            Expr::Function { ty, .. } => *ty,
+            Expr::Extract { field, .. } => {
+                if field.eq_ignore_ascii_case("epoch") {
+                    SqlType::Float
+                } else {
+                    SqlType::Long
+                }
+            }
+            Expr::Aggregate { ty, .. } => *ty,
+            Expr::Window { ty, .. } => *ty,
+            Expr::IsDistinctFrom { .. } | Expr::Exists { .. } => SqlType::Bool,
+            Expr::ScalarSubquery { ty, .. } => *ty,
+            Expr::InSubquery { .. } => SqlType::Bool,
+        }
+    }
+
+    /// Collect every referenced schema-column index (aggregate arguments
+    /// live in the plan registry, so callers also walk those).
+    pub fn collect_columns(&self, out: &mut std::collections::BTreeSet<usize>) {
+        match self {
+            Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => {}
+            Expr::Column { idx, .. } => {
+                out.insert(*idx);
+            }
+            Expr::Unary { expr, .. } => expr.collect_columns(out),
+            Expr::Binary { left, right, .. } => {
+                left.collect_columns(out);
+                right.collect_columns(out);
+            }
+            Expr::IsNull { expr, .. } => expr.collect_columns(out),
+            Expr::InList { expr, list, .. } => {
+                expr.collect_columns(out);
+                for e in list {
+                    e.collect_columns(out);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_columns(out);
+                low.collect_columns(out);
+                high.collect_columns(out);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                expr.collect_columns(out);
+                pattern.collect_columns(out);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    op.collect_columns(out);
+                }
+                for (cond, res) in whens {
+                    cond.collect_columns(out);
+                    res.collect_columns(out);
+                }
+                if let Some(e) = else_result {
+                    e.collect_columns(out);
+                }
+            }
+            Expr::Cast { expr, .. } => expr.collect_columns(out),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    a.collect_columns(out);
+                }
+            }
+            Expr::Extract { expr, .. } => expr.collect_columns(out),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                left.collect_columns(out);
+                right.collect_columns(out);
+            }
+            // Inner subquery columns index the inner plan's own schema,
+            // not this query's; only the outer operand contributes.
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+            Expr::InSubquery { expr, .. } => expr.collect_columns(out),
+        }
+    }
+
+    /// Whether this subtree contains an aggregate reference.
+    pub fn contains_aggregate(&self) -> bool {
+        match self {
+            Expr::Aggregate { .. } => true,
+            Expr::Literal(_) | Expr::Column { .. } | Expr::Window { .. } => false,
+            Expr::Unary { expr, .. } => expr.contains_aggregate(),
+            Expr::Binary { left, right, .. } => {
+                left.contains_aggregate() || right.contains_aggregate()
+            }
+            Expr::IsNull { expr, .. } => expr.contains_aggregate(),
+            Expr::InList { expr, list, .. } => {
+                expr.contains_aggregate() || list.iter().any(Expr::contains_aggregate)
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => expr.contains_aggregate() || low.contains_aggregate() || high.contains_aggregate(),
+            Expr::Like { expr, pattern, .. } => {
+                expr.contains_aggregate() || pattern.contains_aggregate()
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                operand.as_ref().is_some_and(|o| o.contains_aggregate())
+                    || whens
+                        .iter()
+                        .any(|(c, r)| c.contains_aggregate() || r.contains_aggregate())
+                    || else_result.as_ref().is_some_and(|e| e.contains_aggregate())
+            }
+            Expr::Cast { expr, .. } => expr.contains_aggregate(),
+            Expr::Function { args, .. } => args.iter().any(Expr::contains_aggregate),
+            Expr::Extract { expr, .. } => expr.contains_aggregate(),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                left.contains_aggregate() || right.contains_aggregate()
+            }
+            // Aggregates inside a subquery belong to the inner query.
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => false,
+            Expr::InSubquery { expr, .. } => expr.contains_aggregate(),
+        }
+    }
+
+    /// Whether this subtree contains a window-function reference
+    /// (subquery interiors excluded).
+    pub fn contains_window(&self) -> bool {
+        match self {
+            Expr::Window { .. } => true,
+            Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Column { .. } => false,
+            Expr::Unary { expr, .. } => expr.contains_window(),
+            Expr::Binary { left, right, .. } => left.contains_window() || right.contains_window(),
+            Expr::IsNull { expr, .. } => expr.contains_window(),
+            Expr::InList { expr, list, .. } => {
+                expr.contains_window() || list.iter().any(Expr::contains_window)
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => expr.contains_window() || low.contains_window() || high.contains_window(),
+            Expr::Like { expr, pattern, .. } => expr.contains_window() || pattern.contains_window(),
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                operand.as_ref().is_some_and(|o| o.contains_window())
+                    || whens
+                        .iter()
+                        .any(|(c, r)| c.contains_window() || r.contains_window())
+                    || else_result.as_ref().is_some_and(|e| e.contains_window())
+            }
+            Expr::Cast { expr, .. } => expr.contains_window(),
+            Expr::Function { args, .. } => args.iter().any(Expr::contains_window),
+            Expr::Extract { expr, .. } => expr.contains_window(),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                left.contains_window() || right.contains_window()
+            }
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => false,
+            Expr::InSubquery { expr, .. } => expr.contains_window(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar values (borrowed, no allocation) and scalar operations
+// ---------------------------------------------------------------------------
+
+/// A borrowed scalar extracted from a [`Vector`] (or a [`Value`]). Symbols
+/// stay as dictionary indexes; text borrows from the vector's storage or
+/// the dictionary snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScalarRef<'a> {
+    /// SQL NULL.
+    Null,
+    /// Boolean.
+    Bool(bool),
+    /// Long.
+    Long(i64),
+    /// Float (never NaN: NaN scalars are normalized to `Null` on extraction).
+    Float(f64),
+    /// Timestamp ns.
+    Timestamp(i64),
+    /// Symbol dictionary index (never `SYMBOL_NULL`).
+    Symbol(u32),
+    /// Text.
+    Text(&'a str),
+}
+
+impl<'a> ScalarRef<'a> {
+    /// Whether this scalar is SQL NULL.
+    pub fn is_null(&self) -> bool {
+        matches!(self, ScalarRef::Null)
+    }
+
+    /// Materialize as a [`Value`] (symbols become their dictionary text;
+    /// a missing symbol index becomes NULL).
+    pub fn to_value(self, dict: &SymSnapshot) -> Value {
+        match self {
+            ScalarRef::Null => Value::Null,
+            ScalarRef::Bool(b) => Value::Bool(b),
+            ScalarRef::Long(v) => Value::Long(v),
+            ScalarRef::Float(v) => {
+                if v.is_nan() {
+                    Value::Null
+                } else {
+                    Value::Float(v)
+                }
+            }
+            ScalarRef::Timestamp(v) => Value::Timestamp(v),
+            ScalarRef::Symbol(idx) => match dict.get(idx) {
+                Some(s) => Value::Text(s),
+                None => Value::Null,
+            },
+            ScalarRef::Text(s) => Value::Text((*s).to_string()),
+        }
+    }
+}
+
+/// Borrow a [`Value`] as a [`ScalarRef`].
+pub fn value_scalar<'a>(v: &'a Value) -> ScalarRef<'a> {
+    match v {
+        Value::Null => ScalarRef::Null,
+        Value::Bool(b) => ScalarRef::Bool(*b),
+        Value::Long(x) => ScalarRef::Long(*x),
+        Value::Float(f) => {
+            if f.is_nan() {
+                ScalarRef::Null
+            } else {
+                ScalarRef::Float(*f)
+            }
+        }
+        Value::Text(s) => ScalarRef::Text(s),
+        Value::Timestamp(ns) => ScalarRef::Timestamp(*ns),
+    }
+}
+
+fn scalar_as_f64(s: ScalarRef<'_>) -> Option<f64> {
+    match s {
+        ScalarRef::Long(v) => Some(v as f64),
+        ScalarRef::Float(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn scalar_as_i64(s: ScalarRef<'_>) -> Option<i64> {
+    match s {
+        ScalarRef::Long(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn scalar_as_bool(s: ScalarRef<'_>) -> Option<bool> {
+    match s {
+        ScalarRef::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// Text view of a scalar: borrowed for text/symbol scalars, owned
+/// (formatted) for everything else.
+pub fn scalar_text_cow<'a>(s: ScalarRef<'a>, dict: &'a SymSnapshot) -> Option<Cow<'a, str>> {
+    match s {
+        ScalarRef::Null => None,
+        ScalarRef::Text(t) => Some(Cow::Borrowed(t)),
+        ScalarRef::Symbol(idx) => dict.get_str(idx).map(Cow::Borrowed),
+        other => other.to_value(dict).to_text().map(Cow::Owned),
+    }
+}
+
+fn scalar_to_text_string(s: ScalarRef<'_>, dict: &SymSnapshot) -> Option<String> {
+    scalar_text_cow(s, dict).map(|cow| cow.into_owned())
+}
+
+/// Timestamp-ns view of a scalar (text is parsed; errors on bad input).
+pub fn scalar_to_timestamp(s: ScalarRef<'_>) -> Result<Option<i64>> {
+    match s {
+        ScalarRef::Null => Ok(None),
+        ScalarRef::Timestamp(ns) => Ok(Some(ns)),
+        ScalarRef::Text(t) => Ok(Some(parse_timestamp_ns(t)?)),
+        _ => Err(Error::TypeError(format!(
+            "cannot use {} as a timestamp",
+            scalar_kind(s)
+        ))),
+    }
+}
+
+fn scalar_kind(s: ScalarRef<'_>) -> &'static str {
+    match s {
+        ScalarRef::Null => "null",
+        ScalarRef::Bool(_) => "boolean",
+        ScalarRef::Long(_) => "long",
+        ScalarRef::Float(_) => "double",
+        ScalarRef::Timestamp(_) => "timestamp",
+        ScalarRef::Symbol(_) => "symbol",
+        ScalarRef::Text(_) => "text",
+    }
+}
+
+fn compare_long_float(long: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    // Exact path for integral floats inside the i64 range.
+    if f == f.trunc() && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) {
+        return Some(long.cmp(&(f as i64)));
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    if f < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    (long as f64).partial_cmp(&f)
+}
+
+fn parse_bool_literal(t: &str) -> Option<bool> {
+    match t.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "1" | "yes" | "y" | "on" => Some(true),
+        "f" | "false" | "0" | "no" | "n" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Compare two scalars under SQL rules. Returns `None` when either side is
+/// NULL (the comparison result is then NULL). Symbol ordering is by
+/// dictionary string (lexicographic), equality by index.
+pub fn compare_scalars(
+    a: ScalarRef<'_>,
+    b: ScalarRef<'_>,
+    dict: &SymSnapshot,
+) -> Result<Option<Ordering>> {
+    if a.is_null() || b.is_null() {
+        return Ok(None);
+    }
+    if matches!(a, ScalarRef::Float(f) if f.is_nan())
+        || matches!(b, ScalarRef::Float(f) if f.is_nan())
+    {
+        return Ok(None);
+    }
+    let numeric = |s: ScalarRef<'_>| matches!(s, ScalarRef::Long(_) | ScalarRef::Float(_));
+    if numeric(a) && numeric(b) {
+        return Ok(Some(match (a, b) {
+            (ScalarRef::Long(x), ScalarRef::Long(y)) => x.cmp(&y),
+            (ScalarRef::Long(x), ScalarRef::Float(y)) => {
+                compare_long_float(x, y).unwrap_or(Ordering::Equal)
+            }
+            (ScalarRef::Float(x), ScalarRef::Long(y)) => compare_long_float(y, x)
+                .map(Ordering::reverse)
+                .unwrap_or(Ordering::Equal),
+            (ScalarRef::Float(x), ScalarRef::Float(y)) => {
+                x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+            }
+            _ => Ordering::Equal,
+        }));
+    }
+    match (a, b) {
+        (ScalarRef::Timestamp(x), ScalarRef::Timestamp(y)) => Ok(Some(x.cmp(&y))),
+        (ScalarRef::Timestamp(_), ScalarRef::Text(_))
+        | (ScalarRef::Text(_), ScalarRef::Timestamp(_)) => {
+            let ta = scalar_to_timestamp(a)?;
+            let tb = scalar_to_timestamp(b)?;
+            match (ta, tb) {
+                (Some(x), Some(y)) => Ok(Some(x.cmp(&y))),
+                _ => Ok(None),
+            }
+        }
+        (ScalarRef::Bool(x), ScalarRef::Bool(y)) => Ok(Some(x.cmp(&y))),
+        (ScalarRef::Text(x), ScalarRef::Text(y)) => Ok(Some(x.cmp(y))),
+        (ScalarRef::Symbol(x), ScalarRef::Symbol(y)) => {
+            if x == y {
+                Ok(Some(Ordering::Equal))
+            } else {
+                match (dict.get_str(x), dict.get_str(y)) {
+                    (Some(sx), Some(sy)) => Ok(Some(sx.cmp(sy))),
+                    _ => Ok(Some(x.cmp(&y))),
+                }
+            }
+        }
+        (ScalarRef::Symbol(idx), ScalarRef::Text(t)) => match dict.get_str(idx) {
+            Some(s) => Ok(Some(s.cmp(t))),
+            None => Ok(None),
+        },
+        (ScalarRef::Text(t), ScalarRef::Symbol(idx)) => match dict.get_str(idx) {
+            Some(s) => Ok(Some(t.cmp(s))),
+            None => Ok(None),
+        },
+        // Safety net for comparison paths that bypass the planner's
+        // literal coercion: a text value compared against a numeric /
+        // bool parses like a PG unknown-typed literal.
+        (ScalarRef::Long(x), ScalarRef::Text(t)) => {
+            let y: i64 = t.trim().parse().map_err(|_| {
+                Error::TypeError(format!("invalid input syntax for type bigint: {t:?}"))
+            })?;
+            Ok(Some(x.cmp(&y)))
+        }
+        (ScalarRef::Text(t), ScalarRef::Long(y)) => {
+            let x: i64 = t.trim().parse().map_err(|_| {
+                Error::TypeError(format!("invalid input syntax for type bigint: {t:?}"))
+            })?;
+            Ok(Some(x.cmp(&y)))
+        }
+        (ScalarRef::Float(x), ScalarRef::Text(t)) => {
+            let y: f64 = t.trim().parse().map_err(|_| {
+                Error::TypeError(format!(
+                    "invalid input syntax for type double precision: {t:?}"
+                ))
+            })?;
+            Ok(Some(x.partial_cmp(&y).unwrap_or(Ordering::Equal)))
+        }
+        (ScalarRef::Text(t), ScalarRef::Float(y)) => {
+            let x: f64 = t.trim().parse().map_err(|_| {
+                Error::TypeError(format!(
+                    "invalid input syntax for type double precision: {t:?}"
+                ))
+            })?;
+            Ok(Some(x.partial_cmp(&y).unwrap_or(Ordering::Equal)))
+        }
+        (ScalarRef::Bool(x), ScalarRef::Text(t)) => {
+            let y = parse_bool_literal(t).ok_or_else(|| {
+                Error::TypeError(format!("invalid input syntax for type boolean: {t:?}"))
+            })?;
+            Ok(Some(x.cmp(&y)))
+        }
+        (ScalarRef::Text(t), ScalarRef::Bool(y)) => {
+            let x = parse_bool_literal(t).ok_or_else(|| {
+                Error::TypeError(format!("invalid input syntax for type boolean: {t:?}"))
+            })?;
+            Ok(Some(x.cmp(&y)))
+        }
+        _ => Err(Error::TypeError(format!(
+            "cannot compare {} with {}",
+            scalar_kind(a),
+            scalar_kind(b)
+        ))),
+    }
+}
+
+fn value_kind_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Long(_) => 2,
+        Value::Float(_) => 3,
+        Value::Text(_) => 4,
+        Value::Timestamp(_) => 5,
+    }
+}
+
+/// Compare two result [`Value`]s (used for ORDER BY and min/max merges).
+/// NULLs sort last here; callers apply their own NULLS FIRST/LAST policy
+/// before deferring to this. Mixed numeric types compare numerically.
+pub fn compare_values(a: &Value, b: &Value, dict: &SymSnapshot) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        _ => {
+            let sa = value_scalar(a);
+            let sb = value_scalar(b);
+            match compare_scalars(sa, sb, dict) {
+                Ok(Some(ord)) => ord,
+                Ok(None) => Ordering::Equal,
+                Err(_) => value_kind_rank(a).cmp(&value_kind_rank(b)),
+            }
+        }
+    }
+}
+
+/// Cast a scalar to `target` (the runtime half of `CAST`, also used for
+/// CASE/coalesce unification and INSERT coercion paths in the executor).
+pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Result<Value> {
+    if s.is_null() {
+        return Ok(Value::Null);
+    }
+    if let ScalarRef::Symbol(idx) = s {
+        return match dict.get_str(idx) {
+            Some(text) => cast_scalar(ScalarRef::Text(text), target, dict),
+            None => Ok(Value::Null),
+        };
+    }
+    match target {
+        SqlType::Null => Ok(Value::Null),
+        SqlType::Bool => match s {
+            ScalarRef::Bool(b) => Ok(Value::Bool(b)),
+            ScalarRef::Long(v) => Ok(Value::Bool(v != 0)),
+            ScalarRef::Text(t) => {
+                let t = t.trim().to_ascii_lowercase();
+                match t.as_str() {
+                    "t" | "true" | "1" | "yes" | "y" | "on" => Ok(Value::Bool(true)),
+                    "f" | "false" | "0" | "no" | "n" | "off" => Ok(Value::Bool(false)),
+                    _ => Err(Error::TypeError(format!("invalid boolean literal: {t:?}"))),
+                }
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to boolean",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::Long => match s {
+            ScalarRef::Long(v) => Ok(Value::Long(v)),
+            ScalarRef::Float(f) => Ok(Value::Long(float_to_i64_trunc(f)?)),
+            ScalarRef::Text(t) => {
+                let t = t.trim();
+                t.parse::<i64>()
+                    .map(Value::Long)
+                    .map_err(|_| Error::TypeError(format!("invalid long literal: {t:?}")))
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to long",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::Float => match s {
+            ScalarRef::Long(v) => Ok(Value::Float(v as f64)),
+            ScalarRef::Float(f) => Ok(Value::Float(f)),
+            ScalarRef::Text(t) => {
+                let t = t.trim();
+                t.parse::<f64>()
+                    .map(Value::Float)
+                    .map_err(|_| Error::TypeError(format!("invalid double literal: {t:?}")))
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to double",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::Text | SqlType::Symbol => match scalar_to_text_string(s, dict) {
+            Some(text) => Ok(Value::Text(text)),
+            None => Ok(Value::Null),
+        },
+        SqlType::Timestamp => match scalar_to_timestamp(s)? {
+            Some(ns) => Ok(Value::Timestamp(ns)),
+            None => Ok(Value::Null),
+        },
+    }
+}
+
+fn float_value(f: f64) -> Value {
+    if f.is_nan() {
+        Value::Null
+    } else {
+        Value::Float(f)
+    }
+}
+
+fn overflow_err(context: &str) -> Error {
+    Error::Overflow(context.to_string())
+}
+
+/// Apply a binary operator to two scalars (shared by vector loops and
+/// grouped evaluation).
+pub fn apply_binary_scalar(
+    op: BinaryOp,
+    l: ScalarRef<'_>,
+    r: ScalarRef<'_>,
+    left_ty: SqlType,
+    right_ty: SqlType,
+    result_ty: SqlType,
+    dict: &SymSnapshot,
+) -> Result<Value> {
+    match op {
+        BinaryOp::And => {
+            let a = scalar_as_bool(l);
+            let b = scalar_as_bool(r);
+            return Ok(match (a, b) {
+                (Some(false), _) | (_, Some(false)) => Value::Bool(false),
+                (Some(true), Some(true)) => Value::Bool(true),
+                _ => Value::Null,
+            });
+        }
+        BinaryOp::Or => {
+            let a = scalar_as_bool(l);
+            let b = scalar_as_bool(r);
+            return Ok(match (a, b) {
+                (Some(true), _) | (_, Some(true)) => Value::Bool(true),
+                (Some(false), Some(false)) => Value::Bool(false),
+                _ => Value::Null,
+            });
+        }
+        BinaryOp::StringConcat => {
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            let left = scalar_to_text_string(l, dict).unwrap_or_default();
+            let right = scalar_to_text_string(r, dict).unwrap_or_default();
+            return Ok(Value::Text(format!("{left}{right}")));
+        }
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => {
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            let ord = match compare_scalars(l, r, dict)? {
+                Some(o) => o,
+                None => return Ok(Value::Null),
+            };
+            let hit = match op {
+                BinaryOp::Eq => ord == Ordering::Equal,
+                BinaryOp::NotEq => ord != Ordering::Equal,
+                BinaryOp::Lt => ord == Ordering::Less,
+                BinaryOp::LtEq => ord != Ordering::Greater,
+                BinaryOp::Gt => ord == Ordering::Greater,
+                BinaryOp::GtEq => ord != Ordering::Less,
+                _ => {
+                    return Err(Error::TypeError(
+                        "internal: non-comparison operator in comparison".into(),
+                    ))
+                }
+            };
+            return Ok(Value::Bool(hit));
+        }
+        BinaryOp::Plus
+        | BinaryOp::Minus
+        | BinaryOp::Multiply
+        | BinaryOp::Divide
+        | BinaryOp::Modulo => {}
+    }
+    // Arithmetic.
+    if l.is_null() || r.is_null() {
+        return Ok(Value::Null);
+    }
+    // Timestamp arithmetic: ts +/- long -> ts; ts - ts -> long (ns diff).
+    if result_ty == SqlType::Timestamp
+        || (left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp)
+    {
+        if left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp && op == BinaryOp::Minus
+        {
+            let a = scalar_to_timestamp(l)?.unwrap_or(0);
+            let b = scalar_to_timestamp(r)?.unwrap_or(0);
+            return a
+                .checked_sub(b)
+                .map(Value::Long)
+                .ok_or_else(|| overflow_err("timestamp difference overflowed"));
+        }
+        if left_ty == SqlType::Timestamp
+            && right_ty == SqlType::Long
+            && matches!(op, BinaryOp::Plus | BinaryOp::Minus)
+        {
+            let a = scalar_to_timestamp(l)?.unwrap_or(0);
+            let b = scalar_as_i64(r).unwrap_or(0);
+            let out = if op == BinaryOp::Plus {
+                a.checked_add(b)
+            } else {
+                a.checked_sub(b)
+            };
+            return out
+                .map(Value::Timestamp)
+                .ok_or_else(|| overflow_err("timestamp arithmetic overflowed"));
+        }
+        if left_ty == SqlType::Long && right_ty == SqlType::Timestamp && op == BinaryOp::Plus {
+            let a = scalar_as_i64(l).unwrap_or(0);
+            let b = scalar_to_timestamp(r)?.unwrap_or(0);
+            return a
+                .checked_add(b)
+                .map(Value::Timestamp)
+                .ok_or_else(|| overflow_err("timestamp arithmetic overflowed"));
+        }
+        return Err(Error::TypeError(format!(
+            "operator {op:?} is not defined for timestamp operands"
+        )));
+    }
+    if result_ty == SqlType::Float {
+        let a = scalar_as_f64(l)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let b = scalar_as_f64(r)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let out = match op {
+            BinaryOp::Plus => a + b,
+            BinaryOp::Minus => a - b,
+            BinaryOp::Multiply => a * b,
+            BinaryOp::Divide => a / b, // IEEE: x/0 = ±inf, 0/0 = NaN(->NULL)
+            BinaryOp::Modulo => a % b,
+            _ => {
+                return Err(Error::TypeError(
+                    "internal: non-arithmetic operator in arithmetic".into(),
+                ))
+            }
+        };
+        return Ok(float_value(out));
+    }
+    // Integer arithmetic (checked; division by zero is an error).
+    let a = scalar_as_i64(l).ok_or_else(|| Error::TypeError("expected a long operand".into()))?;
+    let b = scalar_as_i64(r).ok_or_else(|| Error::TypeError("expected a long operand".into()))?;
+    let out = match op {
+        BinaryOp::Plus => a.checked_add(b),
+        BinaryOp::Minus => a.checked_sub(b),
+        BinaryOp::Multiply => a.checked_mul(b),
+        BinaryOp::Divide => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_div(b)
+        }
+        BinaryOp::Modulo => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_rem(b)
+        }
+        _ => {
+            return Err(Error::TypeError(
+                "internal: non-arithmetic operator in arithmetic".into(),
+            ))
+        }
+    };
+    out.map(Value::Long)
+        .ok_or_else(|| overflow_err("integer arithmetic overflowed"))
+}
+
+/// Apply a unary operator to a scalar.
+pub fn apply_unary_scalar(op: UnaryOp, s: ScalarRef<'_>) -> Result<Value> {
+    match op {
+        UnaryOp::Not => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Bool(b) => Ok(Value::Bool(!b)),
+            _ => Err(Error::TypeError(format!(
+                "NOT requires a boolean operand, got {}",
+                scalar_kind(s)
+            ))),
+        },
+        UnaryOp::Plus => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Long(v) => Ok(Value::Long(v)),
+            ScalarRef::Float(f) => Ok(float_value(f)),
+            _ => Err(Error::TypeError(format!(
+                "unary + requires a numeric operand, got {}",
+                scalar_kind(s)
+            ))),
+        },
+        UnaryOp::Minus => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Long(v) => v
+                .checked_neg()
+                .map(Value::Long)
+                .ok_or_else(|| overflow_err("negation of the minimum long overflowed")),
+            ScalarRef::Float(f) => Ok(float_value(-f)),
+            _ => Err(Error::TypeError(format!(
+                "unary - requires a numeric operand, got {}",
+                scalar_kind(s)
+            ))),
+        },
+    }
+}
+
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<(String, bool), std::sync::Arc<regex::Regex>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn regex_is_match(pattern: &str, case_insensitive: bool, text: &str) -> Result<bool> {
+    let key = (pattern.to_string(), case_insensitive);
+    let re = REGEX_CACHE.with(|cache| -> Result<std::sync::Arc<regex::Regex>> {
+        if let Some(existing) = cache.borrow().get(&key) {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        let pat = if case_insensitive {
+            format!("(?i){pattern}")
+        } else {
+            pattern.to_string()
+        };
+        let compiled = regex::Regex::new(&pat).map_err(|e| {
+            Error::TypeError(format!("invalid regular expression {pattern:?}: {e}"))
+        })?;
+        let arc = std::sync::Arc::new(compiled);
+        cache.borrow_mut().insert(key, std::sync::Arc::clone(&arc));
+        Ok(arc)
+    })?;
+    Ok(re.is_match(text))
+}
+
+/// PG type name for common catalog OIDs (used by `format_type`).
+pub fn format_type_name(oid: i64) -> String {
+    match oid {
+        16 => "boolean".into(),
+        20 => "bigint".into(),
+        21 => "smallint".into(),
+        23 => "integer".into(),
+        25 => "text".into(),
+        700 => "real".into(),
+        701 => "double precision".into(),
+        1042 => "character".into(),
+        1043 => "character varying".into(),
+        1114 => "timestamp without time zone".into(),
+        1184 => "timestamp with time zone".into(),
+        19 => "name".into(),
+        26 => "oid".into(),
+        2205 => "regclass".into(),
+        0 => "unknown".into(),
+        other => format!("oid {other}"),
+    }
+}
+
+fn pg_size_pretty(mut v: i64) -> String {
+    let neg = v < 0;
+    let mut n = (v as i128).unsigned_abs();
+    const UNITS: [&str; 6] = ["bytes", "kB", "MB", "GB", "TB", "PB"];
+    let mut i = 0usize;
+    while n >= 10240 && i < UNITS.len() - 1 {
+        n = (n + 512) / 1024;
+        i += 1;
+    }
+    if neg {
+        v = -1;
+    }
+    let _ = v;
+    format!("{n} {}", UNITS[i.min(UNITS.len() - 1)])
+}
+
+fn session_setting_value(key: &str) -> String {
+    match key.to_ascii_lowercase().trim() {
+        "server_version" => "16.0 (esuyo-tsdb 0.1)".into(),
+        "server_encoding" | "client_encoding" => "UTF8".into(),
+        "datestyle" => "ISO, MDY".into(),
+        "timezone" => "UTC".into(),
+        "integer_datetimes" => "on".into(),
+        "standard_conforming_strings" => "on".into(),
+        "search_path" => "\"$user\", public".into(),
+        "is_superuser" => "on".into(),
+        _ => String::new(),
+    }
+}
+
+/// Apply a scalar function to scalar arguments (shared by vector loops
+/// and grouped evaluation). `now_ns` is the query's `now()` timestamp.
+pub fn apply_function_scalar(
+    name: &str,
+    args: &[ScalarRef<'_>],
+    ty: SqlType,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Value> {
+    match name {
+        "now" => Ok(Value::Timestamp(now_ns)),
+        "abs" => match args.first().copied().unwrap_or(ScalarRef::Null) {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Long(v) => v
+                .checked_abs()
+                .map(Value::Long)
+                .ok_or_else(|| overflow_err("abs of the minimum long overflowed")),
+            ScalarRef::Float(f) => Ok(float_value(f.abs())),
+            other => Err(Error::TypeError(format!(
+                "abs requires a numeric argument, got {}",
+                scalar_kind(other)
+            ))),
+        },
+        "round" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let digits = match args.get(1).copied().unwrap_or(ScalarRef::Null) {
+                ScalarRef::Null => {
+                    if args.len() > 1 {
+                        return Ok(Value::Null);
+                    }
+                    0i64
+                }
+                ScalarRef::Long(d) => d,
+                _ => return Err(Error::TypeError("round digits must be a long".into())),
+            };
+            if ty == SqlType::Float {
+                let xf = scalar_as_f64(x)
+                    .ok_or_else(|| Error::TypeError("round requires a numeric argument".into()))?;
+                let d = digits.clamp(-30, 30) as i32;
+                let factor = 10f64.powi(d);
+                Ok(float_value((xf * factor).round() / factor))
+            } else {
+                let xi = scalar_as_i64(x)
+                    .ok_or_else(|| Error::TypeError("round requires a long argument".into()))?;
+                if digits >= 0 {
+                    Ok(Value::Long(xi))
+                } else {
+                    let xf = xi as f64;
+                    let d = digits.clamp(-30, 0) as i32;
+                    let factor = 10f64.powi(d);
+                    Ok(Value::Long(float_to_i64_trunc(
+                        (xf * factor).round() / factor,
+                    )?))
+                }
+            }
+        }
+        "floor" | "ceil" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            if ty == SqlType::Float {
+                let xf = scalar_as_f64(x).ok_or_else(|| {
+                    Error::TypeError("floor/ceil require a numeric argument".into())
+                })?;
+                Ok(float_value(if name == "floor" {
+                    xf.floor()
+                } else {
+                    xf.ceil()
+                }))
+            } else {
+                match scalar_as_i64(x) {
+                    Some(v) => Ok(Value::Long(v)),
+                    None => Err(Error::TypeError(
+                        "floor/ceil require a numeric argument".into(),
+                    )),
+                }
+            }
+        }
+        "sqrt" | "ln" | "exp" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let xf = scalar_as_f64(x)
+                .ok_or_else(|| Error::TypeError("expected a numeric argument".into()))?;
+            let out = match name {
+                "sqrt" => xf.sqrt(),
+                "ln" => xf.ln(),
+                _ => xf.exp(),
+            };
+            // Domain results (NaN) become SQL NULL, matching the float
+            // null sentinel; infinities follow IEEE-754.
+            Ok(float_value(out))
+        }
+        "power" => {
+            let a = args.first().copied().unwrap_or(ScalarRef::Null);
+            let b = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if a.is_null() || b.is_null() {
+                return Ok(Value::Null);
+            }
+            let xf = scalar_as_f64(a)
+                .ok_or_else(|| Error::TypeError("power requires numeric arguments".into()))?;
+            let yf = scalar_as_f64(b)
+                .ok_or_else(|| Error::TypeError("power requires numeric arguments".into()))?;
+            Ok(float_value(xf.powf(yf)))
+        }
+        "coalesce" => {
+            for arg in args {
+                if !arg.is_null() {
+                    return cast_scalar(*arg, ty, dict);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "nullif" => {
+            let a = args.first().copied().unwrap_or(ScalarRef::Null);
+            let b = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if a.is_null() {
+                return Ok(Value::Null);
+            }
+            if !b.is_null() {
+                if let Ok(Some(Ordering::Equal)) = compare_scalars(a, b, dict) {
+                    return Ok(Value::Null);
+                }
+            }
+            cast_scalar(a, ty, dict)
+        }
+        "lower" | "upper" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_text_cow(x, dict) {
+                None => Ok(Value::Null),
+                Some(text) => Ok(Value::Text(if name == "lower" {
+                    text.to_lowercase()
+                } else {
+                    text.to_uppercase()
+                })),
+            }
+        }
+        "length" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_text_cow(x, dict) {
+                None => Ok(Value::Null),
+                Some(text) => Ok(Value::Long(text.chars().count() as i64)),
+            }
+        }
+        "concat" => {
+            let mut out = String::new();
+            for arg in args {
+                if let Some(s) = scalar_to_text_string(*arg, dict) {
+                    out.push_str(&s);
+                }
+            }
+            Ok(Value::Text(out))
+        }
+        "concat_ws" => {
+            // First arg is the separator (NULL -> NULL); NULL components
+            // are skipped, as in PostgreSQL.
+            let sep = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(sep, dict) {
+                None => Ok(Value::Null),
+                Some(d) => {
+                    let parts: Vec<String> = args
+                        .iter()
+                        .skip(1)
+                        .filter_map(|a| scalar_to_text_string(*a, dict))
+                        .collect();
+                    Ok(Value::Text(parts.join(&d)))
+                }
+            }
+        }
+        "format" => {
+            let fmt = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(fmt, dict) {
+                None => Ok(Value::Null),
+                Some(f) => {
+                    let mut out = String::new();
+                    let mut argi = 1usize;
+                    let mut chars = f.chars().peekable();
+                    while let Some(c) = chars.next() {
+                        if c != '%' {
+                            out.push(c);
+                            continue;
+                        }
+                        match chars.next() {
+                            Some('%') => out.push('%'),
+                            Some(kind @ ('s' | 'I' | 'L')) => {
+                                let a = args.get(argi).copied().unwrap_or(ScalarRef::Null);
+                                argi += 1;
+                                let s = scalar_to_text_string(a, dict);
+                                match kind {
+                                    's' => out.push_str(&s.unwrap_or_default()),
+                                    'I' => {
+                                        let s = s.unwrap_or_default();
+                                        out.push_str(&format!("\"{}\"", s.replace('"', "\"\"")));
+                                    }
+                                    _ => match s {
+                                        None => out.push_str("NULL"),
+                                        Some(s) => {
+                                            out.push_str(&format!("'{}'", s.replace('\'', "''")))
+                                        }
+                                    },
+                                }
+                            }
+                            other => {
+                                return Err(Error::Unsupported(format!(
+                                "format() specifier %{other:?} (width/position forms unsupported)"
+                            )))
+                            }
+                        }
+                    }
+                    Ok(Value::Text(out))
+                }
+            }
+        }
+        "date_trunc" => {
+            let unit = args.first().copied().unwrap_or(ScalarRef::Null);
+            let ts = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if unit.is_null() || ts.is_null() {
+                return Ok(Value::Null);
+            }
+            let unit_text = scalar_to_text_string(unit, dict).unwrap_or_default();
+            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
+            Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
+        }
+        "extract" => {
+            let field = args.first().copied().unwrap_or(ScalarRef::Null);
+            let ts = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if field.is_null() || ts.is_null() {
+                return Ok(Value::Null);
+            }
+            let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
+            if field_text.eq_ignore_ascii_case("epoch") {
+                Ok(float_value(ns as f64 / 1_000_000_000.0))
+            } else {
+                Ok(Value::Long(extract_part_ns(&field_text, ns)?))
+            }
+        }
+        "date_part" => {
+            let field = args.first().copied().unwrap_or(ScalarRef::Null);
+            let ts = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if field.is_null() || ts.is_null() {
+                return Ok(Value::Null);
+            }
+            let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
+            if field_text.eq_ignore_ascii_case("epoch") {
+                Ok(float_value(ns as f64 / 1_000_000_000.0))
+            } else if ty == SqlType::Float {
+                Ok(float_value(extract_part_ns(&field_text, ns)? as f64))
+            } else {
+                Ok(Value::Long(extract_part_ns(&field_text, ns)?))
+            }
+        }
+        "to_timestamp" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let secs = scalar_as_f64(x).ok_or_else(|| {
+                Error::TypeError("to_timestamp requires a numeric argument".into())
+            })?;
+            if !secs.is_finite() {
+                return Ok(Value::Null);
+            }
+            let ns_f = secs * 1_000_000_000.0;
+            if ns_f > i64::MAX as f64 || ns_f < i64::MIN as f64 {
+                return Err(Error::Overflow(format!(
+                    "to_timestamp({secs}) is out of timestamp range"
+                )));
+            }
+            Ok(Value::Timestamp(ns_f as i64))
+        }
+        "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            let pattern = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if text.is_null() || pattern.is_null() {
+                // PG: NULL ~ pattern => NULL, but boolean contexts treat
+                // that as false via three-valued logic.
+                return Ok(Value::Null);
+            }
+            let text_str = scalar_to_text_string(text, dict).unwrap_or_default();
+            let pat_str = scalar_to_text_string(pattern, dict).unwrap_or_default();
+            let ci = name.ends_with("_ci");
+            let matched = regex_is_match(&pat_str, ci, &text_str)?;
+            let neg = name.starts_with("regex_not");
+            Ok(Value::Bool(matched != neg))
+        }
+        "format_type" => {
+            let oid_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            if oid_arg.is_null() {
+                return Ok(Value::Null);
+            }
+            let oid = scalar_as_i64(oid_arg).unwrap_or(0);
+            Ok(Value::Text(format_type_name(oid)))
+        }
+        "pg_encoding_to_char" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let _v = scalar_as_i64(x).unwrap_or(0);
+            Ok(Value::Text("UTF8".into()))
+        }
+        "pg_tablespace_location" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let oid = scalar_as_i64(x).unwrap_or(0);
+            Ok(Value::Text(format!("base/{oid}")))
+        }
+        "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
+        "pg_char_to_encoding" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let enc = scalar_to_text_string(x, dict).unwrap_or_default();
+            // PG encoding ids: UTF8 = 6 (the only encoding we serve).
+            Ok(Value::Long(if enc.eq_ignore_ascii_case("UTF8") {
+                6
+            } else {
+                -1
+            }))
+        }
+        "pg_database_size"
+        | "pg_total_relation_size"
+        | "pg_relation_size"
+        | "pg_table_size"
+        | "pg_tablespace_size" => Ok(Value::Long(8192)),
+        "pg_size_pretty" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let v = scalar_as_i64(x).unwrap_or(0);
+            Ok(Value::Text(pg_size_pretty(v)))
+        }
+        "quote_ident" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(s) => Ok(Value::Text(format!("\"{}\"", s.replace('"', "\"\"")))),
+            }
+        }
+        "quote_literal" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(s) => Ok(Value::Text(format!("'{}'", s.replace('\'', "''")))),
+            }
+        }
+        "array_to_string" => {
+            // args already substituted as a single comma-joined literal by
+            // pg_compat rewrite in most paths; here handle (text, delim).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            let delim = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let d = scalar_to_text_string(delim, dict).unwrap_or_default();
+            let s = scalar_to_text_string(x, dict).unwrap_or_default();
+            // s may be a PG array literal {a,b,c}; strip braces.
+            let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
+            if inner.is_empty() && !s.contains('{') {
+                return Ok(Value::Text(s));
+            }
+            Ok(Value::Text(inner.replace(',', &d)))
+        }
+        "array_upper" => {
+            // Dimension 1 only: count top-level elements of the PG
+            // array-literal text (the form catalog array columns use).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            let dim = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() || dim.is_null() {
+                return Ok(Value::Null);
+            }
+            if scalar_as_i64(dim) != Some(1) {
+                return Ok(Value::Null);
+            }
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(s) => {
+                    let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
+                    if inner.trim().is_empty() {
+                        return Ok(Value::Long(0));
+                    }
+                    let mut depth = 0i32;
+                    let mut in_quotes = false;
+                    let mut count = 1i64;
+                    let mut prev = '\0';
+                    for c in inner.chars() {
+                        if in_quotes {
+                            if c == '"' && prev != '\\' {
+                                in_quotes = false;
+                            }
+                        } else {
+                            match c {
+                                '"' => in_quotes = true,
+                                '{' => depth += 1,
+                                '}' => depth -= 1,
+                                ',' if depth == 0 => count += 1,
+                                _ => {}
+                            }
+                        }
+                        prev = c;
+                    }
+                    Ok(Value::Long(count))
+                }
+            }
+        }
+        "current_setting" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(k) => Ok(Value::Text(session_setting_value(&k))),
+            }
+        }
+        "pg_get_userbyid" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Text("esuyo".into()))
+        }
+        "has_table_privilege"
+        | "has_any_column_privilege"
+        | "has_column_privilege"
+        | "has_database_privilege"
+        | "has_schema_privilege"
+        | "has_type_privilege"
+        | "has_sequence_privilege"
+        | "pg_table_is_visible"
+        | "pg_type_is_visible"
+        | "pg_function_is_visible"
+        | "pg_operator_is_visible"
+        | "pg_opclass_is_visible"
+        | "pg_collation_is_visible"
+        | "pg_conversion_is_visible"
+        | "pg_ts_config_is_visible"
+        | "pg_ts_dict_is_visible"
+        | "pg_ts_parser_is_visible"
+        | "pg_ts_template_is_visible"
+        | "pg_opfamily_is_visible"
+        | "pg_statistics_obj_is_visible" => Ok(Value::Bool(true)),
+        "obj_description"
+        | "col_description"
+        | "shobj_description"
+        | "pg_get_expr"
+        | "pg_get_constraintdef"
+        | "pg_get_indexdef"
+        | "pg_get_function_result"
+        | "pg_get_function_arguments"
+        | "pg_get_function_identity_arguments"
+        | "pg_get_triggerdef"
+        | "pg_get_ruledef"
+        | "pg_get_viewdef"
+        | "pg_get_statisticsobjdef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_get_publicationdef"
+        | "pg_get_partkeydef"
+        | "pg_get_partition_constraintdef"
+        | "pg_get_serial_sequence"
+        | "pg_describe_object"
+        | "pg_partition_ancestors"
+        | "pg_partition_tree"
+        | "pg_options_to_table"
+        | "ts_token_type" => Ok(Value::Null),
+        "pg_relation_is_publishable" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            Ok(if x.is_null() {
+                Value::Null
+            } else {
+                Value::Bool(true)
+            })
+        }
+        "pg_has_role" => {
+            if args.iter().any(|a| a.is_null()) {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Bool(true))
+            }
+        }
+        "pg_any_array_eq" => {
+            // `left = ANY(array-as-text)`: parse the PG array literal
+            // on the right and compare element-wise (array columns in
+            // the catalog stubs are stored as literal text).
+            let l = args.first().copied().unwrap_or(ScalarRef::Null);
+            let r = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            let arr = scalar_to_text_string(r, dict).unwrap_or_default();
+            let t = arr.trim();
+            let inner = t
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(t);
+            let mut saw_null = false;
+            if !inner.trim().is_empty() {
+                for raw in inner.split(',') {
+                    let tok = raw.trim();
+                    let (elem, quoted) = if let Some(q) = tok.strip_prefix('"') {
+                        (
+                            q.trim_end_matches('"')
+                                .replace("\\\"", "\"")
+                                .replace("\\\\", "\\"),
+                            true,
+                        )
+                    } else {
+                        (tok.to_string(), false)
+                    };
+                    if !quoted && elem.eq_ignore_ascii_case("NULL") {
+                        saw_null = true;
+                        continue;
+                    }
+                    if compare_scalars(l, ScalarRef::Text(&elem), dict)? == Some(Ordering::Equal) {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+            }
+            Ok(if saw_null {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            })
+        }
+        "unnest" => {
+            // Single-value stub: a set-returning call in SELECT-list
+            // position yields its first element (psql only uses
+            // `unnest(...)` in FROM clauses, which plan separately).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            if let ScalarRef::Long(v) = x {
+                return Ok(Value::Long(v));
+            }
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(s) => {
+                    let t = s.trim();
+                    let first = if let Some(inner) = t.strip_prefix('{') {
+                        inner.split(',').next().unwrap_or("")
+                    } else {
+                        t
+                    };
+                    Ok(Value::Text(first.trim_matches('"').to_string()))
+                }
+            }
+        }
+        "pg_get_functiondef" => {
+            // pg_proc is empty in this engine, so every function lookup
+            // misses — the same outcome psql \sf expects for an unknown
+            // function name ("function ... does not exist").
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            // A text argument (from an unknown `::regproc` literal
+            // rewrite) errors like PG's regproc input function:
+            //   function "nosuch" does not exist
+            if let ScalarRef::Text(t) = x {
+                return Err(Error::TypeError(format!("function \"{t}\" does not exist")));
+            }
+            let oid = scalar_as_i64(x).unwrap_or(0);
+            Err(Error::TypeError(format!("function {oid} does not exist")))
+        }
+        "version" => Ok(Value::Text("PostgreSQL 16.0 on esuyo-tsdb 0.1".into())),
+        "current_database" => Ok(Value::Text("esuyo".into())),
+        "current_schema" => Ok(Value::Text("public".into())),
+        "pg_backend_pid" => Ok(Value::Long(i64::from(std::process::id()))),
+        "current_user" | "session_user" | "user" => Ok(Value::Text("esuyo".into())),
+        "greatest" | "least" => {
+            // Postgres semantics: NULL arguments are ignored; the result
+            // is NULL only when every argument is NULL.
+            let mut best: Option<ScalarRef<'_>> = None;
+            for arg in args {
+                if arg.is_null() {
+                    continue;
+                }
+                best = Some(match best {
+                    None => *arg,
+                    Some(cur) => {
+                        let ord = compare_scalars(*arg, cur, dict)?;
+                        // `None` ordering (e.g. NaN scalars, already
+                        // normalized away) keeps the incumbent.
+                        let take = match ord {
+                            Some(o) => {
+                                if name == "greatest" {
+                                    o == Ordering::Greater
+                                } else {
+                                    o == Ordering::Less
+                                }
+                            }
+                            None => false,
+                        };
+                        if take {
+                            *arg
+                        } else {
+                            cur
+                        }
+                    }
+                });
+            }
+            match best {
+                Some(v) => cast_scalar(v, ty, dict),
+                None => Ok(Value::Null),
+            }
+        }
+        "sign" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match x {
+                ScalarRef::Null => Ok(Value::Null),
+                ScalarRef::Long(v) => Ok(Value::Long(match v.cmp(&0) {
+                    Ordering::Greater => 1,
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                })),
+                ScalarRef::Float(f) => Ok(float_value(if f > 0.0 {
+                    1.0
+                } else if f < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                })),
+                other => Err(Error::TypeError(format!(
+                    "sign requires a numeric argument, got {}",
+                    scalar_kind(other)
+                ))),
+            }
+        }
+        "trunc" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let digits = match args.get(1).copied().unwrap_or(ScalarRef::Null) {
+                ScalarRef::Null => {
+                    if args.len() > 1 {
+                        return Ok(Value::Null);
+                    }
+                    0i64
+                }
+                ScalarRef::Long(d) => d,
+                _ => return Err(Error::TypeError("trunc digits must be a long".into())),
+            };
+            if ty == SqlType::Float {
+                let xf = scalar_as_f64(x)
+                    .ok_or_else(|| Error::TypeError("trunc requires a numeric argument".into()))?;
+                let d = digits.clamp(-30, 30) as i32;
+                let factor = 10f64.powi(d);
+                Ok(float_value((xf * factor).trunc() / factor))
+            } else {
+                let xi = scalar_as_i64(x)
+                    .ok_or_else(|| Error::TypeError("trunc requires a long argument".into()))?;
+                if digits >= 0 {
+                    Ok(Value::Long(xi))
+                } else {
+                    let xf = xi as f64;
+                    let d = digits.clamp(-30, 0) as i32;
+                    let factor = 10f64.powi(d);
+                    Ok(Value::Long(float_to_i64_trunc(
+                        (xf * factor).trunc() / factor,
+                    )?))
+                }
+            }
+        }
+        "log10" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let xf = scalar_as_f64(x)
+                .ok_or_else(|| Error::TypeError("log10 requires a numeric argument".into()))?;
+            Ok(float_value(xf.log10()))
+        }
+        "substring" | "substr" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            let start = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let len_arg = args.get(2).copied();
+            if text.is_null() || start.is_null() || matches!(len_arg, Some(s) if s.is_null()) {
+                return Ok(Value::Null);
+            }
+            let text_str = scalar_to_text_string(text, dict).unwrap_or_default();
+            let start_n = match start {
+                ScalarRef::Long(v) => v,
+                _ => return Err(Error::TypeError("substring start must be a long".into())),
+            };
+            let chars: Vec<char> = text_str.chars().collect();
+            let n = chars.len() as i64;
+            // 1-based start (Postgres): characters before position 1
+            // consume part of the requested length.
+            let mut begin = start_n.saturating_sub(1);
+            let mut length: Option<i64> = match len_arg {
+                None => None,
+                Some(ScalarRef::Long(v)) => Some(v),
+                Some(_) => return Err(Error::TypeError("substring length must be a long".into())),
+            };
+            if let Some(l) = length {
+                if l < 0 {
+                    return Err(Error::TypeError("negative substring length".to_string()));
+                }
+            }
+            if begin < 0 {
+                if let Some(l) = length {
+                    length = Some((l + begin).max(0));
+                }
+                begin = 0;
+            }
+            let end = match length {
+                Some(l) => begin.saturating_add(l).min(n),
+                None => n,
+            };
+            let begin = begin.min(n).max(0) as usize;
+            let end = end.max(begin as i64).min(n) as usize;
+            Ok(Value::Text(chars[begin..end].iter().collect()))
+        }
+        "replace" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            let from = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let to = args.get(2).copied().unwrap_or(ScalarRef::Null);
+            if text.is_null() || from.is_null() || to.is_null() {
+                return Ok(Value::Null);
+            }
+            let text_str = scalar_to_text_string(text, dict).unwrap_or_default();
+            let from_str = scalar_to_text_string(from, dict).unwrap_or_default();
+            let to_str = scalar_to_text_string(to, dict).unwrap_or_default();
+            if from_str.is_empty() {
+                return Ok(Value::Text(text_str));
+            }
+            Ok(Value::Text(text_str.replace(&from_str, &to_str)))
+        }
+        "trim" | "btrim" | "ltrim" | "rtrim" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            if text.is_null() {
+                return Ok(Value::Null);
+            }
+            let text_str = scalar_to_text_string(text, dict).unwrap_or_default();
+            let chars_arg = args.get(1).copied();
+            if matches!(chars_arg, Some(s) if s.is_null()) {
+                return Ok(Value::Null);
+            }
+            let set: Vec<char> = match chars_arg {
+                None => vec![' '],
+                Some(s) => scalar_to_text_string(s, dict)
+                    .unwrap_or_default()
+                    .chars()
+                    .collect(),
+            };
+            let trimmed = match name {
+                "ltrim" => text_str.trim_start_matches(|c: char| set.contains(&c)),
+                "rtrim" => text_str.trim_end_matches(|c: char| set.contains(&c)),
+                _ => text_str.trim_matches(|c: char| set.contains(&c)),
+            };
+            Ok(Value::Text(trimmed.to_string()))
+        }
+        "strpos" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            let needle = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if text.is_null() || needle.is_null() {
+                return Ok(Value::Null);
+            }
+            let text_str = scalar_to_text_string(text, dict).unwrap_or_default();
+            let needle_str = scalar_to_text_string(needle, dict).unwrap_or_default();
+            if needle_str.is_empty() {
+                return Ok(Value::Long(1));
+            }
+            let hay: Vec<char> = text_str.chars().collect();
+            let needle_chars: Vec<char> = needle_str.chars().collect();
+            if needle_chars.len() > hay.len() {
+                return Ok(Value::Long(0));
+            }
+            for i in 0..=(hay.len() - needle_chars.len()) {
+                if hay[i..i + needle_chars.len()] == needle_chars[..] {
+                    return Ok(Value::Long(i as i64 + 1));
+                }
+            }
+            Ok(Value::Long(0))
+        }
+        "left" | "right" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            let count = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if text.is_null() || count.is_null() {
+                return Ok(Value::Null);
+            }
+            let text_str = scalar_to_text_string(text, dict).unwrap_or_default();
+            let n = match count {
+                ScalarRef::Long(v) => v,
+                _ => return Err(Error::TypeError(format!("{name} count must be a long"))),
+            };
+            let chars: Vec<char> = text_str.chars().collect();
+            let len = chars.len() as i64;
+            let slice: &[char] = if name == "left" {
+                let take = if n >= 0 { n.min(len) } else { (len + n).max(0) };
+                &chars[..take as usize]
+            } else if n >= 0 {
+                let take = n.min(len);
+                &chars[(len - take) as usize..]
+            } else {
+                let drop = (-n).min(len);
+                &chars[drop as usize..]
+            };
+            Ok(Value::Text(slice.iter().collect()))
+        }
+        other => Err(Error::Unsupported(format!("function {other}"))),
+    }
+}
+
+/// SQL `LIKE` matcher over Unicode scalar values (`%` any run, `_` one
+/// character), with optional case folding.
+pub fn like_match(value: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let (value_chars, pattern_chars): (Vec<char>, Vec<char>) = if case_insensitive {
+        (
+            value.to_lowercase().chars().collect(),
+            pattern.to_lowercase().chars().collect(),
+        )
+    } else {
+        (value.chars().collect(), pattern.chars().collect())
+    };
+    let (mut si, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < value_chars.len() {
+        if pi < pattern_chars.len()
+            && (pattern_chars[pi] == '_' || pattern_chars[pi] == value_chars[si])
+        {
+            si += 1;
+            pi += 1;
+        } else if pi < pattern_chars.len() && pattern_chars[pi] == '%' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern_chars.len() && pattern_chars[pi] == '%' {
+        pi += 1;
+    }
+    pi == pattern_chars.len()
+}
+
+// ---------------------------------------------------------------------------
+// Vectors over a chunk, and chunk views
+// ---------------------------------------------------------------------------
+
+/// A typed column vector over one chunk. Borrowed variants reference the
+/// partition's storage slices directly (zero-copy); owned variants are
+/// intermediate results. `Const` broadcasts one value over the chunk.
+pub enum Vector<'a> {
+    /// Broadcast constant.
+    Const(Value),
+    /// Bool column bytes (0/1) borrowed from storage.
+    BoolSlice(&'a [u8]),
+    /// Bool values from an expression.
+    BoolVec(Vec<Option<bool>>),
+    /// Long column borrowed from storage (`i64::MIN` is NULL).
+    LongSlice(&'a [i64]),
+    /// Long values from an expression.
+    LongVec(Vec<Option<i64>>),
+    /// Float column borrowed from storage (NaN is NULL).
+    FloatSlice(&'a [f64]),
+    /// Float values from an expression.
+    FloatVec(Vec<Option<f64>>),
+    /// Timestamp column borrowed from storage (`i64::MIN` is NULL).
+    TimestampSlice(&'a [i64]),
+    /// Timestamp values from an expression.
+    TimestampVec(Vec<Option<i64>>),
+    /// Symbol column borrowed from storage (`u32::MAX` is NULL).
+    SymbolSlice(&'a [u32]),
+    /// Text values (materialized).
+    TextVec(Vec<Option<String>>),
+    /// Boolean values borrowed from a materialised relation (Phase 2b:
+    /// joined/derived bool columns can be NULL, unlike storage bytes).
+    BoolOptSlice(&'a [Option<bool>]),
+    /// Text values borrowed from a materialised relation.
+    TextSlice(&'a [Option<String>]),
+}
+
+impl<'a> Vector<'a> {
+    /// Borrowed symbol indexes, if this vector is a symbol column/vector.
+    pub fn as_symbol_slice(&self) -> Option<&[u32]> {
+        match self {
+            Vector::SymbolSlice(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The constant scalar, if this is a broadcast vector.
+    pub fn const_scalar(&self) -> Option<ScalarRef<'_>> {
+        match self {
+            Vector::Const(v) => Some(value_scalar(v)),
+            _ => None,
+        }
+    }
+
+    /// Extract row `i` as a borrowed scalar (NULL outside the vector's
+    /// storage range — defensive; chunk vectors are length-checked).
+    pub fn get_scalar<'s>(&'s self, i: usize, _dict: &'s SymSnapshot) -> ScalarRef<'s> {
+        match self {
+            Vector::Const(v) => value_scalar(v),
+            Vector::BoolSlice(v) => match v.get(i) {
+                Some(b) => ScalarRef::Bool(*b != 0),
+                None => ScalarRef::Null,
+            },
+            Vector::BoolVec(v) => match v.get(i) {
+                Some(Some(b)) => ScalarRef::Bool(*b),
+                _ => ScalarRef::Null,
+            },
+            Vector::LongSlice(v) => match v.get(i) {
+                Some(x) if *x != LONG_NULL => ScalarRef::Long(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::LongVec(v) => match v.get(i) {
+                Some(Some(x)) => ScalarRef::Long(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::FloatSlice(v) => match v.get(i) {
+                Some(x) if !x.is_nan() => ScalarRef::Float(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::FloatVec(v) => match v.get(i) {
+                Some(Some(x)) if !x.is_nan() => ScalarRef::Float(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::TimestampSlice(v) => match v.get(i) {
+                Some(x) if *x != TIMESTAMP_NULL => ScalarRef::Timestamp(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::TimestampVec(v) => match v.get(i) {
+                Some(Some(x)) => ScalarRef::Timestamp(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::SymbolSlice(v) => match v.get(i) {
+                Some(x) if *x != SYMBOL_NULL => ScalarRef::Symbol(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::TextVec(v) => match v.get(i) {
+                Some(Some(s)) => ScalarRef::Text(s),
+                _ => ScalarRef::Null,
+            },
+            Vector::BoolOptSlice(v) => match v.get(i) {
+                Some(Some(b)) => ScalarRef::Bool(*b),
+                _ => ScalarRef::Null,
+            },
+            Vector::TextSlice(v) => match v.get(i) {
+                Some(Some(s)) => ScalarRef::Text(s),
+                _ => ScalarRef::Null,
+            },
+        }
+    }
+
+    /// Materialize row `i` as a [`Value`].
+    pub fn get_value(&self, i: usize, dict: &SymSnapshot) -> Value {
+        self.get_scalar(i, dict).to_value(dict)
+    }
+}
+
+/// One column available to a [`ChunkView`]: either a storage slice
+/// (base tables) or a borrowed optional vector from a materialised
+/// relation (joins / derived tables, where bool and text columns can
+/// be NULL and text has no storage slice form).
+pub enum ChunkCol<'a> {
+    /// Storage slice borrowed from a partition.
+    Storage(ColumnSlice<'a>),
+    /// Optional bools borrowed from a materialised relation.
+    BoolOpt(&'a [Option<bool>]),
+    /// Optional text borrowed from a materialised relation.
+    Text(&'a [Option<String>]),
+}
+
+/// A view of one chunk (≤64Ki rows) of one partition: the referenced
+/// columns pre-sliced to the chunk range, plus the query's symbol
+/// snapshot and `now()` value.
+pub struct ChunkView<'a> {
+    /// Per-schema-index column slices sub-sliced to this chunk
+    /// (`None` for unreferenced columns).
+    pub slices: Vec<Option<ChunkCol<'a>>>,
+    /// Rows in this chunk.
+    pub len: usize,
+    /// Symbol dictionary snapshot for the query.
+    pub dict: &'a SymSnapshot,
+    /// Query-wide `now()` (ns since epoch).
+    pub now_ns: i64,
+}
+
+impl<'a> ChunkView<'a> {
+    /// Borrow schema column `idx` as a vector over this chunk.
+    pub fn column_vector(&self, idx: usize) -> Result<Vector<'a>> {
+        let slice = self
+            .slices
+            .get(idx)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| Error::UnknownColumn(format!("column index {idx}")))?;
+        Ok(match slice {
+            ChunkCol::Storage(ColumnSlice::Bool(v)) => Vector::BoolSlice(v),
+            ChunkCol::Storage(ColumnSlice::Long(v)) => Vector::LongSlice(v),
+            ChunkCol::Storage(ColumnSlice::Float(v)) => Vector::FloatSlice(v),
+            ChunkCol::Storage(ColumnSlice::Symbol(v)) => Vector::SymbolSlice(v),
+            ChunkCol::Storage(ColumnSlice::Timestamp(v)) => Vector::TimestampSlice(v),
+            ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
+            ChunkCol::Text(v) => Vector::TextSlice(v),
+        })
+    }
+}
+
+/// Sub-slice a column slice to `range`, clamping to the slice length
+/// (never panics on a short/corrupt column: out-of-range reads yield
+/// short slices whose missing rows extract as NULL).
+pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice<'a> {
+    fn clamp<'a, T>(v: &'a [T], range: &Range<usize>) -> &'a [T] {
+        let start = range.start.min(v.len());
+        let end = range.end.min(v.len()).max(start);
+        v.get(start..end).unwrap_or(&[])
+    }
+    match slice {
+        ColumnSlice::Bool(v) => ColumnSlice::Bool(clamp(v, &range)),
+        ColumnSlice::Long(v) => ColumnSlice::Long(clamp(v, &range)),
+        ColumnSlice::Float(v) => ColumnSlice::Float(clamp(v, &range)),
+        ColumnSlice::Symbol(v) => ColumnSlice::Symbol(clamp(v, &range)),
+        ColumnSlice::Timestamp(v) => ColumnSlice::Timestamp(clamp(v, &range)),
+    }
+}
+
+/// Build a typed vector from per-row values (normalizing sentinels).
+pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'static>> {
+    Ok(match ty {
+        SqlType::Bool => Vector::BoolVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Bool(b) => Some(b),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::Long => Vector::LongVec(
+            values
+                .into_iter()
+                .map(|v| -> Result<Option<i64>> {
+                    Ok(match v {
+                        Value::Long(x) => Some(x),
+                        Value::Float(f) => Some(float_to_i64_trunc(f)?),
+                        _ => None,
+                    })
+                })
+                .collect::<Result<Vec<Option<i64>>>>()?,
+        ),
+        SqlType::Float => Vector::FloatVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Float(f) => {
+                        if f.is_nan() {
+                            None
+                        } else {
+                            Some(f)
+                        }
+                    }
+                    Value::Long(x) => Some(x as f64),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::Timestamp => Vector::TimestampVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Timestamp(ns) => {
+                        if ns == TIMESTAMP_NULL {
+                            None
+                        } else {
+                            Some(ns)
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::Text | SqlType::Symbol => Vector::TextVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Null => None,
+                    Value::Text(s) => Some(s),
+                    other => other.to_text(),
+                })
+                .collect(),
+        ),
+        SqlType::Null => Vector::TextVec(values.into_iter().map(|_| None).collect()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Typed column views and fast kernels (comparisons, arithmetic, tri-state
+// predicate evaluation). These mirror `get_scalar` null semantics per
+// vector variant exactly: storage sentinels are NULL for slices, `None`
+// is NULL for owned vectors.
+// ---------------------------------------------------------------------------
+
+/// Integer/timestamp column view for typed kernels.
+pub(crate) enum I64Col<'a> {
+    /// Borrowed storage slice (`i64::MIN` is NULL).
+    Slice(&'a [i64]),
+    /// Owned values (`None` is NULL).
+    Opt(&'a [Option<i64>]),
+    /// Broadcast constant.
+    Const(Option<i64>),
+}
+
+impl I64Col<'_> {
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> Option<i64> {
+        match self {
+            I64Col::Slice(s) => {
+                let v = s[i];
+                (v != LONG_NULL).then_some(v)
+            }
+            I64Col::Opt(s) => s[i],
+            I64Col::Const(c) => *c,
+        }
+    }
+}
+
+/// Float column view for typed kernels (NaN is NULL).
+pub(crate) enum F64Col<'a> {
+    /// Borrowed storage slice.
+    Slice(&'a [f64]),
+    /// Owned values.
+    Opt(&'a [Option<f64>]),
+    /// Broadcast constant.
+    Const(Option<f64>),
+}
+
+impl F64Col<'_> {
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> Option<f64> {
+        match self {
+            F64Col::Slice(s) => {
+                let v = s[i];
+                (!v.is_nan()).then_some(v)
+            }
+            F64Col::Opt(s) => match s[i] {
+                Some(f) if !f.is_nan() => Some(f),
+                _ => None,
+            },
+            F64Col::Const(c) => *c,
+        }
+    }
+}
+
+/// Boolean column view for typed kernels.
+pub(crate) enum BoolCol<'a> {
+    /// Borrowed storage bytes (0/1, never NULL).
+    Slice(&'a [u8]),
+    /// Owned values.
+    Opt(&'a [Option<bool>]),
+    /// Broadcast constant.
+    Const(Option<bool>),
+}
+
+impl BoolCol<'_> {
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> Option<bool> {
+        match self {
+            BoolCol::Slice(s) => Some(s[i] != 0),
+            BoolCol::Opt(s) => s[i],
+            BoolCol::Const(c) => *c,
+        }
+    }
+}
+
+/// Numeric column view (either integer or float flavour).
+pub(crate) enum NumCol<'a> {
+    /// Integer flavour.
+    I(I64Col<'a>),
+    /// Float flavour.
+    F(F64Col<'a>),
+}
+
+impl NumCol<'_> {
+    #[inline(always)]
+    pub(crate) fn get_f64(&self, i: usize) -> Option<f64> {
+        match self {
+            NumCol::I(c) => c.get(i).map(|v| v as f64),
+            NumCol::F(c) => c.get(i),
+        }
+    }
+}
+
+/// View a vector as an integer column, if it is one of the integer
+/// flavours (long/timestamp slices and vecs, integer/NULL constants).
+pub(crate) fn i64_col<'a>(v: &'a Vector<'a>) -> Option<I64Col<'a>> {
+    match v {
+        Vector::LongSlice(s) | Vector::TimestampSlice(s) => Some(I64Col::Slice(s)),
+        Vector::LongVec(s) | Vector::TimestampVec(s) => Some(I64Col::Opt(s)),
+        Vector::Const(Value::Long(x)) | Vector::Const(Value::Timestamp(x)) => {
+            Some(I64Col::Const(Some(*x)))
+        }
+        Vector::Const(Value::Null) => Some(I64Col::Const(None)),
+        _ => None,
+    }
+}
+
+/// View a vector as a float column, if it is one of the float flavours.
+pub(crate) fn f64_col<'a>(v: &'a Vector<'a>) -> Option<F64Col<'a>> {
+    match v {
+        Vector::FloatSlice(s) => Some(F64Col::Slice(s)),
+        Vector::FloatVec(s) => Some(F64Col::Opt(s)),
+        Vector::Const(Value::Float(f)) => {
+            Some(F64Col::Const(if f.is_nan() { None } else { Some(*f) }))
+        }
+        Vector::Const(Value::Null) => Some(F64Col::Const(None)),
+        _ => None,
+    }
+}
+
+/// View a vector as a boolean column, if it is one.
+pub(crate) fn bool_col<'a>(v: &'a Vector<'a>) -> Option<BoolCol<'a>> {
+    match v {
+        Vector::BoolSlice(s) => Some(BoolCol::Slice(s)),
+        Vector::BoolVec(s) => Some(BoolCol::Opt(s)),
+        Vector::BoolOptSlice(s) => Some(BoolCol::Opt(s)),
+        Vector::Const(Value::Bool(b)) => Some(BoolCol::Const(Some(*b))),
+        Vector::Const(Value::Null) => Some(BoolCol::Const(None)),
+        _ => None,
+    }
+}
+
+/// View a vector as a numeric column (integer or float flavour).
+pub(crate) fn num_col<'a>(v: &'a Vector<'a>) -> Option<NumCol<'a>> {
+    i64_col(v)
+        .map(NumCol::I)
+        .or_else(|| f64_col(v).map(NumCol::F))
+}
+
+fn cmp_hit(op: BinaryOp, ord: Ordering) -> bool {
+    match op {
+        BinaryOp::Eq => ord == Ordering::Equal,
+        BinaryOp::NotEq => ord != Ordering::Equal,
+        BinaryOp::Lt => ord == Ordering::Less,
+        BinaryOp::LtEq => ord != Ordering::Greater,
+        BinaryOp::Gt => ord == Ordering::Greater,
+        BinaryOp::GtEq => ord != Ordering::Less,
+        _ => false,
+    }
+}
+
+fn rev_cmp(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        other => other,
+    }
+}
+
+/// Map a boolean hit to the tri-state encoding (1 = true, 0 = false).
+fn tri_hit(hit: bool) -> i8 {
+    if hit {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmp_i64_tri(op: BinaryOp, a: &I64Col<'_>, b: &I64Col<'_>, len: usize) -> Vec<i8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => tri_hit(cmp_hit(op, x.cmp(&y))),
+            _ => -1,
+        });
+    }
+    out
+}
+
+fn cmp_f64_tri(op: BinaryOp, a: &F64Col<'_>, b: &F64Col<'_>, len: usize) -> Vec<i8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => {
+                tri_hit(cmp_hit(op, x.partial_cmp(&y).unwrap_or(Ordering::Equal)))
+            }
+            _ => -1,
+        });
+    }
+    out
+}
+
+fn cmp_bool_tri(op: BinaryOp, a: &BoolCol<'_>, b: &BoolCol<'_>, len: usize) -> Vec<i8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => tri_hit(cmp_hit(op, x.cmp(&y))),
+            _ => -1,
+        });
+    }
+    out
+}
+
+/// Exact `i64 -> f64` conversion check (round-trips through `i64`).
+fn i64_exact_as_f64(x: i64) -> bool {
+    let f = x as f64;
+    (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) && f as i64 == x
+}
+
+/// Constant as `f64` for the float fast path: outer `None` means "not
+/// convertible here" (caller falls back to the generic path); inner
+/// `None` means SQL NULL.
+pub(crate) fn const_f64_of(v: &Value) -> Option<Option<f64>> {
+    match v {
+        Value::Float(f) => Some(if f.is_nan() { None } else { Some(*f) }),
+        Value::Long(x) if i64_exact_as_f64(*x) => Some(Some(*x as f64)),
+        Value::Null => Some(None),
+        _ => None,
+    }
+}
+
+/// Constant as `i64` for the integer fast path (integral floats in range
+/// convert exactly, mirroring `compare_long_float`).
+pub(crate) fn const_i64_of(v: &Value) -> Option<Option<i64>> {
+    match v {
+        Value::Long(x) | Value::Timestamp(x) => Some(Some(*x)),
+        Value::Float(f) => {
+            if f.is_nan() {
+                Some(None)
+            } else if *f == f.trunc()
+                && *f >= -9_223_372_036_854_775_808.0
+                && *f < 9_223_372_036_854_775_808.0
+            {
+                Some(Some(*f as i64))
+            } else {
+                None
+            }
+        }
+        Value::Null => Some(None),
+        _ => None,
+    }
+}
+
+/// Float slice vs constant comparison kernel: the operator is matched
+/// once, outside the row loop. NaN is NULL.
+#[inline]
+fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
+    match op {
+        BinaryOp::Eq => s
+            .iter()
+            .map(|&v| if !v.is_nan() { tri_hit(v == c) } else { -1 })
+            .collect(),
+        BinaryOp::NotEq => s
+            .iter()
+            .map(|&v| if !v.is_nan() { tri_hit(v != c) } else { -1 })
+            .collect(),
+        BinaryOp::Lt => s
+            .iter()
+            .map(|&v| if !v.is_nan() { tri_hit(v < c) } else { -1 })
+            .collect(),
+        BinaryOp::LtEq => s
+            .iter()
+            .map(|&v| if !v.is_nan() { tri_hit(v <= c) } else { -1 })
+            .collect(),
+        BinaryOp::Gt => s
+            .iter()
+            .map(|&v| if !v.is_nan() { tri_hit(v > c) } else { -1 })
+            .collect(),
+        BinaryOp::GtEq => s
+            .iter()
+            .map(|&v| if !v.is_nan() { tri_hit(v >= c) } else { -1 })
+            .collect(),
+        _ => s
+            .iter()
+            .map(|&v| if !v.is_nan() { 0 } else { -1 })
+            .collect(),
+    }
+}
+
+/// Integer/timestamp slice vs constant comparison kernel (operator
+/// matched once). The NULL sentinel is NULL.
+#[inline]
+fn cmp_i64_slice_const(s: &[i64], c: i64, op: BinaryOp) -> Vec<i8> {
+    match op {
+        BinaryOp::Eq => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { tri_hit(v == c) } else { -1 })
+            .collect(),
+        BinaryOp::NotEq => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { tri_hit(v != c) } else { -1 })
+            .collect(),
+        BinaryOp::Lt => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { tri_hit(v < c) } else { -1 })
+            .collect(),
+        BinaryOp::LtEq => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { tri_hit(v <= c) } else { -1 })
+            .collect(),
+        BinaryOp::Gt => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { tri_hit(v > c) } else { -1 })
+            .collect(),
+        BinaryOp::GtEq => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { tri_hit(v >= c) } else { -1 })
+            .collect(),
+        _ => s
+            .iter()
+            .map(|&v| if v != LONG_NULL { 0 } else { -1 })
+            .collect(),
+    }
+}
+
+/// Typed comparison producing a tri-state mask (1 = true, 0 = false,
+/// -1 = NULL). Returns `Ok(None)` when no typed kernel applies and the
+/// caller should use the generic scalar path (mixed column-vs-column
+/// numeric types, timestamp-vs-text, symbol ordering, ...).
+pub(crate) fn cmp_tri(
+    op: BinaryOp,
+    lv: &Vector<'_>,
+    rv: &Vector<'_>,
+    chunk: &ChunkView<'_>,
+) -> Result<Option<Vec<i8>>> {
+    let len = chunk.len;
+    // Hot direct loops: slice vs broadcast constant.
+    match (lv, rv) {
+        (Vector::FloatSlice(s), Vector::Const(cv)) => {
+            if let Some(c) = const_f64_of(cv) {
+                return Ok(Some(match c {
+                    None => vec![-1; len],
+                    Some(c) => cmp_f64_slice_const(s, c, op),
+                }));
+            }
+        }
+        (Vector::Const(cv), Vector::FloatSlice(s)) => {
+            if let Some(c) = const_f64_of(cv) {
+                let rop = rev_cmp(op);
+                return Ok(Some(match c {
+                    None => vec![-1; len],
+                    Some(c) => cmp_f64_slice_const(s, c, rop),
+                }));
+            }
+        }
+        (Vector::TimestampSlice(s), Vector::Const(Value::Text(t))) => {
+            // Timestamp literal: parse once per chunk (the generic
+            // scalar path would re-parse it for every row).
+            if let Ok(c) = parse_timestamp_ns(t) {
+                return Ok(Some(cmp_i64_slice_const(s, c, op)));
+            }
+        }
+        (Vector::Const(Value::Text(t)), Vector::TimestampSlice(s)) => {
+            if let Ok(c) = parse_timestamp_ns(t) {
+                let rop = rev_cmp(op);
+                return Ok(Some(cmp_i64_slice_const(s, c, rop)));
+            }
+        }
+        (Vector::LongSlice(s) | Vector::TimestampSlice(s), Vector::Const(cv)) => {
+            if let Some(c) = const_i64_of(cv) {
+                return Ok(Some(match c {
+                    None => vec![-1; len],
+                    Some(c) => cmp_i64_slice_const(s, c, op),
+                }));
+            }
+        }
+        (Vector::Const(cv), Vector::LongSlice(s) | Vector::TimestampSlice(s)) => {
+            if let Some(c) = const_i64_of(cv) {
+                let rop = rev_cmp(op);
+                return Ok(Some(match c {
+                    None => vec![-1; len],
+                    Some(c) => cmp_i64_slice_const(s, c, rop),
+                }));
+            }
+        }
+        (Vector::SymbolSlice(s), Vector::Const(cv))
+        | (Vector::Const(cv), Vector::SymbolSlice(s)) => {
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                // Resolve the constant once per chunk; unknown symbols
+                // never equal (without scanning strings), mirroring the
+                // generic scalar semantics.
+                enum Resolved {
+                    NullConst,
+                    Known(u32),
+                    Unknown,
+                }
+                let resolved = match cv {
+                    Value::Null => Some(Resolved::NullConst),
+                    Value::Text(t) => Some(match chunk.dict.resolve(t) {
+                        Some(idx) => Resolved::Known(idx),
+                        None => Resolved::Unknown,
+                    }),
+                    _ => None,
+                };
+                if let Some(resolved) = resolved {
+                    let negated = op == BinaryOp::NotEq;
+                    return Ok(Some(match resolved {
+                        Resolved::NullConst => vec![-1; len],
+                        Resolved::Known(r) => s
+                            .iter()
+                            .map(|&idx| {
+                                if idx == SYMBOL_NULL {
+                                    -1
+                                } else {
+                                    tri_hit((idx == r) != negated)
+                                }
+                            })
+                            .collect(),
+                        Resolved::Unknown => s
+                            .iter()
+                            .map(|&idx| {
+                                if idx == SYMBOL_NULL {
+                                    -1
+                                } else {
+                                    tri_hit(negated)
+                                }
+                            })
+                            .collect(),
+                    }));
+                }
+            }
+        }
+        _ => {}
+    }
+    // Generic typed-pair kernels.
+    if let (Some(a), Some(b)) = (i64_col(lv), i64_col(rv)) {
+        return Ok(Some(cmp_i64_tri(op, &a, &b, len)));
+    }
+    if let (Some(a), Some(b)) = (f64_col(lv), f64_col(rv)) {
+        return Ok(Some(cmp_f64_tri(op, &a, &b, len)));
+    }
+    // A float column against an exactly-representable integer constant
+    // (and vice versa for integral float constants) stays typed.
+    if let Some(a) = f64_col(lv) {
+        if let Vector::Const(Value::Long(x)) = rv {
+            if i64_exact_as_f64(*x) {
+                let b = F64Col::Const(Some(*x as f64));
+                return Ok(Some(cmp_f64_tri(op, &a, &b, len)));
+            }
+        }
+    }
+    if let Some(b) = f64_col(rv) {
+        if let Vector::Const(Value::Long(x)) = lv {
+            if i64_exact_as_f64(*x) {
+                let a = F64Col::Const(Some(*x as f64));
+                return Ok(Some(cmp_f64_tri(op, &a, &b, len)));
+            }
+        }
+    }
+    if let Some(a) = i64_col(lv) {
+        if let Vector::Const(cv) = rv {
+            if let Some(c) = const_i64_of(cv) {
+                return Ok(Some(cmp_i64_tri(op, &a, &I64Col::Const(c), len)));
+            }
+        }
+    }
+    if let Some(b) = i64_col(rv) {
+        if let Vector::Const(cv) = lv {
+            if let Some(c) = const_i64_of(cv) {
+                return Ok(Some(cmp_i64_tri(op, &I64Col::Const(c), &b, len)));
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (bool_col(lv), bool_col(rv)) {
+        return Ok(Some(cmp_bool_tri(op, &a, &b, len)));
+    }
+    Ok(None)
+}
+
+/// Convert a tri-state mask to a boolean vector.
+fn tri_to_boolvec(tri: Vec<i8>) -> Vector<'static> {
+    Vector::BoolVec(
+        tri.into_iter()
+            .map(|t| match t {
+                1 => Some(true),
+                0 => Some(false),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// Typed arithmetic over numeric columns. Mirrors `apply_binary_scalar`
+/// exactly (NULL propagation first, then checked integer ops with
+/// division-by-zero errors; IEEE float ops with NaN→NULL via `None`).
+/// Returns `Ok(None)` when no typed kernel applies.
+fn typed_arith(
+    op: BinaryOp,
+    lv: &Vector<'_>,
+    rv: &Vector<'_>,
+    left_ty: SqlType,
+    right_ty: SqlType,
+    result_ty: SqlType,
+    len: usize,
+) -> Option<Result<Vector<'static>>> {
+    match result_ty {
+        SqlType::Float => {
+            let a = num_col(lv)?;
+            let b = num_col(rv)?;
+            // Slice×slice fast path (the common gathered/storage
+            // shape): zip directly instead of per-row enum dispatch,
+            // with the operator selected once outside the loop.
+            fn zip_arith<F: Fn(f64, f64) -> f64>(
+                x: &[f64],
+                y: &[f64],
+                len: usize,
+                f: F,
+            ) -> Vec<Option<f64>> {
+                let n = x.len().min(y.len()).min(len);
+                let mut out: Vec<Option<f64>> = x[..n]
+                    .iter()
+                    .zip(y[..n].iter())
+                    .map(|(&p, &q)| {
+                        if p.is_nan() || q.is_nan() {
+                            None
+                        } else {
+                            let v = f(p, q);
+                            (!v.is_nan()).then_some(v)
+                        }
+                    })
+                    .collect();
+                out.resize(len, None);
+                out
+            }
+            if let (NumCol::F(F64Col::Slice(x)), NumCol::F(F64Col::Slice(y))) = (&a, &b) {
+                let out = match op {
+                    BinaryOp::Plus => zip_arith(x, y, len, |p, q| p + q),
+                    BinaryOp::Minus => zip_arith(x, y, len, |p, q| p - q),
+                    BinaryOp::Multiply => zip_arith(x, y, len, |p, q| p * q),
+                    BinaryOp::Divide => zip_arith(x, y, len, |p, q| p / q),
+                    BinaryOp::Modulo => zip_arith(x, y, len, |p, q| p % q),
+                    _ => Vec::new(),
+                };
+                if !out.is_empty() || len == 0 {
+                    return Some(Ok(Vector::FloatVec(out)));
+                }
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(match (a.get_f64(i), b.get_f64(i)) {
+                    (Some(x), Some(y)) => {
+                        let v = match op {
+                            BinaryOp::Plus => x + y,
+                            BinaryOp::Minus => x - y,
+                            BinaryOp::Multiply => x * y,
+                            BinaryOp::Divide => x / y,
+                            BinaryOp::Modulo => x % y,
+                            _ => return None,
+                        };
+                        (!v.is_nan()).then_some(v)
+                    }
+                    _ => None,
+                });
+            }
+            Some(Ok(Vector::FloatVec(out)))
+        }
+        SqlType::Long => {
+            // Timestamp difference: ts - ts -> long nanoseconds.
+            if left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp {
+                if op != BinaryOp::Minus {
+                    return None;
+                }
+                let a = i64_col(lv)?;
+                let b = i64_col(rv)?;
+                return Some((|| {
+                    let mut out = Vec::with_capacity(len);
+                    for i in 0..len {
+                        out.push(match (a.get(i), b.get(i)) {
+                            (Some(x), Some(y)) => {
+                                Some(x.checked_sub(y).ok_or_else(|| {
+                                    overflow_err("timestamp difference overflowed")
+                                })?)
+                            }
+                            _ => None,
+                        });
+                    }
+                    Ok(Vector::LongVec(out))
+                })());
+            }
+            let a = i64_col(lv)?;
+            let b = i64_col(rv)?;
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match (a.get(i), b.get(i)) {
+                        (Some(x), Some(y)) => {
+                            let v = match op {
+                                BinaryOp::Plus => x.checked_add(y),
+                                BinaryOp::Minus => x.checked_sub(y),
+                                BinaryOp::Multiply => x.checked_mul(y),
+                                BinaryOp::Divide => {
+                                    if y == 0 {
+                                        return Err(Error::DivisionByZero);
+                                    }
+                                    x.checked_div(y)
+                                }
+                                BinaryOp::Modulo => {
+                                    if y == 0 {
+                                        return Err(Error::DivisionByZero);
+                                    }
+                                    x.checked_rem(y)
+                                }
+                                _ => {
+                                    return Err(Error::TypeError(
+                                        "internal: non-arithmetic operator in arithmetic".into(),
+                                    ))
+                                }
+                            };
+                            Some(v.ok_or_else(|| overflow_err("integer arithmetic overflowed"))?)
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(Vector::LongVec(out))
+            })())
+        }
+        SqlType::Timestamp => {
+            let a = i64_col(lv)?;
+            let b = i64_col(rv)?;
+            let valid = (left_ty == SqlType::Timestamp
+                && right_ty == SqlType::Long
+                && matches!(op, BinaryOp::Plus | BinaryOp::Minus))
+                || (left_ty == SqlType::Long
+                    && right_ty == SqlType::Timestamp
+                    && op == BinaryOp::Plus);
+            if !valid {
+                return None;
+            }
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match (a.get(i), b.get(i)) {
+                        (Some(x), Some(y)) => {
+                            let v = if op == BinaryOp::Plus {
+                                x.checked_add(y)
+                            } else {
+                                x.checked_sub(y)
+                            };
+                            Some(v.ok_or_else(|| overflow_err("timestamp arithmetic overflowed"))?)
+                        }
+                        _ => None,
+                    });
+                }
+                // Timestamp arithmetic yields a TimestampVec whose NULL
+                // sentinel semantics match storage (i64::MIN = NULL);
+                // values equal to the sentinel are only reachable via
+                // Const(LongVec MIN) inputs, mirroring the scalar path.
+                Ok(Vector::TimestampVec(out))
+            })())
+        }
+        _ => None,
+    }
+}
+
+/// Typed unary minus/plus/not over typed columns (see `typed_arith` for
+/// the semantic contract). Returns `Ok(None)` to fall back.
+fn typed_unary(
+    op: UnaryOp,
+    arg: &Vector<'_>,
+    ty: SqlType,
+    len: usize,
+) -> Option<Result<Vector<'static>>> {
+    match op {
+        UnaryOp::Minus if ty == SqlType::Long => {
+            let c = i64_col(arg)?;
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match c.get(i) {
+                        Some(v) => Some(v.checked_neg().ok_or_else(|| {
+                            overflow_err("negation of the minimum long overflowed")
+                        })?),
+                        None => None,
+                    });
+                }
+                Ok(Vector::LongVec(out))
+            })())
+        }
+        UnaryOp::Minus if ty == SqlType::Float => {
+            let c = f64_col(arg)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(c.get(i).map(|v| -v));
+            }
+            Some(Ok(Vector::FloatVec(out)))
+        }
+        UnaryOp::Plus if ty == SqlType::Long => {
+            let c = i64_col(arg)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(c.get(i));
+            }
+            Some(Ok(Vector::LongVec(out)))
+        }
+        UnaryOp::Plus if ty == SqlType::Float => {
+            let c = f64_col(arg)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(c.get(i));
+            }
+            Some(Ok(Vector::FloatVec(out)))
+        }
+        UnaryOp::Not => {
+            let c = bool_col(arg)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(c.get(i).map(|b| !b));
+            }
+            Some(Ok(Vector::BoolVec(out)))
+        }
+        _ => None,
+    }
+}
+
+/// Materialize a boolean vector as a tri-state mask (fallback path).
+fn vector_to_tri(v: &Vector<'_>, chunk: &ChunkView<'_>) -> Vec<i8> {
+    match v {
+        Vector::BoolSlice(s) => s.iter().map(|&b| tri_hit(b != 0)).collect(),
+        Vector::BoolVec(s) => s
+            .iter()
+            .map(|o| match o {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            })
+            .collect(),
+        Vector::BoolOptSlice(s) => s
+            .iter()
+            .map(|o| match o {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            })
+            .collect(),
+        Vector::Const(cv) => match cv {
+            Value::Bool(true) => vec![1; chunk.len],
+            Value::Bool(false) => vec![0; chunk.len],
+            _ => vec![-1; chunk.len],
+        },
+        _ => (0..chunk.len)
+            .map(|i| match v.get_scalar(i, chunk.dict) {
+                ScalarRef::Bool(true) => 1,
+                ScalarRef::Bool(false) => 0,
+                _ => -1,
+            })
+            .collect(),
+    }
+}
+
+/// `IS [NOT] NULL` over any vector, as a tri-state mask (never NULL).
+fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
+    let hit = |is_null: bool| tri_hit(is_null != negated);
+    match v {
+        Vector::Const(cv) => vec![hit(cv.is_null()); len],
+        Vector::BoolSlice(s) => s.iter().map(|_| hit(false)).collect(),
+        Vector::BoolVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::LongSlice(s) | Vector::TimestampSlice(s) => {
+            s.iter().map(|&x| hit(x == LONG_NULL)).collect()
+        }
+        Vector::LongVec(s) | Vector::TimestampVec(s) => {
+            s.iter().map(|o| hit(o.is_none())).collect()
+        }
+        Vector::FloatSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
+        Vector::FloatVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::SymbolSlice(s) => s.iter().map(|&x| hit(x == SYMBOL_NULL)).collect(),
+        Vector::TextVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::BoolOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::TextSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+    }
+}
+
+/// Three-valued negation (NULL stays NULL).
+fn tri_not(t: Vec<i8>) -> Vec<i8> {
+    t.into_iter()
+        .map(|x| match x {
+            1 => 0,
+            0 => 1,
+            _ => -1,
+        })
+        .collect()
+}
+
+fn tri_and(a: Vec<i8>, b: Vec<i8>) -> Vec<i8> {
+    a.into_iter()
+        .zip(b)
+        .map(|(x, y)| {
+            if x == 0 || y == 0 {
+                0
+            } else if x == 1 && y == 1 {
+                1
+            } else {
+                -1
+            }
+        })
+        .collect()
+}
+
+fn tri_or(a: Vec<i8>, b: Vec<i8>) -> Vec<i8> {
+    a.into_iter()
+        .zip(b)
+        .map(|(x, y)| {
+            if x == 1 || y == 1 {
+                1
+            } else if x == 0 && y == 0 {
+                0
+            } else {
+                -1
+            }
+        })
+        .collect()
+}
+
+/// Generic per-scalar comparison fallback (used when no typed kernel
+/// applies), producing a tri-state mask.
+fn generic_cmp_tri(
+    op: BinaryOp,
+    lv: &Vector<'_>,
+    rv: &Vector<'_>,
+    left_ty: SqlType,
+    right_ty: SqlType,
+    chunk: &ChunkView<'_>,
+) -> Result<Vec<i8>> {
+    let mut out = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        let v = apply_binary_scalar(
+            op,
+            lv.get_scalar(i, chunk.dict),
+            rv.get_scalar(i, chunk.dict),
+            left_ty,
+            right_ty,
+            SqlType::Bool,
+            chunk.dict,
+        )?;
+        out.push(match v {
+            Value::Bool(true) => 1,
+            Value::Bool(false) => 0,
+            _ => -1,
+        });
+    }
+    Ok(out)
+}
+
+/// Typed `IN` list evaluation (constant elements only), mirroring
+/// `eval_in_list` semantics: a match wins over NULL elements, otherwise
+/// a NULL element (or NULL left operand) yields NULL. Returns `None`
+/// to fall back to the generic path.
+fn typed_in_tri(
+    lv: &Vector<'_>,
+    elems: &[Vector<'_>],
+    negated: bool,
+    chunk: &ChunkView<'_>,
+) -> Option<Vec<i8>> {
+    let len = chunk.len;
+    let finish = |found: bool, saw_null_elem: bool, is_null_left: bool| -> i8 {
+        if is_null_left {
+            -1
+        } else if found {
+            tri_hit(!negated)
+        } else if saw_null_elem {
+            -1
+        } else {
+            tri_hit(negated)
+        }
+    };
+    // Symbol left operand with constant text/symbol/NULL elements.
+    if let Vector::SymbolSlice(s) = lv {
+        let mut set: Vec<u32> = Vec::with_capacity(elems.len());
+        let mut saw_null_elem = false;
+        for e in elems {
+            match e {
+                Vector::Const(Value::Null) => saw_null_elem = true,
+                Vector::Const(Value::Text(t)) => {
+                    if let Some(idx) = chunk.dict.resolve(t) {
+                        set.push(idx);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        return Some(
+            s.iter()
+                .map(|&idx| {
+                    if idx == SYMBOL_NULL {
+                        -1
+                    } else {
+                        finish(set.contains(&idx), saw_null_elem, false)
+                    }
+                })
+                .collect(),
+        );
+    }
+    // Integer left operand with constant integer/NULL elements.
+    if let Some(col) = i64_col(lv) {
+        let mut set: Vec<i64> = Vec::with_capacity(elems.len());
+        let mut saw_null_elem = false;
+        for e in elems {
+            match e {
+                Vector::Const(Value::Null) => saw_null_elem = true,
+                Vector::Const(Value::Long(x)) | Vector::Const(Value::Timestamp(x)) => set.push(*x),
+                _ => return None,
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(match col.get(i) {
+                None => -1,
+                Some(x) => finish(set.contains(&x), saw_null_elem, false),
+            });
+        }
+        return Some(out);
+    }
+    // Float left operand with constant float/NULL elements (integer
+    // constants only when exactly representable, matching comparison
+    // semantics).
+    if let Some(col) = f64_col(lv) {
+        let mut set: Vec<f64> = Vec::with_capacity(elems.len());
+        let mut saw_null_elem = false;
+        for e in elems {
+            match e {
+                Vector::Const(Value::Null) => saw_null_elem = true,
+                Vector::Const(Value::Float(f)) => {
+                    if f.is_nan() {
+                        saw_null_elem = true;
+                    } else {
+                        set.push(*f);
+                    }
+                }
+                Vector::Const(Value::Long(x)) if i64_exact_as_f64(*x) => set.push(*x as f64),
+                _ => return None,
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(match col.get(i) {
+                None => -1,
+                Some(x) => finish(set.contains(&x), saw_null_elem, false),
+            });
+        }
+        return Some(out);
+    }
+    // Boolean left operand with constant boolean/NULL elements.
+    if let Some(col) = bool_col(lv) {
+        let mut set: Vec<bool> = Vec::with_capacity(elems.len());
+        let mut saw_null_elem = false;
+        for e in elems {
+            match e {
+                Vector::Const(Value::Null) => saw_null_elem = true,
+                Vector::Const(Value::Bool(b)) => set.push(*b),
+                _ => return None,
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(match col.get(i) {
+                None => -1,
+                Some(x) => finish(set.contains(&x), saw_null_elem, false),
+            });
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// Evaluate a boolean-typed expression to a tri-state mask
+/// (1 = true, 0 = false, -1 = NULL) over `chunk`, using typed kernels
+/// wherever possible. This is the `WHERE`-clause fast path; the
+/// executor keeps only the `true` rows.
+pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
+    match expr {
+        Expr::Literal(v) => Ok(match v {
+            Value::Bool(true) => vec![1; chunk.len],
+            Value::Bool(false) => vec![0; chunk.len],
+            _ => vec![-1; chunk.len],
+        }),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => {
+            let t = eval_tri(expr, chunk)?;
+            Ok(tri_not(t))
+        }
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+            ..
+        } => {
+            let a = eval_tri(left, chunk)?;
+            let b = eval_tri(right, chunk)?;
+            Ok(tri_and(a, b))
+        }
+        Expr::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            let a = eval_tri(left, chunk)?;
+            let b = eval_tri(right, chunk)?;
+            Ok(tri_or(a, b))
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } if matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+        ) =>
+        {
+            let lv = eval_expr(left, chunk)?;
+            let rv = eval_expr(right, chunk)?;
+            match cmp_tri(*op, &lv, &rv, chunk)? {
+                Some(t) => Ok(t),
+                None => generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), chunk),
+            }
+        }
+        Expr::IsNull { expr, negated } => {
+            let v = eval_expr(expr, chunk)?;
+            Ok(is_null_tri(&v, *negated, chunk.len))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let lv = eval_expr(expr, chunk)?;
+            let mut elems = Vec::with_capacity(list.len());
+            for e in list {
+                elems.push(eval_expr(e, chunk)?);
+            }
+            match typed_in_tri(&lv, &elems, *negated, chunk) {
+                Some(t) => Ok(t),
+                None => Ok(vector_to_tri(
+                    &eval_in_list(&lv, &elems, *negated, chunk)?,
+                    chunk,
+                )),
+            }
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let xv = eval_expr(expr, chunk)?;
+            let lov = eval_expr(low, chunk)?;
+            let hiv = eval_expr(high, chunk)?;
+            let ge = cmp_tri(BinaryOp::GtEq, &xv, &lov, chunk)?;
+            let le = cmp_tri(BinaryOp::LtEq, &xv, &hiv, chunk)?;
+            match (ge, le) {
+                (Some(ge), Some(le)) => {
+                    let combined = tri_and(ge, le);
+                    Ok(if *negated {
+                        tri_not(combined)
+                    } else {
+                        combined
+                    })
+                }
+                _ => {
+                    // Scalar fallback over the three operand vectors
+                    // (mirrors the `eval_expr` BETWEEN arm).
+                    let mut out = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let x = xv.get_scalar(i, chunk.dict);
+                        let lo = lov.get_scalar(i, chunk.dict);
+                        let hi = hiv.get_scalar(i, chunk.dict);
+                        let ge = if x.is_null() || lo.is_null() {
+                            None
+                        } else {
+                            compare_scalars(x, lo, chunk.dict)?.map(|o| o != Ordering::Less)
+                        };
+                        let le = if x.is_null() || hi.is_null() {
+                            None
+                        } else {
+                            compare_scalars(x, hi, chunk.dict)?.map(|o| o != Ordering::Greater)
+                        };
+                        out.push(match and3(ge, le) {
+                            Some(b) => tri_hit(b != *negated),
+                            None => -1,
+                        });
+                    }
+                    Ok(out)
+                }
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let xv = eval_expr(expr, chunk)?;
+            let pv = eval_expr(pattern, chunk)?;
+            // Fast path: symbol/text column against a constant pattern
+            // (dictionary strings are looked up in place, no copies).
+            let fast = match (&xv, &pv) {
+                (Vector::SymbolSlice(s), Vector::Const(Value::Text(pat))) => Some(
+                    s.iter()
+                        .map(|&idx| {
+                            if idx == SYMBOL_NULL {
+                                -1
+                            } else {
+                                match chunk.dict.get_str(idx) {
+                                    Some(t) => {
+                                        tri_hit(like_match(t, pat, *case_insensitive) != *negated)
+                                    }
+                                    None => -1,
+                                }
+                            }
+                        })
+                        .collect::<Vec<i8>>(),
+                ),
+                (Vector::TextVec(s), Vector::Const(Value::Text(pat))) => Some(
+                    s.iter()
+                        .map(|o| match o {
+                            Some(t) => tri_hit(like_match(t, pat, *case_insensitive) != *negated),
+                            None => -1,
+                        })
+                        .collect::<Vec<i8>>(),
+                ),
+                (Vector::TextSlice(s), Vector::Const(Value::Text(pat))) => Some(
+                    s.iter()
+                        .map(|o| match o {
+                            Some(t) => tri_hit(like_match(t, pat, *case_insensitive) != *negated),
+                            None => -1,
+                        })
+                        .collect::<Vec<i8>>(),
+                ),
+                _ => None,
+            };
+            match fast {
+                Some(t) => Ok(t),
+                None => {
+                    // Scalar fallback over the operand vectors
+                    // (mirrors the `eval_expr` LIKE arm).
+                    let mut out = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let x = xv.get_scalar(i, chunk.dict);
+                        let p = pv.get_scalar(i, chunk.dict);
+                        if x.is_null() || p.is_null() {
+                            out.push(-1);
+                            continue;
+                        }
+                        let xs = text_of(x, chunk.dict)?;
+                        let ps = text_of(p, chunk.dict)?;
+                        out.push(match (xs, ps) {
+                            (Some(xs), Some(ps)) => {
+                                tri_hit(like_match(&xs, &ps, *case_insensitive) != *negated)
+                            }
+                            _ => -1,
+                        });
+                    }
+                    Ok(out)
+                }
+            }
+        }
+        _ => {
+            let v = eval_expr(expr, chunk)?;
+            Ok(vector_to_tri(&v, chunk))
+        }
+    }
+}
+
+/// Evaluate `expr` over `chunk`, producing a typed vector. Hot paths stay
+/// on borrowed slices (comparisons, arithmetic over a column, grouping
+/// keys); general expressions materialize one vector per node.
+pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
+    match expr {
+        Expr::Literal(v) => Ok(Vector::Const(v.clone())),
+        Expr::Column { idx, .. } => chunk.column_vector(*idx),
+        Expr::Aggregate { .. } => Err(Error::Unsupported(
+            "aggregate evaluated in a row context".into(),
+        )),
+        Expr::Window { .. } => Err(Error::Unsupported(
+            "window function evaluated before window computation".into(),
+        )),
+        Expr::Unary { op, expr, ty } => {
+            let arg = eval_expr(expr, chunk)?;
+            if let Some(r) = typed_unary(*op, &arg, *ty, chunk.len) {
+                return r;
+            }
+            let mut values = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                values.push(apply_unary_scalar(*op, arg.get_scalar(i, chunk.dict))?);
+            }
+            build_typed_vector(values, *ty)
+        }
+        Expr::Binary {
+            op,
+            left,
+            right,
+            ty,
+        } => {
+            let lv = eval_expr(left, chunk)?;
+            let rv = eval_expr(right, chunk)?;
+            eval_binary(*op, &lv, &rv, left.ty(), right.ty(), *ty, chunk)
+        }
+        Expr::IsNull { expr, negated } => {
+            let arg = eval_expr(expr, chunk)?;
+            let mut out = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let is_null = arg.get_scalar(i, chunk.dict).is_null();
+                out.push(Some(is_null != *negated));
+            }
+            Ok(Vector::BoolVec(out))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let lv = eval_expr(expr, chunk)?;
+            let mut elems = Vec::with_capacity(list.len());
+            for e in list {
+                elems.push(eval_expr(e, chunk)?);
+            }
+            eval_in_list(&lv, &elems, *negated, chunk)
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let xv = eval_expr(expr, chunk)?;
+            let lov = eval_expr(low, chunk)?;
+            let hiv = eval_expr(high, chunk)?;
+            let mut out = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let x = xv.get_scalar(i, chunk.dict);
+                let lo = lov.get_scalar(i, chunk.dict);
+                let hi = hiv.get_scalar(i, chunk.dict);
+                let ge = if x.is_null() || lo.is_null() {
+                    None
+                } else {
+                    compare_scalars(x, lo, chunk.dict)?.map(|o| o != Ordering::Less)
+                };
+                let le = if x.is_null() || hi.is_null() {
+                    None
+                } else {
+                    compare_scalars(x, hi, chunk.dict)?.map(|o| o != Ordering::Greater)
+                };
+                let combined = and3(ge, le);
+                out.push(combined.map(|b| b != *negated));
+            }
+            Ok(Vector::BoolVec(out))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let xv = eval_expr(expr, chunk)?;
+            let pv = eval_expr(pattern, chunk)?;
+            let mut out = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let x = xv.get_scalar(i, chunk.dict);
+                let p = pv.get_scalar(i, chunk.dict);
+                if x.is_null() || p.is_null() {
+                    out.push(None);
+                    continue;
+                }
+                let xs = text_of(x, chunk.dict)?;
+                let ps = text_of(p, chunk.dict)?;
+                match (xs, ps) {
+                    (Some(xs), Some(ps)) => {
+                        out.push(Some(like_match(&xs, &ps, *case_insensitive) != *negated))
+                    }
+                    _ => out.push(None),
+                }
+            }
+            Ok(Vector::BoolVec(out))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ty,
+        } => {
+            let operand_vec = match operand {
+                Some(o) => Some(eval_expr(o, chunk)?),
+                None => None,
+            };
+            let mut cond_vecs = Vec::with_capacity(whens.len());
+            let mut result_vecs = Vec::with_capacity(whens.len());
+            for (cond, res) in whens {
+                cond_vecs.push(eval_expr(cond, chunk)?);
+                result_vecs.push(eval_expr(res, chunk)?);
+            }
+            let else_vec = match else_result {
+                Some(e) => Some(eval_expr(e, chunk)?),
+                None => None,
+            };
+            let mut values = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let mut chosen: Option<ScalarRef<'_>> = None;
+                match &operand_vec {
+                    Some(ov) => {
+                        let op_scalar = ov.get_scalar(i, chunk.dict);
+                        if !op_scalar.is_null() {
+                            for (idx, cv) in cond_vecs.iter().enumerate() {
+                                let cs = cv.get_scalar(i, chunk.dict);
+                                if cs.is_null() {
+                                    continue;
+                                }
+                                if let Ok(Some(Ordering::Equal)) =
+                                    compare_scalars(op_scalar, cs, chunk.dict)
+                                {
+                                    chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        for (idx, cv) in cond_vecs.iter().enumerate() {
+                            if matches!(cv.get_scalar(i, chunk.dict), ScalarRef::Bool(true)) {
+                                chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
+                                break;
+                            }
+                        }
+                    }
+                }
+                let scalar = match chosen {
+                    Some(s) => s,
+                    None => match &else_vec {
+                        Some(ev) => ev.get_scalar(i, chunk.dict),
+                        None => ScalarRef::Null,
+                    },
+                };
+                values.push(cast_scalar(scalar, *ty, chunk.dict)?);
+            }
+            build_typed_vector(values, *ty)
+        }
+        Expr::Cast { expr, target } => {
+            let arg = eval_expr(expr, chunk)?;
+            let mut values = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                values.push(cast_scalar(
+                    arg.get_scalar(i, chunk.dict),
+                    *target,
+                    chunk.dict,
+                )?);
+            }
+            build_typed_vector(values, *target)
+        }
+        Expr::Function { name, args, ty } => {
+            if name == "now" {
+                return Ok(Vector::Const(Value::Timestamp(chunk.now_ns)));
+            }
+            let mut arg_vecs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vecs.push(eval_expr(a, chunk)?);
+            }
+            let mut values = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let mut scalars: Vec<ScalarRef<'_>> = Vec::with_capacity(arg_vecs.len());
+                for v in &arg_vecs {
+                    scalars.push(v.get_scalar(i, chunk.dict));
+                }
+                values.push(apply_function_scalar(
+                    name,
+                    &scalars,
+                    *ty,
+                    chunk.dict,
+                    chunk.now_ns,
+                )?);
+            }
+            build_typed_vector(values, *ty)
+        }
+        Expr::Extract { field, expr } => {
+            let arg = eval_expr(expr, chunk)?;
+            if field.eq_ignore_ascii_case("epoch") {
+                let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    let s = arg.get_scalar(i, chunk.dict);
+                    if s.is_null() {
+                        out.push(None);
+                    } else {
+                        let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                        out.push(Some(ns as f64 / 1_000_000_000.0));
+                    }
+                }
+                return Ok(Vector::FloatVec(out));
+            }
+            let mut out = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let s = arg.get_scalar(i, chunk.dict);
+                if s.is_null() {
+                    out.push(None);
+                } else {
+                    let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                    out.push(Some(extract_part_ns(field, ns)?));
+                }
+            }
+            Ok(Vector::LongVec(out))
+        }
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => {
+            let lv = eval_expr(left, chunk)?;
+            let rv = eval_expr(right, chunk)?;
+            let mut out = Vec::with_capacity(chunk.len);
+            for i in 0..chunk.len {
+                let l = lv.get_scalar(i, chunk.dict);
+                let r = rv.get_scalar(i, chunk.dict);
+                let distinct = is_distinct_scalars(l, r, chunk.dict)?;
+                out.push(Some(distinct != *negated));
+            }
+            Ok(Vector::BoolVec(out))
+        }
+        // Uncorrelated subqueries are rewritten to literals / IN lists by
+        // the executor (`execute_query`) before any chunk evaluation;
+        // reaching here means an internal call site skipped rewriting.
+        Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(
+            Error::Unsupported("subquery was not rewritten before evaluation (internal)".into()),
+        ),
+    }
+}
+
+/// Null-safe distinctness: both NULL => not distinct; exactly one NULL
+/// => distinct; otherwise compare for equality.
+pub(crate) fn is_distinct_scalars(
+    l: ScalarRef<'_>,
+    r: ScalarRef<'_>,
+    dict: &SymSnapshot,
+) -> Result<bool> {
+    match (l.is_null(), r.is_null()) {
+        (true, true) => Ok(false),
+        (true, false) | (false, true) => Ok(true),
+        (false, false) => Ok(match compare_scalars(l, r, dict)? {
+            Some(Ordering::Equal) => false,
+            Some(_) => true,
+            None => true,
+        }),
+    }
+}
+
+fn text_of(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<Option<String>> {
+    match s {
+        ScalarRef::Text(_) | ScalarRef::Symbol(_) => Ok(scalar_to_text_string(s, dict)),
+        ScalarRef::Null => Ok(None),
+        other => Err(Error::TypeError(format!(
+            "LIKE requires text operands, got {}",
+            scalar_kind(other)
+        ))),
+    }
+}
+
+pub(crate) fn and3(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn eval_binary(
+    op: BinaryOp,
+    lv: &Vector<'_>,
+    rv: &Vector<'_>,
+    left_ty: SqlType,
+    right_ty: SqlType,
+    result_ty: SqlType,
+    chunk: &ChunkView<'_>,
+) -> Result<Vector<'static>> {
+    // Typed kernels first: comparisons and arithmetic over typed
+    // columns never build per-row `Value`s.
+    if matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    ) {
+        if let Some(tri) = cmp_tri(op, lv, rv, chunk)? {
+            return Ok(tri_to_boolvec(tri));
+        }
+    } else if matches!(
+        op,
+        BinaryOp::Plus | BinaryOp::Minus | BinaryOp::Multiply | BinaryOp::Divide | BinaryOp::Modulo
+    ) {
+        if let Some(r) = typed_arith(op, lv, rv, left_ty, right_ty, result_ty, chunk.len) {
+            return r;
+        }
+    }
+    let mut values = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        values.push(apply_binary_scalar(
+            op,
+            lv.get_scalar(i, chunk.dict),
+            rv.get_scalar(i, chunk.dict),
+            left_ty,
+            right_ty,
+            result_ty,
+            chunk.dict,
+        )?);
+    }
+    build_typed_vector(values, result_ty)
+}
+
+fn eval_in_list(
+    lv: &Vector<'_>,
+    elems: &[Vector<'_>],
+    negated: bool,
+    chunk: &ChunkView<'_>,
+) -> Result<Vector<'static>> {
+    // Symbol IN-list fast path with constant text elements.
+    if let Some(sym_slice) = lv.as_symbol_slice() {
+        enum Resolved {
+            Null,
+            Unknown,
+            Idx(u32),
+        }
+        let mut resolved: Vec<Resolved> = Vec::with_capacity(elems.len());
+        let mut all_const = true;
+        for e in elems {
+            match e.const_scalar() {
+                Some(ScalarRef::Null) => resolved.push(Resolved::Null),
+                Some(ScalarRef::Text(t)) => match chunk.dict.resolve(t) {
+                    Some(idx) => resolved.push(Resolved::Idx(idx)),
+                    None => resolved.push(Resolved::Unknown),
+                },
+                Some(ScalarRef::Symbol(idx)) => resolved.push(Resolved::Idx(idx)),
+                _ => {
+                    all_const = false;
+                    break;
+                }
+            }
+        }
+        if all_const {
+            let saw_null_elem = resolved.iter().any(|r| matches!(r, Resolved::Null));
+            let mut out = Vec::with_capacity(sym_slice.len());
+            for &idx in sym_slice {
+                if idx == SYMBOL_NULL {
+                    out.push(None);
+                    continue;
+                }
+                let found = resolved
+                    .iter()
+                    .any(|r| matches!(r, Resolved::Idx(x) if *x == idx));
+                // SQL: no match + a NULL element in the list => NULL
+                // (for both IN and NOT IN).
+                out.push(if found {
+                    Some(!negated)
+                } else if saw_null_elem {
+                    None
+                } else {
+                    Some(negated)
+                });
+            }
+            return Ok(Vector::BoolVec(out));
+        }
+    }
+    let mut out = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        let left = lv.get_scalar(i, chunk.dict);
+        if left.is_null() {
+            out.push(None);
+            continue;
+        }
+        let mut found = false;
+        let mut saw_null = false;
+        for e in elems {
+            let cand = e.get_scalar(i, chunk.dict);
+            if cand.is_null() {
+                saw_null = true;
+                continue;
+            }
+            if let Ok(Some(Ordering::Equal)) = compare_scalars(left, cand, chunk.dict) {
+                found = true;
+                break;
+            }
+        }
+        out.push(if found {
+            Some(!negated)
+        } else if saw_null {
+            None
+        } else {
+            Some(negated)
+        });
+    }
+    Ok(Vector::BoolVec(out))
+}
+
+/// Evaluate `expr` over a group (one row): group-key subexpressions come
+/// from `key_values`, aggregates from `agg_values` (indexed by id).
+/// Used for HAVING / projection / ORDER BY in aggregate queries.
+pub fn eval_group_expr(
+    expr: &Expr,
+    group_exprs: &[Expr],
+    key_values: &[Value],
+    agg_values: &[Value],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Value> {
+    if let Some(pos) = group_exprs.iter().position(|g| g == expr) {
+        return Ok(key_values.get(pos).cloned().unwrap_or(Value::Null));
+    }
+    match expr {
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Aggregate { id, .. } => Ok(agg_values.get(*id).cloned().unwrap_or(Value::Null)),
+        Expr::Window { .. } => Err(Error::Unsupported(
+            "window functions are not allowed in an aggregate context".into(),
+        )),
+        Expr::Column { name, .. } => Err(Error::TypeError(format!(
+            "column {name:?} must appear in the GROUP BY clause or be used in an aggregate"
+        ))),
+        Expr::Unary { op, expr, ty } => {
+            let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let out = apply_unary_scalar(*op, value_scalar(&v))?;
+            cast_scalar(value_scalar(&out), *ty, dict)
+        }
+        Expr::Binary {
+            op,
+            left,
+            right,
+            ty,
+        } => {
+            let lv = eval_group_expr(left, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let rv = eval_group_expr(right, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let out = apply_binary_scalar(
+                *op,
+                value_scalar(&lv),
+                value_scalar(&rv),
+                left.ty(),
+                right.ty(),
+                *ty,
+                dict,
+            )?;
+            cast_scalar(value_scalar(&out), *ty, dict)
+        }
+        Expr::IsNull { expr, negated } => {
+            let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            Ok(Value::Bool(v.is_null() != *negated))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let lv = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let left = value_scalar(&lv);
+            if left.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut found = false;
+            let mut saw_null = false;
+            for e in list {
+                let v = eval_group_expr(e, group_exprs, key_values, agg_values, dict, now_ns)?;
+                let cand = value_scalar(&v);
+                if cand.is_null() {
+                    saw_null = true;
+                    continue;
+                }
+                if let Ok(Some(Ordering::Equal)) = compare_scalars(left, cand, dict) {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(if found {
+                Value::Bool(!*negated)
+            } else if saw_null {
+                Value::Null
+            } else {
+                Value::Bool(*negated)
+            })
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let xv = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let lov = eval_group_expr(low, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let hiv = eval_group_expr(high, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let (x, lo, hi) = (value_scalar(&xv), value_scalar(&lov), value_scalar(&hiv));
+            let ge = if x.is_null() || lo.is_null() {
+                None
+            } else {
+                compare_scalars(x, lo, dict)?.map(|o| o != Ordering::Less)
+            };
+            let le = if x.is_null() || hi.is_null() {
+                None
+            } else {
+                compare_scalars(x, hi, dict)?.map(|o| o != Ordering::Greater)
+            };
+            Ok(match and3(ge, le) {
+                Some(b) => Value::Bool(b != *negated),
+                None => Value::Null,
+            })
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let xv = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let pv = eval_group_expr(pattern, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let x = value_scalar(&xv);
+            let p = value_scalar(&pv);
+            if x.is_null() || p.is_null() {
+                return Ok(Value::Null);
+            }
+            let xs = text_of(x, dict)?;
+            let ps = text_of(p, dict)?;
+            Ok(match (xs, ps) {
+                (Some(xs), Some(ps)) => {
+                    Value::Bool(like_match(&xs, &ps, *case_insensitive) != *negated)
+                }
+                _ => Value::Null,
+            })
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ty,
+        } => {
+            let operand_value = match operand {
+                Some(o) => Some(eval_group_expr(
+                    o,
+                    group_exprs,
+                    key_values,
+                    agg_values,
+                    dict,
+                    now_ns,
+                )?),
+                None => None,
+            };
+            let mut chosen: Option<Value> = None;
+            for (cond, res) in whens {
+                let cv = eval_group_expr(cond, group_exprs, key_values, agg_values, dict, now_ns)?;
+                let hit = match &operand_value {
+                    Some(ov) => {
+                        let (os, cs) = (value_scalar(ov), value_scalar(&cv));
+                        !os.is_null()
+                            && !cs.is_null()
+                            && matches!(compare_scalars(os, cs, dict), Ok(Some(Ordering::Equal)))
+                    }
+                    None => matches!(cv, Value::Bool(true)),
+                };
+                if hit {
+                    chosen = Some(eval_group_expr(
+                        res,
+                        group_exprs,
+                        key_values,
+                        agg_values,
+                        dict,
+                        now_ns,
+                    )?);
+                    break;
+                }
+            }
+            let value = match chosen {
+                Some(v) => v,
+                None => match else_result {
+                    Some(e) => {
+                        eval_group_expr(e, group_exprs, key_values, agg_values, dict, now_ns)?
+                    }
+                    None => Value::Null,
+                },
+            };
+            cast_scalar(value_scalar(&value), *ty, dict)
+        }
+        Expr::Cast { expr, target } => {
+            let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            cast_scalar(value_scalar(&v), *target, dict)
+        }
+        Expr::Function { name, args, ty } => {
+            let mut values = Vec::with_capacity(args.len());
+            for a in args {
+                values.push(eval_group_expr(
+                    a,
+                    group_exprs,
+                    key_values,
+                    agg_values,
+                    dict,
+                    now_ns,
+                )?);
+            }
+            let scalars: Vec<ScalarRef<'_>> = values.iter().map(value_scalar).collect();
+            apply_function_scalar(name, &scalars, *ty, dict, now_ns)
+        }
+        Expr::Extract { field, expr } => {
+            let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let scalars = [ScalarRef::Text(field), value_scalar(&v)];
+            apply_function_scalar(
+                "extract",
+                &scalars,
+                if field.eq_ignore_ascii_case("epoch") {
+                    SqlType::Float
+                } else {
+                    SqlType::Long
+                },
+                dict,
+                now_ns,
+            )
+        }
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => {
+            let lv = eval_group_expr(left, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let rv = eval_group_expr(right, group_exprs, key_values, agg_values, dict, now_ns)?;
+            let distinct = is_distinct_scalars(value_scalar(&lv), value_scalar(&rv), dict)?;
+            Ok(Value::Bool(distinct != *negated))
+        }
+        Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(
+            Error::Unsupported("subquery was not rewritten before evaluation (internal)".into()),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_matching() {
+        assert!(like_match("AAPL", "AA%", false));
+        assert!(like_match("AAPL", "A_P%", false));
+        assert!(like_match("AAPL", "%PL", false));
+        assert!(like_match("", "%", false));
+        assert!(like_match("abc", "abc", false));
+        assert!(!like_match("abc", "abd", false));
+        assert!(!like_match("ab", "a_c", false));
+        assert!(like_match("AbC", "a_c", true));
+        assert!(like_match("aab", "%ab", false));
+        assert!(!like_match("aab", "%ac", false));
+    }
+
+    #[test]
+    fn three_valued_logic() {
+        assert_eq!(and3(Some(false), None), Some(false));
+        assert_eq!(and3(Some(true), None), None);
+        assert_eq!(and3(Some(true), Some(true)), Some(true));
+        assert_eq!(and3(None, None), None);
+    }
+
+    #[test]
+    fn integer_division_rules() {
+        let dict = SymSnapshot::from_list(vec![]);
+        let err = apply_binary_scalar(
+            BinaryOp::Divide,
+            ScalarRef::Long(1),
+            ScalarRef::Long(0),
+            SqlType::Long,
+            SqlType::Long,
+            SqlType::Long,
+            &dict,
+        );
+        assert!(matches!(err, Err(Error::DivisionByZero)));
+        let ok = apply_binary_scalar(
+            BinaryOp::Divide,
+            ScalarRef::Float(1.0),
+            ScalarRef::Float(0.0),
+            SqlType::Float,
+            SqlType::Float,
+            SqlType::Float,
+            &dict,
+        )
+        .expect("float div");
+        assert_eq!(ok, Value::Float(f64::INFINITY));
+    }
+}

@@ -1,0 +1,661 @@
+//! Phase 5a in-process leader/replica replication tests (tokio transport,
+//! snapshots, ack modes, failover/divergence, auth robustness, PG 25006).
+
+#![cfg(feature = "server")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use esuyo_tsdb::pg::{start, AuthMode, PgConfig};
+use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
+use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+use esuyo_tsdb::repl::state::Role;
+use esuyo_tsdb::{
+    AckMode, Engine, EngineOptions, Error, LogRecord, QueryResult, RecordKind, ReplConfig,
+    ReplState, Value,
+};
+
+fn repl_engine(
+    root: &std::path::Path,
+    role: Role,
+    node: &str,
+    segment_bytes: u64,
+    ack_mode: AckMode,
+) -> (Arc<Engine>, Arc<ReplState>) {
+    let rcfg = ReplConfig {
+        node_id: node.to_string(),
+        initial_role: Some(role),
+        wal_segment_bytes: segment_bytes,
+        ack_mode,
+        ack_timeout_ms: 400,
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), rcfg).expect("state");
+    let _ = state.set_role(role);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(root, opts).expect("engine");
+    (Arc::new(engine), state)
+}
+
+fn count(engine: &Engine, table: &str) -> i64 {
+    match engine
+        .execute(&format!("SELECT COUNT(*) FROM {table}"))
+        .expect("count")
+    {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => *n,
+            other => panic!("unexpected {other:?}"),
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn seed_leader(engine: &Engine, n: usize) {
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    for i in 0..n {
+        engine
+            .execute(&format!(
+                "INSERT INTO trades VALUES ('2026-12-11 10:{:02}:{:02}', 'S{}', {})",
+                i % 60,
+                (i * 7) % 60,
+                i % 5,
+                100.0 + i as f64
+            ))
+            .expect("insert");
+    }
+}
+
+fn wait_count(engine: &Engine, table: &str, want: i64, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(QueryResult::Rows(rs)) = engine.execute(&format!("SELECT COUNT(*) FROM {table}"))
+        {
+            if matches!(rs.rows().first().and_then(|r| r.first()), Some(Value::Long(n)) if *n >= want)
+            {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct Pair {
+    _ldir: tempfile::TempDir,
+    _rdir: tempfile::TempDir,
+    leader: Arc<Engine>,
+    leader_state: Arc<ReplState>,
+    replica: Arc<Engine>,
+    replica_state: Arc<ReplState>,
+    leader_node: NodeHandle,
+    replica_node: Option<NodeHandle>,
+    secret: Vec<u8>,
+}
+
+async fn start_pair(segment_bytes: u64) -> Pair {
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let secret = b"test-cluster-secret".to_vec();
+    let (leader, leader_state) = repl_engine(
+        ldir.path(),
+        Role::Leader,
+        "leader",
+        segment_bytes,
+        AckMode::Local,
+    );
+    let (replica, replica_state) = repl_engine(
+        rdir.path(),
+        Role::Replica,
+        "replica",
+        segment_bytes,
+        AckMode::Local,
+    );
+    let leader_node = start_node(
+        Arc::clone(&leader),
+        Arc::clone(&leader_state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: None,
+        },
+    )
+    .await
+    .expect("leader node");
+    let laddr = leader_node
+        .repl_addr()
+        .expect("leader repl addr")
+        .to_string();
+    replica_state
+        .set_leader_addr(Some(laddr.clone()))
+        .expect("leader addr");
+    let replica_node = start_node(
+        Arc::clone(&replica),
+        Arc::clone(&replica_state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: Some(laddr),
+        },
+    )
+    .await
+    .expect("replica node");
+    Pair {
+        _ldir: ldir,
+        _rdir: rdir,
+        leader,
+        leader_state,
+        replica,
+        replica_state,
+        leader_node,
+        replica_node: Some(replica_node),
+        secret,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leader_replica_in_process_equality() {
+    let pair = start_pair(1 << 20).await;
+    seed_leader(&pair.leader, 12);
+    let seq = pair.leader_state.applied_seq();
+    assert!(
+        pair.replica_state
+            .wait_for_seq(seq, Duration::from_secs(15)),
+        "replica did not catch up to {seq}: {:?}",
+        pair.replica_state.status_rows()
+    );
+    assert_eq!(count(&pair.leader, "trades"), 12);
+    assert_eq!(count(&pair.replica, "trades"), 12);
+    // Spot-check values are identical.
+    let q = "SELECT COUNT(*) FROM trades WHERE sym = 'S2'";
+    let get = |e: &Engine| match e.execute(q).expect("q") {
+        QueryResult::Rows(rs) => rs.rows()[0][0].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(get(&pair.leader), get(&pair.replica));
+    drop(pair);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_catchup_after_wal_compaction() {
+    // Small segments so compaction can drop sealed segments; a fresh
+    // replica then must bootstrap from a snapshot.
+    let ldir = tempfile::tempdir().expect("ldir");
+    let secret = b"snap-secret".to_vec();
+    let (leader, leader_state) =
+        repl_engine(ldir.path(), Role::Leader, "leader", 700, AckMode::Local);
+    seed_leader(&leader, 25);
+    // Compact sealed segments away (admin path uses same call).
+    let wal = leader_state.wal().expect("wal");
+    wal.compact_before(leader_state.applied_seq())
+        .expect("compact");
+    assert!(
+        wal.first_seq() > 1,
+        "wal should be compacted, first={}",
+        wal.first_seq()
+    );
+
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (replica, replica_state) =
+        repl_engine(rdir.path(), Role::Replica, "replica", 700, AckMode::Local);
+    let leader_node = start_node(
+        Arc::clone(&leader),
+        Arc::clone(&leader_state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: None,
+        },
+    )
+    .await
+    .expect("leader node");
+    let laddr = leader_node.repl_addr().expect("addr").to_string();
+    let replica_node = start_node(
+        Arc::clone(&replica),
+        Arc::clone(&replica_state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: Some(laddr),
+        },
+    )
+    .await
+    .expect("replica node");
+    let seq = leader_state.applied_seq();
+    assert!(
+        replica_state.wait_for_seq(seq, Duration::from_secs(20)),
+        "snapshot catch-up failed: {:?}",
+        replica_state.status_rows()
+    );
+    assert_eq!(count(&replica, "trades"), 25);
+    drop(replica_node);
+    drop(leader_node);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_corruption_detected() {
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, leader_state) =
+        repl_engine(ldir.path(), Role::Leader, "leader", 1 << 20, AckMode::Local);
+    seed_leader(&leader, 3);
+    let snap_dir = ldir.path().join("mysnap");
+    let manifest = create_snapshot(&leader, &leader_state, &snap_dir).expect("create snapshot");
+    assert!(!manifest.entries.is_empty());
+    // Corrupt one copied file.
+    let victim = snap_dir.join(&manifest.entries[0].path);
+    let mut bytes = std::fs::read(&victim).expect("read victim");
+    if bytes.is_empty() {
+        bytes = vec![9];
+    } else {
+        bytes[0] ^= 0xFF;
+    }
+    std::fs::write(&victim, &bytes).expect("corrupt");
+    let (replica, replica_state) = repl_engine(
+        rdir.path(),
+        Role::Replica,
+        "replica",
+        1 << 20,
+        AckMode::Local,
+    );
+    let err = install_snapshot(&replica, &replica_state, &snap_dir, &manifest, false);
+    assert!(
+        matches!(err, Err(Error::CorruptLog(_))),
+        "expected CorruptLog, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_secret_and_garbage_frame_robustness() {
+    let pair = start_pair(1 << 20).await;
+    seed_leader(&pair.leader, 4);
+    let seq = pair.leader_state.applied_seq();
+    assert!(pair
+        .replica_state
+        .wait_for_seq(seq, Duration::from_secs(15)));
+    let laddr = pair.leader_node.repl_addr().expect("addr").to_string();
+
+    // Wrong-secret admin is rejected.
+    let bad = admin_command(
+        &laddr,
+        &Some(b"wrong-secret".to_vec()),
+        "admin-bad",
+        "status",
+        "",
+    )
+    .await;
+    assert!(bad.is_err(), "wrong secret must fail, got {bad:?}");
+    // Right-secret admin works.
+    let ok = admin_command(&laddr, &Some(pair.secret.clone()), "admin-ok", "status", "").await;
+    let text = ok.expect("admin status");
+    assert!(text.contains("role=leader"), "status={text}");
+
+    // Garbage frames must not kill the leader listener.
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut s = tokio::net::TcpStream::connect(&laddr)
+            .await
+            .expect("connect");
+        let _ = s.write_all(&[0xFF, 0xFF, 0xFF, 0xFF, 1, 2, 3]).await;
+        let _ = s.shutdown().await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Leader still serves writes + the replica still catches up.
+    pair.leader
+        .execute("INSERT INTO trades VALUES ('2026-12-11 12:00:00', 'S1', 1.0)")
+        .expect("insert after garbage");
+    let seq2 = pair.leader_state.applied_seq();
+    assert!(pair
+        .replica_state
+        .wait_for_seq(seq2, Duration::from_secs(15)));
+    assert_eq!(count(&pair.replica, "trades"), 5);
+    drop(pair);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_mode_timeout_then_success_with_replica() {
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let secret = b"ack-secret".to_vec();
+    let (leader, leader_state) = repl_engine(
+        ldir.path(),
+        Role::Leader,
+        "leader",
+        1 << 20,
+        AckMode::Replicas(1),
+    );
+    // CREATE also waits for acks and times out, but the record is logged
+    // and applied locally (documented ack-mode semantics).
+    let create_err = leader.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)");
+    assert!(
+        matches!(create_err, Err(Error::Repl(ref m)) if m.contains("ack-mode")),
+        "expected ack timeout on create, got {create_err:?}"
+    );
+    // No replica connected: ack wait times out (record still logged+applied).
+    let err = leader.execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1.0)");
+    assert!(
+        matches!(err, Err(Error::Repl(ref m)) if m.contains("ack-mode")),
+        "expected ack timeout, got {err:?}"
+    );
+    assert_eq!(
+        count(&leader, "trades"),
+        1,
+        "record remains applied locally"
+    );
+
+    let leader_node = start_node(
+        Arc::clone(&leader),
+        Arc::clone(&leader_state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: None,
+        },
+    )
+    .await
+    .expect("leader node");
+    let laddr = leader_node.repl_addr().expect("addr").to_string();
+    let (replica, replica_state) = repl_engine(
+        rdir.path(),
+        Role::Replica,
+        "replica",
+        1 << 20,
+        AckMode::Local,
+    );
+    let _replica_node = start_node(
+        Arc::clone(&replica),
+        Arc::clone(&replica_state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: Some(laddr),
+        },
+    )
+    .await
+    .expect("replica node");
+    assert!(replica_state.wait_for_seq(leader_state.applied_seq(), Duration::from_secs(15)));
+    // Now ack mode can be satisfied.
+    leader
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:01:00', 'MSFT', 2.0)")
+        .expect("acked insert");
+    assert_eq!(count(&leader, "trades"), 2);
+    assert!(replica_state.wait_for_seq(leader_state.applied_seq(), Duration::from_secs(15)));
+    assert_eq!(count(&replica, "trades"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn divergence_resnapshots_and_preserves_old() {
+    let mut pair = start_pair(1 << 20).await;
+    seed_leader(&pair.leader, 3);
+    let seq = pair.leader_state.applied_seq();
+    assert!(pair
+        .replica_state
+        .wait_for_seq(seq, Duration::from_secs(15)));
+    // Stop following, then plant a divergent record in the replica WAL at
+    // the next seq (different term) without applying it.
+    if let Some(h) = pair.replica_node.take() {
+        h.shutdown();
+    }
+    {
+        let wal = pair.replica_state.wal().expect("replica wal");
+        let next = wal.next_seq();
+        wal.append_at(&LogRecord::new(next, 99, RecordKind::Noop))
+            .expect("plant divergent");
+    }
+    pair.leader
+        .execute("INSERT INTO trades VALUES ('2026-12-11 13:00:00', 'S9', 9.0)")
+        .expect("leader insert after divergence");
+    let leader_seq = pair.leader_state.applied_seq();
+    // Restart following: append_at term mismatch must trigger snapshot
+    // re-bootstrap, preserving the diverged root aside.
+    let laddr = pair.leader_node.repl_addr().expect("addr").to_string();
+    let _replica_node2 = start_node(
+        Arc::clone(&pair.replica),
+        Arc::clone(&pair.replica_state),
+        NodeConfig {
+            secret: Some(pair.secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: Some(laddr),
+        },
+    )
+    .await
+    .expect("replica node2");
+    assert!(
+        pair.replica_state
+            .wait_for_seq(leader_seq, Duration::from_secs(25)),
+        "diverged replica did not re-converge: {:?}",
+        pair.replica_state.status_rows()
+    );
+    assert_eq!(
+        count(&pair.replica, "trades"),
+        count(&pair.leader, "trades")
+    );
+    // Diverged data preserved as a sibling directory next to the root
+    // (i.e. in the root's parent, named `<root-name>.diverged-<ts>`).
+    let root_path = pair._rdir.path();
+    let parent = root_path.parent().expect("parent");
+    let prefix = format!(
+        "{}.diverged-",
+        root_path.file_name().expect("name").to_string_lossy()
+    );
+    let has_diverged = std::fs::read_dir(parent)
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        })
+        .unwrap_or(false);
+    assert!(
+        has_diverged,
+        "expected a {prefix}* sibling under {}",
+        parent.display()
+    );
+    drop(pair);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_demote_via_admin_and_follower_pause() {
+    let pair = start_pair(1 << 20).await;
+    seed_leader(&pair.leader, 2);
+    let seq = pair.leader_state.applied_seq();
+    assert!(pair
+        .replica_state
+        .wait_for_seq(seq, Duration::from_secs(15)));
+    let laddr = pair.leader_node.repl_addr().expect("addr").to_string();
+    let secret = Some(pair.secret.clone());
+    let before_term = pair.leader_state.term();
+    let reply = admin_command(&laddr, &secret, "admin", "promote", "")
+        .await
+        .expect("promote");
+    assert!(reply.contains("promoted"), "{reply}");
+    assert!(pair.leader_state.term() > before_term);
+    let reply = admin_command(&laddr, &secret, "admin", "demote", "")
+        .await
+        .expect("demote");
+    assert_eq!(reply, "demoted");
+    assert_eq!(pair.leader_state.role(), Role::Replica);
+    // Writes now rejected on the demoted node.
+    assert!(matches!(
+        pair.leader
+            .execute("INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'S1', 1.0)"),
+        Err(Error::ReadOnlyReplica(_))
+    ));
+    let reply = admin_command(&laddr, &secret, "admin", "promote", "")
+        .await
+        .expect("re-promote");
+    assert!(reply.contains("promoted"), "{reply}");
+    pair.leader
+        .execute("INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'S1', 1.0)")
+        .expect("insert after re-promote");
+    drop(pair);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn consistent_reads_during_apply() {
+    let pair = start_pair(1 << 20).await;
+    seed_leader(&pair.leader, 2);
+    let seq = pair.leader_state.applied_seq();
+    assert!(pair
+        .replica_state
+        .wait_for_seq(seq, Duration::from_secs(15)));
+    let leader = Arc::clone(&pair.leader);
+    let writer = tokio::task::spawn_blocking(move || {
+        for i in 0..20 {
+            leader
+                .execute(&format!(
+                    "INSERT INTO trades VALUES ('2026-12-11 15:{:02}:00', 'S{}', {})",
+                    i,
+                    i % 3,
+                    i as f64
+                ))
+                .expect("writer insert");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let mut last_count = 2i64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let c = count(&pair.replica, "trades");
+        assert!(c >= last_count, "count went backwards {last_count} -> {c}");
+        last_count = c;
+        if c >= 22 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    writer.await.expect("writer task");
+    assert_eq!(last_count, 22);
+    assert!(wait_count(
+        &pair.replica,
+        "trades",
+        22,
+        Duration::from_secs(5)
+    ));
+    drop(pair);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_replica_write_returns_25006() {
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (replica, replica_state) = repl_engine(
+        rdir.path(),
+        Role::Replica,
+        "replica",
+        1 << 20,
+        AckMode::Local,
+    );
+    replica_state
+        .set_leader_addr(Some("127.0.0.1:5999".to_string()))
+        .expect("leader");
+    // Seed a table through log apply so INSERT has a target.
+    replica
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: vec![
+                    esuyo_tsdb::ColumnDef::new("ts", esuyo_tsdb::ColumnType::Timestamp).expect("c"),
+                    esuyo_tsdb::ColumnDef::new("px", esuyo_tsdb::ColumnType::Float).expect("c"),
+                ],
+                cluster_by: None,
+            },
+        ))
+        .expect("apply create");
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        max_connections: 10,
+        idle_timeout_secs: 0,
+        statement_timeout_ms: 0,
+        max_message_bytes: 16 * 1024 * 1024,
+        log_queries: false,
+        replication: Some(Arc::clone(&replica_state)),
+        copy_chunk_rows: 100_000,
+    };
+    let server = start(replica, cfg).await.expect("pg start");
+    let addr = server.local_addr();
+    let (client, conn) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={} user=esuyo dbname=esuyo",
+            addr.port()
+        ),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("pg connect");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // SHOW esuyo_* works on the replica.
+    let rows = client
+        .query("SHOW esuyo_role", &[])
+        .await
+        .expect("show role");
+    assert_eq!(rows[0].get::<_, String>(0), "replica");
+    // Write is rejected with SQLSTATE 25006.
+    let err = client
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 1.0)",
+            &[],
+        )
+        .await
+        .expect_err("replica write must fail");
+    let code = err.code().map(|c| c.code().to_string()).unwrap_or_default();
+    assert_eq!(code, "25006", "error={err}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn seal_replicates_byte_identical() {
+    // Phase 7a: `SEAL TABLE` is a replicated SM command; leader and
+    // replica must converge to byte-identical clustered column files.
+    let pair = start_pair(1 << 20).await;
+    pair.leader
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create clustered");
+    pair.leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:03', 'BBB', 30.0), \
+             ('2026-12-11 10:00:01', 'AAA', 10.0), \
+             ('2026-12-11 10:00:02', 'AAA', 20.0), \
+             ('2026-12-11 10:00:04', 'BBB', 40.0)",
+        )
+        .expect("insert");
+    pair.leader.execute("SEAL TABLE trades").expect("seal");
+    let seq = pair.leader_state.applied_seq();
+    assert!(
+        pair.replica_state
+            .wait_for_seq(seq, Duration::from_secs(20)),
+        "replica did not apply seal seq {seq}"
+    );
+    assert_eq!(count(&pair.replica, "trades"), 4);
+    // Byte-identical clustered files on both roots.
+    let read_gen_files = |root: &std::path::Path| -> Vec<u8> {
+        let part_root = root.join("2026.12.11").join("trades");
+        let current = std::fs::read_to_string(part_root.join("CURRENT")).expect("CURRENT marker");
+        let gen = current.trim();
+        let mut bytes = Vec::new();
+        for f in ["ts", "sym", "px", "sym.parted"] {
+            bytes.extend_from_slice(
+                &std::fs::read(part_root.join(gen).join(f))
+                    .unwrap_or_else(|e| panic!("read {f}: {e}")),
+            );
+        }
+        bytes
+    };
+    let leader_bytes = read_gen_files(pair._ldir.path());
+    let replica_bytes = read_gen_files(pair._rdir.path());
+    assert_eq!(leader_bytes, replica_bytes);
+    // Replica serves clustered reads identically.
+    assert_eq!(count(&pair.replica, "trades"), 4);
+    drop(pair);
+}

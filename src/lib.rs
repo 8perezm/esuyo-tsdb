@@ -1,0 +1,88 @@
+//! esuyo-tsdb — Phase 1 storage engine for a Rust time-series database.
+//!
+//! Columnar storage: one directory per date, one splayed table per partition,
+//! one flat fixed-width little-endian file per column (no header; row count is
+//! file length / width), memory-mapped lazily per column so queries only open
+//! the files they touch. Symbols are `u32` indexes into a shared append-only
+//! dictionary file. Nulls use q-style sentinels (see [`types`]).
+//!
+//! ```text
+//! <root>/sym                          shared symbol dictionary (one symbol per line)
+//! <root>/<YYYY.MM.DD>/<table>/.schema schema: one `name:type` per line
+//! <root>/<YYYY.MM.DD>/<table>/<col>   flat fixed-width little-endian column file
+//! ```
+//!
+//! # Example
+//!
+//! ```
+//! use esuyo_tsdb::{
+//!     Batch, ColumnData, ColumnDef, ColumnType, Database, Date, Error,
+//! };
+//!
+//! # fn main() -> Result<(), Error> {
+//! let root = std::env::temp_dir().join(format!("esuyo-tsdb-doctest-{}", std::process::id()));
+//! let _ = std::fs::remove_dir_all(&root);
+//! {
+//!     let mut db = Database::open(&root)?;
+//!     let mut trades = db.create_table("trades", vec![
+//!         ColumnDef::new("ts", ColumnType::Timestamp)?,
+//!         ColumnDef::new("sym", ColumnType::Symbol)?,
+//!         ColumnDef::new("px", ColumnType::Float)?,
+//!     ])?;
+//!     let date = Date::new(2026, 12, 11)?;
+//!     trades.append(date, Batch::new(vec![
+//!         ColumnData::Timestamp(vec![1_700_000_000_000_000_000, 1_700_000_001_000_000_000]),
+//!         ColumnData::SymbolStr(vec![Some("AAPL".to_string()), Some("MSFT".to_string())]),
+//!         ColumnData::Float(vec![191.5, 402.25]),
+//!     ]))?;
+//!     trades.flush()?;
+//!     let partition = trades.partition(date)?;
+//!     assert_eq!(partition.row_count()?, 2);
+//!     assert_eq!(partition.float_column("px")?, &[191.5, 402.25]);
+//!     assert_eq!(db.symbol(partition.symbol_column("sym")?[1]), Some("MSFT".to_string()));
+//! }
+//! let _ = std::fs::remove_dir_all(&root);
+//! Ok(())
+//! # }
+//! ```
+
+mod attributes;
+pub mod cluster;
+mod database;
+mod error;
+#[cfg(feature = "server")]
+pub mod gateway;
+mod partition;
+#[cfg(feature = "server")]
+pub mod pg;
+pub mod repl;
+pub mod sql;
+mod symbol;
+mod table;
+mod types;
+
+pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
+pub use database::Database;
+pub use error::{Error, Result};
+pub use partition::Partition;
+pub use repl::{
+    AckMode, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode, ReplState, Role, Wal,
+    WalConfig, WalSync,
+};
+pub use sql::{
+    Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value,
+};
+pub use symbol::SymbolDictionary;
+pub use table::Table;
+pub use types::{
+    format_schema, parse_schema_text, Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date,
+    Schema, FLOAT_NULL, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+};
+
+/// Lock a mutex, recovering the guard if a previous holder panicked.
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}

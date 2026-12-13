@@ -1,0 +1,335 @@
+# Replication and write-ahead log (Phases 5a–5b)
+
+Phase 5a adds a write-ahead log (WAL), single-leader replication over a
+Tokio TCP transport, snapshots for catch-up, and manual failover. Phase
+5b hardens the log/ack path: **one WAL record per statement** (a `Batch`
+frame under a single CRC, so a torn tail truncates the whole statement,
+never half of it), **true WAL group commit** under `--wal-sync batch`
+(the first committer starts fsync immediately; appends return only once
+their seq is durable), and a leader streamer that wakes on append
+notification instead of polling, so replica acks reach the leader within
+a few ms on loopback (see `BENCHMARKS.md`). It is a
+Raft-*compatible ordered log* (`seq` + `term`, suffix truncation, prefix
+compaction, positional idempotent apply) but deliberately does **not**
+implement Raft leader election: promotion/demotion is manual (admin
+commands / SQL role changes are the operator's responsibility).
+
+## Roles and persistent state
+
+Node roles are `Leader`, `Replica`, `Standalone`, and `Fenced`
+(`src/repl/state.rs`). Role, term, node id, leader address, applied seq
+and last-write seq are persisted atomically in `<root>/.repl_state`
+(write temp file + rename). Since Phase 5b the state file is persisted
+**tiered**: `set_applied`/`note_write` advance only in memory (the WAL
+is authoritative and replay on startup is idempotent, so no per-record
+state-file fsync is needed); the file is written on role/term/node/
+leader changes, on snapshot install (`set_applied_persisted`), and once
+at the end of WAL replay. A replica/fenced node rejects client writes
+with `Error::ReadOnlyReplica`, surfaced over PostgreSQL as SQLSTATE
+**`25006`** (`read_only_sql_transaction`). Applying replicated records
+inside a replica is of course allowed.
+
+Manual failover:
+
+- `promote` — bump the persisted term, write a `TermStart` record and
+  become `Leader` (the follower loop pauses while leader).
+- `demote` — become `Replica` and start following the configured leader.
+- A node whose log diverges (its term at an overlapping seq differs from
+  the leader's, or it is behind a compacted prefix) force-resubscribes,
+  installs a snapshot, and keeps its old data directory aside as
+  `<root>.diverged-<timestamp>` for manual inspection.
+
+## Write-ahead log
+
+Segments live in `<root>/wal/` (override with `--wal-dir`), named
+`<first_seq:020>.seg` (e.g. `00000000000000000001.seg`), and rotate at
+`--wal-segment-bytes` (default 64 MiB). Records have contiguous `seq`
+starting at 1 and a `term`. Frame format (all little-endian):
+
+```text
+[len u32][crc32c u32][term u64][seq u64][kind u8][payload]
+```
+
+- `len` = byte count after the length field (= `4 + 8 + 8 + 1 + payload`).
+- **Frame version 2** (Phase 5b): bit 7 (`0x80`, `FRAME_VERSION_V2_FLAG`
+  in `src/repl/log.rs`) of the kind byte is set on every frame written by
+  this version. Readers mask it (`kind & 0x7F`), so version-1 segments
+  written by Phase 5a remain readable; the only payload change is the new
+  `Batch` kind (7) below.
+- CRC32C (Castagnoli, reflected, poly `0x82F63B78`, hand-rolled table in
+  `src/repl/log.rs`) covers `term..payload` (everything after the CRC
+  field).
+- On open, segments are scanned into an in-memory index
+  `(seq, term, segment, offset, len)`. A torn/truncated/CRC-bad tail in
+  the **newest** segment is truncated (crash during append); corruption
+  in a sealed segment is a hard `Error::CorruptLog`.
+- Retention (`--wal-retain-bytes`, `--wal-retain-segments`) compacts
+  whole sealed segments only; `compact_before(seq)`/`truncate_after(seq)`
+  support snapshot bases and divergence repair.
+
+Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
+`CreateTable{name,schema,cluster_by}` (3), `DropTable{name}` (4),
+`Append{table,date,start_row,columns}` (5), `ClosePartition{table,date}`
+(6), `Batch{entries}` (7), and `SealPartition{table,date}` (9, Phase 7a;
+payload shape mirrors `ClosePartition`). Two Phase 7a payload notes:
+- `CreateTable` gains a **trailing** optional `cluster_by` field
+  (flag byte + name) naming the table's `CLUSTER BY` symbol column.
+  Decoders tolerate absent trailing bytes and yield `None`, so
+  pre-7a logs remain readable; the column is validated (exists, type
+  `SYMBOL`) at both encode and decode.
+- `SealPartition` asks every node to seal one daily partition of a
+  clustered table (see `docs/CLUSTERING.md`). The seal permutation is
+  a total order, so apply is deterministic, idempotent and
+  byte-identical across nodes, and is a no-op for a missing
+  table/partition. `SEAL TABLE t` without `FOR DATE` is logged as one
+  `SealPartition` entry per partition date present on the leader.
+  Apply is synchronous: the rewrite cost (~6.5–7.8M rows/s measured
+  on the development laptop) is paid on each node's apply path. A `Batch` payload is
+`[u32 count][kind u8][len u32][payload]*…` with raw (unflagged) sub-kind
+bytes; nested batches are rejected at encode, decode and apply. Since
+Phase 5b every client statement is logged as **one record**: a
+multi-partition `INSERT` is one `Batch` of `Append` entries,
+`CREATE OR REPLACE TABLE` is one `Batch` of `DropTable`+`CreateTable`,
+and multi-table `DROP` is one `Batch` of `DropTable` entries (a
+single-entry batch collapses to the plain kind). One frame = one CRC =
+all-or-nothing under a torn tail. Payloads are hand-rolled little-endian: strings are
+`[u32 len][bytes]`, counts are `u32`, and an `Append` is table name,
+date (`u16 year, u8 month, u8 day`), `start_row u64`, row count `u32`,
+then one typed vector per schema column (tag byte `0=bool,1=long,
+2=float,3=symbol-str,4=timestamp`; symbol columns travel as **strings**,
+never dictionary indexes, so each node interns in its own order). Decoders
+validate everything (column lengths equal, bool ≤ 1, symbol strings
+without newlines, valid names/dates, exact buffer consumption) — corrupt
+or garbage bytes become `Error::CorruptLog`, never a panic.
+
+### Sync policies (`--wal-sync`)
+
+- `always` — fsync the segment inline before the append call returns.
+- `batch` (default) — **true group commit** (Phase 5b): the flusher
+  starts an fsync *immediately* when `dirty_seq > synced_seq` and no
+  fsync is in flight (no coalescing timer), fsyncs via a cloned file
+  handle without holding the WAL lock, and committers that arrive while
+  it runs wait on a condvar for the next group. Leader `Wal::append`
+  returns only once its seq is durable (`synced_seq >= seq`); the
+  replica path (`append_at`) does not wait. A generation counter guards
+  against a stale fsync completing after a truncate/reset. This is
+  durability-before-return at roughly one fsync per concurrent group,
+  not per statement.
+- `none` — write to the OS only; durability relies on the OS flush.
+
+### Torn-write recovery beyond the WAL
+
+During replication init the engine also recovers data files before WAL
+replay: a torn final column append (file length not a multiple of the
+column width, or indexes/`sym` inconsistent after a crash) is truncated
+to the whole-row prefix, as is a torn final line of the symbol
+dictionary (`<root>/sym`). Recovery runs on the replication write path
+and on `Table::open_writer`, not on plain read-only opens (Phase 1
+behaviour is preserved there).
+
+## Log-first writes and positional apply
+
+Under replication, DDL/DML is planned, appended to the WAL, and only
+then applied locally; a single engine-wide write lock serialises
+log+apply per statement so `start_row` values are stable. Since Phase
+5b the whole statement is **one WAL record** (see `Batch` above): all
+partition `Append`s of a multi-partition INSERT are built before
+logging, so recovery can never resurrect half a statement. Caveat:
+entries apply in order under the write lock, but concurrent *readers*
+do not take that lock, so during the brief apply window a reader can
+observe a prefix of a statement's partitions (per-partition watermarks
+bound what it can see); once the apply call returns the statement is
+whole everywhere.
+
+Apply is positional and idempotent (`src/repl/apply.rs`):
+
+- `start_row == current rows` → append.
+- Fully overlapping (`start_row + rows <= current`) → skip (duplicate
+  delivery).
+- Partial overlap/gap (`start_row > current`, or overlapping the tail)
+  → `Error::LogGap`.
+- `CreateTable`/`DropTable`/`ClosePartition` replay idempotently
+  (create-if-missing / drop-if-present, close seal is a no-op if sealed).
+
+Replay on startup advances `applied_seq`; `applied_seq` is persisted in
+`.repl_state` and only moves forward.
+
+## Replication transport
+
+Frames are `[len u32 LE][type u8][payload]`; `len ≤ 512 MiB`;
+`PROTO_VERSION = 1`. All multi-byte integers in payloads are LE.
+
+| type | name | payload |
+|---|---|---|
+| 1 | Challenge | `nonce[16], term u64, node_id str` |
+| 2 | Hello | `proto u32, node_id str, term u64, proof[32]` |
+| 3 | Welcome | `term u64, leader_id str` |
+| 4 | Subscribe | `from_seq u64, applied_seq u64, force_snapshot u8` |
+| 5 | Entries | `count u32, then per record: [len u32][frame bytes]` |
+| 6 | Heartbeat | `term u64, last_seq u64` |
+| 7 | Ack | `acked_seq u64, term u64, node_id str` |
+| 8 | SnapshotManifest | manifest encoding (below) |
+| 9 | SnapshotFile | `path str, total_len u64, data...` |
+| 10 | SnapshotDone | `seq u64` |
+| 11 | Error | `message str` |
+| 12 | AdminRequest | `command str` |
+| 13 | AdminResponse | `message str` |
+| 14 | Fetch | (empty; pull hint) |
+
+(`str` = `[u32 len][utf8]`; frame bytes are exactly the WAL frame from
+the previous section.)
+
+Handshake: the **server sends Challenge first**. The client replies
+`Hello` with `proof = HMAC-SHA256(cluster_secret, nonce || node_id ||
+term_le_bytes)`. With no secret configured the server accepts only
+loopback peers and refuses to start a non-loopback listener. Wrong
+secrets, wrong protocol versions and garbage frames are rejected with
+an `Error` frame (or connection close) — never a panic.
+
+The leader streams records from the follower's `from_seq` (heartbeats
+when caught up), records replica acks by node id, and serves snapshots
+when the requested seq is no longer retained (or the follower forces
+one). Snapshot downloads are pinned/re resumable per node: a follower
+that disconnects mid-snapshot can resume the same snapshot transfer.
+Since Phase 5b the leader streamer is event-driven: a dedicated reader
+task feeds acks through a bounded channel and `Wal::append_notify()`
+(a Tokio `Notify`, `server` feature) wakes the streamer the moment a
+record lands (enable-before-recheck, so no lost wakeups; a 100 ms
+heartbeat remains only as the idle cadence). Followers ack immediately
+after applying each `Entries` frame. Together these removed the old
+100 ms poll + 30 ms drain cadence from the `ack=replicas=N` path
+(~100 ms/stmt → single-digit ms/stmt on loopback; see `BENCHMARKS.md`).
+
+### Ack modes (`--ack-mode`, `--ack-timeout-ms`)
+
+- `local` (default): the leader acknowledges the client after local
+  WAL append + apply.
+- `replicas=N`: the leader additionally waits until at least `N`
+  replicas have acked ≥ that seq, up to `--ack-timeout-ms`. On timeout
+  the statement **fails for the client** but the record stays logged and
+  locally applied (at-least-once semantics; retrying is safe because
+  apply is positional/idempotent).
+
+## Snapshots
+
+`create_snapshot` writes `snapshot.manifest` plus a copy of the data
+tree (schema/column/sym files, `.closed`, `.attrs`, `.gidx`) at a point
+in time: a brief gate keeps the manifest metadata coherent, then CRCs
+are computed unlocked over append-only prefixes. Phase 7a clustered
+layout files (`CURRENT`, `gen-*/` column files, `.parted`,
+`<table>.cluster`) are ordinary tree files and are included verbatim;
+sealing holds the repl write gate, so a copy never straddles a seal
+flip. Manifest encoding:
+`reserved u64, seq u64, term u64, file_count u32`, then per file
+`path str, len u64, crc32c u32`. Files are verified against the manifest
+(length + CRC32C) before install; `snapshot.manifest` itself is excluded
+from file walks.
+
+Install (`install_snapshot`) is Windows-safe directory swap:
+
+1. close writers/mmaps and the WAL;
+2. rename `<root>` aside to `<root>.old-<ts>` (or
+   `<root>.diverged-<ts>` when preserving divergence), then rename the
+   incoming snapshot directory into place — renames retry briefly
+   because Windows may hold handles transiently;
+3. reset the WAL to the snapshot seq (`reset_to`), reopen the catalog
+   (tables rediscovered from `.schema`), and only then advance
+   `applied_seq` — readers/waiters never see the snapshot seq against an
+   empty catalog;
+4. delete the old directory on success (kept when preserving divergence).
+
+A crashed/interrupted snapshot download leaves only the
+`.incoming-*` directory behind; the live root is untouched.
+
+## Observability and admin
+
+Over SQL (engine and PostgreSQL wire):
+
+- `SHOW esuyo_status` / `SELECT * FROM esuyo_replication` — rows of
+  `name, value, role, term, node_id, leader, applied_seq,
+  last_write_seq, wal_first_seq, wal_last_seq, ack_mode, replica_count`.
+  In Raft mode (`--raft-id`) extra rows appear: `raft_state`,
+  `leader_id`, `commit_index`, `last_log_index`, `elections`,
+  `last_election_time_ms`, `raft_read_mode`, `raft_failed` (while
+  fail-stopped) and `peer:<id>:match_index` / `peer:<id>:next_index`
+  (see `docs/RAFT.md`).
+- `SHOW esuyo_applied_seq`.
+- `SELECT esuyo_wait_for_seq(seq, timeout_ms)` — blocks until
+  `applied_seq >= seq` (returns the applied seq, or NULL on timeout).
+- `esuyo_last_write_seq` is reported in the PG startup `ParameterStatus`
+  (`esuyo_role`, `esuyo_term`, `esuyo_applied_seq` too) and sent again
+  after each write; also visible via `SHOW esuyo_last_write_seq`.
+
+Admin commands run over the replication listener (HMAC-authenticated
+with the cluster secret when configured):
+
+```sh
+esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
+esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt compact
+esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt promote
+esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt demote 127.0.0.1:5433
+```
+
+`compact` snapshots the leader state and compacts WAL segments before
+the snapshot seq. `promote` bumps term + writes `TermStart`; `demote`
+takes an optional leader address to follow.
+
+## CLI flags
+
+```text
+--role <leader|replica|standalone>   (default standalone; persisted)
+--repl-listen <addr|off>             (default 127.0.0.1:5433 for leader/replica)
+--follow <addr>                      (implies replica)
+--cluster-secret-file <path>
+--node-id <id>
+--wal-sync <always|batch|none>       (default batch)
+--wal-dir <path>                     (default <data-dir>/wal)
+--wal-segment-bytes <n>              (default 67108864)
+--wal-retain-bytes <n>               (0 = unlimited)
+--wal-retain-segments <n>            (0 = no minimum)
+--ack-mode <local|replicas=N>        (default local)
+--ack-timeout-ms <n>                 (default 5000)
+```
+
+Disk-backed servers always create replication state (standalone +
+WAL on by default); the repl listener binds only when the role is
+leader/replica, `--follow` is present, or `--repl-listen` is given
+explicitly (`off` disables it). In-memory engines enable replication
+only when replication options are supplied. `--role`/`--follow` values
+also accept `--flag=value`.
+
+Library use (Rust): set `EngineOptions.replication =
+Some(Arc<ReplState>)` and drive `esuyo_tsdb::repl::net::start_node`
+with a `NodeConfig { secret, listen_addr, follow_addr }`.
+
+## Raft mode (Phase 6a, opt-in)
+
+`--raft-id <n>` swaps manual `--role`/`--follow` operation for
+automatic leader election and quorum-committed writes (Openraft;
+commit-before-apply over the same WAL and snapshot machinery).
+Raft mode and manual mode are never mixable on one data directory
+(`mode=` in `.repl_state`; mixing is refused at startup), `--role`,
+`--follow`, `--wal-sync none` and non-`local` `--ack-mode` are refused
+in Raft mode, and the legacy ack modes are not consulted — a write is
+acked only after majority commit + apply. Writes to a non-leader fail
+SQLSTATE `25006` naming the leader; unconfirmable writes fail
+`40001` and are never acked as committed.
+
+```text
+--raft-id <n>                          (enables raft mode)
+--raft-peer <id>=<pg>@<raft>           (repeatable; @pg part optional; omit = 1-node cluster)
+--raft-listen <addr>                   (default: own peer addr, else --repl-listen)
+--raft-proxy-peer <id>=<addr>          (repeatable dial override, for scripts/raft_nemesis.py)
+--raft-election-timeout-ms <min>-<max> (default 500-1000)
+--raft-heartbeat-ms <n>                (default 150)
+--raft-read-mode <readindex|lease|none> (default readindex)
+--raft-write-timeout-ms <n>            (0 = derived from election timeouts)
+```
+
+Admin in Raft mode gains `snapshot`, `add-node <id>=<addr>` and
+`remove-node <id>` (joint consensus; no dedicated end-to-end test yet);
+`promote`/`demote` are refused. WAL seqs are raft index + 1 internally;
+status rows report wal-seq space. Full architecture, safety notes
+(including the openraft 0.9.26 no-check-quorum-step-down limitation),
+failure table, exact 3-node + gateway commands and known gaps:
+[`docs/RAFT.md`](RAFT.md).

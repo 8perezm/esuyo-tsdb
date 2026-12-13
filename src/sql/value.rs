@@ -1,0 +1,1024 @@
+//! Result types for the SQL engine: [`Value`], [`ResultSet`],
+//! [`QueryResult`] and [`ExecStats`], plus the shared [`SqlType`] and the
+//! UTC timestamp helpers (parse/format/truncate/extract) used by the
+//! planner, expression evaluator and executor.
+//!
+//! Timestamps are nanoseconds since the Unix epoch (UTC), exactly as stored
+//! by Phase 1. Text rendering follows PostgreSQL conventions: booleans as
+//! `t`/`f`, timestamps as `YYYY-MM-DD HH:MM:SS.ffffff`, and SQL NULL as
+//! `None` from [`ResultSet::to_text_rows`].
+
+use crate::error::{Error, Result};
+use crate::types::{ColumnType, Date};
+
+/// Logical SQL types known to the planner. `Symbol` is the dictionary-encoded
+/// storage type (`VARCHAR`/`TEXT`/`SYMBOL` columns); `Text` is a plain
+/// (momentary) text value such as a string literal or function result.
+/// Both surface as [`Value::Text`] in result sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlType {
+    /// `BOOLEAN`
+    Bool,
+    /// `LONG`/`BIGINT`/`INT`/`INTEGER` (stored as `i64`)
+    Long,
+    /// `DOUBLE`/`FLOAT`/`REAL` (stored as `f64`; NaN is NULL)
+    Float,
+    /// Dictionary-encoded symbol (u32 index); NULL is `u32::MAX`
+    Symbol,
+    /// Plain text (also used for `CAST(x AS VARCHAR)` results)
+    Text,
+    /// `TIMESTAMP` (ns since epoch); NULL is `i64::MIN`
+    Timestamp,
+    /// The type of the `NULL` literal (unknown until unified with a context)
+    Null,
+}
+
+impl SqlType {
+    /// Map a storage column type to its SQL type.
+    pub fn from_column_type(ty: ColumnType) -> Self {
+        match ty {
+            ColumnType::Bool => SqlType::Bool,
+            ColumnType::Long => SqlType::Long,
+            ColumnType::Float => SqlType::Float,
+            ColumnType::Symbol => SqlType::Symbol,
+            ColumnType::Timestamp => SqlType::Timestamp,
+        }
+    }
+
+    /// The storage type backing this SQL type (`Text` is stored as `Symbol`).
+    pub fn to_column_type(self) -> Option<ColumnType> {
+        match self {
+            SqlType::Bool => Some(ColumnType::Bool),
+            SqlType::Long => Some(ColumnType::Long),
+            SqlType::Float => Some(ColumnType::Float),
+            SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
+            SqlType::Timestamp => Some(ColumnType::Timestamp),
+            SqlType::Null => None,
+        }
+    }
+
+    /// Canonical name used in diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SqlType::Bool => "boolean",
+            SqlType::Long => "long",
+            SqlType::Float => "double",
+            SqlType::Symbol => "symbol",
+            SqlType::Text => "text",
+            SqlType::Timestamp => "timestamp",
+            SqlType::Null => "null",
+        }
+    }
+
+    /// Whether this is one of the numeric types (`Long`/`Float`).
+    pub fn is_numeric(self) -> bool {
+        matches!(self, SqlType::Long | SqlType::Float)
+    }
+}
+
+impl std::fmt::Display for SqlType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A single SQL value in a result set.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL NULL (any type).
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// 64-bit integer.
+    Long(i64),
+    /// 64-bit float. NaN is normalized to [`Value::Null`] by the executor.
+    Float(f64),
+    /// Text (symbol columns surface here as their dictionary string).
+    Text(String),
+    /// Timestamp, nanoseconds since the Unix epoch (UTC).
+    Timestamp(i64),
+}
+
+impl Value {
+    /// Whether this value is SQL NULL.
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// Render Postgres-style: `t`/`f` for bools, `YYYY-MM-DD HH:MM:SS.ffffff`
+    /// for timestamps, a plain decimal for numbers, the string itself for
+    /// text, and `None` for NULL (including a NaN float).
+    pub fn to_text(&self) -> Option<String> {
+        match self {
+            Value::Null => None,
+            Value::Bool(b) => Some(if *b { "t".to_string() } else { "f".to_string() }),
+            Value::Long(v) => Some(v.to_string()),
+            Value::Float(v) => {
+                if v.is_nan() {
+                    None
+                } else {
+                    Some(format_float(*v))
+                }
+            }
+            Value::Text(s) => Some(s.clone()),
+            Value::Timestamp(ns) => Some(format_timestamp_ns(*ns)),
+        }
+    }
+}
+
+/// Format an `f64` the Postgres way (Rust's `Display` already matches for
+/// ordinary values, e.g. `10.0` prints as `10`; infinities use PG spelling).
+pub(crate) fn format_float(v: f64) -> String {
+    if v.is_infinite() {
+        if v > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else if v.is_nan() {
+        "NaN".to_string()
+    } else {
+        format!("{v}")
+    }
+}
+
+/// One typed result column, column-wise with `None` for NULLs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResultColumn {
+    /// Boolean column.
+    Bool(Vec<Option<bool>>),
+    /// Long column.
+    Long(Vec<Option<i64>>),
+    /// Float column (NaN is stored as `None`).
+    Float(Vec<Option<f64>>),
+    /// Text column (symbol columns land here).
+    Text(Vec<Option<String>>),
+    /// Timestamp column (ns since epoch).
+    Timestamp(Vec<Option<i64>>),
+}
+
+impl ResultColumn {
+    /// An empty column of the kind backing `ty` (`Symbol`/`Text`/`Null`
+    /// all use the text backing).
+    pub fn empty_for_type(ty: SqlType) -> Self {
+        match ty {
+            SqlType::Bool => ResultColumn::Bool(Vec::new()),
+            SqlType::Long => ResultColumn::Long(Vec::new()),
+            SqlType::Float => ResultColumn::Float(Vec::new()),
+            SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
+            SqlType::Symbol | SqlType::Text | SqlType::Null => ResultColumn::Text(Vec::new()),
+        }
+    }
+
+    /// Number of values in the column.
+    pub fn len(&self) -> usize {
+        match self {
+            ResultColumn::Bool(v) => v.len(),
+            ResultColumn::Long(v) => v.len(),
+            ResultColumn::Float(v) => v.len(),
+            ResultColumn::Text(v) => v.len(),
+            ResultColumn::Timestamp(v) => v.len(),
+        }
+    }
+
+    /// Whether the column has no values.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reserve capacity for `additional` more values (avoids repeated
+    /// realloc-copy growth when building from known-size rows).
+    pub fn reserve(&mut self, additional: usize) {
+        match self {
+            ResultColumn::Bool(v) => v.reserve(additional),
+            ResultColumn::Long(v) => v.reserve(additional),
+            ResultColumn::Float(v) => v.reserve(additional),
+            ResultColumn::Text(v) => v.reserve(additional),
+            ResultColumn::Timestamp(v) => v.reserve(additional),
+        }
+    }
+
+    /// Append one value, converting between compatible numeric types and
+    /// mapping float NaN / timestamp `i64::MIN` sentinels to NULLs.
+    pub fn append_value(&mut self, value: Value) -> Result<()> {
+        column_append(self, value)
+    }
+}
+
+/// A query result set: column names plus column-wise typed data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultSet {
+    /// Output column names, in order.
+    pub column_names: Vec<String>,
+    /// Column-wise data, aligned with `column_names`.
+    pub columns: Vec<ResultColumn>,
+}
+
+impl ResultSet {
+    /// Build a result set from row-wise values (used after sorting,
+    /// distinct/group finalization, and by tests).
+    pub fn from_rows(
+        column_names: Vec<String>,
+        types: &[SqlType],
+        rows: Vec<Vec<Value>>,
+    ) -> Result<Self> {
+        let mut columns: Vec<ResultColumn> = types
+            .iter()
+            .map(|ty| ResultColumn::empty_for_type(*ty))
+            .collect();
+        for column in &mut columns {
+            column.reserve(rows.len());
+        }
+        for row in &rows {
+            if row.len() != columns.len() {
+                return Err(Error::TypeError(format!(
+                    "result row has {} values but {} columns were declared",
+                    row.len(),
+                    columns.len()
+                )));
+            }
+            for (column, value) in columns.iter_mut().zip(row.iter()) {
+                column_append(column, value.clone())?;
+            }
+        }
+        Ok(ResultSet {
+            column_names,
+            columns,
+        })
+    }
+
+    /// [`ResultSet::from_rows`] consuming the rows: values move into
+    /// the columns instead of cloning (text values would otherwise be
+    /// allocated twice — once building the row, once here). Phase 7c
+    /// Q11: on 100k-row results the extra clone pass was measurable.
+    pub(crate) fn from_owned_rows(
+        column_names: Vec<String>,
+        types: &[SqlType],
+        rows: Vec<Vec<Value>>,
+    ) -> Result<Self> {
+        let mut columns: Vec<ResultColumn> = types
+            .iter()
+            .map(|ty| ResultColumn::empty_for_type(*ty))
+            .collect();
+        for column in &mut columns {
+            column.reserve(rows.len());
+        }
+        for row in rows {
+            if row.len() != columns.len() {
+                return Err(Error::TypeError(format!(
+                    "result row has {} values but {} columns were declared",
+                    row.len(),
+                    columns.len()
+                )));
+            }
+            for (column, value) in columns.iter_mut().zip(row) {
+                column_append(column, value)?;
+            }
+        }
+        Ok(ResultSet {
+            column_names,
+            columns,
+        })
+    }
+
+    /// An empty result set with the given shape.
+    pub fn empty(column_names: Vec<String>, types: &[SqlType]) -> Self {
+        ResultSet {
+            columns: types
+                .iter()
+                .map(|ty| ResultColumn::empty_for_type(*ty))
+                .collect(),
+            column_names,
+        }
+    }
+
+    /// Number of rows.
+    pub fn row_count(&self) -> usize {
+        self.columns.first().map_or(0, ResultColumn::len)
+    }
+
+    /// Number of columns.
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Column names.
+    pub fn column_names(&self) -> &[String] {
+        &self.column_names
+    }
+
+    /// Column-wise data.
+    pub fn column_data(&self) -> &[ResultColumn] {
+        &self.columns
+    }
+
+    /// Materialize the result row-wise as [`Value`]s.
+    pub fn rows(&self) -> Vec<Vec<Value>> {
+        let n = self.row_count();
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for column in &self.columns {
+                row.push(column_value(column, i));
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    /// Render every value Postgres-style: bools as `t`/`f`, timestamps as
+    /// `YYYY-MM-DD HH:MM:SS.ffffff`, NULL as `None`.
+    pub fn to_text_rows(&self) -> Vec<Vec<Option<String>>> {
+        let n = self.row_count();
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for column in &self.columns {
+                row.push(column_value(column, i).to_text());
+            }
+            rows.push(row);
+        }
+        rows
+    }
+}
+
+pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
+    match column {
+        ResultColumn::Bool(v) => match v.get(i) {
+            Some(Some(b)) => Value::Bool(*b),
+            _ => Value::Null,
+        },
+        ResultColumn::Long(v) => match v.get(i) {
+            Some(Some(x)) => Value::Long(*x),
+            _ => Value::Null,
+        },
+        ResultColumn::Float(v) => match v.get(i) {
+            Some(Some(x)) => Value::Float(*x),
+            _ => Value::Null,
+        },
+        ResultColumn::Text(v) => match v.get(i) {
+            Some(Some(s)) => Value::Text(s.clone()),
+            _ => Value::Null,
+        },
+        ResultColumn::Timestamp(v) => match v.get(i) {
+            Some(Some(x)) => Value::Timestamp(*x),
+            _ => Value::Null,
+        },
+    }
+}
+
+pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<()> {
+    match column {
+        ResultColumn::Bool(v) => match value {
+            Value::Null => v.push(None),
+            Value::Bool(b) => v.push(Some(b)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a boolean result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::Long(v) => match value {
+            Value::Null => v.push(None),
+            // `i64::MIN` is a genuine long value here (the result column
+            // is `Option`-based); the storage-slice sentinel only applies
+            // to borrowed column data.
+            Value::Long(x) => v.push(Some(x)),
+            Value::Float(f) => v.push(Some(float_to_i64_trunc(f)?)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a long result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::Float(v) => match value {
+            Value::Null => v.push(None),
+            Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f) }),
+            Value::Long(x) => v.push(Some(x as f64)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a float result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::Text(v) => match value {
+            Value::Null => v.push(None),
+            Value::Text(s) => v.push(Some(s)),
+            // Any other value rendered as text (defensive; the executor
+            // normally produces Text here already).
+            other => v.push(other.to_text()),
+        },
+        ResultColumn::Timestamp(v) => match value {
+            Value::Null => v.push(None),
+            Value::Timestamp(x) => v.push(if x == i64::MIN { None } else { Some(x) }),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a timestamp result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+    }
+    Ok(())
+}
+
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Long(_) => "long",
+        Value::Float(_) => "double",
+        Value::Text(_) => "text",
+        Value::Timestamp(_) => "timestamp",
+    }
+}
+
+/// Truncating float->long conversion with range/finiteness checks.
+pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
+    if !f.is_finite() {
+        return Err(Error::TypeError(format!(
+            "cannot cast non-finite double {f} to long"
+        )));
+    }
+    // 2^63 is exactly representable; -2^63 is i64::MIN.
+    if f >= 9_223_372_036_854_775_808.0 || f < -9_223_372_036_854_775_808.0 {
+        return Err(Error::Overflow(format!("double {f} is out of long range")));
+    }
+    Ok(f.trunc() as i64)
+}
+
+/// The result of [`crate::Engine::execute`]: either a result set or a
+/// command completion tag (Postgres-style, e.g. `INSERT`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryResult {
+    /// A `SELECT` (or `INSERT ... SELECT`'s inner query) result.
+    Rows(ResultSet),
+    /// A DDL/DML statement that produces no rows.
+    Command {
+        /// Command tag, e.g. `CREATE TABLE`, `INSERT`, `DROP TABLE`.
+        tag: String,
+        /// Rows affected (rows inserted for `INSERT`; 0 for DDL).
+        rows_affected: u64,
+    },
+}
+
+impl QueryResult {
+    /// Rows affected for a command result, `None` for a row result.
+    pub fn rows_affected(&self) -> Option<u64> {
+        match self {
+            QueryResult::Rows(_) => None,
+            QueryResult::Command { rows_affected, .. } => Some(*rows_affected),
+        }
+    }
+
+    /// The result set, if this is a row result.
+    pub fn as_rows(&self) -> Option<&ResultSet> {
+        match self {
+            QueryResult::Rows(rs) => Some(rs),
+            QueryResult::Command { .. } => None,
+        }
+    }
+}
+
+/// Observability for one query execution, returned by
+/// [`crate::Engine::execute_with_stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecStats {
+    /// Partitions existing for the scanned table before pruning.
+    pub partitions_total: usize,
+    /// Partitions actually scanned after date-range pruning (0 when an
+    /// unknown-symbol predicate short-circuits the scan).
+    pub partitions_scanned: usize,
+    /// Rows across the scanned partitions (before filtering).
+    pub rows_scanned: u64,
+    /// Column files opened (on-disk tables), in first-open order, deduped.
+    /// For in-memory tables this lists the referenced columns instead.
+    pub columns_opened: Vec<String>,
+    /// Rows materialised into a full join-output relation by the
+    /// materialised join executor. Zero when the streaming join
+    /// pipeline handled every join in the query (its memory is bounded
+    /// by chunk size plus the build side, never by probe rows).
+    pub materialised_join_rows: u64,
+    /// Rows skipped by binary-search timestamp narrowing (sorted
+    /// attribute) in scanned partitions.
+    pub rows_skipped_by_ts_search: u64,
+    /// Rows skipped by the grouped symbol index (`sym = 'X'` /
+    /// `sym IN (...)` fast path) in scanned partitions.
+    pub rows_skipped_by_group_index: u64,
+    /// Right-side rows examined by an ASOF/LT join (binary-search probes
+    /// plus candidates checked). On the direct on-disk path this stays
+    /// far below the right table's row count for a small left side.
+    pub asof_right_rows_examined: u64,
+}
+
+// ---------------------------------------------------------------------------
+// UTC calendar helpers (proleptic Gregorian, Howard Hinnant's algorithms)
+// ---------------------------------------------------------------------------
+
+/// Nanoseconds in one UTC day.
+pub(crate) const NS_PER_DAY: i64 = 86_400 * 1_000_000_000;
+const NS_PER_SECOND: i64 = 1_000_000_000;
+
+/// Days since the Unix epoch for a civil date (Hinnant's `days_from_civil`).
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (month + 9) % 12; // [0, 11], Mar=0
+    let doy = (153 * mp + 2) / 5 + day - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Civil date for a day count since the Unix epoch (inverse of
+/// [`days_from_civil`]).
+pub(crate) fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11], Mar=0
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// One-entry thread-local civil-date caches (Phase 7d item 4):
+/// COPY/INSERT ingest converts the same calendar date for every
+/// row in a batch, and both conversion directions are a handful
+/// of i64 divisions each. Keyed exactly (packed y/m/d, resp. day
+/// count); only validated in-range dates are stored, so a hit is
+/// always identical to recomputing. Pure functions, no behaviour
+/// change beyond speed.
+fn pack_ymd(year: i64, month: i64, day: i64) -> u64 {
+    ((year as u64) << 14) | ((month as u64) << 7) | (day as u64)
+}
+
+fn unpack_ymd(packed: u64) -> (i64, i64, i64) {
+    (
+        (packed >> 14) as i64,
+        ((packed >> 7) & 0x7f) as i64,
+        (packed & 0x7f) as i64,
+    )
+}
+
+thread_local! {
+    /// (packed y/m/d, days since epoch) of the last validated date.
+    static DAYS_FROM_CIVIL_CACHE: std::cell::Cell<(u64, i64)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// (day count, packed y/m/d) of the last in-range conversion.
+    static CIVIL_FROM_DAYS_CACHE: std::cell::Cell<(i64, u64)> =
+        const { std::cell::Cell::new((i64::MAX, 0)) };
+}
+
+/// [`days_from_civil`] behind the one-entry cache plus the same
+/// `Date::new` validation the fast timestamp parser applied.
+/// `None` = invalid date.
+fn days_from_civil_validated(year: i64, month: i64, day: i64) -> Option<i64> {
+    let key = pack_ymd(year, month, day);
+    if let Some(days) = DAYS_FROM_CIVIL_CACHE.with(|c| {
+        let (k, d) = c.get();
+        if k == key && k != 0 {
+            Some(d)
+        } else {
+            None
+        }
+    }) {
+        return Some(days);
+    }
+    Date::new(year as u16, month as u8, day as u8).ok()?;
+    let days = days_from_civil(year, month, day);
+    DAYS_FROM_CIVIL_CACHE.with(|c| c.set((key, days)));
+    Some(days)
+}
+
+/// [`civil_from_days`] behind the one-entry cache (in-range
+/// results only; out-of-range days recompute each time and keep
+/// the caller's range error identical).
+fn civil_from_days_cached(days: i64) -> (i64, u32, u32) {
+    if let Some(packed) = CIVIL_FROM_DAYS_CACHE.with(|c| {
+        let (d, p) = c.get();
+        if d == days && p != 0 {
+            Some(p)
+        } else {
+            None
+        }
+    }) {
+        let (y, m, d) = unpack_ymd(packed);
+        return (y, m as u32, d as u32);
+    }
+    let out = civil_from_days(days);
+    if (0..=9999).contains(&out.0) {
+        CIVIL_FROM_DAYS_CACHE
+            .with(|c| c.set((days, pack_ymd(out.0, i64::from(out.1), i64::from(out.2)))));
+    }
+    out
+}
+
+/// Start (ns since epoch) of the UTC day containing `ns`.
+pub(crate) fn start_of_day_ns(ns: i64) -> i64 {
+    ns.div_euclid(NS_PER_DAY).saturating_mul(NS_PER_DAY)
+}
+
+/// Start (ns since epoch) of a partition date.
+pub(crate) fn day_start_ns(date: Date) -> i64 {
+    days_from_civil(
+        i64::from(date.year()),
+        i64::from(date.month()),
+        i64::from(date.day()),
+    )
+    .saturating_mul(NS_PER_DAY)
+}
+
+/// The UTC partition date containing timestamp `ns`.
+pub(crate) fn date_of_timestamp_ns(ns: i64) -> Result<Date> {
+    let days = ns.div_euclid(NS_PER_DAY);
+    let (year, month, day) = civil_from_days_cached(days);
+    if !(0..=9999).contains(&year) {
+        return Err(Error::InvalidDate(format!(
+            "timestamp {ns} is outside the supported date range"
+        )));
+    }
+    Date::new(year as u16, month as u8, day as u8)
+}
+
+/// Split `ns` into civil date and time-of-day components.
+fn split_ns(ns: i64) -> (i64, u32, u32, i64, i64, i64, i64) {
+    // (year, month, day, hour, minute, second, subsecond nanoseconds)
+    let days = ns.div_euclid(NS_PER_DAY);
+    let rem = ns.rem_euclid(NS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    let secs = rem / NS_PER_SECOND;
+    let sub = rem % NS_PER_SECOND;
+    (
+        year,
+        month,
+        day,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60,
+        sub,
+    )
+}
+
+/// Parse a timestamp string to ns since the epoch (UTC). Accepts
+/// `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS[.fraction]` and the `T` separator
+/// variant, with an optional trailing `Z`.
+/// Fast path for the canonical `YYYY-MM-DD[ T]HH:MM:SS[.frac][Z]`
+/// shape (the COPY/INSERT ingest hot loop). Returns `None` for any
+/// other shape; the caller falls back to the general parser.
+fn parse_timestamp_fast(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let dig = |i: usize| -> Option<i64> {
+        let c = *b.get(i)?;
+        if c.is_ascii_digit() {
+            Some((c - b'0') as i64)
+        } else {
+            None
+        }
+    };
+    let num2 = |i: usize| -> Option<i64> { Some(dig(i)? * 10 + dig(i + 1)?) };
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b' ' && b[10] != b'T')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = dig(0)? * 1000 + dig(1)? * 100 + dig(2)? * 10 + dig(3)?;
+    let month = num2(5)?;
+    let day = num2(8)?;
+    let hour = num2(11)?;
+    let minute = num2(14)?;
+    let second = num2(17)?;
+    let mut sub_ns: i64 = 0;
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        let mut val: i64 = 0;
+        let mut scale: i64 = 100_000_000;
+        while let Some(c) = b.get(idx) {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            if idx - start < 9 {
+                val += ((c - b'0') as i64) * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == start || idx - start > 9 {
+            return None;
+        }
+        sub_ns = val;
+    }
+    if idx < b.len() && !(b.len() - idx == 1 && (b[idx] == b'Z' || b[idx] == b'z')) {
+        return None;
+    }
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil_validated(year, month, day)?;
+    Some(
+        days.saturating_mul(NS_PER_DAY)
+            .saturating_add((hour * 3600 + minute * 60 + second).saturating_mul(NS_PER_SECOND))
+            .saturating_add(sub_ns),
+    )
+}
+
+pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
+    if let Some(ns) = parse_timestamp_fast(text.trim()) {
+        return Ok(ns);
+    }
+    let invalid = || {
+        Error::TypeError(format!(
+            "invalid timestamp literal: {text:?} (expected YYYY-MM-DD[ HH:MM:SS[.ffffff]])"
+        ))
+    };
+    let text = text.trim();
+    let text = text
+        .strip_suffix('Z')
+        .or_else(|| text.strip_suffix('z'))
+        .unwrap_or(text);
+    if text.is_empty() {
+        return Err(invalid());
+    }
+    // Split date and optional time on 'T' or the first space after the date.
+    let (date_part, time_part) = match text.find('T') {
+        Some(pos) => (&text[..pos], Some(&text[pos + 1..])),
+        None => match text.find(' ') {
+            Some(pos) => (&text[..pos], Some(text[pos + 1..].trim())),
+            None => (text, None),
+        },
+    };
+    let mut date_fields = date_part.split('-');
+    let year: i64 = date_fields
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(invalid)?;
+    let month: i64 = date_fields
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(invalid)?;
+    let day: i64 = date_fields
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(invalid)?;
+    if date_fields.next().is_some() || !(0..=9999).contains(&year) {
+        return Err(invalid());
+    }
+    let date = Date::new(year as u16, month as u8, day as u8).map_err(|_| invalid())?;
+    let days = days_from_civil(
+        i64::from(date.year()),
+        i64::from(date.month()),
+        i64::from(date.day()),
+    );
+    let mut secs: i64 = 0;
+    let mut sub_ns: i64 = 0;
+    let mut offset_ns: i64 = 0;
+    if let Some(time) = time_part {
+        if time.is_empty() {
+            return Err(invalid());
+        }
+        // Optional numeric timezone offset ±HH[:MM[:SS]] / ±HHMM / ±HH
+        // (PG interval-style). Convert to UTC by subtracting the offset.
+        let (time, offset_ns_inner) = {
+            let mut found: Option<usize> = None;
+            for (i, b) in time.bytes().enumerate() {
+                if (b == b'+' || b == b'-') && i > 0 {
+                    found = Some(i);
+                    break;
+                }
+            }
+            match found {
+                Some(pos) => {
+                    let suffix = time[pos..].trim();
+                    let sign: i64 = if suffix.starts_with('-') { -1 } else { 1 };
+                    let body = &suffix[1..];
+                    if body.is_empty() {
+                        return Err(invalid());
+                    }
+                    let parse_part =
+                        |s: &str| -> Result<i64> { s.parse::<i64>().map_err(|_| invalid()) };
+                    let (oh, om, os): (i64, i64, i64) = if body.contains(':') {
+                        let mut it = body.split(':');
+                        let h = parse_part(it.next().unwrap_or(""))?;
+                        let m = match it.next() {
+                            Some(s) => parse_part(s)?,
+                            None => 0,
+                        };
+                        let s = match it.next() {
+                            Some(x) => parse_part(x)?,
+                            None => 0,
+                        };
+                        if it.next().is_some() {
+                            return Err(invalid());
+                        }
+                        (h, m, s)
+                    } else if body.len() == 4 {
+                        (parse_part(&body[..2])?, parse_part(&body[2..])?, 0)
+                    } else if body.len() <= 2 {
+                        (parse_part(body)?, 0, 0)
+                    } else {
+                        return Err(invalid());
+                    };
+                    if !(0..24).contains(&oh) || !(0..60).contains(&om) || !(0..60).contains(&os) {
+                        return Err(invalid());
+                    }
+                    let off = sign
+                        .saturating_mul(
+                            oh.saturating_mul(3600)
+                                .saturating_add(om.saturating_mul(60))
+                                .saturating_add(os),
+                        )
+                        .saturating_mul(NS_PER_SECOND);
+                    (&time[..pos], off)
+                }
+                None => (time, 0),
+            }
+        };
+        offset_ns = offset_ns_inner;
+        let mut fields = time.split(':');
+        let hour: i64 = fields
+            .next()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(invalid)?;
+        let minute: i64 = fields
+            .next()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(invalid)?;
+        let second_field = fields.next().unwrap_or("0");
+        if fields.next().is_some() || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+            return Err(invalid());
+        }
+        let (second_str, frac_str) = match second_field.trim().split_once('.') {
+            Some((s, f)) => (s, Some(f)),
+            None => (second_field.trim(), None),
+        };
+        let second: i64 = second_str.parse().map_err(|_| invalid())?;
+        if !(0..60).contains(&second) {
+            return Err(invalid());
+        }
+        secs = hour * 3600 + minute * 60 + second;
+        if let Some(frac) = frac_str {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let mut digits = String::with_capacity(9);
+            for b in frac.bytes().take(9) {
+                digits.push(char::from(b));
+            }
+            while digits.len() < 9 {
+                digits.push('0');
+            }
+            sub_ns = digits.parse().map_err(|_| invalid())?;
+        }
+    }
+    Ok(days
+        .saturating_mul(NS_PER_DAY)
+        .saturating_add(secs.saturating_mul(NS_PER_SECOND))
+        .saturating_add(sub_ns)
+        .saturating_sub(offset_ns))
+}
+
+/// Format timestamp `ns` as `YYYY-MM-DD HH:MM:SS.ffffff` (microsecond
+/// precision, truncating sub-microsecond digits).
+pub(crate) fn format_timestamp_ns(ns: i64) -> String {
+    let (year, month, day, hour, minute, second, sub) = split_ns(ns);
+    format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:06}",
+        sub / 1_000
+    )
+}
+
+/// `date_trunc(unit, ts)` for `second`/`minute`/`hour`/`day` (UTC).
+pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
+    let unit = unit.trim().to_ascii_lowercase();
+    if unit == "day" || unit == "days" {
+        return Ok(start_of_day_ns(ns));
+    }
+    let width = match unit.as_str() {
+        "second" | "seconds" => NS_PER_SECOND,
+        "minute" | "minutes" => 60 * NS_PER_SECOND,
+        "hour" | "hours" => 3600 * NS_PER_SECOND,
+        "day" | "days" => NS_PER_DAY,
+        other => {
+            return Err(Error::Unsupported(format!(
+                "date_trunc unit {other:?} (supported: second, minute, hour, day)"
+            )))
+        }
+    };
+    Ok(ns - ns.rem_euclid(width))
+}
+
+/// `extract(part FROM ts)` for year/month/day/hour/minute/second (UTC).
+pub(crate) fn extract_part_ns(part: &str, ns: i64) -> Result<i64> {
+    let part = part.trim().to_ascii_lowercase();
+    let (year, month, day, hour, minute, second, _) = split_ns(ns);
+    match part.as_str() {
+        "year" | "years" => Ok(year),
+        "month" | "months" => Ok(i64::from(month)),
+        "day" | "days" => Ok(i64::from(day)),
+        "hour" | "hours" => Ok(hour),
+        "minute" | "minutes" => Ok(minute),
+        "second" | "seconds" => Ok(second),
+        other => Err(Error::Unsupported(format!(
+            "extract part {other:?} (supported: year, month, day, hour, minute, second)"
+        ))),
+    }
+}
+
+/// Current time as ns since the Unix epoch.
+pub(crate) fn now_ns() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_parse_format_round_trip() {
+        let ns = parse_timestamp_ns("2026-12-11").expect("date only");
+        assert_eq!(format_timestamp_ns(ns), "2026-12-11 00:00:00.000000");
+        let ns2 = parse_timestamp_ns("2026-12-11T10:20:30.123456").expect("with T");
+        assert_eq!(format_timestamp_ns(ns2), "2026-12-11 10:20:30.123456");
+        assert_eq!(
+            ns2 - ns,
+            (10 * 3600 + 20 * 60 + 30) * NS_PER_SECOND + 123_456_000
+        );
+        let ns3 = parse_timestamp_ns("2026-12-11 10:20:30.5Z").expect("space + Z");
+        assert_eq!(format_timestamp_ns(ns3), "2026-12-11 10:20:30.500000");
+        let off = parse_timestamp_ns("2026-12-11T12:00:00+02:00").expect("offset");
+        assert_eq!(format_timestamp_ns(off), "2026-12-11 10:00:00.000000");
+        let off2 = parse_timestamp_ns("2026-12-11T05:00:00-0500").expect("offset2");
+        assert_eq!(format_timestamp_ns(off2), "2026-12-11 10:00:00.000000");
+        assert!(parse_timestamp_ns("2026-12-11T10:00:00+25:00").is_err());
+        assert!(parse_timestamp_ns("2026-13-01").is_err());
+        assert!(parse_timestamp_ns("2026-02-30").is_err());
+        assert!(parse_timestamp_ns("nonsense").is_err());
+        assert!(parse_timestamp_ns("2026-12-11 25:00:00").is_err());
+        // Pre-epoch timestamps round-trip through euclid division.
+        let neg = parse_timestamp_ns("1969-12-31 23:59:59").expect("pre epoch");
+        assert_eq!(neg, -NS_PER_SECOND);
+        assert_eq!(format_timestamp_ns(neg), "1969-12-31 23:59:59.000000");
+        assert_eq!(
+            date_of_timestamp_ns(ns2).expect("date"),
+            Date::new(2026, 12, 11).expect("date")
+        );
+        assert_eq!(start_of_day_ns(ns2), ns);
+    }
+
+    #[test]
+    fn date_trunc_and_extract_parts() {
+        let ns = parse_timestamp_ns("2026-12-11 10:20:30.123456").expect("ts");
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("day", ns).expect("day")),
+            "2026-12-11 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("hour", ns).expect("hour")),
+            "2026-12-11 10:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("minute", ns).expect("minute")),
+            "2026-12-11 10:20:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("second", ns).expect("second")),
+            "2026-12-11 10:20:30.000000"
+        );
+        assert!(date_trunc_ns("week", ns).is_err());
+        assert_eq!(extract_part_ns("year", ns).expect("year"), 2026);
+        assert_eq!(extract_part_ns("month", ns).expect("month"), 12);
+        assert_eq!(extract_part_ns("day", ns).expect("day"), 11);
+        assert_eq!(extract_part_ns("hour", ns).expect("hour"), 10);
+        assert_eq!(extract_part_ns("minute", ns).expect("minute"), 20);
+        assert_eq!(extract_part_ns("second", ns).expect("second"), 30);
+        assert!(extract_part_ns("quarter", ns).is_err());
+    }
+
+    #[test]
+    fn value_text_rendering() {
+        assert_eq!(Value::Bool(true).to_text(), Some("t".to_string()));
+        assert_eq!(Value::Bool(false).to_text(), Some("f".to_string()));
+        assert_eq!(Value::Null.to_text(), None);
+        assert_eq!(Value::Float(f64::NAN).to_text(), None);
+        assert_eq!(Value::Float(10.0).to_text(), Some("10".to_string()));
+        assert_eq!(Value::Float(1.5).to_text(), Some("1.5".to_string()));
+        assert_eq!(Value::Long(-3).to_text(), Some("-3".to_string()));
+    }
+}
