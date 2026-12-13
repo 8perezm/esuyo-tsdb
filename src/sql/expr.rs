@@ -18,7 +18,10 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
-use crate::types::{ColumnSlice, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL};
+use crate::types::{
+    checked_int, checked_short, ColumnSlice, INT_NULL, LONG_NULL, SHORT_NULL, SYMBOL_NULL,
+    TIMESTAMP_NULL,
+};
 
 use super::catalog::SymSnapshot;
 use super::value::{
@@ -897,6 +900,38 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 scalar_kind(s)
             ))),
         },
+        SqlType::Short => match s {
+            ScalarRef::Long(v) => Ok(Value::Long(i64::from(checked_short(v)?))),
+            ScalarRef::Float(f) => Ok(Value::Long(i64::from(checked_short(float_to_i64_round(
+                f,
+            )?)?))),
+            ScalarRef::Text(t) => {
+                let t = t.trim();
+                let n: i64 = t.parse().map_err(|_| {
+                    Error::TypeError(format!("invalid input syntax for type smallint: {t:?}"))
+                })?;
+                Ok(Value::Long(i64::from(checked_short(n)?)))
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to smallint",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::Int => match s {
+            ScalarRef::Long(v) => Ok(Value::Long(i64::from(checked_int(v)?))),
+            ScalarRef::Float(f) => Ok(Value::Long(i64::from(checked_int(float_to_i64_round(f)?)?))),
+            ScalarRef::Text(t) => {
+                let t = t.trim();
+                let n: i64 = t.parse().map_err(|_| {
+                    Error::TypeError(format!("invalid input syntax for type integer: {t:?}"))
+                })?;
+                Ok(Value::Long(i64::from(checked_int(n)?)))
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to integer",
+                scalar_kind(s)
+            ))),
+        },
         SqlType::Long => match s {
             ScalarRef::Long(v) => Ok(Value::Long(v)),
             ScalarRef::Float(f) => Ok(Value::Long(float_to_i64_round(f)?)),
@@ -908,6 +943,32 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             }
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to long",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::Real => match s {
+            ScalarRef::Long(v) => Ok(Value::Float(f64::from(v as f32))),
+            ScalarRef::Float(f) => {
+                if f.is_nan() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Float(f64::from(f as f32)))
+                }
+            }
+            ScalarRef::Text(t) => {
+                let t = t.trim();
+                t.parse::<f32>()
+                    .map(|f| {
+                        if f.is_nan() {
+                            Value::Null
+                        } else {
+                            Value::Float(f64::from(f))
+                        }
+                    })
+                    .map_err(|_| Error::TypeError(format!("invalid real literal: {t:?}")))
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to real",
                 scalar_kind(s)
             ))),
         },
@@ -1038,7 +1099,7 @@ pub fn apply_binary_scalar(
                 .ok_or_else(|| overflow_err("timestamp difference overflowed"));
         }
         if left_ty == SqlType::Timestamp
-            && right_ty == SqlType::Long
+            && right_ty.is_integer()
             && matches!(op, BinaryOp::Plus | BinaryOp::Minus)
         {
             let a = scalar_to_timestamp(l)?.unwrap_or(0);
@@ -1055,7 +1116,7 @@ pub fn apply_binary_scalar(
                 .map(Value::Timestamp)
                 .ok_or_else(|| overflow_err("timestamp arithmetic overflowed"));
         }
-        if left_ty == SqlType::Long && right_ty == SqlType::Timestamp && op == BinaryOp::Plus {
+        if left_ty.is_integer() && right_ty == SqlType::Timestamp && op == BinaryOp::Plus {
             let a = scalar_as_i64(l).unwrap_or(0);
             let b = scalar_to_timestamp(r)?.unwrap_or(0);
             return a
@@ -1067,6 +1128,32 @@ pub fn apply_binary_scalar(
         return Err(Error::TypeError(format!(
             "operator {op:?} is not defined for timestamp operands"
         )));
+    }
+    if result_ty == SqlType::Real {
+        // Real arithmetic: compute in f64, round the result to f32
+        // once (identical rounding in the typed kernel avoids
+        // scalar/kernel divergence). NaN -> NULL; ±Inf preserved.
+        let a = scalar_as_f64(l)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let b = scalar_as_f64(r)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let out = match op {
+            BinaryOp::Plus => a + b,
+            BinaryOp::Minus => a - b,
+            BinaryOp::Multiply => a * b,
+            BinaryOp::Divide => a / b,
+            BinaryOp::Modulo => a % b,
+            _ => {
+                return Err(Error::TypeError(
+                    "internal: non-arithmetic operator in arithmetic".into(),
+                ))
+            }
+        };
+        return Ok(if out.is_nan() {
+            Value::Null
+        } else {
+            Value::Float(f64::from(out as f32))
+        });
     }
     if result_ty == SqlType::Float {
         let a = scalar_as_f64(l)
@@ -1112,8 +1199,16 @@ pub fn apply_binary_scalar(
             ))
         }
     };
-    out.map(Value::Long)
-        .ok_or_else(|| overflow_err("integer arithmetic overflowed"))
+    let v = out.ok_or_else(|| overflow_err("integer arithmetic overflowed"))?;
+    // Width check for integer/real-promoted results: an Int result
+    // (e.g. `int4 + int4`, `smallint + smallint`) is checked in i32
+    // and overflows as `22003` ("integer out of range"), exactly like
+    // PG. Long results keep the i64 checked-arithmetic error above.
+    match result_ty {
+        SqlType::Int => Ok(Value::Long(i64::from(checked_int(v)?))),
+        SqlType::Short => Ok(Value::Long(i64::from(checked_short(v)?))),
+        _ => Ok(Value::Long(v)),
+    }
 }
 
 /// Apply a unary operator to a scalar.
@@ -1271,7 +1366,7 @@ pub fn apply_function_scalar(
                 ScalarRef::Long(d) => d,
                 _ => return Err(Error::TypeError("round digits must be a long".into())),
             };
-            if ty == SqlType::Float {
+            if matches!(ty, SqlType::Float | SqlType::Real) {
                 let xf = scalar_as_f64(x)
                     .ok_or_else(|| Error::TypeError("round requires a numeric argument".into()))?;
                 let d = digits.clamp(-30, 30) as i32;
@@ -1301,7 +1396,7 @@ pub fn apply_function_scalar(
             if x.is_null() {
                 return Ok(Value::Null);
             }
-            if ty == SqlType::Float {
+            if matches!(ty, SqlType::Float | SqlType::Real) {
                 let xf = scalar_as_f64(x).ok_or_else(|| {
                     Error::TypeError("floor/ceil require a numeric argument".into())
                 })?;
@@ -1937,7 +2032,7 @@ pub fn apply_function_scalar(
                 ScalarRef::Long(d) => d,
                 _ => return Err(Error::TypeError("trunc digits must be a long".into())),
             };
-            if ty == SqlType::Float {
+            if matches!(ty, SqlType::Float | SqlType::Real) {
                 let xf = scalar_as_f64(x)
                     .ok_or_else(|| Error::TypeError("trunc requires a numeric argument".into()))?;
                 let d = digits.clamp(-30, 30) as i32;
@@ -2151,10 +2246,19 @@ pub enum Vector<'a> {
     BoolSlice(&'a [u8]),
     /// Bool values from an expression.
     BoolVec(Vec<Option<bool>>),
+    /// Short column borrowed from storage (`i16::MIN` is NULL);
+    /// scalars widen to `Long` on extraction (task N2).
+    ShortSlice(&'a [i16]),
+    /// Int column borrowed from storage (`i32::MIN` is NULL);
+    /// scalars widen to `Long` on extraction.
+    IntSlice(&'a [i32]),
     /// Long column borrowed from storage (`i64::MIN` is NULL).
     LongSlice(&'a [i64]),
     /// Long values from an expression.
     LongVec(Vec<Option<i64>>),
+    /// Real column borrowed from storage (NaN is NULL); scalars widen
+    /// to `Float(f64)` on extraction.
+    RealSlice(&'a [f32]),
     /// Float column borrowed from storage (NaN is NULL).
     FloatSlice(&'a [f64]),
     /// Float values from an expression.
@@ -2204,12 +2308,24 @@ impl<'a> Vector<'a> {
                 Some(Some(b)) => ScalarRef::Bool(*b),
                 _ => ScalarRef::Null,
             },
+            Vector::ShortSlice(v) => match v.get(i) {
+                Some(x) if *x != SHORT_NULL => ScalarRef::Long(i64::from(*x)),
+                _ => ScalarRef::Null,
+            },
+            Vector::IntSlice(v) => match v.get(i) {
+                Some(x) if *x != INT_NULL => ScalarRef::Long(i64::from(*x)),
+                _ => ScalarRef::Null,
+            },
             Vector::LongSlice(v) => match v.get(i) {
                 Some(x) if *x != LONG_NULL => ScalarRef::Long(*x),
                 _ => ScalarRef::Null,
             },
             Vector::LongVec(v) => match v.get(i) {
                 Some(Some(x)) => ScalarRef::Long(*x),
+                _ => ScalarRef::Null,
+            },
+            Vector::RealSlice(v) => match v.get(i) {
+                Some(x) if !x.is_nan() => ScalarRef::Float(f64::from(*x)),
                 _ => ScalarRef::Null,
             },
             Vector::FloatSlice(v) => match v.get(i) {
@@ -2291,17 +2407,11 @@ impl<'a> ChunkView<'a> {
             .ok_or_else(|| Error::UnknownColumn(format!("column index {idx}")))?;
         Ok(match slice {
             ChunkCol::Storage(ColumnSlice::Bool(v)) => Vector::BoolSlice(v),
+            ChunkCol::Storage(ColumnSlice::Short(v)) => Vector::ShortSlice(v),
+            ChunkCol::Storage(ColumnSlice::Int(v)) => Vector::IntSlice(v),
             ChunkCol::Storage(ColumnSlice::Long(v)) => Vector::LongSlice(v),
+            ChunkCol::Storage(ColumnSlice::Real(v)) => Vector::RealSlice(v),
             ChunkCol::Storage(ColumnSlice::Float(v)) => Vector::FloatSlice(v),
-            // Dedicated Short/Int/Real SQL vectors land in task N2;
-            // these storage types are unreachable from DDL until then.
-            ChunkCol::Storage(ColumnSlice::Short(_))
-            | ChunkCol::Storage(ColumnSlice::Int(_))
-            | ChunkCol::Storage(ColumnSlice::Real(_)) => {
-                return Err(Error::Unsupported(
-                    "short/int/real column vectors arrive in task N2".to_string(),
-                ))
-            }
             ChunkCol::Storage(ColumnSlice::Symbol(v)) => Vector::SymbolSlice(v),
             ChunkCol::Storage(ColumnSlice::Timestamp(v)) => Vector::TimestampSlice(v),
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
@@ -2343,6 +2453,30 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 })
                 .collect(),
         ),
+        SqlType::Short => Vector::LongVec(
+            values
+                .into_iter()
+                .map(|v| -> Result<Option<i64>> {
+                    Ok(match v {
+                        Value::Long(x) => Some(i64::from(checked_short(x)?)),
+                        Value::Float(f) => Some(i64::from(checked_short(float_to_i64_round(f)?)?)),
+                        _ => None,
+                    })
+                })
+                .collect::<Result<Vec<Option<i64>>>>()?,
+        ),
+        SqlType::Int => Vector::LongVec(
+            values
+                .into_iter()
+                .map(|v| -> Result<Option<i64>> {
+                    Ok(match v {
+                        Value::Long(x) => Some(i64::from(checked_int(x)?)),
+                        Value::Float(f) => Some(i64::from(checked_int(float_to_i64_round(f)?)?)),
+                        _ => None,
+                    })
+                })
+                .collect::<Result<Vec<Option<i64>>>>()?,
+        ),
         SqlType::Long => Vector::LongVec(
             values
                 .into_iter()
@@ -2354,6 +2488,22 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                     })
                 })
                 .collect::<Result<Vec<Option<i64>>>>()?,
+        ),
+        SqlType::Real => Vector::FloatVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Float(f) => {
+                        if f.is_nan() {
+                            None
+                        } else {
+                            Some(f64::from(f as f32))
+                        }
+                    }
+                    Value::Long(x) => Some(f64::from(x as f32)),
+                    _ => None,
+                })
+                .collect(),
         ),
         SqlType::Float => Vector::FloatVec(
             values
@@ -2411,6 +2561,10 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
 pub(crate) enum I64Col<'a> {
     /// Borrowed storage slice (`i64::MIN` is NULL).
     Slice(&'a [i64]),
+    /// Borrowed smallint slice (`i16::MIN` is NULL), widened on read.
+    Short(&'a [i16]),
+    /// Borrowed integer slice (`i32::MIN` is NULL), widened on read.
+    Int(&'a [i32]),
     /// Owned values (`None` is NULL).
     Opt(&'a [Option<i64>]),
     /// Broadcast constant.
@@ -2425,6 +2579,14 @@ impl I64Col<'_> {
                 let v = s[i];
                 (v != LONG_NULL).then_some(v)
             }
+            I64Col::Short(s) => {
+                let v = s[i];
+                (v != SHORT_NULL).then_some(i64::from(v))
+            }
+            I64Col::Int(s) => {
+                let v = s[i];
+                (v != INT_NULL).then_some(i64::from(v))
+            }
             I64Col::Opt(s) => s[i],
             I64Col::Const(c) => *c,
         }
@@ -2435,6 +2597,8 @@ impl I64Col<'_> {
 pub(crate) enum F64Col<'a> {
     /// Borrowed storage slice.
     Slice(&'a [f64]),
+    /// Borrowed real slice, widened to `f64` on read (exact).
+    Real(&'a [f32]),
     /// Owned values.
     Opt(&'a [Option<f64>]),
     /// Broadcast constant.
@@ -2448,6 +2612,10 @@ impl F64Col<'_> {
             F64Col::Slice(s) => {
                 let v = s[i];
                 (!v.is_nan()).then_some(v)
+            }
+            F64Col::Real(s) => {
+                let v = s[i];
+                (!v.is_nan()).then_some(f64::from(v))
             }
             F64Col::Opt(s) => match s[i] {
                 Some(f) if !f.is_nan() => Some(f),
@@ -2502,6 +2670,8 @@ impl NumCol<'_> {
 pub(crate) fn i64_col<'a>(v: &'a Vector<'a>) -> Option<I64Col<'a>> {
     match v {
         Vector::LongSlice(s) | Vector::TimestampSlice(s) => Some(I64Col::Slice(s)),
+        Vector::ShortSlice(s) => Some(I64Col::Short(s)),
+        Vector::IntSlice(s) => Some(I64Col::Int(s)),
         Vector::LongVec(s) | Vector::TimestampVec(s) => Some(I64Col::Opt(s)),
         Vector::Const(Value::Long(x)) | Vector::Const(Value::Timestamp(x)) => {
             Some(I64Col::Const(Some(*x)))
@@ -2515,6 +2685,7 @@ pub(crate) fn i64_col<'a>(v: &'a Vector<'a>) -> Option<I64Col<'a>> {
 pub(crate) fn f64_col<'a>(v: &'a Vector<'a>) -> Option<F64Col<'a>> {
     match v {
         Vector::FloatSlice(s) => Some(F64Col::Slice(s)),
+        Vector::RealSlice(s) => Some(F64Col::Real(s)),
         Vector::FloatVec(s) => Some(F64Col::Opt(s)),
         Vector::Const(Value::Float(f)) => {
             Some(F64Col::Const(if f.is_nan() { None } else { Some(*f) }))
@@ -3022,15 +3193,96 @@ fn typed_arith(
                 Ok(Vector::LongVec(out))
             })())
         }
+        SqlType::Real => {
+            // Mirror `apply_binary_scalar`'s Real arm exactly: f64
+            // compute, one f32 rounding of the result.
+            let a = num_col(lv)?;
+            let b = num_col(rv)?;
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match (a.get_f64(i), b.get_f64(i)) {
+                        (Some(x), Some(y)) => {
+                            let v = match op {
+                                BinaryOp::Plus => x + y,
+                                BinaryOp::Minus => x - y,
+                                BinaryOp::Multiply => x * y,
+                                BinaryOp::Divide => x / y,
+                                BinaryOp::Modulo => x % y,
+                                _ => {
+                                    return Err(Error::TypeError(
+                                        "internal: non-arithmetic operator in arithmetic".into(),
+                                    ))
+                                }
+                            };
+                            if v.is_nan() {
+                                None
+                            } else {
+                                Some(f64::from(v as f32))
+                            }
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(Vector::FloatVec(out))
+            })())
+        }
+        SqlType::Int | SqlType::Short => {
+            // Integer arithmetic checked in i64, then range-checked
+            // at the result width (Int -> i32; Short results do not
+            // arise from `arith_result` but are checked anyway).
+            let a = i64_col(lv)?;
+            let b = i64_col(rv)?;
+            let check = |v: i64| -> Result<i64> {
+                Ok(match result_ty {
+                    SqlType::Short => i64::from(checked_short(v)?),
+                    _ => i64::from(checked_int(v)?),
+                })
+            };
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match (a.get(i), b.get(i)) {
+                        (Some(x), Some(y)) => {
+                            let v = match op {
+                                BinaryOp::Plus => x.checked_add(y),
+                                BinaryOp::Minus => x.checked_sub(y),
+                                BinaryOp::Multiply => x.checked_mul(y),
+                                BinaryOp::Divide => {
+                                    if y == 0 {
+                                        return Err(Error::DivisionByZero);
+                                    }
+                                    x.checked_div(y)
+                                }
+                                BinaryOp::Modulo => {
+                                    if y == 0 {
+                                        return Err(Error::DivisionByZero);
+                                    }
+                                    x.checked_rem(y)
+                                }
+                                _ => {
+                                    return Err(Error::TypeError(
+                                        "internal: non-arithmetic operator in arithmetic".into(),
+                                    ))
+                                }
+                            };
+                            let v =
+                                v.ok_or_else(|| overflow_err("integer arithmetic overflowed"))?;
+                            Some(check(v)?)
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(Vector::LongVec(out))
+            })())
+        }
         SqlType::Timestamp => {
             let a = i64_col(lv)?;
             let b = i64_col(rv)?;
             let valid = (left_ty == SqlType::Timestamp
-                && right_ty == SqlType::Long
+                && right_ty.is_integer()
                 && matches!(op, BinaryOp::Plus | BinaryOp::Minus))
-                || (left_ty == SqlType::Long
-                    && right_ty == SqlType::Timestamp
-                    && op == BinaryOp::Plus);
+                || (left_ty.is_integer() && right_ty == SqlType::Timestamp && op == BinaryOp::Plus);
             if !valid {
                 return None;
             }
@@ -3089,11 +3341,43 @@ fn typed_unary(
                 Ok(Vector::LongVec(out))
             })())
         }
-        UnaryOp::Minus if ty == SqlType::Float => {
+        UnaryOp::Minus if ty == SqlType::Int || ty == SqlType::Short => {
+            // Planner promotes Short/Int unary minus to Int; the
+            // widened i64 negation cannot overflow for stored values
+            // (their minima are NULL sentinels), and the Int check
+            // below guards expression-built values.
+            let c = i64_col(arg)?;
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match c.get(i) {
+                        Some(v) => {
+                            let n = v.checked_neg().ok_or_else(|| {
+                                overflow_err("negation of the minimum integer overflowed")
+                            })?;
+                            Some(if ty == SqlType::Short {
+                                i64::from(checked_short(n)?)
+                            } else {
+                                i64::from(checked_int(n)?)
+                            })
+                        }
+                        None => None,
+                    });
+                }
+                Ok(Vector::LongVec(out))
+            })())
+        }
+        UnaryOp::Minus if ty == SqlType::Float || ty == SqlType::Real => {
             let c = f64_col(arg)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
-                out.push(c.get(i).map(|v| -v));
+                out.push(c.get(i).map(|v| {
+                    if ty == SqlType::Real {
+                        f64::from((-v) as f32)
+                    } else {
+                        -v
+                    }
+                }));
             }
             Some(Ok(Vector::FloatVec(out)))
         }
@@ -3105,13 +3389,21 @@ fn typed_unary(
             }
             Some(Ok(Vector::LongVec(out)))
         }
-        UnaryOp::Plus if ty == SqlType::Float => {
+        UnaryOp::Plus if ty == SqlType::Float || ty == SqlType::Real => {
             let c = f64_col(arg)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(c.get(i));
             }
             Some(Ok(Vector::FloatVec(out)))
+        }
+        UnaryOp::Plus if ty.is_integer() => {
+            let c = i64_col(arg)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(c.get(i));
+            }
+            Some(Ok(Vector::LongVec(out)))
         }
         UnaryOp::Not => {
             let c = bool_col(arg)?;
@@ -3170,9 +3462,12 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
         Vector::LongSlice(s) | Vector::TimestampSlice(s) => {
             s.iter().map(|&x| hit(x == LONG_NULL)).collect()
         }
+        Vector::ShortSlice(s) => s.iter().map(|&x| hit(x == SHORT_NULL)).collect(),
+        Vector::IntSlice(s) => s.iter().map(|&x| hit(x == INT_NULL)).collect(),
         Vector::LongVec(s) | Vector::TimestampVec(s) => {
             s.iter().map(|o| hit(o.is_none())).collect()
         }
+        Vector::RealSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
         Vector::FloatSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
         Vector::FloatVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::SymbolSlice(s) => s.iter().map(|&x| hit(x == SYMBOL_NULL)).collect(),

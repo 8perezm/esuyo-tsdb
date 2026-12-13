@@ -1927,6 +1927,15 @@ pub(crate) fn encode_copy_out(
 /// text/symbol columns, owned only where rendering requires it
 /// (numbers, timestamps, bools). `None` is a NULL cell.
 fn cell_text_rs<'a>(col: &'a crate::ResultColumn, i: usize) -> Option<std::borrow::Cow<'a, str>> {
+    // Real cells render from the `f32` (shortest round-trip), not the
+    // widened f64 expansion the Value route would produce.
+    if let crate::ResultColumn::Real(v) = col {
+        return v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|x| std::borrow::Cow::Owned(crate::sql::value::format_real(x)));
+    }
     match col.as_text_at(i) {
         Some(Some(s)) => Some(std::borrow::Cow::Borrowed(s)),
         Some(None) => None,

@@ -779,11 +779,17 @@ fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
 /// `LONG` or `SYMBOL`, which arrive as user type names).
 pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
     let printed = dt.to_string().to_ascii_uppercase();
-    // Strip a trailing "(...)" parameter list, e.g. VARCHAR(10).
-    let head = match printed.find('(') {
-        Some(pos) => printed[..pos].trim_end().to_string(),
-        None => printed,
+    // Extract a trailing "(...)" parameter list, e.g. VARCHAR(10) or
+    // FLOAT(24): `float(p)` selects real for p in 1..=24 and double
+    // precision for p in 25..=53 (PostgreSQL); anything else errors.
+    let (head_raw, params) = match printed.find('(') {
+        Some(pos) => (
+            printed[..pos].trim_end().to_string(),
+            printed[pos + 1..].trim_end_matches(')').trim().to_string(),
+        ),
+        None => (printed, String::new()),
     };
+    let head = head_raw;
     let head = head.trim();
     let head = head
         .strip_suffix(" UNSIGNED")
@@ -795,11 +801,28 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
     let head = head.rsplit('.').next().unwrap_or(head).trim();
     Ok(match head {
         "BOOL" | "BOOLEAN" => SqlType::Bool,
-        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "INT2" | "INT4"
-        | "INT8" | "INT16" | "INT32" | "INT64" | "LONG" | "SIGNED" | "SIGNEDINTEGER"
-        | "HUGEINT" => SqlType::Long,
-        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT4" | "FLOAT8" | "FLOAT32"
-        | "FLOAT64" => SqlType::Float,
+        "SMALLINT" | "INT2" => SqlType::Short,
+        "INT" | "INTEGER" | "INT4" => SqlType::Int,
+        "TINYINT" | "MEDIUMINT" | "BIGINT" | "INT8" | "INT16" | "INT32" | "INT64" | "LONG"
+        | "SIGNED" | "SIGNEDINTEGER" | "HUGEINT" => SqlType::Long,
+        "REAL" | "FLOAT4" => SqlType::Real,
+        "FLOAT" if !params.is_empty() => {
+            let p: i64 = params.parse().map_err(|_| {
+                Error::TypeError("precision for type float must be an integer".to_string())
+            })?;
+            match p {
+                1..=24 => SqlType::Real,
+                25..=53 => SqlType::Float,
+                _ => {
+                    return Err(Error::TypeError(
+                        "precision for type float must be between 1 and 53".to_string(),
+                    ))
+                }
+            }
+        }
+        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" | "FLOAT32" | "FLOAT64" => {
+            SqlType::Float
+        }
         "CHAR" | "CHARACTER" | "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR"
         | "TEXT" | "STRING" | "SYMBOL" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" | "NAME"
         | "BPCHAR" | "JSON" | "JSONB" | "UUID" => SqlType::Text,
@@ -2562,11 +2585,22 @@ fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
         Bool => matches!(result, SqlType::Bool | SqlType::Long | SqlType::Text),
         Short | Int | Long => matches!(
             result,
-            SqlType::Long | SqlType::Float | SqlType::Text | SqlType::Null
+            SqlType::Short
+                | SqlType::Int
+                | SqlType::Long
+                | SqlType::Float
+                | SqlType::Text
+                | SqlType::Null
         ),
         Real | Float => matches!(
             result,
-            SqlType::Float | SqlType::Long | SqlType::Text | SqlType::Null
+            SqlType::Short
+                | SqlType::Int
+                | SqlType::Real
+                | SqlType::Float
+                | SqlType::Long
+                | SqlType::Text
+                | SqlType::Null
         ),
         Timestamp => matches!(result, SqlType::Timestamp | SqlType::Text | SqlType::Null),
         // Numeric storage/ingest lands in tasks N3/N6.
@@ -4799,9 +4833,24 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
     };
     let t = s.trim();
     let v = match target {
+        SqlType::Short => {
+            let n: i64 = t.parse().map_err(|_| {
+                Error::TypeError(format!("invalid input syntax for type smallint: {s:?}"))
+            })?;
+            Value::Long(i64::from(crate::types::checked_short(n)?))
+        }
+        SqlType::Int => {
+            let n: i64 = t.parse().map_err(|_| {
+                Error::TypeError(format!("invalid input syntax for type integer: {s:?}"))
+            })?;
+            Value::Long(i64::from(crate::types::checked_int(n)?))
+        }
         SqlType::Long => Value::Long(t.parse::<i64>().map_err(|_| {
             Error::TypeError(format!("invalid input syntax for type bigint: {s:?}"))
         })?),
+        SqlType::Real => Value::Float(f64::from(t.parse::<f32>().map_err(|_| {
+            Error::TypeError(format!("invalid input syntax for type real: {s:?}"))
+        })?)),
         SqlType::Float => Value::Float(t.parse::<f64>().map_err(|_| {
             Error::TypeError(format!(
                 "invalid input syntax for type double precision: {s:?}"
@@ -4827,12 +4876,12 @@ fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
     if comparable(left.ty(), right.ty()) {
         return Ok((left, right));
     }
-    if matches!(left.ty(), SqlType::Long | SqlType::Float | SqlType::Bool) {
+    if matches!(left.ty(), ty if ty.is_numeric() || ty == SqlType::Bool) {
         let lt = left.ty();
         let right = coerce_text_literal(right, lt)?;
         return Ok((left, right));
     }
-    if matches!(right.ty(), SqlType::Long | SqlType::Float | SqlType::Bool) {
+    if matches!(right.ty(), ty if ty.is_numeric() || ty == SqlType::Bool) {
         let rt = right.ty();
         let left = coerce_text_literal(left, rt)?;
         return Ok((left, right));
@@ -4849,7 +4898,9 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
         } else if ty == SqlType::Null || ty == acc {
             // keep acc
         } else if acc.is_numeric() && ty.is_numeric() {
-            acc = SqlType::Float;
+            // Widest numeric type wins (PG type resolution for
+            // CASE/coalesce): Float > Real > Long > Int > Short.
+            acc = numeric_widest(acc, ty);
         } else if is_textish(acc) && is_textish(ty) {
             acc = SqlType::Text;
         } else {
@@ -4861,6 +4912,26 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
     Ok(acc)
 }
 
+/// Widest of two numeric types (Float > Real > Long > Int > Short);
+/// non-numeric inputs are returned unchanged (callers check first).
+fn numeric_widest(a: SqlType, b: SqlType) -> SqlType {
+    fn rank(t: SqlType) -> u8 {
+        match t {
+            SqlType::Short => 1,
+            SqlType::Int => 2,
+            SqlType::Long => 3,
+            SqlType::Real => 4,
+            SqlType::Float => 5,
+            _ => 0,
+        }
+    }
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 /// Result type of an arithmetic binary operation.
 fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> {
     if left == SqlType::Text || right == SqlType::Text {
@@ -4870,13 +4941,16 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
         }
     }
     if left == SqlType::Timestamp || right == SqlType::Timestamp {
+        // Integer deltas (any width, nanoseconds as before) may be
+        // added to / subtracted from a timestamp.
+        let delta = |t: SqlType| t.is_integer() || t == SqlType::Null;
         return match (op, left, right) {
-            (BinaryOp::Plus, SqlType::Timestamp, SqlType::Long)
-            | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Long)
-            | (BinaryOp::Plus, SqlType::Long, SqlType::Timestamp) => Ok(SqlType::Timestamp),
-            (BinaryOp::Plus, SqlType::Timestamp, SqlType::Null)
-            | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Null) => Ok(SqlType::Timestamp),
-            (BinaryOp::Plus, SqlType::Null, SqlType::Timestamp) => Ok(SqlType::Timestamp),
+            (BinaryOp::Plus, SqlType::Timestamp, r) | (BinaryOp::Minus, SqlType::Timestamp, r)
+                if delta(r) =>
+            {
+                Ok(SqlType::Timestamp)
+            }
+            (BinaryOp::Plus, l, SqlType::Timestamp) if delta(l) => Ok(SqlType::Timestamp),
             (BinaryOp::Minus, SqlType::Null, SqlType::Timestamp) => Ok(SqlType::Timestamp),
             (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Long),
             _ => type_error(format!(
@@ -4887,10 +4961,18 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
     if (left.is_numeric() || left == SqlType::Null)
         && (right.is_numeric() || right == SqlType::Null)
     {
+        // PG promotion (§8.3): any Float -> Float; else any Real ->
+        // Real; else any Long -> Long; else Int (smallint operands
+        // promote to integer, so `32767::smallint + 1` does not
+        // overflow the result).
         return Ok(if left == SqlType::Float || right == SqlType::Float {
             SqlType::Float
-        } else {
+        } else if left == SqlType::Real || right == SqlType::Real {
+            SqlType::Real
+        } else if left == SqlType::Long || right == SqlType::Long {
             SqlType::Long
+        } else {
+            SqlType::Int
         });
     }
     type_error(format!(
@@ -4915,11 +4997,15 @@ fn require_numeric(ty: SqlType, context: &str) -> Result<()> {
 }
 
 fn numeric_result_ty(ty: SqlType) -> SqlType {
-    // NULL-typed numeric arguments keep Long (values stay NULL either way).
-    if ty == SqlType::Null {
-        SqlType::Long
-    } else {
-        ty
+    // `sum` result type (PG): smallint/integer sum to bigint (so sums
+    // do not overflow at the argument width); real sums to real;
+    // double/bigint keep their type. NULL-typed arguments keep Long
+    // (values stay NULL either way).
+    match ty {
+        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => SqlType::Long,
+        SqlType::Real => SqlType::Real,
+        SqlType::Float => SqlType::Float,
+        other => other,
     }
 }
 
@@ -5200,7 +5286,7 @@ impl<'a> ExprPlanner<'a> {
                 match substring_from {
                     Some(from) => {
                         let planned = self.plan(from, allow_agg)?;
-                        if planned.ty() != SqlType::Long && planned.ty() != SqlType::Null {
+                        if !planned.ty().is_integer() && planned.ty() != SqlType::Null {
                             return type_error("substring start must be a long");
                         }
                         args.push(planned);
@@ -5209,7 +5295,7 @@ impl<'a> ExprPlanner<'a> {
                 }
                 if let Some(for_expr) = substring_for {
                     let planned = self.plan(for_expr, allow_agg)?;
-                    if planned.ty() != SqlType::Long && planned.ty() != SqlType::Null {
+                    if !planned.ty().is_integer() && planned.ty() != SqlType::Null {
                         return type_error("substring length must be a long");
                     }
                     args.push(planned);
@@ -5407,7 +5493,14 @@ impl<'a> ExprPlanner<'a> {
         let (mapped, ty) = match op {
             sast::UnaryOperator::Minus => {
                 require_numeric(inner.ty(), "unary -")?;
-                (UnaryOp::Minus, inner.ty())
+                // PG promotes smallint/integer operands to integer
+                // for unary minus (so `-x` of the smallest smallint
+                // value is 32768, not an overflow).
+                let ty = match inner.ty() {
+                    SqlType::Short | SqlType::Int => SqlType::Int,
+                    t => t,
+                };
+                (UnaryOp::Minus, ty)
             }
             sast::UnaryOperator::Plus => {
                 require_numeric(inner.ty(), "unary +")?;
@@ -6093,6 +6186,10 @@ impl<'a> ExprPlanner<'a> {
                         }
                         AggFunc::Avg => {
                             require_numeric(a.ty(), "avg")?;
+                            // TEMPORARY (task N2, design §15): PG returns
+                            // numeric for avg(int family); N3's Decimal
+                            // completes this. Until then avg keeps its
+                            // historical Float result type.
                             SqlType::Float
                         }
                         AggFunc::Min | AggFunc::Max => a.ty(),
@@ -6192,6 +6289,9 @@ impl<'a> ExprPlanner<'a> {
             }
             AggFunc::Avg => {
                 require_numeric(arg.ty(), "avg")?;
+                // TEMPORARY (task N2, design §15): PG returns numeric
+                // for avg(int family); N3's Decimal completes this.
+                // Until then avg keeps its historical Float result.
                 SqlType::Float
             }
             AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop => {
@@ -6199,7 +6299,7 @@ impl<'a> ExprPlanner<'a> {
                 SqlType::Float
             }
             AggFunc::Median => {
-                if arg.ty() == SqlType::Long || arg.ty() == SqlType::Null {
+                if arg.ty().is_integer() || arg.ty() == SqlType::Null {
                     // Integer medians are reported as floats (the even-n
                     // average of two middles need not be integral).
                     SqlType::Float
@@ -6278,8 +6378,7 @@ impl<'a> ExprPlanner<'a> {
             "round" => {
                 arity((1, 2))?;
                 require_numeric(arg_tys[0], name)?;
-                if arg_tys.len() == 2 && arg_tys[1] != SqlType::Long && arg_tys[1] != SqlType::Null
-                {
+                if arg_tys.len() == 2 && !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error("round digits must be a long");
                 }
                 arg_tys[0]
@@ -6287,10 +6386,9 @@ impl<'a> ExprPlanner<'a> {
             "floor" | "ceil" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
-                if arg_tys[0] == SqlType::Float {
-                    SqlType::Float
-                } else {
-                    SqlType::Long
+                match arg_tys[0] {
+                    SqlType::Float | SqlType::Real => arg_tys[0],
+                    _ => SqlType::Long,
                 }
             }
             "sqrt" | "ln" | "exp" => {
@@ -6370,23 +6468,20 @@ impl<'a> ExprPlanner<'a> {
             "sign" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
-                if arg_tys[0] == SqlType::Float {
-                    SqlType::Float
-                } else {
-                    SqlType::Long
+                match arg_tys[0] {
+                    SqlType::Float | SqlType::Real => arg_tys[0],
+                    _ => SqlType::Long,
                 }
             }
             "trunc" => {
                 arity((1, 2))?;
                 require_numeric(arg_tys[0], name)?;
-                if arg_tys.len() == 2 && arg_tys[1] != SqlType::Long && arg_tys[1] != SqlType::Null
-                {
+                if arg_tys.len() == 2 && !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error("trunc digits must be a long");
                 }
-                if arg_tys[0] == SqlType::Float {
-                    SqlType::Float
-                } else {
-                    SqlType::Long
+                match arg_tys[0] {
+                    SqlType::Float | SqlType::Real => arg_tys[0],
+                    _ => SqlType::Long,
                 }
             }
             "log10" => {
@@ -6403,7 +6498,7 @@ impl<'a> ExprPlanner<'a> {
                     ));
                 }
                 for ty in &arg_tys[1..] {
-                    if *ty != SqlType::Long && *ty != SqlType::Null {
+                    if !ty.is_integer() && *ty != SqlType::Null {
                         return type_error(format!("{name} start/length must be a long"));
                     }
                 }
@@ -6444,7 +6539,7 @@ impl<'a> ExprPlanner<'a> {
                         arg_tys[0]
                     ));
                 }
-                if arg_tys[1] != SqlType::Long && arg_tys[1] != SqlType::Null {
+                if !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error(format!("{name} count must be a long"));
                 }
                 SqlType::Text

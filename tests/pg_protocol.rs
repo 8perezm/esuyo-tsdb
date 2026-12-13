@@ -2128,3 +2128,242 @@ async fn pipelined_unnamed_parse_durable_across_restart() {
     let rows = engine_value_rows(&reopened, "SELECT sym FROM trades WHERE qty = 7");
     assert_eq!(rows.len(), 10, "distinct symbols persisted: {rows:?}");
 }
+
+// ---------------------------------------------------------------------------
+// N2: smallint / integer / real on the wire (design §12, §15)
+// ---------------------------------------------------------------------------
+
+fn numeric_engine() -> Arc<Engine> {
+    let engine = Engine::in_memory();
+    for sql in [
+        "CREATE TABLE nums (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)",
+        "INSERT INTO nums VALUES \
+         ('2026-12-11 10:00:00', 7, 42, 0.1), \
+         ('2026-12-11 10:01:00', NULL, NULL, NULL), \
+         ('2026-12-11 10:02:00', -32767, -2147483647, 2.5)",
+    ] {
+        engine
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+    }
+    Arc::new(engine)
+}
+
+/// RowDescription for narrow columns carries the PG type OIDs
+/// (21 int2, 23 int4, 700 float4) and fixed widths (2/4/4).
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_row_description_oids_for_narrow_types() {
+    let (addr, handle) = start_server(numeric_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    let mut wire = parse_msg("", "SELECT ts, s, i, r FROM nums", &[]);
+    wire.extend(describe_msg(b'S', ""));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write describe");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "describe failed: {msgs:?}");
+    let desc = msgs
+        .iter()
+        .find(|(k, _)| *k == b'T')
+        .expect("row description");
+    // Field: name\0, table oid i32, attr i16, type oid i32,
+    // typlen i16, typmod i32, format i16.
+    let p = &desc.1;
+    let n = i16::from_be_bytes([p[0], p[1]]) as usize;
+    let mut i = 2usize;
+    let mut oids = Vec::new();
+    let mut lens = Vec::new();
+    for _ in 0..n {
+        while p[i] != 0 {
+            i += 1;
+        }
+        i += 1; // name NUL
+        i += 4; // table oid
+        i += 2; // attr
+        oids.push(i32::from_be_bytes(p[i..i + 4].try_into().expect("oid")));
+        i += 4;
+        lens.push(i16::from_be_bytes(p[i..i + 2].try_into().expect("len")));
+        i += 2;
+        i += 4; // typmod
+        i += 2; // format
+    }
+    assert_eq!(
+        oids,
+        vec![1114, 21, 23, 700],
+        "timestamp, int2, int4, float4"
+    );
+    assert_eq!(lens, vec![8, 2, 4, 4]);
+
+    handle.shutdown().await;
+}
+
+/// Binary parameters at PG widths (INT2 2 B, INT4 4 B, FLOAT4 4 B)
+/// round-trip; binary results come back at the same widths; a
+/// bad-length binary INT2 and an out-of-range text INT2 parameter
+/// are rejected without killing the connection; text results for
+/// `real` use the f32 shortest form.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_binary_narrow_types_round_trip_and_param_rejects() {
+    let (addr, handle) = start_server(numeric_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    // Binary params at PG widths, binary results.
+    let sql = "SELECT s, i, r FROM nums WHERE s = $1 AND i = $2 AND r > $3";
+    let mut wire = parse_msg("", sql, &[21, 23, 700]);
+    wire.extend(bind_msg(
+        "",
+        "",
+        &[1, 1, 1],
+        &[
+            Some(7i16.to_be_bytes().to_vec()),
+            Some(42i32.to_be_bytes().to_vec()),
+            Some(0.05f32.to_be_bytes().to_vec()),
+        ],
+        &[1],
+    ));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write binary");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "binary query failed: {msgs:?}");
+    let rows: Vec<&Vec<u8>> = msgs
+        .iter()
+        .filter(|(kind, _)| *kind == b'D')
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(rows.len(), 1, "rows: {msgs:?}");
+    let vals = decode_raw_row(rows[0]);
+    assert_eq!(
+        vals[0].as_deref(),
+        Some(&7i16.to_be_bytes()[..]),
+        "int2 width"
+    );
+    assert_eq!(
+        vals[1].as_deref(),
+        Some(&42i32.to_be_bytes()[..]),
+        "int4 width"
+    );
+    assert_eq!(
+        vals[2].as_deref(),
+        Some(&0.1f32.to_be_bytes()[..]),
+        "float4 value"
+    );
+
+    // Text-format real result: shortest f32 text, not the f64 expansion.
+    let mut wire = parse_msg("", "SELECT r FROM nums WHERE s = 7", &[]);
+    wire.extend(bind_msg("", "", &[], &[], &[0]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write text result");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    let row = msgs.iter().find(|(k, _)| *k == b'D').expect("data row");
+    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("0.1"));
+
+    // Bad binary length for INT2 (3 bytes) -> invalid parameter value.
+    let mut wire = parse_msg("", "SELECT CAST($1 AS smallint)", &[21]);
+    wire.extend(bind_msg("", "", &[1], &[Some(vec![0, 7, 9])], &[]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write bad length");
+    let msgs = read_until_ready(&mut stream).await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("22023"),
+        "bad INT2 length must be 22023: {msgs:?}"
+    );
+
+    // Text INT2 parameter out of range -> 22003.
+    let mut wire = parse_msg("", "SELECT CAST($1 AS smallint)", &[21]);
+    wire.extend(bind_msg("", "", &[0], &[Some(b"40000".to_vec())], &[]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write text range");
+    let msgs = read_until_ready(&mut stream).await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("22003"),
+        "smallint out of range must be 22003: {msgs:?}"
+    );
+
+    // Text FLOAT4 parameter round-trips through f32 text.
+    let mut wire = parse_msg("", "SELECT CAST($1 AS real)", &[700]);
+    wire.extend(bind_msg("", "", &[0], &[Some(b"0.1".to_vec())], &[0]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write float4 text");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    let row = msgs.iter().find(|(k, _)| *k == b'D').expect("data row");
+    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("0.1"));
+
+    handle.shutdown().await;
+}
+
+/// Through tokio-postgres: RowDescription OIDs are INT2/INT4/FLOAT4,
+/// binary typed parameters at those widths insert and read back,
+/// and an out-of-range text parameter surfaces as 22003.
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_typed_binary_params_and_results() {
+    let (addr, handle) = start_server(numeric_engine(), AuthMode::Trust, None).await;
+    let client = connect_ok(addr, "esuyo", None).await;
+
+    let stmt = client
+        .prepare("SELECT s, i, r FROM nums")
+        .await
+        .expect("prepare");
+    let oids: Vec<u32> = stmt.columns().iter().map(|c| c.type_().oid()).collect();
+    assert_eq!(
+        oids,
+        vec![Type::INT2.oid(), Type::INT4.oid(), Type::FLOAT4.oid()]
+    );
+
+    // Binary INSERT with typed narrow parameters.
+    let ins = client
+        .prepare_typed(
+            "INSERT INTO nums VALUES ('2026-12-11 12:00:00', $1, $2, $3)",
+            &[Type::INT2, Type::INT4, Type::FLOAT4],
+        )
+        .await
+        .expect("prepare insert");
+    let n = client
+        .execute(&ins, &[&-12345i16, &-2147483647i32, &2.5f32])
+        .await
+        .expect("binary insert");
+    assert_eq!(n, 1);
+
+    // Read back: binary results decode as i16/i32/f32.
+    let stmt = client
+        .prepare("SELECT s, i, r FROM nums WHERE s = -12345")
+        .await
+        .expect("prepare select");
+    let row = client.query_one(&stmt, &[]).await.expect("select");
+    assert_eq!(row.get::<_, i16>(0), -12345);
+    assert_eq!(row.get::<_, i32>(1), -2147483647);
+    assert_eq!(row.get::<_, f32>(2), 2.5f32);
+
+    // Parameter expressions at the narrow widths.
+    let stmt = client
+        .prepare_typed(
+            "SELECT CAST($1 AS smallint), CAST($2 AS integer), CAST($3 AS real)",
+            &[Type::INT2, Type::INT4, Type::FLOAT4],
+        )
+        .await
+        .expect("prepare casts");
+    let row = client
+        .query_one(&stmt, &[&7i16, &42i32, &0.1f32])
+        .await
+        .expect("casts");
+    assert_eq!(row.get::<_, i16>(0), 7);
+    assert_eq!(row.get::<_, i32>(1), 42);
+    assert_eq!(row.get::<_, f32>(2), 0.1f32);
+
+    // Text parameter out of smallint range -> 22003.
+    let err = client
+        .query("SELECT CAST($1 AS smallint)", &[&"40000"])
+        .await
+        .expect_err("cast overflow must error");
+    assert_eq!(db_code(&err).as_deref(), Some("22003"), "{err:?}");
+
+    handle.shutdown().await;
+}

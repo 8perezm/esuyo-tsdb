@@ -5760,7 +5760,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut column_rows: Vec<Vec<Value>> = Vec::new();
     for u in users {
         for (i, cdef) in u.schema.iter().enumerate() {
-            let is_num = matches!(cdef.ty, ColumnType::Long | ColumnType::Float);
+            let is_num = matches!(
+                cdef.ty,
+                ColumnType::Short
+                    | ColumnType::Int
+                    | ColumnType::Long
+                    | ColumnType::Real
+                    | ColumnType::Float
+            );
             column_rows.push(vec![
                 txt("esuyo"),
                 txt("public"),
@@ -5775,15 +5782,27 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt(pg_data_type(cdef.ty)),
                 nul(),
                 nul(),
-                if cdef.ty == ColumnType::Long {
-                    lng(64)
-                } else if cdef.ty == ColumnType::Float {
-                    lng(53)
+                // PG information_schema precision (bits for int/float
+                // families; PG fixture `_pg_numeric_precision`):
+                // int2 16, int4 32, int8 64, float4 24, float8 53.
+                match cdef.ty {
+                    ColumnType::Short => lng(16),
+                    ColumnType::Int => lng(32),
+                    ColumnType::Long => lng(64),
+                    ColumnType::Real => lng(24),
+                    ColumnType::Float => lng(53),
+                    _ => nul(),
+                },
+                if is_num { lng(2) } else { nul() },
+                // PG numeric_scale: 0 for integer types, NULL for floats.
+                if matches!(
+                    cdef.ty,
+                    ColumnType::Short | ColumnType::Int | ColumnType::Long
+                ) {
+                    lng(0)
                 } else {
                     nul()
                 },
-                if is_num { lng(2) } else { nul() },
-                if is_num { lng(0) } else { nul() },
                 if cdef.ty == ColumnType::Timestamp {
                     lng(6)
                 } else {
