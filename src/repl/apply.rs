@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::record::{row_count_of, slice_columns_tail, LogRecord, RecordKind};
+use super::record::{
+    row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
+};
 use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
@@ -104,7 +106,18 @@ impl crate::Engine {
                 }
             }
         }
-        if removes_a_table_name(&record.kind) {
+        // A committed DELETE is the durable point of no return. Persist
+        // `applied_seq` past it so a later restart never replays the
+        // pre-delete appends into a tree that a vacuum-on-seal has
+        // since compacted (their old physical positions no longer
+        // exist, so positional replay would false-reject). Seals only
+        // remove rows when a tombstone is live, i.e. strictly after a
+        // DeleteCommit — checkpointing here covers every filtering
+        // seal. The WAL still owns durability: this is a lag reducer,
+        // not a per-record state fsync (§18 / `checkpoint_applied`).
+        if removes_a_table_name(&record.kind)
+            || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+        {
             self.checkpoint_applied()?;
         }
         Ok(())
@@ -528,6 +541,15 @@ impl crate::Engine {
             } => {
                 crate::schema_alter::apply_repair_record(self, *txid, table, *schema_version)?;
             }
+            RecordKind::DeleteCommit {
+                txid,
+                table,
+                schema_version,
+                now_ns: _,
+                partitions,
+            } => {
+                self.apply_delete_commit(*txid, table, *schema_version, partitions)?;
+            }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
             }
@@ -537,6 +559,132 @@ impl crate::Engine {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Apply one `DeleteCommit` (DELETE design §8.3). The WAL record is
+    /// the durable marker: bitmaps and pointers are written here, on the
+    /// leader and every follower through this one path, and replay is
+    /// idempotent. A layout-descriptor mismatch is a fence (reported as
+    /// `CorruptLog`, which makes a streaming follower re-bootstrap from
+    /// a snapshot) — a bitmap is NEVER applied against a different
+    /// layout, because its bits are node-local physical positions
+    /// (§1.7/§8.4.5).
+    fn apply_delete_commit(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[DeletePartitionCommit],
+    ) -> Result<()> {
+        use crate::partition::{
+            current_layout_desc, deleted_bitmap_file_name, live_generation_name,
+            write_deleted_bitmap, DeletedBitmap, DeletedPointer, DeletedState,
+        };
+
+        // Test-only crash point: the record is already WAL-durable, the
+        // in-memory publish has not happened. A restart replays it and
+        // the DELETE completes (all-or-nothing, §2.5/§18).
+        crate::sql::exec::delete_fault_checkpoint(crate::sql::exec::DELETE_FAULT_AFTER_LOG)?;
+
+        // Missing table (dropped meanwhile): poison-skip no-op, exactly
+        // the TX-outcome rule the COPY substrate uses (§8.3). A stale
+        // schema version likewise discards the whole commit (ALTER race,
+        // §12) rather than applying bits computed against another shape.
+        let handle = match self.lookup_table(table) {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        if handle.is_in_memory() {
+            return Err(Error::Unsupported(
+                "DELETE replication is not available on in-memory tables yet".into(),
+            ));
+        }
+        if handle.schema_version() != schema_version {
+            return Ok(());
+        }
+        let root = self.root().ok_or_else(|| {
+            Error::CorruptLog("DeleteCommit on an engine without a data directory".into())
+        })?;
+
+        // Build every partition's files BEFORE the single in-memory
+        // publish, so a reader never observes a prefix (§2.3). Collect
+        // the superseded bitmap files and GC them after the publish.
+        let mut targets: Vec<(crate::types::Date, std::sync::Arc<DeletedState>)> =
+            Vec::with_capacity(partitions.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for part in partitions {
+            let part_root = root.join(part.date.to_string()).join(handle.name());
+            let live_layout = current_layout_desc(&part_root)?;
+            if live_layout != part.layout {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommit layout mismatch on table {table:?} date {}: \
+                     expected {:?}, found {:?}; refusing to apply positions from a \
+                     different layout (snapshot resync required)",
+                    part.date, part.layout, live_layout
+                )));
+            }
+            if part.deleted_count > part.snapshot_end {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommit on {table:?} date {} has deleted_count {} > snapshot_end {}",
+                    part.date, part.deleted_count, part.snapshot_end
+                )));
+            }
+            let physical = handle.row_count_for_date(part.date)? as u64;
+            if part.snapshot_end > physical {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                    part.date, part.snapshot_end, physical
+                )));
+            }
+
+            // Duplicate/replay of this exact commit is a no-op — do not
+            // rewrite the pointer (it may name a later tx on a node whose
+            // log overlaps; seq order still makes the last apply win).
+            if DeletedPointer::read_from(&part_root)?
+                .is_some_and(|p| p.txid == txid && p.layout == part.layout)
+            {
+                continue;
+            }
+            let previous = DeletedPointer::read_from(&part_root)?;
+
+            let gen = live_generation_name(&part_root);
+            let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
+                (
+                    DeletedPointer::for_whole_partition(txid, gen, part.layout, part.snapshot_end),
+                    Vec::new(),
+                )
+            } else {
+                let bm = DeletedBitmap::from_bytes(part.bitmap.clone(), part.snapshot_end as usize)
+                    .map_err(|e| {
+                        Error::CorruptLog(format!(
+                            "DeleteCommit bitmap on {table:?} date {}: {e}",
+                            part.date
+                        ))
+                    })?;
+                (
+                    DeletedPointer::from_bitmap(txid, gen, part.layout, &bm),
+                    part.bitmap.clone(),
+                )
+            };
+            if !bitmap_bytes.is_empty() {
+                write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
+            }
+            pointer.write_atomic(&part_root)?;
+            let state = DeletedState::from_validated(&pointer, bitmap_bytes);
+            targets.push((part.date, std::sync::Arc::new(state)));
+            if let Some(prev) = previous {
+                if prev.txid != txid && prev.bitmap_len > 0 {
+                    superseded.push((part_root.clone(), prev.txid));
+                }
+            }
+        }
+        if !targets.is_empty() {
+            handle.publish_deleted_batch(&targets);
+            for (part_root, prev_txid) in superseded {
+                let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
+            }
+        }
+        Ok(())
     }
 
     /// Positionally apply one Append. Returns the publish target
