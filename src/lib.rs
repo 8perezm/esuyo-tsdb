@@ -70,7 +70,8 @@ pub use repl::{
     WalConfig, WalSync,
 };
 pub use sql::{
-    Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value,
+    CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
+    Value,
 };
 pub use symbol::SymbolDictionary;
 pub use table::Table;

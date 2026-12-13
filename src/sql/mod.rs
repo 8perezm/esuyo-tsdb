@@ -24,6 +24,7 @@
 //! Unsupported SQL yields [`crate::Error::Unsupported`] (or a parse/type
 //! error) rather than panicking.
 
+pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub(crate) mod exec;
 pub(crate) mod expr;
@@ -33,6 +34,7 @@ pub(crate) mod plan;
 pub(crate) mod ts_syntax;
 pub mod value;
 
+pub use cancel::CancelToken;
 pub use catalog::TableHandle;
 pub use pg_compat::{Prepared, ResultColumnDesc};
 pub use value::{ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value};
@@ -320,16 +322,36 @@ impl Engine {
     /// statistics (partitions scanned after pruning, rows scanned,
     /// columns opened).
     pub fn execute_with_stats(&self, sql: &str) -> Result<(QueryResult, ExecStats)> {
+        self.execute_with_stats_token(sql, None)
+    }
+
+    /// Execute one statement cooperatively cancellable via `token`:
+    /// the executor checks the token per partition / per chunk (never
+    /// per row) and aborts with [`Error::Cancelled`] — freeing the
+    /// calling thread within one chunk of the cancel — instead of
+    /// running to completion. A write cancelled *before* it is
+    /// logged/proposed applies nothing; once past that point it is
+    /// not cancellable and completes (see `docs/PROTOCOL.md`).
+    pub fn execute_with_cancel(&self, sql: &str, token: Arc<CancelToken>) -> Result<QueryResult> {
+        Ok(self.execute_with_stats_token(sql, Some(token))?.0)
+    }
+
+    pub(crate) fn execute_with_stats_token(
+        &self,
+        sql: &str,
+        token: Option<Arc<CancelToken>>,
+    ) -> Result<(QueryResult, ExecStats)> {
+        cancel::check_token(token.as_deref())?;
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
-        if let Some(r) = self.try_wait_for_seq_text(sql)? {
+        if let Some(r) = self.try_wait_for_seq_text(sql, token.as_deref())? {
             return Ok((r, ExecStats::default()));
         }
         // Phase 7b fast INSERT: literal VALUES templates bypass
         // sqlparser/planner and append straight into typed columns.
         // Shapes outside the template grammar fall back below.
-        if let Some(res) = exec::try_fast_insert(self, sql, &[], &[]) {
+        if let Some(res) = exec::try_fast_insert(self, sql, &[], &[], token.as_deref()) {
             let rows = res?;
             return Ok((
                 QueryResult::Command {
@@ -342,7 +364,7 @@ impl Engine {
         let (mut stmt, extras) = self.parse_one(sql)?;
         pg_compat::maybe_refresh(self, sql)?;
         pg_compat::rewrite_statement(self, &mut stmt)?;
-        self.execute_parsed(&stmt, extras)
+        self.execute_parsed(&stmt, extras, token)
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
@@ -391,7 +413,15 @@ impl Engine {
     }
 
     /// `SELECT esuyo_wait_for_seq(seq, timeout_ms)` interception.
-    fn try_wait_for_seq_text(&self, sql: &str) -> Result<Option<QueryResult>> {
+    /// The wait polls `applied_seq` so a cancellation token (wire
+    /// CancelRequest / statement deadline) aborts it promptly with
+    /// [`Error::Cancelled`] instead of sleeping through the full
+    /// timeout — the blocking wait must not outlive a cancel.
+    fn try_wait_for_seq_text(
+        &self,
+        sql: &str,
+        token: Option<&CancelToken>,
+    ) -> Result<Option<QueryResult>> {
         let lower = sql.to_ascii_lowercase();
         if !lower.contains("esuyo_wait_for_seq") {
             return Ok(None);
@@ -419,7 +449,20 @@ impl Engine {
             None => 0,
         };
         let reached = match self.replication() {
-            Some(s) => s.wait_for_seq(seq, std::time::Duration::from_millis(timeout_ms)),
+            Some(s) => {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                loop {
+                    cancel::check_token(token)?;
+                    if s.applied_seq() >= seq {
+                        break true;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
             None => seq == 0,
         };
         let rs = ResultSet::from_rows(
@@ -477,18 +520,23 @@ impl Engine {
         &self,
         stmt: &sqlparser::ast::Statement,
         extras: ts_syntax::TsExtras,
+        token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         // Parameter-substituted path (PG extended protocol) reaches here
         // directly; intercept esuyo_wait_for_seq on the rendered SQL.
         let rendered = stmt.to_string();
         if rendered.to_ascii_lowercase().contains("esuyo_wait_for_seq") {
-            if let Some(r) = self.try_wait_for_seq_text(&rendered)? {
+            if let Some(r) = self.try_wait_for_seq_text(&rendered, token.as_deref())? {
                 return Ok((r, ExecStats::default()));
             }
         }
         let dict = self.symbol_snapshot();
         let now_ns = value::now_ns();
-        let mut stats = ExecStats::default();
+        let mut stats = ExecStats {
+            cancel_token: token,
+            ..ExecStats::default()
+        };
+        stats.check_cancel()?;
         let mut extras = extras;
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
         // pre-parser; dispatch it as its own plan kind here.
@@ -506,6 +554,7 @@ impl Engine {
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
         let result = match &plan {
             plan::LogicalPlan::Select(select) => {
+                stats.check_cancel()?;
                 #[cfg(feature = "server")]
                 if let Some(rt) = self.raft_runtime() {
                     // Raft mode leader reads must be linearizable: a

@@ -575,6 +575,11 @@ pub(crate) struct CopyInState {
     pub parser: CopyParser,
     pub committed_rows: u64,
     pub error: Option<ErrorInfo>,
+    /// Per-COPY cancellation token (deadline + CancelRequest
+    /// watcher): checked before each feed and at every chunk append
+    /// (the point of no return per chunk; earlier committed chunks
+    /// stay, per COPY chunk-commit semantics).
+    pub cancel_token: Option<Arc<crate::CancelToken>>,
     chunk_rows: u64,
     /// Env-gated profiling accumulators (`ESUYO_COPY_PROFILE=1`,
     /// Phase 7d item 4): nanoseconds in parser feed vs builder
@@ -668,6 +673,7 @@ impl CopyInState {
         target_defs: Vec<ColumnDef>,
         builder: PartitionedColumns,
         chunk_rows: usize,
+        cancel_token: Arc<crate::CancelToken>,
     ) -> Self {
         let parser = match spec.format {
             CopyFormat::Text => CopyParser::Text(TextParser {
@@ -698,6 +704,7 @@ impl CopyInState {
             parser,
             committed_rows: 0,
             error: None,
+            cancel_token: Some(cancel_token),
             chunk_rows: chunk_rows.max(1) as u64,
             parse_ns: 0,
             flush_ns: 0,
@@ -720,7 +727,12 @@ impl CopyInState {
         }
         let n = self.builder.total_rows();
         let partitions = self.builder.take_partitions();
-        match append_partitioned(engine, &self.handle, partitions) {
+        match append_partitioned(
+            engine,
+            &self.handle,
+            partitions,
+            self.cancel_token.as_deref(),
+        ) {
             Ok(_) => {
                 self.committed_rows += n;
                 Ok(())
@@ -734,6 +746,12 @@ impl CopyInState {
     pub(crate) fn feed(&mut self, engine: &crate::Engine, data: &[u8]) {
         if self.error.is_some() {
             return;
+        }
+        if let Some(token) = &self.cancel_token {
+            if let Err(e) = token.check() {
+                self.error = Some(super::map_engine_error(&e));
+                return;
+            }
         }
         let mut parser = std::mem::replace(
             &mut self.parser,
@@ -768,6 +786,13 @@ impl CopyInState {
     /// Finalize at CopyDone: flush parser tail + remaining builder.
     /// Returns total committed rows; `self.error` takes precedence.
     pub(crate) fn finish(&mut self, engine: &crate::Engine) -> u64 {
+        if self.error.is_none() {
+            if let Some(token) = &self.cancel_token {
+                if let Err(e) = token.check() {
+                    self.error = Some(super::map_engine_error(&e));
+                }
+            }
+        }
         if self.error.is_none() {
             let mut parser = std::mem::replace(
                 &mut self.parser,
@@ -1543,7 +1568,9 @@ pub(crate) fn encode_copy_out(
     spec: &CopySpec,
     defs: &[ColumnDef],
     rows: &[Vec<Value>],
-) -> Vec<Vec<u8>> {
+    cancel: Option<&crate::CancelToken>,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
+    crate::sql::cancel::check_token(cancel)?;
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(rows.len() + 1);
     let mut prefix: Vec<u8> = Vec::new();
     match spec.format {
@@ -1565,7 +1592,10 @@ pub(crate) fn encode_copy_out(
             }
         }
     }
-    for row in rows {
+    for (ri, row) in rows.iter().enumerate() {
+        if ri & 4095 == 0 {
+            crate::sql::cancel::check_token(cancel)?;
+        }
         let mut chunk = Vec::new();
         if !prefix.is_empty() {
             chunk.extend_from_slice(&prefix);
@@ -1605,7 +1635,7 @@ pub(crate) fn encode_copy_out(
     if !prefix.is_empty() {
         chunks.push(prefix);
     }
-    chunks
+    Ok(chunks)
 }
 
 fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String) {
@@ -1698,7 +1728,14 @@ mod tests {
             target_indexes.iter().map(|&i| schema[i].clone()).collect();
         let designated = handle.designated_ts_index();
         let builder = PartitionedColumns::new(schema, &target_indexes, designated);
-        CopyInState::new(spec, handle, target_defs, builder, chunk_rows)
+        CopyInState::new(
+            spec,
+            handle,
+            target_defs,
+            builder,
+            chunk_rows,
+            Arc::new(crate::CancelToken::new()),
+        )
     }
 
     fn row_count(engine: &Engine, table: &str) -> i64 {
@@ -2117,7 +2154,7 @@ mod tests {
             let schema = handle.schema().to_vec();
             let defs = schema.clone();
             let rows = &rows;
-            let chunks = encode_copy_out(&spec, &defs, rows);
+            let chunks = encode_copy_out(&spec, &defs, rows, None).expect("encode copy out");
             let payload: Vec<u8> = chunks.concat();
             // Feed back through a parser instance (fresh table name in
             // the spec is irrelevant for parsing).

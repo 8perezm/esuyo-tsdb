@@ -9,14 +9,19 @@
 //! no TLS, no real transactions (autocommit; `ROLLBACK` does not
 //! undo already-applied writes), timestamps truncated to microseconds on
 //! the wire (binary format is i64 microseconds since 2000-01-01 UTC),
-//! `CancelRequest` is accepted but does not interrupt the blocking engine
-//! thread, and `--max-message-bytes` is enforced at the handler layer
+//! `CancelRequest` and `statement_timeout` cancel statements
+//! cooperatively: a per-statement [`crate::CancelToken`] is checked by
+//! the engine at chunk granularity and surfaces as SQLSTATE `57014`
+//! (the blocking thread is awaited; it is never abandoned detached,
+//! except as a last-resort fallback after a long grace period if the
+//! engine is stuck in an uninterruptible segment), and
+//! `--max-message-bytes` is enforced at the handler layer
 //! (pgwire's codec accepts up to ~1 GiB frames).
 
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,7 +61,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::sql::value::column_value;
-use crate::{Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
+use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
 
 mod copy;
 use copy::{CopyDirection, CopyInState, CopySpec};
@@ -121,10 +126,11 @@ pub struct PgConfig {
     pub max_connections: usize,
     /// Close connections idle for this many seconds (0 = disabled).
     pub idle_timeout_secs: u64,
-    /// Best-effort per-statement timeout in milliseconds (0 = disabled).
-    /// The blocking engine call cannot be cancelled once started; on
-    /// timeout the client gets an error and the engine thread finishes
-    /// detached.
+    /// Default per-statement timeout in milliseconds (0 = disabled),
+    /// overridable per session with `SET statement_timeout`. The
+    /// engine checks the deadline cooperatively at chunk granularity,
+    /// so an expired statement stops within one chunk and the client
+    /// gets SQLSTATE `57014`.
     pub statement_timeout_ms: u64,
     /// Maximum accepted query/parse message size in bytes (handler level).
     pub max_message_bytes: usize,
@@ -310,6 +316,7 @@ impl ServerInner {
             "integer_datetimes" => Some("on".to_string()),
             "standard_conforming_strings" => Some("on".to_string()),
             "search_path" => Some("\"$user\", public".to_string()),
+            "statement_timeout" => Some(self.config.statement_timeout_ms.to_string()),
             "is_superuser" => Some("on".to_string()),
             "default_transaction_read_only" => Some(
                 if self
@@ -405,6 +412,7 @@ impl ServerInner {
             "server_encoding",
             "server_version",
             "standard_conforming_strings",
+            "statement_timeout",
             "timezone",
         ]
     }
@@ -428,11 +436,53 @@ impl Debug for EsuyoParamProvider {
     }
 }
 
+/// The real (manager-registered) connection handle, kept under our
+/// own extension type so the query handlers can arm cancellation
+/// watchers on it. See [`install_cancel_routing`].
+struct CancelHandle(Arc<ConnectionHandle>);
+
+/// Route pgwire's built-in cancel race away from the real handle.
+///
+/// pgwire's default `_on_query`/`_on_execute` call
+/// `ConnectionHandle::start_query()` and race `do_query` against the
+/// resulting receiver: if the receiver resolves first, pgwire
+/// returns `QueryCanceled` immediately and drops the `do_query`
+/// future. Our handlers arm their own watcher by calling
+/// `start_query()` again, which drops pgwire's sender and resolves
+/// its receiver with `Err` — making pgwire "cancel" every statement
+/// instantly, and (if it did not) detaching the blocking engine
+/// thread instead of stopping it.
+///
+/// To avoid that race, swap the `Arc<ConnectionHandle>` session
+/// extension (which pgwire's cancel-receiver lookup reads) for a
+/// fresh, never-registered dummy handle no `CancelRequest` can ever
+/// fire, and keep the real, manager-registered handle under
+/// [`CancelHandle`] for our watchers. Idempotent: a no-op once the
+/// wrapper is present. Called from `server_parameters`, which
+/// pgwire invokes (via `finish_authentication`) after it has
+/// registered the real handle, for every auth mode.
+fn install_cancel_routing<C>(client: &C)
+where
+    C: ClientInfo,
+{
+    let ext = client.session_extensions();
+    if ext.get::<CancelHandle>().is_some() {
+        return;
+    }
+    if let Some(real) = ext.get::<Arc<ConnectionHandle>>() {
+        // `get` returns `Arc<T>` for the stored `T =
+        // Arc<ConnectionHandle>`; unwrap one layer.
+        ext.insert::<CancelHandle>(CancelHandle((*real).clone()));
+        ext.insert::<Arc<ConnectionHandle>>(Arc::new(ConnectionHandle::new()));
+    }
+}
+
 impl ServerParameterProvider for EsuyoParamProvider {
     fn server_parameters<C>(&self, client: &C) -> Option<HashMap<String, String>>
     where
         C: ClientInfo,
     {
+        install_cancel_routing(client);
         let mut provider = DefaultServerParameterProvider::default();
         provider.server_version = SERVER_VERSION.to_string();
         provider.date_style = "ISO, MDY".to_string();
@@ -661,6 +711,9 @@ struct SessionState {
     /// `deferred_sql_eligible_cached` (pipelined clients re-check
     /// the same named statement per row; the parse is not free).
     elig_cache: Option<(String, usize, bool)>,
+    /// Shared cancel watcher arming the active COPY IN's token
+    /// (current-token registration cleared at CopyDone/CopyFail).
+    copy_shared: Option<Arc<CancelShared>>,
 }
 
 struct DeferredExecutes {
@@ -1067,6 +1120,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::InvalidName(_) | EngineError::InvalidColumnType(_) => "22023",
         EngineError::ReadOnlyReplica(_) => "25006",
         EngineError::NotLeader(_) => "25006",
+        EngineError::Cancelled(_) => "57014",
         EngineError::OutcomeUnknown(_) => "40001",
         EngineError::LogGap(_) => "55000",
         _ => "XX000",
@@ -1657,33 +1711,277 @@ where
         .await;
 }
 
+/// Parse a PostgreSQL `statement_timeout` value (bare integer =
+/// milliseconds; suffixes `us`/`ms`/`s`/`min`/`h`/`d` and long forms)
+/// into milliseconds. `None` = unparseable (caller falls back to the
+/// server default).
+fn parse_statement_timeout_value(raw: &str) -> Option<u64> {
+    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    if v.is_empty() || v.starts_with('-') {
+        return None;
+    }
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("microseconds", 0.001),
+        ("microsecond", 0.001),
+        ("milliseconds", 1.0),
+        ("millisecond", 1.0),
+        ("seconds", 1_000.0),
+        ("second", 1_000.0),
+        ("minutes", 60_000.0),
+        ("minute", 60_000.0),
+        ("hours", 3_600_000.0),
+        ("hour", 3_600_000.0),
+        ("days", 86_400_000.0),
+        ("day", 86_400_000.0),
+        ("us", 0.001),
+        ("µs", 0.001),
+        ("ms", 1.0),
+        ("secs", 1_000.0),
+        ("sec", 1_000.0),
+        ("mins", 60_000.0),
+        ("min", 60_000.0),
+        ("hrs", 3_600_000.0),
+        ("hr", 3_600_000.0),
+        ("s", 1_000.0),
+        ("h", 3_600_000.0),
+        ("d", 86_400_000.0),
+    ];
+    let (num, mult) = SUFFIXES
+        .iter()
+        .find(|(suf, _)| v.ends_with(suf))
+        .map_or((v.as_str(), 1.0), |(suf, m)| {
+            (v[..v.len() - suf.len()].trim(), *m)
+        });
+    let n: f64 = num.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some((n * mult).round().min(u64::MAX as f64) as u64)
+}
+
+/// Effective statement timeout for one statement: a session
+/// `SET statement_timeout` (including `0` = disabled) overrides the
+/// server `--statement-timeout-ms` default.
+fn resolve_statement_timeout(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> u64 {
+    let raw = lock_session(session)
+        .params
+        .get("statement_timeout")
+        .cloned();
+    match raw.as_deref().and_then(parse_statement_timeout_value) {
+        Some(ms) => ms,
+        None => inner.config.statement_timeout_ms,
+    }
+}
+
+/// Per-connection cancel-routing state shared by every statement
+/// armed on the connection.
+///
+/// One watcher task per connection awaits the oneshot installed by
+/// `ConnectionHandle::start_query` on the real (manager-registered)
+/// handle. When a `CancelRequest` fires it, the watcher cancels the
+/// currently registered statement token; if no statement is
+/// registered yet (the cancel landed while the backend was still
+/// parsing/binding, or between statements of a pipeline), the
+/// cancel is latched in `pending` and consumed by the next
+/// statement armed on this connection — mirroring PostgreSQL,
+/// where a cancel signal arriving just before execution starts
+/// still aborts that execution. The watcher reinstalls a fresh
+/// sender after each fire and exits after 30s idle so a
+/// disconnected client's watcher does not linger.
+struct CancelShared {
+    handle: Arc<ConnectionHandle>,
+    current: std::sync::Mutex<Option<Arc<CancelToken>>>,
+    pending: AtomicBool,
+    last_active: std::sync::Mutex<std::time::Instant>,
+    watcher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Idle lifetime of a connection's cancel watcher (see
+/// [`CancelShared`]).
+const CANCEL_WATCHER_IDLE: Duration = Duration::from_secs(30);
+
+impl CancelShared {
+    fn new(handle: Arc<ConnectionHandle>) -> Self {
+        CancelShared {
+            handle,
+            current: std::sync::Mutex::new(None),
+            pending: AtomicBool::new(false),
+            last_active: std::sync::Mutex::new(std::time::Instant::now()),
+            watcher: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn touch(&self) {
+        *Self::lock(&self.last_active) = std::time::Instant::now();
+    }
+
+    /// Clear the registered current token (statement finished).
+    fn clear(&self) {
+        Self::lock(&self.current).take();
+    }
+
+    /// Spawn the watcher task unless a live one exists.
+    fn ensure_watcher(self: &Arc<Self>) {
+        let mut g = Self::lock(&self.watcher);
+        if matches!(g.as_ref(), Some(h) if !h.is_finished()) {
+            return;
+        }
+        let shared = self.clone();
+        *g = Some(tokio::spawn(async move {
+            shared.watch_loop().await;
+        }));
+    }
+
+    async fn watch_loop(self: Arc<Self>) {
+        loop {
+            let mut rx = self.handle.start_query().await;
+            'wait: loop {
+                tokio::select! {
+                    r = &mut rx => {
+                        match r {
+                            // `Ok` = a CancelRequest fired the
+                            // oneshot: cancel the registered
+                            // statement, or latch for the next one.
+                            // `Err` = sender replaced/dropped: exit.
+                            Ok(()) => {
+                                self.touch();
+                                let cur = Self::lock(&self.current).clone();
+                                match cur {
+                                    Some(t) => t.cancel(),
+                                    None => {
+                                        self.pending.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                break 'wait;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        let idle = Self::lock(&self.current).is_none()
+                            && !self.pending.load(Ordering::SeqCst)
+                            && Self::lock(&self.last_active).elapsed() > CANCEL_WATCHER_IDLE;
+                        if idle {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A per-statement cancellation token plus the connection's shared
+/// cancel-routing state it is registered with.
+struct QueryCancel {
+    token: Arc<CancelToken>,
+    shared: Option<Arc<CancelShared>>,
+}
+
+impl QueryCancel {
+    /// Disarm this statement (finished; a later CancelRequest must
+    /// not cancel this statement's token — it latches for the next
+    /// statement on the connection instead).
+    fn abort(mut self) {
+        if let Some(s) = self.shared.take() {
+            let mut g = CancelShared::lock(&s.current);
+            if g.as_ref().is_some_and(|t| Arc::ptr_eq(t, &self.token)) {
+                g.take();
+            }
+        }
+    }
+}
+
+async fn arm_query_cancel<C>(client: &C, timeout_ms: u64) -> QueryCancel
+where
+    C: ClientInfo,
+{
+    let token = Arc::new(if timeout_ms > 0 {
+        CancelToken::with_timeout(Duration::from_millis(timeout_ms))
+    } else {
+        CancelToken::new()
+    });
+    // Arm on the real handle kept by `install_cancel_routing`, NOT
+    // on the `Arc<ConnectionHandle>` extension pgwire reads: calling
+    // `start_query()` on the latter would drop pgwire's in-flight
+    // cancel receiver and make its select spuriously cancel the
+    // statement. If routing was never installed (should not happen
+    // post-startup), arm nothing rather than reintroduce that race;
+    // the token deadline and pgwire's own cancel path still apply.
+    let shared = client.session_extensions().get::<CancelHandle>().map(|h| {
+        client
+            .session_extensions()
+            .get_or_insert_with(|| CancelShared::new(h.0.clone()))
+    });
+    if let Some(s) = &shared {
+        s.touch();
+        *CancelShared::lock(&s.current) = Some(token.clone());
+        // Consume a cancel latched before this statement registered.
+        if s.pending.swap(false, Ordering::SeqCst) {
+            token.cancel();
+        }
+        s.ensure_watcher();
+    }
+    QueryCancel { token, shared }
+}
+
+/// How long past cancellation to keep awaiting the blocking engine
+/// thread before reporting `57014` and detaching it. The engine
+/// checks the token per chunk, so this only fires if it is stuck in
+/// an uninterruptible segment (e.g. past a write's point of no
+/// return); normally the thread returns `Cancelled` immediately.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+
+#[allow(clippy::result_large_err)]
+async fn await_blocking_with_grace<T>(
+    mut handle: tokio::task::JoinHandle<T>,
+    token: &CancelToken,
+) -> Result<T, ErrorInfo> {
+    let mut cancelled_since: Option<std::time::Instant> = None;
+    loop {
+        tokio::select! {
+            r = &mut handle => {
+                return r.map_err(|_| err_info("XX000", "internal engine error".to_string()));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if token.is_cancelled() {
+                    let since = *cancelled_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= CANCEL_GRACE {
+                        return Err(match token.check() {
+                            Err(e) => map_engine_error(&e),
+                            Ok(()) => err_info(
+                                "57014",
+                                "canceling statement due to statement timeout".to_string(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::result_large_err)]
 async fn run_engine_blocking<F>(
     engine: Arc<Engine>,
-    timeout_ms: u64,
+    token: Arc<CancelToken>,
     f: F,
 ) -> Result<QueryResult, ErrorInfo>
 where
     F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
 {
     let handle = tokio::task::spawn_blocking(move || f(engine));
-    let joined = if timeout_ms > 0 {
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), handle).await {
-            Ok(r) => r,
-            Err(_) => {
-                return Err(err_info(
-                    "57014",
-                    "canceling statement due to statement timeout".to_string(),
-                ));
-            }
-        }
-    } else {
-        handle.await
-    };
-    match joined {
+    match await_blocking_with_grace(handle, &token).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(e)) => Err(map_engine_error(&e)),
-        Err(_) => Err(err_info("XX000", "internal engine error".to_string())),
+        Err(info) => Err(info),
     }
 }
 
@@ -1882,27 +2180,49 @@ where
             return Response::Error(Box::new(err_info(code, msg)));
         }
         SessionCmd::CopyIn(spec) => {
-            return start_copy_in(inner, &session, spec);
+            let timeout_ms = resolve_statement_timeout(inner, &session);
+            let arming = arm_query_cancel(client, timeout_ms).await;
+            let resp = start_copy_in(inner, &session, spec, arming.token.clone());
+            if matches!(resp, Response::CopyIn(_)) {
+                // Keep the COPY token registered as current until
+                // CopyDone/CopyFail clears it.
+                lock_session(&session).copy_shared = arming.shared.clone();
+            } else {
+                arming.abort();
+            }
+            return resp;
         }
         SessionCmd::CopyOut(spec) => {
-            return copy_out_response(inner, spec).await;
+            return copy_out_response(inner, client, spec).await;
         }
         SessionCmd::Other => {}
     }
 
-    // Engine execution.
-    let timeout_ms = inner.config.statement_timeout_ms;
+    // Engine execution under a per-statement cancellation token: a
+    // CancelRequest (watcher task) or the statement deadline aborts
+    // the blocking engine call at its next chunk checkpoint.
+    let timeout_ms = resolve_statement_timeout(inner, &session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
     let engine = inner.engine.clone();
     let sql_owned = sql.to_string();
     let result = match params {
         Some((values, hints)) => {
-            run_engine_blocking(engine, timeout_ms, move |e| {
-                e.execute_params_typed(&sql_owned, &values, &hints)
+            let tok = token.clone();
+            run_engine_blocking(engine, token, move |e| {
+                e.execute_params_typed_cancel(&sql_owned, &values, &hints, tok)
             })
             .await
         }
-        None => run_engine_blocking(engine, timeout_ms, move |e| e.execute(&sql_owned)).await,
+        None => {
+            let tok = token.clone();
+            run_engine_blocking(engine, token, move |e| {
+                e.execute_with_cancel(&sql_owned, tok)
+            })
+            .await
+        }
     };
+    arming.abort();
     match result {
         Ok(QueryResult::Rows(rs)) => query_response(rs, result_format),
         Ok(QueryResult::Command { tag, rows_affected }) => {
@@ -1938,6 +2258,7 @@ fn start_copy_in(
     inner: &Arc<ServerInner>,
     session: &Arc<std::sync::Mutex<SessionState>>,
     spec: CopySpec,
+    cancel_token: Arc<CancelToken>,
 ) -> Response {
     let handle = match inner.engine.lookup_table(&spec.table) {
         Ok(h) => h,
@@ -1961,6 +2282,7 @@ fn start_copy_in(
         target_defs,
         builder,
         inner.config.copy_chunk_rows,
+        cancel_token,
     );
     lock_session(session).copy_in = Some(state);
     Response::CopyIn(CopyResponse::new(
@@ -1971,8 +2293,13 @@ fn start_copy_in(
 }
 
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
-/// encode the result rows in the requested wire format.
-async fn copy_out_response(inner: &Arc<ServerInner>, spec: CopySpec) -> Response {
+/// encode the result rows in the requested wire format. Runs under
+/// the statement cancellation token (both the SELECT and the
+/// encoding pass check it).
+async fn copy_out_response<C>(inner: &Arc<ServerInner>, client: &C, spec: CopySpec) -> Response
+where
+    C: ClientInfo,
+{
     let handle = match inner.engine.lookup_table(&spec.table) {
         Ok(h) => h,
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
@@ -1992,29 +2319,40 @@ async fn copy_out_response(inner: &Arc<ServerInner>, spec: CopySpec) -> Response
         .join(", ");
     let sql = format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table));
     let engine = inner.engine.clone();
-    let timeout_ms = inner.config.statement_timeout_ms;
-    let result = run_engine_blocking(engine, timeout_ms, move |e| e.execute(&sql)).await;
-    match result {
+    let session = session_state(client, &inner.config.user);
+    let timeout_ms = resolve_statement_timeout(inner, &session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let tok = arming.token.clone();
+    let result = run_engine_blocking(engine, arming.token.clone(), move |e| {
+        e.execute_with_cancel(&sql, tok)
+    })
+    .await;
+    let response = match result {
         Ok(QueryResult::Rows(rs)) => {
-            let rows = rs.rows();
-            let chunks = copy::encode_copy_out(&spec, &defs, &rows);
-            let stream = futures::stream::iter(
-                chunks
-                    .into_iter()
-                    .map(|c| Ok(pgwire::messages::copy::CopyData::new(Bytes::from(c)))),
-            );
-            Response::CopyOut(CopyResponse::new(
-                spec.format.wire_code(),
-                defs.len(),
-                stream,
-            ))
+            match copy::encode_copy_out(&spec, &defs, &rs.rows(), Some(&arming.token)) {
+                Ok(chunks) => {
+                    let stream = futures::stream::iter(
+                        chunks
+                            .into_iter()
+                            .map(|c| Ok(pgwire::messages::copy::CopyData::new(Bytes::from(c)))),
+                    );
+                    Response::CopyOut(CopyResponse::new(
+                        spec.format.wire_code(),
+                        defs.len(),
+                        stream,
+                    ))
+                }
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            }
         }
         Ok(QueryResult::Command { .. }) => Response::Error(Box::new(err_info(
             "XX000",
             "COPY TO STDOUT produced no rows".to_string(),
         ))),
         Err(info) => Response::Error(Box::new(info)),
-    }
+    };
+    arming.abort();
+    response
 }
 
 struct EsuyoCopyHandler {
@@ -2098,6 +2436,9 @@ impl CopyHandler for EsuyoCopyHandler {
                 ))))
             }
         };
+        if let Some(s) = lock_session(&session).copy_shared.take() {
+            s.clear();
+        }
         let error = state.error;
         if committed > 0 {
             if client.transaction_status() == TransactionStatus::Transaction {
@@ -2136,6 +2477,9 @@ impl CopyHandler for EsuyoCopyHandler {
     {
         let session = session_state(client, &self.inner.config.user);
         lock_session(&session).copy_in = None;
+        if let Some(s) = lock_session(&session).copy_shared.take() {
+            s.clear();
+        }
         PgWireError::UserError(Box::new(err_info(
             "XX000",
             format!("COPY IN mode terminated by the user: {}", fail.message),
@@ -2319,7 +2663,9 @@ where
     let sets_len = d.sets.len();
     let trailing = binds.saturating_sub(sets_len);
     let binds_sent = d.binds_sent;
-    let timeout_ms = inner.config.statement_timeout_ms;
+    let timeout_ms = resolve_statement_timeout(inner, &session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
 
     // Pre-validate coalescing eligibility; anything unexpected falls
     // back to plain per-set execution (identical wire behaviour).
@@ -2345,8 +2691,9 @@ where
             let hints_owned = d.param_oids.clone();
             let set_owned = set.clone();
             let engine = inner.engine.clone();
-            let res = run_engine_blocking(engine, timeout_ms, move |e| {
-                e.execute_params_typed(&sql_owned, &set_owned, &hints_owned)
+            let tok = token.clone();
+            let res = run_engine_blocking(engine, token.clone(), move |e| {
+                e.execute_params_typed_cancel(&sql_owned, &set_owned, &hints_owned, tok)
             })
             .await;
             match res {
@@ -2367,49 +2714,35 @@ where
         let sql_owned = d.sql.clone();
         let hints_owned = d.param_oids.clone();
         let sets_owned = d.sets.clone();
+        let tok = token.clone();
         let handle = tokio::task::spawn_blocking(move || {
             crate::sql::exec::try_execute_insert_many(
                 &engine,
                 &sql_owned,
                 &sets_owned,
                 &hints_owned,
+                Some(tok.as_ref()),
             )
         });
-        let joined = if timeout_ms > 0 {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), handle)
-                .await
-                .ok()
-        } else {
-            Some(handle.await)
-        };
-        match joined {
-            Some(Ok(Some(Ok(out)))) => Outcome::Done(out.per_execute_rows),
-            Some(Ok(Some(Err(f)))) => {
+        match await_blocking_with_grace(handle, &token).await {
+            Ok(Some(Ok(out))) => Outcome::Done(out.per_execute_rows),
+            Ok(Some(Err(f))) => {
                 let mut rows = f.per_execute_rows;
                 rows.truncate(f.committed_executes);
                 Outcome::Failed(rows, map_engine_error(&f.error))
             }
-            Some(Ok(None)) => Outcome::Failed(
+            Ok(None) => Outcome::Failed(
                 Vec::new(),
                 err_info(
                     "XX000",
                     "deferred INSERT batch lost coalescing eligibility".to_string(),
                 ),
             ),
-            Some(Err(_)) => Outcome::Failed(
-                Vec::new(),
-                err_info("XX000", "internal engine error".to_string()),
-            ),
-            None => Outcome::Failed(
-                Vec::new(),
-                err_info(
-                    "57014",
-                    "canceling statement due to statement timeout".to_string(),
-                ),
-            ),
+            Err(info) => Outcome::Failed(Vec::new(), info),
         }
     };
 
+    arming.abort();
     let (committed_rows, error_info) = match outcome {
         Outcome::Done(rows) => (rows, None),
         Outcome::Failed(rows, info) => (rows, Some(info)),
