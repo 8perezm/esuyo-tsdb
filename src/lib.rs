@@ -138,3 +138,33 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
         Err(poisoned) => poisoned.into_inner(),
     }
 }
+
+/// INSERT-path fsync counter for the §9 P2 perf gate
+/// (`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md` §2.7/§9): counts
+/// successful fsync operations at the INSERT-path sync sites (symbol
+/// dictionary flush, partition-writer column `sync_all`, WAL flusher
+/// and `Wal::sync`) so tests can prove a change adds no fsync to the
+/// INSERT path. Only counted under `feature = "fault-inject"` (or unit
+/// tests); a no-op otherwise.
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_FSYNC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one INSERT-path fsync (see [`insert_fsync_count`]).
+pub(crate) fn note_insert_fsync() {
+    #[cfg(any(test, feature = "fault-inject"))]
+    INSERT_FSYNC_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Number of INSERT-path fsyncs recorded (0 unless built with
+/// `feature = "fault-inject"`; see [`note_insert_fsync`]).
+#[doc(hidden)]
+pub fn insert_fsync_count() -> u64 {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        INSERT_FSYNC_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    {
+        0
+    }
+}

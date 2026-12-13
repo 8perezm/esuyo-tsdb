@@ -841,6 +841,27 @@ impl Partition {
         self.metadata_row_count()
     }
 
+    /// Physical rows present in the column files, torn-append-safe:
+    /// the minimum over columns of `len / width` (floor), with a
+    /// missing file counting as 0. Unlike [`Self::live_row_count`] this
+    /// never errors on torn lengths — a column flushed mid-append is
+    /// longer than its siblings, so the minimum is exactly the count
+    /// of complete rows every column holds. Used to seed the catalog's
+    /// visible-row map at open (after recovery) and to validate that
+    /// physical rows never lag the published watermark.
+    pub(crate) fn physical_min_row_count(&self) -> usize {
+        let mut min_rows: Option<usize> = None;
+        for column in &self.schema {
+            let width = column.ty.width() as u64;
+            let count = match fs::metadata(self.storage_dir.join(&column.name)) {
+                Ok(metadata) => metadata.len().checked_div(width).map_or(0, |n| n as usize),
+                Err(_) => 0,
+            };
+            min_rows = Some(min_rows.map_or(count, |m: usize| m.min(count)));
+        }
+        min_rows.unwrap_or(0)
+    }
+
     /// Row count from column-file lengths, retrying briefly on a
     /// transient mismatch. Buffered appends flush column files one
     /// by one, so a concurrent flush can make lengths disagree for a

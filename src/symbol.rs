@@ -403,6 +403,7 @@ impl SymbolDictionary {
         if let Some(writer) = self.writer.as_mut() {
             writer.flush()?;
             writer.get_mut().sync_all()?;
+            crate::note_insert_fsync();
         }
         self.dirty = false;
         Ok(())

@@ -1320,7 +1320,11 @@ pub(crate) fn append_partitioned(
         check_token(cancel)?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
-            let start_row = handle.row_count_for_date(*date)? as u64;
+            // Positional reservation reads the PHYSICAL count: under
+            // the repl write lock held here it equals the visible
+            // count, but physical stays correct even if a prior
+            // failed apply left an unpublished tail behind.
+            let start_row = handle.physical_row_count_for_date(*date)? as u64;
             entries.push(crate::repl::RecordKind::Append {
                 table: handle.name().to_string(),
                 date: *date,
@@ -1338,10 +1342,57 @@ pub(crate) fn append_partitioned(
     // Past the point of no return: the standalone append runs to
     // completion across all partitions (no cancellation checks in
     // this loop), so a statement is never partially applied.
-    let mem_symbols = engine.mem_symbols();
-    for (date, columns) in partitions {
-        handle.append_columns_data(date, columns, mem_symbols.as_deref())?;
+    //
+    // Atomic visibility (§3.6): hold the table commit lock for the
+    // whole statement, capture each partition's pre-statement
+    // visible count, append every partition WITHOUT publishing,
+    // then publish all partitions together. Readers acquire the
+    // publish-read lock per query (grouped), so they observe either
+    // the pre-statement watermarks or the published ones — never a
+    // prefix of this statement. A mid-loop failure truncates every
+    // touched partition back to its pre-statement visible count
+    // (physical rollback, watermark untouched) and reports the
+    // original error; a failed rollback is outcome-unknown.
+    let _commit = handle.commit_guard();
+    let mut pre_visible: std::collections::HashMap<Date, usize> = std::collections::HashMap::new();
+    for (date, _) in &partitions {
+        if !pre_visible.contains_key(date) {
+            pre_visible.insert(*date, handle.row_count_for_date(*date)?);
+        }
     }
+    let mem_symbols = engine.mem_symbols();
+    let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
+    let mut touched: Vec<Date> = Vec::with_capacity(partitions.len());
+    for (date, columns) in partitions {
+        touched.push(date);
+        match handle.append_columns_data(date, columns, mem_symbols.as_deref()) {
+            Ok(appended) => {
+                let before = pre_visible[&date];
+                publish_targets.push((date, before + appended));
+            }
+            Err(e) => {
+                let mut rollback_err: Option<Error> = None;
+                for done_date in touched.iter().rev() {
+                    let keep = pre_visible[done_date] as u64;
+                    if let Err(rb) = handle.truncate_partition_date(*done_date, keep) {
+                        if rollback_err.is_none() {
+                            rollback_err = Some(rb);
+                        }
+                    }
+                }
+                return Err(match rollback_err {
+                    Some(rb) => Error::OutcomeUnknown(format!(
+                        "standalone append failed ({e}); rollback to pre-statement \
+                         row counts also failed ({rb}); outcome unknown"
+                    )),
+                    None => e,
+                });
+            }
+        }
+    }
+    // ONE publish-write hold for the whole statement (see
+    // `TableHandle::publish_visible_batch`).
+    handle.publish_visible_batch(&publish_targets);
     Ok(total_rows)
 }
 
@@ -1379,7 +1430,9 @@ fn raft_append_partitioned(
     let rx = {
         let _submit = rt.lock_pipeline_submit();
         let starts = rt.pipeline_reserve(state, &keys_spec, &|_t, d| {
-            handle.row_count_for_date(d).map(|n| n as u64)
+            // Positional reservation is physical (see the manual
+            // branch in `append_partitioned`).
+            handle.physical_row_count_for_date(d).map(|n| n as u64)
         })?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for ((date, columns), start_row) in partitions.into_iter().zip(starts) {
@@ -7474,47 +7527,24 @@ pub fn execute_select<'a>(
                 run_select(plan, &sources, Some(&sels), dict, now_ns, stats)
             } else {
                 let conjuncts = where_conjuncts(plan);
-                // Snapshot + attribute selection per partition in one
-                // parallel pass: the two sequential loops made every
-                // all-partition query (e.g. a cold-symbol aggregate
-                // over 20 daily partitions) pay ~170us of serial
-                // open/selection latency per partition before the
-                // scan even started. Order is preserved (indexed
-                // collect); `disk_snapshot`'s own locking still
-                // serialises template refreshes internally where
-                // required, selections overlap freely.
-                let built: Vec<Result<(Arc<crate::Partition>, usize, SourceSelection)>> =
-                    scanned_dates
-                        .par_iter()
-                        .map(|date| {
-                            let snap = handle.disk_snapshot(*date)?;
-                            let source = PartitionSource::Disk {
-                                partition: snap.partition.as_ref(),
-                                row_count: snap.row_count,
-                            };
-                            let sel = attr_selection(
-                                &handle,
-                                *date,
-                                &plan.schema,
-                                &source,
-                                handle.designated_ts_index(),
-                                &pruning,
-                                &conjuncts,
-                                dict_ref,
-                                now_ns,
-                                engine.use_attributes(),
-                            );
-                            Ok((snap.partition, snap.row_count, sel))
-                        })
-                        .collect();
-                let mut snapshots: Vec<Arc<crate::Partition>> = Vec::with_capacity(built.len());
-                let mut snap_rows: Vec<usize> = Vec::with_capacity(built.len());
-                let mut sels: Vec<SourceSelection> = Vec::with_capacity(built.len());
-                for item in built {
-                    let (partition, rc, sel) = item?;
-                    snapshots.push(partition);
-                    snap_rows.push(rc);
-                    sels.push(sel);
+                // Snapshot acquisition is GROUPED under one
+                // publish-read hold (atomic visibility, §3.6): a
+                // statement publishing mid-query cannot straddle the
+                // partitions. Attribute selection then runs in one
+                // parallel pass over the acquired snapshots: the two
+                // sequential loops made every all-partition query
+                // (e.g. a cold-symbol aggregate over 20 daily
+                // partitions) pay ~170us of serial open/selection
+                // latency per partition before the scan even started.
+                // Order is preserved (indexed collect); selections
+                // overlap freely.
+                let mut snapshots: Vec<Arc<crate::Partition>> =
+                    Vec::with_capacity(scanned_dates.len());
+                let mut snap_rows: Vec<usize> = Vec::with_capacity(scanned_dates.len());
+                for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+                    let snap = snap?;
+                    snap_rows.push(snap.row_count);
+                    snapshots.push(snap.partition);
                 }
                 let mut sources: Vec<PartitionSource<'_>> = Vec::new();
                 for (partition, &rc) in snapshots.iter().zip(snap_rows.iter()) {
@@ -7523,6 +7553,24 @@ pub fn execute_select<'a>(
                         row_count: rc,
                     });
                 }
+                let mut sels: Vec<SourceSelection> = sources
+                    .par_iter()
+                    .zip(scanned_dates.par_iter())
+                    .map(|(source, date)| {
+                        attr_selection(
+                            &handle,
+                            *date,
+                            &plan.schema,
+                            source,
+                            handle.designated_ts_index(),
+                            &pruning,
+                            &conjuncts,
+                            dict_ref,
+                            now_ns,
+                            engine.use_attributes(),
+                        )
+                    })
+                    .collect();
                 if engine.use_attributes() {
                     if let Some((desc, k)) = topk_shape(plan, handle.designated_ts_index()) {
                         let designated = handle.designated_ts_index();
@@ -10985,11 +11033,15 @@ fn try_sample_by_parted(
         }
     } else {
         mem_guard = None;
-        for date in &scanned_dates {
-            let snap = match handle.disk_snapshot(*date) {
+        for (date, snap) in scanned_dates
+            .iter()
+            .zip(handle.disk_snapshots_grouped(&scanned_dates))
+        {
+            let snap = match snap {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
+            let _ = date;
             let pi = match snap.partition.parted_index(&key_name) {
                 Ok(Some(pi)) => pi,
                 _ => {
@@ -11339,11 +11391,15 @@ fn try_sample_by_streaming(
         }
     } else {
         mem_guard = None;
-        for date in &scanned_dates {
-            let snap = match handle.disk_snapshot(*date) {
+        for (date, snap) in scanned_dates
+            .iter()
+            .zip(handle.disk_snapshots_grouped(&scanned_dates))
+        {
+            let snap = match snap {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
+            let _ = date;
             match snap.partition.sorted_attr(&ts_name) {
                 Ok(true) => {}
                 _ => {
@@ -12142,8 +12198,8 @@ fn try_latest_on_fast(
         }
     } else {
         mem_guard = None;
-        for date in &scanned {
-            match handle.disk_snapshot(*date) {
+        for snap in handle.disk_snapshots_grouped(&scanned) {
+            match snap {
                 Ok(snap) => {
                     disk_rows.push(snap.row_count);
                     disk_parts.push(snap.partition);
@@ -13190,8 +13246,8 @@ fn materialize_table(
             }
         }
     } else {
-        for date in &scanned_dates {
-            let snap = handle.disk_snapshot(*date)?;
+        for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+            let snap = snap?;
             snap_rows.push(snap.row_count);
             snapshots.push(snap.partition);
         }
@@ -15916,11 +15972,12 @@ fn try_asof_direct(
         }
     } else {
         mem_guard = None;
-        for date in &dates {
-            let snap = match handle.disk_snapshot(*date) {
+        for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
+            let snap = match snap {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
+            let _ = date;
             let part = snap.partition.as_ref();
             let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
             let ts_full = match part.timestamp_column(&time_col_name) {
@@ -16663,8 +16720,8 @@ fn try_execute_join_streaming(
             }
         }
     } else {
-        for date in &scanned_dates {
-            match handle.disk_snapshot(*date) {
+        for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+            match snap {
                 Ok(snap) => {
                     snap_rows.push(snap.row_count);
                     snapshots.push(snap.partition);
@@ -17302,11 +17359,15 @@ fn try_execute_asof_streaming_agg(
         }
     } else {
         mem_guard = None;
-        for date in &dates {
-            let snap = match right_handle.disk_snapshot(*date) {
+        for (date, snap) in dates
+            .iter()
+            .zip(right_handle.disk_snapshots_grouped(&dates))
+        {
+            let snap = match snap {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
+            let _ = date;
             let part = snap.partition.as_ref();
             let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
             let rows = snap.row_count;

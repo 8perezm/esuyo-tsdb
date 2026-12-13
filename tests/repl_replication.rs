@@ -721,3 +721,153 @@ async fn streamer_never_ships_unapplied_poisoned_record() {
     assert_eq!(count(&pair.replica, "trades"), 3);
     drop(pair);
 }
+
+// ---------------------------------------------------------------------
+// A1 (atomic COPY design §10): a single-statement multi-partition
+// INSERT must never be partially visible on the replica while its
+// Batch applies there. Each round is one statement of
+// DATES*PER_DATE rows tagged with the round number in `qty`; a
+// replica reader counting that round must see only 0 or the full
+// round size.
+// ---------------------------------------------------------------------
+
+fn vis_insert_sql(round: i64, dates: usize, per_date: usize) -> String {
+    let mut values = String::with_capacity(dates * per_date * 40);
+    for d in 0..dates {
+        for i in 0..per_date {
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('2026-12-{:02} 10:{:02}:{:02}', {})",
+                d + 1,
+                (i / 60) % 60,
+                i % 60,
+                round
+            ));
+        }
+    }
+    format!("INSERT INTO vis VALUES {values}")
+}
+
+fn vis_count_qty(engine: &Engine, round: i64) -> Result<i64, Error> {
+    match engine.execute(&format!("SELECT COUNT(*) FROM vis WHERE qty = {round}"))? {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => Ok(*n),
+            other => panic!("unexpected count row {other:?}"),
+        },
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+fn vis_count_all(engine: &Engine) -> Result<i64, Error> {
+    match engine.execute("SELECT COUNT(*) FROM vis")? {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => Ok(*n),
+            other => panic!("unexpected count row {other:?}"),
+        },
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_statement_never_partially_visible_on_replica() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::Mutex as StdMutex;
+    const DATES: usize = 6;
+    const PER_DATE: usize = 3000;
+    const ROUNDS: i64 = 10;
+    let pair = start_pair(1 << 20).await;
+    pair.leader
+        .execute("CREATE TABLE vis (ts TIMESTAMP, qty LONG)")
+        .expect("create");
+    pair.leader
+        .execute(&vis_insert_sql(0, DATES, PER_DATE))
+        .expect("warmup insert");
+    let seq = pair.leader_state.applied_seq();
+    assert!(
+        pair.replica_state
+            .wait_for_seq(seq, Duration::from_secs(20)),
+        "replica did not catch up to warmup seq {seq}"
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let current = Arc::new(AtomicI64::new(0));
+    let failure: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let full = (DATES * PER_DATE) as i64;
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let replica = Arc::clone(&pair.replica);
+        let done = Arc::clone(&done);
+        let current = Arc::clone(&current);
+        let failure = Arc::clone(&failure);
+        readers.push(std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let round = current.load(Ordering::SeqCst);
+                if round == 0 {
+                    continue;
+                }
+                // Fast total-count probe: every completed statement
+                // adds exactly `full` rows (warmup included), so the
+                // visible total must always be a multiple of `full`.
+                match vis_count_all(&replica) {
+                    Ok(n) if n % full == 0 => {}
+                    Ok(n) => {
+                        let mut slot = failure.lock().expect("failure lock");
+                        if slot.is_none() {
+                            *slot = Some(format!(
+                                "replica saw partial statement: round {round} total {n}, \
+                                 expected a multiple of {full}"
+                            ));
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        let mut slot = failure.lock().expect("failure lock");
+                        if slot.is_none() {
+                            *slot = Some(format!(
+                                "replica query failed during concurrent insert (round {round}): {e:?}"
+                            ));
+                        }
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
+    let leader = Arc::clone(&pair.leader);
+    let writer_current = Arc::clone(&current);
+    let writer = tokio::task::spawn_blocking(move || {
+        for round in 1..=ROUNDS {
+            writer_current.store(round, Ordering::SeqCst);
+            leader
+                .execute(&vis_insert_sql(round, DATES, PER_DATE))
+                .unwrap_or_else(|e| panic!("round {round} insert: {e:?}"));
+        }
+    });
+    writer.await.expect("writer task");
+    done.store(true, Ordering::SeqCst);
+    for handle in readers {
+        handle.join().expect("reader panicked");
+    }
+    let message = {
+        let mut slot = failure.lock().expect("failure lock");
+        slot.take()
+    };
+    if let Some(message) = message {
+        panic!("{message}");
+    }
+    let total = (ROUNDS + 1) * full;
+    assert!(wait_count(
+        &pair.replica,
+        "vis",
+        total,
+        Duration::from_secs(20)
+    ));
+    assert_eq!(
+        vis_count_qty(&pair.replica, ROUNDS).expect("final round count"),
+        full
+    );
+    drop(pair);
+}
