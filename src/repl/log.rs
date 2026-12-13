@@ -645,6 +645,17 @@ impl Wal {
         }
     }
 
+    /// Block until `seq` is durable (fsynced) under the current sync
+    /// policy, group-committing through the background flusher
+    /// exactly like [`Self::append`]. Errors promptly on an injected
+    /// fsync fault, a sticky flusher failure, or close — never
+    /// releases early. Used by the Raft log store so its appends
+    /// share one off-lock fsync wave instead of taking a second,
+    /// lock-held `sync_all` after the flusher's.
+    pub fn wait_synced_through(&self, seq: u64) -> Result<()> {
+        self.wait_synced(seq)
+    }
+
     /// Append a record with an explicit seq (replica path). Idempotent for
     /// already-present seqs: returns Ok(false) if seq already stored with
     /// the same term.
@@ -1163,6 +1174,55 @@ mod tests {
         assert_eq!(wal.synced_seq(), wal.last_seq());
         wal.append(RecordKind::Noop, 1)
             .expect("append after recovery");
+        wal.close().expect("close");
+    }
+
+    #[test]
+    fn wait_synced_through_releases_after_group_commit_and_errors_on_fault() {
+        // The Raft log store waits on the group-commit flusher
+        // instead of taking its own lock-held sync: after an
+        // `append_at` (which does not sync inline under Batch) the
+        // wait must release once the flusher's fsync lands, and must
+        // surface an injected fsync fault as an error, not a hang
+        // or a false success.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let rec = LogRecord::new(1, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec).expect("append_at"), "stored");
+        wal.wait_synced_through(1)
+            .expect("flusher group-commit must release the wait");
+        assert_eq!(wal.synced_seq(), 1);
+
+        wal.set_fault_fsync(true);
+        let rec2 = LogRecord::new(2, 1, RecordKind::Noop);
+        assert!(
+            wal.append_at(&rec2).expect("append_at under fault"),
+            "stored"
+        );
+        let wal2 = Arc::clone(&wal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wal2.wait_synced_through(2));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("wait must not hang under fsync fault");
+        let err = res.expect_err("fsync fault must surface from the wait");
+        assert!(
+            err.to_string().contains("fsync"),
+            "expected fsync error, got {err}"
+        );
+        assert_eq!(wal.synced_seq(), 1, "failed seq must not count as synced");
+        wal.set_fault_fsync(false);
+        wal.wait_synced_through(2)
+            .expect("wait releases once the fault is disarmed");
         wal.close().expect("close");
     }
 }
