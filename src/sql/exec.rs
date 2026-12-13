@@ -829,10 +829,21 @@ fn execute_alter(
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk ALTER without a database root".into()))?;
     let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
-    // On apply error the journal stays: the next open rolls the
-    // ALTER forward fs-level (or discards a torn marker), exactly
-    // like a COPY journal (§2.2/§2.4).
-    apply_now(engine)?;
+    // The journal is for crashes. A statement that REPORTS failure must
+    // not take effect at the next open (a failed DROP COLUMN would
+    // discard data written since), so once the publish rollback is
+    // verified the journal goes too. A partly converted table keeps it
+    // and is rolled forward at open.
+    if let Err(e) = apply_now(engine) {
+        if crate::schema_alter::alter_partitions_at_version(
+            &root,
+            &plan.table,
+            plan.expected_version,
+        ) {
+            crate::schema_alter::delete_alter_journal(&journal);
+        }
+        return Err(e);
+    }
     crate::schema_alter::delete_alter_journal(&journal);
     Ok(alter_command())
 }
@@ -970,9 +981,15 @@ fn execute_rename(
             old_name,
             new_name,
         } => {
-            crate::schema_alter::apply_rename_table_record(
+            if let Err(e) = crate::schema_alter::apply_rename_table_record(
                 engine, *txid, *table_id, old_name, new_name,
-            )?;
+            ) {
+                // As for ALTER: a reported failure must not replay.
+                if crate::schema_alter::rename_fully_undone(&root, new_name) {
+                    crate::schema_alter::delete_alter_journal(&journal);
+                }
+                return Err(e);
+            }
         }
         _ => unreachable!("rename kind by construction"),
     }

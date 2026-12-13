@@ -2274,6 +2274,54 @@ async fn await_blocking_with_grace<T>(
     }
 }
 
+/// How many times a statement that failed with a typed
+/// `Error::SchemaChanged` is retried inside the server (review
+/// fix 2). SchemaChanged is raised only BEFORE anything is
+/// written (fresh-handle rechecks / retired-handle check), so
+/// re-running the statement — which re-looks-up the table and
+/// re-plans — is safe; the client never sees the 40001. The bound
+/// keeps a pathological schema-churn loop finite.
+const SCHEMA_CHANGED_RETRIES: u32 = 16;
+
+/// Typed failure of one blocking engine run: either the engine's
+/// own error (variant preserved, so callers can distinguish
+/// `SchemaChanged` from a same-SQLSTATE `OutcomeUnknown`) or a
+/// pg-layer failure (join error / cancel grace expiry).
+enum EngineRunError {
+    Engine(EngineError),
+    Info(Box<ErrorInfo>),
+}
+
+impl EngineRunError {
+    fn into_info(self) -> ErrorInfo {
+        match self {
+            EngineRunError::Engine(e) => map_engine_error(&e),
+            EngineRunError::Info(info) => *info,
+        }
+    }
+
+    fn is_schema_changed(&self) -> bool {
+        matches!(self, EngineRunError::Engine(EngineError::SchemaChanged(_)))
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn run_engine_blocking_typed<F>(
+    engine: Arc<Engine>,
+    token: Arc<CancelToken>,
+    f: F,
+) -> Result<QueryResult, EngineRunError>
+where
+    F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
+{
+    let handle = tokio::task::spawn_blocking(move || f(engine));
+    match await_blocking_with_grace(handle, &token).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => Err(EngineRunError::Engine(e)),
+        Err(info) => Err(EngineRunError::Info(Box::new(info))),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 async fn run_engine_blocking<F>(
     engine: Arc<Engine>,
@@ -2283,12 +2331,9 @@ async fn run_engine_blocking<F>(
 where
     F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
 {
-    let handle = tokio::task::spawn_blocking(move || f(engine));
-    match await_blocking_with_grace(handle, &token).await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(e)) => Err(map_engine_error(&e)),
-        Err(info) => Err(info),
-    }
+    run_engine_blocking_typed(engine, token, f)
+        .await
+        .map_err(EngineRunError::into_info)
 }
 
 /// Metrics wrapper around [`handle_sql_inner`]: session-level
@@ -2558,21 +2603,45 @@ where
     let arming = arm_query_cancel(client, timeout_ms).await;
     let token = arming.token.clone();
     let engine = inner.engine.clone();
-    let sql_owned = sql.to_string();
-    let result = match params {
-        Some((values, hints)) => {
-            let tok = token.clone();
-            run_engine_blocking(engine, token, move |e| {
-                e.execute_params_typed_cancel(&sql_owned, &values, &hints, tok)
-            })
-            .await
-        }
-        None => {
-            let tok = token.clone();
-            run_engine_blocking(engine, token, move |e| {
-                e.execute_with_cancel(&sql_owned, tok)
-            })
-            .await
+    // Server-side SchemaChanged retry (review fix 2): a statement
+    // that planned against a handle an ALTER/RENAME swap has since
+    // retired fails with the typed `Error::SchemaChanged` BEFORE
+    // writing anything. Re-running the whole execute re-looks-up
+    // the table and re-plans against the fresh handle, so live
+    // INSERTs keep flowing instead of surfacing SQLSTATE 40001 to
+    // the client. Both protocols funnel through here (simple
+    // `do_query` and extended `do_query` both call `handle_sql`).
+    // Only the typed variant retries — `OutcomeUnknown` shares
+    // SQLSTATE 40001 but may have written, so it never retries.
+    let mut attempt: u32 = 0;
+    let result: Result<QueryResult, ErrorInfo> = loop {
+        attempt += 1;
+        let sql_owned = sql.to_string();
+        let run = match &params {
+            Some((values, hints)) => {
+                let values = values.clone();
+                let hints = hints.clone();
+                let tok = token.clone();
+                run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
+                    e.execute_params_typed_cancel(&sql_owned, &values, &hints, tok)
+                })
+                .await
+            }
+            None => {
+                let tok = token.clone();
+                run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
+                    e.execute_with_cancel(&sql_owned, tok)
+                })
+                .await
+            }
+        };
+        match run {
+            Ok(qr) => break Ok(qr),
+            Err(e) if e.is_schema_changed() && attempt < SCHEMA_CHANGED_RETRIES => {
+                tokio::time::sleep(Duration::from_millis(1u64 << attempt.min(4))).await;
+                continue;
+            }
+            Err(e) => break Err(e.into_info()),
         }
     };
     arming.abort();
@@ -3137,15 +3206,30 @@ where
         let mut done: Vec<u64> = Vec::new();
         let mut failed: Option<ErrorInfo> = None;
         for set in &d.sets {
-            let sql_owned = d.sql.clone();
-            let hints_owned = d.param_oids.clone();
-            let set_owned = set.clone();
-            let engine = inner.engine.clone();
-            let tok = token.clone();
-            let res = run_engine_blocking(engine, token.clone(), move |e| {
-                e.execute_params_typed_cancel(&sql_owned, &set_owned, &hints_owned, tok)
-            })
-            .await;
+            // Per-set SchemaChanged retry (review fix 2): each set
+            // is its own autocommit statement and SchemaChanged
+            // fires before anything of this set is written.
+            let mut attempt: u32 = 0;
+            let res: Result<QueryResult, ErrorInfo> = loop {
+                attempt += 1;
+                let sql_owned = d.sql.clone();
+                let hints_owned = d.param_oids.clone();
+                let set_owned = set.clone();
+                let engine = inner.engine.clone();
+                let tok = token.clone();
+                match run_engine_blocking_typed(engine, token.clone(), move |e| {
+                    e.execute_params_typed_cancel(&sql_owned, &set_owned, &hints_owned, tok)
+                })
+                .await
+                {
+                    Ok(qr) => break Ok(qr),
+                    Err(e) if e.is_schema_changed() && attempt < SCHEMA_CHANGED_RETRIES => {
+                        tokio::time::sleep(Duration::from_millis(1u64 << attempt.min(4))).await;
+                        continue;
+                    }
+                    Err(e) => break Err(e.into_info()),
+                }
+            };
             match res {
                 Ok(QueryResult::Command { rows_affected, .. }) => done.push(rows_affected),
                 Ok(_) => done.push(0),
@@ -3160,36 +3244,55 @@ where
             None => Outcome::Done(done),
         }
     } else {
-        let engine = inner.engine.clone();
-        let sql_owned = d.sql.clone();
-        let hints_owned = d.param_oids.clone();
-        let sets_owned = d.sets.clone();
-        let tok = token.clone();
         let started = std::time::Instant::now();
-        let handle = tokio::task::spawn_blocking(move || {
-            crate::sql::exec::try_execute_insert_many(
-                &engine,
-                &sql_owned,
-                &sets_owned,
-                &hints_owned,
-                Some(tok.as_ref()),
-            )
-        });
-        let outcome = match await_blocking_with_grace(handle, &token).await {
-            Ok(Some(Ok(out))) => Outcome::Done(out.per_execute_rows),
-            Ok(Some(Err(f))) => {
-                let mut rows = f.per_execute_rows;
-                rows.truncate(f.committed_executes);
-                Outcome::Failed(rows, map_engine_error(&f.error))
+        // SchemaChanged retry (review fix 2) is only sound when
+        // NOTHING of the batch was written: a typed SchemaChanged
+        // with `committed_executes == 0` fired before the point of
+        // no return, so the whole batch can safely re-run against
+        // the fresh handle. Once any execute committed, the batch
+        // is never replayed (that would duplicate rows).
+        let mut attempt: u32 = 0;
+        let outcome: Outcome = loop {
+            attempt += 1;
+            let engine = inner.engine.clone();
+            let sql_owned = d.sql.clone();
+            let hints_owned = d.param_oids.clone();
+            let sets_owned = d.sets.clone();
+            let tok = token.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                crate::sql::exec::try_execute_insert_many(
+                    &engine,
+                    &sql_owned,
+                    &sets_owned,
+                    &hints_owned,
+                    Some(tok.as_ref()),
+                )
+            });
+            match await_blocking_with_grace(handle, &token).await {
+                Ok(Some(Ok(out))) => break Outcome::Done(out.per_execute_rows),
+                Ok(Some(Err(f))) => {
+                    if matches!(f.error, EngineError::SchemaChanged(_))
+                        && f.committed_executes == 0
+                        && attempt < SCHEMA_CHANGED_RETRIES
+                    {
+                        tokio::time::sleep(Duration::from_millis(1u64 << attempt.min(4))).await;
+                        continue;
+                    }
+                    let mut rows = f.per_execute_rows;
+                    rows.truncate(f.committed_executes);
+                    break Outcome::Failed(rows, map_engine_error(&f.error));
+                }
+                Ok(None) => {
+                    break Outcome::Failed(
+                        Vec::new(),
+                        err_info(
+                            "XX000",
+                            "deferred INSERT batch lost coalescing eligibility".to_string(),
+                        ),
+                    )
+                }
+                Err(info) => break Outcome::Failed(Vec::new(), info),
             }
-            Ok(None) => Outcome::Failed(
-                Vec::new(),
-                err_info(
-                    "XX000",
-                    "deferred INSERT batch lost coalescing eligibility".to_string(),
-                ),
-            ),
-            Err(info) => Outcome::Failed(Vec::new(), info),
         };
         // Metrics: the coalesced path bypasses engine-level
         // recording, so record here — one success per committed

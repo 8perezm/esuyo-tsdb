@@ -407,17 +407,37 @@ impl crate::Engine {
         // Leader paths recheck the fresh handle schema before
         // reserving/logging (exec.rs `SchemaChanged`), so a live
         // leader INSERT never silently lands here.
+        //
+        // The skip is only replay-safe when the Append's rows are
+        // ALREADY on disk (review fix 3): an ALTER publishes a
+        // generation whose column files were all fsynced before the
+        // CURRENT flip, so after a crash a partition holding
+        // `>= start_row + n` physical rows provably contains this
+        // Append's rows (converted). Fewer rows means the Append
+        // never durably landed anywhere — skipping would drop
+        // acknowledged rows silently, so fail loudly instead.
         let poison_skip = handle.schema_version() > 1;
+        let n = row_count_of(columns) as u64;
         if columns.len() != handle.schema().len() {
             if poison_skip {
-                eprintln!(
-                    "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
-                     {} columns vs schema v{} with {} columns (ALTER superseded it)",
-                    columns.len(),
-                    handle.schema_version(),
-                    handle.schema().len()
-                );
-                return Ok(None);
+                let current = handle.physical_row_count_for_date(date)? as u64;
+                if current >= start_row + n {
+                    eprintln!(
+                        "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
+                         {} columns vs schema v{} with {} columns (ALTER superseded it; \
+                         {current} rows already on disk)",
+                        columns.len(),
+                        handle.schema_version(),
+                        handle.schema().len()
+                    );
+                    return Ok(None);
+                }
+                return Err(Error::CorruptLog(format!(
+                    "Append to {table:?} at {date} start_row={start_row} ({n} rows, old shape) \
+                     is superseded by schema v{} but its rows are not on disk \
+                     (partition holds {current} rows); refusing to drop rows silently",
+                    handle.schema_version()
+                )));
             }
             return Err(Error::CorruptLog(format!(
                 "Append to {table:?} has {} columns, schema has {}",
@@ -428,14 +448,24 @@ impl crate::Engine {
         for (def, col) in handle.schema().iter().zip(columns.iter()) {
             if col.column_type() != def.ty {
                 if poison_skip {
-                    eprintln!(
-                        "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
-                         column {:?} type {:?} != schema {:?} (ALTER superseded it)",
-                        def.name,
-                        col.column_type(),
-                        def.ty
-                    );
-                    return Ok(None);
+                    let current = handle.physical_row_count_for_date(date)? as u64;
+                    if current >= start_row + n {
+                        eprintln!(
+                            "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
+                             column {:?} type {:?} != schema {:?} (ALTER superseded it; \
+                             {current} rows already on disk)",
+                            def.name,
+                            col.column_type(),
+                            def.ty
+                        );
+                        return Ok(None);
+                    }
+                    return Err(Error::CorruptLog(format!(
+                        "Append to {table:?} at {date} start_row={start_row} ({n} rows, old shape) \
+                         is superseded by schema v{} but its rows are not on disk \
+                         (partition holds {current} rows); refusing to drop rows silently",
+                        handle.schema_version()
+                    )));
                 }
                 return Err(Error::CorruptLog(format!(
                     "Append to {table:?} column {:?} type {:?} != schema {:?}",
@@ -457,7 +487,6 @@ impl crate::Engine {
                 }
             }
         }
-        let n = row_count_of(columns) as u64;
         // Physical, not visible: earlier entries of this record may
         // already have landed rows in this partition that are not
         // published yet.
@@ -1362,6 +1391,47 @@ impl crate::Engine {
                     format!(
                         "apply failed ({orig}); outcome unknown: WAL rollback truncate \
                          failed ({rb}); node poisoned until restart"
+                    ),
+                ),
+            };
+        }
+        // ALTER_TABLE / RENAME_TABLE (review fix 1): the publish
+        // itself undoes every converted partition while holding
+        // the commit lock (schema_alter rollback), swapping the
+        // catalog only on full success. When the on-disk state
+        // verifiably matches the pre-statement generation, the
+        // statement applied nowhere: drop the WAL record and
+        // report the original error WITHOUT poisoning, exactly
+        // like the Append/CreateTable rollbacks above. Anything
+        // else (partial conversion, unreadable schema) keeps the
+        // poison-until-restart behavior below.
+        let clean_alter = match &record.kind {
+            RecordKind::AlterTable {
+                table,
+                expected_version,
+                ..
+            } => match self.lookup_table(table) {
+                Ok(h) if h.is_in_memory() => true,
+                _ => self.root().is_some_and(|root| {
+                    crate::schema_alter::alter_partitions_at_version(root, table, *expected_version)
+                }),
+            },
+            RecordKind::RenameTable { new_name, .. } => self
+                .root()
+                .is_some_and(|root| crate::schema_alter::rename_fully_undone(root, new_name)),
+            _ => false,
+        };
+        if clean_alter {
+            return match wal.truncate_after(record.seq - 1) {
+                Ok(()) => Err(orig),
+                Err(rb) => poison(
+                    state,
+                    format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                         failed ({rb}); record seq {} retained unshipped; node poisoned \
+                         until restart",
+                        record.seq
                     ),
                 ),
             };

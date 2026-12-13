@@ -1273,6 +1273,33 @@ fn build_partition(
         m.write_all(format!("rows0={rows0}\ngen={live_gen}\nlinked={linked_str}\n").as_bytes())?;
         m.sync_all()?;
     }
+    // Durability (fix 3), paid HERE while unlocked: fsync every
+    // hardlinked column file (shared inode — its contents may
+    // exist only as page-cache appends) and every `.gidx` /
+    // `.parted` sidecar created in the tmp generation.
+    // Materialised columns were fsynced right after their final
+    // write above. Publish re-syncs the linked files + sidecars
+    // to flush the small append tail since this sync, keeping
+    // the bulk writeback out of the commit-lock window (fix 4).
+    for (i, fdef) in final_schema.iter().enumerate() {
+        if linked[i] {
+            let path = tmp.join(&fdef.name);
+            if path.exists() {
+                OpenOptions::new().write(true).open(&path)?.sync_all()?;
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(&tmp) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let is_sidecar = path
+                .extension()
+                .is_some_and(|e| e == "gidx" || e == "parted");
+            if is_sidecar && path.is_file() {
+                OpenOptions::new().write(true).open(&path)?.sync_all()?;
+            }
+        }
+    }
     sync_dir_best_effort(&tmp);
     sync_dir_best_effort(part_root);
     fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
@@ -1412,6 +1439,7 @@ fn publish_partition(
     // Data ALTER: obtain the built tmp (reuse or fresh build),
     // delta-copy rows appended since R0, mark complete, rename,
     // flip, then schema/attrs.
+    let mut seg = std::time::Instant::now();
     let mut built = build_partition(
         ctx,
         spec,
@@ -1446,6 +1474,8 @@ fn publish_partition(
         )?;
         r1 = built.rows0;
     }
+    let build_elapsed = seg.elapsed();
+    seg = std::time::Instant::now();
     if r1 > built.rows0 {
         let start = built.rows0;
         let count = r1 - start;
@@ -1496,13 +1526,59 @@ fn publish_partition(
     }
     sync_dir_best_effort(&built.tmp);
     fault_checkpoint(ALTER_FAULT_AFTER_MARKER)?;
+    let delta_elapsed = seg.elapsed();
+    seg = std::time::Instant::now();
 
+    // Durability (fix 3): before the rename + CURRENT flip, every
+    // file of the new generation must be durable. Materialised
+    // columns were fsynced after their final write (build and
+    // delta-copy above) and the markers at creation; what remains
+    // is flushes for files others may have written since:
+    // hardlinked columns (live appends during the build window
+    // share the inode) and `.gidx`/`.parted` sidecars. The bulk
+    // writeback already happened at build end (unlocked); this
+    // loop flushes only the append tail since then.
+    {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for (i, fdef) in spec.final_schema.iter().enumerate() {
+            if built.linked[i] {
+                let path = built.tmp.join(&fdef.name);
+                if path.exists() {
+                    entries.push(path);
+                }
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&built.tmp) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|e| e == "gidx" || e == "parted")
+                {
+                    entries.push(path);
+                }
+            }
+        }
+        entries.sort();
+        entries.dedup();
+        for path in &entries {
+            let file = OpenOptions::new().write(true).open(path)?;
+            file.sync_all()?;
+        }
+        sync_dir_best_effort(&built.tmp);
+    }
+
+    let fsync_elapsed = seg.elapsed();
+    seg = std::time::Instant::now();
     let gen_name = next_generation_name(part_root);
     fs::rename(&built.tmp, part_root.join(&gen_name))?;
     sync_dir_best_effort(part_root);
     fault_checkpoint(ALTER_FAULT_PRE_FLIP)?;
     flip_current(part_root, &gen_name)?;
     fault_checkpoint(ALTER_FAULT_AFTER_FLIP)?;
+    let flip_elapsed = seg.elapsed();
+    seg = std::time::Instant::now();
     write_schema_file_with_header(
         &part_root.join(".schema"),
         &spec.final_schema,
@@ -1518,7 +1594,222 @@ fn publish_partition(
         spec.final_cluster_by.as_deref(),
     )?;
     fault_checkpoint(ALTER_FAULT_MID_SCHEMA)?;
+    if alter_timing_enabled() {
+        eprintln!(
+            "[esuyo-alter-timing] partition {date} build={build_elapsed:?} \
+             delta={delta_elapsed:?} fsync={fsync_elapsed:?} flip={flip_elapsed:?} \
+             schema={:?}",
+            seg.elapsed()
+        );
+    }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Publish rollback (review fix 1): capture each partition's mutable
+// pre-publish state so a failure partway through publish (disk
+// full, I/O error on partition k of n) can undo every already-
+// converted partition while the commit lock is still held — the
+// ALTER then fails cleanly and INSERTs continue against the old
+// catalog handle instead of writing old-shape rows into converted
+// partitions. If undo itself fails, publish is retried
+// (roll-forward; `publish_partition` is idempotent per partition).
+// ---------------------------------------------------------------------------
+
+/// Pre-publish snapshot of one partition's mutable publish targets:
+/// `.schema`/`.attrs` bytes, the `CURRENT` target, the generation
+/// directories present, and the grouped-index sidecars in the live
+/// generation.
+struct PartitionRollback {
+    part_root: PathBuf,
+    live_dir: PathBuf,
+    schema: Option<Vec<u8>>,
+    attrs: Option<Vec<u8>>,
+    current: Option<String>,
+    gens: Vec<PathBuf>,
+    gidx: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// Atomically replace `path` with `bytes` (temp + fsync + rename +
+/// dir sync), or remove `path` when `bytes` is `None`.
+fn restore_file_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
+    match bytes {
+        None => {
+            let _ = fs::remove_file(path);
+            if let Some(parent) = path.parent() {
+                sync_dir_best_effort(parent);
+            }
+            Ok(())
+        }
+        Some(bytes) => {
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".rollback-tmp");
+            let tmp = PathBuf::from(tmp_os);
+            {
+                let mut f = File::create(&tmp)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+            }
+            fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() {
+                sync_dir_best_effort(parent);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn capture_partition_rollback(part_root: &Path) -> PartitionRollback {
+    let live_dir = resolve_storage_dir(part_root);
+    let mut gens = Vec::new();
+    if let Ok(rd) = fs::read_dir(part_root) {
+        for entry in rd.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(crate::partition::is_generation_name)
+            {
+                gens.push(entry.path());
+            }
+        }
+    }
+    let mut gidx = Vec::new();
+    if let Ok(rd) = fs::read_dir(&live_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "gidx") {
+                if let Ok(bytes) = fs::read(&path) {
+                    gidx.push((path, bytes));
+                }
+            }
+        }
+    }
+    let current = fs::read_to_string(part_root.join(crate::partition::CURRENT_FILE))
+        .ok()
+        .and_then(|text| {
+            let name = text.trim();
+            crate::partition::is_generation_name(name).then(|| name.to_string())
+        });
+    PartitionRollback {
+        part_root: part_root.to_path_buf(),
+        live_dir,
+        schema: fs::read(part_root.join(".schema")).ok(),
+        attrs: fs::read(part_root.join(".attrs")).ok(),
+        current,
+        gens,
+        gidx,
+    }
+}
+
+/// Restore the captured `.gidx` sidecars in the live generation
+/// and remove any the failed publish created there (metadata-only
+/// SET/DROP GROUPED path).
+fn restore_gidx_sidecars(snap: &PartitionRollback) -> Result<()> {
+    for (path, bytes) in &snap.gidx {
+        restore_file_bytes(path, Some(bytes))?;
+    }
+    if let Ok(rd) = fs::read_dir(&snap.live_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "gidx")
+                && !snap.gidx.iter().any(|(p, _)| p == &path)
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete generation dirs the failed publish created (never the
+/// generation `CURRENT` was flipped back to, never one that
+/// existed at capture time).
+fn remove_new_generations(snap: &PartitionRollback) -> Result<()> {
+    if let Ok(rd) = fs::read_dir(&snap.part_root) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str().map(str::to_owned)) else {
+                continue;
+            };
+            if !crate::partition::is_generation_name(&name) {
+                continue;
+            }
+            if snap.current.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            if !snap.gens.contains(&path) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+    sync_dir_best_effort(&snap.part_root);
+    Ok(())
+}
+
+/// Undo one partition's publish: flip `CURRENT` back first (so
+/// readers and reopened writers see the old generation), restore
+/// `.schema`/`.attrs` and the live generation's `.gidx` sidecars
+/// byte-for-byte, then delete generations the failed publish
+/// created (never the one `CURRENT` was flipped back to).
+/// Best-effort per step: the first error is returned after all
+/// steps ran.
+fn rollback_partition(snap: &PartitionRollback) -> Result<()> {
+    let mut first_err: Option<Error> = None;
+    let mut note = |r: Result<()>| {
+        if let Err(e) = r {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    };
+    note(match &snap.current {
+        Some(gen) => flip_current(&snap.part_root, gen),
+        None => {
+            let _ = fs::remove_file(snap.part_root.join(crate::partition::CURRENT_FILE));
+            sync_dir_best_effort(&snap.part_root);
+            Ok(())
+        }
+    });
+    note(restore_file_bytes(
+        &snap.part_root.join(".schema"),
+        snap.schema.as_deref(),
+    ));
+    note(restore_file_bytes(
+        &snap.part_root.join(".attrs"),
+        snap.attrs.as_deref(),
+    ));
+    note(restore_gidx_sidecars(snap));
+    note(remove_new_generations(snap));
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Undo a whole publish: partitions in reverse order, then the
+/// table `.cluster` config.
+fn rollback_all(
+    snaps: &[PartitionRollback],
+    cluster_path: &Path,
+    cluster_before: Option<&[u8]>,
+) -> Result<()> {
+    let mut first_err: Option<Error> = None;
+    for snap in snaps.iter().rev() {
+        if let Err(e) = rollback_partition(snap) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    if let Err(e) = restore_file_bytes(cluster_path, cluster_before) {
+        if first_err.is_none() {
+            first_err = Some(e);
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Engine-path ALTER publish: commit_lock + publish gate,
@@ -1556,10 +1847,10 @@ fn publish_and_swap(
     // rename/flip (Windows would block the renames, and a stale
     // writer could otherwise append into a superseded gen).
     old_handle.drop_disk_writers();
-    for (date, part_root) in &partitions {
-        publish_partition(ctx, spec, table_id, part_root, *date, Some(old_handle))?;
-    }
-    write_cluster_config(&root, &spec.table, spec.final_cluster_by.as_deref())?;
+    // Build the replacement handle BEFORE converting any partition
+    // (pure construction; partition dirs are scanned read-only), so
+    // the post-publish tail below (seed + swap) cannot fail and
+    // strand converted partitions behind the old catalog handle.
     let new_handle = engine.make_table_handle_cluster_versioned_unpersisted(
         spec.table.clone(),
         spec.final_schema.clone(),
@@ -1567,6 +1858,58 @@ fn publish_and_swap(
         table_id,
         spec.final_version(),
     )?;
+    // Capture rollback state before converting anything (fix 1):
+    // a failure on partition k of n must undo partitions < k while
+    // this function still holds commit_lock + publish gate.
+    let snaps: Vec<PartitionRollback> = partitions
+        .iter()
+        .map(|(_, part_root)| capture_partition_rollback(part_root))
+        .collect();
+    let cluster_path = root.join(format!("{}.cluster", spec.table));
+    let cluster_before = fs::read(&cluster_path).ok();
+    let run_publish = || -> Result<()> {
+        for (date, part_root) in &partitions {
+            publish_partition(ctx, spec, table_id, part_root, *date, Some(old_handle))?;
+        }
+        write_cluster_config(&root, &spec.table, spec.final_cluster_by.as_deref())
+    };
+    let publish_started = std::time::Instant::now();
+    let mut result = run_publish();
+    if alter_timing_enabled() {
+        eprintln!(
+            "[esuyo-alter-timing] publish table={} txid={} elapsed={:?} ok={}",
+            spec.table,
+            spec.txid,
+            publish_started.elapsed(),
+            result.is_ok()
+        );
+    }
+    if result.is_err() {
+        match rollback_all(&snaps, &cluster_path, cluster_before.as_deref()) {
+            Ok(()) => {
+                // Clean failure: every partition is back on its
+                // pre-ALTER generation/schema and the catalog still
+                // holds the old handle; INSERTs keep flowing.
+                return result;
+            }
+            Err(rb_err) => {
+                eprintln!(
+                    "[esuyo] ALTER publish rollback failed for {:?} ({rb_err:?}); \
+                     attempting roll-forward",
+                    spec.table
+                );
+                result = run_publish();
+                if result.is_err() {
+                    eprintln!(
+                        "[esuyo] ALTER publish roll-forward also failed for {:?}; \
+                         the table may be partially converted — restart required",
+                        spec.table
+                    );
+                    return result;
+                }
+            }
+        }
+    }
     // Visible watermarks carry over verbatim (row counts never
     // change under ALTER); seeding from the old handle — not the
     // constructor's physical scan — keeps any unpublished tail
@@ -1576,14 +1919,63 @@ fn publish_and_swap(
     Ok(())
 }
 
+/// Whether every on-disk partition of `table` is at schema
+/// `version` (vacuously true when the table has no partition
+/// dirs). Used by the repl layer after a failed ALTER apply to
+/// prove the publish rollback was clean before truncating the
+/// leader WAL record (see `rollback_failed_leader_record`).
+pub(crate) fn alter_partitions_at_version(root: &Path, table: &str, version: u64) -> bool {
+    for (_, part_root) in scan_partitions(root, table) {
+        match read_schema_file_full(&part_root.join(".schema")) {
+            Ok(parsed) => {
+                if parsed.version != version {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Whether a failed table rename left no trace under `new`:
+/// no date dir holds a `new` partition (the rollback in
+/// [`rename_table_fs`] restored every dir it renamed).
+pub(crate) fn rename_fully_undone(root: &Path, new: &str) -> bool {
+    scan_partitions(root, new).is_empty()
+}
+
 /// Filesystem-only ALTER publish (journal recovery): per-partition
 /// publish + `.cluster`, no catalog (discovery reads the result).
+/// A partway failure rolls back to the pre-ALTER state (the
+/// journal stays, so the next open retries the roll-forward from
+/// a clean base instead of a mixed one).
 fn publish_fs(root: &Path, ctx: &AlterCtx, spec: &AlterSpec) -> Result<()> {
     let table_id = stable_table_id(&spec.table);
-    for (date, part_root) in scan_partitions(root, &spec.table) {
-        publish_partition(ctx, spec, table_id, &part_root, date, None)?;
+    let partitions = scan_partitions(root, &spec.table);
+    let snaps: Vec<PartitionRollback> = partitions
+        .iter()
+        .map(|(_, part_root)| capture_partition_rollback(part_root))
+        .collect();
+    let cluster_path = root.join(format!("{}.cluster", spec.table));
+    let cluster_before = fs::read(&cluster_path).ok();
+    let result = (|| {
+        for (date, part_root) in &partitions {
+            publish_partition(ctx, spec, table_id, part_root, *date, None)?;
+        }
+        write_cluster_config(root, &spec.table, spec.final_cluster_by.as_deref())
+    })();
+    if result.is_err() {
+        if let Err(rb_err) = rollback_all(&snaps, &cluster_path, cluster_before.as_deref()) {
+            eprintln!(
+                "[esuyo] ALTER recovery rollback failed for {:?} ({rb_err:?}); \
+                 the ALTER journal is retained and will be retried",
+                spec.table
+            );
+        }
+        return result;
     }
-    write_cluster_config(root, &spec.table, spec.final_cluster_by.as_deref())
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1660,6 +2052,7 @@ pub(crate) fn leader_prebuild_alter(
         stable_table_id(table)
     };
     let using_plans = build_using_plans(engine, handle.schema(), ops)?;
+    let build_started = std::time::Instant::now();
     for (date, part_root) in scan_partitions(&root, table) {
         build_partition(
             &ctx,
@@ -1674,7 +2067,19 @@ pub(crate) fn leader_prebuild_alter(
             Some(&handle),
         )?;
     }
+    if alter_timing_enabled() {
+        eprintln!(
+            "[esuyo-alter-timing] prebuild table={table} txid={txid} elapsed={:?}",
+            build_started.elapsed()
+        );
+    }
     Ok(())
+}
+
+/// Opt-in phase timing for ALTER (build vs publish) — set
+/// `ESUYO_ALTER_TIMING` to report per-ALTER phase durations.
+fn alter_timing_enabled() -> bool {
+    std::env::var_os("ESUYO_ALTER_TIMING").is_some()
 }
 
 /// Streaming sortedness scan of one column (raw `i64` order,
@@ -2054,7 +2459,10 @@ fn rename_with_retry(src: &Path, dst: &Path) -> Result<()> {
 /// Filesystem rename of every partition dir + the `.cluster`
 /// file. Existence-checked per directory (roll-forward safe):
 /// old-only → rename, new-only → already done, neither → skip,
-/// both → corruption.
+/// both → corruption. A failure partway through undoes this
+/// call's renames in reverse (the engine path still holds the
+/// commit lock, so the old catalog handle stays consistent;
+/// journal recovery simply retries from the clean base).
 pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(root) {
@@ -2065,31 +2473,67 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
         }
     }
     dirs.sort();
-    let mut renamed_any = false;
-    for dir in &dirs {
-        let old_p = dir.join(old);
-        let new_p = dir.join(new);
-        match (old_p.is_dir(), new_p.is_dir()) {
-            (true, false) => {
-                rename_with_retry(&old_p, &new_p)?;
-                sync_dir_best_effort(dir);
-                renamed_any = true;
-                fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
-            }
-            (false, true) | (false, false) => {}
-            (true, true) => {
-                return Err(Error::SchemaMismatch(format!(
-                    "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
-                    dir.display()
-                )));
+    let cluster_old = root.join(format!("{old}.cluster"));
+    let cluster_new = root.join(format!("{new}.cluster"));
+    let cluster_old_before = fs::read(&cluster_old).ok();
+    let cluster_new_before = fs::read(&cluster_new).ok();
+    let mut renamed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut run = || -> Result<()> {
+        let mut renamed_any = false;
+        for dir in &dirs {
+            let old_p = dir.join(old);
+            let new_p = dir.join(new);
+            match (old_p.is_dir(), new_p.is_dir()) {
+                (true, false) => {
+                    rename_with_retry(&old_p, &new_p)?;
+                    sync_dir_best_effort(dir);
+                    renamed_any = true;
+                    renamed_pairs.push((old_p, new_p));
+                    fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
+                }
+                (false, true) | (false, false) => {}
+                (true, true) => {
+                    return Err(Error::SchemaMismatch(format!(
+                        "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
+                        dir.display()
+                    )));
+                }
             }
         }
+        rename_cluster_file(root, old, new)?;
+        if !renamed_any {
+            fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            for (old_p, new_p) in renamed_pairs.iter().rev() {
+                if new_p.is_dir() && !old_p.is_dir() {
+                    if let Err(rb_err) = rename_with_retry(new_p, old_p) {
+                        eprintln!(
+                            "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                            old_p.display()
+                        );
+                    }
+                }
+            }
+            if let Err(rb_err) = restore_file_bytes(&cluster_old, cluster_old_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    cluster_old.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&cluster_new, cluster_new_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    cluster_new.display()
+                );
+            }
+            Err(e)
+        }
     }
-    rename_cluster_file(root, old, new)?;
-    if !renamed_any {
-        fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
-    }
-    Ok(())
 }
 
 /// Leader preflight (before any marker): no date dir may contain
