@@ -1456,4 +1456,117 @@ mod tests {
             "discard deletes the journal file"
         );
     }
+
+    /// KNOWN BUG (DELETE design §1.7, task 5b owns the fix — do not
+    /// "fix" this by editing the abort path here): TX-abort
+    /// truncation cuts the wrong rows when auto-seal runs while an
+    /// in-place TX tail is open. `tx_discard_registered` truncates
+    /// the partition to the recorded `start_row`, assuming nothing
+    /// permuted it since; but `Table::maybe_auto_seal_older`
+    /// bypasses the TX registry entirely, so an INSERT to a newer
+    /// date seals the older partition *including the invisible TX
+    /// tail*, and the abort cut then lands in sealed order — tail
+    /// rows survive, pre-TX rows are discarded, silently.
+    ///
+    /// Expected (correct) behaviour after the task-5b fix
+    /// (auto-seal defers while an InPlace tail is open, §8.4.3 /
+    /// §12): abort restores exactly the pre-TX row set
+    /// {101..=106}. Today this test fails with the sealed-prefix
+    /// set {101,103,105,201,202,203} — that failure is the bug
+    /// report. Remove `#[ignore]` when 5b lands the deferral.
+    #[test]
+    #[ignore = "known bug (DELETE §1.7): TX abort truncates wrong rows after auto-seal permutes an open InPlace tail; fix owned by task 5b"]
+    fn tx_abort_after_auto_seal_keeps_exactly_pre_tx_rows() {
+        use crate::sql::value::parse_timestamp_ns;
+        use crate::Value;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = crate::Engine::open(dir.path()).expect("disk engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            .expect("create clustered");
+        let date = Date::parse("2026.12.01").expect("date");
+        // Pre-TX rows: BBB interned first (id 0), AAA second (id 1),
+        // so a seal sorts BBB before AAA regardless of append order.
+        for (ts, sym, n) in [
+            ("2026-12-01 10:00:00", "BBB", 101),
+            ("2026-12-01 10:01:00", "AAA", 102),
+            ("2026-12-01 10:02:00", "BBB", 103),
+            ("2026-12-01 10:03:00", "AAA", 104),
+            ("2026-12-01 10:04:00", "BBB", 105),
+            ("2026-12-01 10:05:00", "AAA", 106),
+        ] {
+            engine
+                .execute(&format!("INSERT INTO t VALUES ('{ts}', '{sym}', {n})"))
+                .expect("pre-TX insert");
+        }
+        // In-place TX tail at start_row 6: BBB rows with earlier
+        // timestamps (09:00) and marker values 201..=203. Sealed,
+        // they sort into the prefix — exactly what makes a blind
+        // truncate-to-6 abort keep the wrong rows.
+        let txid = 99;
+        engine.tx_begin_local(txid, "t", 1).expect("tx begin");
+        let tail_ts: Vec<i64> = [
+            "2026-12-01 09:00:00",
+            "2026-12-01 09:01:00",
+            "2026-12-01 09:02:00",
+        ]
+        .iter()
+        .map(|s| parse_timestamp_ns(s).expect("ts"))
+        .collect();
+        engine
+            .apply_tx_chunk(
+                txid,
+                0,
+                &[TxPartitionChunk {
+                    date,
+                    placement: TxPlacement::InPlace,
+                    start_row: 6,
+                    columns: vec![
+                        ColumnData::Timestamp(tail_ts),
+                        ColumnData::SymbolStr(vec![
+                            Some("BBB".to_string()),
+                            Some("BBB".to_string()),
+                            Some("BBB".to_string()),
+                        ]),
+                        ColumnData::Long(vec![201, 202, 203]),
+                    ],
+                }],
+            )
+            .expect("tx chunk lands invisibly");
+        // Auto-seal trigger: first append to a newer date seals
+        // every older unsealed partition — including D1 with its
+        // invisible TX tail (the registry is never consulted).
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-02 10:00:00', 'AAA', 999)")
+            .expect("newer-date insert triggers auto-seal");
+        let part_root = dir.path().join("2026.12.01").join("t");
+        assert!(
+            part_root.join(crate::partition::CURRENT_FILE).exists(),
+            "auto-seal must have flipped CURRENT for the bug to engage"
+        );
+        // Abort: must restore exactly the pre-TX rows.
+        engine.apply_tx_abort(txid).expect("tx abort");
+        let result = engine
+            .execute("SELECT n FROM t WHERE ts >= '2026-12-01' AND ts < '2026-12-02' ORDER BY n")
+            .expect("select after abort");
+        let crate::QueryResult::Rows(rs) = result else {
+            panic!("expected rows, got {result:?}");
+        };
+        let got: Vec<i64> = rs
+            .rows()
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Long(v) => *v,
+                other => panic!("expected Long n, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![101, 102, 103, 104, 105, 106],
+            "abort after auto-seal must keep exactly the pre-TX rows \
+             (bug: sealed-prefix truncation keeps TX tail 201..=203 \
+             and drops pre-TX AAA rows)"
+        );
+    }
 }

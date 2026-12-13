@@ -426,6 +426,14 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Insert(insert) => execute_insert(engine, insert, dict, now_ns, stats),
+        // DELETE planning landed in task 2 (design §24): execution
+        // (tombstone scan + publish) is task 5. Returning
+        // Unsupported here — never a silent no-op success — keeps a
+        // planned DELETE from looking applied, and keeps readers
+        // landing (task 4) ahead of any deletable build (§17).
+        LogicalPlan::Delete { table, .. } => Err(Error::Unsupported(format!(
+            "DELETE FROM {table:?} execution is not available until task 5"
+        ))),
         // ALTER planning landed in task B3 (planner-only): execution
         // is wired in B5. Returning Unsupported here — never a silent
         // no-op success — keeps a planned ALTER from looking applied.
