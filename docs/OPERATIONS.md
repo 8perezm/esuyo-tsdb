@@ -114,7 +114,8 @@ sanitised to `[a-z0-9_-]` before rendering.
 
 ## 2. Backup and restore (stopped data directory)
 
-Commands (server stopped — see the warning below):
+Commands (`backup`/`restore` refuse while a server holds the
+data-dir lock — see below; `verify` is read-only):
 
 ```
 esuyo-server admin backup  <data-dir> <dest>
@@ -160,16 +161,35 @@ Guarantees:
 - Both refuse a destination/target that exists and is non-empty
   (backup destination included), refuse source/destination overlap
   (one inside the other), and refuse symlink/special files in the
-  source tree. A failed restore that created its target removes the
-  partial tree.
+  source tree.
+- `backup` holds the **source** data-directory lock for the whole
+  run and `restore` holds the **target's**, so both refuse —
+  exit 1, "… is locked by another process …; stop the running
+  server first" — while a server holds the directory, instead of
+  copying a torn mix of live files. The root `.lock` file is lock
+  state, not data: it is never backed up or counted (a directory
+  holding only `.lock` still counts as an empty restore target).
+- A failed restore removes everything it created: a target it
+  created is deleted outright, and a pre-existing empty target is
+  emptied again (including the lock file the restore created), so
+  no half-restored tree a server could open as valid is left
+  behind. A refused restore (corrupt backup, non-empty target,
+  locked target) leaves the target as found, lock file included.
+- `verify` takes no lock and writes nothing — not even a `.lock`
+  file in the backup directory — so it is safe at any time,
+  including while a server runs on the original directory.
 - Restored trees are byte-identical to the backed-up tree (file
   contents; timestamps and ownership are not preserved).
 
 ### Runbook
 
 1. **Stop the server** serving the data dir (graceful shutdown;
-   confirm the process is gone and the pg port is closed). Do not
-   run `backup` against a live data dir: column files, the symbol
+   confirm the process is gone and the pg port is closed). This is
+   enforced, not just advised: `backup` (source) and `restore`
+   (target) hold the data directory's advisory lock
+   (`<data-dir>/.lock`) for the whole run, and refuse with exit 1
+   while a server holds it. Do not work around the lock (e.g. with
+   a raw file copy against a live dir): column files, the symbol
    dictionary and WAL segments are updated in place, so a live copy
    can tear across files and silently produce a backup that
    verifies (it is self-consistent CRC-wise) yet mixes states.
@@ -190,8 +210,9 @@ Guarantees:
 
 ### Raft / replication cautions
 
-The backup contains everything in the data dir, including
-`.repl_state`, the WAL directory and any Raft state files. Restoring
+The backup contains everything in the data dir except the `.lock`
+file, including `.repl_state`, the WAL directory and any Raft state
+files. Restoring
 is therefore "rewind this node to the backed-up state", perfect for
 disaster recovery of a whole cluster taken while stopped. For
 re-joining a *live* cluster, prefer a fresh data dir and let
@@ -210,5 +231,8 @@ safe or simple "copy the live tree" primitive: column files are
 memory-mapped and appended in place, and no existing code path
 produces a consistent live file copy. Rather than improvise one,
 backup is defined strictly for stopped directories, where the copy
-is trivially consistent. If downtime must shrink, stop writers,
-stop the server, backup, restart — the copy is fast local file I/O.
+is trivially consistent — and the data-dir advisory lock enforces
+that definition: `backup`/`restore` refuse to run against a
+directory a server currently holds. If downtime must shrink, stop
+writers, stop the server, backup, restart — the copy is fast local
+file I/O.

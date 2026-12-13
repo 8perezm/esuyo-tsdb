@@ -102,13 +102,15 @@ fn tree_map(root: &Path) -> BTreeMap<String, Vec<u8>> {
             if p.is_dir() {
                 walk(root, &p, out);
             } else {
-                out.insert(
-                    p.strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    fs::read(&p).unwrap(),
-                );
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // The data-dir lock file is not data.
+                if rel != ".lock" {
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
             }
         }
     }
@@ -117,6 +119,31 @@ fn tree_map(root: &Path) -> BTreeMap<String, Vec<u8>> {
         walk(root, root, &mut out);
     }
     out
+}
+
+/// Wait until `dir`'s writer lock can be taken (dropping the probe
+/// guard immediately). Dropping an in-process `Engine` does not
+/// release the OS lock synchronously — a lingering holder keeps
+/// its fd briefly — so a backup taken right after drop can find
+/// the directory still locked; poll until it is really free.
+fn wait_data_dir_unlocked(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match esuyo_tsdb::Database::lock_data_dir(dir) {
+            Ok(guard) => {
+                drop(guard);
+                return;
+            }
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "data dir {} stayed locked",
+                    dir.display()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 struct ChildGuard(Child);
@@ -380,6 +407,11 @@ fn backup_restore_roundtrip_query_identical_and_corruption_detected() {
             esuyo_tsdb::QueryResult::Command { .. } => panic!("expected rows"),
         }
     }
+    // The engine is dropped, but a lingering holder can keep the
+    // OS lock briefly; wait until the data dir is really unlocked
+    // before backing it up (a live server process would hold it
+    // until exit, which the kill+wait in ChildGuard covers).
+    wait_data_dir_unlocked(&data);
     // The server is stopped now; snapshot the tree we will back up.
     let before = tree_map(&data);
     assert!(!before.is_empty(), "data dir must contain files");
@@ -678,4 +710,169 @@ async fn gateway_binary_metrics_readiness_without_leader() {
     assert!(body.contains("esuyo_ready 0\n"), "{body}");
 
     child.kill();
+}
+
+// ---------------------------------------------------------------------------
+// Data-dir lock vs. a running server process: backup/restore must
+// refuse a directory the server holds; verify (read-only) and
+// operations on other directories are unaffected.
+// ---------------------------------------------------------------------------
+
+fn dir_listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn admin_cmd(args: &[&str]) -> (ExitStatus, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_esuyo-server"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn running_server_lock_blocks_backup_and_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    {
+        let engine = Engine::open(&data).unwrap();
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .unwrap();
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5)")
+            .unwrap();
+    }
+    wait_data_dir_unlocked(&data);
+    let backup = tmp.path().join("backup");
+    backup_data_dir(&data, &backup).unwrap();
+    let backup_tree = tree_map(&backup.join("data"));
+
+    // Start a real server process holding the data-dir lock.
+    let pg_port = free_port();
+    let mport = free_port();
+    let log = tmp.path().join("server.log");
+    let mut child = spawn_server_bin(
+        &[
+            "--data-dir".into(),
+            data.to_string_lossy().into_owned(),
+            "--listen".into(),
+            format!("127.0.0.1:{pg_port}"),
+            "--auth".into(),
+            "trust".into(),
+            "--metrics-listen".into(),
+            format!("127.0.0.1:{mport}"),
+        ],
+        &log,
+    );
+    let (status, body) = wait_http(mport, "/health", Duration::from_secs(10));
+    assert_eq!(
+        status,
+        200,
+        "health body={body} log={}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    assert!(data.join(".lock").is_file());
+
+    // Backup of the live directory refuses with a clear message,
+    // non-zero exit, and creates no destination.
+    let live_backup = tmp.path().join("live-backup");
+    let (status, _stdout, stderr) = admin_cmd(&[
+        "admin",
+        "backup",
+        data.to_str().unwrap(),
+        live_backup.to_str().unwrap(),
+    ]);
+    assert!(!status.success(), "backup of live dir must refuse");
+    assert!(
+        stderr.contains("locked"),
+        "stderr should name the lock: {stderr}"
+    );
+    assert!(!live_backup.exists());
+
+    // Restore into the live directory refuses the same way.
+    let (status, _stdout, stderr) = admin_cmd(&[
+        "admin",
+        "restore",
+        backup.to_str().unwrap(),
+        data.to_str().unwrap(),
+    ]);
+    assert!(!status.success(), "restore into live dir must refuse");
+    assert!(
+        stderr.contains("locked"),
+        "stderr should name the lock: {stderr}"
+    );
+
+    // Verify needs no lock and writes nothing, even while the
+    // server runs on the original directory.
+    let backup_root_before = dir_listing(&backup);
+    let (status, stdout, stderr) = admin_cmd(&["admin", "verify", backup.to_str().unwrap()]);
+    assert!(status.success(), "verify failed: {stderr}");
+    assert!(stdout.contains("VERIFY files="), "{stdout}");
+    assert_eq!(dir_listing(&backup), backup_root_before);
+    assert!(!backup.join(".lock").exists());
+    assert!(!backup.join("data").join(".lock").exists());
+
+    // Restore into a different (empty) directory still works: the
+    // lock is per data directory, not global.
+    let other = tmp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let (status, _stdout, stderr) = admin_cmd(&[
+        "admin",
+        "restore",
+        backup.to_str().unwrap(),
+        other.to_str().unwrap(),
+    ]);
+    assert!(status.success(), "restore elsewhere failed: {stderr}");
+    assert_eq!(tree_map(&other), backup_tree);
+
+    child.kill();
+
+    // Once the server stops, backup succeeds again.
+    let stopped_backup = tmp.path().join("stopped-backup");
+    let (status, stdout, stderr) = admin_cmd(&[
+        "admin",
+        "backup",
+        data.to_str().unwrap(),
+        stopped_backup.to_str().unwrap(),
+    ]);
+    assert!(status.success(), "backup after stop failed: {stderr}");
+    assert!(stdout.contains("BACKUP files="), "{stdout}");
+    // The lock file was not backed up or counted.
+    assert!(!stopped_backup.join("data").join(".lock").exists());
+    assert_eq!(
+        tree_map(&stopped_backup.join("data")),
+        tree_map(&data),
+        "backup must be byte-identical to the stopped data dir (sans .lock)"
+    );
+
+    // A corrupt backup refused by restore leaves a pre-existing
+    // empty target empty (no partial files, no lock file created).
+    let victim = backup.join("data").join("sym");
+    let mut bytes = fs::read(&victim).unwrap();
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, &bytes).unwrap();
+    let empty_target = tmp.path().join("empty-target");
+    fs::create_dir_all(&empty_target).unwrap();
+    let (status, _stdout, _stderr) = admin_cmd(&[
+        "admin",
+        "restore",
+        backup.to_str().unwrap(),
+        empty_target.to_str().unwrap(),
+    ]);
+    assert!(!status.success(), "corrupt backup must be refused");
+    assert_eq!(
+        fs::read_dir(&empty_target).unwrap().count(),
+        0,
+        "refused restore must leave the empty target empty"
+    );
 }

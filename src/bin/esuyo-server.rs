@@ -77,12 +77,15 @@ server first; see docs/CLUSTERING.md):
        CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
        Crash-safe and idempotent; prints per-partition throughput.
 
-Offline backup/restore (STOP the server first; see docs/OPERATIONS.md):
+Offline backup/restore (requires the server stopped — enforced via
+the data-dir lock; see docs/OPERATIONS.md):
   esuyo-server admin backup <data-dir> <dest>
   esuyo-server admin restore <backup-dir> <data-dir>
   esuyo-server admin verify <backup-dir>
-       dest/target must not exist or be empty; restore verifies the
-       backup (sizes + CRC32C manifest) before touching the target.
+       dest/target must not exist or be empty; backup/restore hold
+       the data-dir lock for the whole run and refuse a locked
+       directory. Restore verifies the backup (sizes + CRC32C
+       manifest) before touching the target; verify is read-only.
 ";
 
 struct Args {
@@ -666,9 +669,11 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
 
 /// Offline backup/restore/verify: `esuyo-server admin backup
 /// <data-dir> <dest>`, `admin restore <backup-dir> <data-dir>`,
-/// `admin verify <backup-dir>`. Runs directly on directories (the
-/// server must be stopped — a backup of a live data dir can copy a
-/// torn mix of column files; see docs/OPERATIONS.md).
+/// `admin verify <backup-dir>`. Runs directly on directories;
+/// backup/restore take the data-dir lock and refuse while a server
+/// holds it (a backup of a live data dir could copy a torn mix of
+/// column files), while verify is a pure read (see
+/// docs/OPERATIONS.md).
 fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     let op = argv.get(2).map(|s| s.as_str()).unwrap_or("");
     let mut positional: Vec<String> = Vec::new();
