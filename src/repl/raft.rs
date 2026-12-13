@@ -2475,6 +2475,7 @@ impl RaftRuntime {
                 self.meta
                     .update(|m| m.fenced = false)
                     .map_err(|e| format!("persist fence lift: {e}"))?;
+                self.raft.runtime_config().elect(true);
             }
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_APPEND_RESP, payload))
@@ -3354,6 +3355,11 @@ pub async fn start_raft_node(
         replication_lag_threshold: 1000,
         max_in_snapshot_log_to_keep: 100,
         max_payload_entries: 300,
+        // A fenced node (damaged-log reset) must not campaign: its
+        // vote requests are refused locally, but each election would
+        // still raise its term, and a leader behind that term cannot
+        // heal it. Re-enabled when the fence lifts (`raft_rpc`).
+        enable_elect: !meta.snapshot().fenced,
         ..Default::default()
     }
     .validate()
