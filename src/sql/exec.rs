@@ -6617,51 +6617,89 @@ fn run_row_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Vec<Entry>>
 /// cost on large row results (measured ~250ns/row/col).
 struct DirectChunk {
     cols: Vec<ResultColumn>,
-    keys: Vec<Value>,
+    keys: Vec<DirectKey>,
     kept: usize,
+}
+
+/// One ORDER BY key cell of a [`DirectChunk`]: a materialised
+/// [`Value`] for generic expressions, or a raw dictionary id for a
+/// plain symbol column (no per-row string clone / dictionary lock;
+/// resolved once per column in `finalize_direct_chunks`).
+#[derive(Debug, Clone)]
+enum DirectKey {
+    Val(Value),
+    Sym(Option<u32>),
+}
+
+/// Lexicographic rank of each distinct symbol id present in one
+/// ORDER BY column (rank order == text order), built once per
+/// column so the row sort compares `u32` ranks instead of strings.
+enum SymRank {
+    Dense(Vec<u32>),
+    Map(HashMap<u32, u32>),
+}
+
+impl SymRank {
+    fn rank_of(&self, id: u32) -> Option<u32> {
+        match self {
+            SymRank::Dense(v) => v.get(id as usize).copied().filter(|&r| r != u32::MAX),
+            SymRank::Map(m) => m.get(&id).copied(),
+        }
+    }
+
+    fn build(dict: &SymSnapshot, flat: &[DirectKey], nk: usize, col: usize, total: usize) -> Self {
+        let dict_len = dict.len();
+        let mut distinct: Vec<u32> = Vec::new();
+        for row in 0..total {
+            if let DirectKey::Sym(Some(id)) = flat[row * nk + col] {
+                if (id as usize) < dict_len {
+                    distinct.push(id);
+                }
+            }
+        }
+        distinct.sort_unstable();
+        distinct.dedup();
+        // Borrowed texts for the distinct ids only: one dictionary
+        // lookup per distinct id, none per row or per comparison.
+        let mut texts: Vec<(&str, u32)> = Vec::with_capacity(distinct.len());
+        for id in distinct {
+            if let Some(s) = dict.get_str(id) {
+                texts.push((s, id));
+            }
+        }
+        texts.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if dict_len <= 8_000_000 {
+            let mut dense = vec![u32::MAX; dict_len];
+            for (pos, &(_, id)) in texts.iter().enumerate() {
+                dense[id as usize] = pos as u32;
+            }
+            SymRank::Dense(dense)
+        } else {
+            SymRank::Map(
+                texts
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &(_, id))| (id, pos as u32))
+                    .collect(),
+            )
+        }
+    }
 }
 
 /// Build one result column directly from an evaluated vector: one
 /// match on the vector kind (not per row), sentinels mapped to NULL.
 /// Falls back to per-row `Value` appends when the vector kind does
 /// not match the declared output type (numeric unification cases).
-/// Symbol ids -> owned text column with a one-entry run memo
-/// (Phase 7d item 5, see [`get_value_run_memo`]): long runs of one
-/// id (filtered/clustered result columns) resolve the dictionary
-/// string once instead of taking the arena read locks per row.
-/// The owned `String` clones per row remain (the result-column
-/// representation owns its strings).
-fn symbol_ids_to_text(s: &[u32], dict: &SymSnapshot) -> Vec<Option<String>> {
-    fn seq(s: &[u32], dict: &SymSnapshot) -> Vec<Option<String>> {
-        let mut out = Vec::with_capacity(s.len());
-        let mut last: Option<(u32, Option<String>)> = None;
-        for &x in s {
-            if x == SYMBOL_NULL {
-                out.push(None);
-            } else if matches!(&last, Some((id, _)) if *id == x) {
-                out.push(last.as_ref().and_then(|(_, v)| v.clone()));
-            } else {
-                let v = dict.get(x);
-                last = Some((x, v.clone()));
-                out.push(v);
-            }
-        }
-        out
-    }
-    // Large columns: the per-row owned-String clones dominate and
-    // parallelise cleanly (each chunk keeps its own run memo; output
-    // order is preserved by the indexed collect). Small columns keep
-    // the plain sequential path (no rayon join overhead).
-    if s.len() < 32_768 {
-        return seq(s, dict);
-    }
-    let chunk_len = (s.len() / 8).max(1);
-    let parts: Vec<Vec<Option<String>>> = s.par_chunks(chunk_len).map(|c| seq(c, dict)).collect();
-    let mut out = Vec::with_capacity(s.len());
-    for part in parts {
-        out.extend(part);
-    }
-    out
+/// Symbol ids -> dictionary-carrying result column: copies the
+/// `u32` ids only (no per-row string allocation, no dictionary
+/// locks); text resolves on demand from the snapshot arena.
+fn symbol_slice_to_column(s: &[u32], dict: &SymSnapshot) -> ResultColumn {
+    ResultColumn::from_symbol_ids(
+        s.iter()
+            .map(|&x| if x == SYMBOL_NULL { None } else { Some(x) })
+            .collect(),
+        dict,
+    )
 }
 
 fn vector_to_result_column(
@@ -6703,7 +6741,7 @@ fn vector_to_result_column(
                 .collect(),
         ),
         Vector::TimestampVec(s) => ResultColumn::Timestamp(s.clone()),
-        Vector::SymbolSlice(s) => ResultColumn::Text(symbol_ids_to_text(s, dict)),
+        Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
     };
@@ -6713,6 +6751,7 @@ fn vector_to_result_column(
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Text(_), _) => expected_text,
+        (ResultColumn::Symbol { .. }, _) => expected_text,
         _ => false,
     };
     if kind_ok {
@@ -6778,6 +6817,15 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             }
             *v = out;
         }
+        ResultColumn::Symbol { ids, .. } => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, x) in ids.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(*x);
+                }
+            }
+            *ids = out;
+        }
     }
 }
 
@@ -6800,7 +6848,7 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
         cols.push(col);
     }
     let conv_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-    let mut keys: Vec<Value> = Vec::new();
+    let mut keys: Vec<DirectKey> = Vec::new();
     if !plan.order_by.is_empty() {
         let mut order_vectors = Vec::with_capacity(plan.order_by.len());
         for item in &plan.order_by {
@@ -6813,7 +6861,21 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
                 continue;
             }
             for (v, slot) in order_vectors.iter().zip(order_slots.iter_mut()) {
-                keys.push(get_value_run_memo(v, i, chunk.dict, slot));
+                // Plain symbol columns keep raw ids (4 bytes/row, no
+                // string clone, no dictionary lock); finalize ranks
+                // them once per column. Everything else materialises
+                // as before.
+                match v {
+                    Vector::SymbolSlice(s) => {
+                        let x = s.get(i).copied().unwrap_or(SYMBOL_NULL);
+                        keys.push(DirectKey::Sym(if x == SYMBOL_NULL {
+                            None
+                        } else {
+                            Some(x)
+                        }));
+                    }
+                    _ => keys.push(DirectKey::Val(get_value_run_memo(v, i, chunk.dict, slot))),
+                }
             }
         }
     }
@@ -6839,12 +6901,74 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
         ));
     }
     for (d, s) in dst.iter_mut().zip(src) {
+        // Symbol destination meeting a text (or differently-watermarked
+        // symbol) chunk: fall back to a materialised text column for
+        // the merged column rather than dropping unresolvable texts
+        // to NULL. Same-query chunks share one snapshot, so this is
+        // only a defensive path.
+        let symbol_to_text = match (&*d, &s) {
+            (
+                ResultColumn::Symbol {
+                    symbols: sa,
+                    len: la,
+                    ..
+                },
+                ResultColumn::Symbol {
+                    symbols: sb,
+                    len: lb,
+                    ..
+                },
+            ) => !(Arc::ptr_eq(sa, sb) && la == lb),
+            (ResultColumn::Symbol { .. }, ResultColumn::Text(_)) => true,
+            _ => false,
+        };
+        if symbol_to_text {
+            let old = std::mem::replace(d, ResultColumn::Bool(Vec::new()));
+            let mut texts: Vec<Option<String>> = match old {
+                ResultColumn::Symbol { ids, symbols, len } => ids
+                    .iter()
+                    .map(|id| {
+                        id.and_then(|i| symbols.get_str_within(i, len))
+                            .map(str::to_string)
+                    })
+                    .collect(),
+                _ => unreachable!(),
+            };
+            match s {
+                ResultColumn::Text(b) => texts.extend(b),
+                ResultColumn::Symbol { ids, symbols, len } => texts.extend(ids.iter().map(|id| {
+                    id.and_then(|i| symbols.get_str_within(i, len))
+                        .map(str::to_string)
+                })),
+                _ => unreachable!(),
+            }
+            *d = ResultColumn::Text(texts);
+            continue;
+        }
         match (d, s) {
             (ResultColumn::Bool(a), ResultColumn::Bool(mut b)) => a.append(&mut b),
             (ResultColumn::Long(a), ResultColumn::Long(mut b)) => a.append(&mut b),
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
+            (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => {
+                a.extend(b)
+            }
+            (
+                ResultColumn::Text(a),
+                ResultColumn::Symbol {
+                    ids: b,
+                    symbols: sb,
+                    len: lb,
+                },
+            ) => {
+                for id in b.iter() {
+                    a.push(
+                        id.and_then(|i| sb.get_str_within(i, lb))
+                            .map(str::to_string),
+                    );
+                }
+            }
             _ => {
                 return Err(Error::TypeError(
                     "internal: direct chunk column kind mismatch".into(),
@@ -6859,49 +6983,49 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
 fn gather_result_columns(
     cols: &[ResultColumn],
     perm: &[u32],
-    types: &[SqlType],
+    _types: &[SqlType],
 ) -> Result<Vec<ResultColumn>> {
-    let mut out: Vec<ResultColumn> = types
-        .iter()
-        .map(|ty| {
-            let mut c = ResultColumn::empty_for_type(*ty);
-            c.reserve(perm.len());
-            c
-        })
-        .collect();
-    for (dst, src) in out.iter_mut().zip(cols.iter()) {
-        match (dst, src) {
-            (ResultColumn::Bool(a), ResultColumn::Bool(b)) => {
-                for &p in perm {
-                    a.push(b.get(p as usize).copied().flatten());
-                }
-            }
-            (ResultColumn::Long(a), ResultColumn::Long(b)) => {
-                for &p in perm {
-                    a.push(b.get(p as usize).copied().flatten());
-                }
-            }
-            (ResultColumn::Float(a), ResultColumn::Float(b)) => {
-                for &p in perm {
-                    a.push(b.get(p as usize).copied().flatten());
-                }
-            }
-            (ResultColumn::Timestamp(a), ResultColumn::Timestamp(b)) => {
-                for &p in perm {
-                    a.push(b.get(p as usize).copied().flatten());
-                }
-            }
-            (ResultColumn::Text(a), ResultColumn::Text(b)) => {
-                for &p in perm {
-                    a.push(b.get(p as usize).cloned().flatten());
-                }
-            }
-            _ => {
-                return Err(Error::TypeError(
-                    "internal: gather column kind mismatch".into(),
-                ))
-            }
-        }
+    // Built source-kind-first (instead of into `empty_for_type`
+    // placeholders) so dictionary-encoded symbol columns stay
+    // id-carrying through an ORDER BY gather instead of being
+    // materialised to text here.
+    let mut out: Vec<ResultColumn> = Vec::with_capacity(cols.len());
+    for src in cols {
+        out.push(match src {
+            ResultColumn::Bool(b) => ResultColumn::Bool(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Long(b) => ResultColumn::Long(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Float(b) => ResultColumn::Float(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Timestamp(b) => ResultColumn::Timestamp(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Text(b) => ResultColumn::Text(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).cloned().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Symbol { ids, symbols, len } => ResultColumn::Symbol {
+                ids: perm
+                    .iter()
+                    .map(|&p| ids.get(p as usize).copied().flatten())
+                    .collect(),
+                symbols: Arc::clone(symbols),
+                len: *len,
+            },
+        });
     }
     Ok(out)
 }
@@ -6950,7 +7074,45 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                     v.truncate(l);
                 }
             }
+            ResultColumn::Symbol { ids, .. } => {
+                if offset > 0 {
+                    ids.drain(0..offset.min(ids.len()));
+                }
+                if let Some(l) = limit {
+                    ids.truncate(l);
+                }
+            }
         }
+    }
+}
+
+/// NULL-placement + DESC ordering for an already-extracted optional
+/// key (rank or borrowed text), mirroring [`compare_key`].
+fn cmp_ordered_opt<T: Ord>(a: Option<T>, b: Option<T>, item: &OrderItem) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let nulls_first = item.nulls_first.unwrap_or(item.desc);
+    let ord = match (a, b) {
+        (None, None) => return Ordering::Equal,
+        (None, Some(_)) => {
+            return if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            return if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(x), Some(y)) => x.cmp(&y),
+    };
+    if item.desc {
+        ord.reverse()
+    } else {
+        ord
     }
 }
 
@@ -6986,7 +7148,7 @@ fn finalize_direct_chunks(
         });
     }
     let nk = plan.order_by.len();
-    let mut flat_keys: Vec<Value> = Vec::with_capacity(total * nk);
+    let mut flat_keys: Vec<DirectKey> = Vec::with_capacity(total * nk);
     let mut all_cols: Vec<ResultColumn> = Vec::new();
     for chunk in chunks {
         flat_keys.extend(chunk.keys);
@@ -6998,10 +7160,75 @@ fn finalize_direct_chunks(
             .map(|t| ResultColumn::empty_for_type(*t))
             .collect();
     }
-    let key_at = |row: usize, k: usize| -> &Value { &flat_keys[row * nk + k] };
+    // Classify ORDER BY columns: a column whose cells are all raw
+    // symbol ids compares by lexicographic rank (built once over the
+    // distinct ids present) instead of by owned strings. A mixed
+    // column (defensive; one expression yields one vector kind per
+    // query) is materialised back to text values once, here.
+    let mut col_sym: Vec<bool> = vec![false; nk];
+    let mut sym_ranks: Vec<Option<SymRank>> = (0..nk).map(|_| None).collect();
+    if total > 0 {
+        for k in 0..nk {
+            let (mut has_sym, mut has_val) = (false, false);
+            for row in 0..total {
+                match flat_keys[row * nk + k] {
+                    DirectKey::Sym(_) => has_sym = true,
+                    DirectKey::Val(_) => has_val = true,
+                }
+                if has_sym && has_val {
+                    break;
+                }
+            }
+            if has_sym && has_val {
+                for row in 0..total {
+                    let cell = &mut flat_keys[row * nk + k];
+                    let old = std::mem::replace(cell, DirectKey::Val(Value::Null));
+                    if let DirectKey::Sym(id) = old {
+                        *cell = DirectKey::Val(match id.and_then(|i| dict.get_str(i)) {
+                            Some(s) => Value::Text(s.to_string()),
+                            None => Value::Null,
+                        });
+                    }
+                }
+            } else if has_sym {
+                col_sym[k] = true;
+                if total >= 4096 {
+                    sym_ranks[k] = Some(SymRank::build(dict, &flat_keys, nk, k, total));
+                }
+            }
+        }
+    }
     let cmp_rows = |a: usize, b: usize| -> std::cmp::Ordering {
         for (idx, item) in plan.order_by.iter().enumerate() {
-            let ord = compare_key(key_at(a, idx), key_at(b, idx), item, dict);
+            let ord = if let Some(rank) = &sym_ranks[idx] {
+                let ra = match &flat_keys[a * nk + idx] {
+                    DirectKey::Sym(Some(id)) => rank.rank_of(*id),
+                    _ => None,
+                };
+                let rb = match &flat_keys[b * nk + idx] {
+                    DirectKey::Sym(Some(id)) => rank.rank_of(*id),
+                    _ => None,
+                };
+                cmp_ordered_opt(ra, rb, item)
+            } else if col_sym[idx] {
+                // Small result: compare borrowed texts directly (the
+                // rank build would dominate). Out-of-snapshot ids
+                // resolve as NULL, as the old text materialisation did.
+                let ta = match &flat_keys[a * nk + idx] {
+                    DirectKey::Sym(Some(id)) => dict.get_str(*id),
+                    _ => None,
+                };
+                let tb = match &flat_keys[b * nk + idx] {
+                    DirectKey::Sym(Some(id)) => dict.get_str(*id),
+                    _ => None,
+                };
+                cmp_ordered_opt(ta, tb, item)
+            } else {
+                match (&flat_keys[a * nk + idx], &flat_keys[b * nk + idx]) {
+                    (DirectKey::Val(va), DirectKey::Val(vb)) => compare_key(va, vb, item, dict),
+                    _ => std::cmp::Ordering::Equal,
+                }
+            };
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -7885,7 +8112,7 @@ fn relcol_to_result_column(
                 .collect(),
         ),
         (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            ResultColumn::Text(symbol_ids_to_text(&v[..n.min(v.len())], dict))
+            symbol_slice_to_column(&v[..n.min(v.len())], dict)
         }
         (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
             ResultColumn::Text(v[..n.min(v.len())].to_vec())
@@ -17563,6 +17790,54 @@ fn execute_union(
     let dict_ref: &SymSnapshot = dict.as_ref();
     let left_rs = execute_query(engine, &union.left, dict, now_ns, stats)?;
     let right_rs = execute_query(engine, &union.right, dict, now_ns, stats)?;
+    // UNION ALL without ORDER BY: concat column-wise instead of
+    // materialising every cell as a `Value` row and rebuilding the
+    // columns (three clones per text/symbol cell on the generic
+    // path). Only when operand column kinds already match (or are
+    // the symbol/text pair `append_result_columns` reconciles);
+    // anything needing numeric unification stays on the generic path.
+    if union.all && union.order_by.is_empty() {
+        let compatible = left_rs.columns.len() == right_rs.columns.len()
+            && left_rs
+                .columns
+                .iter()
+                .zip(right_rs.columns.iter())
+                .all(|(l, r)| {
+                    matches!(
+                        (l, r),
+                        (ResultColumn::Bool(_), ResultColumn::Bool(_))
+                            | (ResultColumn::Long(_), ResultColumn::Long(_))
+                            | (ResultColumn::Float(_), ResultColumn::Float(_))
+                            | (ResultColumn::Timestamp(_), ResultColumn::Timestamp(_))
+                            | (ResultColumn::Text(_), ResultColumn::Text(_))
+                            | (ResultColumn::Symbol { .. }, ResultColumn::Symbol { .. })
+                            | (ResultColumn::Symbol { .. }, ResultColumn::Text(_))
+                            | (ResultColumn::Text(_), ResultColumn::Symbol { .. })
+                    )
+                });
+        if compatible {
+            stats.check_cancel()?;
+            let names = union.left.output_names();
+            let mut cols: Vec<ResultColumn> = Vec::new();
+            append_result_columns(&mut cols, left_rs.columns)?;
+            stats.check_cancel()?;
+            append_result_columns(&mut cols, right_rs.columns)?;
+            if cols.is_empty() {
+                cols = union
+                    .output_types
+                    .iter()
+                    .map(|t| ResultColumn::empty_for_type(*t))
+                    .collect();
+            }
+            if union.offset > 0 || union.limit.is_some() {
+                slice_result_columns(&mut cols, union.offset, union.limit);
+            }
+            return Ok(ResultSet {
+                column_names: names,
+                columns: cols,
+            });
+        }
+    }
     let mut rows = left_rs.rows();
     rows.extend(right_rs.rows());
 

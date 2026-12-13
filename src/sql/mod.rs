@@ -35,7 +35,7 @@ pub(crate) mod ts_syntax;
 pub mod value;
 
 pub use cancel::CancelToken;
-pub use catalog::TableHandle;
+pub use catalog::{SymSnapshot, TableHandle};
 pub use pg_compat::{Prepared, ResultColumnDesc};
 pub use value::{ExecStats, QueryResult, ResultColumn, ResultSet, SqlType, Value};
 

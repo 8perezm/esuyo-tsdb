@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::sql::cancel::{check_token, CancelToken};
+use crate::sql::catalog::SymSnapshot;
+use crate::symbol::SharedSymbols;
 use crate::types::{ColumnType, Date};
 
 /// Logical SQL types known to the planner. `Symbol` is the dictionary-encoded
@@ -146,7 +148,7 @@ pub(crate) fn format_float(v: f64) -> String {
 }
 
 /// One typed result column, column-wise with `None` for NULLs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ResultColumn {
     /// Boolean column.
     Bool(Vec<Option<bool>>),
@@ -154,10 +156,92 @@ pub enum ResultColumn {
     Long(Vec<Option<i64>>),
     /// Float column (NaN is stored as `None`).
     Float(Vec<Option<f64>>),
-    /// Text column (symbol columns land here).
+    /// Text column (symbol columns land here when their values are
+    /// computed text rather than dictionary references).
     Text(Vec<Option<String>>),
+    /// Dictionary-encoded symbol column: one dictionary index per row
+    /// (`None` is NULL) plus the shared append-only arena and length
+    /// watermark of the query snapshot that produced the ids. Text is
+    /// resolved only on demand ([`ResultColumn::text_at`],
+    /// [`ResultSet::rows`], [`ResultSet::to_text_rows`], wire/COPY
+    /// encoders), so a result with millions of symbol cells performs
+    /// no per-row string allocation. Ids at or beyond `len` (interned
+    /// after the snapshot) resolve as NULL, exactly as the previous
+    /// owned-text representation materialised them.
+    Symbol {
+        /// Dictionary indexes per row (`None` is NULL).
+        ids: Vec<Option<u32>>,
+        /// Shared append-only symbol arena.
+        symbols: Arc<SharedSymbols>,
+        /// Snapshot watermark: only ids `< len` resolve.
+        len: usize,
+    },
     /// Timestamp column (ns since epoch).
     Timestamp(Vec<Option<i64>>),
+}
+
+impl PartialEq for ResultColumn {
+    /// Representation-insensitive equality: a [`Symbol`](Self::Symbol)
+    /// column equals a [`Text`](Self::Text) column (or another symbol
+    /// column over a different snapshot) when every resolved text
+    /// matches, so results compare identically regardless of how the
+    /// executor chose to carry symbol values.
+    fn eq(&self, other: &Self) -> bool {
+        use ResultColumn as RC;
+        match (self, other) {
+            (
+                RC::Symbol {
+                    ids: a,
+                    symbols: sa,
+                    len: la,
+                },
+                RC::Symbol {
+                    ids: b,
+                    symbols: sb,
+                    len: lb,
+                },
+            ) => {
+                if Arc::ptr_eq(sa, sb) && la == lb {
+                    return a == b;
+                }
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| symbol_text_at(sa, *la, *x) == symbol_text_at(sb, *lb, *y))
+            }
+            (RC::Symbol { ids, symbols, len }, RC::Text(texts)) => {
+                symbol_texts_eq(ids, symbols, *len, texts)
+            }
+            (RC::Text(texts), RC::Symbol { ids, symbols, len }) => {
+                symbol_texts_eq(ids, symbols, *len, texts)
+            }
+            (RC::Bool(a), RC::Bool(b)) => a == b,
+            (RC::Long(a), RC::Long(b)) => a == b,
+            (RC::Float(a), RC::Float(b)) => a == b,
+            (RC::Text(a), RC::Text(b)) => a == b,
+            (RC::Timestamp(a), RC::Timestamp(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Resolve one stored symbol cell (`None` = NULL) within a snapshot
+/// watermark; `None` also covers ids at/beyond the watermark.
+fn symbol_text_at(symbols: &SharedSymbols, len: usize, id: Option<u32>) -> Option<&str> {
+    id.and_then(|idx| symbols.get_str_within(idx, len))
+}
+
+fn symbol_texts_eq(
+    ids: &[Option<u32>],
+    symbols: &SharedSymbols,
+    len: usize,
+    texts: &[Option<String>],
+) -> bool {
+    ids.len() == texts.len()
+        && ids
+            .iter()
+            .zip(texts.iter())
+            .all(|(id, t)| symbol_text_at(symbols, len, *id) == t.as_deref())
 }
 
 impl ResultColumn {
@@ -173,6 +257,36 @@ impl ResultColumn {
         }
     }
 
+    /// Build a dictionary-encoded symbol column from raw storage ids
+    /// (`SYMBOL_NULL` cells are passed through as `None` by callers
+    /// mapping sentinels; ids are stored as given).
+    pub fn from_symbol_ids(ids: Vec<Option<u32>>, dict: &SymSnapshot) -> Self {
+        ResultColumn::Symbol {
+            ids,
+            symbols: dict.shared_arena(),
+            len: dict.len(),
+        }
+    }
+
+    /// Borrowed text of cell `i` for text/symbol columns: outer
+    /// `None` when this is not a text-like column, inner `None` for a
+    /// NULL (or out-of-snapshot) cell. Never allocates.
+    pub(crate) fn as_text_at(&self, i: usize) -> Option<Option<&str>> {
+        match self {
+            ResultColumn::Text(v) => Some(v.get(i).and_then(|o| o.as_deref())),
+            ResultColumn::Symbol { ids, symbols, len } => {
+                Some(symbol_text_at(symbols, *len, ids.get(i).copied().flatten()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Borrowed text of cell `i`, or `None` for NULL cells and
+    /// non-text columns. Never allocates.
+    pub fn text_at(&self, i: usize) -> Option<&str> {
+        self.as_text_at(i).flatten()
+    }
+
     /// Number of values in the column.
     pub fn len(&self) -> usize {
         match self {
@@ -180,6 +294,7 @@ impl ResultColumn {
             ResultColumn::Long(v) => v.len(),
             ResultColumn::Float(v) => v.len(),
             ResultColumn::Text(v) => v.len(),
+            ResultColumn::Symbol { ids, .. } => ids.len(),
             ResultColumn::Timestamp(v) => v.len(),
         }
     }
@@ -197,6 +312,7 @@ impl ResultColumn {
             ResultColumn::Long(v) => v.reserve(additional),
             ResultColumn::Float(v) => v.reserve(additional),
             ResultColumn::Text(v) => v.reserve(additional),
+            ResultColumn::Symbol { ids, .. } => ids.reserve(additional),
             ResultColumn::Timestamp(v) => v.reserve(additional),
         }
     }
@@ -337,7 +453,14 @@ impl ResultSet {
         for i in 0..n {
             let mut row = Vec::with_capacity(self.columns.len());
             for column in &self.columns {
-                row.push(column_value(column, i).to_text());
+                // Borrowed-text fast path: the previous route cloned
+                // the stored `String` into a `Value` and cloned it
+                // again in `to_text` (two allocations per text cell);
+                // one clone from the borrowed slice is exact.
+                match column.as_text_at(i) {
+                    Some(text) => row.push(text.map(str::to_string)),
+                    None => row.push(column_value(column, i).to_text()),
+                }
             }
             rows.push(row);
         }
@@ -363,6 +486,12 @@ pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
             Some(Some(s)) => Value::Text(s.clone()),
             _ => Value::Null,
         },
+        ResultColumn::Symbol { ids, symbols, len } => {
+            match symbol_text_at(symbols, *len, ids.get(i).copied().flatten()) {
+                Some(s) => Value::Text(s.to_string()),
+                None => Value::Null,
+            }
+        }
         ResultColumn::Timestamp(v) => match v.get(i) {
             Some(Some(x)) => Value::Timestamp(*x),
             _ => Value::Null,
@@ -413,6 +542,34 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             // Any other value rendered as text (defensive; the executor
             // normally produces Text here already).
             other => v.push(other.to_text()),
+        },
+        ResultColumn::Symbol { ids, symbols, len } => match value {
+            Value::Null => ids.push(None),
+            Value::Text(s) => match symbols.resolve_within(&s, *len) {
+                Some(id) => ids.push(Some(id)),
+                None => {
+                    return Err(Error::TypeError(format!(
+                        "cannot store text {s:?} in a symbol result column: \
+                         not in the dictionary snapshot"
+                    )))
+                }
+            },
+            // Any other value rendered as text, then resolved like the
+            // Text arm above (defensive; executor paths that build
+            // symbol columns from ids never reach this).
+            other => match other
+                .to_text()
+                .and_then(|t| symbols.resolve_within(&t, *len))
+            {
+                Some(id) => ids.push(Some(id)),
+                None => {
+                    return Err(Error::TypeError(
+                        "cannot store value in a symbol result column: \
+                         not in the dictionary snapshot"
+                            .to_string(),
+                    ))
+                }
+            },
         },
         ResultColumn::Timestamp(v) => match value {
             Value::Null => v.push(None),
@@ -1132,6 +1289,74 @@ mod tests {
         assert_eq!(extract_part_ns("minute", ns).expect("minute"), 20);
         assert_eq!(extract_part_ns("second", ns).expect("second"), 30);
         assert!(extract_part_ns("quarter", ns).is_err());
+    }
+
+    #[test]
+    fn symbol_column_watermark_and_equality() {
+        let snap = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
+        // id 2 is at/beyond the watermark (interned after the
+        // snapshot): it must resolve as NULL, exactly as the old
+        // owned-text materialisation produced NULL for it.
+        let col = ResultColumn::from_symbol_ids(
+            vec![Some(0), Some(1), None, Some(2), Some(u32::MAX)],
+            &snap,
+        );
+        assert_eq!(col.len(), 5);
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("BBB"));
+        assert_eq!(col.text_at(2), None);
+        assert_eq!(col.text_at(3), None, "out-of-snapshot id resolves NULL");
+        assert_eq!(col.text_at(4), None);
+        assert_eq!(column_value(&col, 0), Value::Text("AAA".to_string()));
+        assert_eq!(column_value(&col, 3), Value::Null);
+
+        // Cross-representation equality: Symbol == Text with the same
+        // resolved texts (out-of-snapshot id == NULL text cell).
+        let text_col = ResultColumn::Text(vec![
+            Some("AAA".to_string()),
+            Some("BBB".to_string()),
+            None,
+            None,
+            None,
+        ]);
+        assert_eq!(col, text_col);
+        assert_eq!(text_col, col);
+        // ...and a differing text breaks equality.
+        let other_text = ResultColumn::Text(vec![
+            Some("AAA".to_string()),
+            Some("CCC".to_string()),
+            None,
+            None,
+            None,
+        ]);
+        assert_ne!(col, other_text);
+
+        // Symbol == Symbol over a different arena with same texts.
+        let snap2 = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
+        let col2 = ResultColumn::from_symbol_ids(
+            vec![Some(0), Some(1), None, Some(2), Some(u32::MAX)],
+            &snap2,
+        );
+        assert_eq!(col, col2);
+        let col3 = ResultColumn::from_symbol_ids(vec![Some(1)], &snap2);
+        let col4 = ResultColumn::from_symbol_ids(vec![Some(0)], &snap2);
+        assert_ne!(col3, col4);
+    }
+
+    #[test]
+    fn symbol_column_append_value_resolution() {
+        let snap = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
+        let mut col = ResultColumn::from_symbol_ids(Vec::new(), &snap);
+        col.append_value(Value::Text("BBB".to_string()))
+            .expect("in-snapshot text resolves");
+        col.append_value(Value::Null).expect("null appends");
+        assert_eq!(col.text_at(0), Some("BBB"));
+        assert_eq!(col.text_at(1), None);
+        // Failure case: text outside the snapshot cannot be stored.
+        assert!(col.append_value(Value::Text("ZZZ".to_string())).is_err());
+        assert!(col.append_value(Value::Long(1)).is_err());
+        // Failed appends must not have pushed a cell.
+        assert_eq!(col.len(), 2);
     }
 
     #[test]

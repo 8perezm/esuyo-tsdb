@@ -1081,6 +1081,10 @@ fn cell_str(col: &ResultColumn, i: usize) -> String {
             Some(s) => s.clone(),
             None => "NULL".into(),
         },
+        ResultColumn::Symbol { .. } => match col.text_at(i) {
+            Some(s) => s.to_string(),
+            None => "NULL".into(),
+        },
         ResultColumn::Timestamp(v) => match v[i] {
             Some(x) => format!("t{x}"),
             None => "NULL".into(),
@@ -1180,6 +1184,10 @@ fn result_summary(rs: &ResultSet) -> String {
             }
             ResultColumn::Text(v) => {
                 let nn = v.iter().filter(|x| x.is_some()).count();
+                out.push_str(&format!(" c{}_n={}", j, nn));
+            }
+            ResultColumn::Symbol { .. } => {
+                let nn = (0..col.len()).filter(|&i| col.text_at(i).is_some()).count();
                 out.push_str(&format!(" c{}_n={}", j, nn));
             }
             ResultColumn::Bool(v) => {

@@ -1225,3 +1225,96 @@ detected on the named/executemany paths; the same binary's
 run-to-run spread (up to 5×) dwarfs the originally reported
 single-run deltas. Raw logs: `ab-v1-r1-3.log`, `ab-v1-r4-7.log`
 on the bench host.
+
+## Phase 7g: dictionary-encoded symbol result columns (dev-02)
+
+Symbol cells no longer copy their text into every result row.
+`ResultColumn` gains a `Symbol { ids, symbols, len }` variant —
+one `u32` dictionary id per row plus the shared append-only arena
+and the snapshot length watermark (`len`) — returned by the plain
+direct-chunk scan, the plain-relation (window/ASOF) shortcut, and
+the `UNION ALL` column-concat path. Text resolves on demand:
+`rows()`/`column_value` (materialising, unchanged semantics),
+`ResultColumn::text_at` / `to_text_rows` (borrowed `&str`), pgwire
+row encoding (borrowed bytes, text and binary), and COPY TO via a
+new `encode_copy_out_rs` (byte-identical to the old rows encoder,
+which is retained for tests). Ids at or beyond the watermark
+(symbols interned after the snapshot) resolve as NULL, exactly as
+the old text materialisation did; `PartialEq` for `ResultColumn`
+is representation-insensitive (a `Symbol` column equals the
+equivalent `Text` column), so results compare identically however
+the executor carried them. `ORDER BY` on a plain symbol column in
+the direct path now keys on raw ids ranked once per column by
+lexicographic text order (distinct ids present only), instead of
+one owned `String` key clone per row.
+
+Public API: **no breaking changes.** `Value::Text(String)` is
+unchanged. Additive only: the new `ResultColumn::Symbol` variant
+(exhaustive matches on `ResultColumn` downstream need an arm —
+that is the one compile-visible addition), `ResultColumn::text_at`
+/ `from_symbol_ids`, `SymSnapshot::shared_arena`, and re-exports
+of `SymSnapshot` / `SharedSymbols` from the crate root.
+
+Measured on dev-02 (`miguel@192.168.5.40`), release builds,
+threads 4, own generated dataset (10 daily partitions × 15M
+trades + 1.5M quotes = 165M rows, 5,000 symbols;
+`examples/bench_1b.rs gen`, dataset deleted after the runs).
+Old/new binaries alternated per query; medians below. All
+checksums identical before/after (Q11 `16740386d9bcb038`, direct
+15M-row `76cf4befb2885667`, Q1 `d8cc9c6c54abeece`, Q6
+`bbe36d9afbb7910f`).
+
+| query | old median | new median | note |
+|---|---|---|---|
+| direct `SELECT sym, ts, px` one day (15M rows) | 2.11 s alternating (3.49/1.89/2.11); 3.48 s sequential baseline | **0.26 s** (0.27/0.26/0.24) | ~8× vs alternating median; new is at the no-`sym` control level (0.32–0.52 s before) |
+| same + `ORDER BY sym` | 23.8 s alternating (24.2/23.3); 25.2–33.7 s baseline | **7.9 s** (6.1/7.9/9.4) | ~3×; sort+gather now dominates over key materialisation |
+| Q11 (window, 32,310 rows, fresh process) | 74 ms (84/74/51) | 53 ms (53/50/58) | ranges overlap; exec-profile finalize 3.30 ms → 0.58 ms, but cold selection (`mat_ms` ≈ 55 ms) dominates either way |
+| Q1 (full-scan aggregates) | 0.270 s | 0.273 s | no regression |
+| Q6 (GROUP BY sym, 150M rows) | 1.41 s | 1.42 s | no regression |
+
+### Other per-row allocations found on the read path
+
+Fixed here: `to_text_rows` cloned text twice (Value clone +
+`to_text` clone) — now one clone from the borrowed slice;
+pgwire text/binary fields cloned via `column_value` + `to_text` —
+now borrowed for text/symbol columns; COPY TO materialised
+`rs.rows()` (a `Value` + `String` per cell) before encoding —
+now column-wise borrowed text; `UNION ALL` without ORDER BY went
+rows → `KeyVal` clones → `from_rows` clones — now column concat
+when operand kinds already match; direct-path ORDER BY symbol
+keys cloned a `String` per row through the run memo — now ids +
+once-per-column ranks; plain-relation conversion
+(`relcol_to_result_column`) materialised symbol text — now ids.
+
+Left as follow-ups (measured or located, not changed here):
+the generic Entry path still folds per-row `Value::Text` clones
+(`get_value_run_memo`) for DISTINCT, generic relation fallbacks
+and `UNION` distinct/ORDER BY — a `KeyVal` symbol-id variant
+would fix hashing there; `INSERT … SELECT` re-interns symbols by
+string from `rs.rows()` per row (a column-wise copy path for
+same-arena symbol columns would avoid the row materialisation);
+`relcol_key_cmp`'s adjacent-pair already-ordered check still
+takes two dictionary locks per pair (O(rows), not O(rows log
+rows)); window generic-path argument values and SAMPLE
+BY/LATEST emit per-row/per-group `Value::Text` clones (small
+cardinalities, not hot). The residual `ORDER BY sym` cost is the
+single-threaded permutation sort plus gathering the other
+columns — a parallel/radix sort by rank is the next lever there.
+
+Verification: new `tests/symresult.rs` differential tests
+(NULL symbols, ORDER BY ASC/DESC + NULLS FIRST/LAST + LIMIT/
+OFFSET with ids inserted lexicographically opposite, WHERE-mask
+compaction, GROUP BY incl. the NULL group, inner/LEFT JOIN on
+sym, the Q11 window shape, UNION ALL and UNION distinct across
+tables, sealed-clustered vs unsealed disk, a held `ResultSet`
+after a new symbol is interned, and a 6,000-row rank-path sort
+checked against a brute-force ordering) plus `value.rs` unit
+tests (watermark invisibility, cross-representation equality,
+append resolution/failure). Gates on dev-02: `cargo fmt --check`
+and `cargo clippy --all-targets -- -D warnings` clean; full
+`cargo test --no-fail-fast`: 406 passed, 7 ignored, 2 failed —
+both failures are `tests/raft_membership.rs` admin-RPC timeouts
+(identical when rerun standalone on dev-02 and on the laptop;
+the cluster replicates its prefix fine and fails at the first
+membership admin command, in repl/gateway code this change does
+not touch).
