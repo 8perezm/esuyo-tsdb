@@ -127,10 +127,21 @@ fn merge_sort_cancellable<T: Copy>(
 /// Uses the typed tri-state evaluator so comparisons over column slices
 /// never build per-row values.
 fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
-    match expr {
-        None => Ok(vec![true; chunk.len]),
-        Some(expr) => Ok(eval_tri(expr, chunk)?.into_iter().map(|t| t == 1).collect()),
+    let mut mask = match expr {
+        None => vec![true; chunk.len],
+        Some(expr) => eval_tri(expr, chunk)?.into_iter().map(|t| t == 1).collect(),
+    };
+    // Tombstones AND into every mask (§10.2 generic path): a deleted
+    // row is invisible even when the WHERE clause keeps it. No state
+    // (`deleted == None`) or no bits in this chunk ⇒ unchanged.
+    if chunk.any_deleted() {
+        for (i, keep) in mask.iter_mut().enumerate() {
+            if *keep && chunk.deleted_at(i) {
+                *keep = false;
+            }
+        }
     }
+    Ok(mask)
 }
 
 /// Fused single-comparison `WHERE` predicate over a borrowed column
@@ -308,6 +319,24 @@ fn fused_cmp_pred<'a>(
 /// Row filter for one chunk's `WHERE` clause: fused predicate for a
 /// single comparison, materialized tri-state mask otherwise.
 fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<MaskPred<'a>> {
+    // Tombstones in this chunk force a materialized tri mask with
+    // deleted rows zeroed (§10.2): never `All` (the unfiltered slice
+    // kernels would count deleted rows) and never a fused `Pred`
+    // (it cannot see the bitmap). Kernels gated on `mask.is_all()`
+    // then decline their slice shortcuts automatically, and
+    // `kern_count_star` loops the mask instead of taking `len`.
+    if chunk.any_deleted() {
+        let mut tri = match expr {
+            None => vec![1i8; chunk.len],
+            Some(expr) => eval_tri(expr, chunk)?,
+        };
+        for (i, t) in tri.iter_mut().enumerate() {
+            if chunk.deleted_at(i) {
+                *t = 0;
+            }
+        }
+        return Ok(MaskPred::Tri(tri));
+    }
     let Some(expr) = expr else {
         return Ok(MaskPred::All);
     };
@@ -339,6 +368,8 @@ fn make_chunk<'a>(
     Ok(ChunkView {
         slices,
         len: range.end.saturating_sub(range.start),
+        deleted: source.deleted_state().cloned(),
+        base_row: range.start,
         dict,
         now_ns,
     })
@@ -3121,6 +3152,8 @@ fn execute_insert<'a>(
             let chunk = ChunkView {
                 slices: Vec::new(),
                 len: 1,
+                deleted: None,
+                base_row: 0,
                 dict: dict.as_ref(),
                 now_ns,
             };
@@ -3252,6 +3285,8 @@ fn insert_returning_result(
     let chunk = ChunkView {
         slices,
         len: total,
+        deleted: None,
+        base_row: 0,
         dict: fresh.as_ref(),
         now_ns,
     };
@@ -4639,6 +4674,21 @@ impl SourceSelection {
             SourceSelection::Positions(p) => p.len(),
             SourceSelection::Ranges(rs) => rs.iter().map(|r| r.end.saturating_sub(r.start)).sum(),
         }
+    }
+}
+
+/// Whether `sel` names any tombstoned row of `source` (design
+/// §10.2 gate): range selections popcount the overlapping bitmap
+/// bytes; position selections test each named row. Selections that
+/// miss every tombstone keep their fast path untouched.
+fn selection_intersects_deleted(source: &PartitionSource<'_>, sel: &SourceSelection) -> bool {
+    let Some(state) = source.deleted_state() else {
+        return false;
+    };
+    match sel {
+        SourceSelection::Range(r) => state.any_deleted_in(r.clone()),
+        SourceSelection::Ranges(rs) => rs.iter().any(|r| state.any_deleted_in(r.clone())),
+        SourceSelection::Positions(ps) => ps.iter().any(|&p| state.is_deleted(p as usize)),
     }
 }
 
@@ -10495,9 +10545,10 @@ pub fn execute_select<'a>(
                     sources.push(PartitionSource::Disk {
                         partition: partition.as_ref(),
                         row_count: rc,
+                        deleted: partition.deleted_state().cloned(),
                     });
                 }
-                let (mut sels, sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
+                let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
@@ -10541,6 +10592,24 @@ pub fn execute_select<'a>(
                                 ),
                                 _ => taken,
                             };
+                        }
+                    }
+                }
+                // Tombstones inside a selection decline it (§10.2):
+                // widen to the full partition range and clear the
+                // enforced mask so `all_conjuncts_enforced` cannot
+                // strip the WHERE clause — the generic masked path
+                // (mask ANDs `!deleted`) then decides every row.
+                // Selections missing every tombstone keep full speed.
+                for ((sel, mask), source) in sels
+                    .iter_mut()
+                    .zip(sel_masks.iter_mut())
+                    .zip(sources.iter())
+                {
+                    if selection_intersects_deleted(source, sel) {
+                        *sel = SourceSelection::Range(0..source.row_count());
+                        for m in mask.iter_mut() {
+                            *m = false;
                         }
                     }
                 }
@@ -10703,6 +10772,21 @@ fn run_select<'a>(
                 }
             }
             TaskKind::Positions(positions) => {
+                // Defense in depth (§10.2): index position lists are
+                // supersets under a bitmap — never gather a
+                // tombstoned row, whatever selection produced them.
+                let live_positions: Vec<u32>;
+                let positions: &[u32] = match source.deleted_state() {
+                    Some(state) => {
+                        live_positions = positions
+                            .iter()
+                            .copied()
+                            .filter(|&p| !state.is_deleted(p as usize))
+                            .collect();
+                        &live_positions
+                    }
+                    None => positions,
+                };
                 let mut gathered: Vec<Option<GatheredCol>> =
                     (0..plan.schema.len()).map(|_| None).collect();
                 for &idx in &plan.referenced_columns {
@@ -10719,6 +10803,8 @@ fn run_select<'a>(
                 let chunk = ChunkView {
                     slices,
                     len: positions.len(),
+                    deleted: None,
+                    base_row: 0,
                     dict: dict_ref,
                     now_ns,
                 };
@@ -14881,11 +14967,22 @@ fn try_sample_by_parted(
             sources.push(PartitionSource::Disk {
                 partition: part.as_ref(),
                 row_count: rc,
+                deleted: part.deleted_state().cloned(),
             });
         }
     }
     let _ = &mem_guard;
     if sources.len() != parteds.len() || sources.is_empty() {
+        *stats = saved_stats;
+        return None;
+    }
+    // Direct slice kernels ignore row masks (§10.2): decline to the
+    // generic SAMPLE BY path (materialized, tombstone-filtered)
+    // whenever any scanned partition carries tombstones.
+    if sources.iter().any(|s| {
+        s.deleted_state()
+            .is_some_and(|d| d.any_deleted_in(0..s.row_count()))
+    }) {
         *stats = saved_stats;
         return None;
     }
@@ -15234,6 +15331,7 @@ fn try_sample_by_streaming(
             sources.push(PartitionSource::Disk {
                 partition: part.as_ref(),
                 row_count: rc,
+                deleted: part.deleted_state().cloned(),
             });
         }
     }
@@ -15749,6 +15847,16 @@ fn latest_on_candidates(
             Some((gcol, _, ids)) if gcol == kidx => Some(ids),
             _ => None,
         };
+    // Candidate seeks take slice/index tails directly (§10.2):
+    // with tombstones present the no-WHERE shortcut would crown a
+    // deleted row. Decline wholesale; the caller's backward scan
+    // (mask-filtered via `where_mask`) handles the query instead.
+    if sources.iter().any(|s| {
+        s.deleted_state()
+            .is_some_and(|d| d.any_deleted_in(0..s.row_count()))
+    }) {
+        return Ok(None);
+    }
     // slot (symbol id, None = NULL) -> (ts, source idx, pos)
     let mut best: HashMap<Option<u32>, (i64, usize, usize)> = HashMap::new();
     let consider = |best: &mut HashMap<Option<u32>, (i64, usize, usize)>,
@@ -16034,6 +16142,7 @@ fn try_latest_on_fast(
             sources.push(PartitionSource::Disk {
                 partition: part.as_ref(),
                 row_count: rc,
+                deleted: part.deleted_state().cloned(),
             });
             src_dates.push(*date);
         }
@@ -16789,6 +16898,8 @@ fn relation_chunk<'a>(
     ChunkView {
         slices,
         len,
+        deleted: None,
+        base_row: 0,
         dict,
         now_ns,
     }
@@ -17113,6 +17224,7 @@ fn materialize_table(
             sources.push(PartitionSource::Disk {
                 partition: partition.as_ref(),
                 row_count: rc,
+                deleted: partition.deleted_state().cloned(),
             });
         }
         src_dates = scanned_dates.clone();
@@ -17162,6 +17274,19 @@ fn materialize_table(
         if let SourceSelection::Positions(positions) = &sel_pairs[src_idx].0 {
             for pos_chunk in positions.chunks(CHUNK_ROWS) {
                 stats.check_cancel()?;
+                // Tombstoned positions never reach the gather (§10.2):
+                // index position lists are supersets under a bitmap.
+                let owned_positions: Vec<u32>;
+                let pos_chunk: &[u32] = if let Some(state) = source.deleted_state() {
+                    owned_positions = pos_chunk
+                        .iter()
+                        .copied()
+                        .filter(|&p| !state.is_deleted(p as usize))
+                        .collect();
+                    &owned_positions
+                } else {
+                    pos_chunk
+                };
                 let mut gathered: Vec<Option<GatheredCol>> =
                     (0..schema.len()).map(|_| None).collect();
                 for &idx in &open {
@@ -17180,6 +17305,9 @@ fn materialize_table(
                 let chunk = ChunkView {
                     slices,
                     len: pos_chunk.len(),
+                    // Positions above are already live-filtered.
+                    deleted: None,
+                    base_row: 0,
                     dict: dict_ref,
                     now_ns,
                 };
@@ -17265,10 +17393,15 @@ fn materialize_table(
                 let chunk = ChunkView {
                     slices,
                     len: range.end - range.start,
+                    deleted: source.deleted_state().cloned(),
+                    base_row: range.start,
                     dict: dict_ref,
                     now_ns,
                 };
-                let mask: Option<Vec<bool>> = if live_preds.is_empty() {
+                // A selection may already enforce every predicate
+                // (`live_preds` empty) yet still name tombstoned
+                // rows: build the mask whenever this range has bits.
+                let mask: Option<Vec<bool>> = if live_preds.is_empty() && !chunk.any_deleted() {
                     None
                 } else {
                     let mut m = vec![true; chunk.len];
@@ -17277,6 +17410,13 @@ fn materialize_table(
                         for (i, t) in tri.iter().enumerate() {
                             if *t != 1 {
                                 m[i] = false;
+                            }
+                        }
+                    }
+                    if chunk.any_deleted() {
+                        for (i, keep) in m.iter_mut().enumerate() {
+                            if *keep && chunk.deleted_at(i) {
+                                *keep = false;
                             }
                         }
                     }
@@ -18762,6 +18902,8 @@ fn chunk_from_gathered<'a>(
     ChunkView {
         slices,
         len,
+        deleted: None,
+        base_row: 0,
         dict,
         now_ns,
     }
@@ -18894,6 +19036,8 @@ fn stream_join_task(
     let probe_chunk = ChunkView {
         slices,
         len: range.end.saturating_sub(range.start),
+        deleted: source.deleted_state().cloned(),
+        base_row: range.start,
         dict,
         now_ns,
     };
@@ -18918,6 +19062,12 @@ fn stream_join_task(
                 kept.push(i as u32);
             }
         }
+    }
+    // Tombstoned probe rows are invisible to the join (§10.2 JOIN
+    // leaf row): drop them from `kept` before probing/gathering, in
+    // both the pushed-predicate and the all-rows cases above.
+    if let Some(state) = source.deleted_state() {
+        kept.retain(|&local| !state.is_deleted(range.start + local as usize));
     }
 
     // Hash probe: (kept-probe index, build row) pairs, probe-major,
@@ -18979,6 +19129,7 @@ fn stream_join_task(
     // candidate chunk.
     if !residual.is_empty() && !pairs.is_empty() {
         let probe_identity = probe_preds.is_empty()
+            && kept.iter().enumerate().all(|(i, &p)| p as usize == i)
             && pairs
                 .iter()
                 .enumerate()
@@ -19057,6 +19208,7 @@ fn stream_join_task(
     }
 
     let probe_identity = probe_preds.is_empty()
+        && kept.iter().enumerate().all(|(i, &p)| p as usize == i)
         && pairs
             .iter()
             .enumerate()
@@ -19085,7 +19237,10 @@ fn stream_join_task(
 /// Estimated row count of a base table (all partitions), for choosing
 /// the smaller INNER JOIN build side. `None` on any lookup failure
 /// (the caller then falls back to the materialised path, which
-/// reports the real error).
+/// reports the real error). Deliberately PHYSICAL (§4.4 audit): a
+/// planning estimate only — tombstones change build-side cost by a
+/// factor the join choice tolerates, and exact live counts would
+/// need a snapshot per table on every join.
 fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
     let handle = engine.lookup_table(name).ok()?;
     let dates = handle.list_dates().ok()?;
@@ -19912,6 +20067,16 @@ fn try_asof_direct(
                 Err(e) => return Some(Err(e)),
             };
             let _ = date;
+            // Direct position searches ignore the bitmap (§10.2):
+            // decline to the materialized ASOF path when this
+            // partition carries tombstones.
+            if snap
+                .deleted
+                .as_ref()
+                .is_some_and(|d| d.any_deleted_in(0..snap.row_count))
+            {
+                return None;
+            }
             let part = snap.partition.as_ref();
             let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
             let ts_full = match part.timestamp_column(&time_col_name) {
@@ -20667,6 +20832,7 @@ fn try_execute_join_streaming(
             sources.push(PartitionSource::Disk {
                 partition: partition.as_ref(),
                 row_count: rc,
+                deleted: partition.deleted_state().cloned(),
             });
         }
         total_rows = sources.iter().map(|s| s.row_count() as u64).sum();
@@ -21311,6 +21477,16 @@ fn try_execute_asof_streaming_agg(
                 Err(e) => return Some(Err(e)),
             };
             let _ = date;
+            // Direct position searches ignore the bitmap (§10.2):
+            // decline to the materialized ASOF path when this
+            // partition carries tombstones.
+            if snap
+                .deleted
+                .as_ref()
+                .is_some_and(|d| d.any_deleted_in(0..snap.row_count))
+            {
+                return None;
+            }
             let part = snap.partition.as_ref();
             let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
             let rows = snap.row_count;
@@ -21662,6 +21838,8 @@ fn try_execute_asof_streaming_agg(
             let chunk = ChunkView {
                 slices,
                 len: chunk_len,
+                deleted: None,
+                base_row: 0,
                 dict: dict_ref,
                 now_ns,
             };
@@ -22147,5 +22325,432 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------
+    // DELETE tombstone reader integration (§10.2, tasks 3-4): hand-built
+    // `.deleted` pointers (no executor yet) must hide exactly the
+    // tombstoned physical rows from every read path, while leaving
+    // tombstone-free partitions untouched.
+    // -----------------------------------------------------------------
+
+    fn tomb_text(engine: &crate::Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine.execute(sql) {
+            Ok(crate::QueryResult::Rows(rs)) => rs.to_text_rows(),
+            Ok(other) => panic!("expected rows for {sql:?}, got {other:?}"),
+            Err(e) => panic!("statement failed: {sql}\nerror: {e}"),
+        }
+    }
+
+    fn tomb_ok(engine: &crate::Engine, sql: &str) {
+        match engine.execute(sql) {
+            Ok(_) => {}
+            Err(e) => panic!("statement failed: {sql}\nerror: {e}"),
+        }
+    }
+
+    /// Write a bitmap + live pointer tombstoning `deleted` physical
+    /// rows of `<root>/<date>/<table>` (gen/layout derived from the
+    /// partition on disk, exactly like a committed DELETE would).
+    fn tomb_write(
+        root: &std::path::Path,
+        date: &str,
+        table: &str,
+        txid: u64,
+        snapshot_end: usize,
+        deleted: &[usize],
+    ) {
+        use crate::partition::{
+            current_layout_desc, live_generation_name, write_deleted_bitmap, DeletedBitmap,
+            DeletedPointer,
+        };
+        let part_root = root.join(date).join(table);
+        let mut bm = DeletedBitmap::new(snapshot_end);
+        for &row in deleted {
+            bm.set(row);
+        }
+        write_deleted_bitmap(&part_root, txid, bm.as_bytes()).expect("write bitmap");
+        let ptr = DeletedPointer::from_bitmap(
+            txid,
+            live_generation_name(&part_root),
+            current_layout_desc(&part_root).expect("layout"),
+            &bm,
+        );
+        ptr.write_atomic(&part_root).expect("write pointer");
+    }
+
+    /// Storage-order scan of a unique numeric column (`px`/`bid`/`n`):
+    /// position `i` in the result is physical row `i`.
+    fn tomb_scan_nums(engine: &crate::Engine, sql: &str) -> Vec<i64> {
+        tomb_text(engine, sql)
+            .iter()
+            .map(|r| {
+                r[0].as_deref()
+                    .expect("non-null scan value")
+                    .parse::<f64>()
+                    .expect("numeric scan value") as i64
+            })
+            .collect()
+    }
+
+    fn tomb_indices(scan: &[i64], wanted: &[i64]) -> Vec<usize> {
+        scan.iter()
+            .enumerate()
+            .filter(|(_, v)| wanted.contains(v))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn tomb_some(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn tombstoned_rows_never_leak_plain_grouped_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+            );
+            // px encodes insertion order; sym alternates AAA/BBB.
+            let mut values = String::new();
+            for i in 0..10i64 {
+                let sym = if i % 2 == 0 { "AAA" } else { "BBB" };
+                values.push_str(&format!(
+                    "('2026-12-11 10:00:{:02}', '{sym}', {:.1}, {}),",
+                    i,
+                    (i + 1) * 10,
+                    i + 1
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO trades VALUES {values}"));
+            scan = tomb_scan_nums(&engine, "SELECT px FROM trades");
+        }
+        // Physical rows holding px=20 (BBB, qty 2) and px=50 (AAA, qty 5).
+        let deleted = tomb_indices(&scan, &[20, 50]);
+        assert_eq!(deleted.len(), 2);
+        tomb_write(&root, "2026.12.11", "trades", 801, 10, &deleted);
+
+        let engine = crate::Engine::open(&root).expect("reopen with tombstones");
+        // Plain scan + filtering + top-k never leak tombstoned rows.
+        let pxs: Vec<i64> = tomb_text(&engine, "SELECT px FROM trades ORDER BY px")
+            .iter()
+            .map(|r| r[0].as_deref().unwrap().parse::<f64>().unwrap() as i64)
+            .collect();
+        assert_eq!(pxs, vec![10, 30, 40, 60, 70, 80, 90, 100]);
+        let top: Vec<i64> = tomb_text(&engine, "SELECT px FROM trades ORDER BY px DESC LIMIT 2")
+            .iter()
+            .map(|r| r[0].as_deref().unwrap().parse::<f64>().unwrap() as i64)
+            .collect();
+        assert_eq!(top, vec![100, 90]);
+        // Unfiltered aggregates (typed kernel) see only live rows.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT count(*), sum(px), min(px), max(px) FROM trades"
+            ),
+            vec![vec![
+                tomb_some("8"),
+                tomb_some("480"),
+                tomb_some("10"),
+                tomb_some("100")
+            ]]
+        );
+        // Grouped aggregate: AAA qty 1+3+7+9=20, BBB qty 4+6+8+10=28.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym"
+            ),
+            vec![
+                vec![tomb_some("AAA"), tomb_some("4"), tomb_some("20")],
+                vec![tomb_some("BBB"), tomb_some("4"), tomb_some("28")],
+            ]
+        );
+        // Equality-filtered scan (attribute selection path).
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT px FROM trades WHERE sym = 'AAA' ORDER BY px"
+            ),
+            vec![
+                vec![tomb_some("10")],
+                vec![tomb_some("30")],
+                vec![tomb_some("70")],
+                vec![tomb_some("90")],
+            ]
+        );
+        // LATEST ON (backward scan on this unclustered table) also
+        // skips tombstoned rows: latest live per symbol is px=90/100.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT sym, px FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym"
+            ),
+            vec![
+                vec![tomb_some("AAA"), tomb_some("90")],
+                vec![tomb_some("BBB"), tomb_some("100")],
+            ]
+        );
+        // Window lag walks live rows only.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT sym, px, lag(px) OVER (PARTITION BY sym ORDER BY ts) AS l \
+                 FROM trades ORDER BY sym, ts"
+            ),
+            vec![
+                vec![tomb_some("AAA"), tomb_some("10"), None],
+                vec![tomb_some("AAA"), tomb_some("30"), tomb_some("10")],
+                vec![tomb_some("AAA"), tomb_some("70"), tomb_some("30")],
+                vec![tomb_some("AAA"), tomb_some("90"), tomb_some("70")],
+                vec![tomb_some("BBB"), tomb_some("40"), None],
+                vec![tomb_some("BBB"), tomb_some("60"), tomb_some("40")],
+                vec![tomb_some("BBB"), tomb_some("80"), tomb_some("60")],
+                vec![tomb_some("BBB"), tomb_some("100"), tomb_some("80")],
+            ]
+        );
+    }
+
+    #[test]
+    fn tombstoned_clustered_sealed_latest_on_and_sample_by() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) \
+                 CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 00:00:10', 'AAA', 10.0, 1), \
+                 ('2026-12-11 00:00:20', 'AAA', 20.0, 2), \
+                 ('2026-12-11 00:00:30', 'AAA', 30.0, 3), \
+                 ('2026-12-11 00:00:10', 'BBB', 40.0, 4), \
+                 ('2026-12-11 00:00:20', 'BBB', 50.0, 5), \
+                 ('2026-12-11 00:00:30', 'BBB', 60.0, 6)",
+            );
+            tomb_ok(&engine, "SEAL TABLE trades FOR DATE '2026-12-11'");
+            // Physical order after sealing is cluster storage order.
+            scan = tomb_scan_nums(&engine, "SELECT px FROM trades");
+        }
+        // Tombstone each symbol's latest row (px=30 AAA, px=60 BBB).
+        let deleted = tomb_indices(&scan, &[30, 60]);
+        assert_eq!(deleted.len(), 2);
+        tomb_write(&root, "2026.12.11", "trades", 802, 6, &deleted);
+
+        let engine = crate::Engine::open(&root).expect("reopen with tombstones");
+        // LATEST ON must fall back to the newest live row per symbol.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT sym, px FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym"
+            ),
+            vec![
+                vec![tomb_some("AAA"), tomb_some("20")],
+                vec![tomb_some("BBB"), tomb_some("50")],
+            ]
+        );
+        // Parted SAMPLE BY over the sealed slices sees live rows only.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT ts, sym, COUNT(*), SUM(px) FROM trades SAMPLE BY 1h ORDER BY ts, sym"
+            ),
+            vec![
+                vec![
+                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("AAA"),
+                    tomb_some("2"),
+                    tomb_some("30"),
+                ],
+                vec![
+                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("BBB"),
+                    tomb_some("2"),
+                    tomb_some("90"),
+                ],
+            ]
+        );
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM trades"),
+            vec![vec![tomb_some("4")]]
+        );
+    }
+
+    #[test]
+    fn tombstoned_quotes_asof_and_inner_join() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+            tomb_ok(
+                &engine,
+                "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 10:00:10', 'AAA', 10.0), \
+                 ('2026-12-11 10:00:20', 'AAA', 20.0), \
+                 ('2026-12-11 10:00:30', 'AAA', 30.0)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO quotes VALUES \
+                 ('2026-12-11 10:00:10', 'AAA', 10.0), \
+                 ('2026-12-11 10:00:20', 'AAA', 20.0), \
+                 ('2026-12-11 10:00:30', 'AAA', 30.0)",
+            );
+            scan = tomb_scan_nums(&engine, "SELECT bid FROM quotes");
+        }
+        // Tombstone the newest quote (bid=30 at ts+30s).
+        let deleted = tomb_indices(&scan, &[30]);
+        assert_eq!(deleted.len(), 1);
+        tomb_write(&root, "2026.12.11", "quotes", 803, 3, &deleted);
+
+        let engine = crate::Engine::open(&root).expect("reopen with tombstones");
+        // ASOF (direct matcher): the +30s trade falls back to bid=20.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT t.sym, q.bid FROM trades t ASOF JOIN quotes q \
+                 ON (t.sym = q.sym) ORDER BY t.ts, t.sym"
+            ),
+            vec![
+                vec![tomb_some("AAA"), tomb_some("10")],
+                vec![tomb_some("AAA"), tomb_some("20")],
+                vec![tomb_some("AAA"), tomb_some("20")],
+            ]
+        );
+        // ASOF aggregate (streaming matcher): bids 10+20+20=50, not 60.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT count(*), count(q.bid), sum(q.bid) FROM trades t \
+                 ASOF JOIN quotes q ON (t.sym = q.sym)"
+            ),
+            vec![vec![tomb_some("3"), tomb_some("3"), tomb_some("50")]]
+        );
+        // Inner join leaf: the tombstoned quote never probes.
+        assert_eq!(
+            tomb_text(
+                &engine,
+                "SELECT t.px, q.bid FROM trades t JOIN quotes q \
+                 ON t.ts = q.ts AND t.sym = q.sym ORDER BY t.px"
+            ),
+            vec![
+                vec![tomb_some("10"), tomb_some("10")],
+                vec![tomb_some("20"), tomb_some("20")],
+            ]
+        );
+    }
+
+    #[test]
+    fn tombstone_count_property_random_bitmaps() {
+        const N: usize = 257;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            let mut values = String::new();
+            for i in 0..N {
+                values.push_str(&format!(
+                    "('2026-12-11 10:{:02}:{:02}', {:.1}),",
+                    (i / 60) % 60,
+                    i % 60,
+                    i + 1
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            scan = tomb_scan_nums(&engine, "SELECT px FROM t");
+        }
+        assert_eq!(scan.len(), N);
+        // 12 seeded bitmaps; seed 0 is the empty-bitmap iteration
+        // (pointer present, zero bits set).
+        let mut state: u64 = 0x5EED_1234;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in 0..12u64 {
+            let mut logical_deleted: Vec<i64> = Vec::new();
+            if seed > 0 {
+                for id in 1..=(N as i64) {
+                    if next() % 3 == 0 {
+                        logical_deleted.push(id);
+                    }
+                }
+            }
+            let indices = tomb_indices(&scan, &logical_deleted);
+            tomb_write(&root, "2026.12.11", "t", 900 + seed, N, &indices);
+            let engine = crate::Engine::open(&root).expect("reopen");
+            let expected_count = N - logical_deleted.len();
+            let expected_sum: i64 = (1..=(N as i64))
+                .filter(|id| !logical_deleted.contains(id))
+                .sum();
+            assert_eq!(
+                tomb_text(&engine, "SELECT count(*), sum(px) FROM t"),
+                vec![vec![
+                    tomb_some(&expected_count.to_string()),
+                    tomb_some(&expected_sum.to_string()),
+                ]],
+                "seed {seed} ({} deleted)",
+                logical_deleted.len()
+            );
+            drop(engine);
+        }
+    }
+
+    #[test]
+    fn whole_mode_tombstone_hides_entire_partition() {
+        use crate::partition::{current_layout_desc, live_generation_name, DeletedPointer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 10.0), ('2026-12-11 10:00:01', 20.0), \
+                 ('2026-12-11 10:00:02', 30.0), ('2026-12-11 10:00:03', 40.0), \
+                 ('2026-12-11 10:00:04', 50.0)",
+            );
+        }
+        let part_root = root.join("2026.12.11").join("t");
+        let ptr = DeletedPointer::for_whole_partition(
+            804,
+            live_generation_name(&part_root),
+            current_layout_desc(&part_root).expect("layout"),
+            5,
+        );
+        ptr.write_atomic(&part_root).expect("write pointer");
+
+        let engine = crate::Engine::open(&root).expect("reopen whole-mode");
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some("0")]]
+        );
+        assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
     }
 }

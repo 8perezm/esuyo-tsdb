@@ -874,6 +874,155 @@ impl DeletedState {
     pub fn live_below(&self, end: usize) -> usize {
         end.saturating_sub(self.deleted_below(end))
     }
+
+    /// Whether any tombstone in this state falls inside `range`
+    /// (design §10.2 gate): popcount of the bitmap bytes overlapping
+    /// the range, with the edge bytes masked to the range. Whole mode
+    /// (empty bitmap) counts every in-universe row as deleted, so a
+    /// range intersecting `[0, snapshot_end)` fires.
+    pub fn any_deleted_in(&self, range: Range<usize>) -> bool {
+        let start = range.start.min(self.snapshot_end);
+        let end = range.end.min(self.snapshot_end);
+        if start >= end {
+            return false;
+        }
+        if self.bitmap.is_empty() {
+            return self.is_whole_mode();
+        }
+        let first_byte = start >> 3;
+        let last_byte = (end - 1) >> 3;
+        for byte_idx in first_byte..=last_byte {
+            let Some(&byte) = self.bitmap.get(byte_idx) else {
+                continue;
+            };
+            let mut mask = 0xFFu8;
+            if byte_idx == first_byte {
+                mask &= 0xFFu8 << (start & 7);
+            }
+            if byte_idx == last_byte {
+                let rem = end & 7;
+                if rem != 0 {
+                    mask &= (1u8 << rem) - 1;
+                }
+            }
+            if byte & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Current layout descriptor for a partition (design §4.6): the
+/// persisted `.layout` when present, otherwise derived at epoch 0
+/// from the live generation's `.parted` index (absent/unsealed ⇒ the
+/// zero descriptor). This single derivation backs both recovery
+/// seeding (task 3) and the future DELETE executor (task 5), so a
+/// pointer written under a derived descriptor validates against the
+/// same derivation until the flip writer persists a real `.layout`.
+/// A malformed `.layout` or `.parted` is
+/// [`Error::CorruptColumnFile`], never a guessed descriptor.
+pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
+    if let Some(layout) = LayoutDesc::read_from(partition_root)? {
+        return Ok(layout);
+    }
+    let Some(cluster_col) = attributes::read_cluster(partition_root) else {
+        return Ok(LayoutDesc::default());
+    };
+    let storage = resolve_storage_dir(partition_root);
+    let Some(parted) = PartedIndex::load(&storage, &cluster_col)? else {
+        return Ok(LayoutDesc::default());
+    };
+    let mut offset_bytes = Vec::with_capacity(parted.offsets().len() * 8);
+    for &offset in parted.offsets() {
+        offset_bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+    Ok(LayoutDesc {
+        epoch: 0,
+        body_rows: parted.body_rows() as u64,
+        parted_crc: crate::repl::log::crc32c(&offset_bytes),
+        dict_crc: 0,
+    })
+}
+
+/// Load and validate the live tombstone state of one partition
+/// (design §18 step 4): absent pointer ⇒ `Ok(None)`; gen/layout
+/// mismatch ⇒ inert (`Ok(None)`, the caller GCs the files); any
+/// mismatch on a live pointer — including a missing bitmap file —
+/// is [`Error::CorruptColumnFile`], never a silent `None` (that
+/// would resurrect acked deletions). `physical_rows` is the
+/// recovered physical row count the pointer's `snapshot_end` is
+/// checked against.
+pub(crate) fn load_deleted_state(
+    partition_root: &Path,
+    physical_rows: u64,
+) -> Result<Option<Arc<DeletedState>>> {
+    let Some(pointer) = DeletedPointer::read_from(partition_root)? else {
+        return Ok(None);
+    };
+    let live_gen = live_generation_name(partition_root);
+    let layout = current_layout_desc(partition_root)?;
+    if pointer.gen_name != live_gen || pointer.layout != layout {
+        return Ok(None);
+    }
+    let bitmap = if pointer.bitmap_len == 0 {
+        Vec::new()
+    } else {
+        fs::read(pointer.bitmap_path(partition_root)).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                deleted_corrupt(format!(
+                    "tx {} bitmap file {} missing for live pointer in generation {live_gen}",
+                    pointer.txid,
+                    deleted_bitmap_file_name(pointer.txid)
+                ))
+            } else {
+                Error::Io(e)
+            }
+        })?
+    };
+    match validate_deleted_pointer(&pointer, &bitmap, &live_gen, &layout, physical_rows)? {
+        DeletedPointerState::Live => Ok(Some(Arc::new(DeletedState::from_validated(
+            &pointer, bitmap,
+        )))),
+        DeletedPointerState::InertGenMismatch | DeletedPointerState::InertLayoutMismatch => {
+            Ok(None)
+        }
+    }
+}
+
+/// [`load_deleted_state`] with a pointer-compare fast path for
+/// read-only refresh (§4.3): when the on-disk pointer still describes
+/// `cached` exactly (txid, gen, layout, counts, bitmap length and
+/// CRC) and the cached state still fits `physical_rows`, the cached
+/// `Arc` is reused without re-reading the bitmap; anything else
+/// falls through to a full validated load.
+pub(crate) fn load_deleted_state_cached(
+    partition_root: &Path,
+    physical_rows: u64,
+    cached: Option<&Arc<DeletedState>>,
+) -> Result<Option<Arc<DeletedState>>> {
+    let Some(pointer) = DeletedPointer::read_from(partition_root)? else {
+        return Ok(None);
+    };
+    if let Some(state) = cached {
+        let cached_crc = if state.bitmap.is_empty() {
+            0
+        } else {
+            crate::repl::log::crc32c(&state.bitmap)
+        };
+        if state.txid == pointer.txid
+            && state.gen_name == pointer.gen_name
+            && state.layout == pointer.layout
+            && state.snapshot_end as u64 == pointer.snapshot_end
+            && state.deleted_count as u64 == pointer.deleted_count
+            && state.bitmap.len() as u64 == pointer.bitmap_len
+            && cached_crc == pointer.crc32c
+            && pointer.snapshot_end <= physical_rows
+        {
+            return Ok(Some(Arc::clone(state)));
+        }
+    }
+    load_deleted_state(partition_root, physical_rows)
 }
 
 /// Live row count of a partition directory (min over column files in
@@ -1532,6 +1681,10 @@ fn jw_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 #[allow(dead_code)]
+fn jw_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+#[allow(dead_code)]
 fn jw_str(out: &mut Vec<u8>, s: &str) {
     jw_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
@@ -1560,6 +1713,12 @@ impl<'a> JournalReader<'a> {
     fn u64(&mut self) -> Option<u64> {
         let b = self.take(8)?;
         Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        let b = self.take(8)?;
+        Some(i64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
@@ -1753,6 +1912,159 @@ pub(crate) fn journal_parse(bytes: &[u8]) -> Vec<CopyJournalRecord> {
     out
 }
 
+/// One partition entry of a standalone DELETE commit journal
+/// (design §6.2 step 3): the partition date plus the full
+/// [`DeletedPointer`] its roll-forward must publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeleteJournalPartition {
+    pub(crate) date: crate::types::Date,
+    pub(crate) pointer: DeletedPointer,
+}
+
+/// Parsed standalone DELETE COMMIT journal record (design §6.2):
+/// the durable point of no return for one DELETE statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeleteCommitRecord {
+    pub(crate) txid: u64,
+    pub(crate) table: String,
+    pub(crate) schema_version: u64,
+    pub(crate) now_ns: i64,
+    pub(crate) partitions: Vec<DeleteJournalPartition>,
+}
+
+/// Encode one DELETE COMMIT journal payload (kind `1`): header
+/// `(txid, table, schema_version, now_ns, partition_count)` then per
+/// partition `(date, gen_name, layout_epoch, body_rows, parted_crc,
+/// dict_crc, snapshot_end, deleted_count, bitmap_len, crc32c)`.
+/// The journal *writer* is driven by the task-5 executor; task 3
+/// lands the reader + this encoder for recovery tests.
+#[allow(dead_code)] // driven by the task-5 executor / recovery tests
+pub(crate) fn journal_encode_delete_commit(
+    txid: u64,
+    table: &str,
+    schema_version: u64,
+    now_ns: i64,
+    partitions: &[DeleteJournalPartition],
+) -> Vec<u8> {
+    let mut out = vec![1u8];
+    jw_u64(&mut out, txid);
+    jw_str(&mut out, table);
+    jw_u64(&mut out, schema_version);
+    jw_i64(&mut out, now_ns);
+    jw_u32(&mut out, partitions.len() as u32);
+    for part in partitions {
+        jw_str(&mut out, &part.date.to_string());
+        jw_str(&mut out, &part.pointer.gen_name);
+        jw_u64(&mut out, part.pointer.layout.epoch);
+        jw_u64(&mut out, part.pointer.layout.body_rows);
+        jw_u32(&mut out, part.pointer.layout.parted_crc);
+        jw_u32(&mut out, part.pointer.layout.dict_crc);
+        jw_u64(&mut out, part.pointer.snapshot_end);
+        jw_u64(&mut out, part.pointer.deleted_count);
+        jw_u64(&mut out, part.pointer.bitmap_len);
+        jw_u32(&mut out, part.pointer.crc32c);
+    }
+    out
+}
+
+fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
+    let mut r = JournalReader {
+        buf: payload,
+        pos: 0,
+    };
+    if r.u8()? != 1 {
+        return None;
+    }
+    let txid = r.u64()?;
+    let table = r.string()?;
+    let schema_version = r.u64()?;
+    let now_ns = r.i64()?;
+    let count = r.u32()? as usize;
+    // Smallest possible entry: two length-prefixed strings (date +
+    // gen_name) plus the fixed-width pointer fields.
+    if count > 100_000
+        || count
+            .checked_mul(60)
+            .is_none_or(|need| need > payload.len())
+    {
+        return None;
+    }
+    let mut partitions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let date_s = r.string()?;
+        let date = crate::types::Date::parse(&date_s).ok()?;
+        let gen_name = r.string()?;
+        let epoch = r.u64()?;
+        let body_rows = r.u64()?;
+        let parted_crc = r.u32()?;
+        let dict_crc = r.u32()?;
+        let snapshot_end = r.u64()?;
+        let deleted_count = r.u64()?;
+        let bitmap_len = r.u64()?;
+        let crc32c = r.u32()?;
+        partitions.push(DeleteJournalPartition {
+            date,
+            pointer: DeletedPointer {
+                txid,
+                gen_name,
+                layout: LayoutDesc {
+                    epoch,
+                    body_rows,
+                    parted_crc,
+                    dict_crc,
+                },
+                snapshot_end,
+                deleted_count,
+                bitmap_len,
+                crc32c,
+            },
+        });
+    }
+    if r.done() {
+        Some(DeleteCommitRecord {
+            txid,
+            table,
+            schema_version,
+            now_ns,
+            partitions,
+        })
+    } else {
+        None
+    }
+}
+
+/// Parse framed DELETE-journal bytes, stopping at the first torn or
+/// bad frame (a torn COMMIT parses as absent, exactly like COPY
+/// journals).
+pub(crate) fn journal_parse_delete(bytes: &[u8]) -> Vec<DeleteCommitRecord> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let crc = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        pos += 8;
+        if len > JOURNAL_FRAME_MAX || pos + len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos..pos + len];
+        if crate::repl::log::crc32c(payload) != crc {
+            break;
+        }
+        let Some(rec) = journal_decode_delete_record(payload) else {
+            break;
+        };
+        out.push(rec);
+        pos += len;
+    }
+    out
+}
+
 fn journal_partition_schema(
     root: &Path,
     table: &str,
@@ -1918,6 +2230,222 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
         // Journal deleted last (after its roll-forward/truncation),
         // so a crash mid-recovery replays the same steps idempotently.
         let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
+fn validate_delete_journal_bitmap(partition_root: &Path, pointer: &DeletedPointer) -> Result<()> {
+    let corrupt = |what: String| {
+        Err(deleted_corrupt(format!(
+            "DELETE journal tx {} in {}: {what}",
+            pointer.txid,
+            partition_root.display()
+        )))
+    };
+    if pointer.bitmap_len == 0 {
+        if pointer.crc32c != 0 {
+            return corrupt(format!("whole-mode crc {:#010x} != 0", pointer.crc32c));
+        }
+        if pointer.deleted_count != pointer.snapshot_end {
+            return corrupt(format!(
+                "whole-mode deleted_count {} != snapshot_end {}",
+                pointer.deleted_count, pointer.snapshot_end
+            ));
+        }
+        return Ok(());
+    }
+    let path = pointer.bitmap_path(partition_root);
+    let bytes = fs::read(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            deleted_corrupt(format!(
+                "DELETE journal tx {} in {}: bitmap file {} missing for committed pointer",
+                pointer.txid,
+                partition_root.display(),
+                deleted_bitmap_file_name(pointer.txid)
+            ))
+        } else {
+            Error::Io(e)
+        }
+    })?;
+    if bytes.len() as u64 != pointer.bitmap_len {
+        return corrupt(format!(
+            "bitmap file length {} != journal bitmap_len {}",
+            bytes.len(),
+            pointer.bitmap_len
+        ));
+    }
+    let computed_crc = crate::repl::log::crc32c(&bytes);
+    if computed_crc != pointer.crc32c {
+        return corrupt(format!(
+            "bitmap CRC {computed_crc:#010x} != journal bitmap crc {:#010x}",
+            pointer.crc32c
+        ));
+    }
+    // Length/CRC agree; also pin popcount + padding against the
+    // journal's snapshot_end/deleted_count before flipping anything.
+    let checked = DeletedBitmap::from_bytes(bytes, pointer.snapshot_end as usize).map_err(|e| {
+        deleted_corrupt(format!(
+            "DELETE journal tx {} in {}: {e}",
+            pointer.txid,
+            partition_root.display()
+        ))
+    })?;
+    if checked.popcount() as u64 != pointer.deleted_count {
+        return corrupt(format!(
+            "bitmap popcount {} != journal deleted_count {}",
+            checked.popcount(),
+            pointer.deleted_count
+        ));
+    }
+    Ok(())
+}
+
+/// Standalone DELETE journal recovery (design §18 step 3), run by
+/// `Database::recover_all` after COPY-journal roll-forward and before
+/// generation cleanup: each `<root>/.tx/delete-<txid>` COMMIT journal
+/// flips its partitions' `.deleted` pointers idempotently (a pointer
+/// already naming the journal's bitmap is left alone), after every
+/// referenced bitmap has been verified present and consistent — a
+/// short/mismatched committed bitmap is a hard open error, never a
+/// silent skip (that would resurrect acked deletions). Torn or
+/// commit-less journals are simply deleted (nothing was ever
+/// durable). Each journal file is deleted last, after its flips.
+pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
+    let tx_dir = root.join(".tx");
+    let Ok(entries) = fs::read_dir(&tx_dir) else {
+        return Ok(());
+    };
+    let mut journals: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("delete-") else {
+            continue;
+        };
+        if let Ok(txid) = rest.parse::<u64>() {
+            journals.push((txid, entry.path()));
+        }
+    }
+    journals.sort_by_key(|(txid, _)| *txid);
+    for (txid, path) in journals {
+        let bytes = fs::read(&path)?;
+        let records = journal_parse_delete(&bytes);
+        let commit = records.iter().rev().find(|r| r.txid == txid).cloned();
+        if let Some(commit) = commit {
+            // Verify every committed bitmap before flipping any
+            // pointer, so a corrupt journal cannot half-publish.
+            for part in &commit.partitions {
+                let part_root = root.join(part.date.to_string()).join(&commit.table);
+                if !part_root.is_dir() {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "DELETE journal commit for tx {txid} ({table} {date}): \
+                         partition directory {} missing (external damage)",
+                        part_root.display(),
+                        table = commit.table,
+                        date = part.date
+                    )));
+                }
+                validate_delete_journal_bitmap(&part_root, &part.pointer)?;
+            }
+            for part in &commit.partitions {
+                let part_root = root.join(part.date.to_string()).join(&commit.table);
+                // A malformed existing pointer is simply overwritten
+                // by the roll-forward; an already-correct one is
+                // left alone (§18 step 3 idempotence).
+                let existing = DeletedPointer::read_from(&part_root).ok().flatten();
+                if existing.as_ref() != Some(&part.pointer) {
+                    part.pointer.write_atomic(&part_root)?;
+                }
+            }
+        }
+        // Journal deleted last (after its flips), so a crash
+        // mid-recovery replays the same steps idempotently.
+        let _ = fs::remove_file(&path);
+        sync_dir_best_effort(&tx_dir);
+    }
+    Ok(())
+}
+
+/// Pointer validation + inert/orphan GC for one partition (design
+/// §18 steps 4–5), run by `Database::recover_all` after DELETE-journal
+/// roll-forward and generation cleanup. A pointer whose generation
+/// or layout descriptor no longer matches the live partition is
+/// inert: pointer + bitmap are GC'd and nothing is seeded (the
+/// intervening seal either filtered the rows or the DELETE was
+/// aborted). A live pointer is fully validated; any mismatch —
+/// missing/short bitmap, bad CRC, popcount or padding violation,
+/// `snapshot_end` past the recovered physical rows — is a hard
+/// [`Error::CorruptColumnFile`]. Finally every unreferenced
+/// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
+/// the live pointer's bitmap is the only survivor.
+pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    let pointer = DeletedPointer::read_from(partition_root)?;
+    let live_gen = live_generation_name(partition_root);
+    let layout = current_layout_desc(partition_root)?;
+    let physical_rows = live_partition_rows(partition_root, schema) as u64;
+    let mut keep_txid: Option<u64> = None;
+    if let Some(ptr) = pointer {
+        if ptr.gen_name != live_gen || ptr.layout != layout {
+            // Inert (§18 step 4): GC pointer + its bitmap.
+            let _ = fs::remove_file(partition_root.join(DELETED_POINTER_FILE));
+            if ptr.bitmap_len != 0 {
+                let _ = fs::remove_file(ptr.bitmap_path(partition_root));
+            }
+        } else {
+            let bitmap = if ptr.bitmap_len == 0 {
+                Vec::new()
+            } else {
+                fs::read(ptr.bitmap_path(partition_root)).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        deleted_corrupt(format!(
+                            "tx {} bitmap file {} missing for live pointer in generation {live_gen} \
+                             (partition {})",
+                            ptr.txid,
+                            deleted_bitmap_file_name(ptr.txid),
+                            partition_root.display()
+                        ))
+                    } else {
+                        Error::Io(e)
+                    }
+                })?
+            };
+            match validate_deleted_pointer(&ptr, &bitmap, &live_gen, &layout, physical_rows)? {
+                DeletedPointerState::Live => keep_txid = Some(ptr.txid),
+                DeletedPointerState::InertGenMismatch
+                | DeletedPointerState::InertLayoutMismatch => {
+                    unreachable!("gen/layout were just re-checked above");
+                }
+            }
+        }
+    }
+    // Orphan GC (step 5): staging temp pointers and every tombstone
+    // bitmap no live pointer references. A `.bm.tmp` is never
+    // referenced (pointers name `.bm` only), so it always goes.
+    let Ok(entries) = fs::read_dir(partition_root) else {
+        return Ok(());
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let mut remove = name == ".deleted.tmp";
+        if let Some(rest) = name.strip_prefix(".del-") {
+            if let Some(txid_s) = rest.strip_suffix(".bm.tmp") {
+                remove |= txid_s.parse::<u64>().is_ok();
+            } else if let Some(txid_s) = rest.strip_suffix(".bm") {
+                if let Ok(txid) = txid_s.parse::<u64>() {
+                    remove |= keep_txid != Some(txid);
+                }
+            }
+        }
+        if remove {
+            let _ = fs::remove_file(entry.path());
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        sync_dir_best_effort(partition_root);
     }
     Ok(())
 }
@@ -3756,6 +4284,35 @@ mod tests {
         }
     }
 
+    fn write_partition_rows(dir: &std::path::Path, rows: usize) {
+        for def in schema() {
+            write_file(dir, &def.name, rows * def.width());
+        }
+    }
+
+    /// Hand-build a tombstone bitmap + pointer under the partition's
+    /// CURRENT layout derivation (the task 3/4 fixture shape).
+    fn write_tombstone(
+        dir: &std::path::Path,
+        txid: u64,
+        snapshot_end: usize,
+        deleted: &[usize],
+    ) -> DeletedPointer {
+        let mut bm = DeletedBitmap::new(snapshot_end);
+        for &row in deleted {
+            bm.set(row);
+        }
+        write_deleted_bitmap(dir, txid, bm.as_bytes()).expect("write bitmap");
+        let ptr = DeletedPointer::from_bitmap(
+            txid,
+            live_generation_name(dir),
+            current_layout_desc(dir).expect("layout"),
+            &bm,
+        );
+        ptr.write_atomic(dir).expect("write pointer");
+        ptr
+    }
+
     #[test]
     fn deleted_bitmap_roundtrip_boundary_sizes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4040,5 +4597,324 @@ mod tests {
         assert!(whole.is_deleted(9) && !whole.is_deleted(10));
         assert_eq!(whole.deleted_below(15), 10);
         assert_eq!(whole.live_below(15), 5);
+    }
+
+    #[test]
+    fn deleted_state_any_deleted_in_gates_ranges() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ptr = write_tombstone(dir.path(), 11, 10, &[2, 9]);
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("load")
+            .expect("live state");
+        assert_eq!(state.txid, ptr.txid);
+        assert!(!state.any_deleted_in(0..2));
+        assert!(state.any_deleted_in(2..3));
+        assert!(!state.any_deleted_in(3..9));
+        assert!(state.any_deleted_in(9..10));
+        assert!(!state.any_deleted_in(10..20), "beyond snapshot_end");
+        assert!(!state.any_deleted_in(5..5), "empty range");
+        assert!(state.any_deleted_in(0..10));
+        assert!(state.any_deleted_in(1..3), "edge byte masking");
+        assert!(!state.any_deleted_in(3..8));
+
+        // Whole mode: every in-universe row counts.
+        let whole_ptr =
+            DeletedPointer::for_whole_partition(12, "-".into(), LayoutDesc::default(), 10);
+        whole_ptr.write_atomic(dir.path()).expect("whole pointer");
+        let whole = load_deleted_state(dir.path(), 10)
+            .expect("load whole")
+            .expect("whole state");
+        assert!(whole.is_whole_mode());
+        assert!(whole.any_deleted_in(0..1));
+        assert!(whole.any_deleted_in(9..10));
+        assert!(!whole.any_deleted_in(10..11));
+    }
+
+    #[test]
+    fn load_deleted_state_inert_and_corrupt_cases() {
+        // Live pointer loads; corrupt bitmap (CRC flip) is a hard error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 21, 10, &[0, 3]);
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("load")
+            .expect("live");
+        assert!(state.is_deleted(0) && state.is_deleted(3) && !state.is_deleted(1));
+        let bm_path = dir.path().join(deleted_bitmap_file_name(21));
+        let mut bytes = fs::read(&bm_path).expect("read bitmap");
+        bytes[0] ^= 0b1_0000;
+        fs::write(&bm_path, &bytes).expect("corrupt bitmap");
+        assert!(
+            matches!(
+                load_deleted_state(dir.path(), 10),
+                Err(Error::CorruptColumnFile(_))
+            ),
+            "corrupt live bitmap must be a hard error"
+        );
+
+        // Missing bitmap under a live pointer is corruption too.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 22, 10, &[1]);
+        fs::remove_file(dir.path().join(deleted_bitmap_file_name(22))).expect("remove bitmap");
+        assert!(matches!(
+            load_deleted_state(dir.path(), 10),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // Gen mismatch => inert (None), even with the bitmap absent.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        let bm = DeletedBitmap::new(10);
+        let ptr = DeletedPointer::from_bitmap(23, "gen-000001".into(), LayoutDesc::default(), &bm);
+        ptr.write_atomic(dir.path()).expect("pointer");
+        assert!(load_deleted_state(dir.path(), 10)
+            .expect("inert gen loads as absent")
+            .is_none());
+
+        // Layout mismatch (persisted .layout moved) => inert.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 24, 10, &[4]);
+        LayoutDesc {
+            epoch: 9,
+            ..LayoutDesc::default()
+        }
+        .write_atomic(dir.path())
+        .expect("layout");
+        assert!(load_deleted_state(dir.path(), 10)
+            .expect("inert layout loads as absent")
+            .is_none());
+
+        // Snapshot_end past physical rows => corruption.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 25, 10, &[4]);
+        assert!(matches!(
+            load_deleted_state(dir.path(), 4),
+            Err(Error::CorruptColumnFile(_))
+        ));
+    }
+
+    #[test]
+    fn current_layout_desc_derives_from_parted_then_prefers_layout_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Unsealed, no .layout: zero descriptor.
+        assert_eq!(
+            current_layout_desc(dir.path()).expect("default"),
+            LayoutDesc::default()
+        );
+        // Sealed cluster column: derived from the .parted offsets.
+        let parted = PartedIndex::new(vec![0, 2, 5], 5, 1).expect("parted");
+        fs::write(dir.path().join(".attrs"), "cluster sym\n").expect("attrs");
+        parted.save(dir.path(), "sym").expect("save parted");
+        let mut offset_bytes = Vec::new();
+        for o in [0u64, 2, 5] {
+            offset_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        let derived = current_layout_desc(dir.path()).expect("derived");
+        assert_eq!(derived.epoch, 0);
+        assert_eq!(derived.body_rows, 5);
+        assert_eq!(derived.parted_crc, crate::repl::log::crc32c(&offset_bytes));
+        assert_eq!(derived.dict_crc, 0);
+        // A persisted .layout wins over derivation.
+        test_layout().write_atomic(dir.path()).expect("layout");
+        assert_eq!(
+            current_layout_desc(dir.path()).expect("persisted"),
+            test_layout()
+        );
+    }
+
+    #[test]
+    fn recover_deleted_pointers_gcs_inert_and_orphans_keeps_live() {
+        // Live pointer survives; .bm.tmp / .deleted.tmp / orphan .bm go.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 31, 10, &[1, 8]);
+        fs::write(dir.path().join(".del-31.bm.tmp"), b"partial").expect("tmp");
+        fs::write(dir.path().join(".deleted.tmp"), b"v1 junk\n").expect("ptr tmp");
+        fs::write(dir.path().join(".del-999.bm"), b"orphan").expect("orphan");
+        recover_deleted_pointers(dir.path(), &schema()).expect("recover");
+        assert!(dir.path().join(DELETED_POINTER_FILE).exists());
+        assert!(dir.path().join(deleted_bitmap_file_name(31)).exists());
+        assert!(!dir.path().join(".del-31.bm.tmp").exists());
+        assert!(!dir.path().join(".deleted.tmp").exists());
+        assert!(!dir.path().join(".del-999.bm").exists());
+        assert_eq!(
+            load_deleted_state(dir.path(), 10)
+                .expect("still live")
+                .expect("state")
+                .deleted_count,
+            2
+        );
+
+        // Inert (gen mismatch): pointer + bitmap GC'd, nothing seeded.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        let bm = DeletedBitmap::new(10);
+        write_deleted_bitmap(dir.path(), 32, bm.as_bytes()).expect("bitmap");
+        DeletedPointer::from_bitmap(32, "gen-000001".into(), LayoutDesc::default(), &bm)
+            .write_atomic(dir.path())
+            .expect("pointer");
+        recover_deleted_pointers(dir.path(), &schema()).expect("recover inert");
+        assert!(!dir.path().join(DELETED_POINTER_FILE).exists());
+        assert!(!dir.path().join(deleted_bitmap_file_name(32)).exists());
+
+        // Corrupt live bitmap: hard error, pointer left in place.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 33, 10, &[2]);
+        let bm_path = dir.path().join(deleted_bitmap_file_name(33));
+        let mut bytes = fs::read(&bm_path).expect("bitmap");
+        bytes[0] ^= 0b100;
+        fs::write(&bm_path, &bytes).expect("corrupt");
+        assert!(matches!(
+            recover_deleted_pointers(dir.path(), &schema()),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        assert!(dir.path().join(DELETED_POINTER_FILE).exists());
+    }
+
+    fn write_delete_journal(
+        root: &std::path::Path,
+        txid: u64,
+        table: &str,
+        date: Date,
+        pointer: &DeletedPointer,
+    ) -> std::path::PathBuf {
+        let tx_dir = root.join(".tx");
+        fs::create_dir_all(&tx_dir).expect("tx dir");
+        let path = tx_dir.join(format!("delete-{txid}"));
+        let payload = journal_encode_delete_commit(
+            txid,
+            table,
+            1,
+            42,
+            &[DeleteJournalPartition {
+                date,
+                pointer: pointer.clone(),
+            }],
+        );
+        let mut f = File::create(&path).expect("journal");
+        journal_append_record(&mut f, &payload).expect("frame");
+        drop(f);
+        path
+    }
+
+    #[test]
+    fn recover_delete_journals_rolls_forward_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part_root = root.join(date.to_string()).join("trades");
+        fs::create_dir_all(&part_root).expect("partition dir");
+        write_partition_rows(&part_root, 10);
+        // Bitmap durable, pointer never flipped (crash after journal).
+        let mut bm = DeletedBitmap::new(10);
+        bm.set(3);
+        bm.set(7);
+        write_deleted_bitmap(&part_root, 41, bm.as_bytes()).expect("bitmap");
+        let ptr = DeletedPointer::from_bitmap(
+            41,
+            live_generation_name(&part_root),
+            current_layout_desc(&part_root).expect("layout"),
+            &bm,
+        );
+        let journal = write_delete_journal(root, 41, "trades", date, &ptr);
+        // Round-trip the framing itself.
+        let parsed = journal_parse_delete(&fs::read(&journal).expect("journal bytes"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].txid, 41);
+        assert_eq!(parsed[0].partitions[0].pointer, ptr);
+
+        recover_delete_journals(root).expect("roll forward");
+        assert!(!journal.exists(), "journal deleted after flips");
+        assert_eq!(
+            DeletedPointer::read_from(&part_root).expect("pointer"),
+            Some(ptr.clone())
+        );
+
+        // Idempotent: a duplicate journal (crash before journal
+        // delete) re-flips nothing and still completes.
+        let journal = write_delete_journal(root, 41, "trades", date, &ptr);
+        recover_delete_journals(root).expect("idempotent");
+        assert!(!journal.exists());
+        assert_eq!(
+            DeletedPointer::read_from(&part_root).expect("pointer"),
+            Some(ptr)
+        );
+
+        // Torn journal (truncated frame): discarded, nothing flips.
+        let torn = root.join(".tx").join("delete-42");
+        fs::write(&torn, b"\x10\x00\x00\x00\x00").expect("torn journal");
+        let stale = DeletedPointer::from_bitmap(
+            42,
+            "-".into(),
+            LayoutDesc::default(),
+            &DeletedBitmap::new(10),
+        );
+        recover_delete_journals(root).expect("torn discarded");
+        assert!(!torn.exists());
+        assert_ne!(
+            DeletedPointer::read_from(&part_root)
+                .expect("pointer")
+                .expect("pointer present"),
+            stale
+        );
+    }
+
+    #[test]
+    fn recover_delete_journals_short_bitmap_is_hard_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part_root = root.join(date.to_string()).join("trades");
+        fs::create_dir_all(&part_root).expect("partition dir");
+        write_partition_rows(&part_root, 10);
+        // Journal claims a 2-byte bitmap; only 1 byte is on disk.
+        let mut bm = DeletedBitmap::new(10);
+        bm.set(0);
+        bm.set(9);
+        let ptr = DeletedPointer::from_bitmap(51, "-".into(), LayoutDesc::default(), &bm);
+        fs::write(
+            part_root.join(deleted_bitmap_file_name(51)),
+            &bm.as_bytes()[..1],
+        )
+        .expect("short bitmap");
+        let journal = write_delete_journal(root, 51, "trades", date, &ptr);
+        assert!(matches!(
+            recover_delete_journals(root),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        assert!(journal.exists(), "journal survives a failed roll-forward");
+        assert!(!part_root.join(DELETED_POINTER_FILE).exists());
+    }
+
+    #[test]
+    fn load_deleted_state_cached_reuses_then_reloads_on_flip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 61, 10, &[1]);
+        let first = load_deleted_state_cached(dir.path(), 10, None)
+            .expect("load")
+            .expect("state");
+        // Unchanged pointer: the cached Arc is reused pointer-equal.
+        let again = load_deleted_state_cached(dir.path(), 10, Some(&first))
+            .expect("cached")
+            .expect("state");
+        assert!(Arc::ptr_eq(&first, &again));
+        // Simulated second-writer publish: new pointer reloads.
+        write_tombstone(dir.path(), 62, 10, &[1, 9]);
+        let flipped = load_deleted_state_cached(dir.path(), 10, Some(&again))
+            .expect("reload")
+            .expect("state");
+        assert!(!Arc::ptr_eq(&again, &flipped));
+        assert_eq!(flipped.txid, 62);
+        assert!(flipped.is_deleted(9));
+        // Pointer removed: refresh yields absent.
+        fs::remove_file(dir.path().join(DELETED_POINTER_FILE)).expect("remove pointer");
+        assert!(load_deleted_state_cached(dir.path(), 10, Some(&flipped))
+            .expect("absent")
+            .is_none());
     }
 }

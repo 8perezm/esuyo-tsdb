@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::database::Database;
 use crate::error::{Error, Result};
-use crate::partition::Partition;
+use crate::partition::{DeletedState, Partition};
 use crate::table::Table;
 use crate::types::{
     checked_int, checked_long, checked_short, Batch, ColumnData, ColumnDef, ColumnSlice,
@@ -677,6 +677,13 @@ pub struct DiskTable {
     /// (writers pre-insert it before their first bytes land, so a
     /// concurrent reader can never lazy-load a mid-append tail).
     visible: std::sync::Mutex<HashMap<Date, usize>>,
+    /// Live tombstone state per partition (design §4.3/DELETE):
+    /// sibling of `visible`. `Some(None)` = seeded absent (pointer
+    /// absent or inert); an absent entry = not yet loaded (lazy load
+    /// on first snapshot, like `visible`). Read-only handles refresh
+    /// via pointer-compare on every snapshot (§4.3 D13). DELETE
+    /// itself never moves `visible` — physical positions are stable.
+    deleted: std::sync::Mutex<HashMap<Date, Option<Arc<DeletedState>>>>,
     /// Opened read-only (another process holds the writer lock):
     /// snapshots refresh the visible watermark from physical lengths
     /// on every read, preserving the pre-A1 serving semantics (the
@@ -710,6 +717,13 @@ struct CachedPartition {
 pub(crate) struct DiskSnapshot {
     pub partition: Arc<Partition>,
     pub row_count: usize,
+    /// Tombstone state pinned with this snapshot (design §10.1):
+    /// the query sees exactly this bitmap for its whole duration,
+    /// even if a DELETE publishes newer tombstones mid-query.
+    /// `None` = no live `.deleted` pointer (pre-DELETE behaviour).
+    /// Physical (replication-verification) snapshots always carry
+    /// `None` — they read stored rows, tombstoned or not.
+    pub deleted: Option<Arc<DeletedState>>,
 }
 
 impl DiskTable {
@@ -724,17 +738,52 @@ impl DiskTable {
     }
 
     fn clear_cache(&self) {
-        let mut cache = crate::lock(&self.cache);
-        cache.entries.clear();
-        cache.generations.clear();
-        cache.dates = None;
+        {
+            let mut cache = crate::lock(&self.cache);
+            cache.entries.clear();
+            cache.generations.clear();
+            cache.dates = None;
+        }
+        crate::lock(&self.deleted).clear();
     }
 
     fn invalidate_date(&self, date: Date) {
-        let mut cache = crate::lock(&self.cache);
-        cache.entries.remove(&date);
-        *cache.generations.entry(date).or_insert(0) += 1;
-        cache.dates = None;
+        {
+            let mut cache = crate::lock(&self.cache);
+            cache.entries.remove(&date);
+            *cache.generations.entry(date).or_insert(0) += 1;
+            cache.dates = None;
+        }
+        crate::lock(&self.deleted).remove(&date);
+    }
+
+    /// Tombstone state for `date` at `physical_rows` (design §4.3):
+    /// seeded map hit in writable mode; lazy validated load on first
+    /// use; pointer-compare refresh in read-only mode (the `.deleted`
+    /// file is re-stated on every snapshot so a second writer's
+    /// publish becomes visible without a restart — D13). Corrupt
+    /// live pointers propagate as [`Error::CorruptColumnFile`].
+    fn deleted_state_for(
+        &self,
+        date: Date,
+        partition_root: &Path,
+        physical_rows: usize,
+    ) -> Result<Option<Arc<DeletedState>>> {
+        let seeded = crate::lock(&self.deleted).get(&date).cloned();
+        let loaded = if self.read_only {
+            let cached = seeded.as_ref().and_then(|s| s.as_ref());
+            crate::partition::load_deleted_state_cached(
+                partition_root,
+                physical_rows as u64,
+                cached,
+            )?
+        } else if let Some(state) = seeded {
+            return Ok(state);
+        } else {
+            crate::partition::load_deleted_state(partition_root, physical_rows as u64)?
+        };
+        crate::lock(&self.deleted).insert(date, loaded.clone());
+        Ok(loaded)
     }
 
     /// Current published row count for `date`, lazy-loading it from
@@ -832,6 +881,10 @@ impl DiskTable {
         Ok(DiskSnapshot {
             partition: Arc::new(p),
             row_count: rc,
+            // Physical snapshot: replication verification reads
+            // stored rows verbatim, tombstoned or not (§10.3
+            // covers SQL readers; internal verification is not one).
+            deleted: None,
         })
     }
 
@@ -884,14 +937,21 @@ impl DiskTable {
             // it can race a concurrent column flush and observe torn
             // file lengths (Phase 7e flake).
             let table = self.lock();
-            let p = table.partition(date)?;
+            let mut p = table.partition(date)?;
             let rc_physical = p.live_row_count()?;
             drop(table);
             let rc = watermark(rc_physical)?;
+            let deleted = if physical_only {
+                None
+            } else {
+                self.deleted_state_for(date, p.path(), rc_physical)?
+            };
+            p.set_deleted_state(deleted.clone());
             p.set_row_count_hint(rc);
             return Ok(DiskSnapshot {
                 partition: Arc::new(p),
                 row_count: rc,
+                deleted,
             });
         }
         // Fast path: cached template still current.
@@ -924,10 +984,17 @@ impl DiskTable {
                 {
                     entry.last_used = used;
                     let rc = watermark(entry.row_count)?;
-                    let snap = entry.template.snapshot_clone(rc);
+                    let deleted = if physical_only {
+                        None
+                    } else {
+                        self.deleted_state_for(date, entry.template.path(), entry.row_count)?
+                    };
+                    let mut snap = entry.template.snapshot_clone(rc);
+                    snap.set_deleted_state(deleted.clone());
                     return Ok(DiskSnapshot {
                         partition: Arc::new(snap),
                         row_count: rc,
+                        deleted,
                     });
                 }
             }
@@ -937,7 +1004,7 @@ impl DiskTable {
         // after `partition()` returns the lock would be dropped and
         // the unlocked length read could race a concurrent flush
         // (torn lengths, Phase 7e flake).
-        let (fresh, rc) = {
+        let (mut fresh, rc) = {
             let table = self.lock();
             let fresh = table.partition(date)?;
             let rc = fresh.row_count()?;
@@ -955,10 +1022,17 @@ impl DiskTable {
                 })?;
                 entry.last_used = used;
                 let rc_visible = watermark(rc)?;
-                let snap = entry.template.snapshot_clone(rc_visible);
+                let deleted = if physical_only {
+                    None
+                } else {
+                    self.deleted_state_for(date, entry.template.path(), rc)?
+                };
+                let mut snap = entry.template.snapshot_clone(rc_visible);
+                snap.set_deleted_state(deleted.clone());
                 return Ok(DiskSnapshot {
                     partition: Arc::new(snap),
                     row_count: rc_visible,
+                    deleted,
                 });
             }
             if !closed && !entry.closed && rc >= entry.row_count {
@@ -980,6 +1054,12 @@ impl DiskTable {
                 }
             }
         }
+        let deleted = if physical_only {
+            None
+        } else {
+            self.deleted_state_for(date, fresh.path(), rc)?
+        };
+        fresh.set_deleted_state(deleted.clone());
         fresh.set_row_count_hint(rc);
         let template = Arc::new(fresh);
         cache.clock += 1;
@@ -1012,6 +1092,7 @@ impl DiskTable {
         Ok(DiskSnapshot {
             partition: Arc::new(snap),
             row_count: rc_visible,
+            deleted,
         })
     }
 }
@@ -1674,7 +1755,14 @@ impl TableHandle {
                 };
                 let mut total = 0usize;
                 for snap in self.disk_snapshots_grouped(&dates).into_iter().flatten() {
-                    total = total.saturating_add(snap.row_count);
+                    // User-facing total: live rows (§4.4), not the
+                    // physical watermark (snapshot manifests use
+                    // `row_count_for_date` directly and stay physical).
+                    let live = match &snap.deleted {
+                        Some(state) => state.live_below(snap.row_count),
+                        None => snap.row_count,
+                    };
+                    total = total.saturating_add(live);
                 }
                 total
             }
@@ -1747,6 +1835,28 @@ impl TableHandle {
             TableKind::Disk(disk) => {
                 let _gate = self.publish_gate.read();
                 disk.visible_count(date)
+            }
+        }
+    }
+
+    /// Live (post-tombstone) row count of one partition (design
+    /// §4.4): `visible − deleted_below(visible)` under the snapshot's
+    /// pinned tombstone state. This is the count user-facing stats
+    /// and `count(*)`-style reporting observe; [`Self::row_count_for_date`]
+    /// stays the PHYSICAL published watermark for snapshot manifests,
+    /// TX publish and positional replication. 0 when absent.
+    pub fn live_row_count_for_date(&self, date: Date) -> Result<usize> {
+        match &self.kind {
+            TableKind::Mem(_) => self.row_count_for_date(date),
+            TableKind::Disk(disk) => {
+                if !disk.dates()?.contains(&date) {
+                    return Ok(0);
+                }
+                let snap = self.disk_snapshot(date)?;
+                Ok(match &snap.deleted {
+                    Some(state) => state.live_below(snap.row_count),
+                    None => snap.row_count,
+                })
             }
         }
     }
@@ -2378,6 +2488,9 @@ pub enum PartitionSource<'a> {
         partition: &'a Partition,
         /// Row-count snapshot for this scan.
         row_count: usize,
+        /// Tombstone state pinned with the row-count snapshot
+        /// (design §10.1); `None` = never deleted from.
+        deleted: Option<Arc<DeletedState>>,
     },
     /// In-memory owned columns (guard held by the caller for the scan).
     Mem {
@@ -2400,6 +2513,16 @@ impl<'a> PartitionSource<'a> {
             PartitionSource::Disk { row_count, .. } => *row_count,
             PartitionSource::Mem { row_count, .. } => *row_count,
             PartitionSource::Empty { row_count } => *row_count,
+        }
+    }
+
+    /// Tombstone state pinned to this source's snapshot (§10.1);
+    /// `None` for in-memory/empty sources and never-deleted disk
+    /// partitions. The §10.2 gate reads `any_deleted_in(range)` on it.
+    pub fn deleted_state(&self) -> Option<&Arc<DeletedState>> {
+        match self {
+            PartitionSource::Disk { deleted, .. } => deleted.as_ref(),
+            _ => None,
         }
     }
 
@@ -2664,6 +2787,13 @@ impl crate::Engine {
                 // re-surfaces on access via the lazy-load path, the
                 // same contract as recovery/discovery skipping.
                 let mut visible: HashMap<Date, usize> = HashMap::new();
+                // Seed tombstone states in the same pass (§4.3):
+                // pointers are validated exactly as recovery does
+                // (§18 step 4). Unlike a damaged column file (warn +
+                // resurface on access), a corrupt LIVE pointer
+                // propagates: silently seeding "absent" would
+                // resurrect acked deletions.
+                let mut deleted: HashMap<Date, Option<Arc<DeletedState>>> = HashMap::new();
                 let read_only = db.is_read_only();
                 // Replacement handles (ALTER/RENAME: the unpersisted
                 // callers) copy the old handle's counts, and until publish
@@ -2679,7 +2809,13 @@ impl crate::Engine {
                         for date in dates {
                             match table.partition(date) {
                                 Ok(partition) => {
-                                    visible.insert(date, partition.physical_min_row_count());
+                                    let physical = partition.physical_min_row_count();
+                                    visible.insert(date, physical);
+                                    let state = crate::partition::load_deleted_state(
+                                        partition.path(),
+                                        physical as u64,
+                                    )?;
+                                    deleted.insert(date, state);
                                 }
                                 Err(e) => {
                                     eprintln!(
@@ -2702,6 +2838,7 @@ impl crate::Engine {
                     cache: std::sync::Mutex::new(PartitionCacheState::default()),
                     capacity: self.options.partition_cache_capacity,
                     visible: std::sync::Mutex::new(visible),
+                    deleted: std::sync::Mutex::new(deleted),
                     read_only,
                 }))
             }
@@ -2951,5 +3088,210 @@ mod tests {
         assert_eq!(rx_r.recv_timeout(Duration::from_secs(5)), Ok("reader"));
         writer.join().expect("writer thread");
         reader.join().expect("reader thread");
+    }
+
+    /// Seed a 5-row disk `trades(ts, n)` partition (n = 10..50) and
+    /// return its date. The engine is dropped (lock released) so the
+    /// caller can hand-build tombstone files and reopen.
+    fn seed_trades_table(root: &std::path::Path) -> Date {
+        let date = Date::new(2026, 12, 11).expect("date");
+        let engine = Engine::open(root).expect("open");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 10:00:00', 10), ('2026-12-11 10:00:01', 20), \
+                 ('2026-12-11 10:00:02', 30), ('2026-12-11 10:00:03', 40), \
+                 ('2026-12-11 10:00:04', 50)",
+            )
+            .expect("insert");
+        drop(engine);
+        date
+    }
+
+    fn tombstone_partition(
+        root: &std::path::Path,
+        date: Date,
+        txid: u64,
+        snapshot_end: usize,
+        deleted: &[usize],
+        gen_name: &str,
+    ) -> crate::partition::DeletedPointer {
+        use crate::partition::{DeletedBitmap, DeletedPointer};
+        let part_root = root.join(date.to_string()).join("trades");
+        let mut bm = DeletedBitmap::new(snapshot_end);
+        for &row in deleted {
+            bm.set(row);
+        }
+        crate::partition::write_deleted_bitmap(&part_root, txid, bm.as_bytes())
+            .expect("write bitmap");
+        let ptr = DeletedPointer::from_bitmap(
+            txid,
+            gen_name.to_string(),
+            crate::partition::current_layout_desc(&part_root).expect("layout"),
+            &bm,
+        );
+        ptr.write_atomic(&part_root).expect("write pointer");
+        ptr
+    }
+
+    #[test]
+    fn deleted_seeding_live_counts_and_physical_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = seed_trades_table(&root);
+        tombstone_partition(&root, date, 71, 5, &[1, 4], "-");
+
+        let engine = Engine::open(&root).expect("reopen seeds tombstones");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let snap = handle.disk_snapshot(date).expect("snapshot");
+        let state = snap.deleted.clone().expect("seeded deleted state");
+        assert_eq!(state.deleted_count, 2);
+        assert!(state.is_deleted(1) && state.is_deleted(4) && !state.is_deleted(0));
+        // §4.4: physical watermark unchanged; live count subtracts.
+        assert_eq!(handle.row_count_for_date(date).expect("physical"), 5);
+        assert_eq!(handle.live_row_count_for_date(date).expect("live"), 3);
+        assert_eq!(handle.row_count_total(), 3, "user-facing total is live");
+        // Physical snapshots carry no tombstone state (repl verify).
+        let phys = handle.disk_snapshot_physical(date).expect("physical snap");
+        assert!(phys.deleted.is_none());
+        assert_eq!(phys.row_count, 5);
+    }
+
+    #[test]
+    fn inert_pointer_is_gcd_at_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = seed_trades_table(&root);
+        // Pointer bound to a generation that is not live => inert.
+        tombstone_partition(&root, date, 72, 5, &[0, 1], "gen-000001");
+        let part_root = root.join(date.to_string()).join("trades");
+        assert!(part_root.join(".deleted").exists());
+
+        let engine = Engine::open(&root).expect("reopen");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let snap = handle.disk_snapshot(date).expect("snapshot");
+        assert!(snap.deleted.is_none(), "inert pointer seeds absent");
+        assert_eq!(handle.live_row_count_for_date(date).expect("live"), 5);
+        assert!(!part_root.join(".deleted").exists(), "inert pointer GC'd");
+        assert!(
+            !part_root
+                .join(crate::partition::deleted_bitmap_file_name(72))
+                .exists(),
+            "inert bitmap GC'd"
+        );
+    }
+
+    #[test]
+    fn corrupt_live_pointer_is_hard_open_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = seed_trades_table(&root);
+        tombstone_partition(&root, date, 73, 5, &[2], "-");
+        let bm_path = root
+            .join(date.to_string())
+            .join("trades")
+            .join(crate::partition::deleted_bitmap_file_name(73));
+        let mut bytes = std::fs::read(&bm_path).expect("bitmap");
+        bytes[0] ^= 0b100;
+        std::fs::write(&bm_path, &bytes).expect("corrupt bitmap");
+        assert!(
+            matches!(Engine::open(&root), Err(Error::CorruptColumnFile(_))),
+            "corrupt committed bitmap must fail the open loudly"
+        );
+    }
+
+    #[test]
+    fn read_only_deleted_refresh_sees_external_flip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = seed_trades_table(&root);
+        let part_root = root.join(date.to_string()).join("trades");
+        let db = Database::open(&root).expect("db");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts def"),
+            ColumnDef::new("n", ColumnType::Long).expect("n def"),
+        ];
+        let table = db
+            .create_table_with_options("trades", schema, None)
+            .expect("table");
+        let disk = DiskTable {
+            table: Mutex::new(table),
+            cache: Mutex::new(PartitionCacheState::default()),
+            capacity: 1024,
+            visible: Mutex::new(HashMap::new()),
+            deleted: Mutex::new(HashMap::new()),
+            append_tokens: Mutex::new(HashMap::new()),
+            read_only: true,
+        };
+        assert!(disk
+            .deleted_state_for(date, &part_root, 5)
+            .expect("absent")
+            .is_none());
+        // Simulated second writer flips a pointer: the read-only
+        // handle observes it on the next refresh (D13).
+        tombstone_partition(&root, date, 74, 5, &[2], "-");
+        let first = disk
+            .deleted_state_for(date, &part_root, 5)
+            .expect("load")
+            .expect("flipped in");
+        assert_eq!(first.txid, 74);
+        // Unchanged pointer: pointer-compare reuses the Arc.
+        let again = disk
+            .deleted_state_for(date, &part_root, 5)
+            .expect("cached")
+            .expect("state");
+        assert!(Arc::ptr_eq(&first, &again));
+        tombstone_partition(&root, date, 75, 5, &[2, 4], "-");
+        let flipped = disk
+            .deleted_state_for(date, &part_root, 5)
+            .expect("reload")
+            .expect("state");
+        assert_eq!(flipped.txid, 75);
+        assert!(flipped.is_deleted(4));
+    }
+
+    #[test]
+    fn snapshot_pin_survives_simulated_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = seed_trades_table(&root);
+        let engine = Engine::open(&root).expect("open");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let pre = handle.disk_snapshot(date).expect("pre snapshot");
+        assert!(pre.deleted.is_none());
+        assert!(pre.partition.deleted_state().is_none());
+
+        // Hand-build tombstones, then simulate the executor publish:
+        // swap the DiskTable map entry (future task 5 does this under
+        // the publish gate; the pinning property is what matters).
+        tombstone_partition(&root, date, 76, 5, &[0, 1], "-");
+        let part_root = root.join(date.to_string()).join("trades");
+        let loaded = crate::partition::load_deleted_state(&part_root, 5)
+            .expect("load")
+            .expect("state");
+        let TableKind::Disk(disk) = &handle.kind else {
+            panic!("expected disk handle");
+        };
+        disk.invalidate_date(date);
+        crate::lock(&disk.deleted).insert(date, Some(loaded));
+
+        let post = handle.disk_snapshot(date).expect("post snapshot");
+        assert_eq!(
+            post.deleted.as_ref().expect("post state").txid,
+            76,
+            "next snapshot sees the publish"
+        );
+        assert!(
+            pre.deleted.is_none(),
+            "in-flight snapshot keeps its pre-publish pin (§10.1)"
+        );
+        assert!(
+            pre.partition.deleted_state().is_none(),
+            "snapshot clone partition pin is immutable too"
+        );
+        assert_eq!(pre.row_count, 5);
     }
 }
