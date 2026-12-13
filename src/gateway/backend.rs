@@ -146,6 +146,14 @@ impl CopyPump {
     /// Record a frame forwarded to the backend. A `Sync` before
     /// `CopyDone` (tokio-postgres sends one with `Execute`) is ignored
     /// by the backend and does not end the COPY.
+    /// Whether the client has sent everything belonging to this
+    /// COPY (including the closing `Sync` in extended protocol):
+    /// the backend will then answer with `ReadyForQuery` after
+    /// `CommandComplete`, which the relay must not cut short.
+    pub fn client_done(&self) -> bool {
+        self.client_done
+    }
+
     fn forwarded(&mut self, tag: u8) {
         match tag {
             b'c' | b'f' => {
