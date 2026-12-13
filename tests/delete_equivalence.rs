@@ -24,9 +24,9 @@ fn row(i: usize) -> Row {
         day: 11 + i / (ROWS / 2),
         minute: i % (ROWS / 2),
         sym: ["AAA", "BBB", "CCC"][i % 3],
-        a: (i % 11 != 0).then(|| (i % 7) as i64 - 3),
-        b: (i % 13 != 0).then(|| (i % 5) as i64 * 4),
-        c: (i % 17 != 0).then(|| (i % 9) as f64 * 0.25 - 1.0),
+        a: (!i.is_multiple_of(11)).then(|| (i % 7) as i64 - 3),
+        b: (!i.is_multiple_of(13)).then(|| (i % 5) as i64 * 4),
+        c: (!i.is_multiple_of(17)).then(|| (i % 9) as f64 * 0.25 - 1.0),
     }
 }
 
