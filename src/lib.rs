@@ -75,8 +75,8 @@ pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use partition::{set_staging_sync_fault, set_sync_dir_fault};
 pub use repl::{
-    AckMode, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode, ReplState, Role, Wal,
-    WalConfig, WalSync,
+    AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
+    ReplState, Role, Wal, WalConfig, WalSync,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use schema_alter::set_alter_fault;
@@ -87,12 +87,15 @@ pub use schema_alter::{
     ALTER_FAULT_MID_RENAME, ALTER_FAULT_MID_SCHEMA, ALTER_FAULT_PRE_FLIP,
 };
 #[cfg(any(test, feature = "fault-inject"))]
-pub use sql::set_tx_fault;
+pub use sql::{
+    arm_delete_pause_for, delete_fault_checkpoint_disarm, delete_pause_reached,
+    release_delete_pause, set_delete_fault, set_tx_fault,
+};
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
-    SymSnapshot, TxOutcome, Value, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
-    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH,
-    TX_FAULT_MID_SEGMENT_RENAME,
+    SymSnapshot, TxOutcome, Value, DELETE_FAULT_AFTER_LOG, DELETE_FAULT_BEFORE_LOG,
+    TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY, TX_FAULT_AFTER_PUBLISH_MOVES,
+    TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
 };
 pub use symbol::{SharedSymbols, SymbolDictionary};
 pub use table::Table;

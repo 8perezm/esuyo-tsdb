@@ -12,6 +12,14 @@
 //!
 //! A table becomes discoverable by [`Database::table`] once any partition for it
 //! has been created (first append, or [`crate::Table::close_partition`]).
+//! Empty tables are durable at CREATE: SQL CREATE (and replicated
+//! `CreateTable` apply) materialises an empty epoch partition
+//! (`1970.01.01/<table>/.schema` plus empty column files) before the
+//! statement is acknowledged/logged, so a zero-row table survives
+//! reopen, snapshot and backup exactly like a populated one. The
+//! epoch date predates any real data partition, so it never collides
+//! with user rows; an epoch partition that later receives rows is
+//! indistinguishable from a normal one.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -629,10 +637,29 @@ impl Database {
             match &cluster_by {
                 Some(col) => {
                     fs::create_dir_all(&self.root)?;
-                    fs::write(&path, format!("{col}\n"))?;
+                    // Atomic: temp file + fsync + rename + dir sync
+                    // (the `write_schema_file_with_header` pattern), so
+                    // a CLUSTER BY CREATE never leaves a torn `.cluster`
+                    // that would contradict the schema on reopen.
+                    let mut tmp_os = path.as_os_str().to_owned();
+                    tmp_os.push(".tmp");
+                    let tmp = PathBuf::from(tmp_os);
+                    {
+                        use std::io::Write as _;
+                        let mut f = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&tmp)?;
+                        f.write_all(format!("{col}\n").as_bytes())?;
+                        f.sync_all()?;
+                    }
+                    fs::rename(&tmp, &path)?;
+                    crate::partition::sync_dir(&self.root)?;
                 }
                 None => {
                     let _ = fs::remove_file(&path);
+                    crate::partition::sync_dir_best_effort(&self.root);
                 }
             }
         }

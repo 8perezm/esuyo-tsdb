@@ -1394,3 +1394,143 @@ Server and client on the same machine, one open connection, 4 query threads, 2 w
 | Q9all | 2,397,076 | 4.131 | 4.897 | 3.421 |
 
 Large results cost much more to send than to compute: Q9all executes in about 1.9 s but takes 3.4-4.9 s to reach a client.
+
+## Round-2 small inserts over the real wire (raftwrites, bench host, 2026-12-13)
+
+`scripts/small_insert_bench.py` spawns real `esuyo-server`
+processes on loopback (data dirs on ext4 under
+`~/bench/wt-raftwrites`), synchronous psycopg clients with
+pre-built literal multi-row `VALUES`, barrier start; 600
+stmts/client at 1 row, 300 stmts/client at 10 rows (plus 10
+warmup). The host is shared and heavily contended (loadavg
+often 20–30 from tenants that do not honour the bench lock),
+so key Raft cells are medians of ≥3 alternating reps and the
+matrix below is one rep under load 20–29 — treat absolutes as
+±30% and the A/B deltas (same-session alternating) as the
+signal. Modes: standalone (disk, WAL batch sync, ack local),
+standalone-memory (statement-path diagnostic, no WAL),
+manual-local / manual-replicas=1 (legacy streamer), raft1,
+raft3.
+
+10-row statements, rows/s (final matrix, new defaults):
+
+| mode | 1 client | 8 clients | 16 clients |
+|---|---:|---:|---:|
+| standalone-memory | 78,654 | 116,800 | 116,726 |
+| standalone (disk) | 11,688 | 13,670 | 14,042 |
+| manual-local | 7,879 | 12,104 | 12,428 |
+| manual-replicas=1 | 7,897 | 8,009 | 4,130 |
+| raft1 | 9,275 | 30,374 | 58,624 |
+| raft3 | 5,411 | 19,898 | 28,161 |
+
+1-row statements, rows/s (= stmts/s) (final matrix):
+
+| mode | 1 client | 8 clients | 16 clients |
+|---|---:|---:|---:|
+| standalone-memory | 13,888–35,953 | 14,072–16,171 | 11,845 |
+| standalone (disk) | 252 | 1,163 | 1,362 |
+| manual-local | 775 | 486 | 1,229 |
+| manual-replicas=1 | 245 | 485 | 823 |
+| raft1 | 883 | 3,337 | 6,374 |
+| raft3 | 504 | 2,146 | 3,794 |
+
+Ranges for standalone-memory come from the baseline run vs
+the final matrix (first-scenario cold effect + contention);
+either way the statement path itself is ~28–90 µs/stmt
+single-client — Raft/manual time is not parse/plan/wire.
+Standalone-disk and both manual modes hold the replication
+write lock across WAL fsync + apply, so they saturate at
+~1.2–1.5k stmts/s regardless of clients; that lock-held
+pipelining refactor is out of scope here (positional
+reservation would need Raft-style counters; COPY/ALTER hold
+the same lock).
+
+### Where a Raft3 round goes (stage profile, 8 clients × 10 rows)
+
+Env-gated stage timers (`ESUYO_RAFT_PROFILE=1`, added this
+round; off by default, one `OnceLock` check on the hot path).
+Per leader batch (avg 7.6 writes/batch, 600 batches):
+
+| stage | mean | notes |
+|---|---:|---|
+| bridge_collect | 1,935–2,008 µs | hits the old 2 ms hard cap almost every round |
+| bridge_reply_wait | 2,403–2,526 µs | commit+apply wait per batch |
+| log_append_total | 831–852 µs | WAL write 75 µs + fsync wait 726–744 µs |
+| rpc_roundtrip_leader | 638–678 µs | ~4 RPCs per batch incl. heartbeats |
+| sm_apply_entry | ~381 µs → ~178 µs | first number incl. `spawn_blocking` queue; pure apply after timer relocation + Batch grouping (below) |
+| leader_fetch_entries | 89–92 µs ×~2/batch | WAL read per replication fetch |
+| engine_submit_reserve | 13–15 µs | per statement |
+| engine_wait_applied | 0.4 µs | reply already implies applied |
+
+Collection + reply-wait ≈ the ~4.9 ms client latency; the
+fsync waits (0.73 ms leader, ~0.80 ms follower) and RPC are
+inside reply-wait. Standalone attribution: memory-only
+8×10-row is ~90–117k rows/s, so of the ~4 ms raft3 round,
+≤0.1 ms is statement path; the rest is collection, fsync
+waves and replication/apply hops.
+
+### Changes measured this round
+
+1. **Batch-apply grouping** (`src/repl/apply.rs`): consecutive
+   same-partition `Append` entries with contiguous
+   `start_row`s and identical column shapes now merge into one
+   `apply_append` (one validation/overlap check/file append)
+   instead of one per coalesced statement. Gaps, variant
+   mismatches and sealed partitions fall back to per-entry
+   apply (new tests in `tests/repl_apply.rs`). Pure SM apply
+   for an 8-statement batch: ~381 µs (incl. queue) → ~178 µs.
+2. **Collection-window defaults 2 ms/0.5 ms → 0.5 ms/0.1 ms**
+   (hard/quiet), plus fractional-ms env parsing (the window
+   knob previously parsed `u64`, so `=0.5` silently fell back
+   to the default). Medians of alternating reps, raft3
+   10-row rows/s: 8 clients old 15,487 → new 22,106 (+43%);
+   16 clients 33,690 → 39,280 (+17%); 4 clients 9,475 →
+   10,641 (+12%); 1 client 4,904 → 4,902 (adaptive window
+   off, no regression); 1-row × 8 clients 1,904 → 2,328
+   stmts/s (+22%). Intermediate candidate 1 ms/0.25 ms was
+   between (8c median 21,246; 16c ~35,700).
+3. **Profile timers** (above) and the SM-apply timer moved
+   inside the `spawn_blocking` closure so it measures apply,
+   not queue delay.
+
+Probed and rejected: `fdatasync` for the WAL flusher
+(python probe, ext4, 512 B appends + sync under load:
+fsync p50 0.80–1.00 ms vs fdatasync p50 1.14–1.36 ms — the
+file grows every append, so size metadata must sync anyway).
+No durability change: quorum fsync and ack-after-apply are
+untouched everywhere above.
+
+### Can synchronous 10-row inserts reach 100k rows/s?
+
+No — not at 8 (or 16) synchronous clients on this disk.
+100k rows/s at 10 rows/stmt needs 10,000 stmts/s; with 8
+clients each round-trip budget is 800 µs. One ext4
+write+fsync alone measures p50 0.685 ms idle (0.8–1.0 ms
+under load; leader syncwait avg 0.73 ms in situ), before
+collection (≥0), the follower RPC+fsync branch (~0.7 ms),
+SM apply (~0.18 ms) and client/wire time. Measured ceiling
+with all of the above optimised: ~22k rows/s median at 8
+clients, ~39k at 16. What does reach 100k, measured:
+
+- **100-row statements, still fully synchronous raft3**:
+  105,978 rows/s at 8 clients (1,060 stmts/s × 100 rows) —
+  one fsync wave per 800 rows instead of per 80.
+- **Relaxed ack (raft1, no quorum)**: 30,374 rows/s at 8
+  clients, 58,624 at 16 — better, still not 100k at these
+  client counts; the leader fsync + apply round remains.
+- **Client pipelining**: distinct literal statements in
+  psycopg pipeline mode measured *no gain* (1 client:
+  sync 5,110 vs pipe32 4,918 rows/s; 8 clients: sync
+  ~20–22k vs pipe8/pipe32 ~19–21k) because non-deferred
+  pipelined executes still flush one-by-one through the
+  pgwire session, each awaiting its Raft round.
+  Parameterized `executemany` does coalesce server-side
+  (1 client 5,110 → 15,450 rows/s at chunk 100) but its
+  per-row param path makes 8 clients slower than literal
+  sync (13,581–13,829 vs ~20k rows/s).
+- **Many more synchronous clients** filling the 64-write
+  bridge cap would amortise one round over up to 640 rows
+  (~2.5–3 ms/round ⇒ ~200k rows/s arithmetic ceiling);
+  not achievable at 16 clients on this contended host
+  (39k measured) and ultimately bounded by client/core
+  contention, not the server commit path.

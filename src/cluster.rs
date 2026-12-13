@@ -265,7 +265,14 @@ fn compute_perm_streaming(
     cluster_def: &ColumnDef,
     ts_def: Option<&ColumnDef>,
     rows: usize,
+    deleted: Option<&crate::partition::DeletedState>,
 ) -> Result<(Vec<u32>, Vec<u64>, usize)> {
+    // Vacuum-on-seal (design §9.1): tombstoned rows are filtered
+    // out of the permutation input entirely — the sealed body
+    // holds survivors only, and the `.parted` index is computed
+    // over survivors. Rows at/after the tombstone snapshot are
+    // live by definition (`is_deleted` is false there).
+    let is_deleted = |row: usize| deleted.is_some_and(|d| d.is_deleted(row));
     let sym_mmap = map_column(storage, &cluster_def.name, cluster_def.width())?;
     let symbols: &[u32] = match &sym_mmap {
         Some(m) => cast_mmap_slice(m, &cluster_def.name)?,
@@ -274,8 +281,8 @@ fn compute_perm_streaming(
     let symbols = &symbols[..rows.min(symbols.len())];
 
     let mut max_sym: i64 = -1;
-    for &s in symbols {
-        if s != SYMBOL_NULL && (s as i64) > max_sym {
+    for (pos, &s) in symbols.iter().enumerate() {
+        if !is_deleted(pos) && s != SYMBOL_NULL && (s as i64) > max_sym {
             max_sym = s as i64;
         }
     }
@@ -287,7 +294,10 @@ fn compute_perm_streaming(
 
     // Counting pass (extra slot = NULL symbols, last).
     let mut counts: Vec<u64> = vec![0; num_symbols + 1];
-    for &s in symbols {
+    for (pos, &s) in symbols.iter().enumerate() {
+        if is_deleted(pos) {
+            continue;
+        }
         let slot = if s == SYMBOL_NULL || (s as usize) >= num_symbols {
             num_symbols
         } else {
@@ -306,13 +316,17 @@ fn compute_perm_streaming(
     }
 
     // Stable fill: storage order within each slice.
-    let mut perm: Vec<u32> = vec![0; rows];
+    let survivors = offsets[num_symbols + 1] as usize;
+    let mut perm: Vec<u32> = vec![0; survivors];
     {
         let mut cursors: Vec<usize> = offsets[..=num_symbols]
             .iter()
             .map(|&o| o as usize)
             .collect();
         for (pos, &s) in symbols.iter().enumerate() {
+            if is_deleted(pos) {
+                continue;
+            }
             let slot = if s == SYMBOL_NULL || (s as usize) >= num_symbols {
                 num_symbols
             } else {
@@ -483,9 +497,17 @@ pub fn seal_partition_dir(
         Err(e) => return Err(Error::Io(e)),
     };
 
-    // Idempotent fast path.
+    // Vacuum-on-seal input (design §9.1): a live tombstone
+    // pointer bound to the pre-seal generation. Loading validates
+    // it (a corrupt live pointer is a hard error here — sealing
+    // over it silently would resurrect acked deletions).
+    let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
+
+    // Idempotent fast path. With a live tombstone the early-out
+    // is wrong (the partition is sealed but full of corpses):
+    // fall through and rewrite survivors instead (§9.1).
     if let Some(existing) = PartedIndex::load(&storage, cluster_col)? {
-        if existing.body_rows() == rows {
+        if existing.body_rows() == rows && deleted.is_none() {
             // Heal a crash-interrupted seal: the CURRENT flip already
             // happened (this generation is live and whole) but the
             // final `.attrs` rewrite may not have run (fault between
@@ -528,7 +550,9 @@ pub fn seal_partition_dir(
     // of the symbol column; the ts column is only touched when it
     // is not globally ascending. Peak memory is the permutation
     // itself plus one column mmap at a time.
-    let (perm, offsets, num_symbols) = compute_perm_streaming(&storage, cluster_def, ts_def, rows)?;
+    let (perm, offsets, num_symbols) =
+        compute_perm_streaming(&storage, cluster_def, ts_def, rows, deleted.as_deref())?;
+    let survivors = perm.len();
 
     let gen_n = next_generation(root);
     let generation = generation_name(gen_n);
@@ -547,7 +571,7 @@ pub fn seal_partition_dir(
     }
     fault_checkpoint(2)?;
 
-    let parted = PartedIndex::new(offsets.clone(), rows, num_symbols).ok_or_else(|| {
+    let parted = PartedIndex::new(offsets.clone(), survivors, num_symbols).ok_or_else(|| {
         Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
     })?;
     parted.save(&tmp_dir, cluster_col)?;
@@ -617,9 +641,21 @@ pub fn seal_partition_dir(
         }
     }
 
+    // The flip made the tombstone pointer inert (its bits named
+    // pre-seal positions; the rows it deleted never entered the
+    // new generation): GC pointer + bitmap (§9.1/§4.5).
+    if let Some(state) = &deleted {
+        let _ = std::fs::remove_file(root.join(crate::partition::DELETED_POINTER_FILE));
+        if !state.is_whole_mode() {
+            let _ = std::fs::remove_file(
+                root.join(crate::partition::deleted_bitmap_file_name(state.txid)),
+            );
+        }
+    }
+
     Ok(SealOutcome {
         date: None,
-        rows,
+        rows: survivors,
         symbols: num_symbols,
         generation,
         already_sealed: false,
@@ -750,12 +786,12 @@ mod tests {
             write_col(dir.path(), "sym", &le_u32(&syms));
             write_col(dir.path(), "ts", &le_i64(&tss));
             let expected = compute_perm(&syms, &tss).expect("perm");
-            let got = compute_perm_streaming(dir.path(), sym_def, Some(ts_def), n)
+            let got = compute_perm_streaming(dir.path(), sym_def, Some(ts_def), n, None)
                 .expect("streaming perm");
             assert_eq!(got, expected, "case {case} n={n}");
             // No-ts-column variant: storage order inside slices.
-            let got_no_ts =
-                compute_perm_streaming(dir.path(), sym_def, None, n).expect("streaming perm no ts");
+            let got_no_ts = compute_perm_streaming(dir.path(), sym_def, None, n, None)
+                .expect("streaming perm no ts");
             let expected_no_ts = compute_perm(&syms, &[]).expect("perm");
             assert_eq!(got_no_ts, expected_no_ts, "case {case} no-ts");
         }

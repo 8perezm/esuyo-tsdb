@@ -301,21 +301,46 @@ Phase 7a clustered layout files (`CURRENT`, `gen-*/` column files,
 verbatim; sealing holds the repl write gate, so a copy never straddles
 a seal flip. Excluded from the copy are `wal/`, `.repl_state`,
 `.repl_state.tmp`, `.snapshots/`, `.lock`, `snapshot.manifest` itself,
-and any nested `.incoming-*`/`.old-*`/`.diverged-*` paths.
+any nested `.incoming-*`/`.old-*`/`.diverged-*` paths, and
+transaction/ALTER staging by the rules described with the manifest
+format below.
 
 The on-disk `snapshot.manifest` file is text (`write_manifest_file` in
 `src/repl/snapshot.rs`):
 
 ```text
-seq=<applied seq>
+seq=<durable applied seq>
 term=<term>
 file <crc32c as 8 hex digits> <len> <slash-separated relative path>
 ... (one file line per entry)
+visible <table> <YYYY.MM.DD date> <published rows>
+... (one per disk partition)
+open_tx <txid> <table> <schema_version> <first_seq> <next_chunk_seq>
+open_tx_part <txid> <date> <placement tag> <start_row> <rows_so_far>
+... (one open_tx header per still-open transaction, its parts follow)
 ```
+
+`seq` is the *durable* (blocked-clamped) applied seq: while a COPY
+transaction is open it never reaches past that transaction's first
+chunk, whose rows are not yet published in the copied files.
+Live column files are copied truncated to the published row counts
+in the `visible` section, and install seeds each handle's visible
+map from it. The `open_tx` sections record every transaction open
+at snapshot time (taken under the same repl write lock as the file
+copy): staging files (`.seg-<txid>--*`, `.copy-tmp-<txid>`) belonging
+to a listed tx are *included* in the snapshot, while `.tx/` journals,
+`.seal-*` temp dirs and `.alter-tmp-*` ALTER build generations are
+always excluded (a snapshot during an ALTER build therefore carries
+the pre-ALTER schema; the ALTER log record replays after install).
+After install the WAL sits at `seq`, so log replay re-lands any open
+COPY's chunks redo-transiently and publishes (or discards) it at its
+resolution record, exactly as on the leader.
 
 The manifest sent on the wire is a different, binary encoding
 (`seq u64, term u64, count u32`, then per file `crc u32, len u64,
-path str`; no reserved field). Files are verified against the manifest
+path str`, then the `visible` and `open_tx` sections in the same
+order; a v1 payload ending after the file entries parses with empty
+sections). Files are verified against the manifest
 (length + CRC32C) before install.
 
 Install (`install_snapshot`) is Windows-safe directory swap:

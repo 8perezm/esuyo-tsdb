@@ -3,12 +3,40 @@
 //! A snapshot is a point-in-time copy of the data files (everything under
 //! the root except `wal/`, `.repl_state` and stray temp dirs) plus a
 //! manifest of `(path, len, crc32c)` entries at a given applied seq.
+//! The manifest (design §5.4, task A4) additionally carries two
+//! sections captured under the snapshot locks:
+//!
+//! - `visible`: the published row count of every disk partition at
+//!   snapshot time. Live column files are copied truncated to
+//!   exactly these counts, and install seeds each handle's visible
+//!   map from this section (rather than trusting a physical scan
+//!   alone — an in-place COPY tail truncated away at copy time can
+//!   never leak through).
+//! - `open_tx`: every transaction still open at snapshot time
+//!   (txid, table, schema version, first seq, next chunk seq and
+//!   per-partition placement/start/rows-so-far). Staging files
+//!   (`.seg-<txid>--*`, `.copy-tmp-<txid>`) belonging to a listed
+//!   tx are *included* in the snapshot; staging of unlisted
+//!   (crashed/abandoned) txs is excluded, as are `.alter-tmp-*`
+//!   ALTER builds (a snapshot taken during an ALTER pre-build
+//!   therefore carries the pre-ALTER schema; the ALTER record
+//!   replays after install and builds/publishes on the follower).
+//!
+//! The manifest `seq` remains the *blocked-durable* applied seq
+//! (never past an open tx's first chunk, §5.2): install resets the
+//! WAL to it and the log replay that follows re-lands any open
+//! tx's chunks redo-transiently (segment/staging files truncate
+//! to their acknowledged prefix first) and publishes/aborts at
+//! the tx's resolution record — including in-memory staging,
+//! which only replay can rebuild. This keeps one recovery
+//! authority (the log) across restarts, at the cost of replaying
+//! chunk records the snapshot already describes.
 //! Installation swaps directories on the same engine (Windows-safe:
 //! writers/mmaps/WAL are closed first, renames are retried, and the old
 //! root is deleted only after a successful reopen — or kept aside as
 //! `<root>.diverged-<ts>` when local divergent data must be preserved).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -25,11 +53,51 @@ pub struct SnapshotEntry {
     pub crc: u32,
 }
 
+/// One partition's published row count at snapshot time (design
+/// §5.4 `visible` section). `date` is the dotted `YYYY.MM.DD` form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotVisible {
+    pub table: String,
+    pub date: String,
+    pub rows: u64,
+}
+
+/// One touched partition of an open transaction at snapshot time
+/// (design §5.4 `open_tx` section). `placement` is the
+/// `TxPlacement` tag (0=InPlace, 1=NewPartition, 2=Segment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotOpenTxPartition {
+    pub date: String,
+    pub placement: u8,
+    pub start_row: u64,
+    pub rows_so_far: u64,
+}
+
+/// One transaction still open at snapshot time (design §5.4
+/// `open_tx` section). `first_seq` anchors the blocked watermark
+/// and `next_chunk_seq` the chunk-sequence check when the log
+/// replays the transaction after install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotOpenTx {
+    pub txid: u64,
+    pub table: String,
+    pub schema_version: u64,
+    pub first_seq: u64,
+    pub next_chunk_seq: u64,
+    pub partitions: Vec<SnapshotOpenTxPartition>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotManifest {
     pub seq: u64,
     pub term: u64,
     pub entries: Vec<SnapshotEntry>,
+    /// Published rows per partition at snapshot time (§5.4).
+    /// Empty for v1 manifests (install derives counts physically).
+    pub visible: Vec<SnapshotVisible>,
+    /// Transactions open at snapshot time (§5.4). Empty for v1
+    /// manifests and whenever no COPY was in flight.
+    pub open_tx: Vec<SnapshotOpenTx>,
 }
 
 fn ts_suffix() -> String {
@@ -44,7 +112,7 @@ fn sibling_with_suffix(root: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", root.display()))
 }
 
-fn is_skipped_rel(rel: &Path) -> bool {
+fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     let Some(first) = rel.components().next() else {
         return true;
     };
@@ -63,18 +131,34 @@ fn is_skipped_rel(rel: &Path) -> bool {
     if name.contains(".incoming-") || name.contains(".old-") || name.contains(".diverged-") {
         return true;
     }
-    // Skip transaction staging: segment files / copy-tmp generations
-    // / seal temp dirs inside a partition, and standalone COPY
-    // journals under `.tx`. These belong to still-open (or crashed)
-    // transactions; the follower re-derives them by replaying the
-    // log from the durable seq, and copying them could resurrect
-    // uncommitted payloads.
+    // Transaction/ALTER staging inside a partition (design §5.4):
+    // - `.tx/` standalone journals and `.seal-*` temp dirs: always
+    //   skipped (the follower re-derives state from the log; a
+    //   journal replayed on the follower could resurrect a COPY
+    //   the leader later aborted).
+    // - `.alter-tmp-*` build generations (and the
+    //   `<table>.cluster.alter-tmp` file): always skipped. A
+    //   snapshot taken during an ALTER pre-build carries the
+    //   pre-ALTER schema; the ALTER record replays after install
+    //   and builds/publishes on the follower. Copying a build
+    //   that is still being written would also capture torn
+    //   files.
+    // - `.seg-<txid>--*` / `.copy-tmp-<txid>` staging: skipped
+    //   unless `txid` is in the manifest's open-tx list, in which
+    //   case the files are copied so the installed tree is
+    //   self-describing for the open tx (log replay after install
+    //   redo-truncates them to their acknowledged prefix before
+    //   re-landing, so including them is safe; excluding staging
+    //   of an *unlisted* tx avoids resurrecting crashed payloads).
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
-        s == ".tx"
-            || s.starts_with(".seg-")
-            || s.starts_with(".copy-tmp-")
-            || s.starts_with(".seal-")
+        if s == ".tx" || s.starts_with(".seal-") || s.contains(".alter-tmp") {
+            return true;
+        }
+        match crate::partition::tx_staging_txid(&s) {
+            Some(txid) => !open_txids.contains(&txid),
+            None => false,
+        }
     })
 }
 
@@ -144,6 +228,7 @@ pub fn create_snapshot(
     // tx's tail), and only the visible prefix may be copied, or the
     // follower would expose uncommitted rows it can never truncate.
     let mut trunc_limits: HashMap<String, u64> = HashMap::new();
+    let mut visible_section: Vec<SnapshotVisible> = Vec::new();
     {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,
@@ -154,8 +239,21 @@ pub fn create_snapshot(
             if handle.is_in_memory() {
                 continue;
             }
-            for date in handle.list_dates()? {
+            // Dates known to the catalog cache plus any date the
+            // visible map already knows (a partition created by a
+            // still-open COPY may have a map entry before it shows
+            // in list_dates): the manifest `visible` section must
+            // describe every partition the copy truncates.
+            let mut dates: BTreeSet<crate::types::Date> =
+                handle.list_dates()?.into_iter().collect();
+            dates.extend(handle.visible_map_snapshot().keys().copied());
+            for date in dates {
                 let visible = handle.row_count_for_date(date)? as u64;
+                visible_section.push(SnapshotVisible {
+                    table: handle.name().to_string(),
+                    date: date.to_string(),
+                    rows: visible,
+                });
                 let part_root = root.join(date.to_string()).join(handle.name());
                 let storage = crate::partition::resolve_storage_dir(&part_root);
                 let Ok(storage_rel) = storage.strip_prefix(&root) else {
@@ -175,6 +273,15 @@ pub fn create_snapshot(
             }
         }
     }
+    // Open transactions at snapshot time (§5.4): their staging
+    // files are included in the copy (see `is_skipped_rel`), and
+    // the manifest records enough state to describe them (the log
+    // replay after install rebuilds the live registry from
+    // `seq + 1`). Captured under the same repl write lock, so the
+    // list matches the files being copied.
+    let open_tx_section = engine.snapshot_open_txs();
+    let open_txids: HashSet<u64> = open_tx_section.iter().map(|t| t.txid).collect();
+    visible_section.sort_by(|a, b| (&a.table, &a.date).cmp(&(&b.table, &b.date)));
     if let Some(wal) = state.wal() {
         wal.sync()?;
     }
@@ -182,10 +289,49 @@ pub fn create_snapshot(
         fs::remove_dir_all(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
+    let files = walk_files(&root)?;
+    // DELETE staging exclusion (design §14.2 interim rule, no A4
+    // open-tx manifest yet): `.del-<txid>.bm.tmp` staging and
+    // `.deleted.tmp` are never data; a published-candidate
+    // `.del-<txid>.bm` is data ONLY when a `.deleted` pointer in
+    // the same tree references it. Referenced bitmaps are never
+    // skipped — a pointer without its bitmap is the one forbidden
+    // state (§18). Unreferenced candidates belong to a DELETE
+    // whose commit is after this snapshot's seq; the follower
+    // replays it from the log after install (§14.4).
+    let mut referenced_bitmaps = std::collections::HashSet::new();
+    for f in &files {
+        if f.file_name()
+            .is_some_and(|n| n == crate::partition::DELETED_POINTER_FILE)
+        {
+            if let Ok(Some(ptr)) =
+                crate::partition::DeletedPointer::read_from(f.parent().unwrap_or(&root))
+            {
+                if ptr.bitmap_len > 0 {
+                    referenced_bitmaps.insert(
+                        f.with_file_name(crate::partition::deleted_bitmap_file_name(ptr.txid)),
+                    );
+                }
+            }
+        }
+    }
     let mut entries = Vec::new();
-    for file in walk_files(&root)? {
+    for file in files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
-        if is_skipped_rel(&rel) {
+        if is_skipped_rel(&rel, &open_txids) {
+            continue;
+        }
+        let fname = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if fname.ends_with(".bm.tmp") || fname == ".deleted.tmp" {
+            continue;
+        }
+        if fname.starts_with(".del-")
+            && fname.ends_with(".bm")
+            && !referenced_bitmaps.contains(&file)
+        {
             continue;
         }
         let rel_s = rel_string(&root, &file);
@@ -206,18 +352,48 @@ pub fn create_snapshot(
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let manifest = SnapshotManifest { seq, term, entries };
+    let manifest = SnapshotManifest {
+        seq,
+        term,
+        entries,
+        visible: visible_section,
+        open_tx: open_tx_section,
+    };
     write_manifest_file(dest_dir, &manifest)?;
     Ok(manifest)
 }
 
-pub fn write_manifest_file(dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
+/// Text encoding of a manifest (the `snapshot.manifest` file
+/// format; also embedded in Raft snapshot packages). Additive
+/// `visible`/`open_tx` lines (design §5.4) come after the `file`
+/// lines; parsers ignore lines they do not recognise, and a v1
+/// manifest without the sections parses with empty sections.
+pub(crate) fn manifest_text(manifest: &SnapshotManifest) -> String {
     let mut body = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
     for e in &manifest.entries {
         body.push_str(&format!("file {:08x} {} {}\n", e.crc, e.len, e.path));
     }
+    for v in &manifest.visible {
+        body.push_str(&format!("visible {} {} {}\n", v.table, v.date, v.rows));
+    }
+    for tx in &manifest.open_tx {
+        body.push_str(&format!(
+            "open_tx {} {} {} {} {}\n",
+            tx.txid, tx.table, tx.schema_version, tx.first_seq, tx.next_chunk_seq
+        ));
+        for p in &tx.partitions {
+            body.push_str(&format!(
+                "open_tx_part {} {} {} {} {}\n",
+                tx.txid, p.date, p.placement, p.start_row, p.rows_so_far
+            ));
+        }
+    }
+    body
+}
+
+pub fn write_manifest_file(dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join("snapshot.manifest"), body)?;
+    fs::write(dir.join("snapshot.manifest"), manifest_text(manifest))?;
     Ok(())
 }
 
@@ -230,6 +406,9 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
     let mut seq = 0u64;
     let mut term = 0u64;
     let mut entries = Vec::new();
+    let mut visible = Vec::new();
+    let mut open_tx: Vec<SnapshotOpenTx> = Vec::new();
+    let bad = |what: &str| Error::CorruptLog(format!("bad snapshot manifest {what}"));
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("seq=") {
             seq = v
@@ -259,9 +438,105 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
                 len,
                 crc,
             });
+        } else if let Some(rest) = line.strip_prefix("visible ") {
+            let mut parts = rest.split_whitespace();
+            let table = parts.next().ok_or_else(|| bad("visible line"))?;
+            let date = parts.next().ok_or_else(|| bad("visible line"))?;
+            let rows: u64 = parts
+                .next()
+                .ok_or_else(|| bad("visible line"))?
+                .parse()
+                .map_err(|_| bad("visible rows"))?;
+            if parts.next().is_some() {
+                return Err(bad("visible line"));
+            }
+            visible.push(SnapshotVisible {
+                table: table.to_string(),
+                date: date.to_string(),
+                rows,
+            });
+        } else if let Some(rest) = line.strip_prefix("open_tx_part ") {
+            // Must precede the `open_tx ` arm: the bare prefix
+            // would also match these lines.
+            let mut parts = rest.split_whitespace();
+            let txid: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx_part line"))?
+                .parse()
+                .map_err(|_| bad("open_tx_part txid"))?;
+            let date = parts.next().ok_or_else(|| bad("open_tx_part line"))?;
+            let placement: u8 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx_part line"))?
+                .parse()
+                .map_err(|_| bad("open_tx_part placement"))?;
+            let start_row: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx_part line"))?
+                .parse()
+                .map_err(|_| bad("open_tx_part start"))?;
+            let rows_so_far: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx_part line"))?
+                .parse()
+                .map_err(|_| bad("open_tx_part rows"))?;
+            if parts.next().is_some() {
+                return Err(bad("open_tx_part line"));
+            }
+            let tx = open_tx
+                .iter_mut()
+                .rev()
+                .find(|t| t.txid == txid)
+                .ok_or_else(|| bad("open_tx_part without open_tx"))?;
+            tx.partitions.push(SnapshotOpenTxPartition {
+                date: date.to_string(),
+                placement,
+                start_row,
+                rows_so_far,
+            });
+        } else if let Some(rest) = line.strip_prefix("open_tx ") {
+            let mut parts = rest.split_whitespace();
+            let txid: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx line"))?
+                .parse()
+                .map_err(|_| bad("open_tx txid"))?;
+            let table = parts.next().ok_or_else(|| bad("open_tx line"))?;
+            let schema_version: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx line"))?
+                .parse()
+                .map_err(|_| bad("open_tx schema_version"))?;
+            let first_seq: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx line"))?
+                .parse()
+                .map_err(|_| bad("open_tx first_seq"))?;
+            let next_chunk_seq: u64 = parts
+                .next()
+                .ok_or_else(|| bad("open_tx line"))?
+                .parse()
+                .map_err(|_| bad("open_tx next_chunk_seq"))?;
+            if parts.next().is_some() {
+                return Err(bad("open_tx line"));
+            }
+            open_tx.push(SnapshotOpenTx {
+                txid,
+                table: table.to_string(),
+                schema_version,
+                first_seq,
+                next_chunk_seq,
+                partitions: Vec::new(),
+            });
         }
     }
-    Ok(SnapshotManifest { seq, term, entries })
+    Ok(SnapshotManifest {
+        seq,
+        term,
+        entries,
+        visible,
+        open_tx,
+    })
 }
 
 // Test-only fault hook for the root-swap parent syncs (F-03): fail
@@ -541,6 +816,37 @@ pub fn install_snapshot(
     // persist the base seq leaves a usable engine on the new root
     // (the in-memory applied seq already advanced — only its fsync
     // failed), so no rollback from here.
+    //
+    // Install recovery (§5.4): seed each disk handle's visible map
+    // from the manifest `visible` section. The copied column files
+    // were truncated to exactly these counts at snapshot time, so
+    // the seeded map and the physical files agree; seeding (rather
+    // than trusting the reopen-time physical scan alone) keeps an
+    // unpublished in-place tail that survived in a copied file —
+    // e.g. a partition the snapshot-time truncation did not list —
+    // invisible until the replayed log resolves its tx. Tables or
+    // dates the manifest does not name keep their physical seeding;
+    // a v1 manifest (no section) seeds nothing. Open transactions
+    // need no registry seeding here: the WAL sits at the blocked
+    // `seq`, and replay rebuilds the registry from `seq + 1`
+    // (including in-memory staging, which only replay can rebuild).
+    if !manifest.visible.is_empty() {
+        let mut by_table: HashMap<&str, Vec<(crate::types::Date, usize)>> = HashMap::new();
+        for v in &manifest.visible {
+            if let Ok(date) = crate::types::Date::parse(&v.date) {
+                by_table
+                    .entry(v.table.as_str())
+                    .or_default()
+                    .push((date, v.rows as usize));
+            }
+        }
+        for (table, entries) in by_table {
+            if let Ok(handle) = engine.lookup_table(table) {
+                handle.seed_visible_entries(&entries);
+            }
+        }
+    }
+    state.forget_synced();
     state.set_applied_persisted(manifest.seq)?;
     // Success: remove the old root unless preserving divergence.
     if root_existed && !preserve_diverged {
@@ -657,6 +963,8 @@ mod tests {
                 len: outside_bytes.len() as u64,
                 crc: crc32c(outside_bytes),
             }],
+            visible: Vec::new(),
+            open_tx: Vec::new(),
         };
         assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
         std::fs::write(inside.join("a.txt"), outside_bytes).expect("write inside");
@@ -668,7 +976,112 @@ mod tests {
                 len: outside_bytes.len() as u64,
                 crc: crc32c(outside_bytes),
             }],
+            visible: Vec::new(),
+            open_tx: Vec::new(),
         };
         verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
+    }
+
+    #[test]
+    fn manifest_text_roundtrip_visible_and_open_tx() {
+        let manifest = SnapshotManifest {
+            seq: 42,
+            term: 3,
+            entries: vec![SnapshotEntry {
+                path: "2026.12.11/trades/ts".to_string(),
+                len: 16,
+                crc: 0xdead_beef,
+            }],
+            visible: vec![
+                SnapshotVisible {
+                    table: "trades".to_string(),
+                    date: "2026.12.11".to_string(),
+                    rows: 2,
+                },
+                SnapshotVisible {
+                    table: "trades".to_string(),
+                    date: "2026.12.12".to_string(),
+                    rows: 0,
+                },
+            ],
+            open_tx: vec![SnapshotOpenTx {
+                txid: 900,
+                table: "trades".to_string(),
+                schema_version: 1,
+                first_seq: 40,
+                next_chunk_seq: 2,
+                partitions: vec![
+                    SnapshotOpenTxPartition {
+                        date: "2026.12.11".to_string(),
+                        placement: 2,
+                        start_row: 0,
+                        rows_so_far: 5,
+                    },
+                    SnapshotOpenTxPartition {
+                        date: "2026.12.12".to_string(),
+                        placement: 0,
+                        start_row: 3,
+                        rows_so_far: 1,
+                    },
+                ],
+            }],
+        };
+        let text = manifest_text(&manifest);
+        let parsed = parse_manifest(&text).expect("round-trip parse");
+        assert_eq!(parsed, manifest);
+    }
+
+    #[test]
+    fn manifest_v1_without_sections_parses_empty() {
+        let text = "seq=7\nterm=2\nfile 000000ab 5 a/b\n";
+        let manifest = parse_manifest(text).expect("v1 parse");
+        assert_eq!(manifest.seq, 7);
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.visible.is_empty());
+        assert!(manifest.open_tx.is_empty());
+        // Malformed section lines are loud, not silently dropped.
+        assert!(parse_manifest("seq=1\nterm=1\nvisible trades 2026.12.11\n").is_err());
+        assert!(parse_manifest("seq=1\nterm=1\nopen_tx_part 9 2026.12.11 2 0 1\n").is_err());
+        assert!(parse_manifest("seq=1\nterm=1\nopen_tx nope trades 1 1 0\n").is_err());
+    }
+
+    #[test]
+    fn skipped_rel_staging_inclusion_rules() {
+        let open: HashSet<u64> = [900u64].into_iter().collect();
+        let seg = Path::new("2026.12.11/trades/.seg-900--ts");
+        let seg_start = Path::new("2026.12.11/trades/.seg-900--start");
+        let copy_tmp = Path::new("2026.12.11/trades/.copy-tmp-900/ts");
+        let other_seg = Path::new("2026.12.11/trades/.seg-901--ts");
+        let alter_tmp = Path::new("2026.12.11/trades/.alter-tmp-7/ts");
+        let cluster_tmp = Path::new("trades.cluster.alter-tmp");
+        let journal = Path::new(".tx/copy-900");
+        let live = Path::new("2026.12.11/trades/ts");
+        assert!(!is_skipped_rel(seg, &open), "open tx segment included");
+        assert!(
+            !is_skipped_rel(seg_start, &open),
+            "open tx start meta included"
+        );
+        assert!(
+            !is_skipped_rel(copy_tmp, &open),
+            "open tx copy-tmp included"
+        );
+        assert!(
+            is_skipped_rel(other_seg, &open),
+            "unlisted tx segment skipped"
+        );
+        assert!(
+            is_skipped_rel(alter_tmp, &open),
+            "alter build always skipped"
+        );
+        assert!(
+            is_skipped_rel(cluster_tmp, &open),
+            "cluster alter tmp skipped"
+        );
+        assert!(is_skipped_rel(journal, &open), "standalone journal skipped");
+        assert!(!is_skipped_rel(live, &open), "live column file included");
+        assert!(
+            is_skipped_rel(seg, &HashSet::new()),
+            "no open txs: segment skipped"
+        );
     }
 }

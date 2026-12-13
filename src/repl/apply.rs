@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::record::{row_count_of, slice_columns_tail, LogRecord, RecordKind};
+use super::record::{
+    row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
+};
 use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
@@ -71,11 +73,26 @@ impl crate::Engine {
         // physical partials stay invisible and a replay/rollback
         // reconciles them positionally.
         let mut publishes: Vec<PublishTarget> = Vec::new();
+        let floor = state.as_ref().map_or(0, |s| s.replay_floor());
         match &record.kind {
-            RecordKind::Batch { entries } => {
+            // Re-applying history that is already on disk: only
+            // what rebuilds a still-open transaction runs.
+            kind if record.seq <= floor => {
+                let entries = match kind {
+                    RecordKind::Batch { entries } => entries.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
                 for entry in entries {
-                    publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
+                    if state
+                        .as_ref()
+                        .is_some_and(|s| !s.is_on_disk(record.seq, entry))
+                    {
+                        publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
+                    }
                 }
+            }
+            RecordKind::Batch { entries } => {
+                self.apply_batch_entries_locked(entries, record.term, record.seq, &mut publishes)?;
             }
             kind => publishes.extend(self.apply_kind_locked(kind, record.term, record.seq)?),
         }
@@ -106,6 +123,204 @@ impl crate::Engine {
                     w.wake_streamers();
                 }
             }
+        }
+        // A committed DELETE is the durable point of no return. Persist
+        // `applied_seq` past it so a later restart never replays the
+        // pre-delete appends into a tree that a vacuum-on-seal has
+        // since compacted (their old physical positions no longer
+        // exist, so positional replay would false-reject). Seals only
+        // remove rows when a tombstone is live, i.e. strictly after a
+        // DeleteCommit — checkpointing here covers every filtering
+        // seal. The WAL still owns durability: this is a lag reducer,
+        // not a per-record state fsync (§18 / `checkpoint_applied`).
+        if removes_a_table_name(&record.kind)
+            || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+        {
+            self.checkpoint_applied()?;
+        }
+        Ok(())
+    }
+
+    /// Make everything applied so far durable and record it, so that a
+    /// restart does not replay the log from before this point. Needed
+    /// once a table name is dropped or renamed: the name can be used
+    /// again, and earlier records must not be replayed into the new
+    /// table.
+    pub(crate) fn checkpoint_applied(&self) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        if let Some(root) = self.root() {
+            sync_filesystem(root)?;
+        }
+        state.mark_synced()
+    }
+
+    /// Work out, before anything is replayed or re-applied, which
+    /// transaction records below the on-disk floor to skip. One
+    /// whose table was dropped or renamed away is discarded: the
+    /// name may since belong to another table.
+    pub(crate) fn load_replay_scope(&self) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let Some(wal) = state.wal() else {
+            return Ok(());
+        };
+        let floor = state.replay_floor().min(wal.last_seq());
+        let mut open: std::collections::HashMap<u64, String> = Default::default();
+        let mut settled: std::collections::HashSet<u64> = Default::default();
+        for seq in wal.first_seq().max(1)..=floor {
+            let Some(record) = wal.read_at(seq)? else {
+                return Err(Error::LogGap(format!("replay scan missing seq {seq}")));
+            };
+            let entries = match &record.kind {
+                RecordKind::Batch { entries } => entries.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            for entry in entries {
+                match entry {
+                    RecordKind::TxBegin { txid, table, .. } => {
+                        open.insert(*txid, table.clone());
+                    }
+                    RecordKind::TxCommit { txid, .. } | RecordKind::TxAbort { txid } => {
+                        open.remove(txid);
+                        settled.insert(*txid);
+                    }
+                    other => {
+                        let Some(name) = removed_table_name(other) else {
+                            continue;
+                        };
+                        open.retain(|txid, table| {
+                            let gone = table == name;
+                            if gone {
+                                settled.insert(*txid);
+                                self.discard_tx_of_removed_table(*txid, name);
+                            }
+                            !gone
+                        });
+                    }
+                }
+            }
+        }
+        state.set_replay_scope(floor, settled);
+        Ok(())
+    }
+
+    /// Apply a `Batch` record's entries in order, coalescing runs of
+    /// consecutive `Append` entries that target the same partition
+    /// at contiguous `start_row`s (each entry's `start_row` equal to
+    /// the previous entry's start + row count) into ONE
+    /// [`Self::apply_append`] call over concatenated columns.
+    ///
+    /// Raft's bridge coalesces up to 64 concurrent statements into a
+    /// single `Batch` entry; under small-insert load every entry of
+    /// that batch is typically a 10-row append to the same
+    /// partition, and applying them one by one repeated the schema
+    /// validation, physical-row-count lookup, overlap verification
+    /// preamble and `append_columns_data` (file append + flush) per
+    /// statement — roughly eightfold work on the SM apply path.
+    /// One merged append is positionally equivalent: contiguous
+    /// starts mean the merged rows claim exactly the union of the
+    /// per-entry ranges, the overlap prefix (if any) is the union
+    /// prefix verified by the same routine, and the publish target
+    /// is the final physical end (monotonic publish makes the
+    /// intermediate targets no-ops). Symbols are interned entry by
+    /// entry before the merged append, so dictionary numbering is the
+    /// same as without grouping.
+    ///
+    /// Anything that is not a provably-contiguous same-shape run
+    /// falls back to the per-entry path unchanged: non-Append
+    /// entries, different table/date, gaps or overlaps between
+    /// entries, empty entries, mismatched column counts or column
+    /// variants, and partitions with a sealed (permuted) body —
+    /// where per-entry overlap verification has body/tail split
+    /// semantics a merged prefix does not trivially reproduce.
+    /// Unknown tables / sealed-index errors also fall back, so the
+    /// per-entry path produces its usual `LogGap`/error.
+    fn apply_batch_entries_locked(
+        &self,
+        entries: &[RecordKind],
+        record_term: u64,
+        record_seq: u64,
+        publishes: &mut Vec<PublishTarget>,
+    ) -> Result<()> {
+        let mut i = 0;
+        while i < entries.len() {
+            if let RecordKind::Append {
+                table,
+                date,
+                start_row,
+                columns,
+            } = &entries[i]
+            {
+                let first_rows = row_count_of(columns) as u64;
+                // Grouping is only attempted for an unsealed
+                // partition of a known table (see doc comment).
+                let groupable_partition = match self.lookup_table(table) {
+                    Ok(handle) => {
+                        matches!(self.sealed_parted_index(&handle, *date), Ok(None))
+                    }
+                    Err(_) => false,
+                };
+                if groupable_partition && first_rows > 0 && !columns.is_empty() {
+                    let mut end = i + 1;
+                    let mut total_rows = first_rows;
+                    while end < entries.len() {
+                        let contiguous = match &entries[end] {
+                            RecordKind::Append {
+                                table: t2,
+                                date: d2,
+                                start_row: s2,
+                                columns: c2,
+                            } => {
+                                t2 == table
+                                    && *d2 == *date
+                                    && *s2 == start_row + total_rows
+                                    && !c2.is_empty()
+                                    && row_count_of(c2) > 0
+                                    && append_columns_same_shape(columns, c2)
+                            }
+                            _ => false,
+                        };
+                        if !contiguous {
+                            break;
+                        }
+                        if let RecordKind::Append { columns: c2, .. } = &entries[end] {
+                            total_rows += row_count_of(c2) as u64;
+                        }
+                        end += 1;
+                    }
+                    if end > i + 1 {
+                        let run: Vec<&[ColumnData]> = (i..end)
+                            .map(|k| match &entries[k] {
+                                RecordKind::Append { columns, .. } => columns.as_slice(),
+                                _ => unreachable!("run entries are all Append"),
+                            })
+                            .collect();
+                        if let Some(merged) = concat_append_columns(&run) {
+                            // Dictionary numbers are handed out in
+                            // first-seen order and must match what
+                            // entry-by-entry apply would produce, or
+                            // replicas drift apart. The merged append
+                            // would visit column by column across
+                            // entries, so assign them here first.
+                            for columns in &run {
+                                self.intern_record_symbols(columns)?;
+                            }
+                            publishes.extend(
+                                self.apply_append(table, *date, *start_row, &merged)?
+                                    .into_iter()
+                                    .collect::<Vec<PublishTarget>>(),
+                            );
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            publishes.extend(self.apply_kind_locked(&entries[i], record_term, record_seq)?);
+            i += 1;
         }
         Ok(())
     }
@@ -203,6 +418,20 @@ impl crate::Engine {
                         self.remove_table(name);
                         drop(handle);
                         needs_create = true;
+                    } else if !mismatch
+                        && !handle.is_in_memory()
+                        && handle
+                            .list_dates()
+                            .map(|dates| dates.is_empty())
+                            .unwrap_or(false)
+                    {
+                        // Idempotent re-apply of a CREATE whose table
+                        // is registered (e.g. discovered in-memory or
+                        // restored without partitions) but has no
+                        // on-disk partition yet: materialise the
+                        // epoch partition so the acknowledged CREATE
+                        // stays discoverable after reopen.
+                        handle.ensure_epoch_partition()?;
                     }
                     // Same schema/cluster: idempotent re-apply, no-op.
                 } else {
@@ -381,6 +610,15 @@ impl crate::Engine {
             } => {
                 crate::schema_alter::apply_repair_record(self, *txid, table, *schema_version)?;
             }
+            RecordKind::DeleteCommit {
+                txid,
+                table,
+                schema_version,
+                now_ns: _,
+                partitions,
+            } => {
+                self.apply_delete_commit(*txid, table, *schema_version, partitions)?;
+            }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
             }
@@ -390,6 +628,132 @@ impl crate::Engine {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Apply one `DeleteCommit` (DELETE design §8.3). The WAL record is
+    /// the durable marker: bitmaps and pointers are written here, on the
+    /// leader and every follower through this one path, and replay is
+    /// idempotent. A layout-descriptor mismatch is a fence (reported as
+    /// `CorruptLog`, which makes a streaming follower re-bootstrap from
+    /// a snapshot) — a bitmap is NEVER applied against a different
+    /// layout, because its bits are node-local physical positions
+    /// (§1.7/§8.4.5).
+    fn apply_delete_commit(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[DeletePartitionCommit],
+    ) -> Result<()> {
+        use crate::partition::{
+            current_layout_desc, deleted_bitmap_file_name, live_generation_name,
+            write_deleted_bitmap, DeletedBitmap, DeletedPointer, DeletedState,
+        };
+
+        // Test-only crash point: the record is already WAL-durable, the
+        // in-memory publish has not happened. A restart replays it and
+        // the DELETE completes (all-or-nothing, §2.5/§18).
+        crate::sql::exec::delete_fault_checkpoint(crate::sql::exec::DELETE_FAULT_AFTER_LOG)?;
+
+        // Missing table (dropped meanwhile): poison-skip no-op, exactly
+        // the TX-outcome rule the COPY substrate uses (§8.3). A stale
+        // schema version likewise discards the whole commit (ALTER race,
+        // §12) rather than applying bits computed against another shape.
+        let handle = match self.lookup_table(table) {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        if handle.is_in_memory() {
+            return Err(Error::Unsupported(
+                "DELETE replication is not available on in-memory tables yet".into(),
+            ));
+        }
+        if handle.schema_version() != schema_version {
+            return Ok(());
+        }
+        let root = self.root().ok_or_else(|| {
+            Error::CorruptLog("DeleteCommit on an engine without a data directory".into())
+        })?;
+
+        // Build every partition's files BEFORE the single in-memory
+        // publish, so a reader never observes a prefix (§2.3). Collect
+        // the superseded bitmap files and GC them after the publish.
+        let mut targets: Vec<(crate::types::Date, std::sync::Arc<DeletedState>)> =
+            Vec::with_capacity(partitions.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for part in partitions {
+            let part_root = root.join(part.date.to_string()).join(handle.name());
+            let live_layout = current_layout_desc(&part_root)?;
+            if live_layout != part.layout {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommit layout mismatch on table {table:?} date {}: \
+                     expected {:?}, found {:?}; refusing to apply positions from a \
+                     different layout (snapshot resync required)",
+                    part.date, part.layout, live_layout
+                )));
+            }
+            if part.deleted_count > part.snapshot_end {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommit on {table:?} date {} has deleted_count {} > snapshot_end {}",
+                    part.date, part.deleted_count, part.snapshot_end
+                )));
+            }
+            let physical = handle.row_count_for_date(part.date)? as u64;
+            if part.snapshot_end > physical {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                    part.date, part.snapshot_end, physical
+                )));
+            }
+
+            // Duplicate/replay of this exact commit is a no-op — do not
+            // rewrite the pointer (it may name a later tx on a node whose
+            // log overlaps; seq order still makes the last apply win).
+            if DeletedPointer::read_from(&part_root)?
+                .is_some_and(|p| p.txid == txid && p.layout == part.layout)
+            {
+                continue;
+            }
+            let previous = DeletedPointer::read_from(&part_root)?;
+
+            let gen = live_generation_name(&part_root);
+            let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
+                (
+                    DeletedPointer::for_whole_partition(txid, gen, part.layout, part.snapshot_end),
+                    Vec::new(),
+                )
+            } else {
+                let bm = DeletedBitmap::from_bytes(part.bitmap.clone(), part.snapshot_end as usize)
+                    .map_err(|e| {
+                        Error::CorruptLog(format!(
+                            "DeleteCommit bitmap on {table:?} date {}: {e}",
+                            part.date
+                        ))
+                    })?;
+                (
+                    DeletedPointer::from_bitmap(txid, gen, part.layout, &bm),
+                    part.bitmap.clone(),
+                )
+            };
+            if !bitmap_bytes.is_empty() {
+                write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
+            }
+            pointer.write_atomic(&part_root)?;
+            let state = DeletedState::from_validated(&pointer, bitmap_bytes);
+            targets.push((part.date, std::sync::Arc::new(state)));
+            if let Some(prev) = previous {
+                if prev.txid != txid && prev.bitmap_len > 0 {
+                    superseded.push((part_root.clone(), prev.txid));
+                }
+            }
+        }
+        if !targets.is_empty() {
+            handle.publish_deleted_batch(&targets);
+            for (part_root, prev_txid) in superseded {
+                let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
+            }
+        }
+        Ok(())
     }
 
     /// Positionally apply one Append. Returns the publish target
@@ -1077,8 +1441,9 @@ impl crate::Engine {
             state.set_applied(applied)?;
         }
         if count > 0 {
-            // One persisted-state fsync per startup replay, not per record.
-            let _ = state.persist_state();
+            // Once per startup replay, not per record. The data goes to
+            // disk before the state says it did.
+            self.checkpoint_applied()?;
         }
         Ok(count)
     }
@@ -1605,6 +1970,80 @@ impl crate::Engine {
     fn _schema_types(&self, schema: &[crate::types::ColumnDef]) -> Vec<ColumnType> {
         schema.iter().map(|c| c.ty).collect()
     }
+}
+
+fn removes_a_table_name(kind: &RecordKind) -> bool {
+    match kind {
+        RecordKind::Batch { entries } => entries.iter().any(removes_a_table_name),
+        other => removed_table_name(other).is_some(),
+    }
+}
+
+/// The name a record takes away from its table, if it does.
+pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
+    match kind {
+        RecordKind::DropTable { name } => Some(name),
+        RecordKind::RenameTable { old_name, .. } => Some(old_name),
+        _ => None,
+    }
+}
+
+/// Write out every dirty page of the filesystem holding `root`.
+/// v1 targets Linux; elsewhere this does nothing.
+fn sync_filesystem(root: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let dir = std::fs::File::open(root)?;
+        // SAFETY: `dir` is an open descriptor for the whole call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = root;
+    Ok(())
+}
+
+/// Whether two `Append` column sets have the same shape for
+/// grouping: same column count and the same `ColumnData` variant
+/// per column (so concatenation preserves every entry's per-column
+/// type exactly; anything else must take the per-entry path, which
+/// reports the mismatch the same way it always has).
+fn append_columns_same_shape(a: &[ColumnData], b: &[ColumnData]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
+}
+
+/// Concatenate same-shape `Append` column sets (see
+/// [`append_columns_same_shape`]) column-by-column into one column
+/// set, rows in entry order. `None` if any shape differs (the
+/// caller then falls back to per-entry apply).
+fn concat_append_columns(runs: &[&[ColumnData]]) -> Option<Vec<ColumnData>> {
+    let first = runs.first()?;
+    let mut out: Vec<ColumnData> = first.to_vec();
+    for cols in &runs[1..] {
+        if cols.len() != out.len() {
+            return None;
+        }
+        for (dst, src) in out.iter_mut().zip(cols.iter()) {
+            match (&mut *dst, src) {
+                (ColumnData::Bool(a), ColumnData::Bool(b)) => a.extend_from_slice(b),
+                (ColumnData::Short(a), ColumnData::Short(b)) => a.extend_from_slice(b),
+                (ColumnData::Int(a), ColumnData::Int(b)) => a.extend_from_slice(b),
+                (ColumnData::Long(a), ColumnData::Long(b)) => a.extend_from_slice(b),
+                (ColumnData::Real(a), ColumnData::Real(b)) => a.extend_from_slice(b),
+                (ColumnData::Float(a), ColumnData::Float(b)) => a.extend_from_slice(b),
+                (ColumnData::Symbol(a), ColumnData::Symbol(b)) => a.extend_from_slice(b),
+                (ColumnData::SymbolStr(a), ColumnData::SymbolStr(b)) => a.extend(b.iter().cloned()),
+                (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a.extend_from_slice(b),
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
 }
 
 /// One hashable, comparable cell value used to compare a replayed

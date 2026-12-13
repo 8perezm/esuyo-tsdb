@@ -12,11 +12,12 @@ instead of repeating them.
 
 > **Not yet available on this branch** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-> `ALTER TABLE`, `DELETE` (and `UPDATE`), and additional numeric column
+> `DELETE` (and `UPDATE`), and additional numeric column
 > types beyond the current `LONG`/`DOUBLE`. They return an
-> `0A000` "unsupported" error today. Atomic `COPY` is also not yet in
-> effect: `COPY` currently commits in chunks (see
-> [Loading data with COPY](#loading-data-with-copy)).
+> `0A000` "unsupported" error today. `ALTER TABLE` is supported
+> (`ADD`/`DROP COLUMN`, renames, column type changes; see
+> [Limits](#limits-and-differences-from-postgresql)), and `COPY` is
+> all-or-nothing (see [Loading data with COPY](#loading-data-with-copy)).
 
 ## What this is
 
@@ -186,7 +187,9 @@ db/
   wal/                             write-ahead log segments
 ```
 
-One directory per UTC day per table; that split is what makes
+One directory per UTC day per table (plus an empty
+`1970.01.01/<table>` schema-only partition created at `CREATE TABLE`);
+that split is what makes
 date-range scans cheap, and it is also why `SAMPLE BY`, `LATEST ON` and
 partition sealing below are organized the way they are.
 
@@ -437,7 +440,7 @@ INSERT INTO bars VALUES
   ('2026-12-12 09:30:00', 'AAPL', 193.00,  10);
 
 SEAL TABLE bars FOR DATE '2026-12-11';
--- SEAL TABLE
+-- SEAL TABLE 1
 ```
 
 - `SEAL TABLE t` seals every partition of a clustered table;
@@ -715,10 +718,7 @@ Differences that will bite if you assume stock PostgreSQL behaviour,
 each verified against the code/tests on this branch:
 
 - **Not yet available — being built, do not rely on them:**
-  `ALTER TABLE` (no add/drop/rename/retype columns; the workaround is
-  a new table plus copying data — design:
-  [`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`](design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md)),
-  `DELETE` and `UPDATE` (all reported as unsupported feature, SQLSTATE
+  `DELETE` and `UPDATE` (reported as unsupported feature, SQLSTATE
   `0A000`), and further numeric column types — distinct 2/4-byte
   integer storage, 4-byte `REAL` storage, `NUMERIC`/`DECIMAL(p,s)` and
   `SERIAL` (design:
@@ -726,6 +726,16 @@ each verified against the code/tests on this branch:
   every integer spelling is stored as 8-byte `LONG` and every float
   spelling as 8-byte `DOUBLE`; `NUMERIC`/`DECIMAL`/`SERIAL` as column
   types are unsupported errors.
+- **`ALTER TABLE` is supported** for `ADD COLUMN [IF NOT EXISTS]
+  <name> <type> [DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS]
+  <name>`, `RENAME TO <new-name>`, `RENAME [COLUMN] <col> TO <col>`,
+  `ALTER COLUMN <col> TYPE <type>` and `ALTER COLUMN <col>
+  SET/DROP DEFAULT`, including multiple comma-separated actions in
+  one statement (design:
+  [`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`](design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md)).
+  Column options such as `NOT NULL` are unsupported (`0A000`). A
+  `BOOLEAN` column added without a `DEFAULT` cannot be omitted from
+  later inserts (it has no NULL — see the types bullet below).
 - **Ties have no fixed order.** Where rows tie (for example equal
   timestamps), results that follow storage order, such as `first()`,
   `last()` or `lag()`, can change after a partition is sealed, and can

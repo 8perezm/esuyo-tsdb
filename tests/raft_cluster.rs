@@ -43,19 +43,25 @@ const SECRET: &[u8] = b"raft-cluster-test-secret";
 /// A listener address below the usual ephemeral range, distinct per
 /// call. Nodes are restarted on the same port, and a port the OS also
 /// hands to outgoing connections (which is what binding port 0 returns)
-/// can be taken while the node is down.
+/// can be taken while the node is down. Each test process gets its own
+/// loopback address: every cluster here uses the same secret and node
+/// ids, so a port shared with a concurrent run would join the two.
 fn free_addr() -> String {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    // 10_000 + 19_900 + 1_999 stays below Linux's 32_768.
-    let base = 10_000 + (std::process::id() % 200) * 100;
-    for _ in 0..2_000 {
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let host = if cfg!(target_os = "linux") {
+        format!("127.{a}.{b}.{c}")
+    } else {
+        "127.0.0.1".to_string()
+    };
+    for _ in 0..20_000 {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let port = (base + n % 2_000) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return format!("127.0.0.1:{port}");
+        let port = (10_000 + n % 20_000) as u16;
+        if std::net::TcpListener::bind((host.as_str(), port)).is_ok() {
+            return format!("{host}:{port}");
         }
     }
-    panic!("no free test port from {base}");
+    panic!("no free test port on {host}");
 }
 
 fn make_engine(root: &Path, id: u64) -> (Arc<Engine>, Arc<ReplState>) {
@@ -149,10 +155,20 @@ struct Cluster {
     nodes: Vec<RNode>,
     peers: Vec<(u64, String)>,
     read_mode: RaftReadMode,
+    write_timeout_ms: u64,
 }
 
 impl Cluster {
     async fn start(n: usize, read_mode: RaftReadMode, secret: Option<Vec<u8>>) -> Cluster {
+        Self::start_with_write_timeout(n, read_mode, secret, 10_000).await
+    }
+
+    async fn start_with_write_timeout(
+        n: usize,
+        read_mode: RaftReadMode,
+        secret: Option<Vec<u8>>,
+        write_timeout_ms: u64,
+    ) -> Cluster {
         let mut nodes = Vec::new();
         let mut peers = Vec::new();
         for i in 0..n {
@@ -182,6 +198,7 @@ impl Cluster {
             nodes,
             peers,
             read_mode,
+            write_timeout_ms,
         };
         for idx in 0..cluster.nodes.len() {
             cluster.start_runtime(idx).await;
@@ -193,7 +210,7 @@ impl Cluster {
         // (Re)bind the repl listener (retry: a socket we just aborted
         // may linger in TIME_WAIT for a moment), then start Raft.
         let peers = self.peers.clone();
-        let (mut handle, id, raft_addr, secret, faults, read_mode) = {
+        let (mut handle, id, raft_addr, secret, faults, read_mode, write_timeout_ms) = {
             let node = &self.nodes[idx];
             (
                 None,
@@ -202,6 +219,7 @@ impl Cluster {
                 node.secret.clone(),
                 Arc::clone(&node.faults),
                 self.read_mode,
+                self.write_timeout_ms,
             )
         };
         let mut last_err = String::new();
@@ -241,8 +259,12 @@ impl Cluster {
             read_mode,
             // Explicit generous timeout: the derived default
             // (4x election_max = 2.4s here) is too tight for a commit
-            // round under parallel-suite CPU contention.
-            write_timeout_ms: 10_000,
+            // round under parallel-suite CPU contention. Long
+            // ignored tests (400k COPY) raise it via
+            // `start_with_write_timeout` — a 400k-row commit merge
+            // confirmation legitimately exceeds 10s in debug builds
+            // under server load.
+            write_timeout_ms,
             secret: secret.clone(),
             faults,
         };
@@ -338,7 +360,12 @@ impl Cluster {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "no new leader elected within {timeout:?}"
+                "no new leader elected within {timeout:?} (excluding {exclude}): {}",
+                self.nodes
+                    .iter()
+                    .map(|n| n.diag())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -636,12 +663,48 @@ fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
     map
 }
 
+/// `.attrs` is a per-node cache written when a partition is closed or
+/// evicted, so one replica may have it while another does not yet. A
+/// one-sided file must still tell the truth about that node's column;
+/// when both sides have it, the bytes are compared like any other file.
+fn drop_one_sided_attrs(map: &mut BTreeMap<String, Vec<u8>>, other: &BTreeMap<String, Vec<u8>>) {
+    let one_sided: Vec<String> = map
+        .keys()
+        .filter(|k| k.ends_with("/.attrs") && !other.contains_key(*k))
+        .cloned()
+        .collect();
+    for key in one_sided {
+        let dir = key.trim_end_matches(".attrs").to_string();
+        let text = String::from_utf8_lossy(&map[&key]).into_owned();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let ["sorted", column, "1"] = parts[..] {
+                let bytes = &map[&format!("{dir}{column}")];
+                let values: Vec<i64> = bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
+                    .collect();
+                assert!(
+                    values.windows(2).all(|w| w[0] <= w[1]),
+                    "{key} claims {column} is sorted but it is not"
+                );
+            }
+        }
+        map.remove(&key);
+    }
+}
+
 async fn assert_byte_identical(cluster: &Cluster) {
     // Give page-cache writes a moment to settle, then compare.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let first = state_digest(&cluster.nodes[0].root);
+    let digest = state_digest(&cluster.nodes[0].root);
     for node in &cluster.nodes[1..] {
-        let other = state_digest(&node.root);
+        let mut other = state_digest(&node.root);
+        let mut first = digest.clone();
+        drop_one_sided_attrs(&mut first, &other);
+        drop_one_sided_attrs(&mut other, &digest);
         assert_eq!(
             first.keys().collect::<Vec<_>>(),
             other.keys().collect::<Vec<_>>(),
@@ -3309,9 +3372,27 @@ async fn raft_live_copy_survives_leader_reelection() {
         .await
         .expect("send copy rows");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    // The transaction's begin record and its data chunk are written
+    // separately. Cutting the leader off before the chunk commits would
+    // rightly fail the COPY, so wait until every node has both.
     loop {
-        if cluster.nodes[leader].st().blocked_before_seq() > 0 {
-            break;
+        let st = cluster.nodes[leader].st();
+        let begin = st.blocked_before_seq();
+        if begin > 0 && st.applied_seq() > begin {
+            let rt = cluster.nodes[leader]
+                .runtime
+                .as_ref()
+                .expect("node runtime");
+            let rx = rt.raft_handle().metrics();
+            let metrics = rx.borrow().clone();
+            if metrics.replication.as_ref().is_some_and(|peers| {
+                peers.len() == cluster.nodes.len()
+                    && peers
+                        .values()
+                        .all(|log| log.as_ref().map(|l| l.index) == metrics.last_log_index)
+            }) {
+                break;
+            }
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -3336,12 +3417,37 @@ async fn raft_live_copy_survives_leader_reelection() {
     let interim_term = cluster.nodes[interim].st().term();
     cluster.heal_all();
     // The healed original still calls itself leader of the old term
-    // until it hears from the interim leader.
+    // until it hears from the interim leader, and nobody may vote for
+    // it until its log matches theirs. Equal log lengths do not show
+    // that: its old uncommitted tail can be just as long. Wait for the
+    // interim leader to report every node as matched.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while cluster.nodes[leader].is_leader() || cluster.nodes[leader].st().term() < interim_term {
+    loop {
+        let metrics = {
+            let rt = cluster.nodes[interim]
+                .runtime
+                .as_ref()
+                .expect("node runtime");
+            let rx = rt.raft_handle().metrics();
+            let metrics = rx.borrow().clone();
+            metrics
+        };
+        let matched = metrics.replication.as_ref().is_some_and(|peers| {
+            peers.len() == cluster.nodes.len()
+                && peers
+                    .values()
+                    .all(|log| log.as_ref().map(|l| l.index) == metrics.last_log_index)
+        });
+        if matched
+            && !cluster.nodes[leader].is_leader()
+            && cluster.nodes[leader].st().term() >= interim_term
+        {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "original leader never stepped down: {}",
+            "original leader never stepped down and caught up: {:?} {}",
+            metrics.replication,
             cluster.nodes[leader].diag()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3353,10 +3459,27 @@ async fn raft_live_copy_survives_leader_reelection() {
         }
     }
     cluster.partition(interim);
-    let back = cluster
-        .wait_leader_excluding(interim, Duration::from_secs(30))
-        .await;
-    assert_eq!(back, leader, "only the original leader may campaign");
+    // Ask for the election rather than waiting for a timer: a node that
+    // lost an earlier one may back off for a long time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !cluster.nodes[leader].is_leader() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original leader never re-elected: {}",
+            cluster
+                .nodes
+                .iter()
+                .map(|n| n.diag())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let rt = cluster.nodes[leader]
+            .runtime
+            .as_ref()
+            .expect("node runtime");
+        let _ = rt.raft_handle().trigger().elect().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     // Give the re-elected leader's watcher abort ample time to run.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
@@ -3364,7 +3487,18 @@ async fn raft_live_copy_survives_leader_reelection() {
         "watcher aborted the live COPY tx on its own leader: {}",
         cluster.nodes[leader].diag()
     );
-    let copied = sink.as_mut().finish().await.expect("live COPY must commit");
+    let copied = match sink.as_mut().finish().await {
+        Ok(rows) => rows,
+        Err(e) => panic!(
+            "live COPY must commit: {e:?}; original={leader} interim={interim}: {}",
+            cluster
+                .nodes
+                .iter()
+                .map(|n| n.diag())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
     assert_eq!(copied, 2);
 
     cluster.heal_all();
@@ -3683,4 +3817,488 @@ async fn raft_pg_inserts_no_errors_during_alter() {
         other => panic!("count query failed: {other:?}"),
     }
     cluster.stop_all().await;
+}
+
+// ---------------------------------------------------------------------
+// Phase A4 F3 + large Raft COPY: partition/commit-durability and
+// the >=400k-row Raft COPY with follower snapshot catch-up.
+// ---------------------------------------------------------------------
+
+/// Start pgwire on one node with a configurable COPY chunk size.
+async fn start_pg_chunkn(
+    cluster: &mut Cluster,
+    idx: usize,
+    copy_chunk_rows: usize,
+) -> std::net::SocketAddr {
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        statement_timeout_ms: 0,
+        max_message_bytes: 16 * 1024 * 1024,
+        log_queries: false,
+        replication: Some(cluster.nodes[idx].st()),
+        copy_chunk_rows,
+    };
+    let server = pg_start(cluster.nodes[idx].eng(), cfg)
+        .await
+        .expect("pg start");
+    let addr = server.local_addr();
+    cluster.nodes[idx].pg_addr = Some(addr);
+    cluster.nodes[idx].pg = Some(server);
+    addr
+}
+
+fn sum_n(engine: &Engine) -> i64 {
+    match engine.execute("SELECT SUM(n) FROM trades") {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => *n,
+            Some(Value::Float(f)) => *f as i64,
+            other => panic!("unexpected SUM row {other:?}"),
+        },
+        other => panic!("unexpected SUM result {other:?}"),
+    }
+}
+
+/// F3: partition the leader mid-COPY (FaultControl edge cuts).
+/// The client's finish must fail (never success-with-prefix);
+/// after healing, the new leader's watcher aborts the orphan and
+/// every node converges on zero COPY rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_copy_partitioned_leader_finish_fails_orphan_aborted() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:00:00\t1\n2026-12-11 10:00:01\t2\n",
+        ))
+        .await
+        .expect("send copy rows");
+
+    // Chunk replicated (open tx pins leader + a follower).
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let leader_blocked = cluster.nodes[leader].st().blocked_before_seq() > 0;
+        let follower_blocked = cluster
+            .nodes
+            .iter()
+            .enumerate()
+            .any(|(i, n)| i != leader && n.st().blocked_before_seq() > 0);
+        if leader_blocked && follower_blocked {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "open COPY never replicated: {}",
+            cluster.nodes[leader].diag()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    cluster.partition(leader);
+    // Drive finish concurrently with the majority-side election
+    // (minority-partition precedent): a partitioned leader's
+    // commit/abort waits are bounded by internal deadlines
+    // (bridge write timeout, barrier applied-wait incl. the
+    // synchronous abort's re-check against the uncommitted tail)
+    // and resolve promptly once heal/step-down truncates that
+    // tail. Poll finish while waiting for the new leader, heal,
+    // then require an error — never a success-with-prefix.
+    let finish_fut = sink.as_mut().finish();
+    tokio::pin!(finish_fut);
+    let mut finish_res: Option<Result<u64, tokio_postgres::Error>> = None;
+    let new_leader = tokio::select! {
+        res = &mut finish_fut => {
+            finish_res = Some(res);
+            cluster
+                .wait_leader_excluding(leader, Duration::from_secs(30))
+                .await
+        }
+        nl = cluster.wait_leader_excluding(leader, Duration::from_secs(30)) => nl,
+    };
+    cluster.heal_all();
+    let finish_res = match finish_res {
+        Some(r) => r,
+        None => tokio::time::timeout(Duration::from_secs(90), &mut finish_fut)
+            .await
+            .expect("COPY finish against partitioned leader hung even after heal"),
+    };
+    assert!(
+        finish_res.is_err(),
+        "partitioned leader must not ack a COPY commit: {finish_res:?}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if cluster.nodes[new_leader].st().blocked_before_seq() == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "orphan COPY tx never aborted after heal: {}",
+            cluster.nodes[new_leader].diag()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let new_eng = cluster.nodes[new_leader].eng();
+    assert_eq!(count(&new_eng), 0, "partitioned COPY must land zero rows");
+    insert_batch(&new_eng, 0, 5).expect("insert after orphan abort");
+    for node in &cluster.nodes {
+        wait_count(node, 5, Duration::from_secs(25)).await;
+    }
+    assert_eq!(values(&new_eng), vec![0, 1, 2, 3, 4]);
+    assert_no_failed_nodes(&cluster);
+    drop(client);
+    cluster.stop_all().await;
+}
+
+/// F3: a COPY whose commit is quorum-durable while follower apply
+/// is paused must still publish in full after the leader is
+/// killed and a follower is elected (0-or-full, never prefix).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_copy_commit_durable_survives_leader_kill() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_eng = cluster.nodes[leader].eng();
+    insert_batch(&leader_eng, 0, 5).expect("seed");
+    for node in &cluster.nodes {
+        wait_count(node, 5, Duration::from_secs(20)).await;
+    }
+
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            node.faults.set_apply_paused(true);
+        }
+    }
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:01:00\t100\n2026-12-11 10:01:01\t101\n\
+              2026-12-11 10:01:02\t102\n2026-12-11 10:01:03\t103\n",
+        ))
+        .await
+        .expect("send copy rows");
+    let copied = tokio::time::timeout(Duration::from_secs(30), sink.as_mut().finish())
+        .await
+        .expect("COPY finish hung")
+        .expect("COPY commit must ack while followers are apply-paused");
+    assert_eq!(copied, 4);
+    assert_eq!(count(&leader_eng), 9, "leader applied the full COPY");
+
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(30))
+        .await;
+    for node in &cluster.nodes {
+        node.faults.set_apply_paused(false);
+    }
+    wait_count(&cluster.nodes[new_leader], 9, Duration::from_secs(30)).await;
+
+    cluster.restart_warm(leader).await;
+    for node in &cluster.nodes {
+        wait_count(node, 9, Duration::from_secs(30)).await;
+    }
+    assert_no_failed_nodes(&cluster);
+    let new_eng = cluster.nodes[new_leader].eng();
+    assert_eq!(
+        values(&new_eng),
+        vec![0, 1, 2, 3, 4, 100, 101, 102, 103],
+        "survivors converge on the full committed COPY, never a prefix"
+    );
+    drop(client);
+    cluster.stop_all().await;
+}
+
+/// A4 perf/integration gate: Raft COPY of 400,000 rows with a
+/// follower killed beforehand, then snapshot catch-up of that
+/// follower after the leader purges its log. Asserts the exact
+/// SUM(n) (missing/duplicated rows change it) and prints timings.
+///
+/// Ignored: run explicitly with
+///   cargo test --features server --test raft_cluster -- --ignored raft_copy_400k
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: 400k-row Raft COPY + snapshot catch-up; run with --ignored"]
+async fn raft_copy_400k_rows_follower_snapshot_catchup() {
+    use futures::SinkExt;
+    const ROWS: i64 = 400_000;
+    let mut cluster =
+        Cluster::start_with_write_timeout(3, RaftReadMode::ReadIndex, default_secret(), 60_000)
+            .await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_eng = cluster.nodes[leader].eng();
+    // Scratch table whose inserts advance the log past the
+    // snapshot keep-window later (does not pollute `trades`).
+    leader_eng
+        .execute("CREATE TABLE scratch (ts TIMESTAMP, n LONG)")
+        .expect("create scratch");
+
+    let follower = (0..3).find(|&i| i != leader).expect("follower");
+    let survivor = (0..3)
+        .find(|&i| i != leader && i != follower)
+        .expect("survivor");
+    cluster.kill(follower).await;
+
+    let pg_addr = start_pg_chunkn(&mut cluster, leader, 50_000).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    let t0 = std::time::Instant::now();
+    let mut i: i64 = 0;
+    while i < ROWS {
+        let end = (i + 8192).min(ROWS);
+        let mut payload = String::with_capacity(((end - i) as usize) * 40);
+        for n in i..end {
+            payload.push_str(&format!(
+                "2026-12-11 10:{:02}:{:02}\t{n}\n",
+                (n / 60) % 60,
+                n % 60
+            ));
+        }
+        sink.as_mut()
+            .send(bytes::Bytes::from(payload))
+            .await
+            .expect("send copy rows");
+        i = end;
+    }
+    let copied = sink.as_mut().finish().await.expect("COPY finish");
+    assert_eq!(copied, ROWS as u64);
+    let copy_elapsed = t0.elapsed();
+    eprintln!("[a4-400k] raft COPY of {ROWS} rows finished in {copy_elapsed:?}");
+    wait_count(&cluster.nodes[survivor], ROWS, Duration::from_secs(90)).await;
+    let want_sum = ROWS * (ROWS - 1) / 2;
+    assert_eq!(sum_n(&leader_eng), want_sum, "leader SUM(n) exact");
+
+    // Advance + snapshot + purge on the leader so the rejoined
+    // follower cannot catch up from the log alone.
+    let leader_root = cluster.nodes[leader].root.clone();
+    let leader_meta_path = leader_root.parent().expect("root parent").join(format!(
+        "{}.raft_meta.json",
+        leader_root
+            .file_name()
+            .expect("root name")
+            .to_string_lossy()
+    ));
+    let leader_purged = |path: &PathBuf| -> u64 {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        let Some(at) = text.find("\"purged\":{") else {
+            return 0;
+        };
+        let tail = &text[at..];
+        let Some(iat) = tail.find("\"index\":") else {
+            return 0;
+        };
+        let num: String = tail[iat + 8..]
+            .chars()
+            .skip_while(|c| *c == ' ')
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        num.parse().unwrap_or(0)
+    };
+    let t1 = std::time::Instant::now();
+    let mut scratch_n: i64 = 0;
+    for round in 0..10 {
+        for _ in 0..40 {
+            leader_eng
+                .execute(&format!(
+                    "INSERT INTO scratch VALUES ('2026-12-11 10:00:00', {scratch_n})"
+                ))
+                .expect("advance log");
+            scratch_n += 1;
+        }
+        if let Some(rt) = &cluster.nodes[leader].runtime {
+            let _ = rt.trigger_snapshot().await;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if leader_purged(&leader_meta_path) > 20 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if leader_purged(&leader_meta_path) > 20 {
+            break;
+        }
+        assert!(
+            round < 9,
+            "leader never purged log entries (purged index={})",
+            leader_purged(&leader_meta_path)
+        );
+    }
+    assert!(
+        leader_purged(&leader_meta_path) > 20,
+        "expected purged log on leader, purged index={}",
+        leader_purged(&leader_meta_path)
+    );
+
+    cluster.restart_warm(follower).await;
+    wait_count(&cluster.nodes[follower], ROWS, Duration::from_secs(90)).await;
+    wait_applied(
+        &cluster.nodes[follower],
+        cluster.nodes[leader].applied(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(
+        sum_n(&cluster.nodes[follower].eng()),
+        want_sum,
+        "snapshot-caught-up follower SUM(n) exact"
+    );
+    assert_no_failed_nodes(&cluster);
+    eprintln!(
+        "[a4-400k] snapshot catch-up of follower {} done in {:?}; total elapsed {:?}",
+        cluster.nodes[follower].id,
+        t1.elapsed(),
+        t0.elapsed()
+    );
+    drop(client);
+    cluster.stop_all().await;
+}
+
+/// Every node restarts from disk after a COPY followed by more writes
+/// to the same partition, and after a table name was dropped and used
+/// again. Raft re-applies from the last persisted position, over data
+/// that may already be newer than the records.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_nodes_restart_after_copy_and_recreate() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY trades FROM STDIN")
+        .await
+        .expect("copy_in");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2026-12-11 10:00:00\t1\n2026-12-11 10:00:01\t2\n2026-12-11 10:00:02\t3\n",
+    ))
+    .await
+    .expect("send");
+    sink.finish().await.expect("finish");
+    let engine = cluster.nodes[leader].eng();
+    for sql in [
+        "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 4)",
+        "CREATE TABLE other (ts TIMESTAMP, n LONG)",
+        "INSERT INTO other VALUES ('2026-12-11 09:00:00', 1)",
+        "DROP TABLE other",
+        "CREATE TABLE other (ts TIMESTAMP, n LONG)",
+        "INSERT INTO other VALUES ('2026-12-11 12:00:00', 2)",
+    ] {
+        engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(engine);
+    drop(client);
+    cluster.nodes[leader]
+        .pg
+        .take()
+        .expect("pg")
+        .shutdown()
+        .await;
+    for node in &cluster.nodes {
+        wait_count(node, 4, Duration::from_secs(20)).await;
+    }
+    for i in 0..3 {
+        cluster.restart_cold(i).await;
+        wait_count(&cluster.nodes[i], 4, Duration::from_secs(30)).await;
+    }
+    cluster.wait_leader(Duration::from_secs(30)).await;
+    for node in &cluster.nodes {
+        wait_count(node, 4, Duration::from_secs(20)).await;
+    }
+    assert_no_failed_nodes(&cluster);
+    assert_byte_identical(&cluster).await;
+}
+
+/// The persisted applied position is written lazily, so after a crash a
+/// node may re-apply a COPY over data that later writes already extended.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_node_reapplies_copy_over_newer_data() {
+    use futures::SinkExt;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY trades FROM STDIN")
+        .await
+        .expect("copy_in");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2026-12-11 10:00:00\t1\n2026-12-11 10:00:01\t2\n2026-12-11 10:00:02\t3\n",
+    ))
+    .await
+    .expect("send");
+    sink.finish().await.expect("finish");
+    cluster.nodes[leader]
+        .eng()
+        .execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00', 4)")
+        .expect("insert");
+    drop(client);
+    cluster.nodes[leader]
+        .pg
+        .take()
+        .expect("pg")
+        .shutdown()
+        .await;
+    for node in &cluster.nodes {
+        wait_count(node, 4, Duration::from_secs(20)).await;
+    }
+    let follower = (leader + 1) % 3;
+    cluster.kill(follower).await;
+    let path = cluster.nodes[follower].root.join(".repl_state");
+    cluster.nodes[follower].engine = None;
+    cluster.nodes[follower].state = None;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let rewound: Vec<&str> = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("applied_seq=") {
+                    "applied_seq=0"
+                } else if l.starts_with("synced_seq=") {
+                    // As after a crash before anything was checkpointed.
+                    "synced_seq=0"
+                } else {
+                    l
+                }
+            })
+            .collect();
+        std::fs::write(&path, rewound.join("\n") + "\n").expect("rewind");
+    }
+    let root = cluster.nodes[follower].root.clone();
+    let id = cluster.nodes[follower].id;
+    let (engine, state) = make_engine(&root, id);
+    cluster.nodes[follower].engine = Some(engine);
+    cluster.nodes[follower].state = Some(state);
+    cluster.restart_warm(follower).await;
+    wait_count(&cluster.nodes[follower], 4, Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_no_failed_nodes(&cluster);
+    assert_byte_identical(&cluster).await;
 }

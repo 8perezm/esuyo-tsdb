@@ -234,8 +234,8 @@ impl TxOutcomes {
 pub(crate) type PublishTarget = (Arc<TableHandle>, Date, usize);
 
 /// Per-partition chunk plan from Phase A: `(date, placement,
-/// start_row, prior_rows, chunk_rows)`.
-type ChunkPlan = Vec<(Date, TxPlacement, u64, u64, u64)>;
+/// start_row, prior_rows, chunk_rows, already_landed)`.
+type ChunkPlan = Vec<(Date, TxPlacement, u64, u64, u64, bool)>;
 
 /// One still-open tx found by the Raft startup WAL scan.
 struct WalScanOpenTx {
@@ -260,6 +260,14 @@ impl crate::Engine {
 
     fn tx_outcome_peek(&self, txid: u64) -> Option<TxOutcome> {
         self.tx_outcomes_lock().peek(txid)
+    }
+
+    /// Later records of this transaction are ignored.
+    pub(crate) fn discard_tx_of_removed_table(&self, txid: u64, table: &str) {
+        self.tx_record_outcome(
+            txid,
+            TxOutcome::SchemaChanged(format!("table {table:?} was dropped or renamed")),
+        );
     }
 
     fn tx_record_outcome(&self, txid: u64, outcome: TxOutcome) {
@@ -302,6 +310,41 @@ impl crate::Engine {
         let mut ids: Vec<u64> = self.tx_registry_lock().txs.keys().copied().collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Point-in-time copy of every open transaction's staging
+    /// state for a snapshot manifest's `open_tx` section (design
+    /// §5.4; task A4). Read under the registry lock; the caller
+    /// (`create_snapshot`) additionally holds the repl write lock,
+    /// so no chunk land/commit/abort can interleave in replicated
+    /// modes. Sorted by txid, partitions by date.
+    pub(crate) fn snapshot_open_txs(&self) -> Vec<crate::repl::snapshot::SnapshotOpenTx> {
+        let reg = self.tx_registry_lock();
+        let mut out: Vec<crate::repl::snapshot::SnapshotOpenTx> = reg
+            .txs
+            .values()
+            .map(|tx| crate::repl::snapshot::SnapshotOpenTx {
+                txid: tx.txid,
+                table: tx.table.clone(),
+                schema_version: tx.schema_version,
+                first_seq: tx.first_seq,
+                next_chunk_seq: tx.next_chunk_seq,
+                partitions: tx
+                    .partitions
+                    .iter()
+                    .map(
+                        |(date, st)| crate::repl::snapshot::SnapshotOpenTxPartition {
+                            date: date.to_string(),
+                            placement: st.placement.tag(),
+                            start_row: st.start_row,
+                            rows_so_far: st.rows_so_far,
+                        },
+                    )
+                    .collect(),
+            })
+            .collect();
+        out.sort_by_key(|t| t.txid);
+        out
     }
 
     /// Register a live COPY frontend for `txid` on this node
@@ -409,6 +452,19 @@ impl crate::Engine {
             .lookup_table(table)
             .map(|h| h.schema_version())
             .unwrap_or(CURRENT_SCHEMA_VERSION);
+        if schema_version < current_version {
+            // The table was altered after this transaction began: it
+            // was resolved before the ALTER, which a restart replays
+            // over, or it fails at commit anyway. Skip its records.
+            self.tx_record_outcome(
+                txid,
+                TxOutcome::SchemaChanged(format!(
+                    "tx {txid} began at schema_version {schema_version}, \
+                     current is {current_version}"
+                )),
+            );
+            return Ok(());
+        }
         if schema_version != current_version {
             return Err(Error::LogGap(format!(
                 "TX_BEGIN schema_version {schema_version} != current {current_version}"
@@ -791,20 +847,30 @@ impl crate::Engine {
             let mut plan = Vec::with_capacity(partitions.len());
             for part in partitions {
                 let rows = Self::validate_tx_columns(&handle, &part.columns)?;
-                if !handle.is_in_memory() && handle.is_closed(part.date) {
-                    return Err(Error::PartitionClosed(part.date));
-                }
                 let prior = tx
                     .partitions
                     .get(&part.date)
                     .map(|st| st.rows_so_far)
                     .unwrap_or(0);
+                // A restart can replay a chunk onto a partition that
+                // was sealed afterwards. Its rows are there already;
+                // a live chunk for a sealed partition is refused here
+                // or at commit.
+                let mut landed = false;
+                if !handle.is_in_memory() && handle.is_closed(part.date) {
+                    let end = part.start_row + prior + rows as u64;
+                    landed = handle.row_count_for_date(part.date)? as u64 >= end;
+                    if !landed {
+                        return Err(Error::PartitionClosed(part.date));
+                    }
+                }
                 plan.push((
                     part.date,
                     part.placement,
                     part.start_row,
                     prior,
                     rows as u64,
+                    landed,
                 ));
             }
             (handle, plan)
@@ -820,7 +886,8 @@ impl crate::Engine {
                 .txs
                 .get_mut(&txid)
                 .ok_or_else(|| Error::LogGap(format!("tx {txid} vanished mid-chunk-land")))?;
-            for (part, &(date, _pl, _start, prior, _rows)) in partitions.iter().zip(plan.iter()) {
+            for (part, &(date, _pl, _start, prior, _rows, _)) in partitions.iter().zip(plan.iter())
+            {
                 let st = tx
                     .partitions
                     .entry(date)
@@ -840,14 +907,19 @@ impl crate::Engine {
             // auto-seal — permuting — a partition whose invisible
             // tail a later abort truncates positionally. Released
             // on abort/discard (after the truncate) and at commit.
-            for part in partitions
+            for (part, _) in partitions
                 .iter()
-                .filter(|p| p.placement == TxPlacement::InPlace)
+                .zip(plan.iter())
+                .filter(|(p, entry)| p.placement == TxPlacement::InPlace && !entry.5)
             {
                 handle.set_auto_seal_hold(part.date, true);
             }
-            for (part, &(_date, _pl, _start, prior, _rows)) in partitions.iter().zip(plan.iter()) {
-                self.land_disk_partition_chunk(&handle, txid, part.date, part, prior)?;
+            for (part, &(_date, _pl, _start, prior, _rows, landed)) in
+                partitions.iter().zip(plan.iter())
+            {
+                if !landed {
+                    self.land_disk_partition_chunk(&handle, txid, part.date, part, prior)?;
+                }
             }
         }
         // Fault point 1 sits between land and acknowledgement: a
@@ -873,7 +945,7 @@ impl crate::Engine {
                     tx.next_chunk_seq
                 )));
             }
-            for &(date, placement, start_row, _prior, rows) in plan.iter() {
+            for &(date, placement, start_row, _prior, rows, _) in plan.iter() {
                 let st = tx
                     .partitions
                     .entry(date)
@@ -909,6 +981,36 @@ impl crate::Engine {
     // -----------------------------------------------------------------------
     // Discard / abort cleanup
     // -----------------------------------------------------------------------
+
+    /// Whether every partition already shows the rows this commit would
+    /// publish. A restart replays the log over newer state, where the
+    /// transaction was merged long ago and later writes added rows after
+    /// it. A first apply has at most the rows before the transaction
+    /// visible, so it never matches; neither does a half-done merge,
+    /// which leaves some column short.
+    fn tx_already_merged(
+        &self,
+        handle: &TableHandle,
+        partitions: &[TxPartitionCommit],
+    ) -> Result<bool> {
+        for part in partitions {
+            let end = part.start_row.saturating_add(part.row_count);
+            let Some(part_root) = self.tx_partition_root(handle.name(), part.date) else {
+                return Ok(false);
+            };
+            let storage = partition::resolve_storage_dir(&part_root);
+            for def in handle.schema() {
+                let want = end.saturating_mul(def.require_fixed_width()? as u64);
+                if !std::fs::metadata(storage.join(&def.name)).is_ok_and(|m| m.len() >= want) {
+                    return Ok(false);
+                }
+            }
+            if part.row_count == 0 || (handle.row_count_for_date(part.date)? as u64) < end {
+                return Ok(false);
+            }
+        }
+        Ok(!partitions.is_empty())
+    }
 
     fn delete_staging_files_for(&self, handle: &TableHandle, txid: u64, date: Date) {
         if let Some(root) = self.tx_partition_root(handle.name(), date) {
@@ -1086,6 +1188,21 @@ impl crate::Engine {
                      current is {current}"
                 )),
             );
+            self.tx_rebuild_blocked();
+            self.tx_drain_pending()?;
+            return Ok(Vec::new());
+        }
+        if !handle.is_in_memory() && self.tx_already_merged(&handle, partitions)? {
+            // Nothing to move. Drop the staging and the registry entry
+            // without the truncation an abort would do.
+            self.tx_registry_lock().txs.remove(&txid);
+            for part in partitions {
+                if part.placement == TxPlacement::InPlace {
+                    handle.set_auto_seal_hold(part.date, false);
+                }
+                self.delete_staging_files_for(&handle, txid, part.date);
+            }
+            self.tx_record_outcome(txid, TxOutcome::Committed);
             self.tx_rebuild_blocked();
             self.tx_drain_pending()?;
             return Ok(Vec::new());
@@ -1763,6 +1880,14 @@ impl crate::Engine {
                 other => kinds.push(other),
             }
             for kind in kinds {
+                // A table dropped or renamed away before the on-disk
+                // floor took its transactions' rows with it; the name
+                // may now be another table's.
+                if record.seq <= state.replay_floor() {
+                    if let Some(name) = crate::repl::apply::removed_table_name(kind) {
+                        open.retain(|_, tx| tx.table != name);
+                    }
+                }
                 match kind {
                     crate::repl::record::RecordKind::TxBegin { txid, table, .. } => {
                         saw_tx = true;

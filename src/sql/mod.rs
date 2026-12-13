@@ -37,6 +37,12 @@ pub mod value;
 
 pub use cancel::CancelToken;
 pub use catalog::{SymSnapshot, TableHandle};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use exec::{
+    arm_delete_pause_for, delete_fault_checkpoint_disarm, delete_pause_reached,
+    release_delete_pause, set_delete_fault,
+};
+pub use exec::{DELETE_FAULT_AFTER_LOG, DELETE_FAULT_BEFORE_LOG};
 pub use pg_compat::{Prepared, ResultColumnDesc};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use tx::set_tx_fault;
@@ -330,6 +336,7 @@ impl Engine {
             let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
             state.attach_wal(wal);
         }
+        self.load_replay_scope()?;
         if state.is_raft_mode() {
             // Raft mode: never replay the WAL wholesale at startup —
             // an uncommitted tail must not be applied. Openraft's

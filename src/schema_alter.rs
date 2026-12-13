@@ -661,42 +661,45 @@ fn type_err(msg: String) -> Error {
     Error::TypeError(msg)
 }
 
-/// Float/real → smallint implicit conversion: trunc-toward-zero
-/// (the §4.4 matrix's float→long rule), NaN→NULL sentinel, and a
-/// range check on the truncated value — the type minimum itself
+/// Float/real → smallint implicit conversion: rounds half to even
+/// (as `CAST` does), NaN→NULL sentinel, and a
+/// range check on the rounded value — the type minimum itself
 /// (`-32768.0`, the NULL sentinel) and anything beyond the maximum
 /// is `22003`, never a silent NULL or wrap.
-fn trunc_checked_short(f: f64) -> Result<i16> {
+fn round_checked_short(f: f64) -> Result<i16> {
     if f.is_nan() {
         return Ok(SHORT_NULL);
     }
-    let t = f.trunc();
+    // Round half to even, as `CAST`, PostgreSQL and kdb+ do.
+    let t = f.round_ties_even();
     if t <= -32_768.0 || t >= 32_768.0 {
         return Err(Error::Overflow("smallint out of range".to_string()));
     }
     Ok(t as i16)
 }
 
-/// [`trunc_checked_short`] for `Int` targets.
-fn trunc_checked_int(f: f64) -> Result<i32> {
+/// [`round_checked_short`] for `Int` targets.
+fn round_checked_int(f: f64) -> Result<i32> {
     if f.is_nan() {
         return Ok(INT_NULL);
     }
-    let t = f.trunc();
+    // Round half to even, as `CAST`, PostgreSQL and kdb+ do.
+    let t = f.round_ties_even();
     if t <= -2_147_483_648.0 || t >= 2_147_483_648.0 {
         return Err(Error::Overflow("integer out of range".to_string()));
     }
     Ok(t as i32)
 }
 
-/// [`trunc_checked_short`] for `Long` targets: the truncated value
+/// [`round_checked_short`] for `Long` targets: the truncated value
 /// must not be the `LONG_NULL` sentinel nor beyond `i64::MAX`
 /// (no saturating cast — overflow is `22003`).
-fn trunc_checked_long(f: f64) -> Result<i64> {
+fn round_checked_long(f: f64) -> Result<i64> {
     if f.is_nan() {
         return Ok(LONG_NULL);
     }
-    let t = f.trunc();
+    // Round half to even, as `CAST`, PostgreSQL and kdb+ do.
+    let t = f.round_ties_even();
     if t <= -9_223_372_036_854_775_808.0 || t >= 9_223_372_036_854_775_808.0 {
         return Err(Error::Overflow("bigint out of range".to_string()));
     }
@@ -765,8 +768,8 @@ fn scalar_to_short(s: &Scalar) -> Result<i16> {
                 checked_short(*n)?
             }
         }
-        Scalar::Real(f) => trunc_checked_short(f64::from(*f))?,
-        Scalar::Float(f) => trunc_checked_short(*f)?,
+        Scalar::Real(f) => round_checked_short(f64::from(*f))?,
+        Scalar::Float(f) => round_checked_short(*f)?,
         Scalar::Numeric(None) => SHORT_NULL,
         Scalar::Numeric(Some(d)) => checked_short(decimal_to_i64_round(d)?)?,
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
@@ -797,8 +800,8 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
                 checked_int(*n)?
             }
         }
-        Scalar::Real(f) => trunc_checked_int(f64::from(*f))?,
-        Scalar::Float(f) => trunc_checked_int(*f)?,
+        Scalar::Real(f) => round_checked_int(f64::from(*f))?,
+        Scalar::Float(f) => round_checked_int(*f)?,
         Scalar::Numeric(None) => INT_NULL,
         Scalar::Numeric(Some(d)) => checked_int(decimal_to_i64_round(d)?)?,
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
@@ -810,7 +813,7 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
     })
 }
 
-/// To long: float/real trunc-toward-zero with a range check
+/// To long: float/real round half to even with a range check
 /// (NaN→NULL; the minimum and overflow are `22003`, never a silent
 /// NULL from a saturating cast), bool 0/1, integer widening,
 /// timestamp/long identity bits.
@@ -832,8 +835,8 @@ fn scalar_to_long(s: &Scalar) -> Result<i64> {
             }
         }
         Scalar::Long(n) => *n,
-        Scalar::Real(f) => trunc_checked_long(f64::from(*f))?,
-        Scalar::Float(f) => trunc_checked_long(*f)?,
+        Scalar::Real(f) => round_checked_long(f64::from(*f))?,
+        Scalar::Float(f) => round_checked_long(*f)?,
         Scalar::Numeric(None) => LONG_NULL,
         Scalar::Numeric(Some(d)) => checked_long(decimal_to_i64_round(d)?)?,
         Scalar::Timestamp(n) => *n,
@@ -1293,8 +1296,17 @@ fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
 fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
     let mut min = usize::MAX;
     for def in schema {
-        let width = def.require_fixed_width()? as u64;
+        // Missing or empty files need no width: an absent column
+        // (e.g. a freshly ADDed NUMERIC column) contributes nothing,
+        // and an empty file reads as 0 rows even for a variable-tier
+        // numeric column, so a never-populated partition can be
+        // ALTERed without requiring fixed-width storage for it.
         if let Ok(meta) = fs::metadata(dir.join(&def.name)) {
+            if meta.len() == 0 {
+                min = 0;
+                continue;
+            }
+            let width = def.require_fixed_width()? as u64;
             min = min.min((meta.len() / width) as usize);
         }
     }
@@ -1541,6 +1553,13 @@ fn append_converted_range(
     count: usize,
     using_plans: &HashMap<u32, crate::sql::expr::Expr>,
 ) -> Result<()> {
+    // Zero-row vacuous materialisation: with no rows to convert,
+    // no value bytes are produced — in particular a fixed-tier
+    // NUMERIC target (whose materialisation is otherwise
+    // unsupported) needs no NULL-sentinel bytes for an empty range.
+    if count == 0 {
+        return Ok(());
+    }
     match action {
         ColAction::Fill { default } => {
             let row = default_row_bytes(final_def, default, &ctx.interner)?;
@@ -1735,7 +1754,12 @@ fn build_partition(
                     linked[i] = true;
                 } else {
                     let mut f = File::create(&dst)?;
-                    write_repeated(&mut f, &null_bytes(fdef)?, rows0)?;
+                    // Zero rows: no NULL bytes to write (and none
+                    // exist for NUMERIC); the empty file is the
+                    // correct materialisation.
+                    if rows0 > 0 {
+                        write_repeated(&mut f, &null_bytes(fdef)?, rows0)?;
+                    }
                     f.sync_all()?;
                 }
             }
@@ -2405,6 +2429,14 @@ fn rollback_all(
 /// NOTE (DELETE.md §4.6 hook): the `.layout` descriptor epoch
 /// bump belongs at the `flip_current` call inside
 /// [`publish_partition`] — the single generation-flip path.
+/// Whether `part_root` carries a live tombstone pointer with at
+/// least one deleted row (validated load — a corrupt live
+/// pointer is a hard error, never read as "no tombstones").
+fn partition_has_live_tombstones(part_root: &Path, schema: &[ColumnDef]) -> Result<bool> {
+    let rows = crate::partition::live_partition_rows(part_root, schema) as u64;
+    Ok(crate::partition::load_deleted_state(part_root, rows)?.is_some_and(|s| s.deleted_count > 0))
+}
+
 fn publish_and_swap(
     engine: &crate::Engine,
     ctx: &AlterCtx,
@@ -2427,6 +2459,24 @@ fn publish_and_swap(
         }
     };
     let partitions = scan_partitions(&root, &spec.table);
+    // Tombstone guard (DELETE design §22 interim): ALTER rewrite
+    // preserves positions, so a committed bitmap could be carried
+    // forward — but doing so is rollback-sensitive (a rolled-back
+    // publish must not strand a rewritten pointer), so live
+    // ALTERs refuse while tombstones are present. Checked here,
+    // under commit_guard before any conversion, to close the
+    // race against a DELETE that committed after the leader's
+    // early check (its gen/layout recheck then aborts cleanly).
+    // Sealing vacuums the tombstones away and unblocks ALTER.
+    for (date, part_root) in &partitions {
+        if partition_has_live_tombstones(part_root, old_handle.schema())? {
+            return Err(Error::Unsupported(format!(
+                "ALTER TABLE {:?} is refused while tombstone deletions are present \
+                 on partition {date}; SEAL the table to vacuum them first",
+                spec.table
+            )));
+        }
+    }
     for (date, _) in &partitions {
         old_handle.flush_disk_date(*date)?;
     }
@@ -2548,7 +2598,24 @@ fn publish_fs(root: &Path, ctx: &AlterCtx, spec: &AlterSpec) -> Result<()> {
     let cluster_before = fs::read(&cluster_path).ok();
     let result = (|| {
         for (date, part_root) in &partitions {
+            // Recovery carry-forward (design §22.2): the journal
+            // is a durable commit, so refusing here would brick
+            // the open. ALTER preserves row order/count, so a
+            // pointer that was LIVE before the flip is rebound to
+            // the new generation/layout after it — bitmap bytes
+            // and snapshot_end unchanged. An inert pointer stays
+            // inert (recovery GCs it) and is never resurrected.
+            let ptr_before = crate::partition::DeletedPointer::read_from(part_root)?;
+            let was_live = ptr_before
+                .as_ref()
+                .is_some_and(|p| p.gen_name == crate::partition::live_generation_name(part_root));
             publish_partition(ctx, spec, table_id, part_root, *date, None)?;
+            if was_live {
+                let mut ptr = ptr_before.expect("checked above");
+                ptr.gen_name = crate::partition::live_generation_name(part_root);
+                ptr.layout = crate::partition::current_layout_desc(part_root)?;
+                ptr.write_atomic(part_root)?;
+            }
         }
         write_cluster_config(root, &spec.table, spec.final_cluster_by.as_deref())
     })();
