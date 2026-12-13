@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "fault-inject"))]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 

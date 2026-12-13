@@ -385,6 +385,10 @@ pub struct InsertPlan {
     pub target_columns: Option<Vec<String>>,
     /// Row source.
     pub source: InsertSource,
+    /// `RETURNING` projection over the inserted rows (empty = no
+    /// RETURNING clause). Planned against the target table schema;
+    /// pgjdbc's generated-keys support appends `RETURNING *`.
+    pub returning: Vec<ProjectionItem>,
 }
 
 /// Where `INSERT` rows come from.
@@ -2659,9 +2663,6 @@ fn plan_insert(
     ins: &sast::Insert,
     base_ctx: &PlanCtx,
 ) -> Result<LogicalPlan> {
-    if ins.returning.is_some() {
-        return unsupported("INSERT ... RETURNING");
-    }
     if ins.on.is_some() {
         return unsupported("INSERT ... ON CONFLICT");
     }
@@ -2733,10 +2734,96 @@ fn plan_insert(
         }
         None => InsertSource::Query(Box::new(plan_query(engine, source_ast, base_ctx)?)),
     };
+    let returning = match &ins.returning {
+        None => Vec::new(),
+        Some(items) => {
+            // Plan RETURNING items against the target table schema
+            // (pgjdbc generated keys appends `RETURNING *`).
+            let schema = engine.lookup_table(&table)?.schema().to_vec();
+            let columns: Vec<CombinedColumn> = schema
+                .iter()
+                .map(|def| CombinedColumn {
+                    qualifier: table.clone(),
+                    underlying: None,
+                    name: def.name.clone(),
+                    ty: SqlType::from_column_type(def.ty),
+                })
+                .collect();
+            let mut aggregates: Vec<AggregateDef> = Vec::new();
+            let mut windows: Vec<WindowDef> = Vec::new();
+            let empty_aliases: HashMap<String, Expr> = HashMap::new();
+            let mut projection: Vec<ProjectionItem> = Vec::new();
+            for item in items {
+                match item {
+                    sast::SelectItem::UnnamedExpr(ast) => {
+                        let mut planner = ExprPlanner {
+                            depth: 0,
+                            columns: &columns,
+                            engine,
+                            ctx: base_ctx,
+                            aliases: &empty_aliases,
+                            alias_mode: false,
+                            aggregates: &mut aggregates,
+                            windows: &mut windows,
+                            allow_window: false,
+                        };
+                        let planned = planner.plan(ast, false)?;
+                        let name = default_output_name(ast, &planned);
+                        projection.push(ProjectionItem {
+                            expr: planned,
+                            name,
+                        });
+                    }
+                    sast::SelectItem::ExprWithAlias { expr, alias } => {
+                        let mut planner = ExprPlanner {
+                            depth: 0,
+                            columns: &columns,
+                            engine,
+                            ctx: base_ctx,
+                            aliases: &empty_aliases,
+                            alias_mode: false,
+                            aggregates: &mut aggregates,
+                            windows: &mut windows,
+                            allow_window: false,
+                        };
+                        let planned = planner.plan(expr, false)?;
+                        projection.push(ProjectionItem {
+                            expr: planned,
+                            name: norm_ident(alias),
+                        });
+                    }
+                    sast::SelectItem::Wildcard(opts) => {
+                        check_wildcard_options(opts)?;
+                        expand_wildcard(&columns, None, &mut projection)?;
+                    }
+                    sast::SelectItem::QualifiedWildcard(kind, opts) => {
+                        check_wildcard_options(opts)?;
+                        match kind {
+                            sast::SelectItemQualifiedWildcardKind::ObjectName(qualifier) => {
+                                let wanted = object_name_last(qualifier)?;
+                                expand_wildcard(&columns, Some(&wanted), &mut projection)?;
+                            }
+                            sast::SelectItemQualifiedWildcardKind::Expr(_) => {
+                                return unsupported("expression wildcards in RETURNING")
+                            }
+                        }
+                    }
+                    sast::SelectItem::ExprWithAliases { .. } => {
+                        return unsupported("multi-alias RETURNING items")
+                    }
+                }
+            }
+            if projection.is_empty() {
+                return type_error("RETURNING list is empty");
+            }
+            projection
+        }
+    };
     Ok(LogicalPlan::Insert(Box::new(InsertPlan {
         table,
         target_columns,
         source,
+        returning,
     })))
 }
 
@@ -2885,8 +2972,92 @@ fn plan_query_body(
             }));
             apply_outer_order_limit(engine, qp, order_by, limit_clause, ctx)
         }
+        sast::SetExpr::Values(values) => {
+            let qp = plan_values_query(engine, values, ctx)?;
+            apply_outer_order_limit(engine, qp, order_by, limit_clause, ctx)
+        }
         _ => unsupported("non-SELECT query bodies (VALUES/TABLE/... in query position)"),
     }
+}
+
+/// Plan a `VALUES` query body (standalone, parenthesized, or as a
+/// set-operation operand — psql's describe queries use
+/// `... UNION ALL VALUES (<oid>)`). Each row becomes a FROM-less
+/// select projecting its planned constant expressions; multiple
+/// rows fold into `UNION ALL` with per-column type unification,
+/// mirroring the set-operation rules.
+fn plan_values_query(
+    engine: &crate::Engine,
+    values: &sast::Values,
+    ctx: &PlanCtx,
+) -> Result<QueryPlan> {
+    if values.rows.is_empty() {
+        return type_error("VALUES list is empty");
+    }
+    let width = values.rows[0].len();
+    if width == 0 {
+        return type_error("VALUES row is empty");
+    }
+    let mut out_types: Option<Vec<SqlType>> = None;
+    let mut folded: Option<QueryPlan> = None;
+    for row in &values.rows {
+        if row.len() != width {
+            return type_error("VALUES lists must all be the same length");
+        }
+        let mut projection: Vec<ProjectionItem> = Vec::with_capacity(width);
+        for (i, e) in row.iter().enumerate() {
+            let planned = plan_value_expr(engine, e, ctx)?;
+            projection.push(ProjectionItem {
+                expr: planned,
+                name: format!("column{}", i + 1),
+            });
+        }
+        let row_types: Vec<SqlType> = projection.iter().map(|p| p.expr.ty()).collect();
+        out_types = Some(match out_types {
+            None => row_types,
+            Some(prev) => {
+                let mut unified = Vec::with_capacity(width);
+                for (a, b) in prev.iter().zip(row_types.iter()) {
+                    unified.push(unify_union_types(*a, *b)?);
+                }
+                unified
+            }
+        });
+        let select = SelectPlan {
+            table: None,
+            schema: Vec::new(),
+            source: None,
+            columns: Vec::new(),
+            projection,
+            where_expr: None,
+            group_by: Vec::new(),
+            having: None,
+            aggregates: Vec::new(),
+            distinct: false,
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
+            referenced_columns: std::collections::BTreeSet::new(),
+            is_aggregate: false,
+            sample_by: None,
+            latest_on: None,
+            windows: Vec::new(),
+        };
+        let qp = QueryPlan::Select(Box::new(select));
+        folded = Some(match folded {
+            None => qp,
+            Some(left) => QueryPlan::Union(Box::new(UnionPlan {
+                left: Box::new(left),
+                right: Box::new(qp),
+                all: true,
+                output_types: out_types.clone().unwrap_or_default(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: 0,
+            })),
+        });
+    }
+    Ok(folded.expect("VALUES rows verified non-empty"))
 }
 
 fn plan_set_operand(
@@ -2900,6 +3071,7 @@ fn plan_set_operand(
         )?))),
         sast::SetExpr::Query(inner) => plan_query(engine, inner, ctx),
         sast::SetExpr::SetOperation { .. } => plan_query_body(engine, expr, None, None, ctx),
+        sast::SetExpr::Values(values) => plan_values_query(engine, values, ctx),
         _ => unsupported("UNION operand must be a SELECT"),
     }
 }
@@ -5157,6 +5329,50 @@ impl<'a> ExprPlanner<'a> {
             }
             other => return unsupported(format!("binary operator {other}")),
         };
+        // Intervals have no engine type. They are only meaningful in
+        // TIMESTAMP ± interval (or interval + TIMESTAMP): fold the literal
+        // to its nanosecond LONG length here, where the other operand's
+        // type is known. Doing this in the syntactic rewrite silently made
+        // `long_col + interval '1 day'` valid; every other combination
+        // must keep its Unsupported/TypeError. `extract`/`date_part` over
+        // an interval literal are self-typed and stay in pg_compat.
+        if matches!(mapped, BinaryOp::Plus | BinaryOp::Minus) {
+            let left_ns = super::pg_compat::interval_literal_ns(left_ast);
+            let right_ns = super::pg_compat::interval_literal_ns(right_ast);
+            if left_ns.is_some() || right_ns.is_some() {
+                let (other, interval_on_left) = match (left_ns, right_ns) {
+                    (Some(_), Some(_)) => {
+                        return type_error("operator is not defined for interval and interval")
+                    }
+                    (Some(_), None) => (self.plan(right_ast, allow_agg)?, true),
+                    (None, Some(_)) => (self.plan(left_ast, allow_agg)?, false),
+                    (None, None) => unreachable!("at least one interval literal"),
+                };
+                if other.ty() != SqlType::Timestamp {
+                    return type_error(format!(
+                        "operator {mapped:?} is not defined for interval and {}",
+                        other.ty()
+                    ));
+                }
+                // Only interval + TIMESTAMP (not interval - TIMESTAMP).
+                if interval_on_left && mapped == BinaryOp::Minus {
+                    return type_error("operator is not defined for interval and timestamp");
+                }
+                let ns = left_ns.or(right_ns).expect("one interval literal");
+                let folded = Expr::Literal(Value::Long(ns));
+                let (left, right) = if interval_on_left {
+                    (folded, other)
+                } else {
+                    (other, folded)
+                };
+                return Ok(Expr::Binary {
+                    op: mapped,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    ty: SqlType::Timestamp,
+                });
+            }
+        }
         let left = self.plan(left_ast, allow_agg)?;
         let right = self.plan(right_ast, allow_agg)?;
         // Unknown-typed text literals coerce to the other side's
@@ -6057,7 +6273,7 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 3))?;
                 SqlType::Text
             }
-            "array_upper" => {
+            "array_upper" | "array_length" => {
                 arity((2, 2))?;
                 SqlType::Long
             }

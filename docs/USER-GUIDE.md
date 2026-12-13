@@ -163,7 +163,15 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 Statements autocommit: there are no real transactions. `BEGIN` /
 `COMMIT` / `ROLLBACK` are accepted and the transaction-status byte is
 tracked, but a write is visible immediately and `ROLLBACK` does not
-undo it (it raises a WARNING notice if the transaction wrote). See
+undo it (it raises a WARNING notice if the transaction wrote).
+`SAVEPOINT name` / `RELEASE SAVEPOINT name` /
+`ROLLBACK TO [SAVEPOINT] name` are likewise accepted but are no-ops:
+they record nothing and undo nothing (like `ROLLBACK` here), so any
+write applied since the savepoint stays applied. Only the aborted
+state behaves like PostgreSQL: after an error inside a transaction,
+statements are rejected with `25P02` until `ROLLBACK` (or
+`ROLLBACK TO SAVEPOINT`, which clears the aborted state like
+PostgreSQL without undoing writes). See
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -733,8 +741,11 @@ each verified against the code/tests on this branch:
 - **No real transactions.** Autocommit underneath; `ROLLBACK` does not
   undo applied writes (a WARNING is sent when the transaction wrote),
   and a failed transaction rejects statements with `25P02` until
-  `ROLLBACK`. `BEGIN READ ONLY` pinning exists at the gateway, but the
-  engine does not enforce read-only.
+  `ROLLBACK`. `SAVEPOINT` / `RELEASE SAVEPOINT` /
+  `ROLLBACK TO SAVEPOINT` are accepted no-ops that undo nothing (only
+  the aborted state is cleared, as in PostgreSQL). `BEGIN READ ONLY`
+  pinning exists at the gateway, but the engine does not enforce
+  read-only.
 - **Unsupported SQL:** `MERGE`, `RIGHT`/`FULL` joins, correlated
   subqueries in general (narrow catalog-query rewrites for psql/JDBC
   exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)), recursive CTEs,
