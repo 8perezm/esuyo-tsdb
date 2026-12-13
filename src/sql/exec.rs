@@ -6358,18 +6358,35 @@ struct DirectChunk {
 /// The owned `String` clones per row remain (the result-column
 /// representation owns its strings).
 fn symbol_ids_to_text(s: &[u32], dict: &SymSnapshot) -> Vec<Option<String>> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut last: Option<(u32, Option<String>)> = None;
-    for &x in s {
-        if x == SYMBOL_NULL {
-            out.push(None);
-        } else if matches!(&last, Some((id, _)) if *id == x) {
-            out.push(last.as_ref().and_then(|(_, v)| v.clone()));
-        } else {
-            let v = dict.get(x);
-            last = Some((x, v.clone()));
-            out.push(v);
+    fn seq(s: &[u32], dict: &SymSnapshot) -> Vec<Option<String>> {
+        let mut out = Vec::with_capacity(s.len());
+        let mut last: Option<(u32, Option<String>)> = None;
+        for &x in s {
+            if x == SYMBOL_NULL {
+                out.push(None);
+            } else if matches!(&last, Some((id, _)) if *id == x) {
+                out.push(last.as_ref().and_then(|(_, v)| v.clone()));
+            } else {
+                let v = dict.get(x);
+                last = Some((x, v.clone()));
+                out.push(v);
+            }
         }
+        out
+    }
+    // Large columns: the per-row owned-String clones dominate and
+    // parallelise cleanly (each chunk keeps its own run memo; output
+    // order is preserved by the indexed collect). Small columns keep
+    // the plain sequential path (no rayon join overhead).
+    if s.len() < 32_768 {
+        return seq(s, dict);
+    }
+    let chunk_len = (s.len() / 8).max(1);
+    let parts: Vec<Vec<Option<String>>> =
+        s.par_chunks(chunk_len).map(|c| seq(c, dict)).collect();
+    let mut out = Vec::with_capacity(s.len());
+    for part in parts {
+        out.extend(part);
     }
     out
 }
@@ -6941,12 +6958,48 @@ pub fn execute_select<'a>(
                     .collect();
                 run_select(plan, &sources, Some(&sels), dict, now_ns, stats)
             } else {
-                let mut snapshots: Vec<Arc<crate::Partition>> = Vec::new();
-                let mut snap_rows: Vec<usize> = Vec::new();
-                for date in &scanned_dates {
-                    let snap = handle.disk_snapshot(*date)?;
-                    snap_rows.push(snap.row_count);
-                    snapshots.push(snap.partition);
+                let conjuncts = where_conjuncts(plan);
+                // Snapshot + attribute selection per partition in one
+                // parallel pass: the two sequential loops made every
+                // all-partition query (e.g. a cold-symbol aggregate
+                // over 20 daily partitions) pay ~170us of serial
+                // open/selection latency per partition before the
+                // scan even started. Order is preserved (indexed
+                // collect); `disk_snapshot`'s own locking still
+                // serialises template refreshes internally where
+                // required, selections overlap freely.
+                let built: Vec<Result<(Arc<crate::Partition>, usize, SourceSelection)>> =
+                    scanned_dates
+                        .par_iter()
+                        .map(|date| {
+                            let snap = handle.disk_snapshot(*date)?;
+                            let source = PartitionSource::Disk {
+                                partition: snap.partition.as_ref(),
+                                row_count: snap.row_count,
+                            };
+                            let sel = attr_selection(
+                                &handle,
+                                *date,
+                                &plan.schema,
+                                &source,
+                                handle.designated_ts_index(),
+                                &pruning,
+                                &conjuncts,
+                                dict_ref,
+                                now_ns,
+                                engine.use_attributes(),
+                            );
+                            Ok((snap.partition, snap.row_count, sel))
+                        })
+                        .collect();
+                let mut snapshots: Vec<Arc<crate::Partition>> = Vec::with_capacity(built.len());
+                let mut snap_rows: Vec<usize> = Vec::with_capacity(built.len());
+                let mut sels: Vec<SourceSelection> = Vec::with_capacity(built.len());
+                for item in built {
+                    let (partition, rc, sel) = item?;
+                    snapshots.push(partition);
+                    snap_rows.push(rc);
+                    sels.push(sel);
                 }
                 let mut sources: Vec<PartitionSource<'_>> = Vec::new();
                 for (partition, &rc) in snapshots.iter().zip(snap_rows.iter()) {
@@ -6955,25 +7008,6 @@ pub fn execute_select<'a>(
                         row_count: rc,
                     });
                 }
-                let conjuncts = where_conjuncts(plan);
-                let mut sels: Vec<SourceSelection> = sources
-                    .iter()
-                    .zip(scanned_dates.iter())
-                    .map(|(source, date)| {
-                        attr_selection(
-                            &handle,
-                            *date,
-                            &plan.schema,
-                            source,
-                            handle.designated_ts_index(),
-                            &pruning,
-                            &conjuncts,
-                            dict_ref,
-                            now_ns,
-                            engine.use_attributes(),
-                        )
-                    })
-                    .collect();
                 if engine.use_attributes() {
                     if let Some((desc, k)) = topk_shape(plan, handle.designated_ts_index()) {
                         let designated = handle.designated_ts_index();
@@ -7519,29 +7553,42 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
 
 /// Typed [`RelCol`] -> [`ResultColumn`] conversion for
 /// [`try_plain_relation_result`]; `None` on a kind mismatch.
-fn relcol_to_result_column(col: &RelCol, ty: SqlType, dict: &SymSnapshot) -> Option<ResultColumn> {
+/// `n` caps the converted prefix (the caller converts only the
+/// rows the OFFSET/LIMIT slice can keep, after its keep-all and
+/// already-ordered checks over the full relation have passed).
+fn relcol_to_result_column(
+    col: &RelCol,
+    ty: SqlType,
+    dict: &SymSnapshot,
+    n: usize,
+) -> Option<ResultColumn> {
     Some(match (col, ty) {
-        (RelCol::Bool(v), SqlType::Bool) => ResultColumn::Bool(v.clone()),
+        (RelCol::Bool(v), SqlType::Bool) => {
+            ResultColumn::Bool(v.iter().take(n).copied().collect())
+        }
         (RelCol::Long(v), SqlType::Long) => ResultColumn::Long(
             v.iter()
+                .take(n)
                 .map(|&x| if x == LONG_NULL { None } else { Some(x) })
                 .collect(),
         ),
         (RelCol::Float(v), SqlType::Float) => ResultColumn::Float(
             v.iter()
+                .take(n)
                 .map(|&x| if x.is_nan() { None } else { Some(x) })
                 .collect(),
         ),
         (RelCol::Timestamp(v), SqlType::Timestamp) => ResultColumn::Timestamp(
             v.iter()
+                .take(n)
                 .map(|&x| if x == i64::MIN { None } else { Some(x) })
                 .collect(),
         ),
         (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            ResultColumn::Text(symbol_ids_to_text(v, dict))
+            ResultColumn::Text(symbol_ids_to_text(&v[..n.min(v.len())], dict))
         }
         (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            ResultColumn::Text(v.clone())
+            ResultColumn::Text(v[..n.min(v.len())].to_vec())
         }
         _ => return None,
     })
@@ -7711,9 +7758,17 @@ fn try_plain_relation_result(
             }
         }
     }
+    // Convert only the prefix the OFFSET/LIMIT slice can keep: the
+    // keep-all WHERE and already-ordered checks above ran over the
+    // full relation, so the first `take` rows are exactly the rows
+    // `slice_result_columns` would retain after a full conversion.
+    let take = match plan.limit {
+        Some(l) => plan.offset.saturating_add(l).min(rel.len),
+        None => rel.len,
+    };
     let mut cols: Vec<ResultColumn> = Vec::with_capacity(proj_idx.len());
     for (item, &idx) in plan.projection.iter().zip(&proj_idx) {
-        match relcol_to_result_column(&rel.cols[idx], item.expr.ty(), dict) {
+        match relcol_to_result_column(&rel.cols[idx], item.expr.ty(), dict, take) {
             Some(col) => cols.push(col),
             None => return Ok(None),
         }
@@ -8291,6 +8346,153 @@ fn compute_window_column_fast(
         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
     }
     let _ = &part_col;
+
+    // Identity-order fast path (Q11 shape): plain Float argument,
+    // rows already grouped by the (symbol) partition key and already
+    // ordered by the order key within each group — clustered storage
+    // usually guarantees this for a symbol slice, but it is verified
+    // here with adjacent-pair passes, never assumed. The kernels
+    // then run directly over contiguous slices with exactly the
+    // generic path's prefix-sum arithmetic (no permutation
+    // build/clone, no per-row enum dispatch). Any shape or ordering
+    // mismatch falls through to the generic code below.
+    if def.ty == SqlType::Float && default_col.is_none() {
+        let float_arg: Option<&[f64]> = match &arg_col {
+            Some(WinCol::F(v)) if v.len() >= n => Some(*v),
+            _ => None,
+        };
+        let func_ok = matches!(def.func, WindowFunc::Lag | WindowFunc::Lead)
+            || (matches!(
+                def.func,
+                WindowFunc::Agg(AggFunc::Avg | AggFunc::Sum)
+            ) && matches!(&def.frame, Some(fr) if fr.rows));
+        if let (Some(vals), true) = (float_arg, func_ok) {
+            // Segments: storage-order runs of equal partition key
+            // (symbol ids non-decreasing, NULL group last — the same
+            // group order the counting-sort permutation produces;
+            // SYMBOL_NULL == u32::MAX sorts after every real id).
+            let segments: Option<Vec<(usize, usize)>> = match &part_col {
+                None => Some(vec![(0, n)]),
+                Some(WinCol::S(ids)) if ids.len() >= n => {
+                    let mut segs: Vec<(usize, usize)> = Vec::new();
+                    let mut start = 0usize;
+                    let mut grouped = true;
+                    for row in 1..n {
+                        let (prev, cur) = (ids[row - 1], ids[row]);
+                        if cur < prev {
+                            grouped = false;
+                            break;
+                        }
+                        if cur != prev {
+                            segs.push((start, row));
+                            start = row;
+                        }
+                    }
+                    if grouped {
+                        segs.push((start, n));
+                        Some(segs)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            // Storage order == sorted order within every segment.
+            let ordered = match (&order, &segments) {
+                (None, Some(_)) => true,
+                (Some((ocol, desc, nulls_first)), Some(segs)) => {
+                    let nffe = (*nulls_first).unwrap_or(*desc);
+                    let oriented = |row: usize| -> (u8, u64) {
+                        match ocol.packed(row) {
+                            None => (if nffe { 0 } else { 1 }, 0),
+                            Some(p) => (if nffe { 1 } else { 0 }, if *desc { !p } else { p }),
+                        }
+                    };
+                    let mut ok = true;
+                    for &(gs, ge) in segs {
+                        let mut prev: Option<(u8, u64)> = None;
+                        for row in gs..ge {
+                            let cur = oriented(row);
+                            if let Some(pv) = prev {
+                                if cur < pv {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            prev = Some(cur);
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    ok
+                }
+                _ => false,
+            };
+            if let (Some(segs), true) = (segments, ordered) {
+                let mut outv = vec![f64::NAN; n];
+                if matches!(def.func, WindowFunc::Lag | WindowFunc::Lead) {
+                    let is_lag = matches!(def.func, WindowFunc::Lag);
+                    let off = def.offset as i64;
+                    for &(gs, ge) in &segs {
+                        let m = (ge - gs) as i64;
+                        for i in 0..m {
+                            let target = if is_lag { i - off } else { i + off };
+                            if target >= 0 && target < m {
+                                let v = vals[gs + target as usize];
+                                outv[gs + i as usize] =
+                                    if v.is_nan() { f64::NAN } else { v };
+                            }
+                        }
+                    }
+                } else if let WindowFunc::Agg(func) = &def.func {
+                    let is_avg = matches!(func, AggFunc::Avg);
+                    let fr = def.frame.as_ref().unwrap();
+                    for &(gs, ge) in &segs {
+                        let m = ge - gs;
+                        // Identical recurrence to the generic path:
+                        // pref[i+1] = pref[i] + (x or 0), cnt likewise.
+                        let mut pref = vec![0f64; m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for i in 0..m {
+                            let x = vals[gs + i];
+                            let (v, c) = if x.is_nan() { (0.0, 0u64) } else { (x, 1u64) };
+                            pref[i + 1] = pref[i] + v;
+                            cnt[i + 1] = cnt[i] + c;
+                        }
+                        let mi = m as i64;
+                        for i in 0..m {
+                            let ii = i as i64;
+                            let l_raw = match &fr.start {
+                                FrameBound::UnboundedPreceding => 0,
+                                FrameBound::Preceding(k) => ii - *k as i64,
+                                FrameBound::CurrentRow => ii,
+                                FrameBound::Following(k) => ii + *k as i64,
+                                FrameBound::UnboundedFollowing => mi,
+                            };
+                            let r_raw = match &fr.end {
+                                FrameBound::UnboundedPreceding => -1,
+                                FrameBound::Preceding(k) => ii - *k as i64,
+                                FrameBound::CurrentRow => ii,
+                                FrameBound::Following(k) => ii + *k as i64,
+                                FrameBound::UnboundedFollowing => mi - 1,
+                            };
+                            if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
+                                let l = l_raw.max(0) as usize;
+                                let r = r_raw.min(mi - 1) as usize;
+                                let c = cnt[r + 1] - cnt[l];
+                                if c > 0 {
+                                    let s = pref[r + 1] - pref[l];
+                                    outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                }
+                            }
+                        }
+                    }
+                }
+                return Some(RelCol::Float(outv));
+            }
+        }
+    }
 
     let mut out = RelCol::empty_like(def.ty);
     if n == 0 {
@@ -14541,8 +14743,43 @@ fn try_asof_direct(
     let in_memory = handle.is_in_memory();
     let mem_guard;
     let mut disk_partitions: Vec<Arc<crate::Partition>> = Vec::new();
+    /// Right-side timestamp storage for one partition. Disk
+    /// partitions borrow the mmap slice (the owning `Arc<Partition>`
+    /// travels with it): the gallop/binary searches touch only the
+    /// matched symbols' slices, so copying every partition's whole
+    /// ts column (100M i64 at 1B scale, plus a page fault per page)
+    /// was pure overhead. In-memory partitions keep their owned copy.
+    enum TsData {
+        Owned(Vec<i64>),
+        Borrowed {
+            _owner: Arc<crate::Partition>,
+            // Address (not raw pointer) so `DirectPart` stays `Sync`
+            // for the parallel match closures; the cast back happens
+            // in `as_slice` under the same safety argument.
+            addr: usize,
+            len: usize,
+        },
+    }
+    impl TsData {
+        fn as_slice(&self) -> &[i64] {
+            match self {
+                TsData::Owned(v) => v.as_slice(),
+                TsData::Borrowed { addr, len, .. } => {
+                    // SAFETY: `_owner` keeps the `Partition` (and its
+                    // mmap) alive for exactly as long as this
+                    // `TsData`; `addr`/`len` were taken from
+                    // `Partition::timestamp_column` on that owner and
+                    // truncated to the snapshot row count, matching
+                    // the old owned-copy semantics. The slice never
+                    // outlives `&self`, and snapshot mmaps are
+                    // read-only for the query's lifetime.
+                    unsafe { std::slice::from_raw_parts(*addr as *const i64, *len) }
+                }
+            }
+        }
+    }
     struct DirectPart {
-        ts: Vec<i64>,
+        ts: TsData,
         gi: Option<Arc<crate::attributes::GroupIndex>>,
         pi: Option<Arc<crate::attributes::PartedIndex>>,
         whole_sorted: bool,
@@ -14602,7 +14839,7 @@ fn try_asof_direct(
                 }
             };
             parts.push(DirectPart {
-                ts,
+                ts: TsData::Owned(ts),
                 gi,
                 pi,
                 whole_sorted: sorted_whole,
@@ -14618,8 +14855,8 @@ fn try_asof_direct(
             };
             let part = snap.partition.as_ref();
             let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
-            let ts = match part.timestamp_column(&time_col_name) {
-                Ok(v) => v.to_vec(),
+            let ts_full = match part.timestamp_column(&time_col_name) {
+                Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let rows = match part.row_count() {
@@ -14655,10 +14892,13 @@ fn try_asof_direct(
                 }
             };
             disk_partitions.push(Arc::clone(&snap.partition));
-            let mut ts = ts;
-            ts.truncate(rows.min(ts.len()));
+            let n = rows.min(ts_full.len());
             parts.push(DirectPart {
-                ts,
+                ts: TsData::Borrowed {
+                    _owner: Arc::clone(&snap.partition),
+                    addr: ts_full.as_ptr() as usize,
+                    len: n,
+                },
                 gi,
                 pi,
                 whole_sorted: sorted_whole,
@@ -14846,7 +15086,7 @@ fn try_asof_direct(
                             // Range skip (whole-sorted partitions): all
                             // ts after the bound => no candidate here.
                             if part.whole_sorted {
-                                if let Some(&first) = part.ts.first() {
+                                if let Some(&first) = part.ts.as_slice().first() {
                                     let none_here = if effective_strict {
                                         first >= lt
                                     } else {
@@ -14876,7 +15116,7 @@ fn try_asof_direct(
                                 // ts-ascending; first ts past the bound
                                 // means no candidate in this partition.
                                 if let AsofSeq::Range(r) = &seq {
-                                    if let Some(&f) = part.ts.get(r.start) {
+                                    if let Some(&f) = part.ts.as_slice().get(r.start) {
                                         let none_here =
                                             if effective_strict { f >= lt } else { f > lt };
                                         if none_here {
@@ -14885,19 +15125,19 @@ fn try_asof_direct(
                                     }
                                 }
                                 examined += u64::from((seq.len() as u64).ilog2()) + 1;
-                                let ub = seq.upper_bound(&part.ts, lt, effective_strict);
+                                let ub = seq.upper_bound(part.ts.as_slice(), lt, effective_strict);
                                 ub.checked_sub(1).map(|k| seq.pos_at(k))
                             } else {
                                 examined += u64::from((part.rows as u64).ilog2()) + 1;
                                 let ub = if effective_strict {
-                                    part.ts.partition_point(|&t| t < lt)
+                                    part.ts.as_slice().partition_point(|&t| t < lt)
                                 } else {
-                                    part.ts.partition_point(|&t| t <= lt)
+                                    part.ts.as_slice().partition_point(|&t| t <= lt)
                                 };
                                 ub.checked_sub(1)
                             };
                             let Some(pos) = cand_pos else { continue };
-                            let t = part.ts.get(pos).copied().unwrap_or(i64::MIN);
+                            let t = part.ts.as_slice().get(pos).copied().unwrap_or(i64::MIN);
                             if t == i64::MIN {
                                 continue;
                             }
