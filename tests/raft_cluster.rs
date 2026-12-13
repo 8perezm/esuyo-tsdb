@@ -3316,37 +3316,31 @@ async fn raft_live_copy_survives_leader_reelection() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Cycle partitions until the original leader wins a new term.
+    // Move leadership away, then back to the original leader in a new
+    // term. Openraft draws each node's election timeout once, so
+    // cycling partitions until the original happens to win never ends
+    // when it drew the longest; only the original may campaign for the
+    // second election.
     // Follower-side watcher aborts hang in their barriers (apply
     // paused, chunk entries unapplied), so only the re-elected
     // leader's watcher can act on the open transaction.
-    let mut reelected = false;
-    for _attempt in 0..12 {
-        let cur = match cluster.leader_idx() {
-            Some(i) => i,
-            None => cluster.wait_leader(Duration::from_secs(20)).await,
-        };
-        cluster.partition(cur);
-        let new_leader = cluster
-            .wait_leader_excluding(cur, Duration::from_secs(30))
-            .await;
-        if new_leader == leader {
-            reelected = true;
-            break;
+    cluster.partition(leader);
+    let interim = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(30))
+        .await;
+    cluster.heal_all();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            let rt = node.runtime.as_ref().expect("node runtime");
+            rt.raft_handle().runtime_config().elect(false);
         }
-        cluster.heal_all();
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert!(
-        reelected,
-        "original leader never re-elected: {}",
-        cluster
-            .nodes
-            .iter()
-            .map(|n| n.diag())
-            .collect::<Vec<_>>()
-            .join(" | ")
-    );
+    cluster.partition(interim);
+    let back = cluster
+        .wait_leader_excluding(interim, Duration::from_secs(30))
+        .await;
+    assert_eq!(back, leader, "only the original leader may campaign");
     // Give the re-elected leader's watcher abort ample time to run.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
