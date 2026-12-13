@@ -676,6 +676,18 @@ impl crate::Engine {
                 Self::land_mem_partition_chunk(st, &handle, &part.columns, prior)?;
             }
         } else {
+            // Hold auto-seal on every in-place partition BEFORE any
+            // bytes land: a later append to a newer partition (in
+            // this chunk or a following record) would otherwise
+            // auto-seal — permuting — a partition whose invisible
+            // tail a later abort truncates positionally. Released
+            // on abort/discard (after the truncate) and at commit.
+            for part in partitions
+                .iter()
+                .filter(|p| p.placement == TxPlacement::InPlace)
+            {
+                handle.set_auto_seal_hold(part.date, true);
+            }
             for (part, &(_date, _pl, _start, prior, _rows)) in partitions.iter().zip(plan.iter()) {
                 self.land_disk_partition_chunk(&handle, txid, part.date, part, prior)?;
             }
@@ -756,7 +768,13 @@ impl crate::Engine {
             for (date, st) in &tx.partitions {
                 match st.placement {
                     TxPlacement::InPlace if !handle.is_in_memory() => {
-                        handle.truncate_partition_date(*date, st.start_row)?;
+                        // Truncate first, then release the auto-seal
+                        // hold taken at chunk land (even on error:
+                        // the tx is already deregistered, so a leaked
+                        // hold would suppress sealing forever).
+                        let discarded = handle.truncate_partition_date(*date, st.start_row);
+                        handle.set_auto_seal_hold(*date, false);
+                        discarded?;
                     }
                     _ => {}
                 }
@@ -1078,6 +1096,20 @@ impl crate::Engine {
                 self.delete_staging_files_for(&handle, txid, part.date);
             }
             reg.txs.remove(&txid);
+        }
+        // Release the auto-seal holds taken at chunk land for this
+        // tx's in-place partitions (the tail is published now, so
+        // sealing it — including by the deferred-seal drain below —
+        // is safe). Abort/discard paths release in
+        // `tx_discard_registered`; failure returns above keep the
+        // hold because the tx stays open.
+        if !is_mem {
+            for part in partitions
+                .iter()
+                .filter(|p| p.placement == TxPlacement::InPlace)
+            {
+                handle.set_auto_seal_hold(part.date, false);
+            }
         }
         self.tx_record_outcome(txid, TxOutcome::Committed);
         self.tx_rebuild_blocked();

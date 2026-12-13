@@ -13,7 +13,7 @@ relaunched node exits immediately (e.g. the openraft startup error
 
 Env: ESUYO_TARGET (cargo target dir holding release binaries),
 ESUYO_RESTART_ROOT (work root), ESUYO_RESTART_ROUNDS (default 30),
-ESUYO_RESTART_SEED_ROWS (default 700; must exceed the 500-log
+ESUYO_RESTART_SEED_ROWS (default 5700; must exceed the 5000-log
 snapshot policy so snapshot+purge compaction has happened before
 the first kill), ESUYO_RESTART_PER_ROUND (default 20).
 Kills only its own processes, by PID.
@@ -41,7 +41,7 @@ RAFT = {1: 16681, 2: 16682, 3: 16683}
 GW = 16691
 SECRET = b"raft-restart-repro-secret"
 ROUNDS = int(os.environ.get("ESUYO_RESTART_ROUNDS", "30"))
-SEED_ROWS = int(os.environ.get("ESUYO_RESTART_SEED_ROWS", "700"))
+SEED_ROWS = int(os.environ.get("ESUYO_RESTART_SEED_ROWS", "5700"))
 PER_ROUND = int(os.environ.get("ESUYO_RESTART_PER_ROUND", "20"))
 
 
@@ -299,7 +299,7 @@ def main():
                     acked = n
                     acked_sum += n
 
-        print(f"seeding {SEED_ROWS} rows (past the 500-log snapshot policy)...", flush=True)
+        print(f"seeding {SEED_ROWS} rows (past the 5000-log snapshot policy)...", flush=True)
         write_rows(SEED_ROWS)
         wait_converged(acked, acked_sum)
         print(f"seed converged: {acked} acked rows on all nodes", flush=True)

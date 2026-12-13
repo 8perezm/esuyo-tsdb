@@ -1321,3 +1321,76 @@ both failures are `tests/raft_membership.rs` admin-RPC timeouts
 the cluster replicates its prefix fine and fails at the first
 membership admin command, in repl/gateway code this change does
 not touch).
+
+## Raft small-batch write throughput follow-up (raftwrites, dev-02)
+
+Measured on `miguel@192.168.5.40` with three real loopback server
+processes, psycopg autocommit client threads, and the table shape
+`trades(ts TIMESTAMP, n LONG)`. Old and new release binaries were
+alternated under the same exclusive bench lock; each value below is
+the median of three runs. The changes removed fixed per-commit-round
+work without weakening quorum fsync or ack-after-apply visibility:
+bridge collection now stops after a 0.5 ms quiet gap (hard cap stays
+2 ms), Batch coalescing splices encoded frames instead of
+decode/re-encode, the Raft log store waits on the group-commit
+flusher rather than taking a second lock-held WAL sync, periodic
+snapshots trigger every 5000 logs instead of 500, and bounded
+replication fetches stop after 32 entries with payload-length size
+estimates.
+
+| shape | old median | new median | change |
+|---|---:|---:|---:|
+| 8 clients × 100-row statements | 143,497 rows/s | **171,873 rows/s** | **+20%** |
+| 8 clients × 10-row statements | 16,061 rows/s | **20,121 rows/s** | **+25%** |
+| 16 clients × 100-row statements | 225,111 rows/s | **251,268 rows/s** | **+12%** |
+| sequential 1-row p50 latency | 1.769 ms | **1.691 ms** | no regression |
+
+Raw 8×100 runs were old 144,806 / 143,497 / 131,661 rows/s and new
+181,013 / 171,873 / 133,067 rows/s. A separate knob-tuning session
+was noisy: a 3 ms hard window looked better there, but by less than
+the inter-session variance seen between tuning sessions, so the
+shipped 0.5 ms quiet gap / 2 ms hard cap defaults were retained.
+Short A/B runs contain fewer than 5000
+log entries, so they do not measure the snapshot-policy benefit;
+that change targets sustained writes, where snapshots previously
+copied the whole data directory under the repl write lock every 500
+entries.
+
+## Read re-measurement on `main` c4d9118 (1B rows, dev-02, 2026-12-13)
+
+In-process execution time only (no server, network or client decoding; see the end-to-end section below). Same clustered root as the 7b/7c campaign, unchanged by the run; idle server; warm = 2 warmups + median of 7, cold = 1 rep after cache drop. Q12 is p50 in ms, everything else seconds.
+
+| query | warm @4 | cold @4 | warm @20 |
+|---|---|---|---|
+| Q1 | 0.376 | 4.871 | 0.206 |
+| Q2 | 0.231 | 4.738 | 0.197 |
+| Q3hot | 0.0027 | 0.0173 | 0.0025 |
+| Q3cold | 0.0022 | 0.0051 | 0.0016 |
+| Q4 | 0.0014 | 0.0172 | 0.0014 |
+| Q5 | 0.514 | 9.474 | 0.466 |
+| Q6 | 1.137 | 12.397 | 0.823 |
+| Q7one | 0.706 | 1.4 | 0.434 |
+| Q7all | 9.314 | 12.948 | 5.538 |
+| Q8last10 | 0.0026 | 0.0298 | 0.0026 |
+| Q8latest | 0.05 | 4.665 | 0.036 |
+| Q9one | 0.0014 | 0.0061 | 0.002 |
+| Q9all | 1.876 | 2.912 | 1.848 |
+| Q10agg | 0.906 | 2.755 | 0.894 |
+| Q10mat | 0.277 | 0.333 | 0.277 |
+| Q11 | 0.0059 | 0.0141 | 0.0052 |
+| Q12 | 0.016 | 0.0153 | 0.0174 |
+
+## End-to-end client timing over loopback (1B rows, dev-02, 2026-12-13)
+
+Server and client on the same machine, one open connection, 4 query threads, 2 warmups + median of 7, seconds. "bytes only" stops at the last byte received, without decoding.
+
+| query | rows | bytes only (text) | psycopg text | psycopg binary |
+|---|---|---|---|---|
+| Q8last10 | 10 | 0.0004 | 0.0001 | 0.0004 |
+| Q6 | 5,000 | 1.613 | 1.477 | 1.509 |
+| Q8latest | 5,000 | 0.011 | 0.011 | 0.010 |
+| Q11 | 107,364 | 0.075 | 0.105 | 0.041 |
+| Q10mat | 1,000,000 | 0.801 | 0.892 | 0.575 |
+| Q9all | 2,397,076 | 4.131 | 4.897 | 3.421 |
+
+Large results cost much more to send than to compute: Q9all executes in about 1.9 s but takes 3.4-4.9 s to reach a client.
