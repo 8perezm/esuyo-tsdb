@@ -1459,6 +1459,28 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                 ))),
             }
         }
+        ColumnType::Short => {
+            if bytes.len() != 2 {
+                return Err(data_err(format!(
+                    "invalid binary smallint for column {:?}",
+                    def.name
+                )));
+            }
+            Ok(RawScalar::Long(
+                i16::from_be_bytes([bytes[0], bytes[1]]) as i64
+            ))
+        }
+        ColumnType::Int => {
+            if bytes.len() != 4 {
+                return Err(data_err(format!(
+                    "invalid binary integer for column {:?}",
+                    def.name
+                )));
+            }
+            Ok(RawScalar::Long(
+                i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64,
+            ))
+        }
         ColumnType::Long => {
             let v: i64 = match bytes.len() {
                 2 => i16::from_be_bytes([bytes[0], bytes[1]]) as i64,
@@ -1474,6 +1496,17 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                 }
             };
             Ok(RawScalar::Long(v))
+        }
+        ColumnType::Real => {
+            if bytes.len() != 4 {
+                return Err(data_err(format!(
+                    "invalid binary real for column {:?}",
+                    def.name
+                )));
+            }
+            Ok(RawScalar::Float(
+                f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+            ))
         }
         ColumnType::Float => {
             let v: f64 = match bytes.len() {
@@ -1515,6 +1548,11 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
             let s = std::str::from_utf8(bytes).map_err(|_| utf8_err())?;
             Ok(RawScalar::Text(s))
         }
+        // Numeric binary COPY format arrives in tasks N3/N6.
+        ColumnType::Numeric => Err(data_err(format!(
+            "binary COPY into NUMERIC column {:?} is not supported until task N3",
+            def.name
+        ))),
     }
 }
 
@@ -1741,6 +1779,24 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             };
             out.push(u8::from(b));
         }
+        ColumnType::Short => {
+            let n = match value {
+                Value::Long(n) => *n as i16,
+                Value::Float(f) => (*f).round_ties_even() as i64 as i16,
+                Value::Bool(b) => i64::from(*b) as i16,
+                _ => 0,
+            };
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        ColumnType::Int => {
+            let n = match value {
+                Value::Long(n) => *n as i32,
+                Value::Float(f) => (*f).round_ties_even() as i64 as i32,
+                Value::Bool(b) => i64::from(*b) as i32,
+                _ => 0,
+            };
+            out.extend_from_slice(&n.to_be_bytes());
+        }
         ColumnType::Long => {
             let n = match value {
                 Value::Long(n) => *n,
@@ -1749,6 +1805,14 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
                 _ => 0,
             };
             out.extend_from_slice(&n.to_be_bytes());
+        }
+        ColumnType::Real => {
+            let f = match value {
+                Value::Float(f) => *f as f32,
+                Value::Long(n) => *n as f32,
+                _ => 0.0,
+            };
+            out.extend_from_slice(&f.to_be_bytes());
         }
         ColumnType::Float => {
             let f = match value {
@@ -1771,6 +1835,9 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
                 out.extend_from_slice(text.as_bytes());
             }
         }
+        // Numeric binary COPY OUT arrives in tasks N3/N6; emit an
+        // empty payload (length 0) rather than the wrong bytes.
+        ColumnType::Numeric => {}
     }
     let len = (out.len() - start - 4) as i32;
     out[start..start + 4].copy_from_slice(&len.to_be_bytes());

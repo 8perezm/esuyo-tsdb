@@ -56,6 +56,7 @@ fn col_with(name: &str, ty: ColumnType, default: Option<ColumnDefault>) -> Colum
         ty,
         id: 0,
         default,
+        typmod: -1,
     }
 }
 

@@ -1715,6 +1715,7 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
             // later entry points normalize again idempotently.
             id: schema.len() as u32 + 1,
             default: None,
+            typmod: -1,
         });
     }
     validate_schema(&schema)?;
@@ -1964,6 +1965,7 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
             ty: alter_storage_ty(&def.data_type)?,
             id: 0,
             default: None,
+            typmod: -1,
         },
         default_expr,
         if_not_exists,
@@ -2565,6 +2567,7 @@ fn eval_alter_default(
         ty,
         id: 0,
         default: None,
+        typmod: -1,
     };
     let mut col = super::exec::empty_column(ty);
     let raw = super::exec::RawScalar::from_value(&value);
@@ -2574,7 +2577,10 @@ fn eval_alter_default(
     // B1 behaviour, accepted there.
     Ok(match col {
         ColumnData::Bool(v) => Some(ColumnDefault::Bool(v[0] != 0)),
+        ColumnData::Short(v) => Some(ColumnDefault::Short(v[0])),
+        ColumnData::Int(v) => Some(ColumnDefault::Int(v[0])),
         ColumnData::Long(v) => Some(ColumnDefault::Long(v[0])),
+        ColumnData::Real(v) => Some(ColumnDefault::Real(v[0])),
         ColumnData::Float(v) => Some(ColumnDefault::Float(v[0])),
         ColumnData::SymbolStr(v) => v[0].as_ref().map(|s| ColumnDefault::Symbol(s.clone())),
         ColumnData::Timestamp(v) => Some(ColumnDefault::Timestamp(v[0])),
@@ -2631,15 +2637,17 @@ fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
     let strict = match target {
         Symbol => true, // push_typed textifies any scalar
         Bool => matches!(result, SqlType::Bool | SqlType::Long | SqlType::Text),
-        Long => matches!(
+        Short | Int | Long => matches!(
             result,
             SqlType::Long | SqlType::Float | SqlType::Text | SqlType::Null
         ),
-        Float => matches!(
+        Real | Float => matches!(
             result,
             SqlType::Float | SqlType::Long | SqlType::Text | SqlType::Null
         ),
         Timestamp => matches!(result, SqlType::Timestamp | SqlType::Text | SqlType::Null),
+        // Numeric storage/ingest lands in tasks N3/N6.
+        Numeric => false,
     };
     strict
         || result

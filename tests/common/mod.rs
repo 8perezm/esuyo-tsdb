@@ -10,6 +10,7 @@ pub fn col(name: &str, ty: ColumnType) -> ColumnDef {
         ty,
         id: 0,
         default: None,
+        typmod: -1,
     }
 }
 
