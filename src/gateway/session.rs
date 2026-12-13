@@ -23,7 +23,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::backend::{filter_options, BackendConn, BackendStartParams, PumpError, ReplayError};
+use super::backend::{
+    filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
+};
 use super::classify::{
     classify_one, detect_virtual, extract_hint, split_statements, strip_leading_comments, Class,
     Consistency, Hint, VirtualQuery,
@@ -1613,7 +1615,7 @@ impl Session {
         suppress_not_leader: bool,
     ) -> AttemptOutcome
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let kind = crate::ops::StatementKind::from_sql(
@@ -1649,7 +1651,7 @@ impl Session {
         suppress_not_leader: bool,
     ) -> AttemptOutcome
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let spec = match self.cluster.node_spec(node) {
@@ -1789,10 +1791,12 @@ impl Session {
             // ('G'); from then on the client pump forwards CopyData/
             // CopyDone/Sync concurrently (see BackendConn).
             let mut copy_phase = false;
+            let extended = !msgs.iter().any(|m| m.tag == b'Q');
+            let mut pump = CopyPump::new(extended);
             loop {
                 let next = if copy_phase {
                     match conn
-                        .read_message_pumping_client(read, self.cfg.max_frame_bytes)
+                        .read_message_pumping_client(read, self.cfg.max_frame_bytes, &mut pump)
                         .await
                     {
                         Ok(frame) => Ok(Some(frame)),
@@ -1876,6 +1880,8 @@ impl Session {
                             // (incl. BindComplete) so the client starts
                             // streaming CopyData, then pump.
                             copy_phase = true;
+                            // A multi-statement query may COPY again.
+                            pump = CopyPump::new(extended);
                         }
                         // Flush at CommandComplete during copy-in too:
                         // extended-protocol clients may wait for it
@@ -2077,7 +2083,7 @@ impl Session {
 
     async fn run<R, W>(&mut self, read: &mut R, write: &mut W) -> GwResult<()>
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         loop {
@@ -2100,7 +2106,7 @@ impl Session {
 
     async fn execute_batch<R, W>(&mut self, read: &mut R, msgs: &[FrontendMsg], write: &mut W)
     where
-        R: tokio::io::AsyncRead + Unpin,
+        R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let plan = self.plan_batch(msgs);
