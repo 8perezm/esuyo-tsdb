@@ -10,8 +10,12 @@ statement batch by class and per-session consistency mode, preserves
 extended-protocol prepared statements and portal suspension across
 backends, and pins transactions to one backend connection.
 
+After `cargo build --release --bin esuyo-gateway`, with
+`client-pw.txt`/`backend-pw.txt` holding the client/backend
+passwords and `secret.txt` the shared cluster secret:
+
 ```sh
-esuyo-gateway --listen 127.0.0.1:6543 \
+./target/release/esuyo-gateway --listen 127.0.0.1:6543 \
   --node 127.0.0.1:5432@127.0.0.1:5433 \
   --node 127.0.0.1:5442@127.0.0.1:5443 \
   --cluster-secret-file secret.txt \

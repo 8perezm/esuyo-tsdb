@@ -268,13 +268,14 @@ Over SQL (engine and PostgreSQL wire):
   after each write; also visible via `SHOW esuyo_last_write_seq`.
 
 Admin commands run over the replication listener (HMAC-authenticated
-with the cluster secret when configured):
+with the cluster secret when configured). After
+`cargo build --release --bin esuyo-server`:
 
 ```sh
-esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
-esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt compact
-esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt promote
-esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt demote 127.0.0.1:5433
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt compact
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt promote
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt demote 127.0.0.1:5433
 ```
 
 `compact` snapshots the leader state and compacts WAL segments before
@@ -334,7 +335,9 @@ SQLSTATE `25006` naming the leader; unconfirmable writes fail
 ```
 
 Admin in Raft mode gains `snapshot`, `add-node <id>=<addr>` and
-`remove-node <id>` (joint consensus; no dedicated end-to-end test yet);
+`remove-node <id>` (joint consensus; end-to-end coverage in
+`tests/raft_membership.rs`, currently failing at the first `add-node`
+— see the known-failure note in [`docs/RAFT.md`](RAFT.md) §Membership);
 `promote`/`demote` are refused. WAL seqs are raft index + 1 internally;
 status rows report wal-seq space. Full architecture, safety notes
 (including the openraft 0.9.26 no-check-quorum-step-down limitation),

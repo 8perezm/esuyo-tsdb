@@ -1,0 +1,261 @@
+# CI for esuyo-tsdb.
+#
+# Jobs:
+#   fmt      - `cargo fmt --check` (Ubuntu; formatting is
+#              platform-independent text, one OS is enough).
+#   clippy   - `cargo clippy --all-targets -- -D warnings` on Linux
+#              and Windows with a stable toolchain.
+#   test     - full `cargo test` (default features, which include the
+#              `server` feature) on Linux and Windows; plus an
+#              engine-only (`--no-default-features`) compile check on
+#              Linux so feature gating cannot rot unnoticed.
+#   audit    - `cargo audit` (RustSec advisories) via
+#              rustsec/audit-check, against the committed Cargo.lock.
+#              Licence/ban/source linting (`cargo deny check licenses`
+#              etc.) is intentionally NOT gated: the project owner has
+#              not chosen a licence yet, so there is no licence policy
+#              to lint against. Revisit once a licence is chosen.
+#   psycopg  - real-client check: build esuyo-server, start it on
+#              loopback with SCRAM auth, and run
+#              scripts/check_psycopg.py (psycopg 3) against it.
+#              Runs on Linux and Windows (Git Bash).
+#   bench    - benchmark regression gate (see below).
+#
+# Benchmark regression gate (bench job):
+#   Shared GitHub runners are noisy: BENCHMARKS.md records the same
+#   scan varying 422-613 ms (~1.45x) between repeats on one contended
+#   machine, so a naive "fail if slower than last run" gate would
+#   flake constantly. The gate therefore requires ALL of:
+#     * median of 3 full (50M-row) runs — NOT `--quick`: at 1M rows
+#       the scan is sub-millisecond and the 20 ms absolute floor
+#       below could never fire (median kills single-run outliers),
+#     * the `sum(px) full scan` time worsens by > 1.75x vs baseline,
+#     * the same-run ratio vs the in-process naive regen+sum loop
+#       (printed by the bench as its "overhead" baseline, which
+#       cancels whole-machine speed/load differences) also worsens
+#       by > 1.75x, and
+#     * the absolute worsening is > 20 ms (tiny-number floor).
+#   1.75x is deliberately above the ~1.45x worst observed same-machine
+#   swing: the gate catches gross (>75%) regressions on both the
+#   absolute and machine-normalised metrics and accepts that smaller
+#   regressions are left to human review of the printed numbers.
+#   The baseline is the median set from the last green run on `main`,
+#   carried between runs in the Actions cache (key prefix
+#   `bench-baseline-main-`); it is only re-saved after a passing
+#   compare on `main`, so a regressed-but-red main can never
+#   normalise a regression into the baseline. With no baseline
+#   available (first run, or a fork PR) the job records one, warns,
+#   and passes. If it fires spuriously, re-run the job; a real
+#   regression will fire again.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+  clippy:
+    name: clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test (default features incl. server)
+        run: cargo test
+      - name: engine-only compile check (Linux)
+        if: runner.os == 'Linux'
+        run: cargo check --no-default-features --all-targets
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo audit (RustSec advisories)
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  psycopg:
+    name: psycopg client check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build esuyo-server (release)
+        run: cargo build --release --bin esuyo-server
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install psycopg
+        run: python -m pip install --upgrade pip "psycopg[binary]>=3.2,<4"
+      - name: run scripts/check_psycopg.py against a loopback server
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=./target/release/esuyo-server
+          if [ ! -f "$BIN" ]; then BIN=./target/release/esuyo-server.exe; fi
+          DATA_DIR="$(mktemp -d)"
+          ESUYO_PASSWORD=ci-client-pw "$BIN" \
+            --data-dir "$DATA_DIR/db" --listen 127.0.0.1:15433 \
+            > server.log 2>&1 &
+          SRV=$!
+          trap 'kill $SRV 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            grep -q "listening on" server.log && break
+            sleep 0.2
+          done
+          grep -q "listening on" server.log || { cat server.log; exit 1; }
+          ESUYO_PASSWORD=ci-client-pw python scripts/check_psycopg.py \
+            "host=127.0.0.1 port=15433 dbname=esuyo user=esuyo password=ci-client-pw"
+
+  bench:
+    name: benchmark regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: restore baseline from last green main run
+        id: benchbase
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-baseline.json
+          key: bench-baseline-main-${{ github.run_id }}
+          restore-keys: |
+            bench-baseline-main-
+      - name: build bench example (release)
+        run: cargo build --release --example bench
+      - name: run full bench 3 times
+        run: |
+          set -euo pipefail
+          : > bench-runs.txt
+          for i in 1 2 3; do
+            ./target/release/examples/bench | tee "bench-run-$i.txt"
+            grep -E '^\| (sum\(px\) full scan|naive regen)' "bench-run-$i.txt" >> bench-runs.txt
+          done
+      - name: compare medians against baseline (threshold documented at top of file)
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, statistics, sys
+
+          FACTOR = 1.75        # both metrics must worsen by more than this
+          ABS_FLOOR_MS = 20.0  # ... and by more than this absolute amount
+
+          runs = []  # (sum_ms, ratio) per run
+          cur = {}
+          for line in open("bench-runs.txt"):
+              parts = [p.strip() for p in line.split("|")]
+              # ['', label, rows, ms, Mrows/s, GB/s, result, '']
+              if len(parts) < 4:
+                  continue
+              try:
+                  ms = float(parts[3])
+              except ValueError:
+                  continue
+              if parts[1].startswith("sum(px) full"):
+                  cur["sum"] = ms
+              elif parts[1].startswith("naive regen"):
+                  cur["naive"] = ms
+              if "sum" in cur and "naive" in cur:
+                  runs.append((cur["sum"], cur["sum"] / cur["naive"]))
+                  cur = {}
+          if len(runs) != 3:
+              print(f"expected 3 bench runs, parsed {len(runs)}: {runs}")
+              sys.exit(1)
+          med_sum = statistics.median(r[0] for r in runs)
+          med_ratio = statistics.median(r[1] for r in runs)
+          print(f"runs (sum_ms, ratio): {runs}")
+          print(f"medians: sum={med_sum:.1f} ms ratio={med_ratio:.2f}x")
+
+          current = {"sum_ms": med_sum, "ratio": med_ratio}
+          baseline = None
+          if os.path.exists(".bench-baseline.json"):
+              with open(".bench-baseline.json") as f:
+                  baseline = json.load(f)
+          # Always record the current medians; the cache-save step
+          # (main + success only) decides whether they become the
+          # baseline for future runs.
+          with open(".bench-baseline.json", "w") as f:
+              json.dump(current, f, indent=2)
+
+          if baseline is None:
+              print("WARNING: no baseline found (first run or fork PR); "
+                    "recording current medians as the baseline seed, not failing.")
+              sys.exit(0)
+
+          print(f"baseline: sum={baseline['sum_ms']:.1f} ms ratio={baseline['ratio']:.2f}x")
+          regressed = (
+              med_sum > FACTOR * baseline["sum_ms"]
+              and med_ratio > FACTOR * baseline["ratio"]
+              and med_sum > baseline["sum_ms"] + ABS_FLOOR_MS
+          )
+          if regressed:
+              print(f"BENCHMARK REGRESSION: sum {baseline['sum_ms']:.1f} -> {med_sum:.1f} ms "
+                    f"({med_sum / baseline['sum_ms']:.2f}x), ratio {baseline['ratio']:.2f}x -> "
+                    f"{med_ratio:.2f}x ({med_ratio / baseline['ratio']:.2f}x); "
+                    f"threshold {FACTOR}x on both + {ABS_FLOOR_MS} ms floor.")
+              sys.exit(1)
+          print("no regression beyond threshold")
+          PYEOF
+      - name: save baseline (green main runs only)
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: .bench-baseline.json
+          key: bench-baseline-main-${{ github.run_id }}

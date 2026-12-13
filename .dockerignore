@@ -1,0 +1,7 @@
+.git
+target
+bench-private
+work*/
+.gitignore
+*.seg
+kdb.md

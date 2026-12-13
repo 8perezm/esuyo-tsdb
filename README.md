@@ -323,7 +323,8 @@ Late appends after a seal land in a tail segment that readers union
 with the slices. Sealing is crash-safe (atomic `CURRENT` flip),
 deterministic (byte-identical across replicas), replicated (record
 kind 9), and available offline via
-`esuyo-server admin cluster <data-dir> --table trades`. Full design:
+`./target/release/esuyo-server admin cluster <data-dir> --table trades`
+(after `cargo build --release --bin esuyo-server`). Full design:
 `docs/CLUSTERING.md`. Before/after numbers (this engine only):
 `BENCHMARKS.md`, Phase 7a section (`examples/bench_gaps.rs`).
 
@@ -339,7 +340,7 @@ introspection, and the Phase 3 time-series SQL (`SAMPLE BY`,
 `LATEST ON`, `ASOF JOIN`) over the wire.
 
 ```sh
-cargo build --bin esuyo-server
+cargo build --release --bin esuyo-server
 ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
     --data-dir ./db --listen 127.0.0.1:5432
 # flags: --user, --auth scram|md5|cleartext|trust,
@@ -347,6 +348,10 @@ ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
 # --max-message-bytes, --log-queries, --copy-chunk-rows
 # (see docs/PROTOCOL.md)
 ```
+
+(On Windows the binary is `target\release\esuyo-server.exe`, and the
+env assignment becomes `$env:ESUYO_PASSWORD = 'my-secret'` in
+PowerShell.)
 
 The same server can be started in-process via
 `esuyo_tsdb::pg::start(engine, config)` (port 0 supported). Phase 7b
@@ -384,14 +389,20 @@ is swapped in Windows-safely, with the old data kept as
 Raft election is opt-in via `--raft-id`; see Raft below).
 
 ```sh
-# leader
-./esuyo-server --data-dir ./db-leader --role leader \
+cargo build --release --bin esuyo-server
+printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
+
+# leader (terminal 1)
+ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
+    --data-dir ./db-leader --listen 127.0.0.1:5432 --role leader \
     --repl-listen 127.0.0.1:5433 --cluster-secret-file secret.txt --node-id leader1
-# replica
-./esuyo-server --data-dir ./db-replica --role replica \
+# replica (terminal 2; distinct PG/repl ports so both fit on one host)
+ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
+    --data-dir ./db-replica --listen 127.0.0.1:5442 --role replica \
+    --repl-listen 127.0.0.1:5443 \
     --follow 127.0.0.1:5433 --cluster-secret-file secret.txt --node-id replica1
-# inspect / manage
-./esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
+# inspect / manage (terminal 3)
+./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
 ```
 
 Observability: `SHOW esuyo_status` / `SELECT * FROM esuyo_replication`,
@@ -445,9 +456,14 @@ to one backend, cancels are forwarded, COPY is pumped through to
 the leader (Phase 7b), and writes fail `57P03` when no
 leader is available. Clients (psycopg 3, pgjdbc) pass unchanged.
 
+Against the leader/replica pair above (`backend-pw.txt` holds the
+backends' password; the gateway's own client password comes from
+`ESUYO_PASSWORD`):
+
 ```sh
 cargo build --release --features server --bin esuyo-gateway
-./esuyo-gateway --listen 127.0.0.1:6543 \
+printf '%s\n' 'my-secret' > backend-pw.txt
+ESUYO_PASSWORD=my-secret ./target/release/esuyo-gateway --listen 127.0.0.1:6543 \
     --node 127.0.0.1:5432@127.0.0.1:5433 --node 127.0.0.1:5442@127.0.0.1:5443 \
     --cluster-secret-file secret.txt --auth scram \
     --backend-auth scram --backend-password-file backend-pw.txt
@@ -464,9 +480,8 @@ are documented in [`docs/GATEWAY.md`](docs/GATEWAY.md).
 ```sh
 cargo build
 cargo test            # includes a 1M-row write/reopen/scan test
-cargo test --features server   # + repl transport and gateway suites
 cargo clippy --all-targets -- -D warnings
-cargo fmt
+cargo fmt --check
 
 # Phase 1 done-check: 100M rows (~2.8 GB), release mode only
 cargo test --release --test scale hundred_million_rows -- --ignored --exact
@@ -476,6 +491,13 @@ cargo run --release --example bench -- --quick   # 1M rows
 cargo run --release --example bench              # 50M rows
 cargo run --release --example ingest_bench       # Phase 7b ingest (COPY/INSERT)
 ```
+
+CI (`.github/workflows/ci.yml`) runs fmt/clippy/test on Linux and
+Windows, `cargo audit`, a psycopg real-client check, and a
+median-based benchmark regression gate (threshold documented in the
+workflow and in `BENCHMARKS.md`). Container/systemd packaging lives
+in `packaging/` (`packaging/Dockerfile`, `packaging/esuyo-server.service`
+— files only; see the headers there for build/install notes).
 
 Dependencies are deliberately minimal: `memmap2`, `thiserror`, `sqlparser`
 and `rayon` (`tempfile` for tests). The server adds `pgwire`, `tokio`,

@@ -1,0 +1,44 @@
+# Example systemd unit for esuyo-server (files only — not installed
+# by anything in this repo). To use:
+#
+#   sudo install -o esuyo -g esuyo -m 750 packaging/esuyo-server.service \
+#     /etc/systemd/system/esuyo-server.service
+#   sudo install -d -o esuyo -g esuyo /var/lib/esuyo /etc/esuyo
+#   printf '%s\n' 'a-real-secret' | sudo install -o esuyo -g esuyo -m 600 /dev/stdin /etc/esuyo/server-password
+#   sudo systemctl daemon-reload && sudo systemctl enable --now esuyo-server
+#
+# Raft mode note: the Raft sibling meta file lives next to the data
+# root (<parent>/<name>.raft_meta.json). With the ExecStart below
+# (/var/lib/esuyo) that is /var/lib/<name>.raft_meta.json — outside
+# the writable path under ProtectSystem=strict. For Raft mode use a
+# nested data dir (e.g. --data-dir /var/lib/esuyo/db, keeping
+# ReadWritePaths=/var/lib/esuyo) so the sibling lands inside it.
+
+[Unit]
+Description=EsuyoDB time-series database (PostgreSQL wire server)
+Documentation=file:///usr/share/doc/esuyo-tsdb/README.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=esuyo
+Group=esuyo
+# Alternative to --password-file below: uncomment and drop the flag.
+#EnvironmentFile=-/etc/esuyo/esuyo.env
+ExecStart=/usr/local/bin/esuyo-server --data-dir /var/lib/esuyo --listen 127.0.0.1:5432 --password-file /etc/esuyo/server-password
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening (adjust ReadWritePaths if you change --data-dir).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/esuyo
+
+[Install]
+WantedBy=multi-user.target

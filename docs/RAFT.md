@@ -410,14 +410,19 @@ cargo build --release --features server
 ```
 
 Create a cluster secret file (`secret.txt`, one line of random text)
-shared by all nodes and the gateway. Ports below match
-`scripts/raft_chaos.py` (PG 26432/26532/26632, raft
+shared by all nodes and the gateway:
+
+```sh
+printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
+```
+
+Ports below match `scripts/raft_chaos.py` (PG 26432/26532/26632, raft
 26433/26533/26633, gateway 26732).
 
 Node 1:
 
 ```sh
-./esuyo-server --data-dir ./node1 --listen 127.0.0.1:26432 --auth trust \
+./target/release/esuyo-server --data-dir ./node1 --listen 127.0.0.1:26432 --auth trust \
   --raft-id 1 --raft-listen 127.0.0.1:26433 \
   --raft-peer 1=127.0.0.1:26432@127.0.0.1:26433 \
   --raft-peer 2=127.0.0.1:26532@127.0.0.1:26533 \
@@ -441,7 +446,7 @@ Gateway (unchanged binary and flags; it discovers the Raft leader via
 the mirrored `role`/`raft_state` in admin status):
 
 ```sh
-./esuyo-gateway --listen 127.0.0.1:26732 --auth trust --backend-auth trust \
+./target/release/esuyo-gateway --listen 127.0.0.1:26732 --auth trust --backend-auth trust \
   --backend-user esuyo --cluster-secret-file secret.txt \
   --node 127.0.0.1:26432@127.0.0.1:26433 \
   --node 127.0.0.1:26532@127.0.0.1:26533 \
@@ -467,6 +472,11 @@ Chaos/verification harnesses:
 # heal convergence — + 2 ignored soaks, <180 s debug)
 cargo test --test raft_cluster
 cargo test --test raft_cluster -- --ignored   # soak variants
+
+# membership change end-to-end (add node, catch up, remove node,
+# remove the leader; refused admin ops leave membership unchanged)
+# NOTE: currently FAILS at the first add-node — see §Membership
+cargo test --test raft_membership
 
 # real-process harness: 3 servers + gateway + nemesis proxies,
 # psycopg ingest through the gateway, seeded fault schedule
@@ -499,21 +509,49 @@ Admin operations run over the repl listener (HMAC-authenticated when a
 cluster secret is configured), forwarded to the Raft runtime:
 
 ```sh
-esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
-esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt snapshot
-esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt add-node 4=127.0.0.1:26733
-esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt remove-node 4
-esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt compact
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt snapshot
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt add-node 4=127.0.0.1:26733
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt remove-node 4
+./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt compact
 ```
 
 `add-node`/`remove-node` go through Openraft joint consensus
 (`add_learner` then `change_membership`); `snapshot`/`compact` trigger
-the existing snapshot machinery + WAL compaction. **Gap:** there is no
-dedicated Rust test that drives add-node/remove-node end-to-end
-(one-node growth and removal) — the code path is implemented against
-the library API and type-checks against the same machinery the
-bootstrap `initialize(members)` uses, but it is not yet covered by an
-automated membership-change test. Bootstrap convergence for the
+the existing snapshot machinery + WAL compaction.
+`tests/raft_membership.rs` drives this end-to-end in-process over
+the real TCP/admin path *as intended*: a pristine node 4 is added to
+a running 3-node cluster, catches up by log replication, becomes a
+voter, and serves quorum writes byte-identically with the others;
+node 4 is then removed, and finally the sitting leader is removed —
+the two survivors elect a new leader and keep serving writes with no
+acknowledged row lost. A companion test asserts malformed and
+follower-addressed membership admin operations are refused without
+changing membership.
+
+> **Known failure (membership admin path, tracked in `src/repl/**`):**
+> as of this writing both tests in `tests/raft_membership.rs` fail
+> deterministically at the first `add-node`. The admin client times
+> out after 30 s (`replication error: admin timeout` from
+> `admin_command`'s reply cap in `src/repl/net.rs`), node 4 is never
+> advanced past `learner`/`applied=0`, and the server-side
+> `BridgeMsg::Admin` arm in the bridge loop (`src/repl/raft.rs`) is
+> never entered — even though `status` replies instantly and PG
+> writes reach the same bridge loop in a fresh process. After one
+> hung admin attempt the bridge stops receiving even PG writes.
+> Reproduce with:
+>
+> ```sh
+> cargo test --features server --test raft_membership -- --nocapture
+> # or against a real 1-node Raft server process:
+> ./target/release/esuyo-server admin --addr 127.0.0.1:26933 \
+>   --cluster-secret-file secret.txt add-node garbage   # hangs 30 s, then times out
+> ```
+>
+> This is the repro kept by the test; fix the bridge/admin delivery
+> in `src/repl/**`, do not weaken the test.
+
+Bootstrap convergence for the
 declared peer set needs no manual steps, with one bootstrap rule:
 only the **smallest-id peer** calls `initialize()` on a pristine
 cluster (every node initializing would make every node campaign in
@@ -579,7 +617,12 @@ gateway polling sees elections promptly without a restart.
 - **Lease mode falls back to ReadIndex** whenever the quorum-ack age
   exceeds `election_min * 3/4`; it is an optimisation, not a lease
   protocol.
-- **Membership change untested end-to-end** (see Membership).
+- **Membership catch-up via snapshot** (see Membership): the
+  end-to-end membership test currently fails at the first `add-node`
+  (bridge Admin non-delivery); once that is fixed its small log means
+  the added node catches up by log replication, and snapshot-based
+  catch-up of a lagging new node during `add-node` is still not
+  covered end-to-end.
 - **Snapshot artifact**: a node that installed a Raft snapshot keeps a
   `snapshot.manifest` file in its data root (excluded from
   byte-identity digests in tests/harness — it is a snapshot artifact,

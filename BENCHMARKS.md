@@ -1107,3 +1107,20 @@ a false 0 can no longer masquerade as a log gap). Bug #22
 Still needs dev-02 to judge: 100-row p50 ≤ 8 ms and 8-client
 ≥ 50k rows/s (fsync floor), Linux failover first-ack ≤ 3 s under
 production defaults, and Q3cold at 365 partitions.
+
+## CI benchmark regression gate
+
+`.github/workflows/ci.yml` runs the full `examples/bench` (50M rows;
+not `--quick`, whose sub-millisecond scan would make the 20 ms floor
+below unreachable) three times
+on an Ubuntu runner and fails only when BOTH the median
+`sum(px) full scan` time AND its same-run ratio against the bench's
+naive regen+sum loop worsen by more than 1.75× versus the baseline
+recorded from the last green `main` run (Actions cache), with an
+additional >20 ms absolute floor. The same-machine swing recorded
+above (422–613 ms, ~1.45×) is why the threshold is 1.75× on
+median-of-3 dual criteria rather than a tight single-run bound:
+shared runners made anything tighter a flake generator. Smaller
+regressions are intentionally left to human review of the printed
+numbers; the gate exists to catch gross (>75%) ones. Full rationale
+is in the workflow header.
