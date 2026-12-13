@@ -46,6 +46,8 @@ Options:
   --idle-timeout-secs <n>    Close idle client connections after n seconds; 0 disables (default 0)
   --max-frame-bytes <n>      Per-message size bound, frontend and backend (default 67108864)
   --log-routing              Log every routing decision to stderr
+  --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
+  --metrics-allow-non-loopback  Allow --metrics-listen on a non-loopback address (explicit opt-in)
   -h, --help                 Show this help
 ";
 
@@ -67,7 +69,20 @@ struct Args {
     idle_timeout_secs: u64,
     max_frame_bytes: usize,
     log_routing: bool,
+    metrics_listen: Option<SocketAddr>,
+    metrics_allow_non_loopback: bool,
     help: bool,
+}
+
+/// Parse `--metrics-listen <addr|off>`: `off` disables the HTTP
+/// operability endpoint (the default).
+fn parse_metrics_listen(v: &str) -> Result<Option<SocketAddr>, String> {
+    if v == "off" {
+        return Ok(None);
+    }
+    v.parse()
+        .map(Some)
+        .map_err(|_| format!("--metrics-listen expects host:port or off, got {v}"))
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -105,6 +120,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         idle_timeout_secs: 0,
         max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
         log_routing: false,
+        metrics_listen: None,
+        metrics_allow_non_loopback: false,
         help: false,
     };
     let mut i = 1;
@@ -127,6 +144,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         match flag {
             "-h" | "--help" => args.help = true,
             "--log-routing" => args.log_routing = true,
+            "--metrics-allow-non-loopback" => args.metrics_allow_non_loopback = true,
+            "--metrics-listen" => {
+                let v = take_value(&mut i)?;
+                args.metrics_listen = parse_metrics_listen(&v)?;
+            }
             "--listen" => {
                 let v = take_value(&mut i)?;
                 args.listen = v
@@ -230,6 +252,14 @@ async fn main() -> ExitCode {
         eprintln!("esuyo-gateway: at least one --node <pg@repl> is required\n{USAGE}");
         return ExitCode::from(2);
     }
+    if let Some(addr) = args.metrics_listen {
+        if let Err(e) =
+            esuyo_tsdb::ops::validate_metrics_addr(addr, args.metrics_allow_non_loopback)
+        {
+            eprintln!("esuyo-gateway: {e}");
+            return ExitCode::from(2);
+        }
+    }
 
     let password = match resolve_password(&args.password_file, "ESUYO_PASSWORD") {
         Ok(p) => p,
@@ -302,14 +332,75 @@ async fn main() -> ExitCode {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    // Operability HTTP endpoint (opt-in; see crate::ops). The
+    // gateway snapshot is refreshed from the async cluster state by
+    // a small task; the HTTP provider clones the latest cell.
+    let mut metrics_handle = None;
+    let mut metrics_refresh: Option<tokio::task::JoinHandle<()>> = None;
+    if let Some(addr) = args.metrics_listen {
+        let registry = handle.cluster.metrics_registry();
+        let infos = handle.cluster.snapshot().await;
+        let cell = std::sync::Arc::new(std::sync::Mutex::new(esuyo_tsdb::ops::gateway_snapshot(
+            &infos, &registry,
+        )));
+        {
+            let cell2 = std::sync::Arc::clone(&cell);
+            let cluster2 = std::sync::Arc::clone(&handle.cluster);
+            let registry2 = std::sync::Arc::clone(&registry);
+            let interval = args.poll_interval_ms.max(50);
+            metrics_refresh = Some(tokio::spawn(async move {
+                loop {
+                    let infos = cluster2.snapshot().await;
+                    let snap = esuyo_tsdb::ops::gateway_snapshot(&infos, &registry2);
+                    if let Ok(mut g) = cell2.lock() {
+                        *g = snap;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+                }
+            }));
+        }
+        let provider_cell = std::sync::Arc::clone(&cell);
+        let provider: esuyo_tsdb::ops::SnapshotProvider = std::sync::Arc::new(move || {
+            provider_cell.lock().map(|g| g.clone()).unwrap_or_default()
+        });
+        match esuyo_tsdb::ops::start_metrics_server(addr, args.metrics_allow_non_loopback, provider)
+            .await
+        {
+            Ok(h) => {
+                eprintln!("[gateway] metrics listening on {}", h.local_addr());
+                metrics_handle = Some(h);
+            }
+            Err(e) => {
+                eprintln!("esuyo-gateway: cannot start metrics server: {e}");
+                if let Some(t) = metrics_refresh.take() {
+                    t.abort();
+                }
+                handle.shutdown().await;
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     match tokio::signal::ctrl_c().await {
         Ok(()) => {
             eprintln!("[gateway] shutting down");
+            if let Some(t) = metrics_refresh.take() {
+                t.abort();
+            }
+            if let Some(h) = metrics_handle.take() {
+                h.shutdown().await;
+            }
             handle.shutdown().await;
             ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("[gateway] signal handling failed: {e}");
+            if let Some(t) = metrics_refresh.take() {
+                t.abort();
+            }
+            if let Some(h) = metrics_handle.take() {
+                h.shutdown().await;
+            }
             handle.shutdown().await;
             ExitCode::from(1)
         }

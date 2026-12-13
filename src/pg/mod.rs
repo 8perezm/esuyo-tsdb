@@ -661,6 +661,9 @@ struct SessionState {
     /// `deferred_sql_eligible_cached` (pipelined clients re-check
     /// the same named statement per row; the parse is not free).
     elig_cache: Option<(String, usize, bool)>,
+    /// When the in-flight COPY FROM started, for the metrics
+    /// registry's COPY latency accounting at CopyDone.
+    copy_started_at: Option<std::time::Instant>,
 }
 
 struct DeferredExecutes {
@@ -1687,9 +1690,56 @@ where
     }
 }
 
+/// Metrics wrapper around [`handle_sql_inner`]: session-level
+/// statements (SET/SHOW/BEGIN/…) are answered in the pg layer and
+/// never reach the engine, so they are recorded here; engine
+/// statements (`SessionCmd::Other`) are recorded by
+/// `Engine::execute*` instead. COPY FROM is recorded at CopyDone
+/// (rows committed + latency); COPY TO runs an engine SELECT.
+#[allow(clippy::too_many_arguments)]
+async fn handle_sql<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    sql: &str,
+    params: Option<(Vec<Value>, Vec<Option<u32>>)>,
+    result_format: Option<&Format>,
+) -> Response
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let started = std::time::Instant::now();
+    let session_kind = match classify(sql) {
+        SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
+        SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
+        SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
+        SessionCmd::Begin => Some(crate::ops::StatementKind::Begin),
+        SessionCmd::Commit => Some(crate::ops::StatementKind::Commit),
+        SessionCmd::Rollback => Some(crate::ops::StatementKind::Rollback),
+        SessionCmd::DiscardAll | SessionCmd::Deallocate(_) => {
+            Some(crate::ops::StatementKind::Other)
+        }
+        SessionCmd::CopyBad(..) | SessionCmd::Unsupported(_) => {
+            Some(crate::ops::StatementKind::Other)
+        }
+        SessionCmd::CopyIn(_) | SessionCmd::CopyOut(_) | SessionCmd::Other => None,
+    };
+    let resp = handle_sql_inner(inner, client, sql, params, result_format).await;
+    if let Some(kind) = session_kind {
+        let is_error = matches!(resp, Response::Error(_));
+        inner
+            .engine
+            .metrics_registry()
+            .record_statement(kind, is_error, started.elapsed(), 0);
+    }
+    resp
+}
+
 /// Execute one statement (simple or extended) and produce a single
 /// `Response`. Session statements are answered here.
-async fn handle_sql<C>(
+async fn handle_sql_inner<C>(
     inner: &Arc<ServerInner>,
     client: &mut C,
     sql: &str,
@@ -1962,7 +2012,11 @@ fn start_copy_in(
         builder,
         inner.config.copy_chunk_rows,
     );
-    lock_session(session).copy_in = Some(state);
+    {
+        let mut guard = lock_session(session);
+        guard.copy_in = Some(state);
+        guard.copy_started_at = Some(std::time::Instant::now());
+    }
     Response::CopyIn(CopyResponse::new(
         format_code,
         ncols,
@@ -2099,6 +2153,17 @@ impl CopyHandler for EsuyoCopyHandler {
             }
         };
         let error = state.error;
+        let copy_duration = lock_session(&session)
+            .copy_started_at
+            .take()
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        self.inner.engine.metrics_registry().record_statement(
+            crate::ops::StatementKind::Copy,
+            error.is_some(),
+            copy_duration,
+            committed,
+        );
         if committed > 0 {
             if client.transaction_status() == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
@@ -2135,7 +2200,18 @@ impl CopyHandler for EsuyoCopyHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let session = session_state(client, &self.inner.config.user);
+        let copy_duration = lock_session(&session)
+            .copy_started_at
+            .take()
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
         lock_session(&session).copy_in = None;
+        self.inner.engine.metrics_registry().record_statement(
+            crate::ops::StatementKind::Copy,
+            true,
+            copy_duration,
+            0,
+        );
         PgWireError::UserError(Box::new(err_info(
             "XX000",
             format!("COPY IN mode terminated by the user: {}", fail.message),
@@ -2978,8 +3054,10 @@ async fn accept_loop(
                         );
                     }
                     let inner_clone = inner.clone();
+                    let conn_guard = inner.engine.metrics_registry().connection_guard();
                     tokio::spawn(async move {
                         let _permit = permit;
+                        let _conn_guard = conn_guard;
                         handle_connection(stream, inner_clone).await;
                     });
                 }

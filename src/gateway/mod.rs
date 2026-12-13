@@ -173,6 +173,10 @@ pub type CancelRegistry = Arc<Mutex<HashMap<i32, Option<CancelTarget>>>>;
 pub struct ClusterState {
     nodes: Vec<Arc<NodeShared>>,
     config: GatewayConfig,
+    /// Statement/connection counters for the operability endpoint
+    /// (see `crate::ops`); recorded per backend attempt in
+    /// `session::Session::attempt_on_node_inner`'s wrapper.
+    metrics: Arc<crate::ops::MetricsRegistry>,
     /// Serializes poll rounds: the background poll loop and the
     /// on-demand re-discovery triggered by session failures
     /// (Phase 7f Bug #23) must not run admin rounds concurrently.
@@ -197,12 +201,19 @@ impl ClusterState {
         Arc::new(ClusterState {
             nodes,
             config,
+            metrics: Arc::new(crate::ops::MetricsRegistry::new()),
             poll_lock: Mutex::new(()),
         })
     }
 
     pub fn config(&self) -> &GatewayConfig {
         &self.config
+    }
+
+    /// Metrics registry for the operability endpoint (see
+    /// `crate::ops`).
+    pub fn metrics_registry(&self) -> Arc<crate::ops::MetricsRegistry> {
+        Arc::clone(&self.metrics)
     }
 
     pub fn node_count(&self) -> usize {
@@ -576,8 +587,10 @@ pub async fn start(config: GatewayConfig) -> std::io::Result<GatewayHandle> {
                     let cfg2 = Arc::clone(&cfg);
                     let reg = Arc::clone(&cancel_registry);
                     let alloc = Arc::clone(&pid_alloc);
+                    let conn_guard = cluster_task.metrics_registry().connection_guard();
                     tokio::spawn(async move {
                         let _permit = permit;
+                        let _conn_guard = conn_guard;
                         // CancelRequests arrive on their own connections.
                         let _ = session::handle_connection(
                             stream, peer, cluster2, cfg2, reg, alloc,

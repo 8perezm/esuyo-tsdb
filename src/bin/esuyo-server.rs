@@ -59,6 +59,8 @@ Options:
   --raft-heartbeat-ms <n>  Raft heartbeat interval (default 150)
   --raft-read-mode <readindex|lease|none>  Leader read mode (default readindex)
   --raft-write-timeout-ms <n>  Write confirmation timeout; 0 = derived from election timeouts
+  --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
+  --metrics-allow-non-loopback  Allow --metrics-listen on a non-loopback address (explicit opt-in)
   -h, --help               Show this help
 
 Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
@@ -74,6 +76,13 @@ server first; see docs/CLUSTERING.md):
        (parted) layout. --column defaults to the table's persisted
        CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
        Crash-safe and idempotent; prints per-partition throughput.
+
+Offline backup/restore (STOP the server first; see docs/OPERATIONS.md):
+  esuyo-server admin backup <data-dir> <dest>
+  esuyo-server admin restore <backup-dir> <data-dir>
+  esuyo-server admin verify <backup-dir>
+       dest/target must not exist or be empty; restore verifies the
+       backup (sizes + CRC32C manifest) before touching the target.
 ";
 
 struct Args {
@@ -109,6 +118,8 @@ struct Args {
     raft_heartbeat_ms: Option<u64>,
     raft_read_mode: Option<RaftReadMode>,
     raft_write_timeout_ms: Option<u64>,
+    metrics_listen: Option<SocketAddr>,
+    metrics_allow_non_loopback: bool,
 }
 
 /// Parse `--raft-peer <id>=<pg>@<raft>` (or `<id>=<raft>`): returns
@@ -174,6 +185,17 @@ fn parse_election_timeout(v: &str) -> Result<(u64, u64), String> {
     }
 }
 
+/// Parse `--metrics-listen <addr|off>`: `off` disables the HTTP
+/// operability endpoint (the default).
+fn parse_metrics_listen(v: &str) -> Result<Option<SocketAddr>, String> {
+    if v == "off" {
+        return Ok(None);
+    }
+    v.parse()
+        .map(Some)
+        .map_err(|_| format!("--metrics-listen expects host:port or off, got {v}"))
+}
+
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut args = Args {
         data_dir: None,
@@ -210,6 +232,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         raft_heartbeat_ms: None,
         raft_read_mode: None,
         raft_write_timeout_ms: None,
+        metrics_listen: None,
+        metrics_allow_non_loopback: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -224,6 +248,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         match flag {
             "-h" | "--help" => args.help = true,
             "--log-queries" => args.log_queries = true,
+            "--metrics-allow-non-loopback" => args.metrics_allow_non_loopback = true,
+            "--metrics-listen" => {
+                let v = take_value(&mut i)?;
+                args.metrics_listen = parse_metrics_listen(&v)?;
+            }
             "--data-dir" => args.data_dir = Some(take_value(&mut i)?),
             "--listen" => {
                 let v = take_value(&mut i)?;
@@ -448,6 +477,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                                     format!("--raft-id expects a number, got {value}")
                                 })?)
                         }
+                        "--metrics-listen" => args.metrics_listen = parse_metrics_listen(value)?,
                         "--raft-peer" => args.raft_peers.push(value.to_string()),
                         "--raft-proxy-peer" => args.raft_proxy_peers.push(value.to_string()),
                         "--raft-listen" => args.raft_listen = Some(value.to_string()),
@@ -624,6 +654,99 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
     }
 }
 
+/// Offline backup/restore/verify: `esuyo-server admin backup
+/// <data-dir> <dest>`, `admin restore <backup-dir> <data-dir>`,
+/// `admin verify <backup-dir>`. Runs directly on directories (the
+/// server must be stopped — a backup of a live data dir can copy a
+/// torn mix of column files; see docs/OPERATIONS.md).
+fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
+    let op = argv.get(2).map(|s| s.as_str()).unwrap_or("");
+    let mut positional: Vec<String> = Vec::new();
+    for tok in &argv[3..] {
+        if tok == "-h" || tok == "--help" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        } else if tok.starts_with('-') {
+            eprintln!("esuyo-server admin {op}: unknown option {tok}\n{USAGE}");
+            return ExitCode::from(2);
+        } else {
+            positional.push(tok.clone());
+        }
+    }
+    let usage_err = |expected: &str| -> ExitCode {
+        eprintln!("esuyo-server admin {op}: expected {expected}\n{USAGE}");
+        ExitCode::from(2)
+    };
+    match op {
+        "backup" => {
+            if positional.len() != 2 {
+                return usage_err("admin backup <data-dir> <dest>");
+            }
+            let src = std::path::Path::new(&positional[0]);
+            let dest = std::path::Path::new(&positional[1]);
+            match esuyo_tsdb::ops::backup_data_dir(src, dest) {
+                Ok(r) => {
+                    println!(
+                        "BACKUP files={} bytes={} dest={}",
+                        r.files,
+                        r.bytes,
+                        r.dest.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("esuyo-server admin backup: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "restore" => {
+            if positional.len() != 2 {
+                return usage_err("admin restore <backup-dir> <data-dir>");
+            }
+            let src = std::path::Path::new(&positional[0]);
+            let dest = std::path::Path::new(&positional[1]);
+            match esuyo_tsdb::ops::restore_backup(src, dest) {
+                Ok(r) => {
+                    println!(
+                        "RESTORE files={} bytes={} dest={}",
+                        r.files,
+                        r.bytes,
+                        r.dest.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("esuyo-server admin restore: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "verify" => {
+            if positional.len() != 1 {
+                return usage_err("admin verify <backup-dir>");
+            }
+            let src = std::path::Path::new(&positional[0]);
+            match esuyo_tsdb::ops::verify_backup(src) {
+                Ok(r) => {
+                    println!(
+                        "VERIFY files={} bytes={} src={}",
+                        r.files,
+                        r.bytes,
+                        r.src.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("esuyo-server admin verify: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => usage_err("admin backup|restore|verify ..."),
+    }
+}
+
 struct AdminArgs {
     addr: String,
     op: String,
@@ -726,6 +849,14 @@ async fn main() -> ExitCode {
         && argv.get(2).map(|s| s.as_str()) == Some("cluster")
     {
         return run_offline_cluster(&argv);
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("admin")
+        && matches!(
+            argv.get(2).map(|s| s.as_str()),
+            Some("backup") | Some("restore") | Some("verify")
+        )
+    {
+        return run_offline_backup_restore(&argv);
     }
     if argv.get(1).map(|s| s.as_str()) == Some("admin") {
         let admin = match parse_admin(&argv) {
@@ -836,6 +967,18 @@ async fn main() -> ExitCode {
                 eprintln!("esuyo-server: {e}");
                 return ExitCode::from(2);
             }
+        }
+    }
+
+    // --- Operability endpoint discipline ---------------------------
+    // Off by default; a non-loopback --metrics-listen requires the
+    // explicit --metrics-allow-non-loopback opt-in.
+    if let Some(addr) = args.metrics_listen {
+        if let Err(e) =
+            esuyo_tsdb::ops::validate_metrics_addr(addr, args.metrics_allow_non_loopback)
+        {
+            eprintln!("esuyo-server: {e}");
+            return ExitCode::from(2);
         }
     }
 
@@ -1071,6 +1214,26 @@ async fn main() -> ExitCode {
         }
     }
 
+    // Operability HTTP endpoint (opt-in; see crate::ops).
+    let mut metrics_handle = None;
+    if let Some(addr) = args.metrics_listen {
+        let engine_for_metrics = Arc::clone(&engine);
+        let provider: esuyo_tsdb::ops::SnapshotProvider =
+            Arc::new(move || esuyo_tsdb::ops::engine_snapshot(&engine_for_metrics));
+        match esuyo_tsdb::ops::start_metrics_server(addr, args.metrics_allow_non_loopback, provider)
+            .await
+        {
+            Ok(h) => {
+                eprintln!("esuyo-server metrics listening on {}", h.local_addr());
+                metrics_handle = Some(h);
+            }
+            Err(e) => {
+                eprintln!("esuyo-server: cannot start metrics server: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     let config = PgConfig {
         listen: args.listen,
         user: args.user.clone(),
@@ -1113,6 +1276,9 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     };
+    if let Some(h) = metrics_handle.take() {
+        h.shutdown().await;
+    }
     if let Some(rt) = raft_runtime.take() {
         rt.shutdown().await;
     }
