@@ -1110,11 +1110,31 @@ async fn main() -> ExitCode {
         match Engine::open_with_options(&data_dir, opts) {
             Ok(e) => Arc::new(e),
             Err(e) => {
-                eprintln!("esuyo-server: cannot open data dir {data_dir}: {e}");
+                if matches!(e, esuyo_tsdb::Error::ReadOnly(_)) {
+                    eprintln!(
+                        "esuyo-server: refusing to start: data directory {data_dir} \
+                         is locked by another process ({e}); stop the other server first"
+                    );
+                } else {
+                    eprintln!("esuyo-server: cannot open data dir {data_dir}: {e}");
+                }
                 return ExitCode::from(1);
             }
         }
     };
+
+    // A second server on a locked data directory must refuse to
+    // start (clear message, non-zero exit) instead of quietly
+    // serving read-only. (Library/tool opens may still degrade to
+    // read-only; the server may not.) This also covers the
+    // empty-WAL case where opening a read-only engine succeeds.
+    if engine.is_read_only() {
+        eprintln!(
+            "esuyo-server: refusing to start: data directory {data_dir} is locked \
+             by another process; stop the other server first"
+        );
+        return ExitCode::from(1);
+    }
 
     // Repl listener / follower plan.
     let effective_role = repl_state.as_ref().map(|s| s.role());

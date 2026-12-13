@@ -323,23 +323,57 @@ fn empty_partition_and_corrupt_column_file() -> Result<()> {
         drop(table);
         drop(db);
     }
-    // Corrupt the px file with a stray byte, then reopen.
+    // Corrupt the px file with a stray byte, then reopen: recovery
+    // on open repairs the partial trailing element (truncates it),
+    // so the partition reads back cleanly.
+    let px_path = root.join("2026.12.11").join("trades").join("px");
     {
-        let px_path = root.join("2026.12.11").join("trades").join("px");
         let mut file = fs::OpenOptions::new().append(true).open(&px_path)?;
         file.write_all(&[0xFF])?;
         drop(file);
     }
-    let db = Database::open(&root)?;
-    let table = db.table("trades")?;
-    let partition = table.partition(day)?;
-    assert!(matches!(
-        partition.row_count(),
-        Err(Error::CorruptColumnFile(_))
-    ));
-    assert!(matches!(
-        partition.float_column("px"),
-        Err(Error::CorruptColumnFile(_))
-    ));
+    {
+        let db = Database::open(&root)?;
+        let table = db.table("trades")?;
+        let partition = table.partition(day)?;
+        assert_eq!(
+            partition.row_count()?,
+            3,
+            "reopen must repair the stray byte"
+        );
+        assert_eq!(partition.float_column("px")?, &[1.0, 2.0, 3.0]);
+        drop(partition);
+        drop(table);
+        drop(db);
+    }
+    // Corrupting the column file AFTER open surfaces
+    // `CorruptColumnFile` on access (no panic, no silent wrong data).
+    {
+        let db = Database::open(&root)?;
+        let table = db.table("trades")?;
+        let partition = table.partition(day)?;
+        let mut file = fs::OpenOptions::new().append(true).open(&px_path)?;
+        file.write_all(&[0xFF])?;
+        drop(file);
+        assert!(matches!(
+            partition.row_count(),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        assert!(matches!(
+            partition.float_column("px"),
+            Err(Error::CorruptColumnFile(_))
+        ));
+        drop(partition);
+        drop(table);
+        drop(db);
+    }
+    // Reopening once more repairs the partial trailing element again.
+    {
+        let db = Database::open(&root)?;
+        let table = db.table("trades")?;
+        let partition = table.partition(day)?;
+        assert_eq!(partition.row_count()?, 3);
+        assert_eq!(partition.float_column("px")?, &[1.0, 2.0, 3.0]);
+    }
     Ok(())
 }
