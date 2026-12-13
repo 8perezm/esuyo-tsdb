@@ -41,9 +41,9 @@ use super::expr::{
     Vector,
 };
 use super::plan::{
-    AggregateDef, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType, LogicalPlan,
-    OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan, UnionPlan, WindowDef,
-    WindowFunc,
+    AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
+    LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
+    UnionPlan, WindowDef, WindowFunc,
 };
 use super::ts_syntax::FillSpec;
 use super::value::{
@@ -370,6 +370,8 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::Drop { .. }
                 | LogicalPlan::Insert(_)
                 | LogicalPlan::Seal { .. }
+                | LogicalPlan::Alter(_)
+                | LogicalPlan::RenameTable { .. }
         );
         // Raft mode: the mirrored role can lag a just-completed
         // election; the Raft propose path itself returns 25006
@@ -435,16 +437,14 @@ pub fn execute_plan<'a>(
         LogicalPlan::Delete { table, .. } => Err(Error::Unsupported(format!(
             "DELETE FROM {table:?} execution is not available until task 5"
         ))),
-        // ALTER planning landed in task B3 (planner-only): execution
-        // is wired in B5. Returning Unsupported here — never a silent
-        // no-op success — keeps a planned ALTER from looking applied.
-        LogicalPlan::Alter(plan) => Err(Error::Unsupported(format!(
-            "ALTER TABLE {} execution is not available until task B5",
-            plan.table
-        ))),
-        LogicalPlan::RenameTable { old, new } => Err(Error::Unsupported(format!(
-            "RENAME TABLE {old:?} -> {new:?} execution is not available until task B5"
-        ))),
+        // ALTER execution (task B5): leader pre-builds unlocked
+        // (INSERTs keep flowing), then the kind-14/15/16 marker
+        // (WAL / Raft entry / standalone `.tx` journal) commits and
+        // apply publishes. See `execute_alter` below.
+        LogicalPlan::Alter(plan) => execute_alter(engine, plan, stats.cancel_token()),
+        LogicalPlan::RenameTable { old, new } => {
+            execute_rename(engine, old, new, stats.cancel_token())
+        }
         LogicalPlan::Select(_) => Err(Error::Unsupported(
             "SELECT is dispatched by the engine entry point".into(),
         )),
@@ -688,6 +688,10 @@ fn execute_seal(
     for d in &dates {
         handle.validate_sealable(*d)?;
     }
+    // Design §2.5: standalone seal serializes against whole-
+    // statement writers via the table commit lock (reentrant, so
+    // the per-partition seal's own guard composes).
+    let _commit = handle.commit_guard();
     let mut sealed_rows: u64 = 0;
     for d in &dates {
         let outcome = handle.seal_partition_date(*d)?;
@@ -697,6 +701,316 @@ fn execute_seal(
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed_rows,
     })
+}
+
+/// `ALTER TABLE` command result (rows_affected is not meaningful
+/// for DDL; mirrors CREATE/DROP tags).
+fn alter_command() -> QueryResult {
+    QueryResult::Command {
+        tag: "ALTER TABLE".to_string(),
+        rows_affected: 0,
+    }
+}
+
+/// Optimistic-concurrency recheck (design §5.2): the catalog must
+/// still be at the version the plan/pre-build was made against.
+fn check_alter_version(engine: &crate::Engine, table: &str, expected: u64) -> Result<()> {
+    let handle = engine.lookup_table(table)?;
+    if handle.schema_version() != expected {
+        return Err(Error::SchemaChanged(format!(
+            "table {table:?} is at schema version {} (expected {expected}); retry the statement",
+            handle.schema_version()
+        )));
+    }
+    Ok(())
+}
+
+/// Disk root of an engine, if disk-backed (ALTER/RENAME journals
+/// and preflights live there; mem engines have neither).
+fn engine_disk_root(engine: &crate::Engine) -> Option<std::path::PathBuf> {
+    match engine.backend() {
+        super::catalog::Backend::Disk { db } => Some(db.root().to_path_buf()),
+        super::catalog::Backend::Mem { .. } => None,
+    }
+}
+
+/// Execute a planned `ALTER TABLE` (design §§4.3/5.4, task B5).
+/// The leader pre-builds unlocked first (INSERTs keep flowing;
+/// build/conversion errors abort before any marker), then:
+///
+/// - manual WAL: `repl_write_lock` + version recheck +
+///   `log_and_apply_batch_locked([AlterTable])` + ack wait;
+/// - Raft: write gate + pipeline barrier + applied-through-log +
+///   version recheck + `propose_blocking([AlterTable])` (SM apply
+///   errors surface through the propose reply, as for CREATE/SEAL);
+/// - standalone: `repl_write_lock` held whole-op (does not block
+///   standalone INSERTs, which take only `commit_lock`), journal
+///   marker fsynced before publish, deleted after.
+fn execute_alter(
+    engine: &crate::Engine,
+    plan: &AlterPlan,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    if plan.repair_only {
+        return execute_repair(engine, plan, cancel);
+    }
+    if plan.noop {
+        // IF EXISTS on a missing table, identity retype, self-
+        // rename column: nothing logged, no version bump (§4.2).
+        return Ok(alter_command());
+    }
+    let handle = engine.lookup_table(&plan.table)?;
+    check_alter_version(engine, &plan.table, plan.expected_version)?;
+    let txid = crate::schema_alter::next_alter_txid();
+    let final_cluster_by = plan
+        .final_cluster_by
+        .map(|i| plan.final_schema[i as usize].name.clone());
+    let kind = crate::repl::RecordKind::AlterTable {
+        txid,
+        table: plan.table.clone(),
+        expected_version: plan.expected_version,
+        final_schema: plan.final_schema.clone(),
+        final_cluster_by: final_cluster_by.clone(),
+        ops: plan.ops.clone(),
+    };
+    let prebuild = |engine: &crate::Engine| {
+        crate::schema_alter::leader_prebuild_alter(
+            engine,
+            txid,
+            &plan.table,
+            plan.expected_version,
+            &plan.final_schema,
+            final_cluster_by.as_deref(),
+            &plan.ops,
+        )
+    };
+    let apply_now = |engine: &crate::Engine| {
+        crate::schema_alter::apply_alter_table_record(
+            engine,
+            txid,
+            &plan.table,
+            plan.expected_version,
+            &plan.final_schema,
+            final_cluster_by.as_deref(),
+            &plan.ops,
+        )
+    };
+
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        // Unlocked pre-build (data-priority: INSERTs flow); build
+        // errors abort BEFORE the marker is logged/proposed.
+        prebuild(engine)?;
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_alter_version(engine, &plan.table, plan.expected_version)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![kind])?;
+            return Ok(alter_command());
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        check_alter_version(engine, &plan.table, plan.expected_version)?;
+        check_token(cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![kind])?;
+        engine.wait_ack_mode(rec.seq)?;
+        return Ok(alter_command());
+    }
+
+    // Standalone: serialize vs other ALTERs/the apply layer with
+    // the repl write lock held whole-op; the build runs under it
+    // but NOT under commit_lock, so INSERTs keep flowing until
+    // the brief publish.
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    check_alter_version(engine, &plan.table, plan.expected_version)?;
+    prebuild(engine)?;
+    if handle.is_in_memory() {
+        apply_now(engine)?;
+        return Ok(alter_command());
+    }
+    let root = engine_disk_root(engine)
+        .ok_or_else(|| Error::Unsupported("disk ALTER without a database root".into()))?;
+    let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    // The journal is for crashes. A statement that REPORTS failure must
+    // not take effect at the next open (a failed DROP COLUMN would
+    // discard data written since), so once the publish rollback is
+    // verified the journal goes too. A partly converted table keeps it
+    // and is rolled forward at open.
+    if let Err(e) = apply_now(engine) {
+        if crate::schema_alter::alter_partitions_at_version(
+            &root,
+            &plan.table,
+            plan.expected_version,
+        ) {
+            crate::schema_alter::delete_alter_journal(&journal);
+        }
+        return Err(e);
+    }
+    crate::schema_alter::delete_alter_journal(&journal);
+    Ok(alter_command())
+}
+
+/// Execute a standalone `REPAIR PARTITIONS` plan in replicating
+/// modes (kind 16); standalone goes through the same apply
+/// directly (per-file fills are atomic and idempotent, §4.5).
+fn execute_repair(
+    engine: &crate::Engine,
+    plan: &AlterPlan,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    if plan.if_table_exists && !engine.table_exists(&plan.table) {
+        return Ok(alter_command());
+    }
+    engine.lookup_table(&plan.table)?;
+    let txid = crate::schema_alter::next_alter_txid();
+    let kind = crate::repl::RecordKind::RepairPartitions {
+        txid,
+        table: plan.table.clone(),
+        schema_version: plan.expected_version,
+    };
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![kind])?;
+            return Ok(alter_command());
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        check_token(cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![kind])?;
+        engine.wait_ack_mode(rec.seq)?;
+        return Ok(alter_command());
+    }
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    crate::schema_alter::apply_repair_record(engine, txid, &plan.table, plan.expected_version)?;
+    Ok(alter_command())
+}
+
+/// Execute `ALTER TABLE <old> RENAME TO <new>` (design §4.8,
+/// task B5): same three-mode marker flows as ALTER, with the
+/// both-names preflight before any marker is written.
+fn execute_rename(
+    engine: &crate::Engine,
+    old: &str,
+    new: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    if old.eq_ignore_ascii_case(new) {
+        return Ok(alter_command());
+    }
+    crate::types::validate_name(new)?;
+    let handle = engine.lookup_table(old)?;
+    if engine.table_exists(new) {
+        return Err(Error::TableExists(new.to_string()));
+    }
+    let txid = crate::schema_alter::next_alter_txid();
+    let kind = crate::repl::RecordKind::RenameTable {
+        txid,
+        table_id: handle.table_id(),
+        old_name: handle.name().to_string(),
+        new_name: new.to_string(),
+    };
+    let canonical_old = handle.name().to_string();
+    let recheck = |engine: &crate::Engine| -> Result<()> {
+        if engine.table_exists(new) {
+            return Err(Error::TableExists(new.to_string()));
+        }
+        if !engine.table_exists(old) {
+            return Err(Error::SchemaChanged(format!(
+                "table {old:?} changed during RENAME; retry the statement"
+            )));
+        }
+        if let Some(root) = engine_disk_root(engine) {
+            crate::schema_alter::rename_preflight_fs(&root, &canonical_old, new)?;
+        }
+        Ok(())
+    };
+
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            recheck(engine)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![kind])?;
+            return Ok(alter_command());
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        recheck(engine)?;
+        check_token(cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![kind])?;
+        engine.wait_ack_mode(rec.seq)?;
+        return Ok(alter_command());
+    }
+
+    // Standalone: repl lock whole-op, preflight, journal, apply.
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    recheck(engine)?;
+    if handle.is_in_memory() {
+        crate::schema_alter::apply_rename_table_record(
+            engine,
+            txid,
+            kind_table_id(&kind),
+            &canonical_old,
+            new,
+        )?;
+        return Ok(alter_command());
+    }
+    let root = engine_disk_root(engine)
+        .ok_or_else(|| Error::Unsupported("disk RENAME without a database root".into()))?;
+    let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    match &kind {
+        crate::repl::RecordKind::RenameTable {
+            txid,
+            table_id,
+            old_name,
+            new_name,
+        } => {
+            if let Err(e) = crate::schema_alter::apply_rename_table_record(
+                engine, *txid, *table_id, old_name, new_name,
+            ) {
+                // As for ALTER: a reported failure must not replay.
+                if crate::schema_alter::rename_fully_undone(&root, new_name) {
+                    crate::schema_alter::delete_alter_journal(&journal);
+                }
+                return Err(e);
+            }
+        }
+        _ => unreachable!("rename kind by construction"),
+    }
+    crate::schema_alter::delete_alter_journal(&journal);
+    Ok(alter_command())
+}
+
+fn kind_table_id(kind: &crate::repl::RecordKind) -> u64 {
+    match kind {
+        crate::repl::RecordKind::RenameTable { table_id, .. } => *table_id,
+        _ => 0,
+    }
 }
 
 fn repl_drop(
@@ -1464,6 +1778,23 @@ pub(crate) fn append_partitioned(
         // apply under the same lock).
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
+        // Fresh-handle schema recheck (design §5.2): under the repl
+        // write lock no ALTER/Rename apply can interleave, so a
+        // handle superseded since statement start (schema/cluster/
+        // version moved) fails SchemaChanged here instead of
+        // logging a poison Append the apply layer would have to
+        // discard. Reserve against the fresh handle.
+        let fresh = engine.lookup_table(handle.name())?;
+        if fresh.schema() != handle.schema()
+            || fresh.cluster_by() != handle.cluster_by()
+            || fresh.schema_version() != handle.schema_version()
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {:?} schema changed; retry the statement",
+                handle.name()
+            )));
+        }
+        let handle = fresh.as_ref();
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             // Positional reservation reads the PHYSICAL count: under
@@ -1492,13 +1823,24 @@ pub(crate) fn append_partitioned(
     // publish-read lock per query (grouped), so they observe either
     // the pre-statement watermarks or the published ones — never a
     // prefix of this statement. A mid-loop failure truncates every
-    // touched partition back to its pre-statement visible count
-    // (physical rollback, watermark untouched) and reports the
+    // successfully appended partition back to its pre-statement visible
+    // count (physical rollback, watermark untouched) and reports the
     // original error; a failed rollback is outcome-unknown.
     //
     // Streaming COPYs touch only segment files; the commit lock
     // serializes against the short commit merge+publish window.
     let _commit = handle.commit_guard();
+    // An ALTER/RENAME swap retires this handle while holding the SAME
+    // commit lock (design §2.5). If the swap landed between statement
+    // planning and lock acquisition, no byte of this statement has been
+    // written yet — fail retryably before any append instead of failing
+    // mid-loop and dragging an impossible rollback behind it.
+    if handle.is_retired() {
+        return Err(Error::SchemaChanged(format!(
+            "table {:?} schema changed; retry the statement",
+            handle.name()
+        )));
+    }
     let mut pre_visible: std::collections::HashMap<Date, usize> = std::collections::HashMap::new();
     for (date, _) in &partitions {
         if !pre_visible.contains_key(date) {
@@ -1519,9 +1861,7 @@ pub(crate) fn append_partitioned(
     }
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
-    let mut touched: Vec<Date> = Vec::with_capacity(partitions.len());
     for (date, columns) in partitions {
-        touched.push(date);
         match handle.append_columns_data(date, columns, mem_symbols.as_deref()) {
             Ok(appended) => {
                 let before = pre_visible[&date];
@@ -1529,7 +1869,12 @@ pub(crate) fn append_partitioned(
             }
             Err(e) => {
                 let mut rollback_err: Option<Error> = None;
-                for done_date in touched.iter().rev() {
+                // Only partitions that were actually appended need
+                // rolling back. `touched` also contains the partition
+                // whose append just failed (nothing written there, and
+                // an ALTER may already have rewritten its on-disk
+                // schema, making a rollback fail spuriously).
+                for (done_date, _) in publish_targets.iter().rev() {
                     let keep = pre_visible[done_date] as u64;
                     if let Err(rb) = handle.truncate_partition_date(*done_date, keep) {
                         if rollback_err.is_none() {
@@ -1584,7 +1929,7 @@ fn raft_append_partitioned(
     partitions: Vec<(Date, Vec<ColumnData>)>,
     cancel: Option<&CancelToken>,
 ) -> Result<u64> {
-    let _ = engine;
+    rt.ensure_leader_for_write()?;
     let table_name = handle.name().to_string();
     let mut keys_spec: Vec<(String, Date, u64)> = Vec::with_capacity(partitions.len());
     let mut total: u64 = 0;
@@ -1601,6 +1946,24 @@ fn raft_append_partitioned(
         rt.ensure_leader_for_write()?;
         check_token(cancel)?;
         let _submit = rt.lock_pipeline_submit();
+        // Fresh-handle schema recheck BEFORE reserving (design
+        // §5.2): a handle superseded by an ALTER since statement
+        // start fails SchemaChanged here — reserving/logging would
+        // otherwise land a poison Append that apply discards
+        // (silently dropping the leader's own rows). Checked under
+        // the submit lock so reservation order == log order holds
+        // for the check too.
+        {
+            let fresh = engine.lookup_table(&table_name)?;
+            if fresh.schema() != handle.schema()
+                || fresh.cluster_by() != handle.cluster_by()
+                || fresh.schema_version() != handle.schema_version()
+            {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table_name:?} schema changed; retry the statement"
+                )));
+            }
+        }
         let starts = rt.pipeline_reserve(state, &keys_spec, &|_t, d| {
             // Positional reservation is physical (see the manual
             // branch in `append_partitioned`).

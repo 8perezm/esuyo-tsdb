@@ -59,6 +59,7 @@ pub mod pg;
 pub mod repl;
 #[cfg(feature = "server")]
 pub(crate) mod rng;
+pub(crate) mod schema_alter;
 pub mod sql;
 mod symbol;
 mod table;
@@ -74,6 +75,14 @@ pub use partition::{set_staging_sync_fault, set_sync_dir_fault};
 pub use repl::{
     AckMode, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode, ReplState, Role, Wal,
     WalConfig, WalSync,
+};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use schema_alter::set_alter_fault;
+/// ALTER fault checkpoints (see [`set_alter_fault`]).
+#[cfg(any(test, feature = "fault-inject"))]
+pub use schema_alter::{
+    ALTER_FAULT_AFTER_FLIP, ALTER_FAULT_AFTER_MARKER, ALTER_FAULT_MID_BUILD,
+    ALTER_FAULT_MID_RENAME, ALTER_FAULT_MID_SCHEMA, ALTER_FAULT_PRE_FLIP,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::set_tx_fault;

@@ -164,7 +164,31 @@ impl crate::Engine {
                     let handle = self.lookup_table(name)?;
                     let mismatch = handle.schema() != schema.as_slice()
                         || handle.cluster_by() != cluster_by.as_deref();
-                    if mismatch {
+                    if mismatch && handle.schema_version() > 1 {
+                        // ALTER replay hazard (design §5.2, task B4):
+                        // the existing handle is a LATER generation
+                        // than this replayed CREATE — an ALTER_TABLE
+                        // record later in the replay range already
+                        // advanced the schema past v1, and the
+                        // persisted `applied_seq` lagging means this
+                        // CREATE is reached again from its original
+                        // position. Replacing here would drop the
+                        // table's data and rebuild from the log;
+                        // instead recognise the older generation and
+                        // skip the CREATE entirely (the ALTER records
+                        // that follow no-op via their version rules,
+                        // and Append records rebuild positionally /
+                        // poison-skip). Safety: replay starts at the
+                        // persisted applied seq (adopting first-1 when
+                        // compacted past it), so the replay range
+                        // always covers [CREATE..end] for any CREATE
+                        // it reaches.
+                        eprintln!(
+                            "[repl] CreateTable for {name:?} is a superseded ancestor \
+                             (catalog at schema v{}) — keeping current generation",
+                            handle.schema_version()
+                        );
+                    } else if mismatch {
                         eprintln!(
                             "[repl] CreateTable for {name:?} replaces existing table \
                              with a different schema/cluster (replay reconciliation)"
@@ -319,26 +343,42 @@ impl crate::Engine {
                 // Missing table: idempotent no-op (seal of a dropped table).
             }
             // Schema-change records (design §5.1, kinds 14–16):
-            // codec + planning land in B2/B3, apply in B4. Until
-            // then applying one is an explicit Unsupported error —
-            // never a silent no-op, so a logged ALTER can neither
-            // be dropped nor half-applied.
-            RecordKind::AlterTable { table, .. } => {
-                return Err(Error::Unsupported(format!(
-                    "ALTER_TABLE apply for {table:?} is not available until task B4"
-                )));
+            // build+publish in `crate::schema_alter` (task B4),
+            // idempotent per §5.2 version/existence rules there.
+            RecordKind::AlterTable {
+                txid,
+                table,
+                expected_version,
+                final_schema,
+                final_cluster_by,
+                ops,
+            } => {
+                crate::schema_alter::apply_alter_table_record(
+                    self,
+                    *txid,
+                    table,
+                    *expected_version,
+                    final_schema,
+                    final_cluster_by.as_deref(),
+                    ops,
+                )?;
             }
             RecordKind::RenameTable {
-                old_name, new_name, ..
+                txid,
+                table_id,
+                old_name,
+                new_name,
             } => {
-                return Err(Error::Unsupported(format!(
-                    "RENAME_TABLE apply ({old_name:?} -> {new_name:?}) is not available until task B4"
-                )));
+                crate::schema_alter::apply_rename_table_record(
+                    self, *txid, *table_id, old_name, new_name,
+                )?;
             }
-            RecordKind::RepairPartitions { table, .. } => {
-                return Err(Error::Unsupported(format!(
-                    "REPAIR_PARTITIONS apply for {table:?} is not available until task B4"
-                )));
+            RecordKind::RepairPartitions {
+                txid,
+                table,
+                schema_version,
+            } => {
+                crate::schema_alter::apply_repair_record(self, *txid, table, *schema_version)?;
             }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
@@ -370,8 +410,48 @@ impl crate::Engine {
                 "Append to unknown table {table:?} at {date} start_row={start_row}"
             ))
         })?;
-        // Validate column count/types against the schema.
+        // Validate column count/types against the schema. Poison-
+        // skip (design §5.2): a shape mismatch against a handle at
+        // schema v>1 means an ALTER_TABLE earlier in the log changed
+        // the shape after this Append was written — discard the
+        // statement whole (Ok(None), nothing written) instead of
+        // fail-stopping the node. v1 mismatches stay CorruptLog:
+        // with no ALTER to explain them they are real divergence.
+        // Leader paths recheck the fresh handle schema before
+        // reserving/logging (exec.rs `SchemaChanged`), so a live
+        // leader INSERT never silently lands here.
+        //
+        // The skip is only replay-safe when the Append's rows are
+        // ALREADY on disk (review fix 3): an ALTER publishes a
+        // generation whose column files were all fsynced before the
+        // CURRENT flip, so after a crash a partition holding
+        // `>= start_row + n` physical rows provably contains this
+        // Append's rows (converted). Fewer rows means the Append
+        // never durably landed anywhere — skipping would drop
+        // acknowledged rows silently, so fail loudly instead.
+        let poison_skip = handle.schema_version() > 1;
+        let n = row_count_of(columns) as u64;
         if columns.len() != handle.schema().len() {
+            if poison_skip {
+                let current = handle.physical_row_count_for_date(date)? as u64;
+                if current >= start_row + n {
+                    eprintln!(
+                        "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
+                         {} columns vs schema v{} with {} columns (ALTER superseded it; \
+                         {current} rows already on disk)",
+                        columns.len(),
+                        handle.schema_version(),
+                        handle.schema().len()
+                    );
+                    return Ok(None);
+                }
+                return Err(Error::CorruptLog(format!(
+                    "Append to {table:?} at {date} start_row={start_row} ({n} rows, old shape) \
+                     is superseded by schema v{} but its rows are not on disk \
+                     (partition holds {current} rows); refusing to drop rows silently",
+                    handle.schema_version()
+                )));
+            }
             return Err(Error::CorruptLog(format!(
                 "Append to {table:?} has {} columns, schema has {}",
                 columns.len(),
@@ -380,6 +460,26 @@ impl crate::Engine {
         }
         for (def, col) in handle.schema().iter().zip(columns.iter()) {
             if col.column_type() != def.ty {
+                if poison_skip {
+                    let current = handle.physical_row_count_for_date(date)? as u64;
+                    if current >= start_row + n {
+                        eprintln!(
+                            "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
+                             column {:?} type {:?} != schema {:?} (ALTER superseded it; \
+                             {current} rows already on disk)",
+                            def.name,
+                            col.column_type(),
+                            def.ty
+                        );
+                        return Ok(None);
+                    }
+                    return Err(Error::CorruptLog(format!(
+                        "Append to {table:?} at {date} start_row={start_row} ({n} rows, old shape) \
+                         is superseded by schema v{} but its rows are not on disk \
+                         (partition holds {current} rows); refusing to drop rows silently",
+                        handle.schema_version()
+                    )));
+                }
                 return Err(Error::CorruptLog(format!(
                     "Append to {table:?} column {:?} type {:?} != schema {:?}",
                     def.name,
@@ -403,7 +503,6 @@ impl crate::Engine {
                 }
             }
         }
-        let n = row_count_of(columns) as u64;
         // Physical, not visible: earlier entries of this record may
         // already have landed rows in this partition that are not
         // published yet.
@@ -1308,6 +1407,47 @@ impl crate::Engine {
                     format!(
                         "apply failed ({orig}); outcome unknown: WAL rollback truncate \
                          failed ({rb}); node poisoned until restart"
+                    ),
+                ),
+            };
+        }
+        // ALTER_TABLE / RENAME_TABLE (review fix 1): the publish
+        // itself undoes every converted partition while holding
+        // the commit lock (schema_alter rollback), swapping the
+        // catalog only on full success. When the on-disk state
+        // verifiably matches the pre-statement generation, the
+        // statement applied nowhere: drop the WAL record and
+        // report the original error WITHOUT poisoning, exactly
+        // like the Append/CreateTable rollbacks above. Anything
+        // else (partial conversion, unreadable schema) keeps the
+        // poison-until-restart behavior below.
+        let clean_alter = match &record.kind {
+            RecordKind::AlterTable {
+                table,
+                expected_version,
+                ..
+            } => match self.lookup_table(table) {
+                Ok(h) if h.is_in_memory() => true,
+                _ => self.root().is_some_and(|root| {
+                    crate::schema_alter::alter_partitions_at_version(root, table, *expected_version)
+                }),
+            },
+            RecordKind::RenameTable { new_name, .. } => self
+                .root()
+                .is_some_and(|root| crate::schema_alter::rename_fully_undone(root, new_name)),
+            _ => false,
+        };
+        if clean_alter {
+            return match wal.truncate_after(record.seq - 1) {
+                Ok(()) => Err(orig),
+                Err(rb) => poison(
+                    state,
+                    format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                         failed ({rb}); record seq {} retained unshipped; node poisoned \
+                         until restart",
+                        record.seq
                     ),
                 ),
             };
