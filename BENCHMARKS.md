@@ -1355,3 +1355,27 @@ log entries, so they do not measure the snapshot-policy benefit;
 that change targets sustained writes, where snapshots previously
 copied the whole data directory under the repl write lock every 500
 entries.
+
+## Read re-measurement on `main` c4d9118 (1B rows, dev-02, 2026-12-13)
+
+Same clustered root as the 7b/7c campaign, unchanged by the run; idle server; warm = 2 warmups + median of 7, cold = 1 rep after cache drop. Q12 is p50 in ms, everything else seconds.
+
+| query | warm @4 | cold @4 | warm @20 |
+|---|---|---|---|
+| Q1 | 0.376 | 4.871 | 0.206 |
+| Q2 | 0.231 | 4.738 | 0.197 |
+| Q3hot | 0.0027 | 0.0173 | 0.0025 |
+| Q3cold | 0.0022 | 0.0051 | 0.0016 |
+| Q4 | 0.0014 | 0.0172 | 0.0014 |
+| Q5 | 0.514 | 9.474 | 0.466 |
+| Q6 | 1.137 | 12.397 | 0.823 |
+| Q7one | 0.706 | 1.4 | 0.434 |
+| Q7all | 9.314 | 12.948 | 5.538 |
+| Q8last10 | 0.0026 | 0.0298 | 0.0026 |
+| Q8latest | 0.05 | 4.665 | 0.036 |
+| Q9one | 0.0014 | 0.0061 | 0.002 |
+| Q9all | 1.876 | 2.912 | 1.848 |
+| Q10agg | 0.906 | 2.755 | 0.894 |
+| Q10mat | 0.277 | 0.333 | 0.277 |
+| Q11 | 0.0059 | 0.0141 | 0.0052 |
+| Q12 | 0.016 | 0.0153 | 0.0174 |
