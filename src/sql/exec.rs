@@ -2892,6 +2892,28 @@ impl CopyTxState {
                 t_apply.elapsed()
             );
         }
+        // A discard outcome (PartitionClosed / SchemaChanged /
+        // Failed) applies as Ok(empty) with the reason recorded —
+        // the client must still fail, with the journal COMMIT
+        // deleted under the commit lock so a restart can never
+        // redo rows the client was told failed (same discipline
+        // as the Err rollback arm above; manual/Raft modes map
+        // the outcome via `map_outcome`).
+        match engine.take_tx_outcome(self.txid) {
+            Some(TxOutcome::Committed) | None => {}
+            Some(discard) => {
+                if let Some(journal) = self.journal.take() {
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "failed COPY tx {} rollback: journal discard failed: {je}",
+                            self.txid
+                        ));
+                    }
+                }
+                self.resolved = true;
+                return Self::map_outcome(Some(discard));
+            }
+        }
         let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
         if !batch.is_empty() {
             handle.publish_visible_batch(&batch);

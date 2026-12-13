@@ -448,7 +448,82 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
         let path = r.string()?;
         entries.push(super::snapshot::SnapshotEntry { path, len, crc });
     }
-    Ok(SnapshotManifest { seq, term, entries })
+    // §5.4 sections (A4): visible + open_tx follow the file
+    // entries. A payload ending after the entries is a pre-A4
+    // sender (stop-all upgrade, but tolerate it): sections empty.
+    let (mut visible, mut open_tx) = (Vec::new(), Vec::new());
+    if r.remaining() > 0 {
+        let vcount = r.u32()? as usize;
+        // Each entry is at least 17 bytes (two length-prefixed
+        // strings of >=1 byte + rows u64); reject absurd counts
+        // before allocating by the count (Finding 7 pattern).
+        if vcount > r.remaining() / 9 {
+            return Err(Error::Repl(format!(
+                "snapshot visible count {vcount} exceeds frame payload"
+            )));
+        }
+        visible = Vec::with_capacity(vcount);
+        for _ in 0..vcount {
+            let table = r.string()?;
+            let date = r.string()?;
+            let rows = r.u64()?;
+            visible.push(super::snapshot::SnapshotVisible { table, date, rows });
+        }
+        let tcount = r.u32()? as usize;
+        if tcount > r.remaining() / 16 {
+            return Err(Error::Repl(format!(
+                "snapshot open-tx count {tcount} exceeds frame payload"
+            )));
+        }
+        open_tx = Vec::with_capacity(tcount);
+        for _ in 0..tcount {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            let schema_version = r.u64()?;
+            let first_seq = r.u64()?;
+            let next_chunk_seq = r.u64()?;
+            let pcount = r.u32()? as usize;
+            if pcount > r.remaining() / 16 {
+                return Err(Error::Repl(format!(
+                    "snapshot open-tx partition count {pcount} exceeds frame payload"
+                )));
+            }
+            let mut partitions = Vec::with_capacity(pcount);
+            for _ in 0..pcount {
+                let date = r.string()?;
+                let placement_raw = r.u32()?;
+                if placement_raw > 2 {
+                    return Err(Error::Repl(format!(
+                        "snapshot open-tx placement tag {placement_raw} invalid"
+                    )));
+                }
+                let placement = placement_raw as u8;
+                let start_row = r.u64()?;
+                let rows_so_far = r.u64()?;
+                partitions.push(super::snapshot::SnapshotOpenTxPartition {
+                    date,
+                    placement,
+                    start_row,
+                    rows_so_far,
+                });
+            }
+            open_tx.push(super::snapshot::SnapshotOpenTx {
+                txid,
+                table,
+                schema_version,
+                first_seq,
+                next_chunk_seq,
+                partitions,
+            });
+        }
+    }
+    Ok(SnapshotManifest {
+        seq,
+        term,
+        entries,
+        visible,
+        open_tx,
+    })
 }
 
 pub(crate) fn random_nonce() -> Result<Vec<u8>> {
@@ -1009,7 +1084,8 @@ async fn send_snapshot(
                 return Ok(false);
             }
         };
-    // Manifest payload.
+    // Manifest payload (entries, then the §5.4 visible/open_tx
+    // sections — see `parse_snapshot_manifest`).
     let mut payload = Vec::new();
     w_u64(&mut payload, manifest.seq);
     w_u64(&mut payload, manifest.term);
@@ -1018,6 +1094,27 @@ async fn send_snapshot(
         w_u32(&mut payload, e.crc);
         w_u64(&mut payload, e.len);
         w_str(&mut payload, &e.path);
+    }
+    w_u32(&mut payload, manifest.visible.len() as u32);
+    for v in &manifest.visible {
+        w_str(&mut payload, &v.table);
+        w_str(&mut payload, &v.date);
+        w_u64(&mut payload, v.rows);
+    }
+    w_u32(&mut payload, manifest.open_tx.len() as u32);
+    for tx in &manifest.open_tx {
+        w_u64(&mut payload, tx.txid);
+        w_str(&mut payload, &tx.table);
+        w_u64(&mut payload, tx.schema_version);
+        w_u64(&mut payload, tx.first_seq);
+        w_u64(&mut payload, tx.next_chunk_seq);
+        w_u32(&mut payload, tx.partitions.len() as u32);
+        for p in &tx.partitions {
+            w_str(&mut payload, &p.date);
+            w_u32(&mut payload, p.placement as u32);
+            w_u64(&mut payload, p.start_row);
+            w_u64(&mut payload, p.rows_so_far);
+        }
     }
     if write_secure_frame(write, tx, MSG_SNAPSHOT_MANIFEST, &payload)
         .await
@@ -1645,6 +1742,44 @@ mod tests {
         assert_eq!(m.seq, 7);
         assert_eq!(m.entries.len(), 1);
         assert_eq!(m.entries[0].path, "a/b");
+        assert!(m.visible.is_empty() && m.open_tx.is_empty());
+        // The §5.4 sections round-trip through the same encoding
+        // the snapshot sender writes.
+        let mut body = Vec::new();
+        w_u64(&mut body, 9);
+        w_u64(&mut body, 4);
+        w_u32(&mut body, 0);
+        w_u32(&mut body, 1);
+        w_str(&mut body, "trades");
+        w_str(&mut body, "2026.12.11");
+        w_u64(&mut body, 3);
+        w_u32(&mut body, 1);
+        w_u64(&mut body, 900);
+        w_str(&mut body, "trades");
+        w_u64(&mut body, 1);
+        w_u64(&mut body, 8);
+        w_u64(&mut body, 1);
+        w_u32(&mut body, 1);
+        w_str(&mut body, "2026.12.11");
+        w_u32(&mut body, 2);
+        w_u64(&mut body, 0);
+        w_u64(&mut body, 5);
+        let m = parse_snapshot_manifest(&body).expect("manifest with sections");
+        assert_eq!(m.visible.len(), 1);
+        assert_eq!(m.visible[0].rows, 3);
+        assert_eq!(m.open_tx.len(), 1);
+        assert_eq!(m.open_tx[0].txid, 900);
+        assert_eq!(m.open_tx[0].first_seq, 8);
+        assert_eq!(m.open_tx[0].next_chunk_seq, 1);
+        assert_eq!(m.open_tx[0].partitions[0].placement, 2);
+        assert_eq!(m.open_tx[0].partitions[0].rows_so_far, 5);
+        // An absurd section count is rejected, not allocated.
+        let mut body = Vec::new();
+        w_u64(&mut body, 7);
+        w_u64(&mut body, 3);
+        w_u32(&mut body, 0);
+        w_u32(&mut body, u32::MAX);
+        assert!(parse_snapshot_manifest(&body).is_err());
     }
 
     // --- secure framing (protocol v2) --------------------------------

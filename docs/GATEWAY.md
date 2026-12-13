@@ -147,6 +147,17 @@ pinned backend). Covered by
 gateway checks (manual and Raft) in `scripts/check_psycopg.py` /
 `scripts/JdbcCheck.java`.
 
+**COPY failover:** once a COPY stream has started — the backend sent
+`CopyInResponse` or any CopyData has flowed — a leader disconnect
+mid-stream ends the client session with an error (`08006` or a closed
+connection). The gateway never retries a started COPY stream against
+a new leader: partial streams are not resumable, and a retry could
+duplicate rows if the old leader had committed. (Failures *before*
+the stream starts, where no CopyData was consumed, may still be
+retried on another node.) The COPY itself is all-or-nothing on every
+node, so followers show either zero of its rows or all of them.
+Covered by `tests/gateway.rs::gateway_copy_leader_kill_midstream_no_retry`.
+
 ## Consistency modes
 
 Per session, default **`read_your_writes`**. Set via

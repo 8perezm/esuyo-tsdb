@@ -859,6 +859,17 @@ impl DiskTable {
         *crate::lock(&self.visible) = map;
     }
 
+    /// Set individual visible-watermark entries absolutely
+    /// (snapshot-install seeding from the manifest's `visible`
+    /// section, design §5.4): entries for dates not listed keep
+    /// their physical-scan seeding.
+    pub(crate) fn seed_visible_entries(&self, entries: &[(Date, usize)]) {
+        let mut visible = crate::lock(&self.visible);
+        for &(date, rows) in entries {
+            visible.insert(date, rows);
+        }
+    }
+
     /// Flush and drop every cached column writer (ALTER/RENAME
     /// publish: writers hold old-generation paths open — on Windows
     /// they would block renames/deletes, and a stale writer could
@@ -2068,6 +2079,15 @@ impl TableHandle {
     pub(crate) fn seed_visible_map(&self, map: HashMap<Date, usize>) {
         if let TableKind::Disk(disk) = &self.kind {
             disk.seed_visible_map(map);
+        }
+    }
+
+    /// Set individual visible-watermark entries absolutely (disk
+    /// tables only; no-op for mem tables). Used by snapshot install
+    /// to apply the manifest's `visible` section (design §5.4).
+    pub(crate) fn seed_visible_entries(&self, entries: &[(Date, usize)]) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.seed_visible_entries(entries);
         }
     }
 

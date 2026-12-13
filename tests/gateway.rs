@@ -22,7 +22,7 @@ use esuyo_tsdb::gateway::{start, GatewayConfig, GatewayHandle, NodeSpec};
 use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig, ServerHandle};
 use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
 use esuyo_tsdb::repl::state::Role;
-use esuyo_tsdb::{AckMode, Engine, EngineOptions, ReplConfig, ReplState};
+use esuyo_tsdb::{AckMode, Engine, EngineOptions, QueryResult, ReplConfig, ReplState, Value};
 
 // ---------------------------------------------------------------------
 // Fixture: 1 leader + 2 replicas (each: repl node + PG server).
@@ -119,6 +119,69 @@ async fn start_proxy(target: SocketAddr) -> PausableProxy {
         addr,
         paused,
         task: Some(task),
+    }
+}
+
+/// TCP proxy whose connection pumps can be aborted on demand —
+/// severing the gateway↔backend transport abruptly (a pg
+/// `ServerHandle::shutdown` only stops accepting; in-flight
+/// sessions finish on their own, so it cannot simulate a killed
+/// leader mid-COPY).
+struct KillProxy {
+    addr: SocketAddr,
+    listener_task: Option<tokio::task::JoinHandle<()>>,
+    conns: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+async fn start_kill_proxy(target: SocketAddr) -> KillProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+    let addr = listener.local_addr().expect("proxy addr");
+    let conns: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task_conns = Arc::clone(&conns);
+    let listener_task = tokio::spawn(async move {
+        loop {
+            let (client, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let upstream = match TcpStream::connect(target).await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let (cr, cw) = client.into_split();
+            let (ur, uw) = upstream.into_split();
+            let paused = Arc::new(AtomicBool::new(false));
+            let paused1 = Arc::clone(&paused);
+            let h1 = tokio::spawn(async move {
+                pump(cr, uw, paused1).await;
+            });
+            let h2 = tokio::spawn(async move {
+                pump(ur, cw, paused).await;
+            });
+            let mut g = task_conns.lock().expect("conns lock");
+            g.push(h1);
+            g.push(h2);
+        }
+    });
+    KillProxy {
+        addr,
+        listener_task: Some(listener_task),
+        conns,
+    }
+}
+
+impl KillProxy {
+    /// Abort the listener and every live pump: both socket halves
+    /// drop immediately, exactly like a killed backend process.
+    async fn kill(mut self) {
+        if let Some(t) = self.listener_task.take() {
+            t.abort();
+        }
+        let mut g = self.conns.lock().expect("conns lock");
+        for h in g.drain(..) {
+            h.abort();
+        }
     }
 }
 
@@ -326,6 +389,17 @@ async fn gw_client(gw: SocketAddr, extra: &str) -> Client {
 async fn gw_count(client: &Client, sql: &str) -> i64 {
     let rows = client.query(sql, &[]).await.expect("count query");
     rows[0].get::<_, i64>(0)
+}
+
+/// Count rows directly on a node's engine (bypasses gateway routing).
+fn engine_count(engine: &Engine, sql: &str) -> i64 {
+    match engine.execute(sql).expect("engine count") {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => *n,
+            other => panic!("unexpected count row {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    }
 }
 
 async fn seed_via_gateway(client: &Client, n: i64) {
@@ -1776,6 +1850,220 @@ async fn copy_in_out_through_gateway() {
     assert!(text.contains("AAPL") && text.contains("GOOG"), "{text:?}");
     assert_eq!(tag_text, "COPY 3");
 
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// F11 (A4): COPY through the gateway with the leader killed
+/// mid-stream (after a chunk landed). The client must get an
+/// error/close — the gateway must NOT retry the partial stream
+/// against a new leader (no duplication) — and followers stay at
+/// 0-or-full for the COPY rows (here: 0, since CopyDone never
+/// reached the leader).
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_copy_leader_kill_midstream_no_retry() {
+    let mut cluster = Cluster3::start().await;
+    // Restart the leader's pgwire with a 2-row COPY chunk so one
+    // CopyData frame deterministically lands an invisible chunk,
+    // and route the gateway's leader backend connections through
+    // a killable proxy (the transport kill below simulates the
+    // leader process dying mid-stream; a graceful pg shutdown
+    // would leave the in-flight session alive to commit).
+    cluster.leader.stop_pg().await;
+    let leader_pg_real = cluster.leader.pg_addr;
+    {
+        let cfg = PgConfig {
+            listen: leader_pg_real,
+            user: "esuyo".to_string(),
+            password: None,
+            auth: AuthMode::Trust,
+            max_connections: 50,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: Some(Arc::clone(&cluster.leader.state)),
+            copy_chunk_rows: 2,
+        };
+        let server = pg_start(Arc::clone(&cluster.leader.engine), cfg)
+            .await
+            .expect("leader pg restart");
+        cluster.leader.pg_addr = server.local_addr();
+        cluster.leader.pg = Some(server);
+    }
+    let leader_pg_real = cluster.leader.pg_addr;
+    let gw_proxy = start_kill_proxy(leader_pg_real).await;
+    cluster.leader.pg_addr = gw_proxy.addr;
+
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let client = gw_client(addr, "").await;
+    seed_via_gateway(&client, 3).await;
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    // Raw COPY through the gateway (pgjdbc shape): Parse/Bind/
+    // Execute/Flush, wait for CopyInResponse, stream one chunk.
+    let mut raw = RawClient::connect(addr).await;
+    let mut blob: Vec<u8> = Vec::new();
+    blob.extend_from_slice(&parse_frame("", "COPY trades FROM STDIN", &[]));
+    blob.extend_from_slice(&bind_frame("", "", &[], &[], &[]));
+    blob.extend_from_slice(&execute_frame("", 0));
+    blob.extend_from_slice(&frame(b'H', &[]));
+    raw.write.write_all(&blob).await.expect("raw batch");
+    raw.write.flush().await.expect("raw flush");
+    let mut saw_g = false;
+    while !saw_g {
+        let (tag, _) = tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+            .await
+            .expect("copy-in response timeout")
+            .expect("raw closed");
+        saw_g = tag == b'G';
+        assert_ne!(tag, b'E', "unexpected error before CopyInResponse");
+    }
+    raw.write
+        .write_all(&frame(
+            b'd',
+            b"2026-12-11 10:10:00\tCPX\t9.5\n2026-12-11 10:10:01\tCPX\t9.6\n",
+        ))
+        .await
+        .expect("raw copy data");
+    raw.write.flush().await.expect("raw flush 2");
+    // The chunk lands: the leader's durable watermark blocks at
+    // the open COPY transaction.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if cluster.leader.state.blocked_before_seq() > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "COPY chunk never landed on the leader"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Sever the gateway↔leader transport mid-stream (the
+    // leader-process-death simulation): both the gateway's
+    // backend pump and the leader's session pump see EOF with
+    // the COPY still open.
+    gw_proxy.kill().await;
+
+    // The client finishes the stream into the void: it must see
+    // an error (08006-class) or a closed connection — never a
+    // COPY CommandComplete, and (asserted below) no retried
+    // duplicate rows anywhere.
+    let _ = raw.write.write_all(&frame(b'c', &[])).await;
+    let _ = raw.write.flush().await;
+    let mut msgs: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut saw_close = false;
+    let read_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), read_one(&mut raw.read)).await {
+            Ok(Some((tag, payload))) => {
+                let done = tag == b'Z';
+                msgs.push((tag, payload));
+                if done {
+                    break;
+                }
+            }
+            Ok(None) => {
+                saw_close = true;
+                break;
+            }
+            Err(_) => {
+                if std::time::Instant::now() >= read_deadline {
+                    saw_close = true;
+                    break;
+                }
+            }
+        }
+    }
+    let code = error_code(&msgs);
+    assert!(
+        saw_close || code.is_some(),
+        "client must see an error or close after leader kill, msgs={msgs:?} tags={:?}",
+        msgs.iter().map(|(t, _)| *t).collect::<Vec<_>>()
+    );
+    if let Some(code) = &code {
+        assert_eq!(
+            code, "08006",
+            "expected backend-connection failure, got {code}"
+        );
+    }
+    assert!(
+        !msgs.iter().any(|(tag, payload)| {
+            *tag == b'C' && String::from_utf8_lossy(payload).contains("COPY")
+        }),
+        "killed COPY must never report success: {msgs:?}"
+    );
+    drop(raw);
+
+    // Take the old leader out of rotation entirely (its pg
+    // session already aborted on the transport sever), then
+    // promote replica 1; writes resume through the gateway.
+    cluster.leader.stop_pg().await;
+    if let Some(h) = cluster.leader.node.take() {
+        h.shutdown();
+    }
+    cluster.leader.pg_addr = leader_pg_real;
+    let reply = admin_command(
+        &cluster.r1.repl_addr.to_string(),
+        &Some(cluster.secret.clone()),
+        "gw-test",
+        "promote",
+        "",
+    )
+    .await
+    .expect("promote rpc");
+    assert!(reply.contains("promoted"), "promote reply: {reply}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut resumed = false;
+    while std::time::Instant::now() < deadline {
+        match client
+            .execute(
+                "INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'S1', 700.0)",
+                &[],
+            )
+            .await
+        {
+            Ok(_) => {
+                resumed = true;
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(150)).await,
+        }
+    }
+    assert!(resumed, "writes never resumed after promote");
+
+    // No retry duplication anywhere: the killed COPY's rows are
+    // absent on every node, and totals are exactly seed+sentinel
+    // (r1 = 3 + 1; nodes that never saw the sentinel keep 3).
+    let cpx = "SELECT COUNT(*) FROM trades WHERE sym = 'CPX'";
+    let total = "SELECT COUNT(*) FROM trades";
+    assert_eq!(engine_count(&cluster.r1.engine, total), 4, "r1 total");
+    assert_eq!(engine_count(&cluster.r1.engine, cpx), 0, "r1 CPX rows");
+    assert_eq!(
+        engine_count(&cluster.r2.engine, total),
+        3,
+        "r2 total (pre-promote)"
+    );
+    assert_eq!(engine_count(&cluster.r2.engine, cpx), 0, "r2 CPX rows");
+    assert_eq!(
+        engine_count(&cluster.leader.engine, total),
+        3,
+        "old leader total"
+    );
+    assert_eq!(
+        engine_count(&cluster.leader.engine, cpx),
+        0,
+        "old leader CPX rows"
+    );
+
+    drop(client);
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
