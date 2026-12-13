@@ -482,6 +482,28 @@ pub fn seal_partition_dir(
     // Idempotent fast path.
     if let Some(existing) = PartedIndex::load(&storage, cluster_col)? {
         if existing.body_rows() == rows {
+            // Heal a crash-interrupted seal: the CURRENT flip already
+            // happened (this generation is live and whole) but the
+            // final `.attrs` rewrite may not have run (fault between
+            // flip and attrs). Rewrite `.attrs` when it does not
+            // already describe this clustered body exactly.
+            let mut flags = attributes::read_attrs(root).unwrap_or_default();
+            let mut heal = attributes::read_cluster(root).as_deref() != Some(cluster_col);
+            if let Some(def) = ts_def {
+                let non_empty_slices = existing
+                    .offsets()
+                    .windows(2)
+                    .filter(|w| w[1] > w[0])
+                    .count();
+                let expected = non_empty_slices <= 1;
+                if flags.get(&def.name).copied() != Some(expected) {
+                    flags.insert(def.name.clone(), expected);
+                    heal = true;
+                }
+            }
+            if heal {
+                attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
+            }
             let generation = storage
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -527,6 +549,25 @@ pub fn seal_partition_dir(
     parted.save(&tmp_dir, cluster_col)?;
     fsync_dir(&tmp_dir);
     fault_checkpoint(3)?;
+
+    // Invalidate `.attrs` BEFORE the CURRENT flip: a crash after the
+    // flip but before the final `.attrs` rewrite below must never
+    // leave the previous generation's attrs describing the new
+    // clustered body (stale `sorted ts 1` made range queries
+    // binary-search the permuted column and miss rows). Writing
+    // `sorted = 0` with no cluster line first is conservative for
+    // BOTH generations — the old generation merely loses its fast
+    // path, the new one cannot be mis-pruned — and the final rewrite
+    // after the flip restores the exact flag + cluster line.
+    // Recovery additionally heals the cluster line from the live
+    // generation's `.parted` file (see `recover_partition_dir`).
+    {
+        let mut pre_flags = attributes::read_attrs(root).unwrap_or_default();
+        if let Some(def) = ts_def {
+            pre_flags.insert(def.name.clone(), false);
+        }
+        attributes::write_attrs_atomic_cluster(root, &pre_flags, None)?;
+    }
 
     // Commit: move the generation into place, then flip CURRENT.
     let gen_dir = root.join(&generation);

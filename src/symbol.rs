@@ -305,6 +305,32 @@ impl SymbolDictionary {
         })
     }
 
+    /// Open the dictionary read-only: reads `<root>/sym` without
+    /// truncating a torn final line, creating the file, or holding an
+    /// append writer. Used when another process holds the data
+    /// directory's writer lock (see `Database::open`): the read-only
+    /// opener must modify nothing. Interning a *new* symbol has no
+    /// writer to buffer to (the arena still grows in memory), so
+    /// callers gate new-symbol interning on read-only databases.
+    pub fn open_read_only(root: &Path) -> Result<Self> {
+        let path = root.join("sym");
+        let mut symbols = Vec::new();
+        if path.exists() {
+            let content = fs::read_to_string(&path)?;
+            for line in content.lines() {
+                symbols.push(line.to_string());
+            }
+        }
+        let shared = Arc::new(SharedSymbols::from_list(&symbols));
+        Ok(SymbolDictionary {
+            path,
+            symbols,
+            shared,
+            writer: None,
+            dirty: false,
+        })
+    }
+
     /// The shared append-only arena backing O(1) query snapshots.
     pub fn shared(&self) -> Arc<SharedSymbols> {
         Arc::clone(&self.shared)

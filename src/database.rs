@@ -13,10 +13,11 @@
 //! A table becomes discoverable by [`Database::table`] once any partition for it
 //! has been created (first append, or [`crate::Table::close_partition`]).
 
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::partition::{recover_partition_dir, RecoveryReport};
@@ -26,25 +27,273 @@ use crate::types::{
     read_schema_file, schema_file_is_empty, validate_name, validate_schema, ColumnDef,
 };
 
+/// Locked `<root>/.lock` file held (exclusively) by a writer-mode
+/// [`Database`] (or an offline converter guard). The [`File`] itself
+/// carries the OS advisory lock (`File::try_lock`); dropping the last
+/// guard for a root closes it and releases the lock.
+#[derive(Debug)]
+struct RootLockState {
+    /// Held open for the lock's lifetime; closing it (last Arc drop)
+    /// releases the OS advisory lock. Never read.
+    #[allow(dead_code)]
+    file: File,
+}
+
+/// In-process registry of held root locks, keyed by canonical root
+/// path. A second [`Database::open`] *in the same process* shares the
+/// existing writer lock (refcounted) instead of failing its own
+/// `try_lock` — legitimate same-process opens (tests, embedded
+/// readers) stay writers, while a second *process* gets the flock
+/// contention path. Entries are removed when the last guard drops;
+/// leaked handles (tests that never drop an engine) keep their entry
+/// and their lock, which is exactly the OS-level truth.
+type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize)>;
+
+fn root_lock_registry() -> &'static Mutex<RootLockRegistry> {
+    static REGISTRY: OnceLock<Mutex<RootLockRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Canonical registry key for a data root (the root must exist).
+fn root_lock_key(root: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(root) {
+        return canon;
+    }
+    if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(root)
+    }
+}
+
+/// Handle keeping a data directory's writer lock held. Held for the
+/// life of a writer-mode [`Database`]; the offline clustering
+/// converter holds one obtained from [`Database::lock_data_dir`].
+/// A read-only guard holds no lock (`state == None`): it exists so a
+/// read-only `Database` has the same field shape, and dropping it is
+/// a no-op.
+#[derive(Debug)]
+pub struct RootLockGuard {
+    key: PathBuf,
+    state: Option<Arc<RootLockState>>,
+}
+
+impl RootLockGuard {
+    /// A guard that holds no lock (read-only open path).
+    fn read_only(key: PathBuf) -> Self {
+        RootLockGuard { key, state: None }
+    }
+
+    /// Whether this guard holds the exclusive writer lock.
+    pub fn is_exclusive(&self) -> bool {
+        self.state.is_some()
+    }
+}
+
+impl Drop for RootLockGuard {
+    fn drop(&mut self) {
+        if self.state.is_none() {
+            return;
+        }
+        let mut registry = crate::lock(root_lock_registry());
+        let last = match registry.get_mut(&self.key) {
+            Some((_, count)) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if last {
+            registry.remove(&self.key);
+        }
+        // `self.state` (the last Arc after registry removal, when this
+        // was the last guard) drops after this impl, closing the file
+        // and releasing the OS lock.
+    }
+}
+
+/// Try to take the exclusive writer lock on `<root>/.lock`.
+///
+/// Same-process re-opens of an already-locked root share the held
+/// lock (refcount++). `Ok((guard, false))` = writer mode;
+/// `Ok((guard, true))` = another process holds the lock and the
+/// caller is read-only; `Err(ReadOnly)` when `must_exclusive`
+/// (offline converter) cannot take it.
+fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard, bool)> {
+    let key = root_lock_key(root);
+    let mut registry = crate::lock(root_lock_registry());
+    if let Some((state, count)) = registry.get_mut(&key) {
+        *count += 1;
+        return Ok((
+            RootLockGuard {
+                key,
+                state: Some(Arc::clone(state)),
+            },
+            false,
+        ));
+    }
+    let lock_path = root.join(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            let state = Arc::new(RootLockState { file });
+            registry.insert(key.clone(), (Arc::clone(&state), 1));
+            Ok((
+                RootLockGuard {
+                    key,
+                    state: Some(state),
+                },
+                false,
+            ))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if must_exclusive {
+                Err(Error::ReadOnly(format!(
+                    "data directory {} is locked by another process ({}); \
+                     stop the running server first",
+                    root.display(),
+                    lock_path.display()
+                )))
+            } else {
+                Ok((RootLockGuard::read_only(key), true))
+            }
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(Error::Io(e)),
+    }
+}
+
 /// A database rooted at a directory. Cheap to think of as a handle: tables
 /// created from it share its symbol dictionary.
 #[derive(Debug)]
 pub struct Database {
     root: PathBuf,
     symbols: Arc<Mutex<SymbolDictionary>>,
+    /// True when another process holds the writer lock: recovery was
+    /// skipped at open and writes fail with [`Error::ReadOnly`].
+    /// Shared (`Arc`) with every [`Table`] this database creates.
+    read_only: Arc<AtomicBool>,
+    /// The held writer lock (releasable/reacquirable around a
+    /// snapshot-install root swap). `None` only transiently during
+    /// that swap.
+    lock_guard: Mutex<Option<RootLockGuard>>,
 }
 
 impl Database {
     /// Open (creating if necessary) the database at `root`, loading the shared
     /// symbol dictionary from `<root>/sym`.
+    ///
+    /// Opening runs torn-append recovery over every partition (see
+    /// [`Database::recover_all`]) in **all** modes — standalone disk
+    /// engines included, not only replicated ones: a crash mid-append
+    /// can leave column files disagreeing on the row count, and every
+    /// later read would fail with `CorruptColumnFile` until a writer
+    /// happened to reopen the partition. Recovery truncates each
+    /// column file to the common whole-element row count and repairs
+    /// stale `.attrs` flags; on a healthy store (columns agreeing,
+    /// flags accurate) it writes nothing and truncates nothing. A
+    /// replicated engine's WAL replay runs afterwards (see
+    /// `Engine::init_replication`) and reproduces any torn batch
+    /// positionally.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
-        let dictionary = SymbolDictionary::open(&root)?;
-        Ok(Database {
+        // Inter-process exclusion FIRST: recovery truncates files on
+        // open, so it may only run under the exclusive writer lock
+        // (`<root>/.lock`, std `File::try_lock`). If another process
+        // holds it, this open is read-only instead: no recovery, no
+        // symbol-dictionary truncation/writer, writes fail with
+        // `Error::ReadOnly`, and reads proceed normally. A second
+        // open in the *same* process shares the held lock (see the
+        // registry) and stays a writer.
+        let (guard, read_only) = acquire_root_lock(&root, false)?;
+        let dictionary = if read_only {
+            SymbolDictionary::open_read_only(&root)?
+        } else {
+            SymbolDictionary::open(&root)?
+        };
+        let db = Database {
             root,
             symbols: Arc::new(Mutex::new(dictionary)),
-        })
+            read_only: Arc::new(AtomicBool::new(read_only)),
+            lock_guard: Mutex::new(Some(guard)),
+        };
+        if !read_only {
+            db.recover_all()?;
+        }
+        Ok(db)
+    }
+
+    /// Whether this database was opened read-only because another
+    /// process holds the data directory's writer lock (recovery was
+    /// skipped; writes fail with [`Error::ReadOnly`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Err(Error::ReadOnly(format!(
+                "database at {} was opened read-only (another process holds \
+                 the writer lock in {}); writes are refused",
+                self.root.display(),
+                self.root.join(".lock").display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Take the exclusive writer lock on a data directory for an
+    /// offline tool (the clustering converter), refusing — never
+    /// degrading to read-only — when another process holds it or
+    /// this process already holds it read-only. Hold the returned
+    /// guard for the tool's whole run; dropping it releases the lock.
+    /// A same-process writer already holding the root shares its
+    /// lock (refcounted).
+    pub fn lock_data_dir(root: impl AsRef<Path>) -> Result<RootLockGuard> {
+        let root = root.as_ref();
+        fs::create_dir_all(root)?;
+        let (guard, read_only) = acquire_root_lock(root, true)?;
+        if read_only {
+            // Unreachable with must_exclusive=true, kept for clarity.
+            return Err(Error::ReadOnly(format!(
+                "data directory {} is locked by another process; stop the \
+                 running server first",
+                root.display()
+            )));
+        }
+        Ok(guard)
+    }
+
+    /// Release the writer lock (snapshot-install root swap: the root
+    /// directory is renamed while no handle may point into it).
+    pub(crate) fn release_root_lock(&self) {
+        let guard = crate::lock(&self.lock_guard).take();
+        drop(guard);
+    }
+
+    /// Reacquire the writer lock after a snapshot-install root swap
+    /// (the `<root>/.lock` file in the *new* root). A database that
+    /// was read-only stays read-only with a lock-free guard; a writer
+    /// re-takes the exclusive lock and clears the flag. Contention at
+    /// reacquire time degrades to read-only rather than failing the
+    /// completed swap.
+    pub(crate) fn reacquire_root_lock(&self) -> Result<()> {
+        if self.is_read_only() {
+            *crate::lock(&self.lock_guard) =
+                Some(RootLockGuard::read_only(root_lock_key(&self.root)));
+            return Ok(());
+        }
+        let (guard, read_only) = acquire_root_lock(&self.root, false)?;
+        self.read_only.store(read_only, Ordering::SeqCst);
+        *crate::lock(&self.lock_guard) = Some(guard);
+        Ok(())
     }
 
     /// Root directory of the database.
@@ -55,6 +304,18 @@ impl Database {
     /// Intern a symbol in the shared dictionary, returning its index
     /// (existing symbols return their original index).
     pub fn intern_symbol(&self, symbol: &str) -> Result<u32> {
+        if self.is_read_only() {
+            // Resolving existing symbols is a read; interning a new
+            // one would diverge this process's dictionary from the
+            // writer's — refuse.
+            if let Some(existing) = self.resolve_symbol(symbol) {
+                return Ok(existing);
+            }
+            return Err(Error::ReadOnly(format!(
+                "cannot intern new symbol {symbol:?}: database at {} is read-only",
+                self.root.display()
+            )));
+        }
         crate::lock(&self.symbols).intern(symbol)
     }
 
@@ -92,6 +353,9 @@ impl Database {
     /// Flush and fsync the symbol dictionary. (Table column files are flushed
     /// via [`Table::flush`]; a database does not own its tables.)
     pub fn flush(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Ok(()); // read-only open holds no writer to flush
+        }
         crate::lock(&self.symbols).flush()
     }
 
@@ -115,6 +379,7 @@ impl Database {
             name.to_string(),
             schema,
             Arc::clone(&self.symbols),
+            Arc::clone(&self.read_only),
         ))
     }
 
@@ -143,19 +408,25 @@ impl Database {
             name.to_string(),
             schema,
             Arc::clone(&self.symbols),
+            Arc::clone(&self.read_only),
         );
         table.set_cluster_by(cluster_by.clone())?;
         // Persist (or clear) the config. A plain file at the root:
         // discovery iterates subdirectories only, and snapshot
         // install swaps the whole root, so the file travels along.
-        let path = self.cluster_config_path(name);
-        match &cluster_by {
-            Some(col) => {
-                fs::create_dir_all(&self.root)?;
-                fs::write(&path, format!("{col}\n"))?;
-            }
-            None => {
-                let _ = fs::remove_file(&path);
+        // A read-only database skips the persist entirely (it must
+        // modify nothing); the in-memory handle is still valid for
+        // reads, and its writes fail at append/seal time.
+        if !self.is_read_only() {
+            let path = self.cluster_config_path(name);
+            match &cluster_by {
+                Some(col) => {
+                    fs::create_dir_all(&self.root)?;
+                    fs::write(&path, format!("{col}\n"))?;
+                }
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         Ok(table)
@@ -191,6 +462,7 @@ impl Database {
                     name.to_string(),
                     schema,
                     Arc::clone(&self.symbols),
+                    Arc::clone(&self.read_only),
                 );
                 // Restore a persisted CLUSTER BY config, if present.
                 if let Ok(col) = fs::read_to_string(self.cluster_config_path(name)) {
@@ -238,6 +510,8 @@ impl Database {
         table: &str,
         date: crate::types::Date,
     ) -> Result<RecoveryReport> {
+        // Recovery truncates files; a read-only open must never run it.
+        self.ensure_writable()?;
         let path = self.root.join(date.to_string()).join(table);
         if !path.is_dir() {
             return Ok(RecoveryReport {
@@ -247,6 +521,7 @@ impl Database {
                 partial_bytes_dropped: 0,
                 discarded_attrs: false,
                 discarded_gidx: Vec::new(),
+                quarantined_files: Vec::new(),
             });
         }
         let schema_path = path.join(".schema");
@@ -263,6 +538,7 @@ impl Database {
                 partial_bytes_dropped: 0,
                 discarded_attrs: false,
                 discarded_gidx: Vec::new(),
+                quarantined_files: Vec::new(),
             });
         };
         recover_partition_dir(&path, &schema)

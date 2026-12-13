@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cluster::{seal_partition_dir, SealOutcome};
@@ -133,6 +134,10 @@ pub struct Table {
     writers: Arc<Mutex<HashMap<Date, PartitionWriter>>>,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
+    /// Shared with the owning [`crate::Database`]: true when the
+    /// database was opened read-only (another process holds the
+    /// writer lock). Every write path refuses before touching disk.
+    read_only: Arc<AtomicBool>,
 }
 
 impl Table {
@@ -141,6 +146,7 @@ impl Table {
         name: String,
         schema: Vec<ColumnDef>,
         symbols: Arc<Mutex<SymbolDictionary>>,
+        read_only: Arc<AtomicBool>,
     ) -> Self {
         Table {
             root,
@@ -149,7 +155,25 @@ impl Table {
             symbols,
             writers: Arc::new(Mutex::new(HashMap::new())),
             cluster_by: None,
+            read_only,
         }
+    }
+
+    /// Whether this table's database is read-only (see the field).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Err(Error::ReadOnly(format!(
+                "table {:?} at {} is read-only (another process holds the \
+                 writer lock); writes are refused",
+                self.name,
+                self.root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Configure (or clear) the `CLUSTER BY` symbol column: sealed
@@ -375,9 +399,16 @@ impl Table {
         } else {
             read_ts_file(&ts_path)
         };
+        // Trust `.attrs` only when it actually records this column.
+        // A file that exists but lacks the ts key must NOT default to
+        // `sorted = true` (the data may be unsorted — that default
+        // would later be persisted by `close_partition` and prune
+        // rows on reopen); fall through to the full-column scan in
+        // `existing` (already computed above for the missing-key
+        // case) instead.
         let sorted = match (&flags, &existing) {
-            (Some(f), _) => f.get(&ts_name).copied().unwrap_or(true),
-            (None, Some(values)) => {
+            (Some(f), _) if f.contains_key(&ts_name) => f.get(&ts_name).copied().unwrap_or(true),
+            (_, Some(values)) => {
                 let mut s = true;
                 for w in values.windows(2) {
                     if w[0] > w[1] {
@@ -387,7 +418,7 @@ impl Table {
                 }
                 s
             }
-            (None, None) => true,
+            _ => true,
         };
         let last_ts = existing.and_then(|v| v.last().copied());
         (ts_col, sorted, last_ts)
@@ -421,8 +452,12 @@ impl Table {
         // Torn-append recovery: a crash mid-batch can leave column files
         // with different lengths. Truncate to the minimum common row
         // count before opening writers (the WAL replay that follows on a
-        // replicated node reproduces the rest positionally).
-        let _ = recover_partition_dir(path, &self.schema)?;
+        // replicated node reproduces the rest positionally). A read-only
+        // database never truncates (its appends are refused earlier;
+        // this is defence in depth).
+        if !self.is_read_only() {
+            let _ = recover_partition_dir(path, &self.schema)?;
+        }
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
         for definition in &self.schema {
@@ -452,6 +487,7 @@ impl Table {
     ///
     /// Returns the number of rows appended.
     pub fn append(&mut self, date: Date, batch: crate::types::Batch) -> Result<usize> {
+        self.ensure_writable()?;
         let columns = batch.into_columns();
         self.validate_batch(&columns)?;
         let path = self.partition_path(date);
@@ -470,6 +506,16 @@ impl Table {
                 self.maybe_auto_seal_older(date);
             }
         }
+        // Durability ordering: the symbol dictionary must be durable
+        // BEFORE any column bytes referencing newly interned indexes
+        // are written. `materialize` above may have interned new
+        // symbols (buffered only); flushing now fsyncs the dictionary
+        // iff it is dirty — one fsync per batch that introduces new
+        // symbols, none when all symbols already existed (the engine
+        // append path already paid exactly this fsync after writing
+        // the columns; moving it before the write keeps the count
+        // identical, it does not add one per row).
+        crate::lock(&self.symbols).flush()?;
         let mut writers = crate::lock(&self.writers);
         let writer = match writers.entry(date) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -566,6 +612,7 @@ impl Table {
     /// form the tail segment. Errors if the table has no cluster
     /// column configured or persisted. Idempotent.
     pub fn seal_partition(&self, date: Date) -> Result<SealOutcome> {
+        self.ensure_writable()?;
         let root = self.partition_path(date);
         let Some(col) = self.seal_column_for(&root) else {
             return Err(Error::Unsupported(format!(
@@ -607,35 +654,40 @@ impl Table {
         Ok(())
     }
 
-    /// Flush column buffers to the OS and flush+fsync the symbol
-    /// dictionary, so a crash after this point cannot leave column
-    /// indexes pointing past the persisted dictionary (replication
-    /// apply path relies on this ordering with the WAL).
-    /// Flush only `date`'s column buffers (Phase 7b): the append path
-    /// flushes just the partition it appended to instead of every open
+    /// Flush+fsync the symbol dictionary and flush column buffers to
+    /// the OS, **in that order**: the dictionary must be durable
+    /// before the columns that reference it (a crash must never leave
+    /// column indexes pointing past the persisted dictionary;
+    /// replication apply relies on this ordering with the WAL).
+    /// `append` already fsyncs the dictionary before writing column
+    /// bytes, so this is normally a dirty-check no-op. Flush only
+    /// `date`'s column buffers (Phase 7b): the append path flushes
+    /// just the partition it appended to instead of every open
     /// writer. Each append flushes its own partition, so readers still
     /// observe every appended row. Symbol flushing is dirty-tracked by
     /// [`crate::SymbolDictionary::flush`].
     pub(crate) fn flush_partition_buffers_and_symbols(&self, date: Date) -> Result<()> {
-        {
-            let mut writers = crate::lock(&self.writers);
-            if let Some(writer) = writers.get_mut(&date) {
-                writer.flush_buffers()?;
-            }
+        crate::lock(&self.symbols).flush()?;
+        let mut writers = crate::lock(&self.writers);
+        if let Some(writer) = writers.get_mut(&date) {
+            writer.flush_buffers()?;
         }
-        crate::lock(&self.symbols).flush()
+        Ok(())
     }
 
-    /// Flush buffered appends to disk and fsync every open column file (and the
-    /// symbol dictionary).
+    /// Flush+fsync the symbol dictionary first, then flush buffered
+    /// appends to disk and fsync every open column file (dictionary
+    /// durability precedes the columns referencing it; see
+    /// [`Table::flush_partition_buffers_and_symbols`]).
     pub fn flush(&self) -> Result<()> {
-        {
-            let mut writers = crate::lock(&self.writers);
-            for writer in writers.values_mut() {
-                writer.sync_all()?;
-            }
+        if self.is_read_only() {
+            return Ok(()); // read-only tables hold no writers/dictionary writer
         }
         crate::lock(&self.symbols).flush()?;
+        let mut writers = crate::lock(&self.writers);
+        for writer in writers.values_mut() {
+            writer.sync_all()?;
+        }
         Ok(())
     }
 
@@ -644,6 +696,8 @@ impl Table {
     /// partition's columns agree on a common row count; a WAL replay on a
     /// replicated node then reproduces any torn batch positionally.
     pub fn recover_partition(&self, date: Date) -> Result<RecoveryReport> {
+        // Recovery truncates files; a read-only handle must never run it.
+        self.ensure_writable()?;
         {
             let mut writers = crate::lock(&self.writers);
             if let Some(mut writer) = writers.remove(&date) {
@@ -659,6 +713,7 @@ impl Table {
     /// marker. Later appends to `date` fail with
     /// [`crate::Error::PartitionClosed`], including after reopen.
     pub fn close_partition(&self, date: Date) -> Result<()> {
+        self.ensure_writable()?;
         let mut writer_state: Option<(String, bool)> = None;
         {
             let mut writers = crate::lock(&self.writers);
@@ -754,5 +809,39 @@ impl Table {
             self.schema.clone()
         };
         Ok(Partition::new(path, date, self.name.clone(), schema))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Suspected-item regression: `.attrs` present but lacking the ts
+    /// key must not default to `sorted = true` when the stored
+    /// timestamps are in fact descending — the writer would persist
+    /// the wrong flag on close and range queries would binary-search
+    /// an unsorted column.
+    #[test]
+    fn init_sorted_state_missing_ts_key_scans_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let table = db.create_table("t", schema).expect("table");
+        // Unsorted ts bytes on disk, plus an `.attrs` that names only
+        // some other column.
+        let part = root.join("2026.01.01").join("t");
+        fs::create_dir_all(&part).expect("mkdir");
+        let mut bytes = Vec::new();
+        for v in [300i64, 100, 200] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(part.join("ts"), &bytes).expect("ts file");
+        fs::write(part.join(".attrs"), "sorted px 1\n").expect("attrs");
+        let (_col, sorted, _last) = table.init_sorted_state(&part, &part);
+        assert!(!sorted, "descending ts must not default to sorted=true");
     }
 }

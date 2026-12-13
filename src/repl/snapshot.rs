@@ -52,6 +52,7 @@ fn is_skipped_rel(rel: &Path) -> bool {
         || first_s == ".repl_state"
         || first_s == ".repl_state.tmp"
         || first_s == ".snapshots"
+        || first_s == ".lock"
         || first_s == "snapshot.manifest"
     {
         return true;
@@ -109,18 +110,21 @@ pub fn create_snapshot(
     let _gate = state.snapshot_gate_write();
     let seq = state.applied_seq();
     let term = state.term();
-    // Flush writers + symbol dictionary so files are complete.
+    // Flush writers + symbol dictionary so files are complete. A
+    // flush failure must abort the snapshot: copying partially
+    // flushed files while reporting success would install a torn
+    // snapshot on followers.
     {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         for handle in catalog.values() {
-            let _ = handle.flush_disk();
+            handle.flush_disk()?;
         }
     }
-    if let Some(_wal) = state.wal() {
-        let _ = _wal.sync();
+    if let Some(wal) = state.wal() {
+        wal.sync()?;
     }
     if dest_dir.exists() {
         fs::remove_dir_all(dest_dir)?;

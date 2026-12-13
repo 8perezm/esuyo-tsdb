@@ -5,9 +5,15 @@
 //! when fully overlapping, and fails with [`crate::Error::LogGap`] when
 //! `start_row` is ahead of the store (a gap is never guessed across).
 
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
 use super::record::{row_count_of, slice_columns_tail, LogRecord, RecordKind};
+use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
-use crate::types::{ColumnData, ColumnType, Date};
+use crate::sql::catalog::{Backend, MemColumn, TableHandle};
+use crate::types::{ColumnData, ColumnSlice, ColumnType, Date, SYMBOL_NULL};
 
 impl crate::Engine {
     /// Apply one WAL record (acquires the engine repl write lock and the
@@ -236,10 +242,36 @@ impl crate::Engine {
                 "Append to {table:?} partition {date} start_row={start_row} ahead of current rows={current}"
             )));
         }
-        if start_row + n <= current {
-            return Ok(()); // fully overlapping: idempotent skip
+        // Overlapping prefix: verify it against stored rows before
+        // skipping/appending (see `verify_overlapping_prefix`). This
+        // both rejects divergent records loudly and re-interns
+        // symbols whose dictionary tail was lost in a crash window,
+        // so replay heals the dictionary instead of leaving a
+        // permanent NULL symbol. Legitimate idempotent replay —
+        // including replay of a pre-seal Append after a seal has
+        // physically reordered the partition — passes verification.
+        let fully_overlapping = start_row + n <= current;
+        let overlap: u64 = if fully_overlapping {
+            n
+        } else {
+            current - start_row
+        };
+        if overlap > 0 {
+            self.verify_overlapping_prefix(
+                &handle,
+                table,
+                date,
+                start_row,
+                current,
+                overlap as usize,
+                columns,
+            )?;
+            self.flush_replayed_symbols()?;
         }
-        let skip = (current - start_row) as usize;
+        if fully_overlapping {
+            return Ok(()); // fully overlapping: idempotent skip (verified)
+        }
+        let skip = overlap as usize;
         let to_append: Vec<ColumnData> = if skip == 0 {
             columns.to_vec()
         } else {
@@ -251,6 +283,453 @@ impl crate::Engine {
         let mem_symbols = self.mem_symbols();
         handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
         Ok(())
+    }
+
+    /// Intern every symbol string in `columns` in the leader's
+    /// original order (column-major over the whole record, exactly
+    /// as `Table::materialize` interns on first apply), returning the
+    /// dictionary indexes per column (`None` entries for non-symbol
+    /// columns). Re-interning a symbol whose dictionary tail was
+    /// lost to a crash re-appends it — at its original index when
+    /// replay proceeds in log order — which is what heals dict-loss
+    /// during replay; verification then compares those indexes
+    /// against the stored column.
+    fn intern_record_symbols(&self, columns: &[ColumnData]) -> Result<Vec<Option<Vec<u32>>>> {
+        let mut out = Vec::with_capacity(columns.len());
+        for col in columns {
+            match col {
+                ColumnData::SymbolStr(values) => {
+                    let mut idxs = Vec::with_capacity(values.len());
+                    for v in values {
+                        match v {
+                            Some(s) => idxs.push(match self.backend() {
+                                Backend::Disk { db } => db.intern_symbol(s)?,
+                                Backend::Mem { symbols } => symbols.intern(s)?,
+                            }),
+                            None => idxs.push(SYMBOL_NULL),
+                        }
+                    }
+                    out.push(Some(idxs));
+                }
+                _ => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Make replay-healed dictionary entries durable (disk backend;
+    /// a dirty-check no-op when nothing was re-interned).
+    fn flush_replayed_symbols(&self) -> Result<()> {
+        match self.backend() {
+            Backend::Disk { db } => db.flush(),
+            Backend::Mem { .. } => Ok(()),
+        }
+    }
+
+    /// Verify the overlapping prefix of an Append against stored
+    /// rows. `overlap` rows of `columns` (from row 0) claim to
+    /// already be stored at `start_row` in this partition.
+    ///
+    /// * Unsealed partition (or a post-seal tail record,
+    ///   `start_row >= body_rows`): storage order is append order,
+    ///   so the prefix must match positionally, cell for cell.
+    /// * Sealed partition with `start_row < body_rows`: a seal has
+    ///   physically reordered the body by `(sym, ts)`, so positional
+    ///   comparison against pre-seal offsets is meaningless and
+    ///   legitimate replay must not error. The prefix is split at
+    ///   `body_rows`: rows claiming body positions must be a
+    ///   sub-multiset of the sealed **body**, rows past it are the
+    ///   post-seal tail and must match positionally. Body membership
+    ///   is checked structurally (see `verify_sealed_body`): group by
+    ///   cluster symbol, binary-search the timestamp inside the
+    ///   symbol's contiguous `.parted` slice, and multiset-compare
+    ///   only the candidate stored rows — O(record rows × log n),
+    ///   never a whole-partition key map. (Rows are append-only and
+    ///   seals only permute them, so a genuinely replayed record's
+    ///   rows are all still present in the body segment they were
+    ///   appended to.)
+    ///
+    /// Any mismatch is a divergent log: fail loudly with
+    /// `CorruptLog` and do not advance `applied_seq` (the caller
+    /// only advances it after apply succeeds).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_overlapping_prefix(
+        &self,
+        handle: &Arc<TableHandle>,
+        table: &str,
+        date: Date,
+        start_row: u64,
+        current: u64,
+        overlap: usize,
+        columns: &[ColumnData],
+    ) -> Result<()> {
+        let _ = current;
+        let interned = self.intern_record_symbols(columns)?;
+        let divergent = |detail: String| {
+            Error::CorruptLog(format!(
+                "divergent overlapping Append to {table:?} partition {date} \
+                 start_row={start_row}: {detail}"
+            ))
+        };
+        let record_keys = record_row_keys(columns, &interned, 0..overlap)?;
+        if let Some((cluster_idx, pi)) = self.sealed_parted_index(handle, date)? {
+            let body_rows = pi.body_rows();
+            if body_rows > 0 && (body_rows as u64) > start_row {
+                return self.verify_sealed_overlap(
+                    handle,
+                    date,
+                    start_row,
+                    overlap,
+                    &record_keys,
+                    cluster_idx,
+                    &pi,
+                    &divergent,
+                );
+            }
+        }
+        let lo = start_row as usize;
+        let stored = self.stored_row_keys(handle, date, lo..lo + overlap)?;
+        for i in 0..overlap {
+            if stored[i] != record_keys[i] {
+                return Err(divergent(format!(
+                    "record row {i} {:?} != stored row {} {:?}",
+                    record_keys[i],
+                    lo + i,
+                    stored[i]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(cluster column index, parted index)` for a sealed
+    /// partition, from table config or (offline-converted, disk
+    /// only) the partition's persisted `.attrs` cluster line.
+    /// `None` = not (yet) sealed clustered.
+    fn sealed_parted_index(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+    ) -> Result<Option<(usize, Arc<PartedIndex>)>> {
+        let schema = handle.schema();
+        let idx_of = |name: &str| schema.iter().position(|c| c.name == name);
+        if let Some(col) = handle.cluster_by() {
+            let Some(idx) = idx_of(col) else {
+                return Err(Error::CorruptLog(format!(
+                    "cluster column {col:?} not in schema of {:?}",
+                    handle.name()
+                )));
+            };
+            return Ok(handle.parted_index_for(date)?.map(|pi| (idx, pi)));
+        }
+        if !handle.is_in_memory() {
+            let snap = handle.disk_snapshot(date)?;
+            if let Some((col, pi)) = snap.partition.cluster_parted_index()? {
+                let Some(idx) = idx_of(&col) else {
+                    return Err(Error::CorruptLog(format!(
+                        "cluster column {col:?} not in schema of {:?}",
+                        handle.name()
+                    )));
+                };
+                return Ok(Some((idx, pi)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sealed-prefix verification split at `body_rows`: the body
+    /// part goes to `verify_sealed_body`; the tail part (record rows
+    /// claiming positions `>= body_rows`) must match the stored tail
+    /// positionally, exactly like the unsealed branch.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sealed_overlap<F: Fn(String) -> Error>(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        start_row: u64,
+        overlap: usize,
+        record_keys: &[Vec<CellKey>],
+        cluster_idx: usize,
+        pi: &Arc<PartedIndex>,
+        divergent: &F,
+    ) -> Result<()> {
+        let body_rows = pi.body_rows();
+        let start = start_row as usize;
+        debug_assert!(start < body_rows);
+        let body_overlap = overlap.min(body_rows - start);
+        if overlap > body_overlap {
+            let lo = body_rows;
+            let tail_len = overlap - body_overlap;
+            let stored = self.stored_row_keys(handle, date, lo..lo + tail_len)?;
+            for (k, rec) in record_keys[body_overlap..].iter().enumerate() {
+                if stored[k] != *rec {
+                    return Err(divergent(format!(
+                        "record row {} {:?} != stored tail row {} {:?}",
+                        body_overlap + k,
+                        rec,
+                        lo + k,
+                        stored[k]
+                    )));
+                }
+            }
+        }
+        if body_overlap == 0 {
+            return Ok(());
+        }
+        let body_keys = &record_keys[..body_overlap];
+        let ts_idx = handle
+            .schema()
+            .iter()
+            .position(|c| c.ty == ColumnType::Timestamp);
+        if handle.is_in_memory() {
+            let guard = handle
+                .mem_guard()
+                .ok_or_else(|| Error::CorruptLog("internal: mem table without mem guard".into()))?;
+            let cols = guard.get(&date).ok_or_else(|| {
+                Error::CorruptLog(format!(
+                    "internal: overlapping Append to absent mem partition {date}"
+                ))
+            })?;
+            let row_key = |r: usize| -> Result<Vec<CellKey>> {
+                let mut row = Vec::with_capacity(cols.len());
+                for col in cols.iter() {
+                    row.push(mem_cell_key(col, r)?);
+                }
+                Ok(row)
+            };
+            let ts_at = |r: usize| -> Result<i64> {
+                match ts_idx {
+                    Some(ti) => match mem_cell_key(&cols[ti], r)? {
+                        CellKey::Int(v) => Ok(v),
+                        other => Err(divergent(format!(
+                            "stored timestamp cell at row {r} is {other:?}, not an integer"
+                        ))),
+                    },
+                    None => Err(divergent(
+                        "internal: timestamp probe on a schema without a timestamp column"
+                            .to_string(),
+                    )),
+                }
+            };
+            self.verify_sealed_body(
+                body_keys,
+                &row_key,
+                &ts_at,
+                cluster_idx,
+                ts_idx,
+                pi,
+                divergent,
+            )
+        } else {
+            let snap = handle.disk_snapshot(date)?;
+            let slices: Vec<ColumnSlice<'_>> = handle
+                .schema()
+                .iter()
+                .map(|def| snap.partition.column(&def.name))
+                .collect::<Result<Vec<_>>>()?;
+            let row_key = |r: usize| -> Result<Vec<CellKey>> {
+                let mut row = Vec::with_capacity(slices.len());
+                for slice in &slices {
+                    row.push(slice_cell_key(slice, r)?);
+                }
+                Ok(row)
+            };
+            let ts_at = |r: usize| -> Result<i64> {
+                match ts_idx {
+                    Some(ti) => match slice_cell_key(&slices[ti], r)? {
+                        CellKey::Int(v) => Ok(v),
+                        other => Err(divergent(format!(
+                            "stored timestamp cell at row {r} is {other:?}, not an integer"
+                        ))),
+                    },
+                    None => Err(divergent(
+                        "internal: timestamp probe on a schema without a timestamp column"
+                            .to_string(),
+                    )),
+                }
+            };
+            self.verify_sealed_body(
+                body_keys,
+                &row_key,
+                &ts_at,
+                cluster_idx,
+                ts_idx,
+                pi,
+                divergent,
+            )
+        }
+    }
+
+    /// Check that every record body row (the first `body_keys.len()`
+    /// record rows, claiming pre-seal positions `< body_rows`) is
+    /// present in the sealed body with exact duplicate counts,
+    /// without materialising keys for the whole partition:
+    ///
+    /// * group record rows by their cluster-symbol cell — every
+    ///   stored row with that symbol lives in the one contiguous
+    ///   `.parted` slice for it (`null_slice` for NULL symbols);
+    /// * with a timestamp column (the seal order is
+    ///   `(sym, ts, old_pos)`, so timestamps are non-decreasing
+    ///   inside each slice): sort each group's rows by ts,
+    ///   binary-search the ts run inside the slice, and
+    ///   multiset-compare only those candidate stored rows;
+    /// * without a timestamp column: multiset-compare against the
+    ///   symbol's whole slice (still bounded by that slice, not the
+    ///   partition).
+    ///
+    /// Decomposition is exact: a candidate stored row can only match
+    /// a record row sharing its symbol and ts cells, both of which
+    /// are part of every row key, so the (symbol, ts) groups
+    /// partition both sides and per-group sub-multiset containment
+    /// is equivalent to whole-body containment — including duplicate
+    /// counts within each run.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sealed_body<F: Fn(String) -> Error>(
+        &self,
+        body_keys: &[Vec<CellKey>],
+        row_key: &dyn Fn(usize) -> Result<Vec<CellKey>>,
+        ts_at: &dyn Fn(usize) -> Result<i64>,
+        cluster_idx: usize,
+        ts_idx: Option<usize>,
+        pi: &PartedIndex,
+        divergent: &F,
+    ) -> Result<()> {
+        let mut groups: HashMap<CellKey, Vec<usize>> = HashMap::new();
+        for (i, row) in body_keys.iter().enumerate() {
+            let sym = row
+                .get(cluster_idx)
+                .cloned()
+                .ok_or_else(|| divergent(format!("record row {i} has no cluster cell")))?;
+            groups.entry(sym).or_default().push(i);
+        }
+        for (sym, idxs) in groups {
+            let slice = match &sym {
+                CellKey::SymIdx(id) => pi.slice(*id),
+                CellKey::SymNull => pi.null_slice(),
+                other => {
+                    return Err(divergent(format!(
+                        "cluster cell {other:?} is not a symbol key"
+                    )))
+                }
+            };
+            if let Some(ti) = ts_idx {
+                // Sort this group's record rows by ts value.
+                let mut keyed: Vec<(i64, usize)> = Vec::with_capacity(idxs.len());
+                for &i in &idxs {
+                    let v = match body_keys[i].get(ti) {
+                        Some(CellKey::Int(v)) => *v,
+                        other => {
+                            return Err(divergent(format!(
+                                "record row {i} timestamp cell {other:?} is not an integer"
+                            )))
+                        }
+                    };
+                    keyed.push((v, i));
+                }
+                keyed.sort_by_key(|&(v, _)| v);
+                let mut run_start = 0usize;
+                while run_start < keyed.len() {
+                    let v = keyed[run_start].0;
+                    let mut run_end = run_start + 1;
+                    while run_end < keyed.len() && keyed[run_end].0 == v {
+                        run_end += 1;
+                    }
+                    let lo = ts_lower_bound(ts_at, &slice, v, false)?;
+                    let hi = ts_lower_bound(ts_at, &slice, v, true)?;
+                    if lo >= hi {
+                        let i = keyed[run_start].1;
+                        return Err(divergent(format!(
+                            "record row {i} {:?} (ts={v}) is not present in the \
+                             sealed body slice {slice:?} for symbol {sym:?}",
+                            body_keys[i]
+                        )));
+                    }
+                    let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::new();
+                    for r in lo..hi {
+                        *counts.entry(row_key(r)?).or_insert(0) += 1;
+                    }
+                    for &(_, i) in &keyed[run_start..run_end] {
+                        match counts.get_mut(&body_keys[i]) {
+                            Some(c) if *c > 0 => *c -= 1,
+                            _ => {
+                                return Err(divergent(format!(
+                                    "record row {i} {:?} is not present in the \
+                                     sealed body (ts={v} run at stored rows \
+                                     {lo}..{hi} of symbol {sym:?}'s slice {slice:?})",
+                                    body_keys[i]
+                                )))
+                            }
+                        }
+                    }
+                    run_start = run_end;
+                }
+            } else {
+                let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::new();
+                for r in slice.clone() {
+                    *counts.entry(row_key(r)?).or_insert(0) += 1;
+                }
+                for &i in &idxs {
+                    match counts.get_mut(&body_keys[i]) {
+                        Some(c) if *c > 0 => *c -= 1,
+                        _ => {
+                            return Err(divergent(format!(
+                                "record row {i} {:?} is not present in the \
+                                 sealed body slice {slice:?} for symbol {sym:?} \
+                                 (no timestamp column to narrow by)",
+                                body_keys[i]
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Owned comparable keys for stored rows `range` of one
+    /// partition (disk mmap slices or in-memory columns). Symbol
+    /// cells compare by dictionary index — the record side was
+    /// interned through the same dictionary, so a healed dictionary
+    /// makes the indexes directly comparable.
+    fn stored_row_keys(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        range: Range<usize>,
+    ) -> Result<Vec<Vec<CellKey>>> {
+        let mut out = Vec::with_capacity(range.end.saturating_sub(range.start));
+        if handle.is_in_memory() {
+            let guard = handle
+                .mem_guard()
+                .ok_or_else(|| Error::CorruptLog("internal: mem table without mem guard".into()))?;
+            let cols = guard.get(&date).ok_or_else(|| {
+                Error::CorruptLog(format!(
+                    "internal: overlapping Append to absent mem partition {date}"
+                ))
+            })?;
+            for r in range {
+                let mut row = Vec::with_capacity(cols.len());
+                for col in cols.iter() {
+                    row.push(mem_cell_key(col, r)?);
+                }
+                out.push(row);
+            }
+        } else {
+            let snap = handle.disk_snapshot(date)?;
+            let slices: Vec<ColumnSlice<'_>> = handle
+                .schema()
+                .iter()
+                .map(|def| snap.partition.column(&def.name))
+                .collect::<Result<Vec<_>>>()?;
+            for r in range {
+                let mut row = Vec::with_capacity(slices.len());
+                for slice in &slices {
+                    row.push(slice_cell_key(slice, r)?);
+                }
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     /// Replay WAL records with seq > applied_seq (startup recovery).
@@ -473,4 +952,132 @@ impl crate::Engine {
     fn _schema_types(&self, schema: &[crate::types::ColumnDef]) -> Vec<ColumnType> {
         schema.iter().map(|c| c.ty).collect()
     }
+}
+
+/// One hashable, comparable cell value used to compare a replayed
+/// record row against a stored row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CellKey {
+    Bool(u8),
+    Int(i64),
+    Float(u64),
+    SymIdx(u32),
+    SymNull,
+}
+
+/// Canonical bits for a float cell: all NaNs (the float NULL) collapse
+/// to one key and +0.0/-0.0 compare equal.
+fn float_key_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// First index in `slice` whose stored timestamp is `>= v`
+/// (`upper == false`) or `> v` (`upper == true`), by binary search
+/// over the sealed slice (timestamps are non-decreasing inside a
+/// symbol slice by the `(sym, ts, old_pos)` seal order). `ts_at`
+/// reads one stored timestamp cell.
+fn ts_lower_bound(
+    ts_at: &dyn Fn(usize) -> Result<i64>,
+    slice: &Range<usize>,
+    v: i64,
+    upper: bool,
+) -> Result<usize> {
+    let mut lo = slice.start;
+    let mut hi = slice.end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let t = ts_at(mid)?;
+        let advance = if upper { t <= v } else { t < v };
+        if advance {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+fn sym_cell_key(idx: u32) -> CellKey {
+    if idx == SYMBOL_NULL {
+        CellKey::SymNull
+    } else {
+        CellKey::SymIdx(idx)
+    }
+}
+
+fn missing_cell(col_idx: usize, row: usize) -> Error {
+    Error::CorruptLog(format!(
+        "overlapping Append verification: column {col_idx} has no stored row {row}"
+    ))
+}
+
+/// Keys for `range` rows of a record being replayed. `interned` holds
+/// the dictionary indexes produced by interning the record's symbol
+/// strings (in leader order); other columns read directly.
+fn record_row_keys(
+    columns: &[ColumnData],
+    interned: &[Option<Vec<u32>>],
+    range: Range<usize>,
+) -> Result<Vec<Vec<CellKey>>> {
+    let mut out = Vec::with_capacity(range.end.saturating_sub(range.start));
+    for r in range {
+        let mut row = Vec::with_capacity(columns.len());
+        for (ci, col) in columns.iter().enumerate() {
+            let key = match col {
+                ColumnData::Bool(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Bool(x))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Long(v) | ColumnData::Timestamp(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Int(x))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Float(v) => v
+                    .get(r)
+                    .map(|&x| CellKey::Float(float_key_bits(x)))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::Symbol(v) => v
+                    .get(r)
+                    .map(|&x| sym_cell_key(x))
+                    .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::SymbolStr(_) => {
+                    let idx = interned
+                        .get(ci)
+                        .and_then(|o| o.as_ref())
+                        .and_then(|v| v.get(r))
+                        .ok_or_else(|| missing_cell(ci, r))?;
+                    sym_cell_key(*idx)
+                }
+            };
+            row.push(key);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
+    let key = match col {
+        MemColumn::Bool(v) => v.get(row).map(|&x| CellKey::Bool(x)),
+        MemColumn::Long(v) | MemColumn::Timestamp(v) => v.get(row).map(|&x| CellKey::Int(x)),
+        MemColumn::Float(v) => v.get(row).map(|&x| CellKey::Float(float_key_bits(x))),
+        MemColumn::Symbol(v) => v.get(row).map(|&x| sym_cell_key(x)),
+    };
+    key.ok_or_else(|| missing_cell(0, row))
+}
+
+fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
+    let key = match slice {
+        ColumnSlice::Bool(v) => v.get(row).map(|&x| CellKey::Bool(x)),
+        ColumnSlice::Long(v) | ColumnSlice::Timestamp(v) => v.get(row).map(|&x| CellKey::Int(x)),
+        ColumnSlice::Float(v) => v.get(row).map(|&x| CellKey::Float(float_key_bits(x))),
+        ColumnSlice::Symbol(v) => v.get(row).map(|&x| sym_cell_key(x)),
+    };
+    key.ok_or_else(|| missing_cell(0, row))
 }
