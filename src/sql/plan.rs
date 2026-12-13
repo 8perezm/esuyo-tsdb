@@ -1794,6 +1794,8 @@ enum RawAlterAction {
     },
     DropColumn {
         name: String,
+        /// `IF EXISTS` was given: a missing column is skipped.
+        if_exists: bool,
     },
     CopyColumn {
         src: String,
@@ -2015,10 +2017,15 @@ fn convert_alter_operations(
             } => {
                 raw.push(alter_add_column(column_def, *if_not_exists)?);
             }
-            sast::AlterTableOperation::DropColumn { column_names, .. } => {
+            sast::AlterTableOperation::DropColumn {
+                column_names,
+                if_exists,
+                ..
+            } => {
                 for name in column_names {
                     raw.push(RawAlterAction::DropColumn {
                         name: norm_ident(name),
+                        if_exists: *if_exists,
                     });
                 }
             }
@@ -2204,8 +2211,21 @@ fn plan_alter_actions(
                     default,
                 });
             }
-            RawAlterAction::DropColumn { name } => {
-                let idx = resolve_working(&working, &name)?;
+            RawAlterAction::DropColumn { name, if_exists } => {
+                // `IF EXISTS` skips a missing column (PostgreSQL issues a
+                // notice and succeeds); without it the error is kept. A
+                // skipped action emits no op and leaves `working`
+                // untouched, so later actions in the same ALTER resolve
+                // against the correct schema (mirrors ADD ... IF NOT EXISTS).
+                let idx = if let Some(idx) = find_working(&working, &name) {
+                    idx
+                } else if if_exists {
+                    continue;
+                } else {
+                    return Err(Error::UnknownColumn(format!(
+                        "column {name:?} does not exist"
+                    )));
+                };
                 let (id, col_name) = (working[idx].id, working[idx].name.clone());
                 if designated_col_id(&working) == Some(id) {
                     return Err(Error::DependentColumn(format!(
@@ -6938,6 +6958,43 @@ mod tests {
             vec![AlterOp::DropColumn { id: 2 }, AlterOp::DropColumn { id: 3 }]
         );
         assert_eq!(p.final_schema.len(), 1);
+    }
+
+    #[test]
+    fn drop_column_if_exists_skips_missing_column() {
+        let e = std_engine();
+        // IF EXISTS on a missing column: no ops, schema unchanged.
+        let p = alter_plan(&e, "ALTER TABLE t DROP COLUMN IF EXISTS nope");
+        assert!(p.ops.is_empty() && p.actions.is_empty());
+        assert_eq!(
+            p.final_schema
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ts", "sym", "n"]
+        );
+        // Without IF EXISTS the unknown-column error stays.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t DROP COLUMN nope"),
+            Error::UnknownColumn(_)
+        ));
+        // Inside a multi-action ALTER: only the present column is
+        // dropped; the later action still sees the correct schema.
+        let p = alter_plan(
+            &e,
+            "ALTER TABLE t DROP COLUMN IF EXISTS nope, DROP COLUMN n, ADD COLUMN q LONG",
+        );
+        assert_eq!(
+            p.ops,
+            vec![AlterOp::DropColumn { id: 3 }, AlterOp::AddColumn { id: 4 }]
+        );
+        assert_eq!(
+            p.final_schema
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ts", "sym", "q"]
+        );
     }
 
     #[test]

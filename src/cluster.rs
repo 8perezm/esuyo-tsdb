@@ -694,6 +694,11 @@ pub fn seal_table_dir(
         if !schema_path.exists() || crate::types::schema_file_is_empty(&schema_path) {
             continue;
         }
+        // The empty epoch partition exists for schema durability only:
+        // it has no rows to cluster and must not be reported as one.
+        if !crate::partition::partition_dir_has_rows(&part_root) {
+            continue;
+        }
         let schema = crate::types::read_schema_file(&schema_path)?;
         let mut outcome = seal_partition_dir(&part_root, &schema, cluster_col)?;
         outcome.date = Some(date);

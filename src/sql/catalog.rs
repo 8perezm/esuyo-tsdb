@@ -1557,6 +1557,22 @@ impl TableHandle {
         }
     }
 
+    /// Partition dates holding at least one row, ascending. Unlike
+    /// [`Self::list_dates`] this leaves out the empty `1970.01.01`
+    /// partition materialised at CREATE (and any other zero-row
+    /// partition). Use this for counts/lists shown to users; scans,
+    /// snapshots and recovery must keep using `list_dates` so an
+    /// empty table is still durable.
+    pub fn list_dates_with_rows(&self) -> Result<Vec<Date>> {
+        let mut dates = Vec::new();
+        for date in self.list_dates()? {
+            if self.row_count_for_date(date)? > 0 {
+                dates.push(date);
+            }
+        }
+        Ok(dates)
+    }
+
     /// Hold the in-memory partitions read lock for a whole query scan
     /// (in-memory tables only). The guard borrows the table's partitions;
     /// writers block until the scan finishes, giving snapshot reads.
@@ -3095,6 +3111,34 @@ mod tests {
     use super::*;
     use crate::Engine;
     use std::io::Write as _;
+
+    /// `list_dates_with_rows` leaves out the empty epoch partition
+    /// while `list_dates` keeps it (zero-row durability), on both
+    /// backends.
+    #[test]
+    fn list_dates_with_rows_excludes_empty_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for engine in [Engine::in_memory(), Engine::open(dir.path()).expect("open")] {
+            engine
+                .execute("CREATE TABLE m (ts TIMESTAMP, n LONG)")
+                .expect("create");
+            engine
+                .execute(
+                    "INSERT INTO m VALUES ('2026-12-11 10:00:00', 1), \
+                                          ('2026-12-12 10:00:00', 2)",
+                )
+                .expect("insert");
+            let handle = engine.lookup_table("m").expect("lookup");
+            assert_eq!(handle.list_dates().expect("dates").len(), 3);
+            assert_eq!(
+                handle.list_dates_with_rows().expect("dates with rows"),
+                vec![
+                    Date::new(2026, 12, 11).expect("date"),
+                    Date::new(2026, 12, 12).expect("date")
+                ]
+            );
+        }
+    }
 
     /// Phase 7f F, updated for the visible-watermark design (§2.3):
     /// `row_count_for_date` returns the PUBLISHED count (the map is

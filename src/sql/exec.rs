@@ -610,7 +610,11 @@ fn repl_create(
 }
 
 /// Seal dates for a `SEAL TABLE` statement: the given date, or every
-/// existing partition date ascending.
+/// partition date that holds rows, ascending. The empty epoch
+/// partition materialised at CREATE is deliberately left out of the
+/// unqualified form: it has no rows to seal and must not inflate the
+/// partition count reported to users. An explicit `FOR DATE` still
+/// targets exactly the requested partition.
 fn seal_dates(
     engine: &crate::Engine,
     table: &str,
@@ -618,7 +622,7 @@ fn seal_dates(
 ) -> Result<Vec<crate::types::Date>> {
     match date {
         Some(d) => Ok(vec![d]),
-        None => Ok(engine.lookup_table(table)?.list_dates()?),
+        None => Ok(engine.lookup_table(table)?.list_dates_with_rows()?),
     }
 }
 

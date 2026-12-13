@@ -635,7 +635,7 @@ pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
         help(
             "esuyo_partitions_total",
             "gauge",
-            "Partitions (date/table directories with a schema).",
+            "Partitions holding at least one row (empty epoch placeholders excluded).",
             &mut out,
         );
         render_gauge(&mut out, "esuyo_partitions_total", "", v as f64);
@@ -644,7 +644,7 @@ pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
         help(
             "esuyo_sealed_partitions_total",
             "gauge",
-            "Partitions sealed with a .closed marker.",
+            "Partitions holding at least one row that are sealed with a .closed marker.",
             &mut out,
         );
         render_gauge(&mut out, "esuyo_sealed_partitions_total", "", v as f64);
@@ -957,8 +957,11 @@ pub fn data_dir_writable(dir: &Path) -> bool {
 }
 
 /// Count `(tables, partitions, sealed partitions)` under a data
-/// root: partitions are `<YYYY.MM.DD>/<table>` directories holding a
-/// `.schema` file; sealed ones also hold `.closed`.
+/// root. A partition is a `<YYYY.MM.DD>/<table>` directory holding a
+/// `.schema` file and at least one row; sealed ones also hold
+/// `.closed`. The empty epoch partition materialised at CREATE keeps
+/// the table discoverable but contributes no partition to these
+/// user-facing counts (the table itself is still counted in `tables`).
 pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
     let mut tables = BTreeSet::new();
     let mut partitions = 0u64;
@@ -985,12 +988,15 @@ pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
             if !p.is_dir() || !p.join(".schema").is_file() {
                 continue;
             }
+            if let Ok(name) = entry.file_name().into_string() {
+                tables.insert(name);
+            }
+            if !crate::partition::partition_dir_has_rows(&p) {
+                continue;
+            }
             partitions += 1;
             if p.join(".closed").exists() {
                 sealed += 1;
-            }
-            if let Ok(name) = entry.file_name().into_string() {
-                tables.insert(name);
             }
         }
     }

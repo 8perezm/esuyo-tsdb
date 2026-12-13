@@ -245,9 +245,10 @@ async fn engine_metrics_http_endpoints() {
         "{body}"
     );
     assert!(body.contains("esuyo_rows_ingested_total 2\n"), "{body}");
-    // One data partition (2026.12.11) + the empty epoch partition
-    // materialised at CREATE (zero-row durability).
-    assert!(body.contains("esuyo_partitions_total 2\n"), "{body}");
+    // One data partition (2026.12.11). The empty epoch partition
+    // materialised at CREATE is kept on disk for zero-row durability
+    // but is not counted in user-facing metrics.
+    assert!(body.contains("esuyo_partitions_total 1\n"), "{body}");
     assert!(
         body.contains("esuyo_statement_latency_seconds_count 4\n"),
         "{body}"

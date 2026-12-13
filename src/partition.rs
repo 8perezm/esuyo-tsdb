@@ -59,6 +59,23 @@ pub fn is_generation_name(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a `<date>/<table>` partition directory holds at least one
+/// row. Uses column-file metadata only (no data is read) and resolves
+/// sealed generations through `CURRENT`. A partition with a schema but
+/// all-empty column files is the epoch placeholder materialised at
+/// CREATE; it must not inflate user-facing partition counts. An
+/// unreadable schema reports `true` so a partition is never silently
+/// hidden from a listing.
+pub fn partition_dir_has_rows(partition_root: &Path) -> bool {
+    let storage = resolve_storage_dir(partition_root);
+    match crate::types::read_schema_file(&partition_root.join(".schema")) {
+        Ok(schema) => schema
+            .iter()
+            .any(|col| fs::metadata(storage.join(&col.name)).is_ok_and(|m| m.len() > 0)),
+        Err(_) => true,
+    }
+}
+
 /// fsync a directory best-effort (checkpoint durability of renames /
 /// CURRENT flips / staging creation; unsupported on some platforms,
 /// where the rename is still atomic).
