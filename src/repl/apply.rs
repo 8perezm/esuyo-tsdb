@@ -27,10 +27,7 @@ impl crate::Engine {
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
     pub fn apply_log_record(&self, record: &LogRecord) -> Result<()> {
-        let _lock = self
-            .repl_write_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _lock = self.repl_write_lock().lock();
         self.apply_log_record_locked(record)
     }
 
@@ -802,10 +799,7 @@ impl crate::Engine {
             Some(w) => w,
             None => return Ok(0),
         };
-        let _lock = self
-            .repl_write_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _lock = self.repl_write_lock().lock();
         let mut applied = state.applied_seq();
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
@@ -1206,10 +1200,7 @@ impl crate::Engine {
 
     /// Log and apply with the write lock taken (admin/promote paths).
     pub fn log_and_apply(&self, kind: RecordKind) -> Result<LogRecord> {
-        let _lock = self
-            .repl_write_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _lock = self.repl_write_lock().lock();
         self.log_and_apply_locked(kind)
     }
 
@@ -1248,10 +1239,7 @@ impl crate::Engine {
                 "manual promote is disabled in raft mode; leader election is automatic".into(),
             ));
         }
-        let _lock = self
-            .repl_write_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _lock = self.repl_write_lock().lock();
         let term = state.bump_term()?;
         state.set_role(crate::repl::Role::Leader)?;
         if state.wal().is_some() {
@@ -1274,10 +1262,7 @@ impl crate::Engine {
                 "manual demote is disabled in raft mode; leader election is automatic".into(),
             ));
         }
-        let _lock = self
-            .repl_write_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _lock = self.repl_write_lock().lock();
         if let Some(a) = leader_addr {
             state.set_leader_addr(Some(a))?;
         }
@@ -1314,10 +1299,7 @@ impl crate::Engine {
         }
         if let Some(state) = self.replication() {
             if state.wal().is_some() {
-                let _lock = self
-                    .repl_write_lock()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+                let _lock = self.repl_write_lock().lock();
                 if !state.is_write_allowed() {
                     return Err(state.read_only_error());
                 }
