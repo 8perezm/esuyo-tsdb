@@ -1430,6 +1430,9 @@ impl crate::Engine {
             None => return Ok(0),
         };
         let _lock = self.repl_write_lock().lock();
+        // Cut the landed rows of unresolved txs first: visible counts
+        // load from file lengths, and the replay below re-lands them.
+        self.recover_open_txs_from_wal()?;
         // A fenced replica must not replay the record it could not
         // apply: the tree will be replaced wholesale by a snapshot at
         // a seq >= the fence, so replaying here would either wedge
@@ -1437,9 +1440,6 @@ impl crate::Engine {
         if state.needs_snapshot() {
             return Ok(0);
         }
-        // Cut the landed rows of unresolved txs first: visible counts
-        // load from file lengths, and the replay below re-lands them.
-        self.recover_open_txs_from_wal()?;
         let mut applied = state.applied_seq();
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
