@@ -483,7 +483,7 @@ async fn handle_conn(
         let mut r = Reader::new(&body);
         let op = r.string()?;
         let arg = r.string()?;
-        let reply = execute_admin(&engine, &state, &op, &arg);
+        let reply = execute_admin(&engine, &state, &op, &arg).await;
         let mut payload = Vec::new();
         w_str(&mut payload, &reply);
         write_frame(&mut write, MSG_ADMIN_RESPONSE, &payload).await?;
@@ -710,7 +710,7 @@ fn random_nonce_suffix() -> Result<u64> {
     ]))
 }
 
-fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg: &str) -> String {
+async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg: &str) -> String {
     if state.is_raft_mode() {
         // Phase 6: manual promote/demote/compact are disabled; Raft
         // membership changes and snapshot triggering go through the
@@ -723,7 +723,7 @@ fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg: &str)
             "compact" | "snapshot" | "add-node" | "remove-node" => {
                 let bridge_op = if op == "compact" { "snapshot" } else { op };
                 return match engine.raft_runtime() {
-                    Some(rt) => match rt.admin_blocking(bridge_op, arg) {
+                    Some(rt) => match rt.admin_async(bridge_op, arg).await {
                         Ok(s) => s,
                         Err(e) => {
                             if e.starts_with("error:") {
