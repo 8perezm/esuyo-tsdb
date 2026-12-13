@@ -534,9 +534,19 @@ async fn handle_conn(
             force_snapshot = false;
             continue 'outer;
         }
-        let records = wal
+        // Ship only records the leader has *applied* locally
+        // (`seq <= applied_seq`). WAL append alone is not enough: a
+        // record whose leader apply failed (and which rollback may
+        // still truncate, or which is retained under outcome-unknown
+        // semantics) must never reach a replica. Apply advances wake
+        // this loop via the WAL notify (see `apply_log_record_inner`).
+        let applied_cap = state.applied_seq();
+        let records: Vec<_> = wal
             .read_from(from_seq.saturating_sub(1), 128)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.seq <= applied_cap)
+            .collect();
         if !records.is_empty() {
             let mut payload = Vec::new();
             w_u32(&mut payload, records.len() as u32);
@@ -564,10 +574,11 @@ async fn handle_conn(
         let notified = notify.notified();
         tokio::pin!(notified);
         let _ = notified.as_mut().enable();
-        if !wal
+        if wal
             .read_from(from_seq.saturating_sub(1), 1)
             .unwrap_or_default()
-            .is_empty()
+            .first()
+            .is_some_and(|r| r.seq <= state.applied_seq())
         {
             continue 'outer;
         }

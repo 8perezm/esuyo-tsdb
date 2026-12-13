@@ -106,7 +106,9 @@ fn snapshot_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         for path in entries {
             if path.is_dir() {
                 walk(&path, root, out);
-            } else {
+            } else if path.file_name().is_some_and(|n| n != ".lock") {
+                // `.lock` is excluded: it holds no data, and reading a
+                // locked file fails on Windows (mandatory locks).
                 let rel = path
                     .strip_prefix(root)
                     .expect("strip")
@@ -1502,12 +1504,22 @@ fn snapshot_install_extra_guard_lock() {
     // Extra same-process guard held across the install (refcount > 1
     // at release time, so the registry entry survives the swap).
     let _extra = Database::lock_data_dir(rdir.path()).expect("extra guard");
-    install_snapshot(&replica, &replica_state, &snap_dir, &manifest, false)
-        .expect("install snapshot");
+    let installed = install_snapshot(&replica, &replica_state, &snap_dir, &manifest, false);
+    if cfg!(windows) {
+        // Windows cannot rename a directory holding an open file, so
+        // the extra guard makes the install fail; the old root must
+        // stay in place and locked.
+        assert!(
+            installed.is_err(),
+            "install with a held lock: {installed:?}"
+        );
+    } else {
+        installed.expect("install snapshot");
+    }
     let lock_path = rdir.path().join(".lock");
     assert!(
         lock_path.exists(),
-        "installed root must have a .lock file held by this process"
+        "root must have a .lock file held by this process"
     );
     // A second PROCESS must now be read-only.
     let out = rdir.path().join("probe_result.txt");

@@ -79,10 +79,57 @@ pub use sql::{
 };
 pub use symbol::SymbolDictionary;
 pub use table::Table;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use table::{
+    set_column_write_fault, set_partition_truncate_fault, set_sync_recording, take_synced_files,
+};
 pub use types::{
     format_schema, parse_schema_text, Batch, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date,
     Schema, FLOAT_NULL, LONG_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
+
+/// Current soft `RLIMIT_NOFILE` (unix), or a conservative fallback
+/// off unix. `u64::MAX` means unlimited. The writer-file budget in
+/// `table.rs` is derived from this value (after
+/// [`raise_open_files_limit`] has run at server startup).
+pub(crate) fn soft_open_files_limit() -> u64 {
+    #[cfg(unix)]
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            return rl.rlim_cur;
+        }
+        1024
+    }
+    #[cfg(not(unix))]
+    {
+        1024
+    }
+}
+
+/// Best-effort startup limits hardening (unix): raise the soft
+/// `RLIMIT_NOFILE` to the hard limit so a low shell default (commonly
+/// 1024) does not cap long-lived servers far below what the host
+/// allows. This is an *addition* to the engine's own bounded writer
+/// cache, never a substitute: the bound keeps descriptor use flat
+/// regardless of partition count (and is itself sized from the raised
+/// limit — see `table::writer_file_budget`); this simply avoids
+/// inheriting an artificially low ceiling for sockets, tables, and
+/// other files. No-op on non-unix targets and when the hard limit is
+/// unlimited/already reached.
+pub fn raise_open_files_limit() {
+    #[cfg(unix)]
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0
+            && rl.rlim_max != libc::RLIM_INFINITY
+            && rl.rlim_cur < rl.rlim_max
+        {
+            rl.rlim_cur = rl.rlim_max;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+        }
+    }
+}
 
 /// Lock a mutex, recovering the guard if a previous holder panicked.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
