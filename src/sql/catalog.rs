@@ -556,6 +556,27 @@ pub struct DiskTable {
     table: std::sync::Mutex<Table>,
     cache: std::sync::Mutex<PartitionCacheState>,
     capacity: usize,
+    /// Published (visible) row count per partition date — the atomic
+    /// INSERT visibility watermark (design §2.3/§3.6). Seeded from
+    /// physical column lengths at open (after recovery) and advanced
+    /// only at statement/record publish points; physical rows beyond
+    /// the watermark are invisible to snapshots. Physical storage is
+    /// append-only between publishes, so `physical >= visible` is an
+    /// invariant snapshots validate. Absent entry = not yet loaded:
+    /// the first reader/writer lazy-loads it from physical lengths
+    /// (writers pre-insert it before their first bytes land, so a
+    /// concurrent reader can never lazy-load a mid-append tail).
+    visible: std::sync::Mutex<HashMap<Date, usize>>,
+    /// Append-token registry (design §2.5): per-partition token of the
+    /// last published append. Empty until task A3 registers tokens;
+    /// reserved here so the publish path has one home for it.
+    #[allow(dead_code)]
+    append_tokens: std::sync::Mutex<HashMap<Date, u64>>,
+    /// Opened read-only (another process holds the writer lock):
+    /// snapshots refresh the visible watermark from physical lengths
+    /// on every read, preserving the pre-A1 serving semantics (the
+    /// writer process's publish state is not shared with this one).
+    read_only: bool,
 }
 
 #[derive(Default)]
@@ -611,6 +632,79 @@ impl DiskTable {
         cache.dates = None;
     }
 
+    /// Current published row count for `date`, lazy-loading it from
+    /// physical lengths when absent (the caller holds the handle's
+    /// publish-read lock, or no publish is in flight). Read-only
+    /// handles refresh from physical lengths on every call. Errors
+    /// propagate: a lazy load against a corrupt partition must not
+    /// silently publish a guessed count.
+    fn visible_count(&self, date: Date) -> Result<usize> {
+        if self.read_only {
+            let physical = {
+                let table = self.lock();
+                table.partition(date)?.live_row_count()?
+            };
+            crate::lock(&self.visible).insert(date, physical);
+            return Ok(physical);
+        }
+        if let Some(v) = crate::lock(&self.visible).get(&date).copied() {
+            return Ok(v);
+        }
+        let physical = {
+            let table = self.lock();
+            table.partition(date)?.live_row_count()?
+        };
+        let mut visible = crate::lock(&self.visible);
+        Ok(*visible.entry(date).or_insert(physical))
+    }
+
+    /// Pre-insert the visible entry for `date` (lazy-loading the
+    /// pre-append count when absent) and return it. Writers call this
+    /// BEFORE their first bytes land so a concurrent reader observes
+    /// the pre-append watermark instead of lazy-loading a tail.
+    fn ensure_visible_entry(&self, date: Date) -> Result<usize> {
+        self.visible_count(date)
+    }
+
+    /// Publish `rows` as the visible count for `date` (monotonic: a
+    /// publish never lowers the watermark — idempotent replay of an
+    /// already-covered append must not hide later rows; rollback via
+    /// `truncate_partition_date` sets the absolute count instead).
+    /// Caller holds the handle's publish-write lock. Bumps the cache
+    /// generation so cached templates refresh at the new watermark.
+    fn publish_visible_inner(&self, date: Date, rows: usize) {
+        {
+            let mut visible = crate::lock(&self.visible);
+            let entry = visible.entry(date).or_insert(rows);
+            *entry = (*entry).max(rows);
+        }
+        self.note_append(date);
+    }
+
+    /// Set the visible count for `date` absolutely (rollback/truncate
+    /// paths, where physical rows were just cut to match). Caller
+    /// holds the handle's publish-write lock.
+    fn set_visible_inner(&self, date: Date, rows: usize) {
+        crate::lock(&self.visible).insert(date, rows);
+    }
+
+    /// Physical (watermark-bypassing) snapshot for `date`: a fresh,
+    /// uncached partition at the live physical row count. Replication
+    /// overlap verification reads through this so rows appended
+    /// earlier in the same record (physical but not yet published)
+    /// verify correctly. Caller holds the publish-read lock.
+    fn snapshot_physical_inner(&self, date: Date) -> Result<DiskSnapshot> {
+        let table = self.lock();
+        let p = table.partition(date)?;
+        let rc = p.live_row_count()?;
+        drop(table);
+        p.set_row_count_hint(rc);
+        Ok(DiskSnapshot {
+            partition: Arc::new(p),
+            row_count: rc,
+        })
+    }
+
     /// Partition dates, cached across queries (Phase 7c Q12: a
     /// `read_dir` per query dominated point lookups). Invalidated on
     /// every catalog write path above; see `PartitionCacheState::dates`.
@@ -631,15 +725,39 @@ impl DiskTable {
         Ok(dates)
     }
 
-    fn snapshot(&self, date: Date) -> Result<DiskSnapshot> {
+    /// Snapshot `date` at the published watermark (`physical_only =
+    /// false`, the query path) or at the live physical row count
+    /// (`true`, replication verification). The caller holds the
+    /// handle's publish-read lock (single `disk_snapshot`, or one
+    /// grouped acquisition for a whole query) so the watermark cannot
+    /// advance mid-acquisition. Cache entries keep tracking PHYSICAL
+    /// row counts (template freshness); only the returned snapshot
+    /// watermark is the visible count.
+    fn snapshot_inner(&self, date: Date, physical_only: bool) -> Result<DiskSnapshot> {
+        let visible = if physical_only {
+            None
+        } else {
+            Some(self.visible_count(date)?)
+        };
+        let watermark = |physical: usize| -> Result<usize> {
+            match visible {
+                Some(v) if v > physical => Err(Error::CorruptColumnFile(format!(
+                    "visible rows {v} exceed physical rows {physical} for partition {date} \
+                     (column files truncated outside the publish path?)"
+                ))),
+                Some(v) => Ok(v),
+                None => Ok(physical),
+            }
+        };
         if self.capacity == 0 {
             // Hold the disk lock across the row-count read: unlocked,
             // it can race a concurrent column flush and observe torn
             // file lengths (Phase 7e flake).
             let table = self.lock();
             let p = table.partition(date)?;
-            let rc = p.row_count()?;
+            let rc_physical = p.live_row_count()?;
             drop(table);
+            let rc = watermark(rc_physical)?;
             p.set_row_count_hint(rc);
             return Ok(DiskSnapshot {
                 partition: Arc::new(p),
@@ -675,8 +793,8 @@ impl DiskTable {
                         && entry.template.is_closed() == entry.closed)
                 {
                     entry.last_used = used;
-                    let snap = entry.template.snapshot_clone(entry.row_count);
-                    let rc = entry.row_count;
+                    let rc = watermark(entry.row_count)?;
+                    let snap = entry.template.snapshot_clone(rc);
                     return Ok(DiskSnapshot {
                         partition: Arc::new(snap),
                         row_count: rc,
@@ -706,10 +824,11 @@ impl DiskTable {
                     Error::TypeError("internal: partition cache entry vanished".into())
                 })?;
                 entry.last_used = used;
-                let snap = entry.template.snapshot_clone(rc);
+                let rc_visible = watermark(rc)?;
+                let snap = entry.template.snapshot_clone(rc_visible);
                 return Ok(DiskSnapshot {
                     partition: Arc::new(snap),
-                    row_count: rc,
+                    row_count: rc_visible,
                 });
             }
             if !closed && !entry.closed && rc >= entry.row_count {
@@ -756,10 +875,11 @@ impl DiskTable {
                 None => break,
             }
         }
-        let snap = template.snapshot_clone(rc);
+        let rc_visible = watermark(rc)?;
+        let snap = template.snapshot_clone(rc_visible);
         Ok(DiskSnapshot {
             partition: Arc::new(snap),
-            row_count: rc,
+            row_count: rc_visible,
         })
     }
 }
@@ -779,6 +899,38 @@ pub struct TableHandle {
     kind: TableKind,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
+    /// Serializes whole-statement writers on this table (standalone
+    /// appends, seal, close, direct `append_rows`): statement-level
+    /// atomicity needs one writer at a time so publish targets are
+    /// computed against a stable pre-statement watermark. Replicated
+    /// apply is serialized by the engine repl write lock instead and
+    /// does not take this lock (except seal/close apply, which keeps
+    /// the standalone ordering identical in both modes).
+    commit_lock: std::sync::Mutex<()>,
+    /// Publish gate for the visible-row watermark (design §3.6):
+    /// snapshot acquisition takes it read-shared (grouped, once per
+    /// query, so a multi-partition query cannot straddle a publish);
+    /// publishing takes it write-exclusive briefly to advance the
+    /// watermark map. Held only for map/cache bookkeeping — never
+    /// across appends, flushes or scans.
+    publish_lock: RwLock<()>,
+}
+
+/// Read guard for a publish lock (poison-recovering, like
+/// [`crate::lock`] for mutexes).
+fn publish_read_guard(lock: &RwLock<()>) -> std::sync::RwLockReadGuard<'_, ()> {
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Write guard for a publish lock (poison-recovering).
+fn publish_write_guard(lock: &RwLock<()>) -> std::sync::RwLockWriteGuard<'_, ()> {
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
 }
 
 impl TableHandle {
@@ -818,8 +970,8 @@ impl TableHandle {
             // Offline-converted partitions: detect via `.attrs`
             // cluster line on disk even without table config.
             return match &self.kind {
-                TableKind::Disk(disk) => {
-                    let snap = disk.snapshot(date)?;
+                TableKind::Disk(_) => {
+                    let snap = self.disk_snapshot(date)?;
                     Ok(snap.partition.cluster_parted_index()?.map(|(_, pi)| pi))
                 }
                 TableKind::Mem(_) => Ok(None),
@@ -827,9 +979,9 @@ impl TableHandle {
         };
         match &self.kind {
             TableKind::Mem(mem) => Ok(mem.parted_index(date, col_idx)),
-            TableKind::Disk(disk) => {
+            TableKind::Disk(_) => {
                 let col = self.cluster_by.clone().expect("checked above");
-                let snap = disk.snapshot(date)?;
+                let snap = self.disk_snapshot(date)?;
                 Ok(snap.partition.parted_index(&col)?)
             }
         }
@@ -918,6 +1070,12 @@ impl TableHandle {
                 })
             }
             TableKind::Disk(disk) => {
+                // Serialize against whole-statement writers: the seal
+                // rewrites the partition under the writer, so no
+                // standalone append may interleave with it. The
+                // visible watermark is unchanged (sealing permutes
+                // rows, it never changes their count).
+                let _commit = self.commit_guard();
                 // Phase 7f Bug #19: drop this partition's cached
                 // template BEFORE sealing. A scan-warmed cache
                 // holds every opened column mmap (plus grouped
@@ -971,16 +1129,116 @@ impl TableHandle {
         }
     }
 
+    /// Statement-writer serialization lock for this table (see the
+    /// `commit_lock` field docs).
+    pub(crate) fn commit_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        crate::lock(&self.commit_lock)
+    }
+
+    /// Publish `rows` as the visible row count of `date` (disk tables
+    /// only; in-memory tables are a no-op — their publish discipline
+    /// lands with task B5, design §4.6). Monotonic, brief: the
+    /// publish-write lock is held only to advance the watermark map
+    /// and bump the cache generation.
+    pub(crate) fn publish_visible(&self, date: Date, rows: usize) {
+        self.publish_visible_batch(&[(date, rows)]);
+    }
+
+    /// Publish a whole statement's watermarks under ONE publish-write
+    /// hold. This is what makes multi-partition publish atomic: a
+    /// reader's grouped acquisition (one read hold) runs either
+    /// entirely before the batch or entirely after it — per-partition
+    /// publish acquisitions would let a reader legitimately start
+    /// between partitions and observe a mixed watermark set.
+    pub(crate) fn publish_visible_batch(&self, targets: &[(Date, usize)]) {
+        if let TableKind::Disk(disk) = &self.kind {
+            let _gate = publish_write_guard(&self.publish_lock);
+            for &(date, rows) in targets {
+                disk.publish_visible_inner(date, rows);
+            }
+        }
+    }
+
     /// Open a consistent snapshot [`Partition`] for `date` (on-disk
     /// tables only), via the per-table partition cache when enabled.
     /// The table mutex is held only for the call itself (which flushes
-    /// buffered appends for that date first).
+    /// buffered appends for that date first). The snapshot is
+    /// truncated to the partition's published watermark, acquired
+    /// under the publish-read lock.
     pub(crate) fn disk_snapshot(&self, date: Date) -> Result<DiskSnapshot> {
         match &self.kind {
-            TableKind::Disk(disk) => disk.snapshot(date),
+            TableKind::Disk(disk) => {
+                let _gate = publish_read_guard(&self.publish_lock);
+                disk.snapshot_inner(date, false)
+            }
             TableKind::Mem(_) => Err(Error::Unsupported(
                 "in-memory table has no disk partition".into(),
             )),
+        }
+    }
+
+    /// Snapshots for `dates` acquired under ONE publish-read hold, so
+    /// a multi-partition query observes one statement boundary: the
+    /// watermark map cannot advance between partitions (per-partition
+    /// acquisition alone would let a query straddle a publish and
+    /// mix pre/post-statement partitions). Results align with
+    /// `dates` order; per-date errors are returned in-band so callers
+    /// keep their existing fallback semantics.
+    pub(crate) fn disk_snapshots_grouped(&self, dates: &[Date]) -> Vec<Result<DiskSnapshot>> {
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                let _gate = publish_read_guard(&self.publish_lock);
+                dates
+                    .iter()
+                    .map(|date| disk.snapshot_inner(*date, false))
+                    .collect()
+            }
+            TableKind::Mem(_) => dates
+                .iter()
+                .map(|_| {
+                    Err(Error::Unsupported(
+                        "in-memory table has no disk partition".into(),
+                    ))
+                })
+                .collect(),
+        }
+    }
+
+    /// Physical (watermark-bypassing) snapshot for `date`: live
+    /// physical row count, uncached. Replication overlap verification
+    /// reads stored rows through this (rows appended earlier in the
+    /// same record are physical but not yet published).
+    pub(crate) fn disk_snapshot_physical(&self, date: Date) -> Result<DiskSnapshot> {
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                let _gate = publish_read_guard(&self.publish_lock);
+                disk.snapshot_physical_inner(date)
+            }
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "in-memory table has no disk partition".into(),
+            )),
+        }
+    }
+
+    /// Live physical row count of `date` (all rows present in the
+    /// column files, published or not; 0 when absent). Positional
+    /// replication reserves and validates `start_row` against this —
+    /// never the visible watermark, which lags physical storage by
+    /// design mid-statement. Errors propagate (a corrupt partition
+    /// must not reserve a guessed position).
+    pub fn physical_row_count_for_date(&self, date: Date) -> Result<usize> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                Ok(guard
+                    .get(&date)
+                    .map(|cols| cols.first().map_or(0, MemColumn::len))
+                    .unwrap_or(0))
+            }
+            TableKind::Disk(disk) => {
+                let table = disk.lock();
+                table.row_count(date)
+            }
         }
     }
 
@@ -1039,6 +1297,8 @@ impl TableHandle {
             schema,
             kind: TableKind::Mem(mem),
             cluster_by: None,
+            commit_lock: std::sync::Mutex::new(()),
+            publish_lock: RwLock::new(()),
         }))
     }
 
@@ -1058,10 +1318,8 @@ impl TableHandle {
                     Err(_) => return 0,
                 };
                 let mut total = 0usize;
-                for date in dates {
-                    if let Ok(snap) = disk.snapshot(date) {
-                        total = total.saturating_add(snap.row_count);
-                    }
+                for snap in self.disk_snapshots_grouped(&dates).into_iter().flatten() {
+                    total = total.saturating_add(snap.row_count);
                 }
                 total
             }
@@ -1083,6 +1341,12 @@ impl TableHandle {
         }
         match &self.kind {
             TableKind::Disk(disk) => {
+                // Single-partition direct append: serialize against
+                // whole-statement writers, pre-insert the watermark,
+                // then publish immediately (one partition = atomic
+                // by itself).
+                let _commit = self.commit_guard();
+                let visible_before = disk.ensure_visible_entry(date)?;
                 let columns = build_disk_columns(&self.schema, rows)?;
                 let appended = {
                     let mut table = disk.lock();
@@ -1090,7 +1354,7 @@ impl TableHandle {
                     table.flush_partition_buffers_and_symbols(date)?;
                     appended
                 };
-                disk.note_append(date);
+                self.publish_visible(date, visible_before + appended);
                 Ok(appended)
             }
             TableKind::Mem(mem) => {
@@ -1104,11 +1368,15 @@ impl TableHandle {
         }
     }
 
-    /// Current row count of one partition (0 when absent).
-    /// Errors propagate (Phase 7f F): callers use this value as the
-    /// positional append `start_row`, where a silently-wrong 0 on a
-    /// corrupt/torn partition would corrupt replication positions.
-    /// Absent partitions still report `Ok(0)`.
+    /// Published (visible) row count of one partition (0 when
+    /// absent). This is the count queries observe; rows appended by
+    /// an in-flight statement are not included until it publishes.
+    /// Positional replication positions use
+    /// [`Self::physical_row_count_for_date`] instead — the Phase 7f F
+    /// error-propagation contract lives there now (this value would
+    /// be wrong as a `start_row` mid-statement by design). Errors
+    /// propagate on the lazy-load path (absent watermark entry
+    /// against a corrupt partition).
     pub fn row_count_for_date(&self, date: Date) -> Result<usize> {
         match &self.kind {
             TableKind::Mem(mem) => {
@@ -1119,14 +1387,16 @@ impl TableHandle {
                     .unwrap_or(0))
             }
             TableKind::Disk(disk) => {
-                let table = disk.lock();
-                table.row_count(date)
+                let _gate = publish_read_guard(&self.publish_lock);
+                disk.visible_count(date)
             }
         }
     }
 
     /// Append typed column vectors directly (replication positional apply).
     /// Symbols arrive as `SymbolStr` (or raw validated indexes).
+    /// Disk appends are NOT published here — the caller publishes the
+    /// whole statement/record at its end (see the disk branch).
     pub fn append_columns_data(
         &self,
         date: Date,
@@ -1139,13 +1409,19 @@ impl TableHandle {
         let rows = columns.first().map_or(0, ColumnData::len);
         match &self.kind {
             TableKind::Disk(disk) => {
+                // Pre-insert the watermark BEFORE bytes land so no
+                // reader can lazy-load a mid-append tail. Deliberately
+                // NO publish and NO cache note here: the caller
+                // publishes the whole statement/record once every
+                // partition landed (`append_partitioned` standalone,
+                // `apply_log_record_inner` in replication).
+                disk.ensure_visible_entry(date)?;
                 let appended = {
                     let mut table = disk.lock();
                     let a = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
                     a
                 };
-                disk.note_append(date);
                 Ok(appended)
             }
             TableKind::Mem(mem) => {
@@ -1177,6 +1453,9 @@ impl TableHandle {
                     let table = disk.lock();
                     table.ensure_partition_writer(date)?;
                 }
+                // Pre-insert the watermark before any apply bytes can
+                // land for this partition (leader preflight).
+                disk.ensure_visible_entry(date)?;
                 disk.note_append(date);
                 Ok(())
             }
@@ -1194,12 +1473,28 @@ impl TableHandle {
                 self.row_count_for_date(date)
             }
             TableKind::Disk(disk) => {
+                // Hold the publish gate across truncate + watermark
+                // reset: a concurrent snapshot must never observe
+                // the physical cut against the pre-truncate watermark
+                // (it would fail `physical >= visible` or, worse,
+                // serve rows being cut). The watermark is set
+                // absolutely (not monotonic publish): physical rows
+                // were just cut to `keep_rows`.
+                let _gate = publish_write_guard(&self.publish_lock);
                 {
                     let table = disk.lock();
                     table.truncate_partition_to(date, keep_rows)?;
                 }
+                // Watermark follows the ACTUAL post-truncate physical
+                // count (a missing partition truncates to a no-op 0,
+                // never to `keep_rows`).
+                let actual = {
+                    let table = disk.lock();
+                    table.row_count(date)?
+                };
+                disk.set_visible_inner(date, actual);
                 disk.invalidate_date(date);
-                self.row_count_for_date(date)
+                Ok(actual)
             }
         }
     }
@@ -1227,6 +1522,7 @@ impl TableHandle {
                         ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
                     })
                     .collect();
+                disk.ensure_visible_entry(epoch)?;
                 {
                     let mut table = disk.lock();
                     table.append(epoch, Batch::new(empty))?;
@@ -1255,10 +1551,14 @@ impl TableHandle {
     }
 
     /// Seal one partition (replication `ClosePartition` apply).
+    /// Row counts are unchanged by closing (flush + `.closed`
+    /// marker), so the visible watermark needs no adjustment; the
+    /// commit lock only serializes against statement writers.
     pub fn close_partition_date(&self, date: Date) -> Result<()> {
         match &self.kind {
             TableKind::Mem(_) => Ok(()),
             TableKind::Disk(disk) => {
+                let _commit = self.commit_guard();
                 {
                     let table = disk.lock();
                     table.close_partition(date)?;
@@ -1743,10 +2043,44 @@ impl crate::Engine {
             Backend::Disk { db } => {
                 let table =
                     db.create_table_with_options(&name, schema.clone(), cluster_by.clone())?;
+                // Seed the visible watermark from physical lengths
+                // (open runs after torn-append recovery, so physical
+                // = published for every healthy partition). A damaged
+                // partition is skipped with a warning — its error
+                // re-surfaces on access via the lazy-load path, the
+                // same contract as recovery/discovery skipping.
+                let mut visible: HashMap<Date, usize> = HashMap::new();
+                let read_only = db.is_read_only();
+                match table.partitions() {
+                    Ok(dates) => {
+                        for date in dates {
+                            match table.partition(date) {
+                                Ok(partition) => {
+                                    visible.insert(date, partition.physical_min_row_count());
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "warning: skipping damaged partition {date} of \
+                                         table {name:?} when loading visible rows: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: could not list partitions of table {name:?} when \
+                             loading visible rows: {e}"
+                        );
+                    }
+                }
                 TableKind::Disk(Arc::new(DiskTable {
                     table: std::sync::Mutex::new(table),
                     cache: std::sync::Mutex::new(PartitionCacheState::default()),
                     capacity: self.options.partition_cache_capacity,
+                    visible: std::sync::Mutex::new(visible),
+                    append_tokens: std::sync::Mutex::new(HashMap::new()),
+                    read_only,
                 }))
             }
         };
@@ -1755,6 +2089,8 @@ impl crate::Engine {
             schema,
             kind,
             cluster_by,
+            commit_lock: std::sync::Mutex::new(()),
+            publish_lock: RwLock::new(()),
         }))
     }
 
@@ -1783,13 +2119,17 @@ mod tests {
     use crate::Engine;
     use std::io::Write as _;
 
-    /// Phase 7f F: `row_count_for_date` must propagate disk errors
-    /// instead of masking them as 0 — callers use the value as the
-    /// positional append `start_row`, where a silent 0 against a
-    /// corrupt partition would corrupt replication positions.
-    /// Absent partitions still report `Ok(0)`.
+    /// Phase 7f F, updated for the visible-watermark design (§2.3):
+    /// `row_count_for_date` returns the PUBLISHED count (the map is
+    /// authoritative once loaded — live corruption introduced after
+    /// open does not change what readers may see), while
+    /// `physical_row_count_for_date` — the value positional apply
+    /// uses as `start_row`/`current` — must still propagate disk
+    /// errors instead of masking them as 0, where a silent 0 against
+    /// a corrupt partition would corrupt replication positions.
+    /// Absent partitions still report `Ok(0)` from both.
     #[test]
-    fn row_count_for_date_propagates_corruption() {
+    fn row_count_for_date_visible_physical_propagates_corruption() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let date = Date::new(2026, 12, 11).expect("date");
@@ -1808,17 +2148,31 @@ mod tests {
             let handle = engine.lookup_table("trades").expect("lookup");
             assert_eq!(handle.row_count_for_date(date).expect("count ok"), 2);
             assert_eq!(
+                handle
+                    .physical_row_count_for_date(date)
+                    .expect("physical ok"),
+                2
+            );
+            assert_eq!(
                 handle.row_count_for_date(absent).expect("absent ok"),
                 0,
-                "absent partition must still report 0"
+                "absent partition must still report 0 visible"
+            );
+            assert_eq!(
+                handle
+                    .physical_row_count_for_date(absent)
+                    .expect("absent physical ok"),
+                0,
+                "absent partition must still report 0 physical"
             );
         }
         let engine = Engine::open(&root).expect("reopen");
         let handle = engine.lookup_table("trades").expect("lookup");
         // Corrupt AFTER reopen: open-time torn-append recovery would
         // (correctly) truncate the stray byte on the next open, so the
-        // corruption must be introduced live to exercise propagation
-        // from `row_count_for_date` itself.
+        // corruption must be introduced live. The visible watermark
+        // (loaded at open) is authoritative and unchanged; the
+        // physical count surfaces the damage.
         let counted = {
             let col = root.join(date.to_string()).join("trades").join("ts");
             let mut f = std::fs::OpenOptions::new()
@@ -1827,11 +2181,16 @@ mod tests {
                 .unwrap_or_else(|e| panic!("open {}: {e}", col.display()));
             f.write_all(&[0u8]).expect("append stray byte");
             drop(f);
-            handle.row_count_for_date(date)
+            handle.physical_row_count_for_date(date)
         };
         assert!(
             matches!(counted, Err(Error::CorruptColumnFile(_))),
-            "corrupt partition count must propagate, got {counted:?}"
+            "corrupt physical count must propagate, got {counted:?}"
+        );
+        assert_eq!(
+            handle.row_count_for_date(date).expect("visible ok"),
+            2,
+            "visible watermark is authoritative once loaded"
         );
         // Absent partitions are unaffected by the corruption.
         assert_eq!(handle.row_count_for_date(absent).expect("absent ok"), 0);

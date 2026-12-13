@@ -70,32 +70,33 @@ hooks; it does not duplicate them.
 
 ### 1.2 INSERT atomicity today: durable-log atomic, visibility not atomic
 
-- `execute_insert` (`src/sql/exec.rs:1303`) builds **all** rows into a
+- `execute_insert` (`src/sql/exec.rs`) builds **all** rows into a
   `PartitionedColumns` builder first, then makes **one**
-  `append_partitioned` call (`src/sql/exec.rs:1148`). `try_fast_insert`
-  (`exec.rs:2231`) does the same. So a single-statement INSERT is
+  `append_partitioned` call (`src/sql/exec.rs`). `try_fast_insert`
+  does the same. So a single-statement INSERT is
   validated completely before anything is written.
 - Manual-WAL mode: one `Batch` frame (one CRC, crash-atomic in the log,
   `src/repl/record.rs:18-22`), then apply under `repl_write_lock`.
-- Raft mode: `raft_append_partitioned` (`exec.rs:1239`) reserves
+- Raft mode: `raft_append_partitioned` reserves
   positional `start_row`s under the pipeline submit lock, proposes one
   `Batch` entry, waits for commit+apply without holding locks.
-- **But** `src/repl/apply.rs:41-47` warns: readers do not take the repl
-  write lock, so during apply a concurrent reader can observe a *prefix*
+- **But** `apply_log_record_inner` documented (pre-A1): readers do not
+  take the repl write lock, so during apply a concurrent reader could
+  observe a *prefix*
   of a multi-partition statement (per-partition watermarks bound what it
   sees). After apply returns, the statement is whole.
 - Standalone mode (no WAL): `append_partitioned` loops
-  `handle.append_columns_data` per partition (`exec.rs:1219-1222`) — a
+  `handle.append_columns_data` per partition — a
   crash or error mid-loop leaves a durable prefix. Not atomic at all.
-- `try_execute_insert_many` (`exec.rs:2269`, deferred executemany)
+- `try_execute_insert_many` (deferred executemany)
   deliberately keeps **per-execute autocommit prefix semantics**: if
   execute `s` fails, executes `< s` are appended first
-  (`PartitionedColumns::checkpoint/rollback`, `exec.rs:1075-1103`).
+  (`PartitionedColumns::checkpoint/rollback`).
   That is a documented API contract (each execute is its own
   statement) and this design **keeps** it; the atomicity guarantee in
   §3 is per SQL statement, which for executemany means per execute.
 - `INSERT ... SELECT` builds the full SELECT result first, then one
-  `append_partitioned` (`exec.rs:1335-1349`): same shape as VALUES.
+  `append_partitioned`: same shape as VALUES.
 
 Conclusion: multi-row INSERT is *log*-atomic in replicated modes and
 *prefix-visible* during apply; standalone it is neither. Design A fixes
@@ -357,22 +358,36 @@ checkpoint that can delete committed data when forgotten is worse
 than no checkpoint. Visibility is instead:
 
 - **In memory:** `DiskTable` gains
-  `visible: Mutex<HashMap<Date, u64>>` (per-table), loaded at open
+  `visible: Mutex<HashMap<Date, usize>>` (per-table), seeded at open
   (§2.4), advanced only at publish under `publish_lock` (§2.5).
-  `DiskTable::snapshot` (`catalog.rs:577`, via
-  `TableHandle::disk_snapshot:921`) takes the snapshot row count from
-  the map instead of live file lengths, and validates *storage dir
-  unchanged and physical length ≥ map count* (an in-place tail beyond
-  the watermark is expected and invisible). Writers
-  (`row_count_for_date`, positional apply) read allocated ranges from
-  the map + their token reservation, never raw lengths — this is what
-  makes concurrent invisible appends safe for `start_row` allocation.
-  Cached-template fast path is unaffected in shape: publish bumps the
-  per-date generation (`note_append`, `catalog.rs:537`) *after*
-  advancing the map, so a cached template at the old generation keeps
-  serving the old watermark until refreshed, and refresh reads the
-  map (under the disk lock) rather than `live_row_count()`. The
-  capacity-0 path (`catalog.rs:578`) likewise reads the map.
+  `DiskTable::snapshot_inner` (via `TableHandle::disk_snapshot`)
+  takes the snapshot row count from the map instead of live file
+  lengths, and validates *physical length ≥ map count* (an in-place
+  tail beyond the watermark is expected and invisible; physical <
+  map is `CorruptColumnFile`). **Readers read the map; writers do
+  not.** Positional apply, overlap verification and leader
+  `start_row` reservations read *physical* counts
+  (`physical_row_count_for_date`, `disk_snapshot_physical`) — the
+  Phase 7f contract that live stray bytes surface as errors rather
+  than being masked by the watermark; visibility is enforced only
+  at snapshot acquisition. Cached-template fast path is unaffected
+  in shape: publish bumps the per-date generation (`note_append`)
+  *after* advancing the map, so a cached template at the old
+  generation keeps serving the old watermark until refreshed, and
+  refresh reads the map rather than `live_row_count()`. The
+  capacity-0 path likewise reads the map.
+- **Seeding and edge semantics (as implemented):** the map is seeded
+  at open from per-partition physical minimum lengths
+  (`Partition::physical_min_row_count`); a partition whose metadata
+  cannot be read is skipped with a warning and lazy-loaded on first
+  use (errors propagate — a count is never guessed). Publish is
+  monotonic-max per partition (idempotent replay cannot lower the
+  watermark); rollback/truncate sets the count absolutely to the
+  post-truncate physical count. Read-only handles refresh the map
+  from physical lengths on every snapshot (preserving today's
+  serving semantics; a second process's in-flight INSERT tail is
+  therefore visible to a read-only open — pre-existing, an A3/A4
+  concern, as is same-process second-engine visibility).
 - **On disk, the authorities are the ones that already exist:**
   WAL/Raft commit records and snapshot manifests in replicated modes;
   COPY/ALTER journals plus physical files in standalone mode (§2.4
@@ -420,7 +435,7 @@ checkpoint — there is none to maintain):
 | Write path | Publishes how |
 |---|---|
 | `Table::append` / `append_columns_data` / `append_rows` (`table.rs:454`, `catalog.rs:1073/1018`) | caller (apply layer / standalone committer) advances map after the call returns; map lives on `DiskTable`, these paths never touch files beyond physical end |
-| Legacy `apply_append` (`apply.rs:190`) | positional vs physical length as today; Batch publish after last entry (§3.6) |
+| Legacy `apply_append` (`apply.rs`) | positional vs physical length as today (physical counts, pre-publish); publish after the whole record applies (§3.6) |
 | Seal / cluster generation build (`cluster.rs:453`) | row counts invariant; `CURRENT` flip is the commit; map unchanged |
 | Offline converter (`admin cluster`, `esuyo-server.rs:532`) | runs on a stopped directory; writes generations + `CURRENT` via the same seal code; next open derives map from physical files (no WAL/journal → legacy rule) |
 | Snapshot install (`snapshot.rs`) | map = manifest visible map (§5.4), then WAL replay publishes |
@@ -526,6 +541,20 @@ commit guard.
   `SchemaChanged` (§6) if it holds a superseded handle. Per-owner
   decision (§12): queries racing DDL may fail retryably (40001)
   rather than block.
+  Two rules make the atomicity above real (both learned the hard
+  way; per-partition operations re-open the straddle window —
+  demonstrated by instrumented grouped acquisitions observing mixed
+  watermark sets): **grouped acquisition** — a multi-partition
+  query acquires *all* its partition snapshots under ONE
+  publish-read hold (`disk_snapshots_grouped`); per-partition read
+  holds let a query start between partitions of one publish.
+  **Batch publish** — one statement's watermark advance for *all*
+  touched partitions happens under ONE publish-write hold
+  (`publish_visible_batch`); separate per-partition write holds let
+  a grouped reader acquiring between holds observe a mixed
+  pre/post-statement set. Both rules are required; neither alone
+  suffices (stale-handle detection below is Phase B; A1 does not
+  implement it).
 - **Stale-handle detection:** `TableHandle` gains `schema_version: u64`
   and `retired: AtomicBool`. ALTER/RENAME/DROP set `retired` on the old
   handle at swap. `disk_snapshot` checks `retired` and validates the
@@ -876,9 +905,13 @@ The only change is *when rows become visible*:
   call (statement-scale; this is what excludes a concurrent ALTER
   build, which holds `commit_lock` throughout §4.3), acquire append
   tokens for touched partitions (waiting if a COPY holds them, §3.5),
-  append per partition exactly as today (`append_columns_data` loop,
-  `exec.rs:1220-1222`), then advance the visible map for **all**
-  touched partitions under one `publish_lock` write. A concurrent reader either acquired its
+  append per partition exactly as today (`append_columns_data` loop
+  in `append_partitioned`), then advance the visible map for **all**
+  touched partitions under one `publish_lock` write hold
+  (`publish_visible_batch`, §2.5). On a mid-loop *error* (not
+  crash), touched partitions are truncated back to their
+  pre-statement visible counts before the error returns — the
+  failed statement is neither visible nor left as a durable prefix. A concurrent reader either acquired its
   snapshots before the advance (old watermarks everywhere — the
   statement is invisible even though its bytes are already in the
   files) or after (whole statement). Zero added fsyncs/bytes (§2.7).
@@ -898,7 +931,17 @@ The only change is *when rows become visible*:
   window noted at `apply.rs:41-47`: a reader acquiring snapshots
   mid-apply gets pre-statement watermarks for *every* partition,
   because the map has not moved. Legacy `Append` records outside a
-  `Batch` publish at their own apply end. An INSERT whose `Batch`
+  `Batch` publish at their own apply end. As implemented (on top of
+  the merged leader rollback/poison layers, whose `start_row`-based
+  contracts are unchanged): apply collects publish targets per
+  entry and publishes them once, after the whole record applies,
+  grouped by table handle under one publish-write hold each; on
+  apply error the targets are dropped — physical partials stay
+  invisible and replay/rollback reconciles them positionally.
+  Intra-`Batch` same-partition entries and overlap verification
+  read physical counts/snapshots before publish
+  (`disk_snapshot_physical`); leader `start_row` reservations
+  likewise read physical counts (`physical_row_count_for_date`). An INSERT whose `Batch`
   applies *after* an ALTER entry in log order finds a changed schema:
   `apply_append`'s existing validation (`apply.rs:203-231`) rejects
   it before any byte is written — that rejection becomes a discard
@@ -1786,6 +1829,25 @@ be merged before A1 (recovery-on-open, dict ordering — §1).
    fsync-count INSERT rows (§9). *Durable: replicated INSERT as
    today + atomic visibility; standalone INSERT visibility fixed,
    crash semantics unchanged (§3.6).*
+   **Status: implemented** (branch `feat/atomic-a1`). Concurrent-
+   reader tests (each observed failing pre-change with partial
+   counts in all three modes): `tests/atomic_insert_visibility.rs`
+   (standalone + reopen/torn-tail/seal/read-only guards + P2
+   fsync counts), `tests/repl_replication.rs::
+   insert_statement_never_partially_visible_on_replica`,
+   `tests/raft_cluster.rs::
+   insert_statement_never_partially_visible_on_raft_follower`.
+   P2 measured: standalone INSERT adds 0 fsyncs (existing symbol)
+   / the 1 pre-existing dictionary flush (new symbol, once per
+   statement however many partitions); manual leader adds exactly
+   1 WAL group-commit sync (2 with a new symbol). Limitations:
+   in-memory tables are not watermark-published (deferred to B5,
+   §4.6 — visibility tests use disk engines); read-only opens
+   refresh the map from physical lengths (cross-process in-flight
+   tail exposure pre-existing, A4); snapshot install reloads the
+   map from physical files via handle rediscovery (manifest-carried
+   visible map is A4); the `append_tokens` registry exists but is
+   empty until A3.
 2. **A2 — TX substrate (records, apply, recovery).** New
    `src/sql/tx.rs`: `StagingTx` registry, placement landing
    (`InPlace` beyond watermark / `NewPartition` staging gens /

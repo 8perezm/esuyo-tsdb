@@ -62,6 +62,7 @@ impl PartitionWriter {
         for (writer, path) in self.columns.iter_mut().zip(self.paths.iter()) {
             writer.flush()?;
             writer.get_mut().sync_all()?;
+            crate::note_insert_fsync();
             record_synced_file(path);
         }
         Ok(())

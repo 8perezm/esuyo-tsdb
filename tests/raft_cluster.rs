@@ -2613,3 +2613,155 @@ async fn raft_gateway_session_sets_survive_leader_change() {
     gw.shutdown().await;
     cluster.stop_all().await;
 }
+
+// ---------------------------------------------------------------------
+// A1 (atomic COPY design §10): a single-statement multi-partition
+// INSERT must never be partially visible on a follower while its
+// Raft entry applies there. Each round is one statement of
+// DATES*PER_DATE rows tagged with the round number in `qty`; a
+// follower reader counting that round must see only 0 or the full
+// round size. Transient read errors (election churn) are skipped;
+// a successful count is asserted exactly.
+// ---------------------------------------------------------------------
+
+fn vis_insert_sql_raft(round: i64, dates: usize, per_date: usize) -> String {
+    let mut values = String::with_capacity(dates * per_date * 40);
+    for d in 0..dates {
+        for i in 0..per_date {
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('2026-12-{:02} 10:{:02}:{:02}', {})",
+                d + 1,
+                (i / 60) % 60,
+                i % 60,
+                round
+            ));
+        }
+    }
+    format!("INSERT INTO vis VALUES {values}")
+}
+
+fn try_vis_count_qty(engine: &Engine, round: i64) -> Option<i64> {
+    match engine.execute(&format!("SELECT COUNT(*) FROM vis WHERE qty = {round}")) {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => Some(*n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn try_vis_count_all(engine: &Engine) -> Option<i64> {
+    match engine.execute("SELECT COUNT(*) FROM vis") {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => Some(*n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_statement_never_partially_visible_on_raft_follower() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex as StdMutex;
+    const DATES: usize = 6;
+    const PER_DATE: usize = 1000;
+    const ROUNDS: i64 = 12;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    leader_engine
+        .execute("CREATE TABLE vis (ts TIMESTAMP, qty LONG)")
+        .expect("create vis");
+    leader_engine
+        .execute(&vis_insert_sql_raft(0, DATES, PER_DATE))
+        .expect("warmup insert");
+    let full = (DATES * PER_DATE) as i64;
+    let applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, applied, Duration::from_secs(20)).await;
+    }
+
+    let follower = (0..cluster.nodes.len())
+        .find(|&i| i != leader)
+        .expect("a follower");
+    let done = Arc::new(AtomicBool::new(false));
+    let current = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let failure: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let engine = cluster.nodes[follower].eng();
+        let done = Arc::clone(&done);
+        let current = Arc::clone(&current);
+        let failure = Arc::clone(&failure);
+        readers.push(std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let round = current.load(Ordering::SeqCst);
+                if round == 0 {
+                    continue;
+                }
+                // Fast total-count probe: every completed statement
+                // adds exactly `full` rows (warmup included), so the
+                // visible total must always be a multiple of `full`.
+                if let Some(n) = try_vis_count_all(&engine) {
+                    if n % full != 0 {
+                        let mut slot = failure.lock().expect("failure lock");
+                        if slot.is_none() {
+                            *slot = Some(format!(
+                                "raft follower saw partial statement: round {round} \
+                                 total {n}, expected a multiple of {full}"
+                            ));
+                        }
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
+    let writer_engine = Arc::clone(&leader_engine);
+    let writer_current = Arc::clone(&current);
+    let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+    std::thread::spawn(move || {
+        let res = (|| {
+            for round in 1..=ROUNDS {
+                writer_current.store(round, Ordering::SeqCst);
+                writer_engine
+                    .execute(&vis_insert_sql_raft(round, DATES, PER_DATE))
+                    .map_err(|e| format!("round {round}: {e:?}"))?;
+            }
+            Ok(())
+        })();
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(Duration::from_secs(120))
+        .expect("writer thread result")
+        .expect("raft inserts");
+    done.store(true, Ordering::SeqCst);
+    for handle in readers {
+        handle.join().expect("reader panicked");
+    }
+    let message = {
+        let mut slot = failure.lock().expect("failure lock");
+        slot.take()
+    };
+    if let Some(message) = message {
+        panic!("{message}");
+    }
+    let applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, applied, Duration::from_secs(20)).await;
+    }
+    for node in &cluster.nodes {
+        assert_eq!(
+            try_vis_count_qty(&node.eng(), ROUNDS),
+            Some(full),
+            "node {} final round count",
+            node.id
+        );
+    }
+    cluster.stop_all().await;
+}

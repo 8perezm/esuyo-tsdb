@@ -451,7 +451,10 @@ impl Wal {
                     ))
                 } else {
                     match writer_clone {
-                        Some(mut w) => w.flush().and_then(|()| w.sync_all()),
+                        Some(mut w) => w
+                            .flush()
+                            .and_then(|()| w.sync_all())
+                            .inspect(|()| crate::note_insert_fsync()),
                         None => Ok(()),
                     }
                 };
@@ -893,6 +896,7 @@ impl Wal {
         if let Some(w) = g.writer.as_mut() {
             w.flush()?;
             w.sync_all()?;
+            crate::note_insert_fsync();
         }
         g.dirty = false;
         g.synced_seq = g.last_seq;

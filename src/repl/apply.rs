@@ -15,6 +15,14 @@ use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
 use crate::types::{ColumnData, ColumnSlice, ColumnType, Date, SYMBOL_NULL};
 
+/// A deferred publish target: `(table handle, partition date,
+/// visible rows)` collected during apply and published once the
+/// whole record succeeded (see `apply_log_record_inner`).
+type PublishTarget = (Arc<TableHandle>, Date, usize);
+
+/// Publish targets grouped by table handle for one batched publish.
+type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
+
 impl crate::Engine {
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
@@ -41,21 +49,36 @@ impl crate::Engine {
     ) -> Result<()> {
         let state = self.replication();
         let _gate = state.as_ref().map(|s| s.snapshot_gate_read());
+        // One statement, one log record: entries apply in order
+        // under the caller's write lock, collecting publish targets
+        // WITHOUT publishing (§3.6): physical rows land per entry,
+        // but the visible watermarks advance only after the whole
+        // record applied, so a concurrent reader (which does not
+        // take the repl write lock) sees either the pre-statement
+        // row counts or the whole statement — never a prefix. On
+        // apply failure the targets are dropped with the error:
+        // physical partials stay invisible and a replay/rollback
+        // reconciles them positionally.
+        let mut publishes: Vec<PublishTarget> = Vec::new();
         match &record.kind {
             RecordKind::Batch { entries } => {
-                // One statement, one log record: entries apply in order
-                // under the caller's write lock. Atomicity note: the
-                // WAL frame is all-or-nothing (one CRC, torn tail
-                // truncated), but readers do not take the repl write
-                // lock, so a concurrent reader can observe a prefix of
-                // the statement's partitions for the brief apply window
-                // (per-partition watermarks bound what it can see).
-                // After this call returns the statement is whole.
                 for entry in entries {
-                    self.apply_kind_locked(entry, record.term)?;
+                    publishes.extend(self.apply_kind_locked(entry, record.term)?);
                 }
             }
-            kind => self.apply_kind_locked(kind, record.term)?,
+            kind => publishes.extend(self.apply_kind_locked(kind, record.term)?),
+        }
+        // Group by handle (a statement targets one table in
+        // practice) and publish each group under one write hold.
+        let mut groups: Vec<PublishGroup> = Vec::new();
+        for (handle, date, rows) in publishes {
+            match groups.iter_mut().find(|(h, _)| Arc::ptr_eq(h, &handle)) {
+                Some((_, targets)) => targets.push((date, rows)),
+                None => groups.push((handle, vec![(date, rows)])),
+            }
+        }
+        for (handle, targets) in &groups {
+            handle.publish_visible_batch(targets);
         }
         if let Some(s) = &state {
             s.set_term(record.term).ok();
@@ -76,7 +99,14 @@ impl crate::Engine {
         Ok(())
     }
 
-    fn apply_kind_locked(&self, kind: &RecordKind, _record_term: u64) -> Result<()> {
+    /// Apply one record kind; returns publish targets
+    /// `(handle, date, visible_rows)` for the caller to publish once
+    /// the WHOLE record succeeded (see `apply_log_record_inner`).
+    fn apply_kind_locked(
+        &self,
+        kind: &RecordKind,
+        _record_term: u64,
+    ) -> Result<Vec<PublishTarget>> {
         let state = self.replication();
         match kind {
             RecordKind::Noop => {}
@@ -141,7 +171,10 @@ impl crate::Engine {
                 start_row,
                 columns,
             } => {
-                self.apply_append(table, *date, *start_row, columns)?;
+                return Ok(self
+                    .apply_append(table, *date, *start_row, columns)?
+                    .into_iter()
+                    .collect());
             }
             RecordKind::ClosePartition { table, date } => {
                 if let Ok(handle) = self.lookup_table(table) {
@@ -196,16 +229,23 @@ impl crate::Engine {
                 // (membership is tracked by the Raft state machine).
             }
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
+    /// Positionally apply one Append. Returns the publish target
+    /// `(handle, date, visible_rows)` for the caller to publish
+    /// after the whole record applied (see
+    /// `apply_log_record_inner`), or `None` when nothing was
+    /// appended. All position arithmetic is PHYSICAL: intra-record
+    /// appends to the same partition (physical but unpublished)
+    /// must chain, and overlap verification reads physical rows.
     fn apply_append(
         &self,
         table: &str,
         date: Date,
         start_row: u64,
         columns: &[ColumnData],
-    ) -> Result<()> {
+    ) -> Result<Option<PublishTarget>> {
         let handle = self.lookup_table(table).map_err(|_| {
             Error::LogGap(format!(
                 "Append to unknown table {table:?} at {date} start_row={start_row}"
@@ -242,7 +282,10 @@ impl crate::Engine {
             }
         }
         let n = row_count_of(columns) as u64;
-        let current = handle.row_count_for_date(date)? as u64;
+        // Physical, not visible: earlier entries of this record may
+        // already have landed rows in this partition that are not
+        // published yet.
+        let current = handle.physical_row_count_for_date(date)? as u64;
         if start_row > current {
             return Err(Error::LogGap(format!(
                 "Append to {table:?} partition {date} start_row={start_row} ahead of current rows={current}"
@@ -275,7 +318,11 @@ impl crate::Engine {
             self.flush_replayed_symbols()?;
         }
         if fully_overlapping {
-            return Ok(()); // fully overlapping: idempotent skip (verified)
+            // Idempotent skip (verified): publish target is the
+            // current physical count — monotonic publish makes this
+            // a no-op when already visible, and heals a watermark
+            // left behind by a crash between append and publish.
+            return Ok(Some((Arc::clone(&handle), date, current as usize)));
         }
         let skip = overlap as usize;
         let to_append: Vec<ColumnData> = if skip == 0 {
@@ -284,11 +331,13 @@ impl crate::Engine {
             slice_columns_tail(columns, skip)
         };
         if to_append.is_empty() || row_count_of(&to_append) == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mem_symbols = self.mem_symbols();
         handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
-        Ok(())
+        // Physical rows now end at start_row + n (the overlap prefix
+        // was already present; the tail appended the rest).
+        Ok(Some((handle, date, (start_row + n) as usize)))
     }
 
     /// Intern every symbol string in `columns` in the leader's
@@ -527,7 +576,9 @@ impl crate::Engine {
                 divergent,
             )
         } else {
-            let snap = handle.disk_snapshot(date)?;
+            // Physical snapshot: the sealed body being verified may
+            // include rows appended earlier in this record.
+            let snap = handle.disk_snapshot_physical(date)?;
             let slices: Vec<ColumnSlice<'_>> = handle
                 .schema()
                 .iter()
@@ -721,7 +772,9 @@ impl crate::Engine {
                 out.push(row);
             }
         } else {
-            let snap = handle.disk_snapshot(date)?;
+            // Physical snapshot: overlap rows may have been appended
+            // earlier in this same record (not yet published).
+            let snap = handle.disk_snapshot_physical(date)?;
             let slices: Vec<ColumnSlice<'_>> = handle
                 .schema()
                 .iter()
