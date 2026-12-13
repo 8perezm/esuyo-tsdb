@@ -776,13 +776,26 @@ impl Partition {
     pub fn group_index(&self, column: &str) -> Result<Arc<GroupIndex>> {
         let idx = self.typed_index(column, ColumnType::Symbol)?;
         let _ = idx;
+        // The cache is shared with the live template (snapshot clones
+        // share it), and a template's cached index tracks PHYSICAL
+        // rows — extended over appended segments at refresh time —
+        // while this handle may be a snapshot pinned to an older
+        // published watermark (`row_count` returns the hint then).
+        // A cached index is therefore only usable when it covers
+        // exactly this handle's row count: an oversized index would
+        // hand out positions beyond the watermark (the direct ASOF
+        // match then reads published-prefix timestamps through
+        // unpublished-tail positions — a torn view), and an
+        // undersized one would hide visible rows.
+        let rows = self.row_count()?;
         {
             let cache = crate::lock(&self.gidx_cache);
             if let Some(gi) = cache.get(column) {
-                return Ok(Arc::clone(gi));
+                if gi.row_count() == rows {
+                    return Ok(Arc::clone(gi));
+                }
             }
         }
-        let rows = self.row_count()?;
         let closed = self.is_closed();
         let loaded = if closed {
             // Structural load is O(header + offsets); the O(rows)
@@ -810,7 +823,12 @@ impl Partition {
         let arc = Arc::new(gi);
         let mut cache = crate::lock(&self.gidx_cache);
         if let Some(existing) = cache.get(column) {
-            return Ok(Arc::clone(existing));
+            if existing.row_count() == rows {
+                return Ok(Arc::clone(existing));
+            }
+            // Stale entry for a different row count (see above):
+            // replace it so later callers at this row count hit,
+            // and never hand back the mismatched index.
         }
         cache.insert(column.to_string(), Arc::clone(&arc));
         Ok(arc)

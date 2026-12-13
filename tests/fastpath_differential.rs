@@ -2429,6 +2429,244 @@ fn asof_disk_concurrent_appends_snapshot_consistent() {
     }
 }
 
+/// Deterministic (thread-free) version of the torn-read hazard: a
+/// physical-but-unpublished tail on the ASOF right table, created
+/// the way a failed replicated Batch leaves one — the first Append
+/// lands physically, a later entry fails, and the record's publish
+/// is dropped. The direct ASOF path must still answer from the
+/// visible prefix only: the snapshot's grouped index must not hand
+/// it positions beyond the snapshot watermark (the template cache
+/// is refreshed/extended over the physical tail by the snapshot
+/// acquisition itself, so a cache hit keyed on the template would
+/// leak the tail into the match).
+#[test]
+fn asof_disk_unpublished_tail_invisible_to_direct_path() {
+    use esuyo_tsdb::{ColumnData, Date, LogRecord, RecordKind};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+    ok(
+        &engine,
+        "CREATE TABLE l (ts TIMESTAMP, sym SYMBOL, px DOUBLE, id LONG)",
+    );
+    ok(
+        &engine,
+        "CREATE TABLE r (ts TIMESTAMP, sym SYMBOL, bid DOUBLE)",
+    );
+
+    let left: Vec<LRow> = vec![
+        LRow {
+            id: 0,
+            sym: Some(0),
+            day: 1,
+            secs: 10_000,
+        },
+        LRow {
+            id: 1,
+            sym: Some(1),
+            day: 1,
+            secs: 10_000,
+        },
+        LRow {
+            id: 2,
+            sym: Some(0),
+            day: 1,
+            secs: 550,
+        },
+        LRow {
+            id: 3,
+            sym: Some(2),
+            day: 1,
+            secs: 10_000,
+        },
+    ];
+    ok(
+        &engine,
+        &format!(
+            "INSERT INTO l VALUES {}",
+            left.iter().map(|r| r.sql()).collect::<Vec<_>>().join(", ")
+        ),
+    );
+    // Visible right rows, ascending ts (direct path taken).
+    let initial: Vec<ARow> = vec![
+        ARow {
+            sym: Some(0),
+            day: 1,
+            secs: 100,
+            bid_half: Some(2),
+        },
+        ARow {
+            sym: Some(1),
+            day: 1,
+            secs: 300,
+            bid_half: Some(6),
+        },
+        ARow {
+            sym: Some(0),
+            day: 1,
+            secs: 600,
+            bid_half: Some(4),
+        },
+        ARow {
+            sym: Some(2),
+            day: 1,
+            secs: 700,
+            bid_half: Some(8),
+        },
+    ];
+    ok(
+        &engine,
+        &format!(
+            "INSERT INTO r VALUES {}",
+            initial
+                .iter()
+                .map(|r| r.sql_r())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+
+    let sql = asof_sql(false, None);
+    type AsofEncoded = (i64, Option<String>, Option<i64>, Option<u64>);
+    let run_asof = |engine: &Engine| -> Vec<AsofEncoded> {
+        let (rs, stats) = ok_stats(engine, &sql);
+        assert_eq!(
+            stats.materialised_join_rows, 0,
+            "ASOF must take the direct borrowed-ts path"
+        );
+        let got_id = long_col(&rs, 0);
+        let got_sym = text_col(&rs, 1);
+        let got_rts = ts_col(&rs, 2);
+        let got_bid = float_col(&rs, 3);
+        (0..got_id.len())
+            .map(|i| {
+                (
+                    got_id[i].unwrap(),
+                    got_sym[i].clone(),
+                    got_rts[i].map(ns_to_global_secs),
+                    got_bid[i].map(|b| b.to_bits()),
+                )
+            })
+            .collect()
+    };
+    let encode = |expected: &[AsofExp]| -> Vec<AsofEncoded> {
+        expected
+            .iter()
+            .map(|(id, sym, gsecs, bid)| (*id, sym.clone(), *gsecs, bid.map(|b| b.to_bits())))
+            .collect()
+    };
+
+    // Baseline: ASOF over the visible rows (this also warms the
+    // partition template's grouped-index cache at the visible count).
+    assert_eq!(
+        run_asof(&engine),
+        encode(&brute_asof(&left, &initial, false, None)),
+        "baseline ASOF"
+    );
+
+    // Tail rows that must stay invisible until published: later ts
+    // for sym 0/1 with bids that would win the ASOF match if leaked.
+    let tail: Vec<ARow> = vec![
+        ARow {
+            sym: Some(0),
+            day: 1,
+            secs: 5_000,
+            bid_half: Some(1_554),
+        },
+        ARow {
+            sym: Some(1),
+            day: 1,
+            secs: 6_000,
+            bid_half: Some(1_776),
+        },
+    ];
+    // ns base for 2026-01-01 00:00:00 = probe row secs=100 minus 100s.
+    let probe = ok(&engine, "SELECT ts FROM r WHERE bid = 1.0");
+    let base_ns = ts_col(&probe, 0)[0].expect("probe ts") - 100 * 1_000_000_000;
+    let tail_cols = vec![
+        ColumnData::Timestamp(
+            tail.iter()
+                .map(|r| base_ns + r.secs * 1_000_000_000)
+                .collect(),
+        ),
+        ColumnData::SymbolStr(
+            tail.iter()
+                .map(|r| Some(SYMBOLS[r.sym.expect("tail sym")].to_string()))
+                .collect(),
+        ),
+        ColumnData::Float(tail.iter().map(|r| r.bid().expect("tail bid")).collect()),
+    ];
+    let date = Date::new(2026, 1, 1).expect("date");
+    let visible = initial.len() as u64;
+
+    // Failed Batch replay: first Append lands physically, second
+    // entry (unknown table) fails -> publish dropped.
+    let failed = LogRecord::new(
+        9001,
+        1,
+        RecordKind::Batch {
+            entries: vec![
+                RecordKind::Append {
+                    table: "r".to_string(),
+                    date,
+                    start_row: visible,
+                    columns: tail_cols.clone(),
+                },
+                RecordKind::Append {
+                    table: "nope".to_string(),
+                    date,
+                    start_row: 0,
+                    columns: tail_cols.clone(),
+                },
+            ],
+        },
+    );
+    assert!(
+        engine.apply_log_record(&failed).is_err(),
+        "batch with unknown-table entry must fail apply"
+    );
+
+    // Readers see only the visible prefix...
+    let cnt = ok(&engine, "SELECT COUNT(*) FROM r");
+    assert_eq!(
+        long_col(&cnt, 0),
+        vec![Some(visible as i64)],
+        "visible count"
+    );
+    // ...including through the direct ASOF path (grouped index).
+    assert_eq!(
+        run_asof(&engine),
+        encode(&brute_asof(&left, &initial, false, None)),
+        "ASOF must not see the unpublished tail"
+    );
+
+    // Healing replay of the same Append publishes the tail
+    // (idempotent overlap verified, watermark advances).
+    let heal = LogRecord::new(
+        9002,
+        1,
+        RecordKind::Append {
+            table: "r".to_string(),
+            date,
+            start_row: visible,
+            columns: tail_cols,
+        },
+    );
+    engine.apply_log_record(&heal).expect("healing replay");
+    let cnt = ok(&engine, "SELECT COUNT(*) FROM r");
+    assert_eq!(
+        long_col(&cnt, 0),
+        vec![Some((visible + tail.len() as u64) as i64)]
+    );
+    let mut all = initial.clone();
+    all.extend(tail.iter().cloned());
+    assert_eq!(
+        run_asof(&engine),
+        encode(&brute_asof(&left, &all, false, None)),
+        "ASOF after heal must see the published tail"
+    );
+}
+
 // ---------------------------------------------------------------------
 // Parallel partition snapshot + selection (disk, many dates)
 // ---------------------------------------------------------------------

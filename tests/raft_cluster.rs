@@ -2671,15 +2671,71 @@ async fn insert_statement_never_partially_visible_on_raft_follower() {
     const PER_DATE: usize = 1000;
     const ROUNDS: i64 = 12;
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
-    let leader = cluster.create_trades_on_leader().await;
-    let leader_engine = cluster.nodes[leader].eng();
-    leader_engine
-        .execute("CREATE TABLE vis (ts TIMESTAMP, qty LONG)")
-        .expect("create vis");
-    leader_engine
-        .execute(&vis_insert_sql_raft(0, DATES, PER_DATE))
-        .expect("warmup insert");
+    cluster.create_trades_on_leader().await;
+    // Create + warmup insert on whoever is leader *now*, retrying
+    // across leader changes (routine under parallel-suite load: the
+    // observed leader can step down between election observation and
+    // the propose — see `insert_batch_on_leader`). OutcomeUnknown is
+    // settled against the leader's linearizable count before any
+    // retry, exactly like a real client must.
     let full = (DATES * PER_DATE) as i64;
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let idx = cluster.wait_leader(Duration::from_secs(20)).await;
+            match cluster.nodes[idx]
+                .eng()
+                .execute("CREATE TABLE vis (ts TIMESTAMP, qty LONG)")
+            {
+                Ok(_) => break,
+                Err(Error::TableExists(_)) => break,
+                Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                Err(e) => panic!("create vis: {e:?}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "create vis never acked"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        'warmup: loop {
+            let idx = cluster.wait_leader(Duration::from_secs(20)).await;
+            match cluster.nodes[idx]
+                .eng()
+                .execute(&vis_insert_sql_raft(0, DATES, PER_DATE))
+            {
+                Ok(_) => break 'warmup,
+                Err(Error::NotLeader(_)) => {}
+                Err(Error::OutcomeUnknown(_)) => {
+                    let settle = std::time::Instant::now() + Duration::from_secs(15);
+                    loop {
+                        if let Some(lidx) = cluster.leader_idx() {
+                            if matches!(
+                                try_vis_count_qty(&cluster.nodes[lidx].eng(), 0),
+                                Some(n) if n >= full
+                            ) {
+                                break 'warmup;
+                            }
+                        }
+                        if std::time::Instant::now() >= settle {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                Err(e) => panic!("warmup insert: {e:?}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "warmup insert never acked"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let leader = cluster.wait_leader(Duration::from_secs(20)).await;
     let applied = cluster.nodes[leader].applied();
     for node in &cluster.nodes {
         wait_applied(node, applied, Duration::from_secs(20)).await;
@@ -2718,26 +2774,116 @@ async fn insert_statement_never_partially_visible_on_raft_follower() {
                         return;
                     }
                 }
+                // Pace the observers: three busy-spinning readers can
+                // saturate every core on a small Windows laptop and
+                // starve the Raft heartbeat/RPC tasks past their
+                // TTL — and, once the observed follower is itself
+                // elected leader, can starve the SM apply's publish
+                // lock behind back-to-back shared acquisitions.
+                // Millisecond pacing still samples hundreds of times
+                // across each round's apply (publish windows are
+                // tens of ms) while leaving the cluster CPU and the
+                // publish gate room to make progress.
+                std::thread::sleep(Duration::from_millis(2));
             }
         }));
     }
 
-    let writer_engine = Arc::clone(&leader_engine);
+    // Writer follows leadership: under parallel-suite load the leader
+    // can step down mid-test (election timers are 300-600ms), and a
+    // fixed-leader writer would fail with NotLeader even though the
+    // cluster is healthy. NotLeader (refused pre-proposal) retries on
+    // the new leader; OutcomeUnknown is settled against the current
+    // leader's linearizable count before any retry (same contract as
+    // `insert_batch_on_leader`).
+    let writer_engines: Vec<Arc<Engine>> = cluster.nodes.iter().map(|n| n.eng()).collect();
+    let writer_runtimes: Vec<Arc<RaftRuntime>> = cluster
+        .nodes
+        .iter()
+        .map(|n| Arc::clone(n.runtime.as_ref().expect("runtime")))
+        .collect();
     let writer_current = Arc::clone(&current);
     let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
     std::thread::spawn(move || {
-        let res = (|| {
+        let probe_leader = |runtimes: &[Arc<RaftRuntime>]| -> Option<usize> {
+            runtimes.iter().position(|rt| {
+                let m = rt.raft_handle().metrics().borrow().clone();
+                format!("{:?}", m.state) == "Leader" && m.current_leader == Some(rt.self_id())
+            })
+        };
+        let res = (|| -> std::result::Result<(), String> {
             for round in 1..=ROUNDS {
                 writer_current.store(round, Ordering::SeqCst);
-                writer_engine
-                    .execute(&vis_insert_sql_raft(round, DATES, PER_DATE))
-                    .map_err(|e| format!("round {round}: {e:?}"))?;
+                let sql = vis_insert_sql_raft(round, DATES, PER_DATE);
+                // Generous: one attempt can legitimately burn the
+                // bridge's 10s ack wait plus a freshly-elected
+                // leader's applied-through-log wait (write_timeout +
+                // 30s) before refusing, and under parallel-suite
+                // load several attempts may be needed to land a
+                // commit. The deadline bounds liveness only; the
+                // visibility assertions are unaffected.
+                let deadline = std::time::Instant::now() + Duration::from_secs(180);
+                'round: loop {
+                    if let Some(idx) = probe_leader(&writer_runtimes) {
+                        // At-least-once retry hygiene: a previous
+                        // attempt may have committed after its ack
+                        // timed out (bridge deadline under load). The
+                        // leader's linearizable count says so; never
+                        // insert a second copy on top of a landed one
+                        // if we can see it (>= full: a landed copy is
+                        // always a whole statement by atomic publish).
+                        if matches!(
+                            try_vis_count_qty(&writer_engines[idx], round),
+                            Some(n) if n >= full
+                        ) {
+                            break 'round;
+                        }
+                        match writer_engines[idx].execute(&sql) {
+                            Ok(_) => break 'round,
+                            Err(Error::NotLeader(_)) => {}
+                            Err(Error::OutcomeUnknown(e))
+                                if e.to_string().contains("statement not proposed") =>
+                            {
+                                // Refused before proposal (leader SM
+                                // lagging at reservation time): nothing
+                                // was logged, retry immediately.
+                            }
+                            Err(Error::OutcomeUnknown(_)) => {
+                                // Settle against the leader's
+                                // linearizable count before any retry.
+                                // Under parallel-suite load the entry
+                                // can commit seconds after the ack
+                                // deadline; poll long enough to see it.
+                                let settle = std::time::Instant::now() + Duration::from_secs(15);
+                                loop {
+                                    if let Some(lidx) = probe_leader(&writer_runtimes) {
+                                        if matches!(
+                                            try_vis_count_qty(&writer_engines[lidx], round),
+                                            Some(n) if n >= full
+                                        ) {
+                                            break 'round;
+                                        }
+                                    }
+                                    if std::time::Instant::now() >= settle {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                            }
+                            Err(e) => return Err(format!("round {round}: {e:?}")),
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("round {round}: insert never acked"));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             Ok(())
         })();
         let _ = tx.send(res);
     });
-    rx.recv_timeout(Duration::from_secs(120))
+    rx.recv_timeout(Duration::from_secs(600))
         .expect("writer thread result")
         .expect("raft inserts");
     done.store(true, Ordering::SeqCst);
@@ -2751,7 +2897,8 @@ async fn insert_statement_never_partially_visible_on_raft_follower() {
     if let Some(message) = message {
         panic!("{message}");
     }
-    let applied = cluster.nodes[leader].applied();
+    let end_leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    let applied = cluster.nodes[end_leader].applied();
     for node in &cluster.nodes {
         wait_applied(node, applied, Duration::from_secs(20)).await;
     }
