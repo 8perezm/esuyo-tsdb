@@ -4304,7 +4304,7 @@ mod tests {
         assert_eq!((scanner.body_left, scanner.header_len), (0, 0));
 
         // CopyData and Bind larger than max_message_bytes stay legal.
-        for tag in [b'd', b'B'] {
+        for tag in *b"dB" {
             let mut s = FrameScanner::new(1024);
             s.startup = false;
             s.scan(&[tag, 0, 0x10, 0, 0]);
