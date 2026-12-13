@@ -28,8 +28,8 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    ColumnData, ColumnDef, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, LONG_NULL,
+    SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -426,6 +426,16 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Insert(insert) => execute_insert(engine, insert, dict, now_ns, stats),
+        // ALTER planning landed in task B3 (planner-only): execution
+        // is wired in B5. Returning Unsupported here — never a silent
+        // no-op success — keeps a planned ALTER from looking applied.
+        LogicalPlan::Alter(plan) => Err(Error::Unsupported(format!(
+            "ALTER TABLE {} execution is not available until task B5",
+            plan.table
+        ))),
+        LogicalPlan::RenameTable { old, new } => Err(Error::Unsupported(format!(
+            "RENAME TABLE {old:?} -> {new:?} execution is not available until task B5"
+        ))),
         LogicalPlan::Select(_) => Err(Error::Unsupported(
             "SELECT is dispatched by the engine entry point".into(),
         )),
@@ -871,6 +881,18 @@ impl<'a> RawScalar<'a> {
     }
 }
 
+/// Materialise a column default as an owned scalar for omission
+/// fill (design §4.1). Symbol defaults own their text.
+fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
+    match default {
+        ColumnDefault::Bool(b) => RawScalar::Bool(*b),
+        ColumnDefault::Long(n) => RawScalar::Long(*n),
+        ColumnDefault::Float(f) => RawScalar::Float(*f),
+        ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
+        ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
+    }
+}
+
 fn parse_bool_text(t: &str) -> Option<bool> {
     match t.trim().to_ascii_lowercase().as_str() {
         "t" | "true" | "1" | "yes" | "y" | "on" => Some(true),
@@ -879,7 +901,7 @@ fn parse_bool_text(t: &str) -> Option<bool> {
     }
 }
 
-fn empty_column(ty: ColumnType) -> ColumnData {
+pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
     match ty {
         ColumnType::Bool => ColumnData::Bool(Vec::new()),
         ColumnType::Long => ColumnData::Long(Vec::new()),
@@ -891,7 +913,7 @@ fn empty_column(ty: ColumnType) -> ColumnData {
 
 /// Convert one scalar into the typed column vector for `def`,
 /// mirroring the old `coerce_for_column` + storage-builder semantics.
-fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
+pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
     match (def.ty, col) {
         (ColumnType::Bool, ColumnData::Bool(out)) => match v {
             RawScalar::Null => {
@@ -1066,12 +1088,25 @@ impl PartitionedColumns {
     fn partition_date(&self, row: &[RawScalar<'_>]) -> Result<(Date, Option<i64>)> {
         match self.designated {
             Some(didx) => {
-                let scalar: &RawScalar<'_> = self
+                let targeted = self
                     .target_map
                     .get(didx)
                     .copied()
                     .flatten()
-                    .and_then(|pos| row.get(pos))
+                    .and_then(|pos| row.get(pos));
+                // An untargeted designated column falls back to its
+                // schema default for routing (design §4.1 omission
+                // fill); an explicitly targeted NULL still errors.
+                let default_owned = if targeted.is_none() {
+                    self.schema
+                        .get(didx)
+                        .and_then(|def| def.default.as_ref())
+                        .map(default_raw_scalar)
+                } else {
+                    None
+                };
+                let scalar: &RawScalar<'_> = targeted
+                    .or(default_owned.as_ref())
                     .unwrap_or(&RawScalar::Null);
                 match scalar {
                     RawScalar::Null => Err(Error::TypeError(
@@ -1134,9 +1169,17 @@ impl PartitionedColumns {
                     }
                 }
             }
+            // Omission fill (design §4.1): an untargeted column takes
+            // its schema default when it has one, else the NULL
+            // sentinel — the single point covering VALUES column
+            // lists, fast INSERT, executemany and COPY subsets.
+            let default_owned = match self.target_map[idx] {
+                Some(_) => None,
+                None => def.default.as_ref().map(default_raw_scalar),
+            };
             let scalar = match self.target_map[idx] {
                 Some(pos) => &row[pos],
-                None => &RawScalar::Null,
+                None => default_owned.as_ref().unwrap_or(&RawScalar::Null),
             };
             if let Err(e) = push_typed(&mut cols[idx], def, scalar) {
                 push_result = Err(e);
@@ -2573,7 +2616,7 @@ pub(crate) fn try_execute_insert_many(
 
 /// Constant value of a planned expression, if it has no column references
 /// (used for pruning bounds and the unknown-symbol shortcut).
-fn const_value(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<Value> {
+pub(crate) fn const_value(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<Value> {
     eval_group_expr(expr, &[], &[], &[], dict, now_ns).ok()
 }
 

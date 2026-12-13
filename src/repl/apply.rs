@@ -118,6 +118,14 @@ impl crate::Engine {
                 schema,
                 cluster_by,
             } => {
+                // A v1-codec CREATE carries no ids (decode yields id
+                // 0); normalize so it compares equal to the existing
+                // handle schema, whose ids were assigned at
+                // creation/discovery (design §4.1). Idempotent for
+                // fully assigned v2 schemas.
+                let mut schema_owned = schema.clone();
+                crate::types::normalize_column_ids(&mut schema_owned);
+                let schema = &schema_owned;
                 // Idempotent re-apply needs a same-schema/cluster hit.
                 // A mismatch means the table currently registered is a
                 // LATER generation than this record: startup replay
@@ -296,6 +304,28 @@ impl crate::Engine {
                     }
                 }
                 // Missing table: idempotent no-op (seal of a dropped table).
+            }
+            // Schema-change records (design §5.1, kinds 14–16):
+            // codec + planning land in B2/B3, apply in B4. Until
+            // then applying one is an explicit Unsupported error —
+            // never a silent no-op, so a logged ALTER can neither
+            // be dropped nor half-applied.
+            RecordKind::AlterTable { table, .. } => {
+                return Err(Error::Unsupported(format!(
+                    "ALTER_TABLE apply for {table:?} is not available until task B4"
+                )));
+            }
+            RecordKind::RenameTable {
+                old_name, new_name, ..
+            } => {
+                return Err(Error::Unsupported(format!(
+                    "RENAME_TABLE apply ({old_name:?} -> {new_name:?}) is not available until task B4"
+                )));
+            }
+            RecordKind::RepairPartitions { table, .. } => {
+                return Err(Error::Unsupported(format!(
+                    "REPAIR_PARTITIONS apply for {table:?} is not available until task B4"
+                )));
             }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));

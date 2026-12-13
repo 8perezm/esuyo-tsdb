@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use sqlparser::ast as sast;
 
 use crate::error::{Error, Result};
-use crate::types::{ColumnDef, ColumnType};
+use crate::types::{ColumnDef, ColumnDefault, ColumnType};
 
 use super::catalog::{Backend, TableHandle};
 use super::pg_catalog_schema::{CATALOG_COLUMNS, CATALOG_NAMES};
@@ -4096,6 +4096,8 @@ fn col(name: &str, ty: ColumnType) -> ColumnDef {
     ColumnDef {
         name: name.to_string(),
         ty,
+        id: 0,
+        default: None,
     }
 }
 
@@ -4113,6 +4115,34 @@ fn boolean(v: bool) -> Value {
 
 fn nul() -> Value {
     Value::Null
+}
+
+/// SQL literal rendering of a column default for
+/// `pg_attribute.attmissingval` / `information_schema.columns
+/// .column_default` (design §4.9): booleans bare, numbers bare
+/// (float specials quoted, as PG renders them), symbols and
+/// timestamps single-quoted (embedded quotes doubled).
+fn render_column_default(default: &ColumnDefault) -> String {
+    match default {
+        ColumnDefault::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        ColumnDefault::Long(n) => n.to_string(),
+        ColumnDefault::Float(f) => {
+            let s = format_float(*f);
+            if s == "Infinity" || s == "-Infinity" || s == "NaN" {
+                format!("'{s}'")
+            } else {
+                s
+            }
+        }
+        ColumnDefault::Symbol(s) => format!("'{}'", s.replace('\'', "''")),
+        ColumnDefault::Timestamp(ns) => format!("'{}'", format_timestamp_ns(*ns)),
+    }
 }
 
 fn flt(v: f64) -> Value {
@@ -4451,7 +4481,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 nul(),
                 nul(),
-                nul(),
+                match &cdef.default {
+                    Some(dflt) => txt(&render_column_default(dflt)),
+                    None => nul(),
+                },
                 lng(-1),
                 lng(0),
                 txt(""),
@@ -4460,7 +4493,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 boolean(false),
                 boolean(true),
                 lng(0),
-                boolean(false),
+                boolean(cdef.default.is_some()),
             ]);
         }
     }
@@ -5002,7 +5035,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt(&u.name),
                 txt(&cdef.name),
                 lng(i as i64 + 1),
-                nul(),
+                match &cdef.default {
+                    Some(dflt) => txt(&render_column_default(dflt)),
+                    None => nul(),
+                },
                 txt("YES"),
                 txt(pg_data_type(cdef.ty)),
                 nul(),

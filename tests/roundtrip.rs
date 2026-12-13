@@ -54,7 +54,7 @@ fn round_trip_every_type_including_nulls_across_reopen() -> Result<()> {
     let tdir = root.join("2026.12.11").join("alltypes");
     assert_eq!(
         fs::read_to_string(tdir.join(".schema"))?,
-        "b:bool\nn:long\nx:float\nsym:symbol\nts:timestamp\n"
+        "#table 6289731393552879725\n#version 1\nb:bool#1\nn:long#2\nx:float#3\nsym:symbol#4\nts:timestamp#5\n"
     );
     assert_eq!(fs::metadata(tdir.join("b"))?.len(), 3);
     assert_eq!(fs::metadata(tdir.join("n"))?.len(), 3 * 8);
