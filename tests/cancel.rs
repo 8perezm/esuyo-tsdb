@@ -247,24 +247,47 @@ fn expired_deadline_token_aborts_with_timeout() {
 }
 
 /// Deadline mid-run: for each family, time the plain run, then rerun
-/// with a deadline at baseline/4 and require a `Cancelled` error that
+/// with a deadline at baseline/8 and require a `Cancelled` error that
 /// arrives well before the plain run would have finished.
+///
+/// Determinism (this used to flake ~half the runs on a shared,
+/// loaded machine): the baseline is the *minimum* of five warm runs,
+/// not a single run, so a transient load spike cannot inflate it
+/// and hand the deadline run a budget the warm query beats
+/// legitimately (measured: 162ms spiked baseline vs ~28ms warm
+/// group-by — a >5x swing). With min-of-5 and deadline = baseline/8,
+/// finishing in time would require beating the fastest observed run
+/// by 8x, which warm-cache variance does not do; and the SELECT
+/// dispatch post-checks the token before returning rows, so any run
+/// whose runtime exceeds the deadline is guaranteed `Cancelled`
+/// regardless of internal check placement. The contract asserted
+/// for every family is therefore strict: `Cancelled`, never `Ok`
+/// after expiry.
 #[test]
 fn deadline_aborts_every_family_well_before_completion() {
     let _guard = serial_guard();
     let engine = shared_engine();
     for (family, sql) in FAMILY_QUERIES {
-        // Warm-up (page cache + JIT-free interpreter paths), then baseline.
+        // Warm-up (page cache + JIT-free interpreter paths), then the
+        // baseline as the minimum of five runs (see above).
         let _ = engine.execute(sql).expect("warmup");
-        let t0 = Instant::now();
-        let base = engine.execute(sql).expect("baseline run");
-        let baseline = t0.elapsed();
-        assert!(
-            matches!(base, QueryResult::Rows(_)),
-            "{family}: baseline should return rows"
-        );
+        let mut baseline: Option<Duration> = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let base = engine.execute(sql).expect("baseline run");
+            let run = t0.elapsed();
+            assert!(
+                matches!(base, QueryResult::Rows(_)),
+                "{family}: baseline should return rows"
+            );
+            baseline = Some(match baseline {
+                None => run,
+                Some(b) => b.min(run),
+            });
+        }
+        let baseline = baseline.expect("five baseline runs");
 
-        let timeout = (baseline / 4).max(Duration::from_millis(5));
+        let timeout = (baseline / 8).max(Duration::from_millis(1));
         let token = Arc::new(CancelToken::with_timeout(timeout));
         let t0 = Instant::now();
         let res = engine.execute_with_cancel(sql, token);
@@ -272,7 +295,7 @@ fn deadline_aborts_every_family_well_before_completion() {
         assert!(
             matches!(res, Err(Error::Cancelled("statement timeout"))),
             "{family}: expected Cancelled(statement timeout) after {timeout:?} \
-             (baseline {baseline:?}), got {res:?}"
+             (min baseline {baseline:?}), got {res:?} after {elapsed:?}"
         );
         // Slow families must abort strictly before the plain run
         // would finish. Fast families (tens of ms) can legitimately
