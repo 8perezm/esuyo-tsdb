@@ -46,6 +46,7 @@ use super::plan::{
     LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
     UnionPlan, WindowDef, WindowFunc,
 };
+use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
 use super::value::{
     date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_float,
@@ -426,6 +427,8 @@ pub fn execute_plan<'a>(
             or_replace,
             cluster_by,
         } => {
+            // Raft cannot allocate serial values safely (review issue 1).
+            reject_serial_in_raft(engine, schema)?;
             if repl_wal_ready(engine)? {
                 repl_create(
                     engine,
@@ -501,6 +504,27 @@ fn repl_wal_ready(engine: &crate::Engine) -> Result<bool> {
         }
         None => Ok(false),
     }
+}
+
+/// Raft mode cannot allocate serial values safely: `SeqAlloc` is not a
+/// proposed Raft command, so after a leader change the new leader would
+/// count from its own state and hand out ids already handed out by the old
+/// leader. Rather than risk duplicates we refuse serial columns in Raft
+/// mode with [`Error::Unsupported`] (SQLSTATE `0A000`) — both when creating
+/// them and when ingesting into a table that already carries one (e.g. a
+/// table created before this node joined the cluster).
+pub(crate) fn reject_serial_in_raft(engine: &crate::Engine, schema: &[ColumnDef]) -> Result<()> {
+    if engine.replication().is_some_and(|s| s.is_raft_mode())
+        && schema
+            .iter()
+            .any(|c| matches!(c.default, Some(ColumnDefault::NextVal(_))))
+    {
+        return Err(Error::Unsupported(
+            "serial columns are not supported in Raft mode; use standalone or manual replication"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Acquire `repl_write_lock` cancellably: wait for the lock in 1 ms
@@ -2045,6 +2069,11 @@ fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
         ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
         ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
         ColumnDefault::Numeric(d) => RawScalar::Numeric(d.clone()),
+        // Serial defaults are allocated by `PartitionedColumns::push_row`
+        // with the leader's sequence allocator; this fallback is never
+        // used for a serial column (it could become a timestamp only if a
+        // serial type were designated, which is impossible).
+        ColumnDefault::NextVal(_) => RawScalar::Null,
     }
 }
 
@@ -2384,13 +2413,17 @@ pub(crate) struct PartitionedColumns {
     ordered_dates: Vec<Date>,
     by_date: BTreeMap<Date, Vec<ColumnData>>,
     total_rows: u64,
+    /// Leader sequence allocator for serial default substitution. `None`
+    /// on builders that cannot allocate (unit tests, in-memory scratch).
+    sequences: Option<Arc<SequenceAllocator>>,
 }
 
 impl PartitionedColumns {
-    pub(crate) fn new(
+    pub(crate) fn new_with_sequences(
         schema: Vec<ColumnDef>,
         target_indexes: &[usize],
         designated: Option<usize>,
+        sequences: Option<Arc<SequenceAllocator>>,
     ) -> Self {
         let mut target_map = vec![None; schema.len()];
         for (pos, &idx) in target_indexes.iter().enumerate() {
@@ -2406,6 +2439,7 @@ impl PartitionedColumns {
             ordered_dates: Vec::new(),
             by_date: BTreeMap::new(),
             total_rows: 0,
+            sequences,
         }
     }
 
@@ -2507,13 +2541,42 @@ impl PartitionedColumns {
             // its schema default when it has one, else the NULL
             // sentinel — the single point covering VALUES column
             // lists, fast INSERT, executemany and COPY subsets.
-            let default_owned = match self.target_map[idx] {
-                Some(_) => None,
-                None => def.default.as_ref().map(default_raw_scalar),
+            // A serial default is special: the leader allocates a
+            // concrete value here, before rows are materialised/logged
+            // (design §10.3). An explicit NULL into a serial column is
+            // rejected at ingest (decision D9, SQLSTATE 23502).
+            let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
+            let (default_owned, use_row) = match self.target_map[idx] {
+                Some(_) => (None, true),
+                None => match &def.default {
+                    Some(ColumnDefault::NextVal(seq_id)) => match &self.sequences {
+                        Some(alloc) => match alloc.next_value(*seq_id, def.ty) {
+                            Ok(v) => (Some(RawScalar::Long(v)), false),
+                            Err(e) => {
+                                push_result = Err(e);
+                                break;
+                            }
+                        },
+                        // A builder without an allocator (unit-test
+                        // scratch) fills NULL; production builders always
+                        // carry the engine's allocator.
+                        None => (Some(RawScalar::Null), false),
+                    },
+                    other => (other.as_ref().map(default_raw_scalar), false),
+                },
             };
-            let scalar = match self.target_map[idx] {
-                Some(pos) => &row[pos],
-                None => default_owned.as_ref().unwrap_or(&RawScalar::Null),
+            let scalar: &RawScalar<'_> = if use_row {
+                let pos = self.target_map[idx].expect("use_row");
+                if is_serial && matches!(row[pos], RawScalar::Null) {
+                    push_result = Err(Error::NotNull(format!(
+                        "null value in column {:?} violates not-null constraint",
+                        def.name
+                    )));
+                    break;
+                }
+                &row[pos]
+            } else {
+                default_owned.as_ref().unwrap_or(&RawScalar::Null)
             };
             if let Err(e) = push_typed(&mut cols[idx], def, scalar) {
                 push_result = Err(e);
@@ -4047,9 +4110,17 @@ fn execute_insert<'a>(
 ) -> Result<QueryResult> {
     let handle = engine.lookup_table(&insert.table)?;
     let schema = handle.schema().to_vec();
+    // Refuse ingest into a serial table in Raft mode (including tables
+    // created before this node joined the cluster).
+    reject_serial_in_raft(engine, &schema)?;
     let target_indexes = resolve_target_indexes(&schema, insert.target_columns.as_deref())?;
     let designated = handle.designated_ts_index();
-    let mut builder = PartitionedColumns::new(schema.clone(), &target_indexes, designated);
+    let mut builder = PartitionedColumns::new_with_sequences(
+        schema.clone(),
+        &target_indexes,
+        designated,
+        Some(engine.sequences()),
+    );
     // RETURNING capture: converted (storage-typed) copies of the
     // inserted rows, in input order, evaluated after the append.
     let capture_returning = !insert.returning.is_empty();
@@ -5085,11 +5156,17 @@ fn fast_builder(
 ) -> Result<(Arc<TableHandle>, PartitionedColumns)> {
     let handle = engine.lookup_table(&parsed.table)?;
     let schema = handle.schema().to_vec();
+    reject_serial_in_raft(engine, &schema)?;
     let target_indexes = resolve_target_indexes(&schema, parsed.target_columns.as_deref())?;
     let designated = handle.designated_ts_index();
     Ok((
         handle,
-        PartitionedColumns::new(schema, &target_indexes, designated),
+        PartitionedColumns::new_with_sequences(
+            schema,
+            &target_indexes,
+            designated,
+            Some(engine.sequences()),
+        ),
     ))
 }
 

@@ -338,6 +338,16 @@ impl crate::Engine {
         let state = self.replication();
         match kind {
             RecordKind::Noop => {}
+            RecordKind::SeqAlloc { seq_id, high_water } => {
+                // Absolute max-set (design §10.4): replay/re-delivery
+                // can never lower a high-water, so a value already handed
+                // out (and carried by an Append earlier in the log) is
+                // never reallocated. Followers never allocate themselves.
+                // `observe` persists `.seq` durably before this record
+                // counts as applied, so a later restart below the replay
+                // floor still knows the high-water (review issue 2).
+                self.sequences.observe(*seq_id, *high_water)?;
+            }
             RecordKind::TermStart { term } => {
                 if let Some(s) = &state {
                     s.set_term(*term)?;
@@ -1562,6 +1572,32 @@ impl crate::Engine {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Serial high-water reservations made while building this (or a
+        // concurrently building) statement are logged HERE, under the same
+        // repl write lock and in the same atomic batch as the rows that
+        // consume them — never by a direct `wal.append` in the allocator
+        // (review issue 4). `applied_seq` therefore covers every SeqAlloc
+        // as soon as the statement applies, and a failed write's tail
+        // truncation rolls the marker back together with its rows.
+        let marks = self.sequences.pending();
+        let mut pending: Vec<RecordKind> = marks
+            .iter()
+            .map(|&(seq_id, high_water)| RecordKind::SeqAlloc { seq_id, high_water })
+            .collect();
+        let kind = if pending.is_empty() {
+            kind
+        } else {
+            match kind {
+                RecordKind::Batch { entries } => {
+                    pending.extend(entries);
+                    RecordKind::Batch { entries: pending }
+                }
+                other => {
+                    pending.push(other);
+                    RecordKind::Batch { entries: pending }
+                }
+            }
+        };
         let term = state.term();
         let raft_mode = state.is_raft_mode();
         // Layer 1: preflight (manual mode only; see doc comment).
@@ -1612,7 +1648,10 @@ impl crate::Engine {
         // Apply (positional, idempotent); leader_write advances
         // last_write_seq together with applied_seq.
         match self.apply_log_record_inner(&record, true) {
-            Ok(()) => Ok(record),
+            Ok(()) => {
+                self.sequences.mark_logged(&marks);
+                Ok(record)
+            }
             Err(e) => {
                 if raft_mode {
                     return Err(e);
@@ -1738,11 +1777,14 @@ impl crate::Engine {
         pre_rows: &[(String, Date, u64)],
         orig: Error,
     ) -> Result<LogRecord> {
+        // A serial INSERT is logged as a batch of `[SeqAlloc..., Append...]`.
+        // `SeqAlloc` writes no partitions, so it does not turn a rollback-
+        // able all-Append statement into an OutcomeUnknown poison case.
         let all_append = match &record.kind {
             RecordKind::Append { .. } => true,
             RecordKind::Batch { entries } => entries
                 .iter()
-                .all(|e| matches!(e, RecordKind::Append { .. })),
+                .all(|e| matches!(e, RecordKind::Append { .. } | RecordKind::SeqAlloc { .. })),
             _ => false,
         };
         let poison = |state: &std::sync::Arc<crate::repl::state::ReplState>,

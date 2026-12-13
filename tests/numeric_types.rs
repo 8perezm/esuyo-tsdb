@@ -4,6 +4,12 @@
 //! scale, aggregates, same-scale scan predicates, ALTER execution
 //! is covered in `tests/schema_alter.rs` / `tests/sql_engine.rs`,
 //! and the wire typmod reporting (OID 1700).
+//!
+//! Task N4 adds serial types / sequences: default allocation,
+//! explicit inserts not advancing the sequence, implied NOT NULL,
+//! `pg_get_serial_sequence`, catalog rendering and exhaustion.
+//! Restart / WAL replay / replication scenarios live in
+//! `tests/restart_standalone.rs`.
 
 use esuyo_tsdb::{Decimal, Engine, Error, QueryResult, SqlType, Value};
 
@@ -405,5 +411,137 @@ fn numeric_wire_typmod_reporting() {
         assert_eq!(prepared.result_columns[0].ty.precision(), Some(10));
         assert_eq!(prepared.result_columns[1].ty.precision(), Some(38));
         assert_eq!(prepared.result_columns[1].ty.scale(), 4);
+    });
+}
+
+/// Task N4 (design §10): serial pseudo-types expand to an integer
+/// column plus an owned sequence default. Omitted columns allocate
+/// 1, 2, 3…, an explicit value does not advance the sequence, a serial
+/// column is implicitly NOT NULL, and `pg_get_serial_sequence` returns
+/// the derived conventional name. Both backends (in-memory and on-disk
+/// without a WAL) must behave identically.
+#[test]
+fn serial_defaults_explicit_values_not_null_and_sequence_name() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE t (ts TIMESTAMP, id SERIAL, k SMALLSERIAL, b BIGSERIAL, v LONG)",
+        );
+        ok(
+            engine,
+            "INSERT INTO t (ts, v) VALUES \
+             ('2026-12-11 10:00:00', 10), \
+             ('2026-12-11 10:01:00', 20), \
+             ('2026-12-11 10:02:00', 30)",
+        );
+        let ids = vec![vec![some("1")], vec![some("2")], vec![some("3")]];
+        assert_eq!(text_rows(engine, "SELECT id FROM t ORDER BY ts"), ids);
+        assert_eq!(text_rows(engine, "SELECT k FROM t ORDER BY ts"), ids);
+        assert_eq!(text_rows(engine, "SELECT b FROM t ORDER BY ts"), ids);
+
+        // An explicit value does not advance any sequence.
+        ok(
+            engine,
+            "INSERT INTO t (ts, id, k, b, v) VALUES \
+             ('2026-12-11 10:03:00', 100, 200, 300, 40)",
+        );
+        ok(
+            engine,
+            "INSERT INTO t (ts, v) VALUES ('2026-12-11 10:04:00', 50)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT id FROM t ORDER BY ts"),
+            vec![
+                vec![some("1")],
+                vec![some("2")],
+                vec![some("3")],
+                vec![some("100")],
+                vec![some("4")],
+            ]
+        );
+
+        // Explicit NULL into a serial column is a 23502-class error and
+        // stores nothing (D9 ingest enforcement).
+        match engine.execute("INSERT INTO t (ts, id, v) VALUES ('2026-12-11 10:05:00', NULL, 60)") {
+            Err(Error::NotNull(msg)) => assert!(msg.contains("id"), "{msg}"),
+            other => panic!("expected not-null error, got {other:?}"),
+        }
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM t"),
+            vec![vec![Value::Long(5)]]
+        );
+
+        // `pg_get_serial_sequence` returns the derived conventional name
+        // for a serial column, NULL for an ordinary one.
+        assert_eq!(
+            text_rows(engine, "SELECT pg_get_serial_sequence('t', 'id')"),
+            vec![vec![some("t_id_seq")]]
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT pg_get_serial_sequence('t', 'v')"),
+            vec![vec![None]]
+        );
+    });
+}
+
+/// Task N4 (design §10.5): `smallserial` exhausts at 32767 with a
+/// 22003-class `nextval` error, and no value above the type max is
+/// ever handed out. A test hook sets the high-water near the max so
+/// the boundary is exercised without inserting 32767 rows.
+#[test]
+fn smallserial_exhaustion_errors_and_never_exceeds_max() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, id SMALLSERIAL)");
+    let seq = engine
+        .sequence_id_for("t", "id")
+        .expect("serial column has a sequence");
+    engine.set_sequence_next_for_test(seq, i16::MAX as i64);
+    ok(&engine, "INSERT INTO t (ts) VALUES ('2026-12-11 10:00:00')");
+    assert_eq!(
+        text_rows(&engine, "SELECT id FROM t"),
+        vec![vec![some("32767")]]
+    );
+    match engine.execute("INSERT INTO t (ts) VALUES ('2026-12-11 10:01:00')") {
+        Err(Error::Overflow(msg)) => {
+            assert!(msg.contains("nextval"), "{msg}");
+        }
+        other => panic!("expected nextval overflow, got {other:?}"),
+    }
+    assert_eq!(
+        value_rows(&engine, "SELECT COUNT(*) FROM t"),
+        vec![vec![Value::Long(1)]]
+    );
+}
+
+/// Task N4 (decision D9 / §14.1): catalogs report a serial column as
+/// NOT NULL and render its default, exactly as PostgreSQL does.
+#[test]
+fn serial_catalog_reports_not_null() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (ts TIMESTAMP, id SERIAL, v LONG)");
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT attnotnull FROM pg_attribute \
+                 WHERE attrelid = 't'::regclass AND attname = 'id'",
+            ),
+            vec![vec![Value::Bool(true)]]
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT attnotnull FROM pg_attribute \
+                 WHERE attrelid = 't'::regclass AND attname = 'v'",
+            ),
+            vec![vec![Value::Bool(false)]]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT is_nullable FROM information_schema.columns \
+                 WHERE table_name = 't' AND column_name = 'id'",
+            ),
+            vec![vec![some("NO")]]
+        );
     });
 }

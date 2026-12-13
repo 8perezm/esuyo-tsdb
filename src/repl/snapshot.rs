@@ -126,6 +126,11 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     {
         return true;
     }
+    // `.seq` is data and MUST be copied (it carries sequence high-water),
+    // but its atomic-write temp file is transient and may be mid-write.
+    if first_s == ".seq.tmp" {
+        return true;
+    }
     // Skip temp/diverged siblings that somehow nest inside root.
     let name = rel.as_os_str().to_string_lossy();
     if name.contains(".incoming-") || name.contains(".old-") || name.contains(".diverged-") {

@@ -1153,6 +1153,13 @@ fn default_row_bytes(
         | ColumnDefault::Symbol(_)
         | ColumnDefault::Numeric(_)
         | ColumnDefault::Timestamp(_) => {}
+        ColumnDefault::NextVal(_) => {
+            // Serial ADD COLUMN / generation fill is rejected in v1
+            // (design §10.7); a serial default is never materialised here.
+            return Err(Error::Unsupported(
+                "ADD COLUMN with a serial default is not supported".to_string(),
+            ));
+        }
     }
     Ok(match d {
         ColumnDefault::Bool(b) => vec![u8::from(*b)],
@@ -1167,6 +1174,11 @@ fn default_row_bytes(
             FixedCoeff::F8(c) => c.to_le_bytes().to_vec(),
             FixedCoeff::F16(c) => c.to_le_bytes().to_vec(),
         },
+        ColumnDefault::NextVal(_) => {
+            return Err(Error::Unsupported(
+                "ADD COLUMN with a serial default is not supported".to_string(),
+            ));
+        }
     })
 }
 
@@ -2876,6 +2888,11 @@ fn mem_fill(
                             scale,
                         },
                     }
+                }
+                ColumnDefault::NextVal(_) => {
+                    return Err(Error::Unsupported(
+                        "ADD COLUMN with a serial default is not supported".to_string(),
+                    ));
                 }
             }
         }

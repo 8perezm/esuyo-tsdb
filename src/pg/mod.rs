@@ -1260,6 +1260,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
+        EngineError::NotNull(_) => "23502",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
         EngineError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "53100",
@@ -3234,6 +3235,10 @@ fn start_copy_in(
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
     };
     let schema = handle.schema().to_vec();
+    // Raft mode cannot allocate serial values safely (review issue 1).
+    if let Err(e) = crate::sql::exec::reject_serial_in_raft(&inner.engine, &schema) {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     let target_indexes =
         match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
             Ok(v) => v,
@@ -3242,7 +3247,12 @@ fn start_copy_in(
     let target_defs: Vec<crate::types::ColumnDef> =
         target_indexes.iter().map(|&i| schema[i].clone()).collect();
     let designated = handle.designated_ts_index();
-    let builder = crate::sql::exec::PartitionedColumns::new(schema, &target_indexes, designated);
+    let builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
+        schema,
+        &target_indexes,
+        designated,
+        Some(inner.engine.sequences()),
+    );
     let ncols = target_defs.len();
     let format_code = spec.format.wire_code();
     let state = match CopyInState::new(

@@ -56,6 +56,13 @@ pub const KIND_REPAIR_PARTITIONS: u8 = 16;
 /// task report; a single frame keeps crash atomicity and follower
 /// convergence provable for this round.
 pub const KIND_DELETE_COMMIT: u8 = 17;
+/// Serial sequence high-water advance (design `NUMERIC-TYPES.md` §10.4,
+/// task N4). Kind 17 was taken by `DeleteCommit`; this takes the next free
+/// number. Payload `[seq_id u64][high_water i64]`; apply is absolute
+/// max-set, so replay/re-delivery can never lower a sequence or hand out a
+/// value twice. Written by the leader at block reservation, before the
+/// `Append`/`TX_CHUNK` that carries the block's first values.
+pub const KIND_SEQ_ALLOC: u8 = 18;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
 /// bound). The COPY frontend (task A3) splits builder flushes to
@@ -335,6 +342,12 @@ pub enum RecordKind {
         now_ns: i64,
         partitions: Vec<DeletePartitionCommit>,
     },
+    /// A serial sequence's durable high-water advanced to `high_water`
+    /// (absolute max-set on apply; see `KIND_SEQ_ALLOC`).
+    SeqAlloc {
+        seq_id: u64,
+        high_water: i64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +385,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::RenameTable { .. } => KIND_RENAME_TABLE,
         RecordKind::RepairPartitions { .. } => KIND_REPAIR_PARTITIONS,
         RecordKind::DeleteCommit { .. } => KIND_DELETE_COMMIT,
+        RecordKind::SeqAlloc { .. } => KIND_SEQ_ALLOC,
     }
 }
 
@@ -624,6 +638,9 @@ const DEFAULT_TAG_SHORT: u8 = 6;
 const DEFAULT_TAG_INT: u8 = 7;
 const DEFAULT_TAG_REAL: u8 = 8;
 const DEFAULT_TAG_NUMERIC: u8 = 9;
+/// Serial `nextval` default (design §10.2): `[seq_id u64]`, legal on any
+/// integer-family column (Short/Int/Long).
+const DEFAULT_TAG_NEXTVAL: u8 = 10;
 
 fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
     w_u32(out, schema.len() as u32);
@@ -678,6 +695,12 @@ fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
                         w_u8(out, DEFAULT_TAG_NUMERIC);
                         w_str(out, &d.to_display_string());
                     }
+                    (ColumnDefault::NextVal(id), ColumnType::Short)
+                    | (ColumnDefault::NextVal(id), ColumnType::Int)
+                    | (ColumnDefault::NextVal(id), ColumnType::Long) => {
+                        w_u8(out, DEFAULT_TAG_NEXTVAL);
+                        w_u64(out, *id);
+                    }
                     _ => return Err(mismatched()),
                 }
             }
@@ -723,6 +746,9 @@ fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
             DEFAULT_TAG_INT => Some(ColumnType::Int),
             DEFAULT_TAG_REAL => Some(ColumnType::Real),
             DEFAULT_TAG_NUMERIC => Some(ColumnType::Numeric),
+            // `NextVal` is legal on any integer-family column; the
+            // concrete type is checked against `ty` in the default arm.
+            DEFAULT_TAG_NEXTVAL => None,
             other => return Err(corrupt(format!("unknown column default tag {other}"))),
         };
         if let Some(want) = tag_ty {
@@ -752,6 +778,14 @@ fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
                 crate::Decimal::parse(&r.string()?)
                     .map_err(|e| corrupt(format!("bad numeric default: {e}")))?,
             )),
+            DEFAULT_TAG_NEXTVAL => {
+                if !matches!(ty, ColumnType::Short | ColumnType::Int | ColumnType::Long) {
+                    return Err(corrupt(format!(
+                        "nextval default tag for column {name:?} has non-integer type {ty:?}"
+                    )));
+                }
+                Some(ColumnDefault::NextVal(r.u64()?))
+            }
             _ => unreachable!("tag checked above"),
         };
         let mut def =
@@ -1114,6 +1148,10 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                 w_u32(&mut out, part.bitmap.len() as u32);
                 out.extend_from_slice(&part.bitmap);
             }
+        }
+        RecordKind::SeqAlloc { seq_id, high_water } => {
+            w_u64(&mut out, *seq_id);
+            w_i64(&mut out, *high_water);
         }
     }
     // TX chunk payload cap (see TX_CHUNK_MAX_PAYLOAD): enforced at
@@ -1693,6 +1731,10 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 partitions,
             }
         }
+        KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
+            seq_id: r.u64()?,
+            high_water: r.i64()?,
+        },
         other => return Err(corrupt(format!("unknown record kind {other}"))),
     };
     r.finish()?;

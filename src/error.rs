@@ -197,6 +197,11 @@ pub enum Error {
     /// (dependent_objects_still_exist).
     #[error("dependent column: {0}")]
     DependentColumn(String),
+
+    /// An explicit NULL was supplied for a serial column's implied NOT NULL
+    /// constraint (design decision D9, §10.8). Surfaced as SQLSTATE `23502`.
+    #[error("not-null constraint: {0}")]
+    NotNull(String),
 }
 
 /// Convenience alias used throughout the crate.

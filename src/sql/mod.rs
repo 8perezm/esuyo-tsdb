@@ -31,6 +31,7 @@ pub(crate) mod expr;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
+pub(crate) mod sequences;
 pub(crate) mod ts_syntax;
 pub(crate) mod tx;
 pub mod value;
@@ -135,6 +136,11 @@ pub struct Engine {
     /// working) instead of risking further divergence.
     write_ban: std::sync::atomic::AtomicBool,
     write_ban_reason: std::sync::Mutex<Option<String>>,
+    /// Leader-side serial sequence allocator (design §10): durable
+    /// high-water marks live in `<root>/.seq`; blocks are handed out
+    /// before rows are materialised and committed via `SeqAlloc` WAL
+    /// records. Shared with WAL apply/replay for max-set convergence.
+    pub(crate) sequences: Arc<sequences::SequenceAllocator>,
 }
 
 impl Engine {
@@ -145,6 +151,7 @@ impl Engine {
 
     /// An in-memory engine with explicit options.
     pub fn in_memory_with_options(options: EngineOptions) -> Self {
+        let sequences = Arc::new(sequences::SequenceAllocator::new(None));
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
             backend: Backend::Mem {
@@ -161,6 +168,7 @@ impl Engine {
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
+            sequences,
         }
     }
 
@@ -175,6 +183,7 @@ impl Engine {
     pub fn open_with_options(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
         let db = Database::open(&root_buf)?;
+        let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
@@ -189,7 +198,11 @@ impl Engine {
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
+            sequences,
         };
+        // Load durable sequence high-water before WAL replay: replay's
+        // max-set observations can only advance it, never reuse a value.
+        engine.sequences.load()?;
         engine.discover_disk_tables()?;
         if engine.replication().is_some() {
             engine.init_replication()?;
@@ -239,6 +252,37 @@ impl Engine {
     /// Replication state, if this engine is a replicated node.
     pub fn replication(&self) -> Option<std::sync::Arc<crate::repl::ReplState>> {
         self.options.replication.clone()
+    }
+
+    /// Leader-side serial sequence allocator (design §10).
+    pub(crate) fn sequences(&self) -> Arc<sequences::SequenceAllocator> {
+        Arc::clone(&self.sequences)
+    }
+
+    /// Test hook: the sequence id backing a serial column, so exhaustion
+    /// can be exercised without inserting thousands of rows.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn sequence_id_for(&self, table: &str, column: &str) -> Option<u64> {
+        let handle = self.lookup_table(table).ok()?;
+        let def = handle.schema().iter().find(|c| c.name == column)?;
+        match def.default {
+            Some(crate::types::ColumnDefault::NextVal(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Test hook: force a sequence's durable high-water (design §10.5
+    /// exhaustion test). Only compiled with the fault-injection feature.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn set_sequence_next_for_test(&self, seq_id: u64, high_water: i64) {
+        self.sequences.set_next_for_test(seq_id, high_water);
+    }
+
+    /// Test hook: direct `wal.append` calls from serial allocation. Zero
+    /// once `SeqAlloc` is logged on the locked leader commit path.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn direct_wal_appends(&self) -> u64 {
+        self.sequences.direct_wal_appends()
     }
 
     /// Metrics registry recording statements executed through this
@@ -380,6 +424,12 @@ impl Engine {
             db.reacquire_root_lock()?;
             db.reload_symbols()?;
         }
+        // The root was replaced wholesale: reload the durable sequence
+        // high-water from the incoming tree. Without this a bootstrapped
+        // follower keeps its old (possibly empty) in-memory marks and can
+        // reissue ids after promotion (review issue 3). `load` is max-set
+        // and invalidates blocks reserved against the old root.
+        self.sequences.load()?;
         self.discover_disk_tables()
     }
 
@@ -524,6 +574,9 @@ impl Engine {
         if let Some(r) = self.try_wait_for_seq_text(sql, token.as_deref())? {
             return Ok((r, ExecStats::default()));
         }
+        if let Some(r) = self.try_pg_get_serial_sequence(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         // Phase 7b fast INSERT: literal VALUES templates bypass
         // sqlparser/planner and append straight into typed columns.
         // Shapes outside the template grammar fall back below.
@@ -584,6 +637,96 @@ impl Engine {
             vec![name.to_string()],
             &[SqlType::Text],
             vec![vec![Value::Text(value)]],
+        )?;
+        Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// `SELECT pg_get_serial_sequence('table', 'column')` interception.
+    ///
+    /// The planner types this function as `Text`; the old evaluator returned
+    /// NULL. For a serial column we now return the derived conventional name
+    /// `<table>_<column>_seq` (design §10.6, task N4). Only the exact
+    /// two-string-literal call is intercepted; every other shape falls
+    /// through to the planner stub. A non-serial column returns NULL, as in
+    /// PostgreSQL.
+    fn try_pg_get_serial_sequence(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let lower = sql.to_ascii_lowercase();
+        let text = lower.trim().trim_end_matches(';').trim();
+        let Some(rest) = text.strip_prefix("select") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
+        }
+        let Some(rest) = rest.trim_start().strip_prefix("pg_get_serial_sequence") else {
+            return Ok(None);
+        };
+        let Some(inner_and_after) = rest.trim_start().strip_prefix('(') else {
+            return Ok(None);
+        };
+        let Some(close) = inner_and_after.find(')') else {
+            return Ok(None);
+        };
+        let tail = inner_and_after[close + 1..].trim();
+        // Optional alias only (`AS x` or bare `x`); anything else falls
+        // through to the normal planner.
+        let alias_ok = if tail.is_empty() {
+            true
+        } else {
+            let alias = tail
+                .strip_prefix("as")
+                .filter(|a| a.starts_with(char::is_whitespace))
+                .map(str::trim)
+                .unwrap_or(tail);
+            !alias.is_empty()
+                && alias
+                    .trim_matches('"')
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '"')
+        };
+        if !alias_ok {
+            return Ok(None);
+        }
+        let args = &inner_and_after[..close];
+        let mut parts = args.split(',').map(str::trim);
+        let (Some(table_arg), Some(col_arg)) = (parts.next(), parts.next()) else {
+            return Ok(None);
+        };
+        if parts.next().is_some() {
+            return Ok(None);
+        }
+        let unquote = |s: &str| -> Option<String> {
+            let s = s.trim();
+            let s = s.strip_prefix('\'')?.strip_suffix('\'')?;
+            Some(s.replace("''", "'").to_ascii_lowercase())
+        };
+        let (Some(table), Some(column)) = (unquote(table_arg), unquote(col_arg)) else {
+            return Ok(None);
+        };
+        let value = match self.lookup_table(&table) {
+            Ok(handle) => {
+                let serial = handle
+                    .schema()
+                    .iter()
+                    .find(|c| c.name == column)
+                    .and_then(|c| {
+                        if matches!(c.default, Some(crate::types::ColumnDefault::NextVal(_))) {
+                            Some(format!("{}_{}_seq", handle.name(), c.name))
+                        } else {
+                            None
+                        }
+                    });
+                match serial {
+                    Some(name) => Value::Text(name),
+                    None => Value::Null,
+                }
+            }
+            Err(_) => Value::Null,
+        };
+        let rs = ResultSet::from_rows(
+            vec!["pg_get_serial_sequence".to_string()],
+            &[SqlType::Text],
+            vec![vec![value]],
         )?;
         Ok(Some(QueryResult::Rows(rs)))
     }
