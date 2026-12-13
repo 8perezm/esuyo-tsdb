@@ -851,6 +851,9 @@ impl crate::Engine {
             None => return Ok(0),
         };
         let _lock = self.repl_write_lock().lock();
+        // Cut the landed rows of unresolved txs first: visible counts
+        // load from file lengths, and the replay below re-lands them.
+        self.recover_open_txs_from_wal()?;
         let mut applied = state.applied_seq();
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
@@ -885,11 +888,12 @@ impl crate::Engine {
                 break;
             }
         }
-        // Design §2.4 step 4: a tx still open after the whole log is
-        // abandoned (tails truncated, staging deleted), which also
-        // clears the blocked watermark so `applied_seq` can advance
-        // to the log tail.
-        self.abandon_open_txs()?;
+        // Design §2.4 step 4: on a node that takes writes, a tx still
+        // open after the whole log was abandoned by its client. A
+        // replica keeps it: its leader may still be streaming chunks.
+        if state.is_write_allowed() {
+            self.abort_open_txs()?;
+        }
         if applied > state.applied_seq() {
             state.set_applied(applied)?;
         }
@@ -1307,6 +1311,8 @@ impl crate::Engine {
                 .ok_or_else(|| Error::Repl("wal missing".into()))?
                 .append(RecordKind::TermStart { term }, term)?;
             self.apply_log_record_inner(&record, true)?;
+            // The old leader's clients are gone.
+            self.abort_open_txs()?;
         }
         Ok(term)
     }

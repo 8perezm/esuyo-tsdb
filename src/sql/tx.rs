@@ -1184,41 +1184,30 @@ impl crate::Engine {
     }
 
     // -----------------------------------------------------------------------
-    // Recovery: abandon open txs (manual replay end, §2.4 step 4)
+    // Recovery: open txs after restart or promotion (§2.4 step 4)
     // -----------------------------------------------------------------------
 
-    /// Truncate every still-open tx's in-place tails to its recorded
-    /// starts, delete its staging files, clear the registry, and
-    /// drain now-unblocked seals/closes. Called at the end of WAL
-    /// replay (§2.4 step 4): a tx still open after the whole log is
-    /// replayed was abandoned by its client/leader.
-    pub(crate) fn abandon_open_txs(&self) -> Result<()> {
-        let open: Vec<StagingTx> = {
-            let mut reg = self.tx_registry_lock();
-            reg.txs.drain().map(|(_, tx)| tx).collect()
-        };
-        for tx in &open {
-            if let Ok(handle) = self.lookup_table(&tx.table) {
-                let _commit = handle.commit_guard();
-                for (date, st) in &tx.partitions {
-                    if st.placement == TxPlacement::InPlace && !handle.is_in_memory() {
-                        handle.truncate_partition_date(*date, st.start_row)?;
-                    }
-                    self.delete_staging_files_for(&handle, tx.txid, *date);
-                }
-            } else {
-                self.tx_delete_staging_anywhere(tx.txid);
-            }
+    /// Log `TX_ABORT` for every open transaction, so this node and its
+    /// followers discard them. Only for a node that takes writes and
+    /// whose clients for those transactions are gone (restart,
+    /// promotion). The caller holds the replication write lock.
+    pub(crate) fn abort_open_txs(&self) -> Result<()> {
+        let mut open: Vec<u64> = self.tx_registry_lock().txs.keys().copied().collect();
+        open.sort_unstable();
+        for txid in open {
+            self.log_and_apply_locked(crate::repl::record::RecordKind::TxAbort { txid })?;
         }
         if let Some(root) = self.root() {
-            partition::cleanup_tx_staging(root, &HashSet::new())?;
+            partition::cleanup_tx_staging(root, &self.open_tx_ids())?;
         }
-        self.tx_rebuild_blocked();
-        self.tx_drain_pending()?;
         Ok(())
     }
 
-    /// Raft startup scan (design §2.4 step 4 for Raft mode): decode
+    fn open_tx_ids(&self) -> HashSet<u64> {
+        self.tx_registry_lock().txs.keys().copied().collect()
+    }
+
+    /// Startup scan, before replay (design §2.4 step 4): decode
     /// (but do not apply) TX records above the persisted blocked
     /// `applied_seq`, truncate still-open txs' in-place tails and
     /// delete their staging so visible seeding cannot leak them,

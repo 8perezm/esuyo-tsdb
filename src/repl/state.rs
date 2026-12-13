@@ -188,17 +188,11 @@ struct Inner {
     node_id: String,
     applied_seq: u64,
     last_write_seq: u64,
-    /// Blocked-`applied_seq` watermark (design §5.2): while an
-    /// atomic-COPY transaction is open, `applied_seq` must never
-    /// advance to or past the earliest seq of a still-open tx
-    /// (its `TX_BEGIN`, or failing that its first `TX_CHUNK`), so
-    /// restart replay always rebuilds the tx registry from the
-    /// log alone. `0` = unbounded (no open tx). In-memory only —
-    /// derived from the persisted (already-blocked) `applied_seq`
-    /// plus WAL replay / the Raft startup scan. Every
-    /// `set_applied*` upward path clamps to
-    /// `blocked_before_seq - 1`; `last_write_seq` is never clamped
-    /// (it tracks leader writes, not applied effects).
+    /// Earliest log seq of a still-open transaction, `0` if none.
+    /// The in-memory `applied_seq` keeps advancing (reads, acks and
+    /// replica lag depend on it); the persisted value and WAL
+    /// compaction stay below this seq. In memory only, rebuilt by
+    /// WAL replay / the Raft startup scan.
     blocked_before_seq: u64,
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
@@ -395,7 +389,7 @@ impl ReplState {
             g.role.as_str(),
             g.term,
             g.node_id,
-            g.applied_seq,
+            Self::durable(g),
             g.last_write_seq,
             g.leader_addr.clone().unwrap_or_default()
         );
@@ -587,15 +581,21 @@ impl ReplState {
         }
         Ok(())
     }
-    /// Clamp an upward `applied_seq` move to the blocked watermark
-    /// (design §5.2): never at or past `blocked_before_seq` while a
-    /// transaction is open. `blocked_before_seq == 0` is unbounded.
-    fn clamp_applied(g: &Inner, seq: u64) -> u64 {
+    /// `applied_seq` as it may be persisted or compacted up to: below
+    /// the earliest record of any open transaction (design §5.2), so a
+    /// restart replays that transaction from the log.
+    fn durable(g: &Inner) -> u64 {
         if g.blocked_before_seq > 0 {
-            seq.min(g.blocked_before_seq.saturating_sub(1))
+            g.applied_seq.min(g.blocked_before_seq - 1)
         } else {
-            seq
+            g.applied_seq
         }
+    }
+
+    /// See [`Self::durable`]. Use this, not [`Self::applied_seq`], to
+    /// decide what the WAL may drop.
+    pub fn durable_applied_seq(&self) -> u64 {
+        Self::durable(&self.lock_inner())
     }
 
     /// Current blocked watermark (`0` = no open transaction; see
@@ -622,11 +622,9 @@ impl ReplState {
     /// crash recovery never depends on a per-record state fsync.
     /// (Phase 5a fsynced + renamed `.repl_state` up to three times per
     /// applied record, which dominated single-statement latency.)
-    /// The advance is clamped to the blocked watermark (§5.2).
     pub fn set_applied(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
-            let seq = Self::clamp_applied(&g, seq);
             if seq > g.applied_seq {
                 g.applied_seq = seq;
             }
@@ -636,14 +634,11 @@ impl ReplState {
     }
 
     /// Advance applied + last-write seqs together, in memory only.
-    /// Only the applied advance is clamped to the blocked watermark
-    /// (§5.2); `last_write_seq` always tracks the leader's write.
     pub fn set_applied_and_last_write(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
-            let clamped = Self::clamp_applied(&g, seq);
-            if clamped > g.applied_seq {
-                g.applied_seq = clamped;
+            if seq > g.applied_seq {
+                g.applied_seq = seq;
             }
             if seq > g.last_write_seq {
                 g.last_write_seq = seq;
@@ -674,13 +669,10 @@ impl ReplState {
 
     /// Advance `applied_seq` and fsync the persisted state. Used by
     /// snapshot install, where the snapshot seq becomes the new base
-    /// and a stale persisted value would misdirect replay. The
-    /// advance is clamped to the blocked watermark (§5.2); install
-    /// paths clear the watermark (registry reset) before calling.
+    /// and a stale persisted value would misdirect replay.
     pub fn set_applied_persisted(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
-            let seq = Self::clamp_applied(&g, seq);
             if seq > g.applied_seq {
                 g.applied_seq = seq;
             }
@@ -817,7 +809,15 @@ impl ReplState {
             None => return Ok(()),
         };
         let retain_bytes = self.config.wal_retain_bytes;
-        let applied = self.applied_seq();
+        let applied = self.durable_applied_seq();
+        let blocked = self.blocked_before_seq();
+        let keep = |before: u64| {
+            if blocked > 0 {
+                before.min(blocked)
+            } else {
+                before
+            }
+        };
         if retain_bytes == 0 {
             // Segment-count retention only.
             if self.config.wal_retain_segments > 0 {
@@ -827,7 +827,7 @@ impl ReplState {
                     if let Some(&(_, last, _)) = infos.get(cut_idx.saturating_sub(1)) {
                         // Compact before first retained segment's first seq.
                         let before = infos.get(cut_idx).map(|(f, _, _)| *f).unwrap_or(last + 1);
-                        wal.compact_before(before)?;
+                        wal.compact_before(keep(before))?;
                     }
                 }
             }
@@ -860,7 +860,7 @@ impl ReplState {
             let _ = first;
         }
         if let Some(b) = before {
-            wal.compact_before(b)?;
+            wal.compact_before(keep(b))?;
         }
         let _ = applied;
         Ok(())

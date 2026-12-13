@@ -1057,7 +1057,7 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
         },
         "compact" => match state.wal() {
             Some(wal) => {
-                let before = state.applied_seq();
+                let before = state.durable_applied_seq();
                 match wal.compact_before(before) {
                     Ok(()) => format!("compacted before seq {before}"),
                     Err(e) => format!("error: {e}"),
