@@ -749,6 +749,19 @@ struct SessionState {
     /// are pushed in nondecreasing execute-seq order, so taking
     /// a seq's markers is a front pop, never a scan.
     deferred_no_data: std::collections::VecDeque<usize>,
+    /// Pending deferred ParseComplete responses (Bug #22): a
+    /// pipelined client that re-Parses the unnamed statement per
+    /// row (`Parse/Bind/Execute` repeated, one Sync per N) must not
+    /// force a flush of the deferred batch at every Parse — that
+    /// collapsed the batch to one execute per append (one WAL
+    /// group-commit fsync per row, ~1k rows/s on the bench host).
+    /// Instead the ParseComplete is queued keyed by the execute
+    /// sequence it *follows* (the last deferred execute before the
+    /// Parse arrived) and emitted by `flush_deferred` right after
+    /// that execute's CommandComplete — byte-identical wire order,
+    /// one coalesced append for the whole Sync interval. FIFO in
+    /// nondecreasing seq order, like `deferred_no_data`.
+    deferred_parse_complete_after: std::collections::VecDeque<usize>,
     /// Last `(sql, param_count) -> eligible` memo for
     /// `deferred_sql_eligible_cached` (pipelined clients re-check
     /// the same named statement per row; the parse is not free).
@@ -2778,6 +2791,7 @@ impl SimpleQueryHandler for Backend {
             g.deferred_binds_credit = 0;
             g.deferred_execute_seq = 0;
             g.deferred_no_data.clear();
+            g.deferred_parse_complete_after.clear();
         }
         let pieces = split_top_level(query);
         // COPY FROM STDIN in a multi-statement simple query cannot be
@@ -2843,6 +2857,25 @@ impl SimpleQueryHandler for Backend {
 // flush interleaves that NoData between the execute's
 // BindComplete and CommandComplete — byte-identical wire order.
 // Any other Describe flushes first, as before.
+//
+// Parse handling (Bug #22): clients using the *unnamed* statement
+// send `Parse/Bind/Execute` per row (one Sync per N in pipeline
+// mode). Flushing the batch at every Parse collapsed the batch
+// to one execute per append — on a disk store that is one WAL
+// group-commit fsync per row (~1k rows/s, vs ~150k for the named
+// pipeline). Instead, a Parse arriving while a batch is pending
+// queues its ParseComplete after the last deferred execute
+// (identical unnamed re-Parses also skip the re-parse; see
+// `store_parsed_statement`), and the flush re-emits it after
+// that execute's CommandComplete. Durability is unchanged: the
+// whole Sync interval lands in ONE append whose WAL fsync
+// completes before any of its CommandCompletes (or the Sync's
+// ReadyForQuery) is sent — exactly the per-execute fsync-then-ack
+// ordering, coalesced. A Sync-per-row client still pays one
+// fsync per row, as it must. Error semantics stay
+// PostgreSQL-like: a failing execute commits the already-queued
+// prefix, its ParseComplete predecessors are emitted in order,
+// and queued responses after it are dropped until Sync.
 
 const DEFERRED_MAX_SETS: usize = 8192;
 
@@ -2854,6 +2887,19 @@ fn take_no_data_markers(session: &std::sync::Mutex<SessionState>, seq: usize) ->
     let mut n = 0;
     while g.deferred_no_data.front() == Some(&seq) {
         g.deferred_no_data.pop_front();
+        n += 1;
+    }
+    n
+}
+
+/// Remove and count pending ParseComplete markers queued *after*
+/// execute `seq` (Bug #22; see `SessionState::deferred_parse_complete_after`).
+/// Same FIFO/front-pop discipline as `take_no_data_markers`.
+fn take_parse_complete_markers(session: &std::sync::Mutex<SessionState>, seq: usize) -> usize {
+    let mut g = lock_session(session);
+    let mut n = 0;
+    while g.deferred_parse_complete_after.front() == Some(&seq) {
+        g.deferred_parse_complete_after.pop_front();
         n += 1;
     }
     n
@@ -3042,6 +3088,15 @@ where
                 command_tag("INSERT", *rows_affected).into(),
             ))
             .await?;
+        // ParseCompletes queued after this execute (Bug #22: the
+        // next row's unnamed Parse arrived while this batch was
+        // deferred). Wire order: CommandComplete, then the
+        // ParseComplete(s) that followed it in the pipeline.
+        for _ in 0..take_parse_complete_markers(&session, d.first_seq + i) {
+            client
+                .feed(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+                .await?;
+        }
     }
     if !committed_rows.is_empty() {
         if client.transaction_status() == TransactionStatus::Transaction {
@@ -3101,6 +3156,7 @@ where
                 // Pipeline aborted: queued executes (and their
                 // Describe markers) are dropped, never answered.
                 g.deferred_no_data.clear();
+                g.deferred_parse_complete_after.clear();
             }
             if client.transaction_status() == TransactionStatus::Transaction {
                 client.set_transaction_status(TransactionStatus::Error);
@@ -3108,6 +3164,55 @@ where
             Ok((true, 0))
         }
     }
+}
+
+/// Parse `message` and store the resulting statement in the
+/// portal store (shared by the immediate and deferred-ParseComplete
+/// paths of `on_parse`).
+///
+/// Identical unnamed re-Parse shortcut (Bug #22): pipelined
+/// unnamed clients re-Parse byte-identical SQL + type OIDs per row.
+/// `parse_sql` only syntax-checks (a pure function of the string),
+/// so when the stored unnamed statement is already exactly this
+/// SQL/OID set, re-parsing cannot change the outcome — skip it.
+/// (Named statements are parsed once by definition; DEALLOCATE /
+/// DISCARD remove the stored entry, so a stale hit is impossible
+/// through those paths.)
+async fn store_parsed_statement<C>(
+    client: &mut C,
+    message: &Parse,
+    parser: Arc<PgQueryParser>,
+) -> PgWireResult<()>
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore<Statement = PgStatement>,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    if is_unnamed_portal(message.name.as_deref()) {
+        let want_oids: Vec<Option<u32>> = message
+            .type_oids
+            .iter()
+            .map(|oid| (*oid != 0).then_some(*oid))
+            .collect();
+        if let Some(Entry::Value(stmt)) = client
+            .portal_store()
+            .get_statement(pgwire::api::DEFAULT_NAME)
+        {
+            if stmt.statement.sql == message.query && stmt.statement.param_oids == want_oids {
+                return Ok(());
+            }
+        }
+    }
+    let name = message
+        .name
+        .clone()
+        .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
+    match StoredStatement::parse(client, message, parser).await? {
+        Some(stmt) => client.portal_store().put_statement(Arc::new(stmt)),
+        None => client.portal_store().put_empty_statement(&name),
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -3121,8 +3226,19 @@ impl ExtendedQueryHandler for Backend {
         })
     }
 
-    /// Flush deferred executes first: their CommandCompletes must
-    /// not be overtaken by this ParseComplete.
+    /// Parse and store the statement. The ParseComplete normally
+    /// goes out immediately, but when a deferred batch is pending
+    /// the response is *queued* after the last deferred execute
+    /// (Bug #22) instead of flushing the batch here: flushing at
+    /// every Parse collapsed a pipelined unnamed-statement stream
+    /// (`Parse/Bind/Execute` repeated, one Sync per N) to one
+    /// execute per append — one WAL group-commit fsync per row
+    /// (~0.5-0.7 ms/row on the bench host, ~1k rows/s vs ~150k for
+    /// the named-statement pipeline). `flush_deferred` re-emits
+    /// the queued ParseComplete(s) interleaved after that
+    /// execute's CommandComplete, preserving exact wire order;
+    /// a parse error flushes the committed prefix first, then
+    /// aborts the pipeline until Sync (PostgreSQL semantics).
     async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -3135,19 +3251,60 @@ impl ExtendedQueryHandler for Backend {
             "Parse name={:?} sql={:?} oids={:?}",
             message.name, message.query, message.type_oids
         ));
-        flush_deferred(&self.inner, client).await?;
-        let name = message
-            .name
-            .clone()
-            .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
-        let parser = self.query_parser();
-        match StoredStatement::parse(client, &message, parser).await? {
-            Some(stmt) => client.portal_store().put_statement(Arc::new(stmt)),
-            None => client.portal_store().put_empty_statement(&name),
+        let session = session_state(client, &self.inner.config.user);
+        // Pipeline aborted by an earlier error: remaining messages
+        // until Sync are consumed silently (PostgreSQL pipeline
+        // semantics), Parse included — its statement is not stored
+        // and no ParseComplete is sent.
+        if lock_session(&session).skip_until_sync {
+            return Ok(());
         }
-        client
-            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
-            .await?;
+        let defer_pc = {
+            let g = lock_session(&session);
+            g.deferred.is_some() && client.transaction_status() != TransactionStatus::Error
+        };
+        if !defer_pc {
+            // No pending batch to overtake: flush first (their
+            // CommandCompletes must not be overtaken by this
+            // ParseComplete), then parse and answer immediately.
+            flush_deferred(&self.inner, client).await?;
+            if let Err(e) = store_parsed_statement(client, &message, self.query_parser()).await {
+                lock_session(&session).skip_until_sync = true;
+                return Err(e);
+            }
+            client
+                .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+                .await?;
+            return Ok(());
+        }
+        if let Err(e) = store_parsed_statement(client, &message, self.query_parser()).await {
+            // Flush the committed prefix before reporting the parse
+            // error — but if that flush itself fails, the earlier
+            // failure is the one reported: the prefix could not be
+            // acknowledged, so the parse error must not mask it.
+            let flush_result = flush_deferred(&self.inner, client).await;
+            {
+                let mut g = lock_session(&session);
+                g.skip_until_sync = true;
+                g.deferred_no_data.clear();
+                g.deferred_parse_complete_after.clear();
+            }
+            if client.transaction_status() == TransactionStatus::Transaction {
+                client.set_transaction_status(TransactionStatus::Error);
+            }
+            return Err(match flush_result {
+                Err(flush_err) => flush_err,
+                Ok(_) => e,
+            });
+        }
+        // Queue this ParseComplete after the last deferred execute
+        // so far (`deferred_execute_seq` is the next execute's seq).
+        let seq = lock_session(&session).deferred_execute_seq;
+        if seq > 0 {
+            lock_session(&session)
+                .deferred_parse_complete_after
+                .push_back(seq - 1);
+        }
         Ok(())
     }
 
@@ -3313,6 +3470,7 @@ impl ExtendedQueryHandler for Backend {
                             let mut g = lock_session(&session);
                             g.skip_until_sync = true;
                             g.deferred_no_data.clear();
+                            g.deferred_parse_complete_after.clear();
                         }
                         if client.transaction_status() == TransactionStatus::Transaction {
                             client.set_transaction_status(TransactionStatus::Error);
@@ -3479,6 +3637,7 @@ impl ExtendedQueryHandler for Backend {
             g.deferred_binds_credit = 0;
             g.deferred_execute_seq = 0;
             g.deferred_no_data.clear();
+            g.deferred_parse_complete_after.clear();
         }
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
         client
@@ -3811,5 +3970,188 @@ mod tests {
         ));
         assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
         assert!(decode_text(Some(23), "nope").is_err());
+    }
+
+    /// Client whose Sink fails every send with a marked io error
+    /// (for `parse_error_reports_earlier_flush_failure`). The
+    /// ClientInfo state the handler actually reads (transaction
+    /// status, session extensions, portal store) is real; the
+    /// rest is inert defaults.
+    struct FailingClient {
+        extensions: pgwire::api::SessionExtensions,
+        metadata: HashMap<String, String>,
+        store: MemPortalStore<PgStatement>,
+        tx_status: TransactionStatus,
+        protocol_version: pgwire::messages::ProtocolVersion,
+        state: pgwire::api::PgWireConnectionState,
+    }
+
+    impl FailingClient {
+        fn new() -> Self {
+            FailingClient {
+                extensions: pgwire::api::SessionExtensions::new(),
+                metadata: HashMap::new(),
+                store: MemPortalStore::new(),
+                tx_status: TransactionStatus::Idle,
+                protocol_version: pgwire::messages::ProtocolVersion::default(),
+                state: pgwire::api::PgWireConnectionState::default(),
+            }
+        }
+    }
+
+    impl ClientInfo for FailingClient {
+        fn socket_addr(&self) -> SocketAddr {
+            "127.0.0.1:54321".parse().expect("addr")
+        }
+        fn is_secure(&self) -> bool {
+            false
+        }
+        fn protocol_version(&self) -> pgwire::messages::ProtocolVersion {
+            self.protocol_version
+        }
+        fn set_protocol_version(&mut self, version: pgwire::messages::ProtocolVersion) {
+            self.protocol_version = version;
+        }
+        fn pid_and_secret_key(&self) -> (i32, pgwire::messages::startup::SecretKey) {
+            (0, pgwire::messages::startup::SecretKey::default())
+        }
+        fn set_pid_and_secret_key(
+            &mut self,
+            _pid: i32,
+            _key: pgwire::messages::startup::SecretKey,
+        ) {
+        }
+        fn state(&self) -> pgwire::api::PgWireConnectionState {
+            self.state
+        }
+        fn set_state(&mut self, state: pgwire::api::PgWireConnectionState) {
+            self.state = state;
+        }
+        fn transaction_status(&self) -> TransactionStatus {
+            self.tx_status
+        }
+        fn set_transaction_status(&mut self, status: TransactionStatus) {
+            self.tx_status = status;
+        }
+        fn metadata(&self) -> &HashMap<String, String> {
+            &self.metadata
+        }
+        fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+            &mut self.metadata
+        }
+        fn session_extensions(&self) -> &pgwire::api::SessionExtensions {
+            &self.extensions
+        }
+        fn sni_server_name(&self) -> Option<&str> {
+            None
+        }
+        fn client_certificates<'a>(&self) -> Option<&[rustls_pki_types::CertificateDer<'a>]> {
+            None
+        }
+    }
+
+    impl ClientPortalStore for FailingClient {
+        type PortalStore = MemPortalStore<PgStatement>;
+
+        fn portal_store(&self) -> &Self::PortalStore {
+            &self.store
+        }
+    }
+
+    impl Sink<PgWireBackendMessage> for FailingClient {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: PgWireBackendMessage,
+        ) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("FLUSH_SINK_MARKER"))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Regression (review of Bug #22): a Parse error arriving while
+    /// a deferred batch is pending flushes the committed prefix
+    /// first; if that flush itself fails, the *flush* failure is
+    /// the one reported — the parse error must not mask it.
+    #[tokio::test]
+    async fn parse_error_reports_earlier_flush_failure() {
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute(
+                "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, \
+                 qty LONG, flag BOOLEAN)",
+            )
+            .expect("create");
+        let cfg = PgConfig {
+            auth: AuthMode::Trust,
+            ..PgConfig::default()
+        };
+        let backend = Backend {
+            inner: ServerInner::new(engine, cfg).expect("server inner"),
+        };
+        let mut client = FailingClient::new();
+        // One good row pending in the deferred batch; its flush
+        // will execute it against the engine, then fail to deliver
+        // the BindComplete (FailingClient sink).
+        let session = session_state(&client, "esuyo");
+        {
+            let mut g = lock_session(&session);
+            g.deferred = Some(DeferredExecutes {
+                sql: "INSERT INTO trades (ts, sym, px, qty, flag) VALUES ($1,$2,$3,$4,$5)"
+                    .to_string(),
+                param_oids: vec![Some(1114), Some(1043), Some(701), Some(20), Some(16)],
+                sets: vec![vec![
+                    Value::Timestamp(PG_EPOCH_US * 1000),
+                    Value::Text("AAPL".to_string()),
+                    Value::Float(1.5),
+                    Value::Long(7),
+                    Value::Bool(true),
+                ]],
+                binds_sent: 0,
+                first_seq: 0,
+            });
+            g.deferred_binds = 1;
+            g.deferred_execute_seq = 1;
+        }
+        let err = backend
+            .on_parse(
+                &mut client,
+                Parse::new(
+                    Some("bad".to_string()),
+                    "SELEC nonsense FROM".to_string(),
+                    vec![],
+                ),
+            )
+            .await
+            .expect_err("bad parse with a failing flush must error");
+        assert!(
+            matches!(&err, PgWireError::IoError(e) if e.to_string().contains("FLUSH_SINK_MARKER")),
+            "earlier flush failure must be reported, got: {err:?}"
+        );
+        assert!(
+            lock_session(&session).skip_until_sync,
+            "pipeline aborted until Sync"
+        );
     }
 }

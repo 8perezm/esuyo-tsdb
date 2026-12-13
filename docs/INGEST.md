@@ -199,6 +199,34 @@ test: `tests/pg_protocol.rs::pipelined_describe_between_bind_and_execute_coalesc
 An env-gated wire trace (`ESUYO_WIRE_LOG=1`) records the frontend
 message sequence for diagnosis.
 
+Bug #22 extension (unnamed statement): the same one-append-per-row
+collapse happened when a pipelined client re-Parses the *unnamed*
+statement per row (`Parse/Bind/Execute` × N, one Sync per N —
+libpq pipeline mode with `PQsendQueryParams`, many ORM/driver
+paths): `on_parse` flushed the deferred batch first, so every row
+became its own append — on a disk store, one WAL group-commit
+fsync per row (instrumented: single-row flush ≈0.71 ms of which
+the table append is ~8 µs; raw fsync p50 on the bench host
+0.538 ms; ~1.0-1.3k rows/s vs ~150k for the named pipeline).
+A Parse arriving while a batch is pending now queues its
+ParseComplete after the last deferred execute (emitted by the
+flush after that execute's CommandComplete — identical wire
+order), and a byte-identical unnamed re-Parse skips the re-parse.
+Durability semantics are unchanged and worth stating plainly:
+everything between two Syncs lands in ONE append, and that
+append's WAL fsync (`--wal-sync batch`) completes *before* any
+of its CommandCompletes or the Sync's ReadyForQuery is sent —
+the same fsync-then-ack ordering per-execute execution always
+had, coalesced. A client that Syncs per row still pays one fsync
+per acknowledged row (that is the documented durability, not a
+bug); a client that errors mid-pipeline still gets the committed
+prefix, the error at the failing execute, and silence until Sync
+(Parses included). Regression tests:
+`pipelined_unnamed_parse_per_row_coalesces_and_prefix_on_error`
+(exact wire order incl. the Describe interleaving and post-error
+re-coalescing) and `pipelined_unnamed_parse_durable_across_restart`
+(disk store, reopen). Numbers: `BENCHMARKS.md` (Bug #22).
+
 - An error at execute *s* commits executes `< s` first (per-execute
   autocommit semantics), then sends the prefix pairs, the failing
   BindComplete and the ErrorResponse; later pipelined executes are
@@ -207,11 +235,12 @@ message sequence for diagnosis.
   non-numeric text value for an INT8 parameter) take the same path:
   flush prefix, send the error ourselves, skip until Sync.
 - A Describe(portal) between Bind and Execute on an eligible
-  queue defers a NoData marker (Phase 7d, above); a Parse (or a
-  Describe that cannot defer) still flushes early, with the
-  already-sent BindComplete credited (`deferred_binds_credit`) so
-  the final flush never sends it twice (the pgjdbc
-  Bind→Describe→Execute shape).
+  queue defers a NoData marker (Phase 7d, above); a Parse arriving
+  while a queue is pending likewise defers its ParseComplete
+  (Bug #22, above). A Describe that cannot defer still flushes
+  early, with the already-sent BindComplete credited
+  (`deferred_binds_credit`) so the final flush never sends it
+  twice (the pgjdbc Bind→Describe→Execute shape).
 
 Eligibility is conservative (unnamed portal, not in a failed
 transaction, SQL parses as a fast INSERT with matching parameter
