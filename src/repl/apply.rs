@@ -60,10 +60,10 @@ impl crate::Engine {
         match &record.kind {
             RecordKind::Batch { entries } => {
                 for entry in entries {
-                    publishes.extend(self.apply_kind_locked(entry, record.term)?);
+                    publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
                 }
             }
-            kind => publishes.extend(self.apply_kind_locked(kind, record.term)?),
+            kind => publishes.extend(self.apply_kind_locked(kind, record.term, record.seq)?),
         }
         // Group by handle (a statement targets one table in
         // practice) and publish each group under one write hold.
@@ -103,6 +103,7 @@ impl crate::Engine {
         &self,
         kind: &RecordKind,
         _record_term: u64,
+        record_seq: u64,
     ) -> Result<Vec<PublishTarget>> {
         let state = self.replication();
         match kind {
@@ -173,8 +174,44 @@ impl crate::Engine {
                     .into_iter()
                     .collect());
             }
+            RecordKind::TxBegin {
+                txid,
+                table,
+                schema_version,
+                purpose,
+            } => {
+                self.apply_tx_begin(record_seq, *txid, table, *schema_version, *purpose)?;
+            }
+            RecordKind::TxChunk {
+                txid,
+                chunk_seq,
+                partitions,
+            } => {
+                self.apply_tx_chunk(*txid, *chunk_seq, partitions)?;
+            }
+            RecordKind::TxCommit {
+                txid,
+                table,
+                schema_version,
+                partitions,
+            } => {
+                // Byte moves happen inside; publish targets are
+                // published by apply_log_record_inner after the
+                // whole record succeeds (deferred publish, §3.6).
+                return self.apply_tx_commit(*txid, table, *schema_version, partitions);
+            }
+            RecordKind::TxAbort { txid } => {
+                self.apply_tx_abort(*txid)?;
+            }
             RecordKind::ClosePartition { table, date } => {
                 if let Ok(handle) = self.lookup_table(table) {
+                    // A seal-performing close must defer while an
+                    // in-place tx tail is open on this partition
+                    // (seal permutation would scramble the tail).
+                    if self.tx_must_defer_seal(&handle, *date) {
+                        self.tx_defer_close(table, *date);
+                        return Ok(Vec::new());
+                    }
                     // Closing a clustered disk partition seals it
                     // first; an invalid effective cluster column
                     // (config or persisted `.attrs` line) would fail
@@ -198,6 +235,17 @@ impl crate::Engine {
             }
             RecordKind::SealPartition { table, date } => {
                 if let Ok(handle) = self.lookup_table(table) {
+                    // Defer while an in-place tx tail is open here:
+                    // sealing permutes all physical rows, and a
+                    // later abort-truncate to `start_row` would cut
+                    // the wrong rows. Drained at tx resolution
+                    // (tx.rs); a crash loses the deferral but the
+                    // logical state is identical (seal is physical
+                    // only), and the WAL record replays first.
+                    if self.tx_must_defer_seal(&handle, *date) {
+                        self.tx_defer_seal(table, *date);
+                        return Ok(Vec::new());
+                    }
                     // Deterministic + idempotent: every node rewrites
                     // the same rows into byte-identical files.
                     // Poison-record guard: builds before leader-side
@@ -236,7 +284,7 @@ impl crate::Engine {
     /// appended. All position arithmetic is PHYSICAL: intra-record
     /// appends to the same partition (physical but unpublished)
     /// must chain, and overlap verification reads physical rows.
-    fn apply_append(
+    pub(crate) fn apply_append(
         &self,
         table: &str,
         date: Date,
@@ -346,7 +394,10 @@ impl crate::Engine {
     /// replay proceeds in log order — which is what heals dict-loss
     /// during replay; verification then compares those indexes
     /// against the stored column.
-    fn intern_record_symbols(&self, columns: &[ColumnData]) -> Result<Vec<Option<Vec<u32>>>> {
+    pub(crate) fn intern_record_symbols(
+        &self,
+        columns: &[ColumnData],
+    ) -> Result<Vec<Option<Vec<u32>>>> {
         let mut out = Vec::with_capacity(columns.len());
         for col in columns {
             match col {
@@ -371,7 +422,7 @@ impl crate::Engine {
 
     /// Make replay-healed dictionary entries durable (disk backend;
     /// a dirty-check no-op when nothing was re-interned).
-    fn flush_replayed_symbols(&self) -> Result<()> {
+    pub(crate) fn flush_replayed_symbols(&self) -> Result<()> {
         match self.backend() {
             Backend::Disk { db } => db.flush(),
             Backend::Mem { .. } => Ok(()),
@@ -833,6 +884,14 @@ impl crate::Engine {
             if count > 10_000_000 {
                 break;
             }
+        }
+        // Design §2.4 step 4: a tx still open after the whole log is
+        // abandoned (tails truncated, staging deleted), which also
+        // clears the blocked watermark so `applied_seq` can advance
+        // to the log tail.
+        self.abandon_open_txs()?;
+        if applied > state.applied_seq() {
+            state.set_applied(applied)?;
         }
         if count > 0 {
             // One persisted-state fsync per startup replay, not per record.

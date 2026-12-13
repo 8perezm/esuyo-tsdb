@@ -20,7 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
-use crate::partition::{recover_partition_dir, RecoveryReport};
+use crate::partition::{
+    cleanup_partition_generations, cleanup_tx_staging, recover_copy_journals,
+    recover_partition_dir, recover_partition_dir_deferred_cleanup, RecoveryReport,
+};
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
 use crate::types::{
@@ -586,6 +589,15 @@ impl Database {
         table: &str,
         date: crate::types::Date,
     ) -> Result<RecoveryReport> {
+        self.recover_partition_inner(table, date, true)
+    }
+
+    fn recover_partition_inner(
+        &self,
+        table: &str,
+        date: crate::types::Date,
+        cleanup_gens: bool,
+    ) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only open must never run it.
         self.ensure_writable()?;
         let path = self.root.join(date.to_string()).join(table);
@@ -619,7 +631,11 @@ impl Database {
                 skipped_error: None,
             });
         };
-        recover_partition_dir(&path, &schema)
+        if cleanup_gens {
+            recover_partition_dir(&path, &schema)
+        } else {
+            recover_partition_dir_deferred_cleanup(&path, &schema)
+        }
     }
 
     /// Recover every partition under the root from torn appends,
@@ -639,6 +655,11 @@ impl Database {
     pub fn recover_all(&self) -> Result<Vec<RecoveryReport>> {
         self.ensure_writable()?;
         let mut reports = Vec::new();
+        // Partition roots recovered with generation cleanup deferred
+        // until after COPY journal roll-forward (design §2.4 steps
+        // 2→3→5): a renamed-but-unflipped NewPartition generation
+        // must survive step 2 for step 3 to find and flip it.
+        let mut partition_roots: Vec<PathBuf> = Vec::new();
         for date_dir in self.root_subdirs()? {
             let date_name = match date_dir.file_name().and_then(|n| n.to_str()) {
                 Some(n) => n.to_string(),
@@ -676,7 +697,8 @@ impl Database {
                 }
                 if let Ok(table_name) = entry.file_name().into_string() {
                     let partition_path = date_dir.join(&table_name);
-                    match self.recover_partition(&table_name, date) {
+                    partition_roots.push(partition_path.clone());
+                    match self.recover_partition_inner(&table_name, date, false) {
                         Ok(report) => reports.push(report),
                         Err(e) => {
                             reports.push(RecoveryReport::skipped(partition_path, e.to_string()))
@@ -684,6 +706,26 @@ impl Database {
                     }
                 }
             }
+        }
+        // Design §2.4 step 3: standalone COPY journals. COMMIT
+        // journals roll forward per placement; BEGIN-only journals
+        // truncate in-place tails to their recorded starts. A COMMIT
+        // whose fsynced staging is short is a hard open error (the
+        // marker was durable, so this is external damage) — unlike
+        // per-partition damage above it propagates.
+        recover_copy_journals(&self.root)?;
+        // Now that journal roll-forward has had its chance to flip
+        // renamed generations, superseded-generation cleanup runs.
+        for root in &partition_roots {
+            cleanup_partition_generations(root);
+        }
+        // Design §2.4 step 5 (standalone form): orphan tx staging
+        // with no live journal is garbage. Replicated roots skip
+        // this pass — WAL-referenced staging must survive until
+        // WAL replay / the Raft startup scan decides its fate (the
+        // engine-side recovery GCs there).
+        if !self.root.join("wal").is_dir() {
+            cleanup_tx_staging(&self.root, &std::collections::HashSet::new())?;
         }
         Ok(reports)
     }

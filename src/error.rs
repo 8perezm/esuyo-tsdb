@@ -177,6 +177,15 @@ pub enum Error {
     /// Surfaced over PostgreSQL as SQLSTATE `40001`.
     #[error("outcome unknown: {0}")]
     OutcomeUnknown(String),
+
+    /// A transaction (atomic COPY, design §3/§6) committed against a
+    /// schema version that is no longer current — a concurrent ALTER
+    /// changed the table between the transaction's BEGIN and COMMIT.
+    /// The whole transaction was discarded (zero rows landed); the
+    /// client should retry the statement. Surfaced over PostgreSQL
+    /// as SQLSTATE `40001` (serialization_failure).
+    #[error("schema changed: {0}")]
+    SchemaChanged(String),
 }
 
 /// Convenience alias used throughout the crate.

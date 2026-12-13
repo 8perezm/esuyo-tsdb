@@ -31,6 +31,102 @@ pub const KIND_RAFT_MEMBERSHIP: u8 = 8;
 /// offline-converted tables replicated via snapshots). Payload is
 /// `[table][date]` like `ClosePartition`. Deterministic + idempotent.
 pub const KIND_SEAL_PARTITION: u8 = 9;
+/// Atomic COPY transaction records (design §5.1, task A2): invisible
+/// chunk landing, one commit marker, publish-or-discard at apply.
+pub const KIND_TX_BEGIN: u8 = 10;
+pub const KIND_TX_CHUNK: u8 = 11;
+pub const KIND_TX_COMMIT: u8 = 12;
+pub const KIND_TX_ABORT: u8 = 13;
+
+/// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
+/// bound). Raft AppendEntries batches are bounded (≤32 entries /
+/// 256 KiB, base64 on the wire in `RaftData`), so a TX chunk must
+/// stay comfortably below that; the COPY frontend (task A3) splits
+/// builder flushes to respect this cap. Enforced at encode *and*
+/// decode (a forged/oversized chunk is log corruption, never a
+/// guess).
+pub const TX_CHUNK_MAX_PAYLOAD: usize = 64 * 1024;
+
+/// Where a transaction's invisible bytes for one partition land
+/// (design §2.1). Recorded per partition in `TX_CHUNK`/`TX_COMMIT`
+/// so every follower and every restart lands bytes identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxPlacement {
+    /// Existing partition: bytes appended beyond the visible
+    /// watermark in the live column files (token held — §2.5).
+    InPlace,
+    /// Partition had 0 visible rows: bytes land in a
+    /// `.copy-tmp-<txid>` staging generation, renamed + flipped
+    /// into place at commit.
+    NewPartition,
+    /// Contended partition: bytes land in `.seg-<txid>--<column>`
+    /// segment files and merge-append at commit.
+    Segment,
+}
+
+impl TxPlacement {
+    pub fn tag(self) -> u8 {
+        match self {
+            TxPlacement::InPlace => 0,
+            TxPlacement::NewPartition => 1,
+            TxPlacement::Segment => 2,
+        }
+    }
+    pub fn from_tag(tag: u8) -> Result<TxPlacement> {
+        Ok(match tag {
+            0 => TxPlacement::InPlace,
+            1 => TxPlacement::NewPartition,
+            2 => TxPlacement::Segment,
+            other => return Err(corrupt(format!("unknown tx placement {other}"))),
+        })
+    }
+}
+
+/// Why a transaction exists (design §5.1). Only `Copy` exists until
+/// Phase B adds schema-change transactions; unknown purpose bytes
+/// are corruption at decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxPurpose {
+    Copy,
+}
+
+impl TxPurpose {
+    pub fn tag(self) -> u8 {
+        match self {
+            TxPurpose::Copy => 0,
+        }
+    }
+    pub fn from_tag(tag: u8) -> Result<TxPurpose> {
+        Ok(match tag {
+            0 => TxPurpose::Copy,
+            other => return Err(corrupt(format!("unknown tx purpose {other}"))),
+        })
+    }
+}
+
+/// One partition's slice of a `TX_CHUNK` (design §5.1).
+#[derive(Debug, Clone)]
+pub struct TxPartitionChunk {
+    pub date: Date,
+    pub placement: TxPlacement,
+    /// Leader-allocated position (authoritative for `InPlace`:
+    /// bytes land beyond the watermark at `start_row`; advisory
+    /// for `Segment`/`NewPartition`, whose range is allocated at
+    /// commit apply).
+    pub start_row: u64,
+    pub columns: Vec<ColumnData>,
+}
+
+/// One partition's slice of a `TX_COMMIT` (design §5.1).
+#[derive(Debug, Clone)]
+pub struct TxPartitionCommit {
+    pub date: Date,
+    pub placement: TxPlacement,
+    /// Authoritative for `InPlace`; allocated at apply for
+    /// `Segment`/`NewPartition` (the count is authoritative there).
+    pub start_row: u64,
+    pub row_count: u64,
+}
 
 const TAG_BOOL: u8 = 0;
 const TAG_LONG: u8 = 1;
@@ -82,6 +178,37 @@ pub enum RecordKind {
     RaftMembership {
         bytes: Vec<u8>,
     },
+    /// Atomic COPY transaction begin (design §5.1): creates staging
+    /// state for `txid`; lands no bytes and does not advance the
+    /// blocked `applied_seq` (§5.2).
+    TxBegin {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        purpose: TxPurpose,
+    },
+    /// One invisible chunk of a transaction (design §5.1): lands
+    /// bytes per recorded placement; does not advance the blocked
+    /// `applied_seq` (§5.2).
+    TxChunk {
+        txid: u64,
+        chunk_seq: u64,
+        partitions: Vec<TxPartitionChunk>,
+    },
+    /// The single commit marker of a transaction (design §5.1):
+    /// publish per placement, or discard whole on stale schema /
+    /// closed partition, recording the client outcome (§5.2/§5.3).
+    TxCommit {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        partitions: Vec<TxPartitionCommit>,
+    },
+    /// Discard a transaction (design §5.1): truncate in-place tails,
+    /// delete staging, release tokens. Idempotent.
+    TxAbort {
+        txid: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +238,10 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::SealPartition { .. } => KIND_SEAL_PARTITION,
         RecordKind::Batch { .. } => KIND_BATCH,
         RecordKind::RaftMembership { .. } => KIND_RAFT_MEMBERSHIP,
+        RecordKind::TxBegin { .. } => KIND_TX_BEGIN,
+        RecordKind::TxChunk { .. } => KIND_TX_CHUNK,
+        RecordKind::TxCommit { .. } => KIND_TX_COMMIT,
+        RecordKind::TxAbort { .. } => KIND_TX_ABORT,
     }
 }
 
@@ -197,6 +328,80 @@ pub fn row_count_of(columns: &[ColumnData]) -> usize {
     columns.first().map_or(0, ColumnData::len)
 }
 
+/// Encode one partition's typed columns: `[rows u32][ncols u32]`
+/// then per column `[tag u8][values…]` (the `Append` column block,
+/// shared with `TxPartitionChunk`). Symbols travel as strings.
+fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
+    if columns.is_empty() {
+        return Err(corrupt("column block with no columns"));
+    }
+    let rows = row_count_of(columns);
+    for c in columns {
+        if c.len() != rows {
+            return Err(corrupt("column block has unequal lengths"));
+        }
+    }
+    w_u32(out, rows as u32);
+    w_u32(out, columns.len() as u32);
+    for col in columns {
+        match col {
+            ColumnData::Bool(v) => {
+                w_u8(out, TAG_BOOL);
+                for &b in v {
+                    if b > 1 {
+                        return Err(corrupt("bool value > 1"));
+                    }
+                    w_u8(out, b);
+                }
+            }
+            ColumnData::Long(v) => {
+                w_u8(out, TAG_LONG);
+                for &x in v {
+                    w_i64(out, x);
+                }
+            }
+            ColumnData::Float(v) => {
+                w_u8(out, TAG_FLOAT);
+                for &x in v {
+                    w_u64(out, x.to_bits());
+                }
+            }
+            ColumnData::SymbolStr(v) => {
+                w_u8(out, TAG_SYMBOL_STR);
+                for item in v {
+                    match item {
+                        None => w_u8(out, 0),
+                        Some(s) => {
+                            if s.contains('\n') || s.contains('\r') {
+                                return Err(corrupt("symbol contains newline"));
+                            }
+                            w_u8(out, 1);
+                            w_str(out, s);
+                        }
+                    }
+                }
+            }
+            ColumnData::Symbol(_) => {
+                return Err(corrupt(
+                    "raw Symbol indexes cannot be logged; use SymbolStr",
+                ))
+            }
+            ColumnData::Timestamp(v) => {
+                w_u8(out, TAG_TIMESTAMP);
+                for &x in v {
+                    w_i64(out, x);
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn parse_date(r: &mut Reader, what: &str) -> Result<Date> {
+    let date_s = r.string()?;
+    Date::parse(&date_s).map_err(|_| corrupt(format!("bad date in {what}: {date_s:?}")))
+}
+
 pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match kind {
@@ -245,71 +450,10 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             columns,
         } => {
             check_name(table)?;
-            if columns.is_empty() {
-                return Err(corrupt("Append with no columns"));
-            }
-            let rows = row_count_of(columns);
-            for c in columns {
-                if c.len() != rows {
-                    return Err(corrupt("Append columns have unequal lengths"));
-                }
-            }
             w_str(&mut out, table);
             w_str(&mut out, &date.to_string());
             w_u64(&mut out, *start_row);
-            w_u32(&mut out, rows as u32);
-            w_u32(&mut out, columns.len() as u32);
-            for col in columns {
-                match col {
-                    ColumnData::Bool(v) => {
-                        w_u8(&mut out, TAG_BOOL);
-                        for &b in v {
-                            if b > 1 {
-                                return Err(corrupt("bool value > 1"));
-                            }
-                            w_u8(&mut out, b);
-                        }
-                    }
-                    ColumnData::Long(v) => {
-                        w_u8(&mut out, TAG_LONG);
-                        for &x in v {
-                            w_i64(&mut out, x);
-                        }
-                    }
-                    ColumnData::Float(v) => {
-                        w_u8(&mut out, TAG_FLOAT);
-                        for &x in v {
-                            w_u64(&mut out, x.to_bits());
-                        }
-                    }
-                    ColumnData::SymbolStr(v) => {
-                        w_u8(&mut out, TAG_SYMBOL_STR);
-                        for item in v {
-                            match item {
-                                None => w_u8(&mut out, 0),
-                                Some(s) => {
-                                    if s.contains('\n') || s.contains('\r') {
-                                        return Err(corrupt("symbol contains newline"));
-                                    }
-                                    w_u8(&mut out, 1);
-                                    w_str(&mut out, s);
-                                }
-                            }
-                        }
-                    }
-                    ColumnData::Symbol(_) => {
-                        return Err(corrupt(
-                            "raw Symbol indexes cannot be logged; use SymbolStr",
-                        ))
-                    }
-                    ColumnData::Timestamp(v) => {
-                        w_u8(&mut out, TAG_TIMESTAMP);
-                        for &x in v {
-                            w_i64(&mut out, x);
-                        }
-                    }
-                }
-            }
+            encode_columns(&mut out, columns)?;
         }
         RecordKind::ClosePartition { table, date } => {
             check_name(table)?;
@@ -349,6 +493,72 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_u32(&mut out, bytes.len() as u32);
             out.extend_from_slice(bytes);
         }
+        RecordKind::TxBegin {
+            txid,
+            table,
+            schema_version,
+            purpose,
+        } => {
+            check_name(table)?;
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *schema_version);
+            w_u8(&mut out, purpose.tag());
+        }
+        RecordKind::TxChunk {
+            txid,
+            chunk_seq,
+            partitions,
+        } => {
+            if partitions.is_empty() {
+                return Err(corrupt("TxChunk with no partitions"));
+            }
+            if partitions.len() > 100_000 {
+                return Err(corrupt("TxChunk with too many partitions"));
+            }
+            w_u64(&mut out, *txid);
+            w_u64(&mut out, *chunk_seq);
+            w_u32(&mut out, partitions.len() as u32);
+            for part in partitions {
+                w_str(&mut out, &part.date.to_string());
+                w_u8(&mut out, part.placement.tag());
+                w_u64(&mut out, part.start_row);
+                encode_columns(&mut out, &part.columns)?;
+            }
+        }
+        RecordKind::TxCommit {
+            txid,
+            table,
+            schema_version,
+            partitions,
+        } => {
+            check_name(table)?;
+            if partitions.len() > 100_000 {
+                return Err(corrupt("TxCommit with too many partitions"));
+            }
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *schema_version);
+            w_u32(&mut out, partitions.len() as u32);
+            for part in partitions {
+                w_str(&mut out, &part.date.to_string());
+                w_u8(&mut out, part.placement.tag());
+                w_u64(&mut out, part.start_row);
+                w_u64(&mut out, part.row_count);
+            }
+        }
+        RecordKind::TxAbort { txid } => {
+            w_u64(&mut out, *txid);
+        }
+    }
+    // TX chunk payload cap (see TX_CHUNK_MAX_PAYLOAD): enforced at
+    // encode so an oversized chunk can never enter the log; decode
+    // enforces the same bound for forged payloads.
+    if matches!(kind, RecordKind::TxChunk { .. }) && out.len() > TX_CHUNK_MAX_PAYLOAD {
+        return Err(corrupt(format!(
+            "TxChunk payload {} exceeds cap {TX_CHUNK_MAX_PAYLOAD}",
+            out.len()
+        )));
     }
     Ok(out)
 }
@@ -371,6 +581,108 @@ fn tag_type(tag: u8) -> Result<ColumnType> {
         TAG_TIMESTAMP => ColumnType::Timestamp,
         other => return Err(corrupt(format!("unknown column tag {other}"))),
     })
+}
+
+/// Decode one column block (`[rows u32][ncols u32]` + per-column
+/// `[tag u8][values…]`), shared by `Append` and `TxPartitionChunk`.
+/// Allocation bounds mirror the Append Finding-7 guards: rows are
+/// never allocated beyond what the remaining payload can hold.
+fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
+    let rows = r.u32()? as usize;
+    let ncols = r.u32()? as usize;
+    if ncols == 0 || ncols > 4096 {
+        return Err(corrupt(format!("column block count {ncols} out of range")));
+    }
+    // Every column carries at least one byte per row, so
+    // rows*ncols must fit the remaining payload before any
+    // rows-sized allocation below.
+    if rows
+        .checked_mul(ncols)
+        .is_none_or(|need| need > r.remaining())
+    {
+        return Err(corrupt(format!(
+            "column block {rows} rows x {ncols} columns exceeds remaining payload {} bytes",
+            r.remaining()
+        )));
+    }
+    let mut columns = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let tag = r.u8()?;
+        // Per-tag minimum bytes/row must also fit what's left.
+        let min_per_row = match tag {
+            TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP => 8,
+            _ => 1,
+        };
+        if rows
+            .checked_mul(min_per_row)
+            .is_none_or(|need| need > r.remaining())
+        {
+            return Err(corrupt(format!(
+                "column block data for {rows} rows exceeds remaining payload {} bytes",
+                r.remaining()
+            )));
+        }
+        let col = match tag {
+            TAG_BOOL => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    let b = r.u8()?;
+                    if b > 1 {
+                        return Err(corrupt("bool value > 1 in log"));
+                    }
+                    v.push(b);
+                }
+                ColumnData::Bool(v)
+            }
+            TAG_LONG => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(r.i64()?);
+                }
+                ColumnData::Long(v)
+            }
+            TAG_FLOAT => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(f64::from_bits(r.u64()?));
+                }
+                ColumnData::Float(v)
+            }
+            TAG_TIMESTAMP => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    v.push(r.i64()?);
+                }
+                ColumnData::Timestamp(v)
+            }
+            TAG_SYMBOL_STR => {
+                // Vec<Option<String>> is 24 B/row against a
+                // 1 B/row wire minimum; reserve fallibly so
+                // an extreme record errors instead of aborting.
+                let mut v = Vec::new();
+                v.try_reserve(rows)
+                    .map_err(|_| corrupt("column block symbol column allocation too large"))?;
+                for _ in 0..rows {
+                    let present = r.u8()?;
+                    if present == 0 {
+                        v.push(None);
+                    } else if present == 1 {
+                        let s = r.string()?;
+                        if s.contains('\n') || s.contains('\r') {
+                            return Err(corrupt("symbol contains newline in log"));
+                        }
+                        v.push(Some(s));
+                    } else {
+                        return Err(corrupt(format!("bad symbol presence byte {present}")));
+                    }
+                }
+                ColumnData::SymbolStr(v)
+            }
+            other => return Err(corrupt(format!("unknown column tag {other}"))),
+        };
+        columns.push(col);
+    }
+    Ok(columns)
 }
 
 pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
@@ -437,100 +749,7 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let date = Date::parse(&date_s)
                 .map_err(|_| corrupt(format!("bad date in Append: {date_s:?}")))?;
             let start_row = r.u64()?;
-            let rows = r.u32()? as usize;
-            let ncols = r.u32()? as usize;
-            if ncols == 0 || ncols > 4096 {
-                return Err(corrupt(format!("Append column count {ncols} out of range")));
-            }
-            // Finding 7: every column carries at least one byte per
-            // row, so rows*ncols must fit the remaining payload
-            // before any rows-sized allocation below.
-            if rows
-                .checked_mul(ncols)
-                .is_none_or(|need| need > r.remaining())
-            {
-                return Err(corrupt(format!(
-                    "Append {rows} rows x {ncols} columns exceeds remaining payload {} bytes",
-                    r.remaining()
-                )));
-            }
-            let mut columns = Vec::with_capacity(ncols);
-            for _ in 0..ncols {
-                let tag = r.u8()?;
-                // Per-tag minimum bytes/row must also fit what's left.
-                let min_per_row = match tag {
-                    TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP => 8,
-                    _ => 1,
-                };
-                if rows
-                    .checked_mul(min_per_row)
-                    .is_none_or(|need| need > r.remaining())
-                {
-                    return Err(corrupt(format!(
-                        "Append column data for {rows} rows exceeds remaining payload {} bytes",
-                        r.remaining()
-                    )));
-                }
-                let col = match tag {
-                    TAG_BOOL => {
-                        let mut v = Vec::with_capacity(rows);
-                        for _ in 0..rows {
-                            let b = r.u8()?;
-                            if b > 1 {
-                                return Err(corrupt("bool value > 1 in log"));
-                            }
-                            v.push(b);
-                        }
-                        ColumnData::Bool(v)
-                    }
-                    TAG_LONG => {
-                        let mut v = Vec::with_capacity(rows);
-                        for _ in 0..rows {
-                            v.push(r.i64()?);
-                        }
-                        ColumnData::Long(v)
-                    }
-                    TAG_FLOAT => {
-                        let mut v = Vec::with_capacity(rows);
-                        for _ in 0..rows {
-                            v.push(f64::from_bits(r.u64()?));
-                        }
-                        ColumnData::Float(v)
-                    }
-                    TAG_TIMESTAMP => {
-                        let mut v = Vec::with_capacity(rows);
-                        for _ in 0..rows {
-                            v.push(r.i64()?);
-                        }
-                        ColumnData::Timestamp(v)
-                    }
-                    TAG_SYMBOL_STR => {
-                        // Vec<Option<String>> is 24 B/row against a
-                        // 1 B/row wire minimum; reserve fallibly so
-                        // an extreme record errors instead of aborting.
-                        let mut v = Vec::new();
-                        v.try_reserve(rows)
-                            .map_err(|_| corrupt("Append symbol column allocation too large"))?;
-                        for _ in 0..rows {
-                            let present = r.u8()?;
-                            if present == 0 {
-                                v.push(None);
-                            } else if present == 1 {
-                                let s = r.string()?;
-                                if s.contains('\n') || s.contains('\r') {
-                                    return Err(corrupt("symbol contains newline in log"));
-                                }
-                                v.push(Some(s));
-                            } else {
-                                return Err(corrupt(format!("bad symbol presence byte {present}")));
-                            }
-                        }
-                        ColumnData::SymbolStr(v)
-                    }
-                    other => return Err(corrupt(format!("unknown append column tag {other}"))),
-                };
-                columns.push(col);
-            }
+            let columns = decode_columns(&mut r)?;
             RecordKind::Append {
                 table,
                 date,
@@ -589,6 +808,105 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let bytes = r.take(len)?.to_vec();
             RecordKind::RaftMembership { bytes }
         }
+        KIND_TX_BEGIN => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let schema_version = r.u64()?;
+            let purpose = TxPurpose::from_tag(r.u8()?)?;
+            RecordKind::TxBegin {
+                txid,
+                table,
+                schema_version,
+                purpose,
+            }
+        }
+        KIND_TX_CHUNK => {
+            if payload.len() > TX_CHUNK_MAX_PAYLOAD {
+                return Err(corrupt(format!(
+                    "TxChunk payload {} exceeds cap {TX_CHUNK_MAX_PAYLOAD}",
+                    payload.len()
+                )));
+            }
+            let txid = r.u64()?;
+            let chunk_seq = r.u64()?;
+            let count = r.u32()? as usize;
+            if count == 0 || count > 100_000 {
+                return Err(corrupt(format!(
+                    "TxChunk partition count {count} out of range"
+                )));
+            }
+            // Each partition needs >= 21 bytes (date len+bytes,
+            // placement, start_row, rows+ncols); bound the
+            // allocation before reserving.
+            if count.checked_mul(8).is_none_or(|need| need > r.remaining()) {
+                return Err(corrupt(format!(
+                    "TxChunk partition count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let date = parse_date(&mut r, "TxChunk")?;
+                let placement = TxPlacement::from_tag(r.u8()?)?;
+                let start_row = r.u64()?;
+                let columns = decode_columns(&mut r)?;
+                partitions.push(TxPartitionChunk {
+                    date,
+                    placement,
+                    start_row,
+                    columns,
+                });
+            }
+            RecordKind::TxChunk {
+                txid,
+                chunk_seq,
+                partitions,
+            }
+        }
+        KIND_TX_COMMIT => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let schema_version = r.u64()?;
+            let count = r.u32()? as usize;
+            if count > 100_000 {
+                return Err(corrupt(format!(
+                    "TxCommit partition count {count} out of range"
+                )));
+            }
+            // Each partition needs >= 21 bytes (date, placement,
+            // start_row, row_count); bound the allocation first.
+            if count.checked_mul(8).is_none_or(|need| need > r.remaining()) {
+                return Err(corrupt(format!(
+                    "TxCommit partition count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let date = parse_date(&mut r, "TxCommit")?;
+                let placement = TxPlacement::from_tag(r.u8()?)?;
+                let start_row = r.u64()?;
+                let row_count = r.u64()?;
+                partitions.push(TxPartitionCommit {
+                    date,
+                    placement,
+                    start_row,
+                    row_count,
+                });
+            }
+            RecordKind::TxCommit {
+                txid,
+                table,
+                schema_version,
+                partitions,
+            }
+        }
+        KIND_TX_ABORT => {
+            let txid = r.u64()?;
+            RecordKind::TxAbort { txid }
+        }
         other => return Err(corrupt(format!("unknown record kind {other}"))),
     };
     r.finish()?;
@@ -645,6 +963,134 @@ mod tests {
         p.push(TAG_LONG);
         p.extend_from_slice(&[0u8; 50]);
         assert!(decode_payload(KIND_APPEND, &p).is_err());
+    }
+
+    #[test]
+    fn tx_records_roundtrip() {
+        let date = Date::parse("2026.12.11").expect("date");
+        let cases: Vec<(u8, RecordKind)> = vec![
+            (
+                KIND_TX_BEGIN,
+                RecordKind::TxBegin {
+                    txid: 42,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    purpose: TxPurpose::Copy,
+                },
+            ),
+            (
+                KIND_TX_CHUNK,
+                RecordKind::TxChunk {
+                    txid: 42,
+                    chunk_seq: 3,
+                    partitions: vec![TxPartitionChunk {
+                        date,
+                        placement: TxPlacement::Segment,
+                        start_row: 7,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![10, 20]),
+                            ColumnData::SymbolStr(vec![Some("AAPL".into()), None]),
+                            ColumnData::Float(vec![1.5, 2.5]),
+                        ],
+                    }],
+                },
+            ),
+            (
+                KIND_TX_COMMIT,
+                RecordKind::TxCommit {
+                    txid: 42,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    partitions: vec![
+                        TxPartitionCommit {
+                            date,
+                            placement: TxPlacement::InPlace,
+                            start_row: 5,
+                            row_count: 9,
+                        },
+                        TxPartitionCommit {
+                            date: Date::parse("2026.12.12").expect("date"),
+                            placement: TxPlacement::NewPartition,
+                            start_row: 0,
+                            row_count: 2,
+                        },
+                    ],
+                },
+            ),
+            (KIND_TX_ABORT, RecordKind::TxAbort { txid: 42 }),
+        ];
+        for (byte, kind) in cases {
+            assert_eq!(kind_byte_of(&kind), byte);
+            let payload = encode_payload(&kind).expect("encode");
+            let back = decode_payload(byte, &payload).expect("decode");
+            assert_eq!(format!("{back:?}"), format!("{kind:?}"), "kind {byte}");
+        }
+    }
+
+    #[test]
+    fn tx_chunk_payload_cap_enforced_both_ways() {
+        // Encode: a chunk whose payload would exceed the cap is
+        // refused (the COPY frontend must split smaller — A3).
+        let big = RecordKind::TxChunk {
+            txid: 1,
+            chunk_seq: 0,
+            partitions: vec![TxPartitionChunk {
+                date: Date::parse("2026.12.11").expect("date"),
+                placement: TxPlacement::InPlace,
+                start_row: 0,
+                columns: vec![ColumnData::Long(vec![0; TX_CHUNK_MAX_PAYLOAD / 8 + 1])],
+            }],
+        };
+        assert!(
+            encode_payload(&big).is_err(),
+            "oversized TxChunk must fail encode"
+        );
+        // Decode: a forged oversized payload is corruption even if
+        // it is internally well-formed. Build one just over the cap
+        // via a small chunk padded with a huge timestamp column is
+        // impossible post-cap at encode, so hand-roll: take a valid
+        // small chunk payload and append trailing bytes inside a
+        // fresh frame — decode must reject on length before parsing
+        // contents (finish() would catch trailing bytes anyway, but
+        // length-first keeps the bound independent of contents).
+        let small = RecordKind::TxChunk {
+            txid: 1,
+            chunk_seq: 0,
+            partitions: vec![TxPartitionChunk {
+                date: Date::parse("2026.12.11").expect("date"),
+                placement: TxPlacement::InPlace,
+                start_row: 0,
+                columns: vec![ColumnData::Long(vec![1])],
+            }],
+        };
+        let mut p = encode_payload(&small).expect("encode small");
+        p.resize(TX_CHUNK_MAX_PAYLOAD + 1, 0);
+        assert!(
+            decode_payload(KIND_TX_CHUNK, &p).is_err(),
+            "oversized TxChunk payload must fail decode"
+        );
+    }
+
+    #[test]
+    fn tx_decode_rejects_unknown_placement_and_purpose() {
+        // placement byte 9 in a minimal TxCommit payload.
+        let mut p = Vec::new();
+        w_u64(&mut p, 1);
+        w_str(&mut p, "t");
+        w_u64(&mut p, 1);
+        w_u32(&mut p, 1);
+        w_str(&mut p, "2026.12.11");
+        p.push(9);
+        w_u64(&mut p, 0);
+        w_u64(&mut p, 1);
+        assert!(decode_payload(KIND_TX_COMMIT, &p).is_err());
+        // purpose byte 7 in TxBegin.
+        let mut p = Vec::new();
+        w_u64(&mut p, 1);
+        w_str(&mut p, "t");
+        w_u64(&mut p, 1);
+        p.push(7);
+        assert!(decode_payload(KIND_TX_BEGIN, &p).is_err());
     }
 
     #[test]

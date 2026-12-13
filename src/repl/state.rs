@@ -188,6 +188,18 @@ struct Inner {
     node_id: String,
     applied_seq: u64,
     last_write_seq: u64,
+    /// Blocked-`applied_seq` watermark (design §5.2): while an
+    /// atomic-COPY transaction is open, `applied_seq` must never
+    /// advance to or past the earliest seq of a still-open tx
+    /// (its `TX_BEGIN`, or failing that its first `TX_CHUNK`), so
+    /// restart replay always rebuilds the tx registry from the
+    /// log alone. `0` = unbounded (no open tx). In-memory only —
+    /// derived from the persisted (already-blocked) `applied_seq`
+    /// plus WAL replay / the Raft startup scan. Every
+    /// `set_applied*` upward path clamps to
+    /// `blocked_before_seq - 1`; `last_write_seq` is never clamped
+    /// (it tracks leader writes, not applied effects).
+    blocked_before_seq: u64,
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
     wal: Option<Arc<Wal>>,
@@ -242,6 +254,7 @@ impl ReplState {
             node_id: config.node_id.clone(),
             applied_seq: 0,
             last_write_seq: 0,
+            blocked_before_seq: 0,
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
             wal: None,
@@ -574,6 +587,34 @@ impl ReplState {
         }
         Ok(())
     }
+    /// Clamp an upward `applied_seq` move to the blocked watermark
+    /// (design §5.2): never at or past `blocked_before_seq` while a
+    /// transaction is open. `blocked_before_seq == 0` is unbounded.
+    fn clamp_applied(g: &Inner, seq: u64) -> u64 {
+        if g.blocked_before_seq > 0 {
+            seq.min(g.blocked_before_seq.saturating_sub(1))
+        } else {
+            seq
+        }
+    }
+
+    /// Current blocked watermark (`0` = no open transaction; see
+    /// the `Inner::blocked_before_seq` field docs).
+    pub fn blocked_before_seq(&self) -> u64 {
+        self.lock_inner().blocked_before_seq
+    }
+
+    /// Set the blocked watermark from the apply layer's tx
+    /// registry (earliest still-open tx first seq, or `0`). Called
+    /// by TX apply/recovery paths whenever the open-tx set changes.
+    pub fn set_blocked_before(&self, seq: u64) {
+        {
+            let mut g = self.lock_inner();
+            g.blocked_before_seq = seq;
+        }
+        self.changed.notify_all();
+    }
+
     /// Advance `applied_seq` in memory only. The persisted value is
     /// written lazily (role/term changes, snapshot install, replay
     /// completion, explicit [`Self::persist_state`]): the WAL is the
@@ -581,9 +622,11 @@ impl ReplState {
     /// crash recovery never depends on a per-record state fsync.
     /// (Phase 5a fsynced + renamed `.repl_state` up to three times per
     /// applied record, which dominated single-statement latency.)
+    /// The advance is clamped to the blocked watermark (§5.2).
     pub fn set_applied(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
+            let seq = Self::clamp_applied(&g, seq);
             if seq > g.applied_seq {
                 g.applied_seq = seq;
             }
@@ -593,11 +636,14 @@ impl ReplState {
     }
 
     /// Advance applied + last-write seqs together, in memory only.
+    /// Only the applied advance is clamped to the blocked watermark
+    /// (§5.2); `last_write_seq` always tracks the leader's write.
     pub fn set_applied_and_last_write(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
-            if seq > g.applied_seq {
-                g.applied_seq = seq;
+            let clamped = Self::clamp_applied(&g, seq);
+            if clamped > g.applied_seq {
+                g.applied_seq = clamped;
             }
             if seq > g.last_write_seq {
                 g.last_write_seq = seq;
@@ -612,10 +658,14 @@ impl ReplState {
     /// where local state is discarded wholesale and the persisted
     /// watermark must not keep claiming entries the log no longer
     /// has; the node then re-syncs from the leader's snapshot.
+    /// Also clears the blocked watermark: the log it referred to is
+    /// gone, and the engine-side tx registry is reset on the same
+    /// wholesale-restart paths (snapshot swap / process restart).
     pub fn force_set_applied_persisted(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
             g.applied_seq = seq;
+            g.blocked_before_seq = 0;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -624,10 +674,13 @@ impl ReplState {
 
     /// Advance `applied_seq` and fsync the persisted state. Used by
     /// snapshot install, where the snapshot seq becomes the new base
-    /// and a stale persisted value would misdirect replay.
+    /// and a stale persisted value would misdirect replay. The
+    /// advance is clamped to the blocked watermark (§5.2); install
+    /// paths clear the watermark (registry reset) before calling.
     pub fn set_applied_persisted(&self, seq: u64) -> Result<()> {
         {
             let mut g = self.lock_inner();
+            let seq = Self::clamp_applied(&g, seq);
             if seq > g.applied_seq {
                 g.applied_seq = seq;
             }

@@ -1101,6 +1101,16 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
+        // Blocked applied_seq clamp (design §5.2): never purge at or
+        // past the earliest seq of a still-open TX — restart replay
+        // must rebuild the tx registry from the log. Snapshot-gated
+        // purge targets are normally `<= applied` (already blocked),
+        // so this is defensive: refuse (pretend success; a later
+        // purge after the tx resolves reclaims the space).
+        let blocked = self.state.blocked_before_seq();
+        if blocked > 0 && log_id.index.saturating_add(1) >= blocked {
+            return Ok(());
+        }
         let wal = get_wal(&self.state)?;
         // Phase 7f: persist the purged marker BEFORE compacting the
         // WAL. The old order (compact, then persist) had a crash
@@ -3301,6 +3311,12 @@ pub async fn start_raft_node(
     if let Some(wal) = state.wal() {
         wal.sync()?;
     }
+    // Design §2.4 step 4 (Raft form): truncate still-open tx tails
+    // above the persisted blocked `applied_seq` before visible
+    // seeding / SM re-apply, and pin the blocked watermark so no
+    // setter advances past the open txs until re-apply rebuilds
+    // the registry (see `Engine::recover_open_txs_from_wal`).
+    engine.recover_open_txs_from_wal()?;
     // Effective timing floors. Floor the heartbeat at 150ms (the
     // production default): openraft derives the AppendEntries RPC
     // TTL from the heartbeat interval, and a very small heartbeat
