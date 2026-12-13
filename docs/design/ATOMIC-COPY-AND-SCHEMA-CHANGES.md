@@ -17,10 +17,22 @@ no behaviour by itself.
   rename table; repair partitions missing a column; list/find columns;
   set/remove column attributes. Nothing beyond that list is designed here.
 
-Both designs share one on-disk mechanism — **staging + generations + a
-single commit marker + roll-forward recovery** — because both are
+Both designs share one mechanism — **bytes land invisibly beyond an
+in-memory visible watermark, one durable commit marker decides, then
+the watermark publishes all partitions together** — because both are
 multi-partition changes that must appear atomically. Section 2 defines
-that shared mechanism; Sections 3 and 4 specialise it.
+that shared mechanism (including, in §2.7, the fsync/byte budget that
+constrains it: INSERT pays nothing extra, COPY stays within 10% of
+today's rows/s); Sections 3 and 4 specialise it. Design A (COPY) lands
+first and independently; Design B (ALTER) builds on it afterwards
+(§10).
+
+Revision note: draft 1 staged every write through segment files behind
+a persistent per-partition `.rows` checkpoint. Review established that
+this is both too slow (a segment write + merge copy per row) and
+fragile (a checkpoint file some writer path forgets can delete
+committed rows). This revision drops `.rows` entirely (§2.3) and makes
+segment staging only the contended fallback (§2.1).
 
 ---
 
@@ -87,9 +99,17 @@ hooks; it does not duplicate them.
 
 Conclusion: multi-row INSERT is *log*-atomic in replicated modes and
 *prefix-visible* during apply; standalone it is neither. Design A fixes
-visibility for INSERT as a side effect by routing it through the same
-staged-commit mechanism (it is the "shared mechanism" the task asks
-for), while preserving executemany prefix semantics per execute.
+INSERT *visibility* as a side effect without changing its write path:
+the statement's bytes are written exactly as today, and visibility is
+published by advancing the in-memory per-partition watermark only
+after the whole statement has been applied (§2.3, §3.6). A single
+statement that is already atomic in the log needs no staging — only a
+watermark. Standalone INSERT crash-atomicity is *not* claimed (no
+journal per statement; §2.7 budgets zero added fsyncs for INSERT): a
+standalone crash mid-INSERT keeps today's min-length recovery
+semantics, prefix included. Replicated INSERT crash-atomicity comes
+from WAL redo, as today. Executemany prefix semantics per execute are
+preserved (§3.6).
 
 ### 1.3 `BEGIN`/`COMMIT`/`ROLLBACK` today (unchanged by this design)
 
@@ -222,126 +242,252 @@ committed INSERT today.
 
 ---
 
-## 2. Shared mechanism: staged segments, generations, one commit marker
+## 2. Shared mechanism: invisible bytes, one commit marker, watermark publish
 
-Both features are: *prepare new bytes/files without publishing them,
-fsync, record one durable commit decision, then publish by flipping
-pointers, with idempotent roll-forward on recovery.* The pieces:
+Both features are: *land new bytes invisibly (beyond the visible
+watermark, in staging files, or in a staging generation), record one
+durable commit decision, then publish by advancing the in-memory
+watermark / flipping pointers, with idempotent roll-forward on
+recovery.* The pieces. The governing constraint is write cost (§2.7):
+the common path adds **no** extra byte passes and **no** extra fsyncs
+over today; staging overhead is paid only where a partition is new or
+contended.
 
-### 2.1 Staging (never visible)
+### 2.1 Placement modes: where invisible bytes land
 
-- **Append staging (Design A, and INSERT):** new row bytes are written
-  to per-partition **segment files** named
-  `.seg-<txid>--<column>` in the partition root
-  (`<root>/<date>/<table>/`). `txid` is a filesystem-safe unique id
-  (`<pid>-<counter>-<noncehex>`, nonce from the existing
-  `net::random_nonce` helper). Segment files are suffix-appended chunk
-  by chunk (`OpenOptions::append` per flush, closed between flushes, so
-  the number of open handles is O(schema) not O(partitions × schema)).
-  They are **never** read by queries: `Partition` only ever opens files
-  named exactly `<column>` in the live generation dir.
-- **Schema staging (Design B):** a full new **generation directory**
-  `.alter-tmp-<txid>` inside each touched partition root, containing
-  the post-ALTER column files (hardlinks where unchanged, freshly
-  written files where transformed — §4.3). Never visible until flipped.
-- Staging writes are fsynced **dictionary-first** (intern symbols →
-  flush dictionary if dirty → write segment/generation files → fsync
-  them), matching the storage-correctness ordering. In WAL/Raft modes
-  the log replay can re-intern and heal a torn dictionary tail even if
-  this ordering slipped; in standalone mode the ordering is what makes
-  the commit marker meaningful.
+New row bytes land in exactly one of three placements per partition,
+chosen when the partition is first touched by a COPY (recorded in the
+commit payload, §5.1, so followers/recovery make the identical choice):
+
+1. **`InPlace` (existing partition, writer held) — the common case.**
+   The COPY acquires the partition's append token (§2.5) and appends
+   chunk bytes directly to the live column files **beyond the visible
+   watermark**, via the existing `PartitionWriter`/`flush_buffers`
+   path. Bytes are written exactly once — the same single pass as
+   today. Readers cannot see them: every snapshot carries the old
+   watermark and readers slice `[0, watermark)` (§2.3). Abort =
+   `set_len(watermark × width)` per column (§2.6). No segment files,
+   no merge copy, no extra fsyncs.
+2. **`NewPartition` (partition has 0 visible rows) — rename-into-place,
+   v1.** Chunk bytes are appended to column files inside a staging
+   generation dir `.copy-tmp-<txid>` in the partition root (created
+   on first touch; the partition root itself may be created for this
+   purpose — an unindexed stray dir is invisible to discovery until
+   it holds a live generation). At commit the staging dir is renamed
+   to the next `gen-%06d` and `CURRENT` flipped, exactly like seal
+   (`atomic_write_current`, `src/cluster.rs:441-583`). Commit cost is
+   metadata-only: fsync staging files once (O(cols)), rename, flip.
+   No merge copy. This also covers the epoch partition created empty
+   by CREATE (`ensure_epoch_partition`, `catalog.rs:1107`): visible
+   rows are 0, so gen-1 replaces the empty gen-0 files.
+3. **`Segment` (contended fallback only).** If the append token for an
+   existing partition is held by another writer when a COPY first
+   touches it, that partition's chunks go to segment files
+   `.seg-<txid>--<column>` in the partition root (suffix-appended per
+   chunk flush, handles opened/closed per flush — O(schema) handles,
+   not O(partitions × schema)). At commit, once the token frees, the
+   segments merge-append at the then-current watermark end. This is
+   the *only* placement with a merge copy (one extra read+write of
+   the delta), paid only by contended partitions. Segment chunk
+   applies fsync the segment files (contended path only; §2.7) so a
+   WAL commit record can never reference non-durable segment bytes on
+   a follower.
+
+Single-statement INSERT uses **none** of these placements as staging:
+it appends in place as today (token acquired for the statement's
+apply duration if contended — §3.6) and publishes at statement end.
+
+**Schema staging (Design B)** is unchanged in kind: a full new
+generation directory `.alter-tmp-<txid>` per touched partition,
+hardlinks where unchanged, fresh files where transformed, flipped at
+commit (§4.3). ALTER is rare and infrequent; its build cost is
+accounted in §8, not §2.7.
+
+Dictionary ordering for all placements matches storage-correctness:
+intern symbols → flush dictionary if dirty → write column/segment/
+staging bytes. In WAL/Raft modes replay can re-intern and heal a torn
+dictionary tail; standalone, the ordering is what makes the commit
+marker meaningful.
 
 ### 2.2 The single commit marker
 
-Exactly one durable record decides "this change happened":
+Exactly one durable record decides "this change happened". Crucially,
+for INSERT the marker already exists today — no new marker is added:
 
-| Mode | Marker |
-|---|---|
-| Manual replication | WAL `Batch` frame containing `TX_COMMIT` / `ALTER_TABLE` (§5), fsynced per `WalSync` before apply |
-| Raft | one Raft log entry (`RaftData` = `[kind][payload]`), committed by quorum, seq = WAL seq |
-| Standalone | journal file `<root>/.tx/commit-<txid>` (or `alter-<txid>`), written temp+fsync+rename into `.tx/`, then `.tx/` dir fsynced |
+| Mode | INSERT marker (unchanged) | COPY marker | ALTER marker |
+|---|---|---|---|
+| Standalone | *none* (bytes + watermark publish; §2.7) | journal `<root>/.tx/copy-<txid>` (length+CRC framed append records; torn tail parses as absent): `BEGIN` record fsynced before the first in-place chunk to each newly touched partition, `COMMIT` record appended+fsynced at CopyDone after column fsyncs | journal `<root>/.tx/alter-<txid>` (§4.3) |
+| Manual replication | WAL `Batch` frame (group-commit fsync, as today) | WAL `TX_COMMIT` record (§5), one group-commit fsync at CopyDone | WAL `ALTER_TABLE` (§5) |
+| Raft | one `Batch` Raft entry (as today) | one `TX_COMMIT` Raft entry at CopyDone | one `ALTER_TABLE` Raft entry |
 
-The marker payload carries everything roll-forward needs: txid, table,
-schema version(s), and per-partition `(date, start_row, row_count)`
-for appends, or the full final schema + op list for ALTER (§4.3, §5).
+The COPY/ALTER marker payload carries everything roll-forward needs:
+txid, table, schema version, and per-partition
+`(date, placement, start_row, row_count, staging_name)` for appends
+(`start_row` = allocation for `InPlace`; for `Segment`/`NewPartition`
+the range is allocated at commit apply from the visible map in log
+order and the payload's counts are authoritative), or the full final
+schema + op list for ALTER (§4.3, §5).
+
 Rules:
 
-1. **Nothing is published before the marker is durable.** Staging may
-   be partially or fully written; without a marker the change does not
-   exist and recovery deletes staging.
+1. **Nothing is published before the marker is durable** (standalone
+   INSERT excepted — it has no marker and claims no crash atomicity,
+   §1.2). Invisible bytes may be partially or fully written; without
+   a marker the change does not exist and recovery truncates/GCs it.
 2. **Publishing is roll-forward only.** After the marker, recovery (or
-   the live committer) *completes* the change: merge segments into live
-   column files, flip `CURRENT`s / rewrite `.schema`s, update visible
-   checkpoints, swap the in-memory catalog handle. Every step is
-   idempotent and keyed off lengths/versions already on disk, so a
-   crash at any point resumes where it left off.
-3. **Segment/generation files are retained until publishing completes**
-   and only then deleted (best-effort; Windows may refuse while mapped
-   — segments are never mapped, so deletion normally succeeds;
-   superseded generations follow the existing deferred-cleanup rule).
+   the live committer) *completes* the change: rename staging
+   generations into place, merge segments (contended only), flip
+   `CURRENT`s / rewrite `.schema`s, advance the visible map, swap the
+   in-memory catalog handle. Every step is idempotent and keyed off
+   lengths/versions/marker presence already on disk, so a crash at
+   any point resumes where it left off.
+3. **Staging files are retained until publishing completes** and only
+   then deleted (best-effort; staging files are never mapped, so
+   deletion normally succeeds on Windows; superseded generations
+   follow the existing deferred-cleanup rule).
 
-### 2.3 Visible-rows checkpoint: `.rows`
+### 2.3 Visibility: in-memory visible map — no persistent `.rows` (dropped)
 
-File lengths can no longer be the authority for "how many rows are
-visible" (a merge in progress has grown files whose new rows must not
-count yet). Add a per-partition checkpoint file `.rows` at the
-partition root, rewritten atomically (temp+fsync+rename+dir fsync,
-same pattern as `CURRENT`):
+**There is no persistent visible-rows checkpoint.** Draft 1's `.rows`
+file is dropped: it was rewritten best-effort at publish time, so any
+writer path that forgot it (library `Table::append`, the offline
+converter, a restore, an older binary) would leave a stale checkpoint
+that recovery would trust to truncate committed rows away. A
+checkpoint that can delete committed data when forgotten is worse
+than no checkpoint. Visibility is instead:
 
-```text
-rows=<visible row count>
-gen=<live generation dir name, or "-" for legacy root>
-schema_version=<n>
-seq=<last applied commit/WAL seq reflected here>
-```
+- **In memory:** `DiskTable` gains
+  `visible: Mutex<HashMap<Date, u64>>` (per-table), loaded at open
+  (§2.4), advanced only at publish under `publish_lock` (§2.5).
+  `DiskTable::snapshot` (`catalog.rs:577`, via
+  `TableHandle::disk_snapshot:921`) takes the snapshot row count from
+  the map instead of live file lengths, and validates *storage dir
+  unchanged and physical length ≥ map count* (an in-place tail beyond
+  the watermark is expected and invisible). Writers
+  (`row_count_for_date`, positional apply) read allocated ranges from
+  the map + their token reservation, never raw lengths — this is what
+  makes concurrent invisible appends safe for `start_row` allocation.
+  Cached-template fast path is unaffected in shape: publish bumps the
+  per-date generation (`note_append`, `catalog.rs:537`) *after*
+  advancing the map, so a cached template at the old generation keeps
+  serving the old watermark until refreshed, and refresh reads the
+  map (under the disk lock) rather than `live_row_count()`. The
+  capacity-0 path (`catalog.rs:578`) likewise reads the map.
+- **On disk, the authorities are the ones that already exist:**
+  WAL/Raft commit records and snapshot manifests in replicated modes;
+  COPY/ALTER journals plus physical files in standalone mode (§2.4
+  derives the map from them at open). No new per-partition file is
+  rewritten on any write path, so no write path can forget it.
 
-- `DiskTable::snapshot` (the single choke point via
-  `TableHandle::disk_snapshot`, `catalog.rs:921`) validates against
-  `.rows` (`gen` must equal `resolve_storage_dir(...)`, row count must
-  equal the checkpoint) instead of raw live file lengths.
-- `.rows` is a *checkpoint cache*, updated at publish time (in-memory
-  visible map first, under the publish lock — §2.5; file rewrite after
-  the lock is released, best-effort). The commit marker is retained
-  until the `.rows` rewrite for every touched partition is durable.
-  Recovery derives truth as: start from `.rows`, then roll forward any
-  marker with seq > `.rows.seq`. Legacy directories without `.rows`:
-  visible = min common column length (today's `recover_partition_dir`
-  semantics), checkpoint written during recovery-on-open.
-- In-memory: `DiskTable` gains a `visible: HashMap<Date, VisibleState>`
-  mirroring `.rows`, loaded at open, updated at publish under the
-  publish lock. Writers (`row_count_for_date`, positional apply)
-  read the visible map, never raw lengths — this is what makes
-  concurrent staging invisible to `start_row` allocation (§2.5).
+**Why commit markers + WAL + the in-memory map are enough** (the
+question review asked to be shown, not asserted):
+
+- *Replicated:* every published range is justified by a commit record
+  in the log (`TX_COMMIT`, legacy `Append` in a `Batch`, `ALTER_TABLE`,
+  snapshot manifest seq). Recovery replays the log from the blocked
+  `applied_seq` (§2.4) and rebuilds the map by publishing exactly the
+  committed ranges, truncating in-place tails of txs that never
+  committed. Physical tails of committed txs already in place verify
+  against the commit payload's `start_row + row_count`; tails of
+  segment/new-partition txs are (re)materialised from retained staging
+  or WAL chunk payloads. A snapshot-installed node starts from the
+  manifest's visible map (§5.4) — a point-in-time record written
+  under the snapshot lock, not a best-effort per-write checkpoint, so
+  it cannot be stale in the `.rows` sense.
+- *Standalone:* committed INSERTs are exactly the physical files after
+  min-length torn-tail truncation (today's semantics — nothing new to
+  forget). Committed COPYs are justified by their journal `COMMIT`
+  record; uncommitted COPY tails are truncated to the journal `BEGIN`
+  record's per-partition `start_row`s (§2.4). ALTERs by their journal
+  marker, rolled forward from staging generations that were fsynced
+  before the marker.
+- *A stale file can never delete committed rows* because no file
+  stores the watermark. The only truncations recovery performs are:
+  (a) min-common-length (today's rule; can only drop a torn final
+  batch whose columns disagree — by construction below every
+  committed statement's length, since a committed statement's column
+  writes are flushed before its publish/marker), (b) uncommitted
+  in-place COPY tails, bounded by a journal/WAL `BEGIN`+chunk record
+  that predates any later committed writer to that partition (token
+  exclusivity, §2.5 — no committed row can exist beyond an
+  uncommitted tx's start in the same partition), and (c) snapshot
+  install truncation to the manifest map, immediately followed by WAL
+  replay that re-appends anything committed after the manifest seq.
+
+**Every write path** (so reviewers can check none needs to maintain a
+checkpoint — there is none to maintain):
+
+| Write path | Publishes how |
+|---|---|
+| `Table::append` / `append_columns_data` / `append_rows` (`table.rs:454`, `catalog.rs:1073/1018`) | caller (apply layer / standalone committer) advances map after the call returns; map lives on `DiskTable`, these paths never touch files beyond physical end |
+| Legacy `apply_append` (`apply.rs:190`) | positional vs physical length as today; Batch publish after last entry (§3.6) |
+| Seal / cluster generation build (`cluster.rs:453`) | row counts invariant; `CURRENT` flip is the commit; map unchanged |
+| Offline converter (`admin cluster`, `esuyo-server.rs:532`) | runs on a stopped directory; writes generations + `CURRENT` via the same seal code; next open derives map from physical files (no WAL/journal → legacy rule) |
+| Snapshot install (`snapshot.rs`) | map = manifest visible map (§5.4), then WAL replay publishes |
+| Backup restore (`ops.rs:2041`) | tree copy incl. WAL/journals if present; first open = normal recovery (§2.4) |
+| Older binary | unsupported on new directories (stop-all upgrade, §12/§7) — it cannot be a writer path at all |
+| Recovery truncation (`recover_partition_dir`) | truncates physical files only per rules (a)–(c) above; never consults a watermark file |
 
 ### 2.4 Recovery order on open (extends storage-correctness `recover_all`)
 
-Under the data-directory writer lock (storage-correctness), in order:
+Under the data-directory writer lock (storage-correctness), in order.
+The visible map is built by this procedure — it is *derived*, never
+read from a checkpoint file:
 
 1. Dictionary torn-tail recovery (`recover_dictionary_file`).
-2. **Standalone journals** in `<root>/.tx/`: for each marker in seq
-   order, roll forward (merge staged segments / flip ALTER generations
-   / rewrite `.schema`s / rename table dirs), updating `.rows`, then
-   delete marker + staging. A marker whose staging files are missing/
-   short is corruption (`CorruptLog`-style hard error at open) — it was
-   fsynced only after staging fsyncs completed, so this means external
-   damage, not a crash window.
-3. **WAL replay decision** (replicated modes): `applied_seq` only
-   advances after a commit record's merge/publish completes (§5), so
-   replay naturally re-executes any interrupted roll-forward.
-   `TX_COMMIT`/`ALTER_TABLE` apply is redo-from-marker, not
-   redo-from-log-position guesses.
-4. Orphan GC: delete `.seg-<txid>--*` files and `.alter-tmp-<txid>`
-   dirs whose txid has no marker (standalone) or whose `TX_BEGIN` has
-   no `TX_COMMIT` at or below the replayed `applied_seq` (replicated);
-   delete superseded generations via the existing
-   `cleanup_partition_generations`. On Windows, files still mapped by
-   the *previous* process are gone by the time a new process recovers
-   (writer lock), so GC succeeds here even when live cleanup failed.
-5. Existing per-partition torn-append recovery, generalised: truncate
-   column files to the **visible checkpoint** (not merely min-length)
-   when `.rows` exists; min-length rule only for legacy partitions
-   without `.rows`. Storage-correctness' refusals (truncate more than
-   a torn batch = hard error) still apply on top.
+2. **Per-partition physical truncation to min common length**
+   (today's `recover_partition_dir`, generalised to the live
+   generation). This bounds every file at its physical end and drops
+   torn final elements. The resulting lengths are the *provisional*
+   map (`phys[date]`); tx-aware steps below only lower them (abort
+   truncation) or set them absolutely from commit payloads.
+3. **Standalone journals** in `<root>/.tx/`, processed in journal
+   creation order (a monotonic counter in the filename):
+   - `ALTER`/`RENAME` markers (§4): roll forward (flip generations /
+     rewrite `.schema`s / rename dirs), map row counts unchanged.
+   - `COPY` with `COMMIT`: roll forward per placement — `InPlace`:
+     verify physical length == commit end (columns were fsynced
+     before the `COMMIT` record), set map = end; `NewPartition`:
+     rename staging gen + flip `CURRENT` if not yet done, map = count;
+     `Segment`: merge-append segments at map end (idempotent length
+     check), map = end. Then delete journal + staging. A `COMMIT`
+     whose fsynced staging is missing/short is corruption (hard error
+     at open) — it was fsynced before the marker, so this is external
+     damage, not a crash window.
+   - `COPY` with only `BEGIN` (no `COMMIT`): truncate each listed
+     partition's in-place column files to its journal `start_row`
+     (§2.3 rule (b): token exclusivity means nothing committed can
+     live beyond it), delete staging + journal, map = `start_row`.
+     `NewPartition`/`Segment` placements need no truncation — delete
+     staging. Processing order matters and is safe: journals are
+     created sequentially under the writer lock, a committed COPY's
+     journal is deleted only after its publish, and a later COPY's
+     `BEGIN` start_rows are ≥ every earlier committed end.
+4. **WAL replay** (replicated modes): replay from the *blocked*
+   `applied_seq` — a watermark that never advances past the first
+   chunk seq of a still-open tx (§5.2), so the replay range always
+   contains every open tx's `TX_BEGIN`/`TX_CHUNK`s and rebuilds the
+   tx registry deterministically. Committed ranges publish from
+   payloads (absolute `start_row + row_count`); legacy `Append`
+   batches publish positionally as today. At the end of replay, txs
+   still open are abandoned (their client/leader is gone — recovery
+   runs before serving): truncate their `InPlace` tails to their
+   first chunk's `start_row`, delete segment/new-partition staging,
+   release tokens. `applied_seq` (blocked) then advances over the
+   resolved txs. Snapshot-installed nodes start step 4 from the
+   manifest map instead of `phys` (§5.4).
+5. Orphan GC: delete `.seg-<txid>--*`, `.copy-tmp-<txid>` and
+   `.alter-tmp-<txid>` staging with no live marker/journal entry;
+   delete superseded generations via `cleanup_partition_generations`
+   (extended to know copy staging dirs — it must not delete staging
+   referenced by a journal/manifest open-tx list). On Windows, files
+   still mapped by the *previous* process are gone by the time a new
+   process recovers (writer lock), so GC succeeds here even when
+   live cleanup failed.
+6. Legacy/no-WAL/no-journal directories (converter output, pre-upgrade
+   dirs, standalone tables never COPYed): map = `phys` from step 2.
+   Storage-correctness' refusals (truncating more than a torn batch =
+   hard error) apply on top of steps 2–4 unchanged.
 
 ### 2.5 Locks (new, per `TableHandle`)
 
@@ -354,39 +500,56 @@ Following the existing `apply_log_record_locked` precedent
 (`repl/apply.rs:23`), apply helpers accept an optional already-held
 commit guard.
 
-- **`commit_lock: Mutex<()>`** — serialises *commits* per table
-  (merge+publish of appends; whole build→publish of ALTER/RENAME).
-  Staging/parsing/COPY streaming never takes it, so concurrent COPYs
-  and INSERTs stage in parallel and only their (short, sequential-IO)
-  commits serialise. Taken **only** inside the apply/publish layer and
-  by standalone committers — never across `pipeline_submit` awaits.
-  ALTER (leader, Raft) additionally uses the existing DDL gate +
-  pipeline barrier (`lock_write_gate`, `pipeline_barrier_begin`,
-  `wait_applied_through_log` — the `repl_create` pattern,
-  `exec.rs:324+`) so its build snapshot is taken after all previously
-  proposed appends have applied.
+- **`commit_lock: Mutex<()>`** — serialises *publishes* per table
+  (watermark advance + segment merge + `CURRENT` flips + catalog
+  swap). Byte-writing (in-place chunk appends, staging writes,
+  parsing) never takes it, so concurrent COPYs stream in parallel and
+  only their short publishes serialise. Taken **only** inside the
+  apply/publish layer and by standalone committers — never across
+  `pipeline_submit` awaits. ALTER (leader, Raft) additionally uses the
+  existing DDL gate + pipeline barrier (`lock_write_gate`,
+  `pipeline_barrier_begin`, `wait_applied_through_log` — the
+  `repl_create` pattern, `exec.rs:324+`) so its build snapshot is
+  taken after all previously proposed appends have applied.
 - **`publish_lock: RwLock<()>`** — snapshot acquisition
   (`DiskTable::snapshot`) takes the read side *for the acquisition
-  only*; commit publish (bumps visible map, flips `CURRENT`s, swaps
-  catalog handle) takes the write side. This makes multi-partition
-  visibility atomic for new queries without blocking scans: a query
-  that already acquired snapshots keeps its `Partition` snapshots
-  (fixed `storage_dir` + watermark) and is unaffected; a query
-  acquiring snapshots after publish sees the whole change; one that
-  tries to acquire *during* publish waits briefly, then either sees
-  the new state through the new handle or fails with `SchemaChanged`
-  (§6) if it holds a superseded handle.
+  only*; publish (advance visible map for all touched partitions,
+  flip `CURRENT`s, swap catalog handle) takes the write side **only
+  for the in-memory map advance + handle swap**, never across byte
+  IO. This makes multi-partition visibility atomic for new queries
+  without blocking scans or byte writes: a query that acquired
+  snapshots before publish keeps its watermarks (fixed `storage_dir`
+  + row count) and is unaffected — in-place COPY bytes land beyond
+  its watermark; a query acquiring after publish sees the whole
+  change; one acquiring *during* the brief map advance waits, then
+  sees the new state through the new handle or fails with
+  `SchemaChanged` (§6) if it holds a superseded handle. Per-owner
+  decision (§12): queries racing DDL may fail retryably (40001)
+  rather than block.
 - **Stale-handle detection:** `TableHandle` gains `schema_version: u64`
   and `retired: AtomicBool`. ALTER/RENAME/DROP set `retired` on the old
   handle at swap. `disk_snapshot` checks `retired` and validates the
-  resolved generation's schema version (from `.rows`) against the
-  handle's; mismatch → `Error::SchemaChanged` (SQLSTATE 40001).
-  Mem tables need no equivalent: a swapped-out `Arc<MemTable>` is never
-  mutated again (ALTER builds a new one, §4.6), so in-flight mem
-  queries stay consistent by construction.
+  handle's version against the catalog's current handle for that name;
+  mismatch → `Error::SchemaChanged` (SQLSTATE 40001). Mem tables need
+  no equivalent: a swapped-out `Arc<MemTable>` is never mutated again
+  (ALTER builds a new one, §4.6), so in-flight mem queries stay
+  consistent by construction.
+- **Per-partition append tokens.** `DiskTable` gains
+  `append_tokens: Mutex<HashMap<Date, u64 /*txid*/>>`. Acquiring a
+  token for `InPlace` placement is a *registry entry* (`date → txid`),
+  not a held mutex: the COPY client thread registers before proposing
+  its first chunk for that date; the SM/apply thread appending that
+  chunk checks the registry (no lock held across the propose→apply
+  wait, so no deadlock). The token is released by the `TX_COMMIT`/
+  `TX_ABORT` apply (replicated) or journal publish/abort (standalone).
+  A writer that finds the token held by another tx uses `Segment`
+  placement (COPY) or waits for release (INSERT, §3.6). On recovery
+  the registry is rebuilt from the replayed log/journal state (§2.4)
+  — tokens of abandoned txs are released after their tails are
+  truncated, before serving.
 - **Seal** (`SEAL TABLE` SQL path, `execute_seal`) takes `commit_lock`
   around `seal_partition_date`, so a seal cannot flip `CURRENT` while
-  an ALTER build or a COPY merge is in flight for the same table.
+  an ALTER build or a COPY publish is in flight for the same table.
   Library-level `seal_partition_dir` (offline admin cluster) is
   unchanged and runs only on stopped directories. Auto-seal inside
   `Table::append` (`maybe_auto_seal_older`) already runs under the
@@ -395,125 +558,207 @@ commit guard.
 
 ### 2.6 What remains after an abort (explicit)
 
-- **Symbol dictionary growth.** Symbols interned while staging (COPY
-  rows, ALTER defaults/USING results) stay in `<root>/sym` forever
-  (append-only; only a torn final line is ever truncated). Unused
-  indexes are harmless. Followers may intern aborted-tx symbols in
-  different orders — dictionary *contents* already diverge harmlessly
-  across nodes today; logical values never depend on cross-node index
-  equality. Bound: distinct symbols in the aborted input.
+- **Symbol dictionary growth.** Symbols interned while appending
+  invisibly (COPY rows, ALTER defaults/USING results) stay in
+  `<root>/sym` forever (append-only; only a torn final line is ever
+  truncated). Unused indexes are harmless. Followers may intern
+  aborted-tx symbols in different orders — dictionary *contents*
+  already diverge harmlessly across nodes today; logical values never
+  depend on cross-node index equality. Bound: distinct symbols in the
+  aborted input.
 - **WAL bytes** for already-proposed `TX_BEGIN`/`TX_CHUNK` records
-  (until normal segment compaction). No segment files: aborted staging
-  is deleted best-effort immediately and by recovery GC otherwise.
-- **No rows, no `.schema` change, no `.rows` change** after an abort.
+  (until normal segment compaction). No segment/staging files after
+  abort: in-place tails are truncated, segment/staging files deleted
+  best-effort immediately and by recovery GC otherwise. Standalone:
+  after abort-truncate the journal file is deleted (crash between
+  truncate and delete replays the same truncation, idempotently).
+- **No rows, no `.schema` change** after an abort. (There is no
+  `.rows` to change — dropped, §2.3.)
 
----
+### 2.7 Write-cost accounting: fsyncs and bytes, today vs designed
 
-## 3. Design A: atomic COPY (and INSERT through the same path)
+Verified against the code on this branch. Reference schema for all
+byte counts: `ts TIMESTAMP, sym SYMBOL, px FLOAT, qty LONG` —
+column bytes/row = 8+4+8+8 = **28 B**; WAL bytes/row ≈ **35 B**
+(ts 8 + px 8 + qty 8 + symbol-string 1 tag + 2 len + ~8 chars avg =
+11; per-record overhead ~60 B: frame 21 B + `Append` header ~37 B,
+amortised away at chunk sizes). Warm-partition assumption (writers
+open, files exist); a cold partition additionally pays today's
+one-off `write_schema_file` (temp+fsync+rename) in both designs.
+"Dict fsync" = `SymbolDictionary::flush` (`symbol.rs:373`): 1 fsync
+iff the statement/chunk interned a new symbol, else 0 (dirty-tracked).
+Column appends today `flush_buffers` only — **0 column fsyncs**
+(`table.rs:50-55,619-627`). WAL group commit (`WalSync::Batch`
+default, `log.rs:546-566`): 1 fsync per solo statement/chunk (waits
+for `synced_seq`; concurrent writers coalesce). `WalSync::None`: 0.
+`applied_seq` persist: 0 per record (in-memory, `state.rs:548`).
+
+**INSERT, 1 row and 1,000 rows (single partition; multi-partition
+adds per-partition column bytes, dict/WAL fsyncs unchanged):**
+
+| Mode | Today fsyncs | Designed fsyncs | Today bytes | Designed bytes |
+|---|---|---|---|---|
+| Standalone | dict 0–1; columns 0 | **identical** (publish is in-memory) | cols 28 B (1 row) / 28,000 B (1k) | identical |
+| Manual WAL | WAL 1 (+dict 0–1); columns 0 | **identical** — same `Batch[Append…]`, publish after apply | WAL ~95 B / ~35,100 B + cols as above | identical |
+| Raft | 1 WAL fsync/node (log-store `wal.sync()`, `raft.rs:815`) (+dict 0–1) | **identical** — same single `Batch` entry | same as manual, per node | identical |
+
+INSERT gets **no journal, no segment fsync, no dir fsync, no extra
+byte pass** in any mode. The only added work is an O(partitions)
+in-memory watermark advance under `publish_lock` at statement end.
+
+**COPY, 100M rows** (chunk_rows=100,000 ⇒ 1,000 chunks; `P` =
+partitions touched; examples: existing partitions `P`=365 daily
+dates, new partitions up to `P`=3,650):
+
+| Mode / placement | Today | Designed | Δ |
+|---|---|---|---|
+| Standalone, existing (`InPlace`) | fsyncs: dict ≤1,000 (only chunks interning new symbols; typically ≪), columns 0. Bytes: cols 2.8 GB | fsyncs: dict ≤1,000 (same) + journal `BEGIN` 1 + first-touch `BEGIN` fsyncs ≤`P` (365) + commit column fsyncs `P×cols` (1,460) + `COMMIT` 1. Bytes: cols 2.8 GB (in-place, once) | +~1,830 fsyncs over a ~71 s copy (<0.1% of runtime); **0 extra bytes** |
+| Standalone, new partitions | fsyncs: dict ≤1,000. Bytes: cols 2.8 GB | fsyncs: dict + per-new-partition commit fsyncs ~7×`P` (4 cols + staging dir + root dir + `CURRENT`) = 2,555 @365 / 25,550 @3,650; journal 2. Bytes: cols 2.8 GB (staged once, renamed) | fsync burst at commit only; amortised <10% even @3,650 dates (25k fsyncs ≈ 1–5 s on NVMe vs ~71 s copy); **0 extra bytes** |
+| Manual WAL / Raft, existing (`InPlace`) | fsyncs: 1,000 chunk entries (1 fsync each, solo stream) + dict ≤1,000/node. Bytes: WAL 3.5 GB + cols 2.8 GB | fsyncs: +`TX_BEGIN` 1 + `TX_COMMIT` 1 entries; chunks identical; dict identical. Bytes: WAL 3.5 GB + TX overhead ~24 B/chunk/partition (<0.01%) + cols 2.8 GB | **+2 log entries total; 0 extra bytes** |
+| Manual/Raft, new partitions | as above | + ~5×`P` commit fsyncs (staging files + dirs + `CURRENT`; WAL commit already counted). Bytes identical (rename, no merge) | commit burst only |
+| Any mode, contended (`Segment`) | — (today interleaves chunk-commits) | extra: segment write 28 B/row + merge read 28 B/row + merge write 28 B/row **for the contended share only**, segment fsyncs per chunk for that share | paid only while another writer holds the partition token |
+| *Draft 1 (rejected)* | — | *every* partition: segment write + merge read/write (2× column bytes = +5.6 GB IO on a 2.8 GB copy, standalone write bytes doubled), segment fsyncs, journal+dir fsync per statement for INSERT | **rejected: blows the 10% COPY budget and the zero-added-fsync INSERT budget** |
+
+Budgets (perf gates, §8): COPY median rows/s within **10%** of
+today's ~1.4M rows/s on the same machine (text and binary); INSERT
+(1-row latency and executemany throughput) **not slower** — the
+designed INSERT path is byte- and fsync-identical, so any regression
+is a bug, gated by the fsync-count test in §9 (P2). Abort-path costs
+(truncate + fsync truncated files, standalone) are off the hot path
+and unbounded by these budgets.
 
 ### 3.1 Flow
 
 `CopyInState` (`src/pg/copy.rs:585`) keeps its parsers and
-`PartitionedColumns` builder, but a builder flush **stages** instead of
-appending:
+`PartitionedColumns` builder, but a builder flush **lands invisibly**
+per the placement chosen for each partition (§2.1) instead of
+committing:
 
 ```
 COPY start (pg/mod.rs start_copy_in)
   lookup handle; capture schema_version; resolve target columns (as today)
   leader/role check NOW (fail before CopyInResponse, §3.4)
   txid = new_tx_id(); purpose = Copy
-standalone:  staging is purely local (no records emitted yet)
+standalone:  create journal .tx/copy-<txid> with BEGIN record (fsync;
+             per-partition start_rows appended+fsynced before the first
+             InPlace chunk to each newly touched partition, §2.2)
 manual WAL:  log+apply Batch[TX_BEGIN]      (under repl_write_lock, as today)
-Raft:        pipeline_submit([TX_BEGIN])    (await apply before CopyInResponse? No:
-             proposal is async; failure surfaces at first chunk/commit.
-             See §3.4 — leadership is checked synchronously at start instead.)
+Raft:        pipeline_submit([TX_BEGIN])    (failure surfaces at first
+             chunk/commit; leadership checked synchronously at start, §3.4)
 
 feed(data)  (unchanged parsers)
   on chunk_rows accumulated (builder.total_rows() >= chunk_rows):
-     stage_chunk(txid, builder.take_partitions())     // was flush_builder
-manual WAL:  log+apply Batch[TX_CHUNK{txid, chunks}]  (apply writes segments)
-Raft:        pipeline_submit([TX_CHUNK{...}])         (SM apply writes segments)
-standalone:  write .seg-<txid>--<col> files directly (+dict flush first)
+     land_chunk(txid, builder.take_partitions())      // was flush_builder
+  per (date, columns), placement decided at first touch of this date:
+  InPlace:      acquire append token (date->txid); start_row allocated
+                = visible[date] + rows this tx already landed there;
+                append via PartitionWriter beyond watermark; flush_buffers
+  NewPartition: append to .copy-tmp-<txid>/<col> staging gen files
+  Segment:      append to .seg-<txid>--<col> files (token held elsewhere)
+manual WAL:  log+apply Batch[TX_CHUNK{txid, seq, [(date, placement,
+             start_row, columns)]}]  (apply lands bytes identically)
+Raft:        pipeline_submit([TX_CHUNK{...}])         (SM apply lands bytes)
+standalone:  land bytes directly (+dict flush first, storage-correctness order)
 
 finish() at CopyDone, error == None:
-  stage remaining builder (final chunk)
+  land remaining builder (final chunk)
   commit:
-    standalone: fsync segments -> write .tx/commit-<txid> (+dir fsync)
-                -> merge+publish -> update .rows -> delete marker+segments
-    manual:     log+apply Batch[TX_COMMIT{txid, partitions:[(date,start,n)]}]
-                (apply: fsync segments, merge, publish, .rows)
+    standalone: fsync touched column/staging files (InPlace writers
+                sync_all; Segment/NewPartition files fsync) ->
+                append COMMIT record to journal (+fsync) ->
+                publish: NewPartition renames+flips, Segment merges,
+                InPlace nothing to copy; advance visible map;
+                delete journal+staging
+    manual:     log+apply Batch[TX_COMMIT{txid, partitions:
+                [(date, placement, start_row, n)]}]
+                (apply: publish per placement, §3.2)
     Raft:       pipeline_submit([TX_COMMIT{...}]); await reply (no locks held);
                 check outcome map (§5.3) -> success | SchemaChanged | OutcomeUnknown
   reply CommandComplete COPY <total> only after commit+publish applied
 
 finish() with error / on_copy_fail / disconnect / Drop:
-  abort: standalone delete segments; manual/Raft propose TX_ABORT{txid}
-  (best-effort); reply with the ORIGINAL data/protocol error (§6).
-  committed_rows for metrics = 0 on any abort.
+  abort: standalone truncate InPlace tails to BEGIN start_rows +
+         delete staging/journal; manual/Raft propose TX_ABORT{txid}
+         (apply truncates/deletes identically); reply with the
+         ORIGINAL data/protocol error (§6); metrics rows = 0.
 ```
 
-- `--copy-chunk-rows` is **repurposed**: it becomes the staging flush
-  batch (builder memory bound), no longer a commit unit. Help text and
-  `PgConfig` docs change accordingly (`esuyo-server.rs:40`,
+- `--copy-chunk-rows` is **repurposed**: it becomes the invisible-land
+  flush batch (builder memory bound), no longer a commit unit. Help
+  text and `PgConfig` docs change accordingly (`esuyo-server.rs:40`,
   `pg/mod.rs:136`, `copy.rs:1-9` module doc). Semantics sentence
   "earlier chunks stay committed" is deleted everywhere.
 - `CopyInState::finish` loses the `|| true` flush-on-error
-  (`copy.rs:806`): on error, stage nothing further, abort.
-- `committed_rows` becomes `staged_rows` until commit returns; only
+  (`copy.rs:806`): on error, land nothing further, abort.
+- `committed_rows` becomes `landed_rows` until commit returns; only
   then does it feed `CommandComplete`, metrics
   (`record_statement(Copy, …, rows)`, `pg/mod.rs:2166`), and
   `esuyo_last_write_seq`.
 - Memory: unchanged bound — one builder chunk
   (O(chunk_rows × row width + distinct dates × schema)) in RAM at a
-  time; segment files are streamed. 100M+ rows cost disk, not RAM.
+  time; bytes stream to files/WAL. 100M+ rows cost disk, not RAM.
   Distinct-date fan-out per chunk opens/closes one file per (date,
   column) per flush — bounded by chunk_rows, not by total input.
 - COPY OUT is untouched (read-only; snapshot semantics already give it
   a consistent view per partition, and publish_lock makes the
   cross-partition view atomic for new snapshots).
 
-### 3.2 Staging and merge (per partition)
+### 3.2 Landing and publish (per partition, by placement)
 
-`stage_chunk` for one `(date, columns)`:
+`land_chunk` for one `(date, columns)`:
 
 1. Validate sealed/closed + newline symbols exactly as
    `append_partitioned` does today (`exec.rs:1156-1177`) — *early*
    validation only; the authoritative checks re-run at commit (§3.5).
 2. Intern symbol strings (`Table::materialize` rules), flush dictionary
-   if dirty (storage-correctness order), then append the typed bytes to
-   each `.seg-<txid>--<col>` with a buffered writer; flush to OS.
-   (fsync deferred to commit, except: standalone commits fsync right
-   before writing the marker.)
+   if dirty (storage-correctness order), then append typed bytes per
+   placement (§2.1); flush buffers to OS. `InPlace` bytes go through
+   the existing `PartitionWriter` (live generation dir, beyond the
+   watermark — readers slice `[0, visible)` so they cannot observe
+   them). `Segment` applies additionally fsync segment files per
+   chunk (contended path only, §2.7).
 
-`merge` for one `(date, start_row, n)` at commit apply, under
-`commit_lock` + the partition's `DiskTable` writer lock:
+Commit apply for one `(date, placement, start_row, n)`, under
+`commit_lock` + the partition's `DiskTable` writer lock, then publish
+under `publish_lock` write (map advance only, §2.5):
 
-1. Resolve live storage dir (CURRENT). Row count must equal
-   `start_row` (visible map) — else `LogGap` (a predecessor commit did
-   not apply; same contract as `apply_append` today).
-2. For each column: open live file append-mode, stream-copy segment
-   bytes in (64 KiB buffer), fsync file. Segment length must be exactly
-   `n × width` — else corruption (staging was fsynced/CRC'd by WAL).
-3. fsync the dictionary (already flushed at stage), fsync live dir.
-4. Publish (under `publish_lock` write): set visible rows =
-   `start_row + n`, bump `DiskTable` generation (`note_append`
-   precedent). `.rows` rewrite + segment deletion after lock release;
-   marker deletion last.
+- **`InPlace`:** verify visible map == `start_row` and each live
+  column length == `(start_row+n) × width` — else `LogGap` (a
+  predecessor commit did not apply; same contract as `apply_append`
+  today). No bytes move. Publish: `visible[date] = start_row+n`,
+  bump generation (`note_append` precedent). Redo after crash: the
+  `TX_COMMIT`/journal `COMMIT` is durable before publish, so redo
+  re-verifies lengths and publishes; a *short* file here means the
+  chunk applies themselves were lost — impossible in replicated modes
+  (WAL redo re-lands chunk payloads positionally before the commit
+  is reached in replay order), and in standalone mode columns are
+  fsynced before the journal `COMMIT` record (§3.1).
+- **`NewPartition`:** fsync staging files + staging dir (done by the
+  committer before the marker in standalone; in replicated modes the
+  marker is the WAL record and staging fsync happens at apply before
+  the flip — followers' staging writes are theirs to fsync here),
+  rename `.copy-tmp-<txid>` → next `gen-%06d` (retry loop), fsync
+  partition dir, flip `CURRENT` (`atomic_write_current`), fsync root
+  dir best-effort. Publish: `visible[date] = n`. Redo: existence
+  checks (`CURRENT` already names the target gen ⇒ flip done;
+  staging dir already renamed ⇒ redo from there) make every step
+  idempotent. Write `.schema` (final v2 text) into the staging gen
+  *before* the marker so the flipped generation is self-describing.
+- **`Segment`:** wait until the partition token is free (commit_lock
+  serial), allocate `start_row = visible[date]`, verify
+  `visible[date] == allocated`, stream-copy segment bytes into live
+  files (64 KiB buffer), fsync live files + dir. Publish:
+  `visible[date] = start_row+n`. Merge redo after crash mid-merge:
+  live length may be anywhere in `[start, start+n] × width` per
+  column; redo truncates to `start × width` and re-copies from the
+  retained segment — safe because segments are retained until
+  publish completes and no newer commit for this partition can have
+  merged yet (commit order = log order; token + `commit_lock`
+  enforce it). Length already == end with the marker's seq ≤ blocked
+  `applied_seq` (§5.2) ⇒ already published, skip.
 
-Merge redo after a crash mid-merge: live file length may be anywhere
-in `[start_row, start_row+n] × width` per column (columns fsynced at
-different times). Redo truncates the column file to `start_row × width`
-then re-copies the segment. This is safe **only** because the segment
-is retained until publish completes and because no newer commit for
-the same partition can have merged yet (commit order = log order =
-merge order per partition; `commit_lock` + sequential apply enforce
-it). Length > `start_row + n` at redo ⇒ a later commit already merged
-⇒ `.rows.seq >= marker.seq` ⇒ skip (idempotent-complete check first).
-
-New-partition optimisation (optional, not required for correctness):
-if the partition had 0 visible rows and no live writers, segment files
-can be *renamed* into the live dir as the column files instead of
-copied. Skip in v1; merge-copy is O(delta) either way.
+All placements: staging deletion after publish is best-effort;
+marker/journal deletion last.
 
 ### 3.3 Crash-point table (Design A)
 
@@ -522,23 +767,33 @@ observe. WAL seq references are to the marker record.
 
 | # | Crash point | On disk | Recovery | Visible |
 |---|---|---|---|---|
-| A1 | Mid-parse / mid-stage (no chunk proposed or some chunks staged) | `.seg-*` partial; WAL has `TX_BEGIN`+some `TX_CHUNK` (replicated) | Orphan GC deletes segments; replicated: replay restages then GCs (no commit ≤ applied) | old state (0 new rows) |
-| A2 | After a chunk fsynced to WAL/segments, before `CopyDone` | segments more complete | as A1 | old state |
-| A3 | Client disconnect / `CopyFail` / data error, process alive | segments complete-ish | Abort path deletes/proposes `TX_ABORT`; original error reported | old state (0 new rows) |
-| A4 | `CopyDone` received; stage-final failed (I/O, ENOSPC) | segments valid, no marker | Abort as A3; error `53100`/XX000 (§6) | old state |
-| A5 | Segments fsynced; marker/journal write torn | `.tx/commit-*` absent or tmp leftover (rename never happened) | GC deletes segments + tmp | old state |
-| A6 | Marker durable; crash before merge starts | marker + full segments | Roll-forward: merge all partitions, publish, `.rows`, cleanup | **full COPY** after recovery |
-| A7 | Mid-merge: some columns/partitions appended, others not | live files partially grown; `.rows` still old | Roll-forward redo per §3.2 (truncate-to-start + re-copy from retained segments), fsync, publish | **full COPY** after recovery |
-| A8 | Merge complete + fsynced; crash before `.rows` rewrite / publish | live files at end_row; `.rows.seq` < marker.seq | Roll-forward sees lengths == end (verify `.rows.seq` older) → publish only, rewrite `.rows`, cleanup | **full COPY** after recovery |
-| A9 | Publish done in memory; crash before segment/marker deletion | `.rows` updated (or not — A8), stray `.seg-*` + marker | GC deletes segments+marker; `.rows.seq >= marker.seq` → no re-merge | **full COPY** |
+| A1 | Mid-parse / mid-land (no chunk proposed or some chunks landed invisibly) | `InPlace` tails beyond watermark / partial `.seg-*`/`.copy-tmp-*`; WAL has `TX_BEGIN`+some `TX_CHUNK` (replicated); standalone journal `BEGIN` only | §2.4: replicated replay rebuilds tx registry, still-open tx truncated/GC'd; standalone journal `BEGIN` → truncate to start_rows, delete staging+journal | old state (0 new rows) |
+| A2 | After chunks landed+fsynced to WAL/segments, before `CopyDone` | invisible bytes more complete | as A1 (no commit record exists) | old state |
+| A3 | Client disconnect / `CopyFail` / data error, process alive | invisible bytes complete-ish | Abort: `TX_ABORT` apply (or standalone truncate+delete) — `InPlace` tails `set_len` to start, staging deleted; original error reported | old state (0 new rows) |
+| A4 | `CopyDone` received; final land failed (I/O, ENOSPC) | invisible bytes valid, no marker | Abort as A3; error `53100`/XX000 (§6) | old state |
+| A5 | Staging/columns fsynced; marker/journal write torn | journal `COMMIT` record absent/torn (standalone: last line partial → ignored by journal parser); WAL: `TX_COMMIT` frame absent (CRC/torn tail) | As A1: no complete marker ⇒ truncate/GC. A torn standalone `COMMIT` line must parse-fail whole-record (length+CRC per journal record, below) | old state |
+| A6 | Marker durable; crash before publish starts | marker + full invisible bytes (in-place tails at end / staging gens / segments) | Roll-forward per §3.2: `NewPartition` renames+flips, `Segment` merges, `InPlace` verifies lengths; publish map; cleanup. Marker seq > blocked `applied_seq` ⇒ not yet published | **full COPY** after recovery |
+| A7 | Mid-publish: some partitions flipped/merged, others not (`NewPartition`/`Segment` only; `InPlace` moves no bytes) | mixed physical state, map still old (in-memory only — crash loses it) | Roll-forward redo per §3.2 existence/length checks: flipped gens stay, unflipped flip, segment merges truncate-to-start+recopy; then publish all | **full COPY** after recovery |
+| A8 | Physical publish complete+fsynced; crash before map publish (in-memory) / journal delete | live files at end; marker still present | Roll-forward sees lengths/flips already at end → publish map only, cleanup marker+staging | **full COPY** after recovery |
+| A9 | Publish done in memory; crash before staging/journal deletion | stray `.seg-*`/`.copy-tmp-*` + journal/marker | Recovery: marker present ⇒ roll-forward finds end state, publishes, GCs staging+marker (idempotent-complete check, §5.2) | **full COPY** |
 | A10 | Crash after response sent | clean | — | full COPY (acknowledged = durable: marker fsync precedes publish precedes response) |
 | A11 | Raft: leader dies after proposing chunks, before `TX_COMMIT` | followers staged; no commit in log | New leader never rolls forward; staging GC'd on recovery/next `TX_BEGIN` for the table (§5.2) | old state on all nodes |
 | A12 | Raft: leader dies after `TX_COMMIT` committed, before client reply | commit in quorum log | New leader applies commit → full COPY visible; client sees disconnect/`OutcomeUnknown` and must re-read before retrying (duplicate risk is the client's, exactly as PostgreSQL commit-ack loss) | **full COPY** after failover apply |
 
 The invariant reviewers should check in every row: visible is always
 either the pre-COPY state or the post-COPY state, never a prefix —
-because visibility changes only at publish, publish happens only after
-the marker, and the marker is written only after segments are durable.
+because visibility changes only at publish (in-memory watermark),
+publish happens only after the marker, and the marker is written only
+after the bytes it references are durable (WAL-fsynced in replicated
+modes; column/staging fsyncs precede the journal `COMMIT` standalone).
+Standalone journal records are length+CRC framed appends so a torn
+`COMMIT` (A5) parses as absent, never as a partial decision.
+
+A11/A12 rows are unchanged in outcome; mechanics: A11 followers hold
+invisible tails/staging for an uncommitted tx — the new leader's
+recovery (§2.4 step 4) truncates/GCs them before serving, and the
+abandoned tx's token is released there. A12 followers apply the
+committed `TX_COMMIT` exactly as the leader did (§3.2 per placement).
 
 ### 3.4 Session/leader behaviour
 
@@ -554,9 +809,10 @@ the marker, and the marker is written only after segments are durable.
   finish, abort locally and report the stored error. Followers discard
   staging per A11.
 - `on_copy_fail` (`pg/mod.rs:2197`): take state, run abort (propose
-  `TX_ABORT` best-effort in replicated modes; delete segments
-  standalone), then return the existing user-terminated error. The
-  error code for client-aborted COPY is unchanged.
+  `TX_ABORT` best-effort in replicated modes; truncate tails + delete
+  staging/journal standalone), then return the existing
+  user-terminated error. The error code for client-aborted COPY is
+  unchanged.
 - Disconnect without `CopyFail`: pgwire drops the handler future; the
   `spawn_blocking` feed task owns `CopyInState` until it returns, and
   `CopyInState::drop` performs the same abort cleanup best-effort.
@@ -569,69 +825,101 @@ the marker, and the marker is written only after segments are durable.
 
 ### 3.5 Concurrency
 
-- **Concurrent COPYs / INSERTs, same table:** staging is per-txid and
-  lock-free; commits serialise on `commit_lock` in log/apply order.
-  Ranges are allocated at commit apply from the visible map, so two
-  racing COPYs get disjoint ranges in commit order. Both succeed
-  (absent schema change). This replaces today's Raft
-  `pipeline_reserve` positional counters for the new path: counters
-  become unnecessary because `start_row` is derived at apply time from
-  applied state — but the pipeline *submit* lock still orders
-  proposals. (Legacy `Append` replay keeps using `apply_append`.)
+- **Concurrent COPYs / INSERTs, same table:** the first COPY to touch
+  a partition takes its append token and lands `InPlace`; a second
+  COPY to the same partition lands `Segment` (streams concurrently,
+  merges at its commit once the token frees); both succeed with
+  disjoint ranges allocated in commit order (absent schema change).
+  An INSERT to a token-held partition waits for token release, then
+  appends in place (§3.6) — contended INSERTs wait, contended COPYs
+  segment; neither interleaves bytes into another tx's invisible
+  range. Publishes serialise on `commit_lock` in log/apply order.
+  This replaces today's Raft `pipeline_reserve` positional counters
+  for the COPY path: ranges are derived from the visible map + token
+  reservations at land/commit time — but the pipeline *submit* lock
+  still orders proposals. (Legacy `Append` replay keeps using
+  `apply_append`.)
 - **COPY vs sealed partition:** early validation catches `.closed` at
-  stage time, but a partition can be sealed/closed *during* streaming
+  land time, but a partition can be sealed/closed *during* streaming
   (`SEAL TABLE` takes `commit_lock`; streaming doesn't). Commit apply
-  re-validates: any touched date `.closed` ⇒ whole tx discarded,
-  `PartitionClosed` (§6), zero rows anywhere. Sealing *after* commit
-  includes the COPY rows (normal seal semantics).
-- **COPY into clustered (sealed-body, open tail) partitions:** merge
-  appends to the live generation's column files; `.parted` body_rows
-  unchanged, new rows form the tail — today's append semantics
-  (`catalog.rs:871-883`, seal comments). No special casing.
+  re-validates: any touched date `.closed` ⇒ whole tx discarded
+  (truncate `InPlace` tails, delete staging), `PartitionClosed`
+  (§6), zero rows anywhere. Sealing *after* commit includes the COPY
+  rows (normal seal semantics).
+- **COPY into clustered (sealed-body, open tail) partitions:**
+  `InPlace`/`Segment` appends land in the live generation's column
+  files beyond the watermark; `.parted` body_rows unchanged, new rows
+  form the tail — today's append semantics (`catalog.rs:871-883`,
+  seal comments). No special casing.
 - **COPY vs ALTER:** COPY captures `(handle, schema_version)` at start.
   ALTER commits bump the version. COPY commit checks version equality
-  under `commit_lock`; mismatch ⇒ discard staging, `SchemaChanged`
-  (40001), zero rows. ALTER does not wait for streaming COPYs (only for
-  their commits, via `commit_lock`); COPYs that commit before the ALTER
-  merge into the old generation and are then picked up by the ALTER
-  build (built under `commit_lock` after the Raft pipeline barrier,
-  §2.5). Deviation from PostgreSQL (which would block the ALTER) is
+  under `commit_lock`; mismatch ⇒ discard (truncate/delete),
+  `SchemaChanged` (40001), zero rows — lead default (§12):
+  the COPY fails retryably, no auto-restart under the new schema.
+  ALTER does not wait for streaming COPYs (only for their commits,
+  via `commit_lock`); COPYs that commit before the ALTER land in the
+  old generation and are then picked up by the ALTER build (built
+  under `commit_lock` after the Raft pipeline barrier, §2.5).
+  Deviation from PostgreSQL (which would block the ALTER) is
   documented in §4.7.
-- **Queries during staging/merge:** invisible until publish (§2.5);
-  already-acquired snapshots keep watermarks ≤ old visible count and
-  merge appends land strictly after them.
+- **Queries during landing/publish:** invisible until publish (§2.5);
+  already-acquired snapshots keep the old watermark (map value at
+  acquisition) and in-place bytes land strictly beyond it.
 
-### 3.6 INSERT through the same mechanism
+### 3.6 INSERT: watermark publish only — no staging, no new fsyncs
 
-`append_partitioned` (`exec.rs:1148`) is reworked internally; its
-callers (`execute_insert`, `try_fast_insert`) keep their signatures:
+`append_partitioned` (`exec.rs:1148`) keeps its write paths and its
+callers' signatures (`execute_insert`, `try_fast_insert` unchanged).
+The only change is *when rows become visible*:
 
-- Build → stage chunks → ONE commit. Manual WAL: single `Batch` frame
-  `[TX_BEGIN, TX_CHUNK…, TX_COMMIT]` — crash-atomic in the log exactly
-  as today's `Batch` of `Append`s, and now also *visibility*-atomic
-  because publish happens only at the `TX_COMMIT` sub-entry after all
-  merges. Raft: one `pipeline_submit` with the same sub-entries → one
-  Raft entry (bridge already packs a statement into one `Batch`,
-  `raft.rs:2191`). Standalone: journal marker.
-- Standalone single-partition INSERT crash mid-write: A5/A6 rows
-  apply — previously a durable prefix was possible (§1.2).
-- `try_execute_insert_many`: each execute becomes its own tx
-  (stage+commit per execute). Failure of execute *s* still commits
-  executes `< s` (existing contract, `InsertManyFailure.
-  committed_executes`), but each individual execute is now
-  all-or-nothing *and* atomically visible. The accumulator
-  checkpoint/rollback logic (`exec.rs:2270+`) stays; only the flush
-  calls change.
-- Cost: one extra sequential write+read of the payload (segment write,
-  merge copy) vs today. WAL payload bytes are unchanged in replicated
-  modes (chunks carry the same `ColumnData`). Perf gate in §8.
+- **Standalone:** take `commit_lock` for the `append_partitioned`
+  call (statement-scale; this is what excludes a concurrent ALTER
+  build, which holds `commit_lock` throughout §4.3), acquire append
+  tokens for touched partitions (waiting if a COPY holds them, §3.5),
+  append per partition exactly as today (`append_columns_data` loop,
+  `exec.rs:1220-1222`), then advance the visible map for **all**
+  touched partitions under one `publish_lock` write. A concurrent reader either acquired its
+  snapshots before the advance (old watermarks everywhere — the
+  statement is invisible even though its bytes are already in the
+  files) or after (whole statement). Zero added fsyncs/bytes (§2.7).
+  Crash mid-loop: today's semantics (§1.2) — documented, accepted:
+  standalone INSERT crash-atomicity is explicitly *not* claimed;
+  only COPY is. (A process crash after the loop but before the map
+  advance leaves complete bytes that recovery's min-length rule
+  keeps — the statement becomes visible after restart despite no
+  ack: same outcome-unknown class as a lost ack, never a torn
+  prefix *within* a partition beyond min-length's guarantee.)
+- **Manual WAL / Raft:** unchanged log path (one `Batch` frame / one
+  Raft entry — already crash-atomic in the log). Apply writes bytes
+  as today; the visible map advances only when the `Batch` apply
+  completes (all entries), under `publish_lock` write held for the
+  map advance only — byte-writing during apply does not hold it, so
+  apply latency is unchanged. This closes the prefix-visibility
+  window noted at `apply.rs:41-47`: a reader acquiring snapshots
+  mid-apply gets pre-statement watermarks for *every* partition,
+  because the map has not moved. Legacy `Append` records outside a
+  `Batch` publish at their own apply end. An INSERT whose `Batch`
+  applies *after* an ALTER entry in log order finds a changed schema:
+  `apply_append`'s existing validation (`apply.rs:203-231`) rejects
+  it before any byte is written — that rejection becomes a discard
+  (`SchemaChanged` outcome to the leader client, apply returns Ok,
+  poison-skip pattern §5.2), never `CorruptLog` fail-stop and never
+  a partial write. Zero rows, retryable 40001 (§12 decision 3).
+- `try_execute_insert_many`: unchanged contract and code path per
+  execute (each execute = one statement = one publish at its end).
+  Failure of execute *s* still commits executes `< s`
+  (`InsertManyFailure.committed_executes`, `exec.rs:2269+`); each
+  committed execute is now atomically visible. The accumulator
+  checkpoint/rollback logic stays; only the publish call is added.
+- Cost: **identical fsyncs and bytes to today in every mode** (§2.7
+  table). Perf gate: INSERT not slower (§8 P2 fsync-count test).
 
 ### 3.7 What a failed COPY leaves behind (summary)
 
 Zero rows everywhere; possible dictionary growth (§2.6); possible WAL
-bytes for proposed chunks; no segment files after abort/GC; no
-`.schema`/`.rows` change; metrics record an error statement with
-`rows_ingested_delta = 0`.
+bytes for proposed chunks; no segment/staging files after abort/GC;
+no `.schema` change, no visible-map change; metrics record an error
+statement with `rows_ingested_delta = 0`.
 
 ---
 
@@ -675,23 +963,39 @@ name:type#<id>:default=<enc>
 
 Percent-encoding: every byte outside `[A-Za-z0-9._-]` becomes `%XX`
 (column names already forbid `:`/`#`/`%` via `validate_name`, symbols
-may contain them, newline/CR already forbidden in symbols). Lines
-starting with `#` are comments (parser change; also gives us a place for
-a future `#version` line). `parse_schema_text` accepts v1 and v2 mixed;
-v1 columns get ids by position (1..=n) — sound because a valid
-directory's partitions all share one schema order today. The next
-`write_schema_file` for a partition rewrites it as v2. Recovery-on-open
-(storage-correctness) optionally rewrites all `.schema` files to v2
-under the writer lock; read-only opens leave v1 untouched and work
-positionally.
+may contain them, newline/CR already forbidden in symbols). Header
+lines starting with `#` are comments (parser change) carrying table
+identity — **lead default (§12): the table id stays in the
+schema header**, together with the schema version:
+
+```text
+#table <u64>      stable table id, assigned at CREATE, never changes
+#version <u64>    schema_version: 1 at CREATE, +1 per ALTER
+name:type#<id>[:default=<enc>]     (v2 column lines as above)
+```
+
+`parse_schema_text` accepts v1 (no headers: table id unset, version
+1, ids by position 1..=n — sound because a valid directory's
+partitions all share one schema order today) and v2 mixed. The next
+`write_schema_file` for a partition rewrites it as v2 including
+headers. Recovery-on-open (storage-correctness) optionally rewrites
+all `.schema` files to v2 under the writer lock (assigning a table id
+to legacy dirs — derived deterministically from the table name by
+stable hash so leader/follower legacy dirs agree; ALTER/RENAME
+payloads match primarily by the name current at their log position,
+with the id as advisory identity, §5), read-only opens leave v1
+untouched and work positionally with id unset.
 
 `validate_schema` additionally requires: unique names (existing),
 unique non-zero ids when present. `TableHandle` gains
-`schema_version: u64` (1 at CREATE, +1 per ALTER; persisted in `.rows`
-per partition and derivable at discovery from the first `.schema`…
-versions across partitions may legitimately differ *before* recovery
-roll-forward — recovery (§2.4) runs before discovery completes, so the
-catalog only ever exposes the marker/roled-forward version).
+`schema_version: u64`, loaded from the `.schema` header at discovery
+(default 1 for v1). Versions across partitions may legitimately
+differ *before* recovery roll-forward — recovery (§2.4) runs before
+discovery completes and completes any ALTER marker first, so the
+catalog only ever exposes the rolled-forward version. The header is
+rewritten atomically with the schema text (`write_schema_file`
+temp+fsync+rename, as today) as part of ALTER publish/roll-forward —
+content-derived from the marker, idempotent — never best-effort.
 
 INSERT/COPY omission fill: `PartitionedColumns::push_row`
 (`exec.rs:1052-1055`) currently substitutes `RawScalar::Null` for
@@ -767,7 +1071,16 @@ ALTER execution (leader; follower/SM apply identical code path):
    validate: designated-ts id unchanged (§4.7), cluster column still
    symbol if set, USING/default exprs constant/deterministic (§4.4),
    new ids fresh (max_id+1...)
-2. acquire commit_lock (via apply layer / standalone committer, §2.5)
+2. standalone/replicated-leader only: wait for every partition append
+   token of this table to release — **before** acquiring
+   `commit_lock`, holding no locks (a streaming COPY's commit apply
+   needs `commit_lock` to release its token; waiting under it would
+   deadlock). A streaming COPY's InPlace tails must commit-or-abort
+   before the build reads the partition (§3.5 — COPYs first touching
+   a partition after this ALTER still fail at their version check,
+   §12 decision 3). Then acquire commit_lock (via apply layer /
+   standalone committer, §2.5). At apply time on followers the token
+   registry is already quiescent by log order, so no wait occurs.
    Raft leader: also write_gate + pipeline barrier + wait_applied (§2.5)
 3. BUILD (invisible): for every partition dir of the table:
      live = resolve_storage_dir(part); live_schema = read .schema(part)
@@ -785,7 +1098,7 @@ ALTER execution (leader; follower/SM apply identical code path):
        retyped columns: omit -> rebuilt lazily; §4.3.1)
                   <cluster>.parted hardlink iff cluster column's
        values untouched by ops (§4.3.1)
-     write tmp/.schema (final schema text), tmp/.gen-meta (schema_version+txid)
+     write tmp/.schema (final schema text incl. #table/#version headers)
      fsync every new file, fsync tmp dir
    REORDER-only and attribute-only ALTERs skip generation builds:
    only .schema / .attrs rewrites are needed (files untouched) —
@@ -795,14 +1108,15 @@ ALTER execution (leader; follower/SM apply identical code path):
    fsync (dir too, standalone).
 5. PUBLISH (publish_lock write):
      per partition: rename tmp -> gen-<n> (retry loop), fsync part dir,
-       flip CURRENT (atomic_write_current), write .schema (final text,
-       atomic), rewrite .attrs keys (rename/drop/add; §4.3.1),
-       update .rows (schema_version=new, gen=<n>)
+       flip CURRENT (atomic_write_current), write .schema (final text
+       incl. headers, atomic), rewrite .attrs keys (rename/drop/add;
+       §4.3.1). Visible row counts are unchanged by ALTER — the
+       in-memory map carries over to the new DiskTable as-is.
      rewrite <root>/<table>.cluster if cluster_by changed (tmp+rename+fsync)
      swap catalog handle: build new TableHandle (new schema, version+1,
        fresh DiskTable/MemTable), retire old, insert under catalog lock
    release locks; best-effort delete old generations + tmp leftovers
-   (Windows: mapped old-gen files resist -> recovery GC, §2.4 step 4)
+   (Windows: mapped old-gen files resist -> recovery GC, §2.4 step 5)
 ```
 
 Crash windows: before 4 → discard `.alter-tmp-*` (old state).
@@ -963,13 +1277,14 @@ version+1, same table name/cluster_by unless changed) swaps into the
 catalog; the old `Arc<MemTable>` is left untouched for in-flight
 queries. Deep-copy cost O(table bytes) is accepted for mem tables
 (test-scale data; documented). Stale-handle snapshot hazard does not
-arise (§2.5). Mem COPY/INSERT staging is in-memory (§3 with the mem
-staging map keyed by txid; commit = append staged vecs under the
-`MemTable` write lock + cache invalidation, same publish discipline).
-Mem engines have no `.rows`/generations/markers on disk; WAL-mode mem
-nodes (in-memory engine + WAL dir, cf. `meta_path` fallback in
-`raft.rs:343`) stage/restage from the log exactly like disk nodes'
-segment files.
+arise (§2.5). Mem INSERT appends under the `MemTable` write lock and
+publishes (cache invalidation) at statement end, exactly like disk
+(§3.6); mem COPY lands into the in-memory staging map keyed by txid
+per placement and publishes by appending staged vecs under the same
+lock + invalidation at commit. Mem engines have no
+generations/markers on disk; WAL-mode mem nodes (in-memory engine +
+WAL dir, cf. `meta_path` fallback in `raft.rs:343`) restage from the
+log exactly like disk nodes' staging files.
 
 ### 4.7 Designated timestamp + CLUSTER BY invariants
 
@@ -1003,17 +1318,12 @@ Repartitioning rows across dates is out of scope (§9).
 - Under `commit_lock` (build = rename preparation) + `publish_lock`
   write for the flip sequence:
   1. Marker first (WAL `RENAME_TABLE` / `.tx/rename-<txid>`):
-     `{table_id, old_name, new_name}`. `table_id` is a new stable
-     per-handle id (assigned at CREATE, persisted… where? folded into
-     the rename marker and into `<root>/<name>.cluster` companions is
-     overkill: the marker + per-dir rename existence checks make
-     roll-forward possible without it. `table_id` in the marker is the
-     *catalog* identity (u64 from an engine counter persisted in
-     `.repl_state`-style root file? Standalone has no such counter —
-     derive from CREATE marker seq / random at CREATE stored in first
-     partition `.schema` header comment `#table <id>`. Resolve in
-     implementation; recovery only needs old→new names + per-dir
-     existence, which the marker carries.)
+     `{table_id, old_name, new_name}`. `table_id` is the stable
+     per-table id from the `.schema` header (`#table <id>`, §4.1 —
+     lead default §12; assigned at CREATE, preserved by
+     every `.schema` rewrite including this rename's). Recovery
+     roll-forward needs old→new names + per-dir existence, which the
+     marker carries; the id is advisory identity for the catalog swap.
   2. Per date dir: `rename_with_retry(<date>/<old>, <date>/<new>)`
      (snapshot.rs precedent: 100×20 ms). Missing old + present new ⇒
      already done (roll-forward). Both missing ⇒ skip (that date had
@@ -1045,14 +1355,15 @@ Repartitioning rows across dates is out of scope (§9).
   still exposed. Close that hole by making `Partition::mmap_for_index`
   failure-to-open due to a *renamed-away* path loud instead of empty:
   it cannot distinguish "column never written" from "dir moved" today
-  (both NotFound). The distinction **is** available from `.rows`: if
-  `.rows` says rows>0 (or gen exists) and the column file is missing,
-  that is corruption/moved-dir, not emptiness. Rule change (with
-  storage-correctness recovery already truncating to visible):
-  missing file + visible rows == 0 ⇒ empty (today's case); missing
-  file + visible rows > 0 ⇒ `CorruptColumnFile` error, never silent
-  empty. This also hardens §4.5's legacy-missing-column detection
-  (repair fills before queries run, under lock).
+  (both NotFound). The distinction **is** available from the snapshot
+  itself: every `Partition` snapshot carries its row-count watermark
+  (the visible-map value at acquisition, §2.3 — in memory, no file
+  needed). Rule change (with storage-correctness recovery already
+  truncating to min-length at open): missing file + snapshot rows ==
+  0 ⇒ empty (today's case); missing file + snapshot rows > 0 ⇒
+  `CorruptColumnFile` error, never silent empty. This also hardens
+  §4.5's legacy-missing-column detection (repair fills before queries
+  run, under lock).
   Residual risk accepted and documented: a query in the exact window
   (snapshot acquired, column unopened, rename lands) now *errors*
   (retryable) instead of returning wrong data. Test G9 in §8 covers it
@@ -1088,12 +1399,12 @@ atttypid…) and `information_schema.columns`. Changes with ALTER:
 
 | Kind | Name | Payload |
 |---|---|---|
-| 10 | `TX_BEGIN` | txid, table, schema_version, purpose (Copy/Insert) |
-| 11 | `TX_CHUNK` | txid, chunk_seq u64 (per tx, monotonic), partitions: `[(date, columns)]` |
-| 12 | `TX_COMMIT` | txid, table, schema_version, partitions: `[(date, start_row, row_count)]` |
+| 10 | `TX_BEGIN` | txid, table, schema_version, purpose (Copy) |
+| 11 | `TX_CHUNK` | txid, chunk_seq u64 (per tx, monotonic), partitions: `[(date, placement u8, start_row u64, columns)]` — placement/start chosen by the leader at first touch (§2.1) and recorded here so every follower/restart lands bytes identically |
+| 12 | `TX_COMMIT` | txid, table, schema_version, partitions: `[(date, placement u8, start_row u64, row_count u64)]` (start_row authoritative for `InPlace`; allocated at apply for `Segment`/`NewPartition`, count authoritative) |
 | 13 | `TX_ABORT` | txid |
 | 14 | `ALTER_TABLE` | txid(=alter id), table, expected_version, final_schema (v2), final_cluster_by, ops `[AlterOp]` |
-| 15 | `RENAME_TABLE` | txid, old_name, new_name |
+| 15 | `RENAME_TABLE` | txid, table_id, old_name, new_name |
 | 16 | `REPAIR_PARTITIONS` | txid, table, schema_version |
 
 `AlterOp` (replayable descriptors, §4.2 actions compiled down):
@@ -1117,39 +1428,72 @@ only, cluster flag trailing as today) and only if that does not consume
 the payload exactly, retries v2. Old binaries meeting new kinds fail
 decode (`CorruptLog`) — mixed-version clusters must stop, upgrade all
 nodes, then start (same constraint class as kinds 8/9 in earlier
-phases; no version handshake exists today — §10 open question).
+phases; no version handshake exists today — stop-all upgrades are
+the lead default, §12).
 
 ### 5.2 Replay idempotence (apply semantics)
 
 All new kinds apply through `apply_log_record_inner` under
 `repl_write_lock` + snapshot gate (existing), plus `commit_lock` taken
-in the apply layer (§2.5). `applied_seq` advances only after the kind's
-merge/publish completes, giving the redo rules of §3.2/§4.3.
+in the apply layer (§2.5).
 
-- `TX_BEGIN`: create staging state `{txid → StagingTx}` (disk: nothing
-  to create — segment files lazily; mem: empty map entry). If staging
-  for txid exists (replay after partial apply), **delete its segments
-  and start over** — restaging from `TX_CHUNK`s that follow is
-  deterministic. GC rule: beginning a tx for table T deletes staging
-  of any *other* txid for T (abandoned by a dead leader, §3.3 A11).
-  Duplicate `TX_BEGIN` for same (txid) with same version ⇒ no-op
-  restart staging; version mismatch ⇒ discard + `LogGap`-class error.
-- `TX_CHUNK`: staging must exist; `chunk_seq` must equal
-  `next_expected` (duplicate `<` ⇒ skip — covers Raft tiered-commit
-  replays, §1.4/RaftMetaFile::update_committed; gap `>` ⇒ `LogGap`,
-  fail-stop: indicates log corruption or a bug, never guess).
-  Append each partition's columns to `.seg-<txid>--<col>` (intern
-  symbols; dict flush ordering §2.1). Mem: append to staging map.
+**Blocked `applied_seq`:** `TX_BEGIN`/`TX_CHUNK` apply lands invisible
+bytes but does **not** advance `applied_seq` (their effects are
+unpublished). `TX_COMMIT`/`TX_ABORT` publish/discard and advance
+`applied_seq` to their seq — but never past the first chunk seq of a
+still-open tx: the persisted/applied watermark is
+`min(last resolved seq, earliest open-tx chunk seq − 1)`. This
+guarantees restart replay always starts at or before every open tx's
+first chunk, so the tx registry (§2.4 step 4) rebuilds from the log
+alone. Non-TX records likewise cannot jump the watermark over an
+earlier open chunk. Snapshot manifest seq is the *unblocked* last
+resolved seq with its own visible map (§5.4) — a separate field, not
+`applied_seq`.
+
+- `TX_BEGIN`: create staging state `{txid → StagingTx}` and claim
+  tokens lazily per chunk placement (disk: nothing to create yet;
+  mem: empty map entry). Duplicate `TX_BEGIN` for same (txid) with
+  same version ⇒ no-op (replay after partial apply: chunk payloads
+  that follow re-land positionally/idempotently per below); version
+  mismatch ⇒ discard + `LogGap`-class error. A `TX_BEGIN` for table T
+  does **not** delete other txs' staging (concurrent COPYs are legal,
+  §3.5) — abandoned-tx GC happens only at recovery (§2.4) where the
+  whole log is known.
+- `TX_CHUNK`: create staging state if absent (replay range may start
+  mid-tx only via the blocked-watermark exception for txs whose
+  chunks precede a snapshot seq — §5.4 supplies their state from the
+  manifest). `chunk_seq` must equal `next_expected` (duplicate `<` ⇒
+  skip the *bytes* — covers Raft tiered-commit replays,
+  §1.4/RaftMetaFile::update_committed; gap `>` ⇒ `LogGap`, fail-stop:
+  indicates log corruption or a bug, never guess). Land bytes per
+  recorded placement (`InPlace`: append beyond `start_row`, skipping
+  any prefix already physically present — the `apply_append`
+  overlap rule, `apply.rs:239-247`; `NewPartition`: append to staging
+  gen; `Segment`: append to `.seg-<txid>--<col>` + fsync segments).
+  Intern symbols first (dict ordering §2.1). `InPlace` placement for a
+  date whose token (log-derived registry) is held by a *different*
+  open tx ⇒ `CorruptLog` (leader token discipline broken; fail-stop
+  is correct — this cannot arise from a correct leader). Mem: append
+  to staging map.
 - `TX_COMMIT`: schema_version must equal the handle's current version
-  and every `(date,start_row)` must equal the visible end for that
-  date — else: if `.rows.seq >= this record's seq` ⇒ already applied,
-  no-op (idempotent-complete); else if version mismatch ⇒ **discard
-  staging, record outcome `SchemaChanged`, return Ok** (record is a
-  no-op discard; this is the poison-record pattern of invalid
-  `SealPartition`, `apply.rs:157-178` — expected races must not
-  fail-stop the SM). Otherwise merge+publish per §3.2, delete staging,
-  record outcome Ok.
-- `TX_ABORT`: drop staging (idempotent; missing ⇒ no-op).
+  and every `InPlace` `(date,start_row)` must equal the visible end
+  for that date — else: if this record's seq ≤ blocked `applied_seq`
+  ⇒ already applied, no-op (idempotent-complete; physical lengths /
+  flips already at end — §3.2 redo checks); else if version mismatch
+  ⇒ **discard the tx (truncate `InPlace` tails to their starts,
+  delete staging), record outcome `SchemaChanged`, return Ok**
+  (record is a no-op discard; this is the poison-record pattern of
+  invalid `SealPartition`, `apply.rs:157-178` — expected races must
+  not fail-stop the SM). Otherwise publish per §3.2 by placement,
+  delete staging, release tokens, record outcome Ok.
+- `TX_ABORT`: truncate `InPlace` tails to the tx's recorded starts,
+  delete staging, release tokens (idempotent; unknown txid ⇒ no-op
+  discard of any same-txid staging files found).
+- Legacy `Append`/`Batch` (INSERT, §3.6): schema mismatch against the
+  current handle (an ALTER entry earlier in the log changed it) ⇒
+  discard the whole statement before writing any byte, record outcome
+  `SchemaChanged`, return Ok (poison-skip). Any other `apply_append`
+  outcome publishes per §3.6.
 - `ALTER_TABLE`: if handle schema_version == new_version and schema ==
   final_schema ⇒ no-op (already applied). Else if current != expected
   ⇒ `CorruptLog` (log order broken). Else build+publish per §4.3
@@ -1164,11 +1508,11 @@ merge/publish completes, giving the redo rules of §3.2/§4.3.
 - `REPAIR_PARTITIONS`: §4.5 scan/fill; naturally idempotent
   (size-checked fills via temp+rename).
 
-Statement-shaped `Batch` packing: INSERT leader wraps
-`[TX_BEGIN, TX_CHUNK…, TX_COMMIT]` in one `Batch` (one frame/one Raft
-entry). COPY chunks are individual `Batch[TX_CHUNK]` records as
-streamed; `TX_COMMIT` final. Nested `Batch` still rejected
-(`apply.rs:179`).
+Packing: INSERT keeps today's single `Batch[Append…]` (one frame/one
+Raft entry — §3.6). COPY: `TX_BEGIN` is its own record at stream
+start, each chunk an individual `Batch[TX_CHUNK]` record as streamed
+(same entry/fsync cadence as today's chunk `Batch`es, §2.7),
+`TX_COMMIT` final. Nested `Batch` still rejected (`apply.rs:179`).
 
 ### 5.3 Leader client outcome protocol (Raft/manual)
 
@@ -1181,8 +1525,9 @@ oldest-evict for dead clients). Leader threads:
   directly (same thread) — outcome = apply result.
 - Raft: `pipeline_submit` → await reply (existing `await_pipeline_reply`,
   no locks held) → read outcome map. `TX_COMMIT` discarded-as-stale
-  (above) surfaces as `Err(SchemaChanged)` to the COPY/INSERT client
-  even though the SM advanced. Timeout before outcome ⇒
+  (above) surfaces as `Err(SchemaChanged)` to the COPY client even
+  though the SM advanced; a discarded legacy INSERT `Batch` likewise
+  surfaces `SchemaChanged` to the INSERT client (§5.2). Timeout before outcome ⇒
   `OutcomeUnknown` (40001) — rows may commit on failover (A12);
   client must re-read (§6).
 
@@ -1190,27 +1535,51 @@ oldest-evict for dead clients). Leader threads:
 
 | Aspect | Standalone | Manual leader/follower | Raft |
 |---|---|---|---|
-| Staging write | client thread → segment files | leader apply (under `repl_write_lock`) → segments; followers on replay | SM apply → segments |
-| Marker | `.tx/` journal file | WAL frame fsync (group commit) | quorum commit |
-| Merge+publish | committer thread under `commit_lock` | apply thread | SM apply thread |
-| Abort cleanup | delete segments | `TX_ABORT` record (best-effort) + GC | `TX_ABORT` proposal (best-effort) + GC on next `TX_BEGIN`/recovery |
+| Invisible landing | client thread → in-place tails / staging gens / segments per placement | leader apply (under `repl_write_lock`) lands per recorded placement; followers on replay | SM apply lands per recorded placement |
+| Marker | `.tx/` journal `COMMIT` record (COPY/ALTER only; INSERT none) | WAL frame fsync (group commit) | quorum commit |
+| Publish | committer thread under `commit_lock` | apply thread | SM apply thread |
+| Abort cleanup | truncate tails + delete staging/journal | `TX_ABORT` record (best-effort) + GC | `TX_ABORT` proposal (best-effort) + GC at recovery |
 | Leader loss mid-COPY | n/a (process death = A1) | old leader fenced; new leader's log lacks `TX_COMMIT` ⇒ staging GC'd | A11/A12 |
 | ALTER build location | committer | leader pre-log build for validation errors? **No** — leader validates by planning only; build runs in apply on every node (leader included) so all nodes execute identical code. Leader *does* run the §4.4 validations that need data scans (SET SORTED) at plan/validate time on the leader before proposing, to fail fast without logging a poison record; followers trust the record (same precedent as seal validation: leader validates, apply trusts/skips-invalid). | same + pipeline barrier before proposing |
 | Reads on follower mid-COPY | — | visible counts unchanged until `TX_COMMIT` applies | same |
 
 Snapshot interplay (§2.2 markers): `create_snapshot` holds
-`repl_write_lock` + gate, so no merge/publish can be in flight; any
-`.seg-*` present belongs to an uncommitted tx (commit apply would hold
-the lock) ⇒ add `.seg-` files, `.tx/` dir, and `.alter-tmp-` dirs to
-`is_skipped_rel`. Raft snapshot packaging inherits this (it packages
-`create_snapshot` output). Install: incoming tree has no staging; WAL
-resets to manifest seq; `.rows` checkpoints in the snapshot are exactly
-at that seq. Backup/restore: offline tree copy includes everything
-(`.rows`, generations, journals, segments if a crashed dir is backed
-up untouched) — a restored crashed dir recovers identically on first
-open (§2.4); a cleanly stopped dir has no staging. Documented ops
-change: none required; optionally note "backup after crash is safe;
-first open of the restore rolls forward or discards per markers".
+`repl_write_lock` + gate, so no apply/publish/land can be in flight
+during the copy; any placement bytes present belong to open txs.
+Manifest v2 gains two header sections (snapshot-time, under the lock,
+O(tables×partitions + open txs) — snapshots are infrequent):
+
+- `visible: (table, date, rows)` for every partition — the in-memory
+  visible map at snapshot time. This is a point-in-time manifest
+  record, not a per-write checkpoint (§2.3): it cannot go stale
+  because the lock excludes every writer while it is read and the
+  files are copied.
+- `open_tx: (txid, table, [(date, placement, start_row, rows_so_far,
+  staging_name)])` for every tx open at snapshot time.
+
+Skip-list (`is_skipped_rel`): `.tx/` dir and `.alter-tmp-` dirs are
+always skipped; `.seg-<txid>--*` files and `.copy-tmp-<txid>` dirs are
+skipped **unless** their txid is in the manifest's open-tx list, in
+which case they are copied (a segment/new-partition tx open at
+snapshot time must survive install so its later commit can publish
+without its chunk records). `InPlace` tails need no copy exception —
+they are the live column files themselves, already copied; the
+manifest `visible` counts exclude them and the open-tx list records
+their starts for post-install truncation if the tx never commits.
+Raft snapshot packaging inherits this (it packages
+`create_snapshot` output). Install: visible map := manifest
+`visible`; tx registry := manifest `open_tx`; WAL resets to manifest
+seq (unblocked last-resolved); records after that seq replay
+normally — an open tx's later `TX_COMMIT` publishes by payload
+verification against the preserved tails/staging (§3.2/§5.2), and if
+no commit ever arrives, recovery truncates its `InPlace` tails to the
+manifest starts and GCs its staging. Backup/restore: offline tree
+copy includes everything (generations, journals, staging if a crashed
+dir is backed up untouched) — a restored crashed dir recovers
+identically on first open (§2.4); a cleanly stopped dir has no
+staging. Documented ops change: none required; optionally note
+"backup after crash is safe; first open of the restore rolls forward
+or discards per markers".
 
 Gateway: no classify change (already leader-bound Writes). COPY
 pass-through streams to the pinned leader session; on leader
@@ -1269,24 +1638,27 @@ non-exhaustive-matched in `map_engine_error` only).
   `SchemaMismatch` rather than guessing).
 - **Legacy gen-0 partitions** (column files in partition root, no
   `CURRENT`): ALTER builds gen-1 and flips `CURRENT` exactly like seal
-  does today; `.rows` `gen=-` until then. Appends/COPY merges target
-  `resolve_storage_dir` result, unchanged.
+  does today; visible map at open = physical min-length (§2.4 step 6).
+  `InPlace` COPY/INSERT appends target the `resolve_storage_dir`
+  result, unchanged. (No `.rows` exists in any generation.)
 - **`.attrs` v1**: parser ignores unknown lines; new `grouped` lines
   only written by new code. Old binary reading new `.attrs`: ignores
   `grouped` (its parser already ignores non-`sorted` lines) but **not**
   the rest of a downgrade:
 - **Downgrade to the old binary is unsupported** (v2 `.schema` lines
   parse as unknown types in old `parse_schema_text`; new WAL kinds
-  fail decode). Upgrade is stop-all → upgrade all → start (§5.1).
-  Backups taken by new code restore only into new code; document in
-  `docs/OPERATIONS.md` (implementation task T15).
+  fail decode). Upgrade is stop-all → upgrade all → start (§5.1;
+  lead default §12 — rolling upgrades are not supported
+  pre-1.0). Backups taken by new code restore only into new code;
+  document in `docs/OPERATIONS.md` (implementation task B6).
 - **WAL**: kinds 1–9 replay unchanged; legacy `Append` apply path
   (`apply_append` + overlap verification) retained indefinitely.
-- **Snapshots**: manifests are path lists — new files (`.rows`,
-  `.gen-meta`) ride along automatically; skip-list additions (§5.4)
-  keep staging out. Old snapshot → new binary: `.rows` absent ⇒
-  derived at recovery (§2.3). New snapshot → old binary: unsupported
-  (same downgrade rule).
+- **Snapshots**: manifests are path lists; manifest v2 header sections
+  (`visible`, `open_tx`, §5.4) are additive lines — a v1 manifest
+  (no sections) installs with visible = physical min-length and no
+  open txs, then WAL replay from its seq republishes anything after
+  it. Skip-list additions (§5.4) keep non-open staging out. New
+  snapshot → old binary: unsupported (same downgrade rule).
 - **`.gidx`/`.parted` formats**: unchanged (hardlinked/omitted per
   §4.3.1; readers already validate-or-rebuild).
 - **`CREATE TABLE`**: assigns ids 1..=n, version 1, defaults None
@@ -1306,8 +1678,8 @@ stream in 64k-row chunks (bounded memory, like seal's streaming perm).
 
 | Operation | Data bytes read+written | Metadata ops | Class |
 |---|---|---|---|
-| COPY commit (delta = D rows) | stage-write D + merge read/write D (+ WAL D in repl modes, same as today) | fsyncs O(touched cols); `.rows` rewrites O(P_touched) | O(delta), **never O(base)** |
-| INSERT 1 stmt (delta D) | stage D + merge D (+ WAL D) vs today columns D + WAL D | as COPY | O(delta); ~+1 sequential pass vs today |
+| COPY (delta = D rows) | `InPlace`/`NewPartition`: D once (+ WAL D in repl modes, same as today). `Segment` (contended share only): D×3 (segment write + merge read/write) | §2.7 table (journal/WAL entries + O(P_touched×cols) commit fsyncs standalone) | O(delta), **never O(base)**; gate: within 10% of today's rows/s |
+| INSERT 1 stmt (delta D) | D once (+ WAL D in repl modes) — **identical to today, no merge pass** | identical to today (§2.7) | O(delta); gate: not slower |
 | ADD COLUMN (default fill) | write rows×width(new col) @1B: 1–8 GB | hardlinks O(P×cols) + flips O(P) | one-column rewrite |
 | DROP COLUMN | 0 | hardlinks+flips O(P×cols) | metadata-only |
 | RENAME COLUMN | 0 | hardlinks+flips O(P×cols), `.attrs`/`.schema` rewrites | metadata-only |
@@ -1327,16 +1699,18 @@ Transient disk during ALTER: hardlinks ~0 extra; rewritten columns
 exist twice (old gen + new gen) until old-gen cleanup — worst case
 (RETYPE of the only column type at 8 GB) ≈ +8 GB @1B rows until GC.
 Windows may defer old-gen deletion while readers hold mmaps (§2.4 GC
-at next open) — documented capacity note.
+at next open) — documented capacity note. lead default
+(§12): temporary extra disk during ALTER is acceptable.
 
 Perf gates (validate, don't assume; harness `ingest_bench` /
 `copy-profile` timers in `copy.rs`): COPY text/binary median rows/s
-within 15% of the ~1.4M rows/s baseline on the same machine; INSERT
-executemany within 20%; metadata-only ALTERs on a 1B-row fixture
-complete in seconds (dominated by O(P) fsyncs — measure the fsync
-count; if dir-fsync per partition dominates, batching `.rows`/
-`.schema` dir fsyncs per date-dir is a follow-up optimisation, not a
-correctness blocker).
+within **10%** of the ~1.4M rows/s baseline on the same machine;
+INSERT (1-row latency + executemany throughput) **not slower** —
+byte/fsync-identical by design (§2.7), enforced by test P2 (§9);
+metadata-only ALTERs on a 1B-row fixture complete in seconds
+(dominated by O(P) fsyncs — measure the fsync count; if dir-fsync
+per partition dominates, batching `.schema` dir fsyncs per date-dir
+is a follow-up optimisation, not a correctness blocker).
 
 ---
 
@@ -1347,14 +1721,15 @@ Existing hooks reused: `set_seal_fault` points 1–5, WAL
 `set_apply_paused`, `fail_next_apply`). New hooks (same
 `fault-inject` feature + `#[cfg(test)]` gating): `set_tx_fault(point)`
 in the tx/segment module and `set_alter_fault(point)` in the ALTER
-build module, points named after §3.3/§4.3 steps (after-stage,
-after-marker, mid-merge-after-k, after-publish, mid-build, after-flip-k,
-mid-schema-rewrites, mid-table-rename). Each test: arm point → run op →
-simulate crash (drop engine without flush for in-process points;
-subprocess `kill` for true-crash points, `tests/repl_process.rs` /
-`tests/cluster_crash.rs` patterns) → reopen → assert §3.3 row outcome
-(count ∈ {0, full}, checksum equality, no orphan `.seg-`/`.alter-tmp-`
-after recovery, reopen idempotent).
+build module, points named after §3.3/§4.3 steps (after-land,
+after-marker, mid-publish-after-k, after-publish, mid-build,
+after-flip-k, mid-schema-rewrites, mid-table-rename). Each test:
+arm point → run op → simulate crash (drop engine without flush for
+in-process points; subprocess `kill` for true-crash points,
+`tests/repl_process.rs` / `tests/cluster_crash.rs` patterns) →
+reopen → assert §3.3 row outcome (count ∈ {0, full}, checksum
+equality, no orphan `.seg-`/`.copy-tmp-`/`.alter-tmp-` after
+recovery, reopen idempotent).
 
 | ID | Test | Asserts |
 |---|---|---|
@@ -1364,15 +1739,16 @@ after recovery, reopen idempotent).
 | F4 | Concurrent reader loop during COPY + INSERT + ALTER (extend `consistent_reads_during_apply` precedent) | every observed count ∈ {0, N} per statement; ALTER readers get old schema or `SchemaChanged`, never mixed |
 | F5 | Concurrent COPY+INSERT same table; two COPYs; COPY vs SEAL racing commit | all committed work present exactly once; sealed-date COPY ⇒ error + 0 rows everywhere |
 | F6 | COPY errors: bad row after >chunk_rows rows; CopyFail; disconnect mid-stream; ENOSPC injection (fault hook / small tmpfs) | 0 rows; original error codes; dict may grow (§2.6 assert: symbols resolvable, rows 0) |
-| F7 | Crash at every ALTER point (build/marker/flips/schema rewrites) × {rename col, retype, add column} | old-or-new schema+data, never mixed; `.schema`/`.rows`/`.cluster` consistent after recovery |
+| F7 | Crash at every ALTER point (build/marker/flips/schema rewrites) × {rename col, retype, add column} | old-or-new schema+data, never mixed; `.schema` headers/`.cluster` consistent after recovery |
 | F8 | RENAME TABLE crash mid-renames; Windows rename-under-mmap variant (`#[cfg(windows)]`) | roll-forward completes; in-flight query errors or sees old table, never empty columns (§4.8 rule) |
-| F9 | Snapshot taken during COPY staging and during ALTER build; install on follower | snapshot excludes staging; installed node recovers to pre-commit state; later log replays commit cleanly |
+| F9 | Snapshot taken during an open COPY (in-place tails + segment/new-partition staging) and during ALTER build; install on follower | manifest `visible`/`open_tx` (§5.4) match snapshot-time state; installed node recovers per manifest (open tx truncated if uncommitted); later log commit publishes cleanly |
 | F10 | Backup of crashed dir (marker present, segments present) → restore → open | recovers full COPY / new schema (crash-consistent backup property, §5.4) |
 | F11 | Gateway COPY pass-through with leader kill mid-stream | client error, no retry duplication, followers 0-or-full |
 | U1 | Unit: `.schema` v2 round-trip incl. percent-encoded symbol defaults, float round-trip; v1 parse | exact |
 | U2 | Unit: WAL v1/v2 schema decode compat; TX chunk dup/gap; commit redo length states | exact |
 | U3 | Unit: ALTER validation matrix (every rejection in §4.4/§4.7 with SQLSTATE) | exact codes |
 | P1 | Perf: COPY/INSERT benches vs baseline (§8 gates); metadata ALTERs on 1B fixture (`tests/bench_1b_gen.rs` pattern, reduced scale in CI) | gates in §8 |
+| P2 | Fsync-count regression: test-only counter incremented at every `sync_all` site class (WAL flusher/`Wal::sync`, `SymbolDictionary::flush`, column `sync_all`, journal appends) under `fault-inject`; run 1-row and 1,000-row INSERT per mode + 100M-shape COPY (scaled) | counts **equal §2.7 today column** for INSERT; COPY within §2.7 designed column; any new INSERT fsync fails the test |
 
 Existing tests that change expectation: `tests/ingest_copy.rs`
 `copy_mid_error_keeps_committed_chunks` → inserts nothing;
@@ -1383,63 +1759,126 @@ Existing tests that change expectation: `tests/ingest_copy.rs`
 
 ## 10. Ordered implementation tasks
 
-Each task is sized for one worker, names its files, and includes its
-tests. Dependencies: T1–T3 independent; T4 needs storage-correctness
-merged; T5 needs T4; T6 needs T2+T5; T8 needs T5+T6; T10–T12 need
-T1+T4; T13 needs T4+T5+T11. Docs (T15) last. No task changes files
-owned by another in-flight task.
+Re-split per review: **all-or-nothing COPY (Phase A) lands first and
+independently of ALTER (Phase B)** — no schema-v2, ALTER, or
+rename/repair code exists until A4 is green. Tasks are strictly
+sequential (A1→A2→A3→A4→B1→…→B6; the fewest sequential steps that
+keep every step shippable), each sized for one worker, and each
+leaves the tree green *and* durable: no task regresses the durability
+or visibility guarantees of the previous one, and the feature claimed
+by each phase boundary (INSERT atomic visibility after A1, replicated
+COPY substrate after A2, atomic COPY after A3, snapshot-safe atomic
+COPY after A4) is complete at that boundary. Storage-correctness must
+be merged before A1 (recovery-on-open, dict ordering — §1).
 
-1. **Schema v2 types.** `src/types.rs`: `ColumnDef.id/default`,
-   `ColumnDefault`, `.schema` v2 parse/format (v1-compatible),
-   `validate_schema` id checks; fix all `ColumnDef` constructors
-   (compiler-guided across `src/sql/catalog.rs`, `src/table.rs`,
-   `src/repl/record.rs`, tests). Tests: U1 in `types.rs` unit tests.
-2. **WAL v2 + new kinds.** `src/repl/record.rs`: schema v2 encode with
-   v1-fallback decode; kinds 10–16 + `AlterOp` encode/decode;
-   `src/error.rs` new variants (`SchemaChanged`, `DependentColumn`).
-   Tests: U2 round-trips in `record.rs`.
-3. **SQLSTATE mapping.** `src/pg/mod.rs::map_engine_error`: 42701,
-   2BP01, 55000 for PartitionClosed/SchemaMismatch, 53100 ENOSPC.
-   Tests: extend pg unit tests for mapping.
-4. **Visible checkpoint + recovery hooks.** `src/partition.rs`
-   (`.rows` read/write, gen-meta validation, tx-aware
-   `recover_partition_dir` variant truncating to visible, orphan
-   `.seg-`/`.alter-tmp-` GC), `src/table.rs` (writers resolve via
-   visible map), `src/database.rs::recover_all` marker roll-forward
-   step (standalone journals; stub for ALTER journals until T11).
-   Depends on storage-correctness recovery-on-open. Tests:
-   recovery unit tests (crash-simulated dirs) in `partition.rs` +
-   `tests/` roundtrip.
-5. **TX staging engine.** New `src/sql/tx.rs`: `StagingTx` state,
-   segment file IO (`.seg-<txid>--<col>`), mem staging map,
-   `stage_chunk`, `merge_publish` (truncate-to-start redo), abort/GC,
-   `set_tx_fault` hooks. Wire `DiskTable.visible` map + `publish_lock`
-   in `src/sql/catalog.rs` (`TableHandle` fields: `schema_version`,
-   `retired`, `commit_lock`, `publish_lock`; `snapshot()` validation +
-   `SchemaChanged`). Tests: tx unit tests (redo states, GC) + F1
-   library-level.
-6. **Apply layer.** `src/repl/apply.rs`: TX_BEGIN/CHUNK/COMMIT/ABORT
-   dispatch (commit_lock-in-apply with guard parameter following
-   `apply_log_record_locked`), outcome map on `Engine`
-   (`sql/mod.rs` field), stale-commit discard-not-poison. `src/repl/
-   raft.rs`: SM apply outcome plumbing (no behaviour change to
-   pipeline). Tests: `tests/repl_apply.rs` additions (chunk dup/gap,
-   stale commit discard, redo idempotence).
-7. **Snapshot skip-list.** `src/repl/snapshot.rs::is_skipped_rel`:
-   `.seg-` segments, `.tx/` dir, `.alter-tmp-` dirs. Test: snapshot
-   during staging (F9 library part).
-8. **append_partitioned rework + INSERT.** `src/sql/exec.rs`:
-   three-branch (standalone/manual/Raft) stage+commit through
-   `tx.rs`; Batch packing `[TX_BEGIN, TX_CHUNK…, TX_COMMIT]`;
-   `try_execute_insert_many` per-execute tx; delete Raft
-   `start_row` reservation for the new path (keep legacy `Append`
-   apply). Tests: `tests/sql_engine.rs` atomic-visibility during
-   apply; F4/F5 library parts; executemany prefix contract re-asserted.
-9. **COPY frontend.** `src/pg/copy.rs` (`CopyInState` staging,
-   finish/abort/drop semantics, `staged_rows`), `src/pg/mod.rs`
-   (`start_copy_in` leader+version check, `on_copy_fail` abort,
-   metrics only post-commit), `src/bin/esuyo-server.rs` help text.
-   Tests: rewrite chunk-commit tests (§9), F6.
+### Phase A — atomic COPY (independent of ALTER)
+
+1. **A1 — Visible map + INSERT watermark publish.** `src/sql/catalog.rs`:
+   `DiskTable.visible` map (loaded from physical lengths at open),
+   `append_tokens` registry (empty until A3 claims it),
+   `TableHandle.commit_lock/publish_lock`; `snapshot()` row counts
+   from the map, validation `physical ≥ map` (§2.3).
+   `src/sql/exec.rs::append_partitioned`: standalone publish after
+   the per-partition loop; `src/repl/apply.rs`: publish after a
+   `Batch`/`Append` apply completes. No WAL/record changes, no new
+   fsyncs. Tests: concurrent-reader atomic visibility for INSERT in
+   all three modes (`tests/sql_engine.rs`, F4 INSERT part); P2
+   fsync-count INSERT rows (§9). *Durable: replicated INSERT as
+   today + atomic visibility; standalone INSERT visibility fixed,
+   crash semantics unchanged (§3.6).*
+2. **A2 — TX substrate (records, apply, recovery).** New
+   `src/sql/tx.rs`: `StagingTx` registry, placement landing
+   (`InPlace` beyond watermark / `NewPartition` staging gens /
+   `Segment` files + mem staging map), publish/truncate per §3.2,
+   `set_tx_fault` hooks. `src/repl/record.rs`: kinds 10–13 (§5.1).
+   `src/repl/apply.rs`: TX dispatch with commit_lock-in-apply,
+   blocked `applied_seq` (§5.2), outcome map on `Engine`
+   (`src/sql/mod.rs`); `src/repl/raft.rs`: SM outcome plumbing only.
+   `src/partition.rs`: `truncate_partition_tail`, staging GC;
+   `src/database.rs::recover_all`: §2.4 steps 3–5 (standalone COPY
+   journals — writer API in `tx.rs`, frontend wiring in A3; WAL
+   replay/truncate-open-txs). COPY frontend still chunk-commits in
+   this task (unchanged behaviour, substrate exercised directly).
+   Tests: `tests/repl_apply.rs` TX dup/gap/truncate/redo/stale-discard;
+   recovery unit tests (crash-simulated dirs, §2.4); F1/F2 library
+   parts via direct record construction. *Durable: substrate is
+   redo-safe; no existing path changes semantics.*
+3. **A3 — COPY frontend switches to TX.** `src/pg/copy.rs`:
+   `CopyInState` lands invisibly per placement, finish/abort/drop
+   semantics (§3.1), `landed_rows`; `src/pg/mod.rs`: `start_copy_in`
+   synchronous leader check, `on_copy_fail` abort, metrics
+   post-commit only; `src/sql/exec.rs`: standalone landing + journal
+   fsync cadence (§2.2/§3.1); `src/bin/esuyo-server.rs` help text.
+   Interim snapshot safety: `snapshot.rs::is_skipped_rel` skips
+   `.tx/`, `.seg-*`, `.copy-tmp-*` unconditionally (refined in A4).
+   Tests: rewritten `tests/ingest_copy.rs` (0 rows on mid-error —
+   replaces `copy_mid_error_keeps_committed_chunks`), `copy.rs` unit
+   tests → 0 rows, F6, F1 standalone, P2 COPY rows. *Durable:
+   all-or-nothing COPY in all modes (snapshot-during-open-COPY is
+   safe-but-lossy until A4: staging excluded, invisible tails
+   truncated at install recovery).*
+4. **A4 — Snapshot/backup/process integration + perf gate.**
+   `src/repl/snapshot.rs`: manifest v2 `visible`/`open_tx` sections,
+   conditional staging inclusion (§5.4), install recovery.
+   `tests/atomic_copy.rs` (new): F1–F3, F5, F9–F11 process/Raft/
+   gateway variants (`FaultControl`, subprocess-kill patterns from
+   `tests/repl_process.rs`/`tests/raft_cluster.rs`);
+   `tests/gateway.rs` no-retry-mid-COPY assertion. Perf: `ingest_bench`
+   COPY/INSERT vs §8 gates (COPY ≤10%, INSERT not slower, P2 counts);
+   fix or file specifics before Phase B. Docs: `docs/INGEST.md`,
+   `docs/PROTOCOL.md`, `docs/GATEWAY.md` COPY sections. *Durable:
+   Design A complete and independently shippable.*
+
+### Phase B — ALTER TABLE (builds on A4; schema_version is 1 until B4)
+
+5. **B1 — Schema v2 types + headers + default fill.** `src/types.rs`:
+   `ColumnDef.id/default`, `ColumnDefault`, `.schema` v2 + `#table`/
+   `#version` headers (§4.1), `validate_schema` id checks; fix all
+   `ColumnDef` constructors (compiler-guided: `catalog.rs`,
+   `table.rs`, `record.rs` — WAL CREATE stays v1-encoded here, ids
+   positional). `exec.rs::push_row` omission fill from
+   `ColumnDefault`. Tests: U1 (`types.rs` units), omission-fill SQL
+   tests. *Green: v1 dirs read unchanged; no ALTER surface yet.*
+6. **B2 — WAL kinds 14–16 + errors/SQLSTATEs.** `src/repl/record.rs`:
+   schema v2 encode (v1-fallback decode, §5.1), kinds 14–16 +
+   `AlterOp`; `src/error.rs`: `SchemaChanged`, `DependentColumn`;
+   `src/pg/mod.rs::map_engine_error`: 40001/42701/2BP01/55000/53100
+   (§6). Tests: U2 round-trips, pg mapping units. *No behaviour
+   change until B4 apply lands.*
+7. **B3 — ALTER planning + SQL surface.** `src/sql/plan.rs`:
+   `LogicalPlan::Alter`/`RenameTable`, `plan_alter` (§4.2 actions
+   sequenced, §4.4/§4.7 validation, const-expr checks);
+   `src/sql/ts_syntax.rs`: custom-form extraction → `TsExtras::alter`;
+   `src/sql/mod.rs` dispatch (seal precedent); `pg_compat.rs`:
+   `attmissingval`/`column_default` rendering (§4.9). Tests: U3
+   validation matrix; execution returns Unsupported until B5 wires
+   the executor (planner-only landing). *Green: parse/plan tested,
+   no execution yet.*
+8. **B4 — Disk ALTER build/apply, RENAME, REPAIR.** New
+   `src/schema_alter.rs`: generation build (hardlink/copy/fill/
+   convert streaming, §4.3/§4.3.1), `.schema`/`.attrs`/`.cluster`
+   rewrites, flips, `rename_table_dirs`, repair scan/fill (§4.5);
+   `src/cluster.rs`: export `atomic_write_current`/`next_generation`;
+   `src/repl/apply.rs`: ALTER_TABLE/RENAME_TABLE/REPAIR_PARTITIONS
+   dispatch (§5.2); `src/partition.rs`: missing-file + snapshot-rows>0
+   ⇒ error (§4.8, watermark from snapshot — available since A1);
+   `set_alter_fault` hooks. Tests: F7/F8/F10 library parts,
+   `tests/schema_alter.rs` disk ops (happy + error per §4.2 row).
+9. **B5 — ALTER executor (all modes) + mem tables.** `src/sql/exec.rs`:
+   `execute_alter` leader flows (manual log+apply; Raft
+   write_gate+barrier+wait_applied then propose; standalone journal),
+   `execute_seal` takes `commit_lock`; `catalog.rs::MemTable::transform`
+   (§4.6; mem COPY already atomic via A2/A3 staging map). Tests:
+   mem variants of every §4.2 op; F4 ALTER part (readers old-schema
+   or 40001, never mixed); gateway ALTER smoke.
+10. **B6 — Integration tests, docs, 1B perf.** `tests/schema_alter.rs`
+    process/Raft variants (F7/F8 full), `tests/gateway.rs` ALTER
+    failover; 1B-fixture metadata-ALTER timing vs §8; docs
+    `docs/REPLICATION.md` + `docs/RAFT.md` (kinds 10–16, blocked
+    `applied_seq`, upgrade rule), `docs/OPERATIONS.md` (stop-all
+    upgrade, crash-backup property, ALTER lock stalls, transient
+    disk §12). Mark design doc implemented per phase. *Durable:
+    Design B complete; A4 guarantees untouched.*
 10. **ALTER planning.** `src/sql/plan.rs`: `LogicalPlan::Alter`/
     `RenameTable`, `plan_alter` validation (actions sequenced, §4.4/
     §4.7 rules, const-expr checks via existing const-eval),
@@ -1490,6 +1929,10 @@ owned by another in-flight task.
 ## 11. Out of scope (explicit)
 
 - Real `BEGIN`/`COMMIT`/`ROLLBACK` transaction semantics (§1.3).
+- Standalone INSERT crash-atomicity/journaling (§3.6): standalone
+  INSERT gets atomic *visibility* only, at zero added fsyncs (§2.7);
+  its power/process-crash behaviour is unchanged from today.
+  Replicated INSERT crash-atomicity is WAL redo, as today.
 - Row `UPDATE`/`DELETE`, constraints (NOT NULL, CHECK, UNIQUE, FK),
   indexes beyond existing `.gidx`/`.parted`.
 - `DEFAULT` in `CREATE TABLE` column definitions (only ALTER-added
@@ -1512,35 +1955,41 @@ owned by another in-flight task.
 
 ---
 
-## 12. Open questions for the owner
+## 12. Decisions (defaults chosen by the lead; the owner has not reviewed them)
 
-Only items I could not settle from the task text or the code:
+Draft 1 ended with open questions; review settled all of them. These
+are now **decisions**, recorded here so implementers do not re-litigate
+them. No open questions remain blocking implementation.
 
-1. **Rolling upgrades.** New WAL kinds break old followers (§5.1). Is
-   stop-all → upgrade-all → start acceptable operationally, or must a
-   later phase add a version handshake + emission gate so a cluster
-   can roll node-by-node (with COPY atomicity/ALTER unavailable until
-   the gate opens cluster-wide)?
-2. **Stale-handle query aborts vs blocking.** Concurrent queries during
-   ALTER may fail with `SchemaChanged` (40001) under this design
-   (§2.5) where PostgreSQL would block. Is retryable-failure
-   acceptable, or is blocking-until-DDL-done required (which implies
-   statement-duration table locks through the async pg layer)?
-3. **COPY commit after ALTER.** A COPY that streamed under schema v1
-   but commits after an ALTER v2 fails entirely (40001, zero rows) in
-   this design instead of waiting for a fresh COPY restart. Acceptable
-   for long backfills that race a schema change, or should the server
-   auto-restart staging under the new schema when target columns still
-   resolve identically?
-4. **Bool NULL.** Bool columns have no NULL encoding today; conversions
-   to bool map NULL→false (§4.4). Should v2 fix bool nullability
-   (e.g. a third byte value) as part of ALTER work — a storage-format
-   break — or leave it as a documented wart?
-5. **Transient disk during ALTER.** Retype/copy builds temporarily
-   duplicate the rewritten columns (§8). Is there a deployment disk
-   budget that requires build-in-place or extent tricks instead?
-6. **`table_id` persistence.** §4.8 needs a stable table id for rename
-   markers; I proposed hiding it in a `.schema` header comment. If
-   you prefer a root-level registry file (`<root>/.tables`), that also
-   becomes the place a future online-upgrade handshake (§5.1) would
-   live — pick one direction now?
+1. **Upgrades are stop-all** (pre-1.0 acceptable): stop every node →
+   upgrade all → start. New WAL kinds (§5.1), schema v2 (§4.1) and
+   snapshot manifest v2 (§5.4) are not rolling-upgrade compatible;
+   downgrade is unsupported (§7). No version handshake/emission gate
+   is designed.
+2. **Queries racing DDL may fail retryably.** A query holding a
+   superseded handle, or acquiring snapshots during ALTER publish,
+   gets `SchemaChanged` SQLSTATE `40001` (§2.5, §6) — clients retry
+   the statement. Blocking-until-DDL-done is not required.
+3. **A COPY that loses the race with ALTER fails entirely:** zero
+   rows, `40001`, client restarts the COPY under the new schema
+   (§3.5). No auto-restart of staging under a new schema.
+4. **Bool stays without NULL** (kdb+ booleans have none either):
+   bool columns keep 0/1 encoding; conversions to bool map
+   NULL→false (§4.4); omission fills 0. No storage-format change.
+5. **Temporary extra disk during ALTER is fine:** rewritten columns
+   exist twice until old-generation GC (§8). No build-in-place or
+   extent tricks required.
+6. **Table id stays in the schema header:** `#table <id>` (with
+   `#version <schema_version>`) in every partition's `.schema` v2
+   header (§4.1), assigned at CREATE (deterministic hash for legacy
+   dirs at upgrade). No root-level registry file.
+
+Write-cost budget (set in lead review, §2.7): INSERT gains
+no fsyncs and no byte passes in any mode; COPY stays within 10% of
+today's rows/s. Draft 1's segment-everything design and persistent
+`.rows` checkpoint were rejected on exactly these grounds (§2.1/§2.3).
+
+**Note for tasks A3/A4 (from lead review):** the visible map is loaded from physical
+file lengths at open, so a *read-only* open (second process, tools) made while a COPY is
+landing in place would see its uncommitted tail. Read-only opens must bound each partition
+by the open `.tx` journals, or refuse while one is open. Add a test.
