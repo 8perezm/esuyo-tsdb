@@ -34,7 +34,7 @@ statement error
 UPDATE t SET px = 1
 
 statement error
-DELETE FROM t
+DELETE FROM nope
 
 statement error
 SELECT 1 / 0

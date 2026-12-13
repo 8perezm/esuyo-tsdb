@@ -7401,22 +7401,23 @@ mod tests {
     }
 
     #[test]
-    fn delete_parameterised_predicate_plans_and_executor_stub() {
+    fn delete_parameterised_predicate_plans_and_mem_executor_refusal() {
         let e = std_engine();
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
             .expect("insert");
-        // Parameter binding succeeds and the statement plans; the
-        // executor stub (task 5 pending) is the only rejection.
+        // Parameter binding succeeds and the statement plans; on
+        // this in-memory engine the task-5 executor refuses with
+        // a clear Unsupported (mem DELETE itself is task 11).
         match e.execute_params_typed("DELETE FROM t WHERE n > $1", &[Value::Long(0)], &[]) {
-            Err(Error::Unsupported(msg)) => assert!(msg.contains("task 5"), "{msg}"),
-            other => panic!("expected Unsupported (executor stub), got {other:?}"),
+            Err(Error::Unsupported(msg)) => assert!(msg.contains("in-memory"), "{msg}"),
+            other => panic!("expected Unsupported (mem executor), got {other:?}"),
         }
-        // Plain execution hits the same stub and deletes nothing.
+        // Plain execution hits the same refusal and deletes nothing.
         match e.execute("DELETE FROM t WHERE n > 0") {
-            Err(Error::Unsupported(msg)) => assert!(msg.contains("task 5"), "{msg}"),
-            other => panic!("expected Unsupported (executor stub), got {other:?}"),
+            Err(Error::Unsupported(msg)) => assert!(msg.contains("in-memory"), "{msg}"),
+            other => panic!("expected Unsupported (mem executor), got {other:?}"),
         }
-        // The row survived the stubbed deletes; engine still usable.
+        // The row survived the refused deletes; engine still usable.
         e.execute("INSERT INTO t VALUES ('2026-12-11 11:00:00', 'B', 2)")
             .expect("insert still works");
         e.execute("SELECT COUNT(*) FROM t")

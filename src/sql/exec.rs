@@ -460,14 +460,22 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Insert(insert) => execute_insert(engine, insert, dict, now_ns, stats),
-        // DELETE planning landed in task 2 (design §24): execution
-        // (tombstone scan + publish) is task 5. Returning
-        // Unsupported here — never a silent no-op success — keeps a
-        // planned DELETE from looking applied, and keeps readers
-        // landing (task 4) ahead of any deletable build (§17).
-        LogicalPlan::Delete { table, .. } => Err(Error::Unsupported(format!(
-            "DELETE FROM {table:?} execution is not available until task 5"
-        ))),
+        // DELETE execution (task 5, design §§5-6): standalone only —
+        // replicated modes return a clear Unsupported (tasks 6-7),
+        // in-memory tables likewise (task 11). Never a silent no-op.
+        LogicalPlan::Delete {
+            table,
+            where_expr,
+            referenced_cols,
+        } => execute_delete(
+            engine,
+            table,
+            where_expr.as_ref(),
+            referenced_cols,
+            dict,
+            now_ns,
+            stats,
+        ),
         // ALTER execution (task B5): leader pre-builds unlocked
         // (INSERTs keep flowing), then the kind-14/15/16 marker
         // (WAL / Raft entry / standalone `.tx` journal) commits and
@@ -734,6 +742,586 @@ fn execute_seal(
     })
 }
 
+// ---------------------------------------------------------------------------
+// DELETE execution (design §§5-6, task 5 — standalone only)
+// ---------------------------------------------------------------------------
+
+/// Test/fault-inject pause hook (design §11): when armed, the
+/// DELETE scan pauses deterministically right after its statement
+/// snapshot is captured, so a test can append rows *during* the
+/// scan and prove they survive. One-shot: arming is consumed by
+/// the next DELETE. The pause polls the cancel token and a
+/// release flag, with a 60 s safety timeout so a wedged test
+/// cannot hang the suite forever.
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Table the pause is armed for: other concurrent DELETEs (e.g.
+/// parallel tests) must never consume or stall on an arm meant
+/// for one named statement.
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub(crate) fn arm_delete_pause_for(table: &str) {
+    DELETE_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&DELETE_PAUSE_TABLE) = Some(table.to_string());
+    DELETE_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub(crate) fn delete_pause_reached() -> bool {
+    DELETE_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub(crate) fn release_delete_pause() {
+    DELETE_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
+    if !DELETE_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&DELETE_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return; // armed for another statement; leave the arm in place
+        }
+    }
+    if !DELETE_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    DELETE_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !DELETE_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if check_token(cancel).is_err() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DELETE_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
+
+/// Whether the predicate is provably true for every row of
+/// partition `date` (design §5.5 whole-partition proof, v1 rules):
+/// no WHERE / literal-true always qualifies; otherwise every
+/// top-level conjunct must be a designated-timestamp bound with a
+/// constant endpoint, and the combined inclusive range must cover
+/// the partition's whole day. Any non-ts conjunct, `<>`, `IN`, or
+/// non-const bound disqualifies. Tables without a designated ts
+/// get only the no-WHERE/true case (their rows all land in the
+/// epoch partition, which has no date semantics to cover).
+fn whole_partition_proof(
+    where_expr: Option<&Expr>,
+    designated: Option<usize>,
+    date: Date,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> bool {
+    let Some(expr) = where_expr else {
+        return true;
+    };
+    if matches!(expr, Expr::Literal(Value::Bool(true))) {
+        return true;
+    }
+    let Some(designated_idx) = designated else {
+        return false;
+    };
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(expr, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return false;
+    }
+    let mut lo: Option<i64> = None;
+    let mut hi: Option<i64> = None;
+    for conjunct in conjuncts {
+        match conjunct {
+            Expr::Literal(Value::Bool(true)) => {}
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let (op, ts) = normalize_cmp(op, left, right, designated_idx, dict, now_ns);
+                match (op, ts) {
+                    (Some(BinaryOp::Eq), Some(v)) => {
+                        raise_lo(&mut lo, v);
+                        lower_hi(&mut hi, v);
+                    }
+                    (Some(BinaryOp::Gt), Some(v)) => raise_lo(&mut lo, v.saturating_add(1)),
+                    (Some(BinaryOp::GtEq), Some(v)) => raise_lo(&mut lo, v),
+                    (Some(BinaryOp::Lt), Some(v)) => lower_hi(&mut hi, v.saturating_sub(1)),
+                    (Some(BinaryOp::LtEq), Some(v)) => lower_hi(&mut hi, v),
+                    _ => return false,
+                }
+            }
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                negated: false,
+            } if is_designated_column(inner, designated_idx) => {
+                let (Some(l), Some(h)) = (
+                    const_timestamp(low, dict, now_ns),
+                    const_timestamp(high, dict, now_ns),
+                ) else {
+                    return false;
+                };
+                raise_lo(&mut lo, l);
+                lower_hi(&mut hi, h);
+            }
+            _ => return false,
+        }
+    }
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return false;
+    };
+    let day_start = day_start_ns(date);
+    let day_last = day_start.saturating_add(crate::sql::value::NS_PER_DAY - 1);
+    lo <= day_start && hi >= day_last
+}
+
+/// One partition's staged DELETE result, ready for the commit
+/// sequence (design §6.2).
+struct StagedDelete {
+    date: Date,
+    part_root: std::path::PathBuf,
+    pointer: crate::partition::DeletedPointer,
+    /// Successor bitmap bytes (design §5.4); `None` in whole mode.
+    bitmap: Option<crate::partition::DeletedBitmap>,
+    state: crate::partition::DeletedState,
+    prev_txid: Option<u64>,
+    prev_had_bitmap: bool,
+}
+
+/// Best-effort removal of this statement's not-yet-committed
+/// bitmap files (pre-marker abort path; recovery GCs leftovers
+/// regardless, §18).
+fn cleanup_delete_bitmaps(staged: &[StagedDelete], txid: u64) {
+    for s in staged {
+        if s.pointer.bitmap_len > 0 {
+            let _ = std::fs::remove_file(
+                s.part_root
+                    .join(crate::partition::deleted_bitmap_file_name(txid)),
+            );
+            let _ = std::fs::remove_file(
+                s.part_root
+                    .join(crate::partition::deleted_bitmap_staging_name(txid)),
+            );
+        }
+    }
+}
+
+/// RAII release of the per-date auto-seal holds taken for a
+/// DELETE scan (design §12). Balanced against `set_delete_hold`
+/// refcount increments.
+struct DeleteHolds<'a> {
+    handle: &'a TableHandle,
+    dates: Vec<Date>,
+}
+
+impl Drop for DeleteHolds<'_> {
+    fn drop(&mut self) {
+        for date in &self.dates {
+            self.handle.set_delete_hold(*date, false);
+        }
+    }
+}
+
+/// Execute a standalone `DELETE` (design §§5-6).
+///
+/// Flow: per-table delete lock → statement snapshot (visible
+/// row counts + pinned tombstone states + gen/layout per
+/// partition, one grouped publish-gate read) → auto-seal holds
+/// → per-partition whole-proof or chunk scan over referenced
+/// columns only (raw predicate eval; existing tombstones are
+/// ORed into the successor bitmap and ANDed out of the newly
+/// count by hand) → `DELETE 0` fast exit (no files) → write
+/// bitmap files → under `commit_guard`: recheck
+/// gen/layout/schema/retired, fsync the DELETE journal (the
+/// durable point of no return), flip `.deleted` pointers,
+/// publish the deleted map under the publish gate → delete
+/// journal, GC superseded bitmaps. INSERTs flow throughout:
+/// rows appended after snapshot capture sit at positions
+/// `>= snapshot_end` and survive (§2.2/§11). A layout event
+/// (explicit SEAL/ALTER) racing the scan changes gen/layout/
+/// schema and aborts the statement with `SchemaChanged` (§12).
+/// Replicated engines and in-memory tables return `Unsupported`
+/// (tasks 6-7 / 11) — never a silent no-op.
+fn execute_delete(
+    engine: &crate::Engine,
+    table: &str,
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &ExecStats,
+) -> Result<QueryResult> {
+    use crate::partition::{
+        current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
+        DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState,
+    };
+
+    if engine.replication().is_some() {
+        return Err(Error::Unsupported(format!(
+            "DELETE FROM {table:?} is not available in replicated mode yet \
+             (standalone execution only)"
+        )));
+    }
+    let handle = engine.lookup_table(table)?;
+    if handle.is_in_memory() {
+        return Err(Error::Unsupported(format!(
+            "DELETE FROM {table:?} is not available on in-memory tables yet"
+        )));
+    }
+    let cancel = stats.cancel_token();
+    // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
+    // COPY and SELECT never take this lock.
+    let _delete_lock = handle.delete_guard(cancel)?;
+    check_token(cancel)?;
+    let schema_version = handle.schema_version();
+    let designated = handle.designated_ts_index();
+
+    // Pruning (§5.2): an unknown-symbol conjunct empties the
+    // whole statement without opening anything.
+    let pruning = prune_from_where(where_expr, designated, dict, now_ns);
+    let delete_zero = || QueryResult::Command {
+        tag: "DELETE".to_string(),
+        rows_affected: 0,
+    };
+    if pruning.unknown_symbol {
+        return Ok(delete_zero());
+    }
+    let dates: Vec<Date> = handle
+        .list_dates()?
+        .into_iter()
+        .filter(|d| date_in_pruning(*d, &pruning))
+        .collect();
+    if dates.is_empty() {
+        return Ok(delete_zero());
+    }
+
+    // Statement snapshot (§5.1): one grouped gate read pins each
+    // partition's visible row count (= snapshot_end) together
+    // with its tombstone state — the exact pair readers pin.
+    let mut parts = Vec::with_capacity(dates.len());
+    for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
+        parts.push((*date, snap?));
+    }
+
+    // Auto-seal deferral (§12): background auto-seal must not
+    // permute a partition under the open scan. Explicit SEAL is
+    // unaffected — it wins via the gen/layout recheck below.
+    let hold_dates: Vec<Date> = parts
+        .iter()
+        .filter(|(_, s)| s.row_count > 0)
+        .map(|(d, _)| *d)
+        .collect();
+    for date in &hold_dates {
+        handle.set_delete_hold(*date, true);
+    }
+    let _holds = DeleteHolds {
+        handle: &handle,
+        dates: hold_dates,
+    };
+
+    // Deterministic pause point for tests (§11): snapshot and
+    // holds are in place, the scan has not started.
+    delete_pause_after_snapshot(cancel, table);
+    check_token(cancel)?;
+
+    let txid = crate::Engine::new_tx_id();
+    let mut staged: Vec<StagedDelete> = Vec::new();
+    let mut total_newly: u64 = 0;
+
+    for (date, snap) in &parts {
+        let snapshot_end = snap.row_count;
+        if snapshot_end == 0 {
+            continue; // §5.2: nothing visible to delete
+        }
+        check_token(cancel)?;
+        let part_root = snap.partition.path().to_path_buf();
+        let gen_name = live_generation_name(&part_root);
+        let layout = current_layout_desc(&part_root)?;
+        let prev = snap.deleted.clone();
+        let prev_txid = prev.as_ref().map(|s| s.txid);
+        let prev_had_bitmap = prev.as_ref().is_some_and(|s| !s.bitmap.is_empty());
+
+        if whole_partition_proof(where_expr, designated, *date, dict, now_ns) {
+            let prev_deleted = prev.as_ref().map_or(0, |s| s.deleted_below(snapshot_end));
+            let newly = snapshot_end.saturating_sub(prev_deleted) as u64;
+            if newly == 0 {
+                continue; // already dead — no files (§6.4 spirit)
+            }
+            let pointer =
+                DeletedPointer::for_whole_partition(txid, gen_name, layout, snapshot_end as u64);
+            let state = DeletedState::from_validated(&pointer, Vec::new());
+            staged.push(StagedDelete {
+                date: *date,
+                part_root,
+                pointer,
+                bitmap: None,
+                state,
+                prev_txid,
+                prev_had_bitmap,
+            });
+            total_newly += newly;
+            continue;
+        }
+
+        // Successor bitmap (§5.4): old bits extended with zeros
+        // to the new snapshot_end; whole-mode predecessors expand
+        // to an explicit bitmap over their covered prefix.
+        let mut bm = DeletedBitmap::new(snapshot_end);
+        if let Some(prev_state) = &prev {
+            if prev_state.bitmap.is_empty() {
+                let upto = prev_state.snapshot_end.min(snapshot_end);
+                for row in 0..upto {
+                    bm.set(row);
+                }
+            } else {
+                let mut bytes = vec![0u8; bm.len()];
+                let n = bytes.len().min(prev_state.bitmap.len());
+                bytes[..n].copy_from_slice(&prev_state.bitmap[..n]);
+                bm = DeletedBitmap::from_bytes(bytes, snapshot_end)?;
+            }
+        }
+
+        // Raw chunk scan (§5.3): the ChunkView carries NO
+        // tombstone state, so the predicate sees every row in
+        // [0, snapshot_end); already-tombstoned rows are ANDed
+        // out of the newly count by hand below (and are already
+        // set in the successor bitmap).
+        let source = PartitionSource::Disk {
+            partition: &snap.partition,
+            row_count: snapshot_end,
+            deleted: None,
+        };
+        let mut newly: u64 = 0;
+        let mut start = 0usize;
+        while start < snapshot_end {
+            check_token(cancel)?;
+            let end = (start + CHUNK_ROWS).min(snapshot_end);
+            let range = start..end;
+            let mut slices: Vec<Option<ChunkCol<'_>>> =
+                (0..handle.schema().len()).map(|_| None).collect();
+            for &idx in referenced_cols {
+                let slice = source.column_slice(handle.schema(), idx)?;
+                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
+            }
+            let chunk = ChunkView {
+                slices,
+                len: end - start,
+                deleted: None,
+                base_row: start,
+                dict,
+                now_ns,
+            };
+            let tri: Vec<i8> = match where_expr {
+                None => vec![1; end - start],
+                Some(expr) => eval_tri(expr, &chunk)?,
+            };
+            for (i, t) in tri.iter().enumerate() {
+                if *t != 1 {
+                    continue;
+                }
+                let row = start + i;
+                if prev.as_ref().is_some_and(|s| s.is_deleted(row)) {
+                    continue;
+                }
+                if !bm.is_set(row) {
+                    bm.set(row);
+                    newly += 1;
+                }
+            }
+            start = end;
+        }
+        if newly == 0 {
+            continue;
+        }
+        let pointer = DeletedPointer::from_bitmap(txid, gen_name, layout, &bm);
+        let state = DeletedState::from_validated(&pointer, bm.as_bytes().to_vec());
+        staged.push(StagedDelete {
+            date: *date,
+            part_root,
+            pointer,
+            bitmap: Some(bm),
+            state,
+            prev_txid,
+            prev_had_bitmap,
+        });
+        total_newly += newly;
+    }
+
+    // §6.4 zero-row fast exit: no journal, no files.
+    if total_newly == 0 {
+        return Ok(delete_zero());
+    }
+    check_token(cancel)?;
+
+    // §6.2 step 2: bitmap files durable before the marker.
+    for s in &staged {
+        if let Some(bm) = &s.bitmap {
+            if let Err(e) = write_deleted_bitmap(&s.part_root, txid, bm.as_bytes()) {
+                cleanup_delete_bitmaps(&staged, txid);
+                return Err(e);
+            }
+        }
+    }
+
+    let root = engine_disk_root(engine)
+        .ok_or_else(|| Error::Unsupported("DELETE requires a disk-backed engine".to_string()))?;
+    let table_name = handle.name().to_string();
+
+    // Steps 3-6 under commit_guard: the recheck + journal write
+    // are serialized against seal/ALTER publishes (which take
+    // the same lock), so gen/layout/schema cannot move between
+    // the check and the flips. Lock order commit_guard ->
+    // publish_gate matches the ALTER/INSERT publish paths.
+    let mut marker_durable = false;
+    let commit_outcome: Result<()> = (|| {
+        let _commit = handle.commit_guard();
+        if handle.is_retired()
+            || !engine
+                .lookup_table(table)
+                .is_ok_and(|h| Arc::ptr_eq(&h, &handle))
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} changed during DELETE; retry the statement"
+            )));
+        }
+        if handle.schema_version() != schema_version {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} is at schema version {} (expected {schema_version}); \
+                 retry the statement",
+                handle.schema_version()
+            )));
+        }
+        for s in &staged {
+            let gen_now = live_generation_name(&s.part_root);
+            let layout_now = current_layout_desc(&s.part_root)?;
+            if gen_now != s.pointer.gen_name || layout_now != s.pointer.layout {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed layout during DELETE \
+                     (seal/ALTER raced the scan); retry the statement",
+                    s.date
+                )));
+            }
+        }
+        // Last pre-marker cancellation point (§2.5): past the
+        // fsynced journal the statement commits regardless.
+        check_token(cancel)?;
+
+        let tx_dir = root.join(".tx");
+        std::fs::create_dir_all(&tx_dir)?;
+        let journal_path = tx_dir.join(format!("delete-{txid}"));
+        let journal_parts: Vec<DeleteJournalPartition> = staged
+            .iter()
+            .map(|s| DeleteJournalPartition {
+                date: s.date,
+                pointer: s.pointer.clone(),
+            })
+            .collect();
+        {
+            let mut f = std::fs::File::create(&journal_path)?;
+            crate::partition::journal_append_record(
+                &mut f,
+                &crate::partition::journal_encode_delete_commit(
+                    txid,
+                    &table_name,
+                    schema_version,
+                    now_ns,
+                    &journal_parts,
+                ),
+            )?;
+            f.sync_all()?;
+        }
+        // Point of no return (§6.2 step 3): from here, errors
+        // surface as OutcomeUnknown and recovery rolls forward
+        // from the journal — bitmaps and journal stay in place.
+        marker_durable = true;
+        crate::partition::sync_dir(&tx_dir).map_err(|e| {
+            Error::OutcomeUnknown(format!(
+                "DELETE tx {txid} committed but syncing its journal directory \
+                 failed ({e}); recovery will complete the delete on next open"
+            ))
+        })?;
+
+        // Step 4: flip pointers (temp + fsync + rename + dir sync).
+        for s in &staged {
+            s.pointer.write_atomic(&s.part_root).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "DELETE tx {txid} committed but publishing tombstones for \
+                     partition {} failed ({e}); recovery will complete the \
+                     delete on next open",
+                    s.date
+                ))
+            })?;
+        }
+
+        // Step 5: publish all partitions under one gate hold.
+        let targets: Vec<(Date, Arc<DeletedState>)> = staged
+            .iter()
+            .map(|s| (s.date, Arc::new(s.state.clone())))
+            .collect();
+        handle.publish_deleted_batch(&targets);
+
+        // Step 6 (journal half): the delete is published; a
+        // failure here only leaves roll-forward work for the
+        // next open (idempotent no-op flips, then deletion).
+        let _ = std::fs::remove_file(&journal_path);
+        crate::partition::sync_dir_best_effort(&tx_dir);
+        Ok(())
+    })();
+
+    if let Err(e) = commit_outcome {
+        if !marker_durable {
+            // Pre-marker failure: nothing was published; staging
+            // bitmaps and any torn journal are removed (recovery
+            // GCs leftovers either way, §18).
+            cleanup_delete_bitmaps(&staged, txid);
+            let journal_path = root.join(".tx").join(format!("delete-{txid}"));
+            let _ = std::fs::remove_file(&journal_path);
+        }
+        return Err(e);
+    }
+
+    // GC superseded bitmap files (best effort; §18 orphan GC is
+    // the backstop).
+    for s in &staged {
+        if s.prev_had_bitmap {
+            if let Some(prev_txid) = s.prev_txid {
+                if prev_txid != txid {
+                    let _ =
+                        std::fs::remove_file(s.part_root.join(deleted_bitmap_file_name(prev_txid)));
+                }
+            }
+        }
+    }
+
+    Ok(QueryResult::Command {
+        tag: "DELETE".to_string(),
+        rows_affected: total_newly,
+    })
+}
+
 /// `ALTER TABLE` command result (rows_affected is not meaningful
 /// for DDL; mirrors CREATE/DROP tags).
 fn alter_command() -> QueryResult {
@@ -791,6 +1379,17 @@ fn execute_alter(
         return Ok(alter_command());
     }
     let handle = engine.lookup_table(&plan.table)?;
+    // Tombstone guard (DELETE design §22 interim): refuse ALTER
+    // while any partition carries live tombstones — sealing
+    // vacuums them away first. publish_and_swap re-checks under
+    // commit_guard to close the pre-build race.
+    if handle.has_live_tombstones()? {
+        return Err(Error::Unsupported(format!(
+            "ALTER TABLE {:?} is refused while tombstone deletions are present; \
+             SEAL the table to vacuum them first",
+            plan.table
+        )));
+    }
     check_alter_version(engine, &plan.table, plan.expected_version)?;
     let txid = crate::schema_alter::next_alter_txid();
     let final_cluster_by = plan
@@ -899,7 +1498,15 @@ fn execute_repair(
     if plan.if_table_exists && !engine.table_exists(&plan.table) {
         return Ok(alter_command());
     }
-    engine.lookup_table(&plan.table)?;
+    let handle = engine.lookup_table(&plan.table)?;
+    // Same tombstone guard as ALTER (DELETE design §22 interim).
+    if handle.has_live_tombstones()? {
+        return Err(Error::Unsupported(format!(
+            "ALTER TABLE {:?} REPAIR PARTITIONS is refused while tombstone \
+             deletions are present; SEAL the table to vacuum them first",
+            plan.table
+        )));
+    }
     let txid = crate::schema_alter::next_alter_txid();
     let kind = crate::repl::RecordKind::RepairPartitions {
         txid,
@@ -22752,5 +23359,796 @@ mod tests {
             vec![vec![tomb_some("0")]]
         );
         assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Standalone DELETE executor (design §§5-6, task 5): every test
+    // deletes, runs the operation under test, restarts the engine,
+    // and proves deleted rows stay deleted while the rest survive.
+    // -----------------------------------------------------------------
+
+    /// Serializes the pause-hook tests so a pause armed by one can
+    /// never be consumed by another test's DELETE.
+    static DELETE_PAUSE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn del_tag(engine: &crate::Engine, sql: &str) -> u64 {
+        match engine.execute(sql) {
+            Ok(crate::QueryResult::Command { tag, rows_affected }) => {
+                assert_eq!(tag, "DELETE", "statement {sql:?}");
+                rows_affected
+            }
+            other => panic!("expected DELETE command for {sql:?}, got {other:?}"),
+        }
+    }
+
+    fn del_pointer(
+        root: &std::path::Path,
+        date: &str,
+        table: &str,
+    ) -> Option<crate::partition::DeletedPointer> {
+        let part_root = root.join(date).join(table);
+        crate::partition::DeletedPointer::read_from(&part_root).expect("read .deleted pointer")
+    }
+
+    fn del_part_files(root: &std::path::Path, date: &str, table: &str) -> Vec<String> {
+        let dir = root.join(date).join(table);
+        std::fs::read_dir(&dir)
+            .expect("partition dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn del_wait_pause_reached() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !super::delete_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DELETE pause point never reached"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn delete_basic_predicate_counts_and_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 10.0, 1), ('2026-12-11 10:00:01', 'A', 20.0, 2), \
+                 ('2026-12-11 10:00:02', 'B', 30.0, 3), ('2026-12-11 10:00:03', 'B', 40.0, 4), \
+                 ('2026-12-11 10:00:04', 'B', 50.0, 5), ('2026-12-11 10:00:05', 'B', 60.0, 6)",
+            );
+            assert_eq!(
+                del_tag(&engine, "DELETE FROM t WHERE px >= 30.0 AND px < 50.0"),
+                2,
+                "tag counts only newly deleted rows"
+            );
+            scan = tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts");
+            assert_eq!(scan, vec![10, 20, 50, 60]);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT count(*) FROM t"),
+                vec![4],
+                "count(*) is live, not physical"
+            );
+            // Re-running deletes nothing new (idempotent retry, §2.2).
+            assert_eq!(
+                del_tag(&engine, "DELETE FROM t WHERE px >= 30.0 AND px < 50.0"),
+                0
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            scan,
+            "deleted rows stay deleted across restart"
+        );
+    }
+
+    #[test]
+    fn delete_whole_table_then_append_and_redelete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-12 10:00:00', 3.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t"), 3);
+            assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+            for date in ["2026.12.11", "2026.12.12"] {
+                let ptr = del_pointer(&root, date, "t").expect("whole-mode pointer");
+                assert_eq!(ptr.bitmap_len, 0, "whole mode writes no bitmap ({date})");
+                assert_eq!(ptr.deleted_count, ptr.snapshot_end);
+            }
+            // Rows appended after the statement sit above the
+            // tombstone ceiling and are live (§5.5).
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 11:00:00', 999.0)",
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![999]
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t"), 1, "re-run catches it");
+            assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+    }
+
+    #[test]
+    fn delete_ts_range_whole_proof_and_disqualifiers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 08:00:00', 1.0), \
+                 ('2026-12-11 09:00:00', 2.0), ('2026-12-11 10:00:00', 3.0), \
+                 ('2026-12-12 08:00:00', 4.0), ('2026-12-12 09:00:00', 5.0)",
+            );
+            // Full-day ts coverage proves day 11 whole; day 12 pruned.
+            assert_eq!(
+                del_tag(
+                    &engine,
+                    "DELETE FROM t WHERE ts >= '2026-12-11 00:00:00' \
+                     AND ts < '2026-12-12 00:00:00'"
+                ),
+                3
+            );
+            let day11 = del_pointer(&root, "2026.12.11", "t").expect("day11 pointer");
+            assert_eq!(day11.bitmap_len, 0, "day 11 deleted in whole mode");
+            assert!(
+                del_pointer(&root, "2026.12.12", "t").is_none(),
+                "day 12 untouched"
+            );
+            // A non-ts conjunct disqualifies the proof: scan path.
+            assert_eq!(
+                del_tag(
+                    &engine,
+                    "DELETE FROM t WHERE ts >= '2026-12-12 00:00:00' \
+                     AND ts < '2026-12-13 00:00:00' AND px > 4.0"
+                ),
+                1
+            );
+            let day12 = del_pointer(&root, "2026.12.12", "t").expect("day12 pointer");
+            assert!(day12.bitmap_len > 0, "disqualified proof scans (bitmap)");
+            // A half-day range does not cover the partition: scans too.
+            tomb_ok(&engine, "INSERT INTO t VALUES ('2026-12-12 13:00:00', 6.0)");
+            assert_eq!(
+                del_tag(
+                    &engine,
+                    "DELETE FROM t WHERE ts >= '2026-12-12 12:00:00' \
+                     AND ts < '2026-12-13 00:00:00'"
+                ),
+                1
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![4]
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![4]
+        );
+    }
+
+    #[test]
+    fn delete_successive_or_merge_and_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            let mut values = String::new();
+            for i in 0..10 {
+                if i > 0 {
+                    values.push_str(", ");
+                }
+                values.push_str(&format!("('2026-12-11 10:00:{i:02}', {i}.0)"));
+            }
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px < 5.0"), 5);
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 11:00:00', 1.0), \
+                 ('2026-12-11 11:00:01', 2.0)",
+            );
+            // Only the two post-snapshot rows are newly deleted.
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px < 5.0"), 2);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![5, 6, 7, 8, 9]
+            );
+            let ptr = del_pointer(&root, "2026.12.11", "t").expect("pointer");
+            assert_eq!(ptr.snapshot_end, 12);
+            assert_eq!(ptr.deleted_count, 7, "successor OR-merges both deletes");
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![5, 6, 7, 8, 9]
+        );
+    }
+
+    #[test]
+    fn delete_zero_writes_no_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.0), \
+                 ('2026-12-11 10:00:01', 'A', 2.0), ('2026-12-11 10:00:02', 'A', 3.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px > 1000.0"), 0);
+            // Unknown symbol prunes everything (§5.2) — also DELETE 0.
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE sym = 'ZZZZ'"), 0);
+            let files = del_part_files(&root, "2026.12.11", "t");
+            assert!(
+                !files
+                    .iter()
+                    .any(|f| f.starts_with(".del-") || f == ".deleted"),
+                "DELETE 0 must write no files, found {files:?}"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![1, 2, 3]
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn delete_inserted_during_scan_survives() {
+        let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        tomb_ok(
+            &engine,
+            "CREATE TABLE pause_survive_t (ts TIMESTAMP, px DOUBLE)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO pause_survive_t VALUES ('2026-12-11 10:00:00', 10.0), \
+             ('2026-12-11 10:00:01', 20.0), ('2026-12-11 10:00:02', 30.0)",
+        );
+        super::arm_delete_pause_for("pause_survive_t");
+        let worker_engine = engine.clone();
+        let worker = std::thread::spawn(move || {
+            worker_engine.execute_with_cancel(
+                "DELETE FROM pause_survive_t WHERE px >= 20.0",
+                Arc::new(CancelToken::new()),
+            )
+        });
+        del_wait_pause_reached();
+        // INSERTs keep flowing while the scan is paused (§11/D4),
+        // and the new row matches the predicate — it must survive
+        // because it landed after the statement snapshot (§2.2).
+        tomb_ok(
+            &engine,
+            "INSERT INTO pause_survive_t VALUES ('2026-12-11 10:00:03', 25.0)",
+        );
+        super::release_delete_pause();
+        let res = worker.join().expect("delete worker");
+        match res {
+            Ok(crate::QueryResult::Command { tag, rows_affected }) => {
+                assert_eq!(tag, "DELETE");
+                assert_eq!(
+                    rows_affected, 2,
+                    "px 20 and 30 only; px 25 is post-snapshot"
+                );
+            }
+            other => panic!("delete failed: {other:?}"),
+        }
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM pause_survive_t ORDER BY ts"),
+            vec![10, 25]
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM pause_survive_t ORDER BY ts"),
+            vec![10, 25]
+        );
+    }
+
+    #[test]
+    fn delete_cancel_mid_scan_deletes_zero() {
+        let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        tomb_ok(
+            &engine,
+            "CREATE TABLE pause_cancel_t (ts TIMESTAMP, px DOUBLE)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO pause_cancel_t VALUES ('2026-12-11 10:00:00', 10.0), \
+             ('2026-12-11 10:00:01', 20.0), ('2026-12-11 10:00:02', 30.0)",
+        );
+        super::arm_delete_pause_for("pause_cancel_t");
+        let token = Arc::new(CancelToken::new());
+        let worker_engine = engine.clone();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            worker_engine.execute_with_cancel("DELETE FROM pause_cancel_t", worker_token)
+        });
+        del_wait_pause_reached();
+        token.cancel();
+        let res = worker.join().expect("delete worker");
+        assert!(
+            matches!(res, Err(Error::Cancelled(_))),
+            "cancel mid-scan must error Cancelled, got {res:?}"
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM pause_cancel_t ORDER BY ts"),
+            vec![10, 20, 30],
+            "cancel before the marker deletes zero rows (§2.5)"
+        );
+        let files = del_part_files(&root, "2026.12.11", "pause_cancel_t");
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.starts_with(".del-") || f == ".deleted"),
+            "cancelled DELETE leaves no files, found {files:?}"
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM pause_cancel_t ORDER BY ts"),
+            vec![10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn delete_closed_partition_allowed_append_still_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = crate::types::Date::new(2026, 12, 11).expect("date");
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-11 10:00:02', 3.0)",
+            );
+            engine.close_partition("t", date).expect("close");
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![1, 3]
+            );
+            let err = engine
+                .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 4.0)")
+                .expect_err("append to closed partition must fail");
+            assert!(
+                matches!(err, Error::PartitionClosed(_)),
+                "expected PartitionClosed, got {err:?}"
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![1, 3]
+        );
+        let err = engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 4.0)")
+            .expect_err("closed stays closed after restart");
+        assert!(matches!(err, Error::PartitionClosed(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn delete_then_seal_vacuums_and_reseal_filters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'B', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0), ('2026-12-11 10:00:03', 'B', 4.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 3.0"), 2);
+            tomb_ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+                vec![1, 2],
+                "seal filters tombstones (§9.1); no resurrection"
+            );
+            assert!(
+                del_pointer(&root, "2026.12.11", "t").is_none(),
+                "seal GCs the now-inert pointer"
+            );
+            // Delete on the sealed layout, then seal again: the
+            // already-sealed fast path must not skip the filter.
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 1.0"), 1);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+                vec![2]
+            );
+            tomb_ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+                vec![2]
+            );
+            assert!(del_pointer(&root, "2026.12.11", "t").is_none());
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn delete_auto_seal_defers_during_scan_then_filters() {
+        let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        tomb_ok(
+            &engine,
+            "CREATE TABLE pause_autoseal_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO pause_autoseal_t VALUES \
+             ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+             ('2026-12-11 10:00:02', 'A', 3.0)",
+        );
+        super::arm_delete_pause_for("pause_autoseal_t");
+        let worker_engine = engine.clone();
+        let worker = std::thread::spawn(move || {
+            worker_engine.execute_with_cancel(
+                "DELETE FROM pause_autoseal_t WHERE px >= 2.0",
+                Arc::new(CancelToken::new()),
+            )
+        });
+        del_wait_pause_reached();
+        // A newer-dated INSERT would normally auto-seal day 11;
+        // the open DELETE defers it (§12) and the INSERT flows.
+        tomb_ok(
+            &engine,
+            "INSERT INTO pause_autoseal_t VALUES ('2026-12-12 10:00:00', 'A', 9.0)",
+        );
+        let day_files = del_part_files(&root, "2026.12.11", "pause_autoseal_t");
+        assert!(
+            !day_files.iter().any(|f| f.contains("parted")),
+            "auto-seal deferred while DELETE open, found {day_files:?}"
+        );
+        super::release_delete_pause();
+        let res = worker.join().expect("delete worker");
+        match res {
+            Ok(crate::QueryResult::Command { rows_affected, .. }) => {
+                assert_eq!(rows_affected, 2, "deferred DELETE still commits its rows")
+            }
+            other => panic!("delete failed: {other:?}"),
+        }
+        assert!(
+            del_pointer(&root, "2026.12.11", "pause_autoseal_t").is_some(),
+            "committed, unsealed"
+        );
+        // Next date roll auto-seals day 11 — now filtering tombstones.
+        tomb_ok(
+            &engine,
+            "INSERT INTO pause_autoseal_t VALUES ('2026-12-13 10:00:00', 'A', 10.0)",
+        );
+        assert!(
+            del_pointer(&root, "2026.12.11", "pause_autoseal_t").is_none(),
+            "auto-seal vacuumed day 11 and GC'd the pointer"
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM pause_autoseal_t ORDER BY ts"),
+            vec![1, 9, 10]
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM pause_autoseal_t ORDER BY ts"),
+            vec![1, 9, 10]
+        );
+    }
+
+    #[test]
+    fn delete_then_clustered_close_filters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = crate::types::Date::new(2026, 12, 11).expect("date");
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'B', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0), ('2026-12-11 10:00:03', 'B', 4.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 3.0"), 2);
+            // Clustered close seals first (§13.3): vacuum-on-close
+            // is the §9.1 survivor-filtering seal.
+            engine.close_partition("t", date).expect("close");
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+                vec![1, 2]
+            );
+            assert!(del_pointer(&root, "2026.12.11", "t").is_none());
+            let err = engine
+                .execute("INSERT INTO t VALUES ('2026-12-11 10:00:04', 'A', 5.0)")
+                .expect_err("closed partition refuses appends");
+            assert!(matches!(err, Error::PartitionClosed(_)), "got {err:?}");
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn delete_then_alter_and_repair_refused_until_sealed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'B', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+            for sql in [
+                "ALTER TABLE t ADD COLUMN extra LONG DEFAULT 7",
+                "ALTER TABLE t REPAIR PARTITIONS",
+            ] {
+                let err = engine
+                    .execute(sql)
+                    .expect_err("must refuse with tombstones");
+                assert!(
+                    matches!(err, Error::Unsupported(_)),
+                    "{sql:?} must be Unsupported (never silently rewrite), got {err:?}"
+                );
+            }
+            // Nothing was rewritten under the tombstones.
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![1, 3]
+            );
+            // Sealing vacuums tombstones away; ALTER then proceeds.
+            tomb_ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+            tomb_ok(&engine, "ALTER TABLE t ADD COLUMN extra LONG DEFAULT 7");
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![1, 3]
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn delete_replicated_and_mem_return_unsupported() {
+        // Replicated (manual WAL) engine: clear Unsupported, no
+        // silent no-op success (tasks 6-7 own replication).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(&engine, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");
+        let err = engine
+            .execute("DELETE FROM t")
+            .expect_err("replicated DELETE must refuse");
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("replicated")),
+            "expected replicated Unsupported, got {err:?}"
+        );
+        assert_eq!(tomb_scan_nums(&engine, "SELECT px FROM t"), vec![1]);
+        drop(engine);
+
+        // In-memory engine: likewise Unsupported (task 11 owns mem).
+        let mem = crate::Engine::in_memory();
+        tomb_ok(&mem, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(&mem, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");
+        let err = mem
+            .execute("DELETE FROM t")
+            .expect_err("mem DELETE must refuse");
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("in-memory")),
+            "expected in-memory Unsupported, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn delete_concurrent_insert_stress_smoke() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        let mut values = String::new();
+        for i in 0..200 {
+            if i > 0 {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('2026-12-11 10:{:02}:{:02}', {i}.0)",
+                i / 60,
+                i % 60
+            ));
+        }
+        tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+        let inserter = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let mut ok = 0u64;
+                for i in 0..200 {
+                    let px = 1000 + i;
+                    let sql = format!(
+                        "INSERT INTO t VALUES ('2026-12-11 12:{:02}:{:02}', {px}.0)",
+                        i / 60,
+                        i % 60
+                    );
+                    if engine.execute(&sql).is_ok() {
+                        ok += 1;
+                    }
+                }
+                ok
+            })
+        };
+        let deleted = del_tag(&engine, "DELETE FROM t WHERE px >= 0.0 AND px < 200.0");
+        let inserted = inserter.join().expect("inserter");
+        assert_eq!(inserted, 200);
+        assert_eq!(deleted, 200, "all pre-snapshot rows deleted exactly once");
+        let live = tomb_scan_nums(&engine, "SELECT count(*) FROM t")[0] as u64;
+        assert_eq!(
+            deleted + live,
+            400,
+            "every inserted row is either deleted or live — never both/lost"
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT count(*) FROM t WHERE px < 200.0"),
+            vec![0]
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![200]);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT count(*) FROM t WHERE px < 200.0"),
+            vec![0],
+            "restart: deleted rows stay deleted under concurrent inserts"
+        );
+    }
+
+    #[test]
+    fn delete_snapshot_carries_tombstones_excludes_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let dest = dir.path().join("snap");
+        {
+            let engine = repl_test_engine(&root);
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-11 10:00:02', 3.0), \
+                 ('2026-12-11 10:00:03', 4.0)",
+            );
+            // Hand-built committed tombstone (replicated DELETE is
+            // task 6-7; the snapshot mechanics are what is tested).
+            tomb_write(&root, "2026.12.11", "t", 4242, 4, &[1]);
+            // Unreferenced staging from some other in-flight DELETE:
+            // must be excluded (§14.2 interim), never snapshotted.
+            let part_root = root.join("2026.12.11").join("t");
+            std::fs::write(part_root.join(".del-7777.bm"), [0xFFu8; 1]).expect("orphan bm");
+            std::fs::write(part_root.join(".del-7777.bm.tmp"), [0xFFu8; 1]).expect("staging");
+            let state = engine.replication().expect("repl state");
+            let manifest = crate::repl::snapshot::create_snapshot(&engine, &state, &dest)
+                .expect("create snapshot");
+            let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+            assert!(
+                paths.contains(&"2026.12.11/t/.deleted"),
+                "published pointer snapshotted: {paths:?}"
+            );
+            assert!(
+                paths.contains(&"2026.12.11/t/.del-4242.bm"),
+                "referenced bitmap snapshotted: {paths:?}"
+            );
+            assert!(
+                !paths.contains(&"2026.12.11/t/.del-7777.bm"),
+                "unreferenced candidate excluded: {paths:?}"
+            );
+            assert!(
+                !paths.contains(&"2026.12.11/t/.del-7777.bm.tmp"),
+                "staging excluded: {paths:?}"
+            );
+        }
+        let engine = crate::Engine::open(&dest).expect("open snapshot tree");
+        let scan = tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts");
+        assert_eq!(scan, vec![1, 3, 4], "snapshot carries the deletion");
+    }
+
+    #[test]
+    fn delete_backup_restore_preserves_tombstones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        {
+            let engine = crate::Engine::open(&data).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-11 10:00:02', 3.0), \
+                 ('2026-12-11 10:00:03', 4.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+        }
+        // Engine dropped (stopped tree); backup takes the writer
+        // lock for offline access — retry briefly while the lock
+        // release settles.
+        let backup = dir.path().join("backup");
+        let mut backed_up = false;
+        for _ in 0..100 {
+            if crate::ops::backup_data_dir(&data, &backup).is_ok() {
+                backed_up = true;
+                break;
+            }
+            let _ = std::fs::remove_dir_all(&backup);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(backed_up, "backup_data_dir never succeeded on stopped tree");
+        let restored = dir.path().join("restored");
+        crate::ops::restore_backup(&backup, &restored).expect("restore backup");
+        assert!(del_pointer(&restored, "2026.12.11", "t").is_some());
+        let engine = crate::Engine::open(&restored).expect("open restored");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![1, 3, 4],
+            "restored backup keeps the deletion (§14.1)"
+        );
     }
 }

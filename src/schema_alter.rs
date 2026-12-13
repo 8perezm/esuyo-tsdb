@@ -2226,6 +2226,14 @@ fn rollback_all(
 /// NOTE (DELETE.md §4.6 hook): the `.layout` descriptor epoch
 /// bump belongs at the `flip_current` call inside
 /// [`publish_partition`] — the single generation-flip path.
+/// Whether `part_root` carries a live tombstone pointer with at
+/// least one deleted row (validated load — a corrupt live
+/// pointer is a hard error, never read as "no tombstones").
+fn partition_has_live_tombstones(part_root: &Path, schema: &[ColumnDef]) -> Result<bool> {
+    let rows = crate::partition::live_partition_rows(part_root, schema) as u64;
+    Ok(crate::partition::load_deleted_state(part_root, rows)?.is_some_and(|s| s.deleted_count > 0))
+}
+
 fn publish_and_swap(
     engine: &crate::Engine,
     ctx: &AlterCtx,
@@ -2248,6 +2256,24 @@ fn publish_and_swap(
         }
     };
     let partitions = scan_partitions(&root, &spec.table);
+    // Tombstone guard (DELETE design §22 interim): ALTER rewrite
+    // preserves positions, so a committed bitmap could be carried
+    // forward — but doing so is rollback-sensitive (a rolled-back
+    // publish must not strand a rewritten pointer), so live
+    // ALTERs refuse while tombstones are present. Checked here,
+    // under commit_guard before any conversion, to close the
+    // race against a DELETE that committed after the leader's
+    // early check (its gen/layout recheck then aborts cleanly).
+    // Sealing vacuums the tombstones away and unblocks ALTER.
+    for (date, part_root) in &partitions {
+        if partition_has_live_tombstones(part_root, old_handle.schema())? {
+            return Err(Error::Unsupported(format!(
+                "ALTER TABLE {:?} is refused while tombstone deletions are present \
+                 on partition {date}; SEAL the table to vacuum them first",
+                spec.table
+            )));
+        }
+    }
     for (date, _) in &partitions {
         old_handle.flush_disk_date(*date)?;
     }
@@ -2369,7 +2395,24 @@ fn publish_fs(root: &Path, ctx: &AlterCtx, spec: &AlterSpec) -> Result<()> {
     let cluster_before = fs::read(&cluster_path).ok();
     let result = (|| {
         for (date, part_root) in &partitions {
+            // Recovery carry-forward (design §22.2): the journal
+            // is a durable commit, so refusing here would brick
+            // the open. ALTER preserves row order/count, so a
+            // pointer that was LIVE before the flip is rebound to
+            // the new generation/layout after it — bitmap bytes
+            // and snapshot_end unchanged. An inert pointer stays
+            // inert (recovery GCs it) and is never resurrected.
+            let ptr_before = crate::partition::DeletedPointer::read_from(part_root)?;
+            let was_live = ptr_before
+                .as_ref()
+                .is_some_and(|p| p.gen_name == crate::partition::live_generation_name(part_root));
             publish_partition(ctx, spec, table_id, part_root, *date, None)?;
+            if was_live {
+                let mut ptr = ptr_before.expect("checked above");
+                ptr.gen_name = crate::partition::live_generation_name(part_root);
+                ptr.layout = crate::partition::current_layout_desc(part_root)?;
+                ptr.write_atomic(part_root)?;
+            }
         }
         write_cluster_config(root, &spec.table, spec.final_cluster_by.as_deref())
     })();
