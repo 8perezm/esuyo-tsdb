@@ -659,8 +659,10 @@ fn drop_one_sided_attrs(map: &mut BTreeMap<String, Vec<u8>>, other: &BTreeMap<St
             if let ["sorted", column, "1"] = parts[..] {
                 let bytes = &map[&format!("{dir}{column}")];
                 let values: Vec<i64> = bytes
-                    .chunks_exact(8)
-                    .map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes")))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
                     .collect();
                 assert!(
                     values.windows(2).all(|w| w[0] <= w[1]),
