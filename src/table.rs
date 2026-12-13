@@ -39,12 +39,25 @@ struct PartitionWriter {
     ts_sorted: bool,
     /// Last timestamp value written (for the next batch boundary check).
     last_ts: Option<i64>,
+    /// On-disk byte length per column file (schema order) as of the
+    /// last successful batch (F-07): the pre-batch lengths a failed
+    /// `write_batch` rolls every column back to, so a retry cannot
+    /// produce misaligned Franken-rows.
+    byte_lens: Vec<u64>,
 }
 
 impl PartitionWriter {
     fn write_batch(&mut self, columns: &[ColumnData]) -> Result<()> {
         for (writer, data) in self.columns.iter_mut().zip(columns.iter()) {
             write_column(writer, data)?;
+        }
+        // Only a fully successful batch advances the known on-disk
+        // lengths; on error they stay at the pre-batch values the
+        // caller rolls back to (F-07).
+        for (len, data) in self.byte_lens.iter_mut().zip(columns.iter()) {
+            *len = len.saturating_add(
+                (data.len() as u64).saturating_mul(data.column_type().width() as u64),
+            );
         }
         Ok(())
     }
@@ -730,8 +743,36 @@ impl Table {
         // Column files live in the live generation directory
         // (`CURRENT` target after a seal; the root itself before).
         let storage = resolve_storage_dir(path);
+        // F-09: remember what is newly created so its directory
+        // entries can be journaled once, at creation (not per
+        // append) — the first append acks rows against these
+        // entries, so an unsynced creation can vanish wholesale
+        // on power loss.
+        let date_dir = path.parent().map(|p| p.to_path_buf());
+        let date_dir_existed = date_dir.as_deref().is_some_and(|p| p.exists());
+        let partition_existed = path.exists();
+        let storage_existed = storage.exists();
         fs::create_dir_all(path)?;
         fs::create_dir_all(&storage)?;
+        if !date_dir_existed {
+            if let Some(dd) = &date_dir {
+                if let Some(root) = dd.parent() {
+                    if !root.as_os_str().is_empty() {
+                        crate::partition::sync_dir(root)?;
+                    }
+                }
+            }
+        }
+        if !partition_existed {
+            if let Some(dd) = &date_dir {
+                if !dd.as_os_str().is_empty() {
+                    crate::partition::sync_dir(dd)?;
+                }
+            }
+        }
+        if !storage_existed && storage != *path {
+            crate::partition::sync_dir(path)?;
+        }
         let schema_path = path.join(".schema");
         // An empty `.schema` is a torn create (kill landed between file
         // creation and write); this handle knows the schema, so rewrite
@@ -760,11 +801,20 @@ impl Table {
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
         let mut paths = Vec::with_capacity(self.schema.len());
+        let mut byte_lens = Vec::with_capacity(self.schema.len());
+        let mut created_any_column = false;
         for definition in &self.schema {
             let path = storage.join(&definition.name);
+            if !path.exists() {
+                created_any_column = true;
+            }
             let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            byte_lens.push(file.metadata().map(|m| m.len()).unwrap_or(0));
             paths.push(path);
             columns.push(BufWriter::with_capacity(64 * 1024, file));
+        }
+        if created_any_column {
+            crate::partition::sync_dir(&storage)?;
         }
         Ok(PartitionWriter {
             columns,
@@ -772,6 +822,7 @@ impl Table {
             ts_col,
             ts_sorted,
             last_ts,
+            byte_lens,
         })
     }
 
@@ -983,50 +1034,105 @@ impl Table {
             let fresh = self.open_writer(&path)?;
             writers.insert(date, fresh);
         }
-        let writer = writers
-            .get_mut_touch(date)
-            .expect("writer just opened or already cached");
         // Maintain the sorted attribute in O(batch): batch internally
         // non-decreasing and its first value >= the stored last value.
         // Once false it stays false (no re-sorting).
-        let prev_sorted = writer.ts_sorted;
-        if rows > 0 {
-            if let Some(ts_name) = writer.ts_col.clone() {
-                if let Some(ts_idx) = self.schema.iter().position(|c| c.name == ts_name) {
-                    if let Some(ColumnData::Timestamp(values)) = materialized.get(ts_idx) {
-                        let mut ok = writer.ts_sorted;
-                        if ok {
-                            if let Some(last) = writer.last_ts {
-                                if let Some(&first) = values.first() {
-                                    if first < last {
-                                        ok = false;
-                                    }
-                                }
-                            }
+        let prev_sorted;
+        let prev_last_ts;
+        let write_outcome: Result<(bool, Option<String>)> = {
+            let writer = writers
+                .get_mut_touch(date)
+                .expect("writer just opened or already cached");
+            prev_sorted = writer.ts_sorted;
+            prev_last_ts = writer.last_ts;
+            if rows > 0 {
+                if let Some(ts_name) = writer.ts_col.clone() {
+                    if let Some(ts_idx) = self.schema.iter().position(|c| c.name == ts_name) {
+                        if let Some(ColumnData::Timestamp(values)) = materialized.get(ts_idx) {
+                            let mut ok = writer.ts_sorted;
                             if ok {
-                                for w in values.windows(2) {
-                                    if w[0] > w[1] {
-                                        ok = false;
-                                        break;
+                                if let Some(last) = writer.last_ts {
+                                    if let Some(&first) = values.first() {
+                                        if first < last {
+                                            ok = false;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    for w in values.windows(2) {
+                                        if w[0] > w[1] {
+                                            ok = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            writer.ts_sorted = ok;
+                            writer.last_ts = values.last().copied();
                         }
-                        writer.ts_sorted = ok;
-                        writer.last_ts = values.last().copied();
                     }
                 }
             }
-        }
-        writer.write_batch(&materialized)?;
+            match writer.write_batch(&materialized) {
+                Ok(()) => Ok((writer.ts_sorted, writer.ts_col.clone())),
+                Err(e) => Err(e),
+            }
+        };
+        let (new_sorted, ts_name_for_attrs) = match write_outcome {
+            Ok(v) => v,
+            Err(e) => {
+                // F-07: a mid-batch write failure (e.g. ENOSPC on
+                // column 3) must not leave earlier columns holding
+                // the failed batch while the cached writer carries
+                // the pre-advanced ts state — a retry would then
+                // splice failed-batch values into early columns and
+                // retry values into late ones (Franken-rows).
+                // Restore ts state, evict the writer (dropping it
+                // flushes its buffers to the OS), truncate every
+                // column back to its pre-batch length and sync, so
+                // the next append reopens via `recover_partition_dir`
+                // on aligned files.
+                match writers.remove(date) {
+                    Some(mut writer) => {
+                        writer.ts_sorted = prev_sorted;
+                        writer.last_ts = prev_last_ts;
+                        let paths = writer.paths.clone();
+                        let lens = writer.byte_lens.clone();
+                        drop(writer);
+                        let rollback: Result<()> = (|| {
+                            for (p, len) in paths.iter().zip(lens.iter()) {
+                                let f = OpenOptions::new().write(true).open(p)?;
+                                f.set_len(*len)?;
+                                f.sync_all()?;
+                            }
+                            Ok(())
+                        })();
+                        match rollback {
+                            Ok(()) => {}
+                            Err(rb) => {
+                                writers.mark_dirty(date);
+                                return Err(Error::Io(std::io::Error::other(format!(
+                                    "append failed ({e}); column rollback to \\
+                                     pre-batch lengths also failed ({rb})"
+                                ))));
+                            }
+                        }
+                    }
+                    None => {
+                        writers.mark_dirty(date);
+                    }
+                }
+                return Err(e);
+            }
+        };
         // Phase 7b: only rewrite `.attrs` when the sorted flag actually
         // changed. When it is unchanged the persisted state is already
         // correct — or absent, in which case reopening recomputes the
         // flag by scanning the column (see `init_sorted_state`).
-        if rows > 0 && writer.ts_sorted != prev_sorted {
-            if let Some(ts_name) = writer.ts_col.clone() {
+        if rows > 0 && new_sorted != prev_sorted {
+            if let Some(ts_name) = ts_name_for_attrs {
                 let mut flags = crate::attributes::read_attrs(&path).unwrap_or_default();
-                flags.insert(ts_name, writer.ts_sorted);
+                flags.insert(ts_name, new_sorted);
                 let _ = crate::attributes::write_attrs_atomic(&path, &flags);
             }
         }
@@ -1269,11 +1375,7 @@ impl Table {
                 }
             },
         }
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.join(".closed"))?;
+        crate::partition::write_closed_marker(&path)?;
         Ok(())
     }
 
@@ -1583,6 +1685,56 @@ mod tests {
         assert_eq!(table.open_writer_partition_count(), 1);
         table.ensure_partition_writer(date).expect("ensure again");
         assert_eq!(table.open_writer_partition_count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F-07: an ENOSPC-style failure mid-batch (column 3 of 4)
+    /// must roll every column back to the pre-batch length, so a
+    /// retry without reopening cannot produce misaligned rows.
+    #[test]
+    fn f07_mid_batch_write_failure_rolls_back_and_retry_aligns() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        table
+            .append_columns(date, batch(base_ts, 1.0))
+            .expect("append good batch 1");
+        // Fail the third column write of the next batch.
+        set_column_write_fault(2);
+        let failed = table.append_columns(date, batch(base_ts + 100, 2.0));
+        assert!(failed.is_err(), "mid-batch failure must propagate");
+        // Retry a different good batch without reopening.
+        table
+            .append_columns(date, batch(base_ts + 200, 3.0))
+            .expect("retry append");
+        table.flush().expect("flush");
+        let part = table.partition(date).expect("partition");
+        assert_eq!(part.row_count().expect("rc"), 2, "only good batches remain");
+        let ts = part.timestamp_column("ts").expect("ts");
+        assert_eq!(ts[1], base_ts + 200, "row 1 ts must be the retry batch's");
+        let px = part.float_column("px").expect("px");
+        assert_eq!(px[1], 3.0, "row 1 px must align with the retry ts");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F-09: creating a new partition must surface a directory
+    /// sync failure instead of acking the first append as durable.
+    #[test]
+    fn f09_partition_creation_surfaces_dir_sync_failure() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        crate::partition::set_sync_dir_fault(true);
+        let res = table.append_columns(date, batch(base_ts, 1.0));
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "first append to a new partition must fail when creation dir syncs fail"
+        );
+        table
+            .append_columns(date, batch(base_ts, 1.0))
+            .expect("append after disarm");
+        assert_eq!(table.row_count(date).expect("rc"), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

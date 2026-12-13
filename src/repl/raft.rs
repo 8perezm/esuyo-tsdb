@@ -436,6 +436,16 @@ impl RaftMetaFile {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.path)?;
+        // F-04: journal the rename so the purge marker is
+        // power-loss durable before WAL compaction proceeds.
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                crate::partition::sync_dir(parent).map_err(|e| match e {
+                    Error::Io(io) => io,
+                    other => std::io::Error::other(other.to_string()),
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -3572,6 +3582,27 @@ mod tests {
             "purge to raft index 5 (wal seq 6) must persist an applied watermark \
              covering it; .repl_state applied_seq={persisted}"
         );
+    }
+
+    /// F-04: Raft meta persistence must surface a failed
+    /// parent-directory sync after the rename, so the
+    /// marker-before-compaction purge ordering is power-loss safe.
+    #[test]
+    fn f04_raft_meta_persist_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        crate::partition::set_sync_dir_fault(true);
+        let res = meta.update(|m| m.purged = Some(make_log_id(1, 1, 5)));
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "raft meta persist must fail when the post-rename dir sync fails"
+        );
+        meta.update(|m| m.purged = Some(make_log_id(1, 1, 5)))
+            .expect("persist after disarm");
     }
 
     /// Regression (killed-node restart, exact field signature):

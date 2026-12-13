@@ -331,6 +331,14 @@ pub(crate) fn write_schema_file(path: &Path, schema: &[ColumnDef]) -> Result<()>
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    // F-09: journal the rename (parent = partition dir) before
+    // reporting the schema persisted; first appends ack rows
+    // against this entry.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::partition::sync_dir(parent)?;
+        }
+    }
     Ok(())
 }
 

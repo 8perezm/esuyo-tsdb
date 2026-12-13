@@ -1726,6 +1726,79 @@ fn snapshot_install_failure_reopens_engine() {
     );
 }
 
+/// F-03: a parent-directory sync failure after the snapshot root
+/// swap renames must abort the install and roll back to the old
+/// root, instead of leaving the swap unjournaled.
+#[cfg(feature = "server")]
+#[test]
+fn snapshot_install_dir_sync_failure_rolls_back() {
+    let _serial = serial();
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, leader_state) = repl_engine(ldir.path(), Role::Leader, "leader");
+    review_seed(
+        &leader,
+        &[
+            ("2026-12-11 10:00:01", "S0", 100.0),
+            ("2026-12-11 10:00:02", "S1", 101.0),
+            ("2026-12-11 10:00:03", "S2", 102.0),
+        ],
+    );
+    let snap_dir = ldir.path().join("mysnap");
+    let manifest = create_snapshot(&leader, &leader_state, &snap_dir).expect("create snapshot");
+    drop(leader);
+    drop(leader_state);
+
+    let (replica, replica_state) = repl_engine(rdir.path(), Role::Replica, "replica");
+    replica
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: trades_schema(),
+                cluster_by: None,
+            },
+        ))
+        .expect("replica create");
+    replica
+        .apply_log_record(&LogRecord::new(
+            2,
+            1,
+            RecordKind::Append {
+                table: "trades".to_string(),
+                date: Date::new(2026, 12, 11).expect("date"),
+                start_row: 0,
+                columns: vec![
+                    ColumnData::Timestamp(vec![ts(1), ts(2)]),
+                    ColumnData::SymbolStr(vec![Some("OLD".to_string()); 2]),
+                    ColumnData::Float(vec![1.0, 2.0]),
+                ],
+            },
+        ))
+        .expect("replica append");
+    assert_eq!(count(&replica, "trades"), 2);
+
+    // Fail the parent sync *after* the second swap rename (the first
+    // call journals `<root> -> .old-*`, the second journals
+    // `<incoming> -> <root>`), so the rollback path is actually
+    // exercised rather than tripping on the earlier incoming-tree
+    // sync.
+    esuyo_tsdb::repl::snapshot::set_snapshot_parent_sync_fault(1);
+    let res = install_snapshot(&replica, &replica_state, &snap_dir, &manifest, false);
+    esuyo_tsdb::repl::snapshot::set_snapshot_parent_sync_fault(-1);
+    assert!(
+        res.is_err(),
+        "install must fail when the post-rename parent dir sync fails"
+    );
+    assert_eq!(
+        count(&replica, "trades"),
+        2,
+        "engine must be rolled back on the old root after a dir-sync failure"
+    );
+}
+
 /// Differential: random sequences of appends (in-order and
 /// out-of-order), seals, and reopens on a clustered table; ts-range
 /// queries must always match a brute-force model. This is the class

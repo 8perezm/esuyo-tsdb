@@ -320,6 +320,13 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Checked conversion of a WAL record row count to the `u32`
+/// wire field (audit F-13): a count at or beyond 2^32 must error
+/// at encode time instead of wrapping via a truncating cast.
+fn checked_rows_u32(rows: usize) -> Result<u32> {
+    u32::try_from(rows).map_err(|_| corrupt(format!("row count {rows} exceeds u32 range")))
+}
+
 fn check_name(name: &str) -> Result<()> {
     validate_name(name).map_err(|_| corrupt(format!("invalid name in log record: {name:?}")))
 }
@@ -341,7 +348,7 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
             return Err(corrupt("column block has unequal lengths"));
         }
     }
-    w_u32(out, rows as u32);
+    w_u32(out, checked_rows_u32(rows)?);
     w_u32(out, columns.len() as u32);
     for col in columns {
         match col {
@@ -1091,6 +1098,18 @@ mod tests {
         w_u64(&mut p, 1);
         p.push(7);
         assert!(decode_payload(KIND_TX_BEGIN, &p).is_err());
+    }
+
+    /// F-13: row-count conversion must error at the 2^32 boundary
+    /// instead of truncating the wire field.
+    #[test]
+    fn f13_rows_u32_checked_boundary() {
+        assert_eq!(checked_rows_u32(0).expect("zero"), 0);
+        assert_eq!(checked_rows_u32(u32::MAX as usize).expect("max"), u32::MAX);
+        assert!(
+            checked_rows_u32(u32::MAX as usize + 1).is_err(),
+            "one past the u32 row count must error"
+        );
     }
 
     #[test]

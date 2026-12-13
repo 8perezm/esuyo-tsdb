@@ -62,10 +62,79 @@ pub fn is_generation_name(name: &str) -> bool {
 /// fsync a directory best-effort (checkpoint durability of renames /
 /// CURRENT flips / staging creation; unsupported on some platforms,
 /// where the rename is still atomic).
+// Commit points now use strict `sync_dir`; this remains for the
+// non-Unix fallback inside it (and any advisory caller).
+#[allow(dead_code)]
 pub(crate) fn sync_dir_best_effort(dir: &Path) {
     if let Ok(f) = File::open(dir) {
         let _ = f.sync_all();
     }
+}
+
+// Test-only fault injection for directory fsyncs (see
+// `set_sync_dir_fault`): thread-local like the column-write hook in
+// `table.rs`, so parallel tests arming it cannot fail each other's
+// directory syncs on other threads.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static SYNC_DIR_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAGING_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm/disarm the directory-sync fault on the calling thread: strict
+/// [`sync_dir`] calls on this thread then fail with an injected I/O
+/// error, simulating a failing device at exactly a commit point.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_sync_dir_fault(on: bool) {
+    SYNC_DIR_FAULT.with(|c| c.set(on));
+}
+
+/// Arm/disarm the staging-file sync fault on the calling thread
+/// (used by `publish_new_partition` tests).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_staging_sync_fault(on: bool) {
+    STAGING_SYNC_FAULT.with(|c| c.set(on));
+}
+
+/// Sync a directory, propagating failure. This is the durability
+/// commit-point variant of [`sync_dir_best_effort`]: callers that
+/// ack data as durable after a rename/creation must use this so a
+/// failed dir fsync fails the operation instead of silently
+/// leaving the directory entry unjournaled. On non-Unix targets
+/// directory sync is unsupported and this degrades to best-effort
+/// (v1 is Linux-only; see `azure-pipelines.yml`).
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    if SYNC_DIR_FAULT.with(|c| c.get()) {
+        return Err(Error::Io(std::io::Error::other(
+            "injected directory sync failure",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let f = File::open(dir)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        sync_dir_best_effort(dir);
+    }
+    Ok(())
+}
+
+/// Fsync one staging column file for `publish_new_partition`
+/// (fault-injectable in tests).
+fn staging_sync_all(f: &File) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    if STAGING_SYNC_FAULT.with(|c| c.get()) {
+        return Err(Error::Io(std::io::Error::other(
+            "injected staging sync failure",
+        )));
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = f;
+    f.sync_all()?;
+    Ok(())
 }
 
 /// Next unused generation directory name (`gen-%06d`) for a partition
@@ -108,7 +177,28 @@ pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()
         f.sync_all()?;
     }
     fs::rename(&tmp, partition_root.join(CURRENT_FILE))?;
-    sync_dir_best_effort(partition_root);
+    // F-10: the flip is a commit point — a failed dir fsync must
+    // surface instead of leaving CURRENT's durability to chance
+    // (power loss reverting the rename would resurrect the old
+    // generation under appends acked into the new one).
+    sync_dir(partition_root)?;
+    Ok(())
+}
+
+/// Write the `.closed` seal marker durably (F-11): fsync the
+/// marker file, then its directory, so a returned Ok means the
+/// seal survives power loss. Error propagation is the caller's
+/// commit-point contract (`Partition::close`,
+/// `Table::close_partition`).
+pub(crate) fn write_closed_marker(partition_root: &Path) -> Result<()> {
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(partition_root.join(".closed"))?;
+    f.sync_all()?;
+    drop(f);
+    sync_dir(partition_root)?;
     Ok(())
 }
 
@@ -225,8 +315,10 @@ pub(crate) fn tx_staging_txid(name: &str) -> Option<u64> {
 /// names a generation with `expected_rows` rows (flip done);
 /// a stray renamed-but-unflipped generation with `expected_rows`
 /// rows (flip it). Returns the live row count after the call;
-/// anything else is corruption (the staging was fsynced before the
-/// commit marker, so a shortfall is external damage).
+/// anything else is corruption. Staging fsync errors abort the
+/// publish BEFORE the rename (F-05), leaving staging in place for
+/// redo — a shortfall after a completed rename is redo-required
+/// damage, not proven external damage.
 pub(crate) fn publish_new_partition(
     partition_root: &Path,
     txid: u64,
@@ -239,17 +331,20 @@ pub(crate) fn publish_new_partition(
         // fsync their own staging bytes at this point, §3.2).
         for def in schema {
             if let Ok(f) = File::open(staging.join(&def.name)) {
-                let _ = f.sync_all();
+                // F-05: propagate — swallowing an EIO here used to
+                // rename+flip over unstable bytes and later
+                // hard-fail recovery with a wrong diagnosis.
+                staging_sync_all(&f)?;
             }
         }
-        sync_dir_best_effort(&staging);
+        sync_dir(&staging)?;
         let generation = next_generation_name(partition_root);
         let target = partition_root.join(&generation);
         if target.exists() {
             let _ = fs::remove_dir_all(&target);
         }
         fs::rename(&staging, &target)?;
-        sync_dir_best_effort(partition_root);
+        sync_dir(partition_root)?;
         flip_current(partition_root, &generation)?;
     } else if live_partition_rows(partition_root, schema) as u64 != expected_rows {
         // Staging gone and live generation short: look for the
@@ -291,8 +386,9 @@ pub(crate) fn publish_new_partition(
             None => {
                 return Err(Error::CorruptColumnFile(format!(
                     "NewPartition commit for tx {txid} in {}: staging missing and live \
-                     generation holds {} rows, expected {expected_rows} (fsynced staging \
-                     lost — external damage, not a crash window)",
+                     generation holds {} rows, expected {expected_rows} (staging did \
+                     not durably publish — redo-required damage; repair by redoing \
+                     the transaction from its source, not proven external damage)",
                     partition_root.display(),
                     live_partition_rows(partition_root, schema)
                 )));
@@ -359,7 +455,7 @@ pub(crate) fn merge_segment_into_live(
         }
         dst.sync_all()?;
     }
-    sync_dir_best_effort(partition_root);
+    sync_dir(partition_root)?;
     Ok(())
 }
 
@@ -802,33 +898,158 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Best-effort removal of superseded generation directories and
-/// leftover seal temp directories under a partition root. Called by
-/// recovery only (no live mmaps are held then by contract); failures
-/// are ignored — leftovers are harmless and retried next recovery.
-pub fn cleanup_partition_generations(partition_root: &Path) {
+/// Generation-directory cleanup under a partition root, with F-10
+/// orphan adoption. Called by recovery only (no live mmaps are
+/// held then by contract); deletion failures are ignored —
+/// leftovers are harmless and retried next recovery.
+///
+/// Adoption rule: a `CURRENT` rename can revert under power loss
+/// (its dir fsync is the commit point, but older flips may have
+/// been best-effort), resurrecting the previous generation while
+/// acked appends live in the newer one. Deleting that newer
+/// complete generation would destroy acked rows by recovery
+/// itself, so when `schema` is known, the newest strictly-newer
+/// *complete* generation (every column file present, whole
+/// elements, all columns agreeing on a row count at least the
+/// live generation's) is adopted via `flip_current` instead of
+/// deleted. Generations that cannot be proven superseded are
+/// kept: anything newer than live that is complete but not
+/// adopted (e.g. fewer rows than live — the live generation may
+/// have rolled back), and everything newer when `schema` is
+/// unknown. Provably superseded generations (older than live)
+/// and torn never-flipped newer generations (incomplete, when
+/// the schema is known) are removed, as are leftover seal temp
+/// directories.
+///
+/// Returns `true` when adoption flipped `CURRENT` (so recovery
+/// must recompute row counts from the adopted storage). On
+/// adoption the root `.attrs` is discarded: it described the
+/// previous generation, and the adopted body's sorted flag /
+/// cluster line are recomputed (or restored from its `.parted`)
+/// by the recovery pass that follows.
+pub fn cleanup_partition_generations(
+    partition_root: &Path,
+    schema: Option<&[ColumnDef]>,
+) -> Result<bool> {
+    fn gen_num(name: &str) -> Option<u64> {
+        name.strip_prefix("gen-")?.parse().ok()
+    }
+    fn complete_rows(dir: &Path, schema: &[ColumnDef]) -> Option<usize> {
+        if schema.is_empty() {
+            return None;
+        }
+        let mut rows: Option<usize> = None;
+        for def in schema {
+            let meta = fs::metadata(dir.join(&def.name)).ok()?;
+            let width = def.ty.width() as u64;
+            if width == 0 || meta.len() % width != 0 {
+                return None;
+            }
+            let r = (meta.len() / width) as usize;
+            match rows {
+                None => rows = Some(r),
+                Some(prev) if prev == r => {}
+                Some(_) => return None,
+            }
+        }
+        rows
+    }
+
     let live = resolve_storage_dir(partition_root);
     let live_name = live
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_string();
+    let live_num = gen_num(&live_name).unwrap_or(0);
     let Ok(entries) = fs::read_dir(partition_root) else {
-        return;
+        return Ok(false);
     };
+    let mut gens: Vec<(u64, String, PathBuf)> = Vec::new();
+    let mut seal_tmps: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let is_seal_tmp = name.starts_with(".seal-");
-        let is_old_gen = is_generation_name(name) && name != live_name;
-        if is_seal_tmp || is_old_gen {
-            let _ = fs::remove_dir_all(&path);
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.starts_with(".seal-") {
+            seal_tmps.push(path);
+        } else if is_generation_name(&name) {
+            if let Some(n) = gen_num(&name) {
+                gens.push((n, name, path));
+            }
         }
     }
+
+    let mut adopted = false;
+    let mut effective_live_num = live_num;
+    let mut effective_live_name = live_name.clone();
+    if let Some(schema) = schema {
+        let live_rows = live_partition_rows(partition_root, schema);
+        let mut newer: Vec<&(u64, String, PathBuf)> =
+            gens.iter().filter(|(n, _, _)| *n > live_num).collect();
+        newer.sort_by_key(|(n, _, _)| std::cmp::Reverse(*n));
+        for (num, name, path) in newer {
+            let Some(rows) = complete_rows(path, schema) else {
+                continue;
+            };
+            if rows < live_rows {
+                continue;
+            }
+            match flip_current(partition_root, name) {
+                Ok(()) => adopted = true,
+                // A dir-sync failure after the rename still leaves
+                // CURRENT naming the candidate in the current
+                // view; treat the flip as effective (the error is
+                // surfaced by the flip's own callers elsewhere —
+                // here recovery recomputes from the adopted
+                // generation either way).
+                Err(_) => adopted = resolve_storage_dir(partition_root) == *path,
+            }
+            if adopted {
+                effective_live_num = *num;
+                effective_live_name = name.clone();
+                // The stored flags described the superseded generation.
+                // Discard them durably before recovery trusts any flag:
+                // an unsynced removal could revert on power loss and
+                // leave a stale sorted flag over the adopted body (F-06).
+                let attrs = partition_root.join(".attrs");
+                if attrs.exists() {
+                    fs::remove_file(&attrs)?;
+                    sync_dir(partition_root)?;
+                }
+            }
+            break;
+        }
+    }
+
+    for (num, name, path) in &gens {
+        if *name == effective_live_name {
+            continue;
+        }
+        let superseded = if *num < effective_live_num {
+            true
+        } else if *num > effective_live_num {
+            // Newer than live: remove only a torn, never-flipped
+            // generation (incomplete under a known schema).
+            match schema {
+                Some(schema) => complete_rows(path, schema).is_none(),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if superseded {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    for path in &seal_tmps {
+        let _ = fs::remove_dir_all(path);
+    }
+    Ok(adopted)
 }
 
 /// Report from a torn-append recovery pass over one partition directory
@@ -939,6 +1160,12 @@ fn quarantine_suffix(file_path: &Path, from: u64) -> Result<PathBuf> {
         out.write_all(&buf[..n])?;
     }
     out.sync_all()?;
+    drop(out);
+    // F-06 (same class, lower impact): journal the quarantine
+    // file's directory entry before the truncation it precedes.
+    if let Some(parent) = dest.parent() {
+        sync_dir(parent)?;
+    }
     Ok(dest)
 }
 
@@ -1029,7 +1256,7 @@ fn recover_partition_dir_inner(
     if !path.is_dir() {
         return Ok(report);
     }
-    let storage = resolve_storage_dir(path);
+    let mut storage = resolve_storage_dir(path);
     // Phase A (read-only): snapshot column metadata. The missing-file
     // check runs before ANY modification (including generation
     // cleanup) so a corrupt partition is left byte-for-byte intact.
@@ -1068,8 +1295,47 @@ fn recover_partition_dir_inner(
     // survived (or not) atomically, so the live generation is whole.
     // (Deferred by recover_all until after COPY journal roll-forward;
     // see recover_partition_dir_deferred_cleanup.)
-    if cleanup_gens {
-        cleanup_partition_generations(path);
+    if cleanup_gens && cleanup_partition_generations(path, Some(schema))? {
+        {
+            // F-10: a newer complete orphan generation was adopted
+            // (CURRENT reverted under the live appends). Phase A's
+            // snapshot described the previous generation — redo it
+            // against the adopted storage before truncating or
+            // repairing anything.
+            storage = resolve_storage_dir(path);
+            row_counts.clear();
+            any_missing = false;
+            any_nonempty_present = false;
+            report.partial_bytes_dropped = 0;
+            for column in schema {
+                let file_path = storage.join(&column.name);
+                match fs::metadata(&file_path) {
+                    Ok(meta) => {
+                        if meta.len() > 0 {
+                            any_nonempty_present = true;
+                        }
+                        let width = column.ty.width() as u64;
+                        let partial = (meta.len() % width) as usize;
+                        report.partial_bytes_dropped =
+                            report.partial_bytes_dropped.saturating_add(partial);
+                        row_counts.push((meta.len() / width) as usize);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        any_missing = true;
+                        row_counts.push(0);
+                    }
+                    Err(e) => return Err(Error::Io(e)),
+                }
+            }
+            if any_missing && any_nonempty_present {
+                return Err(Error::CorruptColumnFile(format!(
+                    "partition {} has a missing column file beside nonempty columns; \
+                     refusing recovery — restore the missing file \
+                     or remove the partition directory",
+                    path.display()
+                )));
+            }
+        }
     }
     let min_rows = row_counts.iter().copied().min().unwrap_or(0);
     report.row_count = min_rows;
@@ -1095,6 +1361,11 @@ fn recover_partition_dir_inner(
             if meta.len() != desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
                 file.set_len(desired)?;
+                // F-06: sync each truncation so it is durable as a
+                // unit with the `.attrs` repair it justifies below;
+                // an unsynced set_len can revert on power loss
+                // while the repaired flag persists (stale sorted).
+                file.sync_all()?;
             }
         }
     }
@@ -1187,20 +1458,21 @@ fn recover_partition_dir_inner(
                     // Present-but-wrong flag with no cluster anywhere:
                     // discard the file (legacy behaviour; reads then
                     // recompute the flag by scanning).
-                    let _ = fs::remove_file(&attrs_path);
+                    fs::remove_file(&attrs_path)?;
+                    sync_dir(path)?;
                 } else {
-                    let _ = attributes::write_attrs_atomic_cluster(
+                    attributes::write_attrs_atomic_cluster(
                         path,
                         &new_flags,
                         desired_cluster.as_deref(),
-                    );
+                    )?;
                 }
             }
         } else if let Some(cluster) = &live_cluster {
             // No timestamp column: still restore a missing cluster line.
             if attributes::read_cluster(path).as_deref() != Some(cluster.as_str()) {
                 let flags = attributes::read_attrs(path).unwrap_or_default();
-                let _ = attributes::write_attrs_atomic_cluster(path, &flags, Some(cluster));
+                attributes::write_attrs_atomic_cluster(path, &flags, Some(cluster))?;
                 report.discarded_attrs = true;
             }
         }
@@ -1443,11 +1715,7 @@ impl Partition {
         // Persist the sorted attribute (computing it lazily if the
         // partition predates `.attrs`) so reopen restores it.
         let _ = self.persist_attrs();
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.path.join(".closed"))?;
+        write_closed_marker(&self.path)?;
         self.storage_dir = resolve_storage_dir(&self.path);
         let column_count = self.schema.len();
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
@@ -1580,7 +1848,7 @@ impl Partition {
             None => {
                 let slice = self.symbol_column(column)?;
                 let slice = &slice[..rows.min(slice.len())];
-                let built = GroupIndex::build(slice);
+                let built = GroupIndex::build(slice)?;
                 self.gidx_builds.fetch_add(1, Ordering::SeqCst);
                 if closed {
                     built.save(&self.storage_dir, column)?;
@@ -2238,5 +2506,136 @@ mod tests {
         cleanup_tx_staging(dir.path(), &keep).expect("gc");
         assert!(!dead.exists(), "orphan staging collected");
         assert!(live.exists(), "live tx staging kept");
+    }
+
+    // --- Storage-audit regression tests (F-05/F-06/F-10/F-11) ---
+
+    /// F-10: recovery must adopt a strictly newer complete orphan
+    /// generation instead of deleting it, when `CURRENT` names an
+    /// older generation (the flip-reversion window).
+    #[test]
+    fn f10_recovery_adopts_newer_complete_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("2026.01.01").join("trades");
+        let gen1 = part.join("gen-000001");
+        let gen2 = part.join("gen-000002");
+        fs::create_dir_all(&gen1).expect("gen1");
+        fs::create_dir_all(&gen2).expect("gen2");
+        for def in schema() {
+            write_file(&gen1, &def.name, 2 * def.ty.width());
+            write_file(&gen2, &def.name, 3 * def.ty.width());
+        }
+        fs::write(part.join(CURRENT_FILE), "gen-000001\n").expect("CURRENT");
+        // Stale flags describing the superseded generation must be
+        // discarded (and the removal journalled) before the adopted
+        // generation's flags are trusted.
+        fs::write(part.join(".attrs"), "sorted ts 1\n").expect("stale attrs");
+        let report = recover_partition_dir(&part, &schema()).expect("recovery");
+        assert!(
+            !part.join(".attrs").exists(),
+            "stale attrs discarded on adoption"
+        );
+        assert_eq!(report.row_count, 3, "adopted generation rows must win");
+        assert_eq!(
+            fs::read_to_string(part.join(CURRENT_FILE))
+                .expect("CURRENT after")
+                .trim(),
+            "gen-000002",
+            "CURRENT must flip to the adopted generation"
+        );
+        assert!(gen2.is_dir(), "adopted generation retained");
+        assert!(!gen1.exists(), "superseded generation collected");
+    }
+
+    /// F-10: a directory-sync failure at the `CURRENT` flip must
+    /// surface as an error, not be swallowed as best-effort.
+    #[test]
+    fn f10_flip_current_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        set_sync_dir_fault(true);
+        let res = flip_current(dir.path(), "gen-000001");
+        set_sync_dir_fault(false);
+        assert!(res.is_err(), "flip must fail when its dir fsync fails");
+    }
+
+    /// F-05: a staging fsync failure during `publish_new_partition`
+    /// must abort the publish before the rename, leaving staging
+    /// in place for a retry.
+    #[test]
+    fn f05_staging_sync_failure_aborts_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("2026.01.01").join("trades");
+        let staging = part.join(copy_tmp_dir_name(77));
+        fs::create_dir_all(&staging).expect("staging");
+        crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+        for def in schema() {
+            write_file(&staging, &def.name, 3 * def.ty.width());
+        }
+        set_staging_sync_fault(true);
+        let res = publish_new_partition(&part, 77, &schema(), 3);
+        set_staging_sync_fault(false);
+        assert!(res.is_err(), "publish must fail on staging sync error");
+        assert!(staging.is_dir(), "staging retained for redo after failure");
+        assert!(
+            !part.join(CURRENT_FILE).exists(),
+            "CURRENT must not flip on a failed publish"
+        );
+        // Retry without the fault completes the commit.
+        let rows = publish_new_partition(&part, 77, &schema(), 3).expect("retry publish");
+        assert_eq!(rows, 3);
+        assert!(!staging.exists(), "staging renamed away on retry");
+    }
+
+    /// F-06: when recovery's `.attrs` repair cannot be made
+    /// durable (dir sync fails after the file removal), recovery
+    /// must error instead of reporting success with a stale flag
+    /// left to be trusted on the next open.
+    #[test]
+    fn f06_recovery_attrs_dir_sync_failure_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("part");
+        fs::create_dir_all(&part).expect("part dir");
+        // ts has a torn 4th row and is unsorted over the first 3;
+        // the stored flag wrongly claims sorted.
+        let mut ts = Vec::new();
+        for v in [300i64, 100, 200, 999] {
+            ts.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(part.join("ts"), &ts).expect("ts");
+        write_file(&part, "sym", 3 * 4);
+        write_file(&part, "px", 3 * 8);
+        fs::write(part.join(".attrs"), "sorted ts 1\n").expect("attrs");
+        set_sync_dir_fault(true);
+        let res = recover_partition_dir(&part, &schema());
+        set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "recovery must surface the failed attrs dir sync, got {res:?}"
+        );
+    }
+
+    /// F-11: `Partition::close` must surface a failed `.closed`
+    /// dir sync instead of reporting a durable seal.
+    #[test]
+    fn f11_partition_close_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_dir = dir.path().join("part");
+        fs::create_dir_all(&part_dir).expect("part dir");
+        for def in schema() {
+            write_file(&part_dir, &def.name, def.ty.width());
+        }
+        let mut part = Partition::new(
+            part_dir,
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            schema(),
+        );
+        set_sync_dir_fault(true);
+        let res = part.close();
+        set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "close must fail when the .closed dir sync fails"
+        );
     }
 }

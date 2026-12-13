@@ -821,7 +821,7 @@ impl crate::Engine {
             f.write_all(start.to_string().as_bytes())?;
             f.sync_all()?;
         }
-        partition::sync_dir_best_effort(part_root);
+        partition::sync_dir(part_root)?;
         Ok(())
     }
 
@@ -1350,7 +1350,7 @@ impl CopyJournal {
             &partition::journal_encode_begin(txid, table, schema_version),
         )?;
         file.sync_all()?;
-        partition::sync_dir_best_effort(&dir);
+        partition::sync_dir(&dir)?;
         Ok(CopyJournal { file, path, txid })
     }
 
