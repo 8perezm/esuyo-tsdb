@@ -1973,6 +1973,7 @@ fn raft_append_partitioned(
     // No token waits: a streaming COPY never touches live files.
     // The submit lock serializes reservation against COPY chunk
     // submits and the commit barrier.
+    let prof_submit = crate::repl::raft::RaftProfileTimer::new();
     let rx = {
         rt.ensure_leader_for_write()?;
         check_token(cancel)?;
@@ -2020,7 +2021,11 @@ fn raft_append_partitioned(
         // atomic w.r.t. other pipelined writers, so log order ==
         // reservation order. The commit/apply wait below holds no lock.
     };
-    let log_idx = match rt.await_pipeline_reply(rx) {
+    prof_submit.record(crate::repl::raft::RAFT_PROFILE_ENGINE_SUBMIT);
+    let prof_await = crate::repl::raft::RaftProfileTimer::new();
+    let reply_res = rt.await_pipeline_reply(rx);
+    prof_await.record(crate::repl::raft::RAFT_PROFILE_ENGINE_AWAIT_REPLY);
+    let log_idx = match reply_res {
         Ok(idx) => idx,
         Err(e) => {
             rt.pipeline_complete(&keys, false);
@@ -2030,7 +2035,10 @@ fn raft_append_partitioned(
     // Commit-before-apply, made explicit on our side too: do not
     // report success (or release the reservation as reusable) until
     // the leader SM has applied this entry.
-    if !state.wait_for_seq(log_idx + 1, std::time::Duration::from_secs(65)) {
+    let prof_applied = crate::repl::raft::RaftProfileTimer::new();
+    let applied_ok = state.wait_for_seq(log_idx + 1, std::time::Duration::from_secs(65));
+    prof_applied.record(crate::repl::raft::RAFT_PROFILE_ENGINE_WAIT_APPLIED);
+    if !applied_ok {
         rt.pipeline_complete(&keys, false);
         return Err(Error::OutcomeUnknown(format!(
             "raft entry {log_idx} committed but not yet applied on this leader; \

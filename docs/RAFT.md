@@ -235,7 +235,7 @@ cost one log entry — hence one leader WAL fsync + one
 AppendEntries round per statement, and the leader log store fsyncs
 serially. The bridge now coalesces writes into ONE `Batch` log
 entry: after the first write of a batch arrives it collects for a
-short group-commit window (default 2 ms, `ESUYO_RAFT_WRITE_BATCH_MS`),
+short group-commit window (default 0.5 ms, `ESUYO_RAFT_WRITE_BATCH_MS`),
 flattening nested `Batch` kinds in receive order, then issues a
 single `client_write_ff`; every waiter is answered with the batch
 entry's result (receive order == reservation order == log order is
@@ -249,13 +249,22 @@ disables batching entirely; any decode failure falls back to
 singles in order).
 
 Follow-up (raftwrites): collection also stops after a quiet gap
-(default 0.5 ms, `ESUYO_RAFT_WRITE_BATCH_QUIET_MS`) with no new
+(default 0.1 ms, `ESUYO_RAFT_WRITE_BATCH_QUIET_MS`) with no new
 write arrival — concurrent writers arrive as a burst (one
 outstanding write each), so once the burst goes quiet the round
-is complete and idling out the rest of the fixed 2 ms window was
+is complete and idling out the rest of the fixed window was
 pure latency on every round. The hard window still caps total
 collection time when arrivals keep coming, and a straggler after
 the quiet gap simply starts the next batch (order preserved).
+Defaults retuned by the round-2 small-insert measurements (was
+2 ms / 0.5 ms): stage profiles showed collection hitting the
+2 ms hard cap on almost every round (~2 ms of a ~4.5 ms commit
+round at 8 clients, 10-row statements); 0.5 ms / 0.1 ms measured
+medians of ≥3 alternating reps on the bench host — raft3,
+10-row: 8 clients 15.5k → 22.1k rows/s, 16 clients 33.7k →
+39.3k rows/s, 4 clients 9.5k → 10.6k rows/s, 1 client unchanged
+(adaptive window off), 1-row × 8 clients +22%. `BENCHMARKS.md`
+has the full small-insert matrix and the stage breakdown.
 Coalescing splices the already-encoded payload bytes (the
 `Batch` frame format is `[kind][len][payload]` per entry) instead
 of decoding and re-encoding every statement's columns on the
@@ -273,6 +282,16 @@ leader stalled apply — hence every ack — for the full copy every
 one bounded batch (32 entries / ~256 KiB estimated from payload
 lengths) instead of reading up to 500 WAL entries and
 JSON-serializing each just to measure it.
+
+At apply, a `Batch` entry's consecutive `Append` sub-entries for
+the same partition with contiguous `start_row`s and identical
+column shapes are merged into one positional append (one schema
+validation, one overlap check, one `append_columns_data` call)
+instead of one append per coalesced statement; everything else
+(gaps, variant mismatches, sealed partitions, non-Append kinds)
+keeps the per-entry path. Profiled SM apply for an 8-statement
+batch dropped from ~380 µs (incl. `spawn_blocking` queue) to
+~180 µs pure apply time.
 
 Measured on the contended laptop (`raft_bench`, in-process:
 3 cluster nodes + 8 client threads share 4 cores):

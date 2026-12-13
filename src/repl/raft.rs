@@ -22,7 +22,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openraft::error::{
     CheckIsLeaderError, ClientWriteError, Fatal, RPCError, RaftError, RemoteError, StreamingError,
@@ -37,6 +37,147 @@ use openraft::{
 };
 
 use super::snapshot::{create_snapshot, SnapshotReceiver};
+
+// ---------------------------------------------------------------------
+// Env-gated write-path stage timers (`ESUYO_RAFT_PROFILE=1`).
+//
+// Wall-clock accumulators per stage on the leader write path
+// (bridge collection/issue/reply, log-store append + fsync wait,
+// replication RPC, follower RPC handling, SM apply, and the engine
+// thread's submit/await/applied waits). Every 200 samples of a
+// stage, one line is printed to stderr with the cumulative count,
+// mean and max. Disabled by default: `RaftProfileTimer::new` is a
+// single OnceLock bool check and captures no instant when off, so
+// the hot path pays nothing measurable. Diagnostic only — the
+// timers never gate, delay or alter any write.
+// ---------------------------------------------------------------------
+
+pub(crate) const RAFT_PROFILE_BRIDGE_COLLECT: usize = 0;
+pub(crate) const RAFT_PROFILE_BRIDGE_ISSUE_FF: usize = 1;
+pub(crate) const RAFT_PROFILE_BRIDGE_REPLY_WAIT: usize = 2;
+pub(crate) const RAFT_PROFILE_LOG_APPEND_TOTAL: usize = 3;
+pub(crate) const RAFT_PROFILE_LOG_APPEND_WAL: usize = 4;
+pub(crate) const RAFT_PROFILE_LOG_APPEND_SYNCWAIT: usize = 5;
+pub(crate) const RAFT_PROFILE_RPC_SERIALIZE: usize = 6;
+pub(crate) const RAFT_PROFILE_RPC_ROUNDTRIP: usize = 7;
+pub(crate) const RAFT_PROFILE_RPC_SERVER_HANDLE: usize = 8;
+pub(crate) const RAFT_PROFILE_SM_APPLY: usize = 9;
+pub(crate) const RAFT_PROFILE_ENGINE_SUBMIT: usize = 10;
+pub(crate) const RAFT_PROFILE_ENGINE_AWAIT_REPLY: usize = 11;
+pub(crate) const RAFT_PROFILE_ENGINE_WAIT_APPLIED: usize = 12;
+pub(crate) const RAFT_PROFILE_LEADER_FETCH: usize = 13;
+const RAFT_PROFILE_STAGE_COUNT: usize = 14;
+
+const RAFT_PROFILE_STAGE_NAMES: [&str; RAFT_PROFILE_STAGE_COUNT] = [
+    "bridge_collect",
+    "bridge_issue_ff",
+    "bridge_reply_wait",
+    "log_append_total",
+    "log_append_wal_write",
+    "log_append_syncwait",
+    "rpc_serialize",
+    "rpc_roundtrip_leader",
+    "rpc_server_handle",
+    "sm_apply_entry",
+    "engine_submit_reserve",
+    "engine_await_reply",
+    "engine_wait_applied",
+    "leader_fetch_entries",
+];
+
+struct RaftProfileStage {
+    count: std::sync::atomic::AtomicU64,
+    total_ns: std::sync::atomic::AtomicU64,
+    max_ns: std::sync::atomic::AtomicU64,
+}
+
+fn raft_profile_stages() -> &'static [RaftProfileStage] {
+    static STAGES: std::sync::OnceLock<Vec<RaftProfileStage>> = std::sync::OnceLock::new();
+    STAGES.get_or_init(|| {
+        (0..RAFT_PROFILE_STAGE_COUNT)
+            .map(|_| RaftProfileStage {
+                count: std::sync::atomic::AtomicU64::new(0),
+                total_ns: std::sync::atomic::AtomicU64::new(0),
+                max_ns: std::sync::atomic::AtomicU64::new(0),
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn raft_profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ESUYO_RAFT_PROFILE").is_some())
+}
+
+static RAFT_PROFILE_BATCH_WRITES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RAFT_PROFILE_BATCH_ISSUES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn raft_profile_record(stage: usize, dur: Duration) {
+    if !raft_profile_enabled() || stage >= RAFT_PROFILE_STAGE_COUNT {
+        return;
+    }
+    let stage_data = &raft_profile_stages()[stage];
+    let ns = dur.as_nanos() as u64;
+    let count = stage_data.count.fetch_add(1, Ordering::Relaxed) + 1;
+    stage_data.total_ns.fetch_add(ns, Ordering::Relaxed);
+    let mut cur = stage_data.max_ns.load(Ordering::Relaxed);
+    while ns > cur {
+        match stage_data
+            .max_ns
+            .compare_exchange_weak(cur, ns, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    if count.is_multiple_of(200) {
+        let total = stage_data.total_ns.load(Ordering::Relaxed);
+        let max = stage_data.max_ns.load(Ordering::Relaxed);
+        let avg_batch = {
+            let issues = RAFT_PROFILE_BATCH_ISSUES.load(Ordering::Relaxed);
+            let writes = RAFT_PROFILE_BATCH_WRITES.load(Ordering::Relaxed);
+            if issues > 0 {
+                writes as f64 / issues as f64
+            } else {
+                0.0
+            }
+        };
+        eprintln!(
+            "[raft-profile] stage={} count={} avg_us={:.1} max_us={:.1} total_ms={:.1} avg_batch_writes={avg_batch:.2}",
+            RAFT_PROFILE_STAGE_NAMES[stage],
+            count,
+            total as f64 / count as f64 / 1000.0,
+            max as f64 / 1000.0,
+            total as f64 / 1e6,
+        );
+    }
+}
+
+pub(crate) fn raft_profile_note_batch(writes: usize) {
+    if !raft_profile_enabled() {
+        return;
+    }
+    RAFT_PROFILE_BATCH_WRITES.fetch_add(writes as u64, Ordering::Relaxed);
+    RAFT_PROFILE_BATCH_ISSUES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Start-stop stage timer: captures an instant only when profiling
+/// is enabled, records on [`Self::record`].
+pub(crate) struct RaftProfileTimer(Option<Instant>);
+
+impl RaftProfileTimer {
+    pub(crate) fn new() -> Self {
+        RaftProfileTimer(raft_profile_enabled().then(Instant::now))
+    }
+
+    pub(crate) fn record(self, stage: usize) {
+        if let Some(started) = self.0 {
+            raft_profile_record(stage, started.elapsed());
+        }
+    }
+}
 
 use super::log::Wal;
 use super::net;
@@ -864,6 +1005,7 @@ impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
         // short return is in-contract for `limited_*`.
         const MAX_BATCH_BYTES: usize = 256 * 1024;
         const MAX_BATCH_ENTRIES: usize = 32;
+        let prof = RaftProfileTimer::new();
         // Fetch at most one batch's worth up front (the count bound
         // below): reading hundreds of WAL entries (one file open +
         // decode + re-encode per entry) only to truncate to 32
@@ -884,6 +1026,7 @@ impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
             }
         }
         entries.truncate(keep);
+        prof.record(RAFT_PROFILE_LEADER_FETCH);
         Ok(entries)
     }
 }
@@ -1030,9 +1173,11 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // parks an async worker for the full sync duration, which
         // under load starves heartbeat/RPC timers on the shared
         // runtime and blows the heartbeat-bound AppendEntries TTL.
+        let prof_total = RaftProfileTimer::new();
         let append_res = {
             let wal = Arc::clone(&wal);
             tokio::task::spawn_blocking(move || -> std::result::Result<(), Error> {
+                let prof_wal = RaftProfileTimer::new();
                 // Remember the pre-append tail so a failed append (e.g. an
                 // fsync failure after the frames were written) can be
                 // rolled back: fail-stop must never leave an unacked,
@@ -1083,10 +1228,13 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 // `WalSync::Always` the inline sync in `append_at`
                 // already covered the tail, so the wait returns at
                 // once.
+                prof_wal.record(RAFT_PROFILE_LOG_APPEND_WAL);
                 if failure.is_none() && appended_through > 0 {
+                    let prof_sync = RaftProfileTimer::new();
                     if let Err(e) = wal.wait_synced_through(appended_through) {
                         failure = Some(e);
                     }
+                    prof_sync.record(RAFT_PROFILE_LOG_APPEND_SYNCWAIT);
                 }
                 if let Some(e) = failure {
                     if wal.last_seq() > prev_last {
@@ -1098,6 +1246,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             })
             .await
         };
+        prof_total.record(RAFT_PROFILE_LOG_APPEND_TOTAL);
         let append_res = match append_res {
             Ok(r) => r,
             Err(join_err) => Err(Error::Io(std::io::Error::other(format!(
@@ -1336,7 +1485,16 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             // commit-before-apply reply semantics.
             let engine = Arc::clone(&self.engine);
             let rec_c = rec.clone();
-            let joined = tokio::task::spawn_blocking(move || engine.apply_log_record(&rec_c)).await;
+            // Timer inside the blocking closure: measures pure apply
+            // work, not spawn_blocking queue delay (which is part of
+            // bridge reply wait, already accounted there).
+            let joined = tokio::task::spawn_blocking(move || {
+                let prof_apply = RaftProfileTimer::new();
+                let res = engine.apply_log_record(&rec_c);
+                prof_apply.record(RAFT_PROFILE_SM_APPLY);
+                res
+            })
+            .await;
             let apply_res = match joined {
                 Ok(r) => r,
                 Err(join_err) => Err(Error::Io(std::io::Error::other(format!(
@@ -1846,8 +2004,11 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
         rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RpcErr> {
+        let prof_ser = RaftProfileTimer::new();
         let payload = serde_json::to_vec(&rpc)
             .map_err(|e| self.unreachable(format!("serialize append-entries: {e}")))?;
+        prof_ser.record(RAFT_PROFILE_RPC_SERIALIZE);
+        let prof_rt = RaftProfileTimer::new();
         let res: std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RaftError<u64>> =
             self.roundtrip(
                 net::MSG_RAFT_APPEND_REQ,
@@ -1857,6 +2018,7 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
                 RPCTypes::AppendEntries,
             )
             .await?;
+        prof_rt.record(RAFT_PROFILE_RPC_ROUNDTRIP);
         // Phase 7f: a Fatal reply means the peer's Raft core is dead
         // (e.g. mid-restart) even though the transport round trip
         // succeeded and `roundtrip` re-cached the session. Keeping
@@ -2523,6 +2685,7 @@ impl RaftRuntime {
         body: &[u8],
     ) -> std::result::Result<(u8, Vec<u8>), String> {
         if ty == net::MSG_RAFT_APPEND_REQ {
+            let prof = RaftProfileTimer::new();
             let rpc: openraft::raft::AppendEntriesRequest<TypeConfig> =
                 serde_json::from_slice(body).map_err(|e| format!("bad append-entries rpc: {e}"))?;
             let leader_term = rpc.vote.leader_id().term;
@@ -2530,6 +2693,7 @@ impl RaftRuntime {
             // Where this log matches the leader's if the append succeeds.
             let matched = rpc.entries.last().map(|e| e.log_id).or(rpc.prev_log_id);
             let res = self.raft.append_entries(rpc).await;
+            prof.record(RAFT_PROFILE_RPC_SERVER_HANDLE);
             if matches!(res, Ok(openraft::raft::AppendEntriesResponse::Success))
                 && self.meta.snapshot().fenced
                 && fence_can_lift(leader_term, leader_commit, matched)
@@ -2647,14 +2811,32 @@ fn raft_write_batch_max() -> usize {
 /// clients' writes land together. Costs up to this much added
 /// latency per write under load (nothing when idle past the
 /// first arrival). `ESUYO_RAFT_WRITE_BATCH_MS=0` = drain-only.
+///
+/// Default 0.5 ms (round-2 small-insert retune, was 2 ms): on the
+/// bench host the 2 ms cap was hit on almost every round (writers
+/// trickle in >0.5 ms apart, so the quiet period below rarely
+/// fired), putting ~2 ms of pure collection latency on a ~4.5 ms
+/// commit round. 0.5 ms/0.1 ms-quiet measured (medians of >=3
+/// alternating reps, raft3, 10-row stmts): 8 clients 15.5k ->
+/// 22.1k rows/s, 16 clients 33.7k -> 39.3k rows/s, 1 client
+/// unchanged (window adaptive-off), 1-row 8 clients +22%.
+/// Smaller batches than the old default, but each saved millisecond
+/// of collection latency outweighs the extra fsync wave per round
+/// at these client counts; the knobs remain env-tunable.
 fn raft_write_batch_window() -> Duration {
     static WIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *WIN.get_or_init(|| {
+        // Fractional ms accepted (like the quiet knob): sub-ms
+        // windows are a legitimate tuning point, and silently
+        // falling back to the default on "0.5" would measure the
+        // wrong configuration.
         let ms = std::env::var("ESUYO_RAFT_WRITE_BATCH_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(2);
-        Duration::from_millis(ms)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5)
+            .clamp(0.0, 60_000.0);
+        Duration::from_secs_f64(ms / 1000.0)
     })
 }
 
@@ -2666,7 +2848,10 @@ fn raft_write_batch_window() -> Duration {
 /// burst goes quiet the round is complete and waiting out the rest
 /// of the fixed window is pure added latency on every round (the
 /// old fixed 2 ms wait cost ~2 ms of every ~5 ms commit round at
-/// 8 clients). A straggler arriving after the quiet gap simply
+/// 8 clients). Default 0.1 ms (round-2 retune, was 0.5 ms — see
+/// `raft_write_batch_window`): with the 0.5 ms hard window the
+/// quiet period is the usual stop, keeping collection latency
+/// near the burst-arrival spacing. A straggler arriving after the quiet gap simply
 /// starts the next batch — correctness is unaffected (receive
 /// order == reservation order either way), and the hard window
 /// still caps total collection delay when arrivals keep coming.
@@ -2679,7 +2864,7 @@ fn raft_write_batch_quiet() -> Duration {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite())
-            .unwrap_or(0.5)
+            .unwrap_or(0.1)
             .clamp(0.0, 60_000.0);
         Duration::from_secs_f64(ms / 1000.0)
     })
@@ -2831,6 +3016,7 @@ fn bridge_loop(
                     // is answered with the batch entry's result.
                     let mut batch: Vec<(RaftData, std::sync::mpsc::Sender<Result<u64>>)> =
                         vec![(data, reply)];
+                    let prof_collect = RaftProfileTimer::new();
                     if batch_max > 1 {
                         let window = if window_on {
                             raft_write_batch_window()
@@ -2884,6 +3070,8 @@ fn bridge_loop(
                             }
                         }
                     }
+                    prof_collect.record(RAFT_PROFILE_BRIDGE_COLLECT);
+                    raft_profile_note_batch(batch.len());
                     // Adaptive window bookkeeping: a multi-write batch
                     // proves contention (window on, streak reset);
                     // 8 consecutive singles turn the window off so an
@@ -2919,11 +3107,13 @@ fn bridge_loop(
                         };
                     for (data, replies) in issues {
                         let deadline = tokio::time::Instant::now() + write_timeout;
+                        let prof_issue = RaftProfileTimer::new();
                         match tokio::time::timeout_at(deadline, raft.client_write_ff(data)).await {
                             Ok(Ok(rx)) => {
                                 let peers = peers.clone();
                                 let failed_c = Arc::clone(&failed);
                                 let failed_reason_c = Arc::clone(&failed_reason);
+                                let prof_reply = RaftProfileTimer::new();
                                 rt.spawn(async move {
                                     let res: Result<u64> =
                                         match tokio::time::timeout_at(deadline, rx).await {
@@ -2955,6 +3145,7 @@ fn bridge_loop(
                                                 write_timeout
                                             ))),
                                         };
+                                    prof_reply.record(RAFT_PROFILE_BRIDGE_REPLY_WAIT);
                                     if let Err(Error::OutcomeUnknown(m)) = &res {
                                         if m.contains("raft fatal") {
                                             failed_c.store(true, Ordering::SeqCst);
@@ -3002,6 +3193,7 @@ fn bridge_loop(
                                 }
                             }
                         }
+                        prof_issue.record(RAFT_PROFILE_BRIDGE_ISSUE_FF);
                     }
                 }
                 BridgeMsg::Read { reply } => {
@@ -4119,6 +4311,66 @@ mod tests {
         assert_eq!(batch_stop_at(hard, late, quiet), hard);
         // Zero quiet (drain-only tuning): stop at the last arrival.
         assert_eq!(batch_stop_at(hard, first, Duration::ZERO), first);
+    }
+
+    #[test]
+    fn raft_write_batch_defaults_match_measured_retune() {
+        // Round-2 retune (see `raft_write_batch_window`): 0.5 ms
+        // hard window / 0.1 ms quiet. Guarded on the env knobs
+        // being unset — an operator-provided override legitimately
+        // changes the values (and OnceLock caching means the first
+        // reader wins, which is the env-gated design).
+        if std::env::var_os("ESUYO_RAFT_WRITE_BATCH_MS").is_none() {
+            assert_eq!(
+                raft_write_batch_window(),
+                Duration::from_secs_f64(0.0005),
+                "default hard window must stay at the measured 0.5 ms"
+            );
+        }
+        if std::env::var_os("ESUYO_RAFT_WRITE_BATCH_QUIET_MS").is_none() {
+            assert_eq!(
+                raft_write_batch_quiet(),
+                Duration::from_secs_f64(0.0001),
+                "default quiet period must stay at the measured 0.1 ms"
+            );
+        }
+    }
+
+    #[test]
+    fn raft_profile_stages_are_in_range_and_disabled_timer_is_noop() {
+        // Every named stage constant must index a real accumulator
+        // (an off-by-one here would panic or silently mislabel on
+        // the profiled path), and recording with profiling off
+        // (the default in tests) must be a harmless no-op.
+        for name in RAFT_PROFILE_STAGE_NAMES {
+            assert!(!name.is_empty());
+        }
+        assert_eq!(RAFT_PROFILE_STAGE_NAMES.len(), RAFT_PROFILE_STAGE_COUNT);
+        assert_eq!(
+            [
+                RAFT_PROFILE_BRIDGE_COLLECT,
+                RAFT_PROFILE_BRIDGE_ISSUE_FF,
+                RAFT_PROFILE_BRIDGE_REPLY_WAIT,
+                RAFT_PROFILE_LOG_APPEND_TOTAL,
+                RAFT_PROFILE_LOG_APPEND_WAL,
+                RAFT_PROFILE_LOG_APPEND_SYNCWAIT,
+                RAFT_PROFILE_RPC_SERIALIZE,
+                RAFT_PROFILE_RPC_ROUNDTRIP,
+                RAFT_PROFILE_RPC_SERVER_HANDLE,
+                RAFT_PROFILE_SM_APPLY,
+                RAFT_PROFILE_ENGINE_SUBMIT,
+                RAFT_PROFILE_ENGINE_AWAIT_REPLY,
+                RAFT_PROFILE_ENGINE_WAIT_APPLIED,
+                RAFT_PROFILE_LEADER_FETCH,
+            ],
+            (0..RAFT_PROFILE_STAGE_COUNT).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(raft_profile_stages().len(), RAFT_PROFILE_STAGE_COUNT);
+        // Out-of-range and ordinary records never panic.
+        raft_profile_record(usize::MAX, Duration::from_micros(1));
+        raft_profile_record(RAFT_PROFILE_BRIDGE_COLLECT, Duration::from_micros(1));
+        RaftProfileTimer::new().record(RAFT_PROFILE_SM_APPLY);
+        raft_profile_note_batch(3);
     }
 
     #[test]

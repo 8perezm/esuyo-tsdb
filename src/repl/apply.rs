@@ -72,9 +72,7 @@ impl crate::Engine {
         let mut publishes: Vec<PublishTarget> = Vec::new();
         match &record.kind {
             RecordKind::Batch { entries } => {
-                for entry in entries {
-                    publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
-                }
+                self.apply_batch_entries_locked(entries, record.term, record.seq, &mut publishes)?;
             }
             kind => publishes.extend(self.apply_kind_locked(kind, record.term, record.seq)?),
         }
@@ -105,6 +103,124 @@ impl crate::Engine {
                     w.wake_streamers();
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Apply a `Batch` record's entries in order, coalescing runs of
+    /// consecutive `Append` entries that target the same partition
+    /// at contiguous `start_row`s (each entry's `start_row` equal to
+    /// the previous entry's start + row count) into ONE
+    /// [`Self::apply_append`] call over concatenated columns.
+    ///
+    /// Raft's bridge coalesces up to 64 concurrent statements into a
+    /// single `Batch` entry; under small-insert load every entry of
+    /// that batch is typically a 10-row append to the same
+    /// partition, and applying them one by one repeated the schema
+    /// validation, physical-row-count lookup, overlap verification
+    /// preamble and `append_columns_data` (file append + flush) per
+    /// statement — roughly eightfold work on the SM apply path.
+    /// One merged append is positionally equivalent: contiguous
+    /// starts mean the merged rows claim exactly the union of the
+    /// per-entry ranges, the overlap prefix (if any) is the union
+    /// prefix verified by the same routine, and the publish target
+    /// is the final physical end (monotonic publish makes the
+    /// intermediate targets no-ops). Symbols are interned entry by
+    /// entry before the merged append, so dictionary numbering is the
+    /// same as without grouping.
+    ///
+    /// Anything that is not a provably-contiguous same-shape run
+    /// falls back to the per-entry path unchanged: non-Append
+    /// entries, different table/date, gaps or overlaps between
+    /// entries, empty entries, mismatched column counts or column
+    /// variants, and partitions with a sealed (permuted) body —
+    /// where per-entry overlap verification has body/tail split
+    /// semantics a merged prefix does not trivially reproduce.
+    /// Unknown tables / sealed-index errors also fall back, so the
+    /// per-entry path produces its usual `LogGap`/error.
+    fn apply_batch_entries_locked(
+        &self,
+        entries: &[RecordKind],
+        record_term: u64,
+        record_seq: u64,
+        publishes: &mut Vec<PublishTarget>,
+    ) -> Result<()> {
+        let mut i = 0;
+        while i < entries.len() {
+            if let RecordKind::Append {
+                table,
+                date,
+                start_row,
+                columns,
+            } = &entries[i]
+            {
+                let first_rows = row_count_of(columns) as u64;
+                // Grouping is only attempted for an unsealed
+                // partition of a known table (see doc comment).
+                let groupable_partition = match self.lookup_table(table) {
+                    Ok(handle) => {
+                        matches!(self.sealed_parted_index(&handle, *date), Ok(None))
+                    }
+                    Err(_) => false,
+                };
+                if groupable_partition && first_rows > 0 && !columns.is_empty() {
+                    let mut end = i + 1;
+                    let mut total_rows = first_rows;
+                    while end < entries.len() {
+                        let contiguous = match &entries[end] {
+                            RecordKind::Append {
+                                table: t2,
+                                date: d2,
+                                start_row: s2,
+                                columns: c2,
+                            } => {
+                                t2 == table
+                                    && *d2 == *date
+                                    && *s2 == start_row + total_rows
+                                    && !c2.is_empty()
+                                    && row_count_of(c2) > 0
+                                    && append_columns_same_shape(columns, c2)
+                            }
+                            _ => false,
+                        };
+                        if !contiguous {
+                            break;
+                        }
+                        if let RecordKind::Append { columns: c2, .. } = &entries[end] {
+                            total_rows += row_count_of(c2) as u64;
+                        }
+                        end += 1;
+                    }
+                    if end > i + 1 {
+                        let run: Vec<&[ColumnData]> = (i..end)
+                            .map(|k| match &entries[k] {
+                                RecordKind::Append { columns, .. } => columns.as_slice(),
+                                _ => unreachable!("run entries are all Append"),
+                            })
+                            .collect();
+                        if let Some(merged) = concat_append_columns(&run) {
+                            // Dictionary numbers are handed out in
+                            // first-seen order and must match what
+                            // entry-by-entry apply would produce, or
+                            // replicas drift apart. The merged append
+                            // would visit column by column across
+                            // entries, so assign them here first.
+                            for columns in &run {
+                                self.intern_record_symbols(columns)?;
+                            }
+                            publishes.extend(
+                                self.apply_append(table, *date, *start_row, &merged)?
+                                    .into_iter()
+                                    .collect::<Vec<PublishTarget>>(),
+                            );
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            publishes.extend(self.apply_kind_locked(&entries[i], record_term, record_seq)?);
+            i += 1;
         }
         Ok(())
     }
@@ -1602,6 +1718,47 @@ impl crate::Engine {
     fn _schema_types(&self, schema: &[crate::types::ColumnDef]) -> Vec<ColumnType> {
         schema.iter().map(|c| c.ty).collect()
     }
+}
+
+/// Whether two `Append` column sets have the same shape for
+/// grouping: same column count and the same `ColumnData` variant
+/// per column (so concatenation preserves every entry's per-column
+/// type exactly; anything else must take the per-entry path, which
+/// reports the mismatch the same way it always has).
+fn append_columns_same_shape(a: &[ColumnData], b: &[ColumnData]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
+}
+
+/// Concatenate same-shape `Append` column sets (see
+/// [`append_columns_same_shape`]) column-by-column into one column
+/// set, rows in entry order. `None` if any shape differs (the
+/// caller then falls back to per-entry apply).
+fn concat_append_columns(runs: &[&[ColumnData]]) -> Option<Vec<ColumnData>> {
+    let first = runs.first()?;
+    let mut out: Vec<ColumnData> = first.to_vec();
+    for cols in &runs[1..] {
+        if cols.len() != out.len() {
+            return None;
+        }
+        for (dst, src) in out.iter_mut().zip(cols.iter()) {
+            match (&mut *dst, src) {
+                (ColumnData::Bool(a), ColumnData::Bool(b)) => a.extend_from_slice(b),
+                (ColumnData::Short(a), ColumnData::Short(b)) => a.extend_from_slice(b),
+                (ColumnData::Int(a), ColumnData::Int(b)) => a.extend_from_slice(b),
+                (ColumnData::Long(a), ColumnData::Long(b)) => a.extend_from_slice(b),
+                (ColumnData::Real(a), ColumnData::Real(b)) => a.extend_from_slice(b),
+                (ColumnData::Float(a), ColumnData::Float(b)) => a.extend_from_slice(b),
+                (ColumnData::Symbol(a), ColumnData::Symbol(b)) => a.extend_from_slice(b),
+                (ColumnData::SymbolStr(a), ColumnData::SymbolStr(b)) => a.extend(b.iter().cloned()),
+                (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a.extend_from_slice(b),
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
 }
 
 /// One hashable, comparable cell value used to compare a replayed
