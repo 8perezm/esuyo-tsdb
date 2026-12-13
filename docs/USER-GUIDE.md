@@ -719,6 +719,11 @@ each verified against the code/tests on this branch:
   spelling as 8-byte `DOUBLE`; `NUMERIC`/`DECIMAL`/`SERIAL` as column
   types are unsupported errors. Atomic `COPY` (all-or-nothing) is
   designed but not in effect — COPY is chunk-prefix, above.
+- **Ties have no fixed order.** Where rows tie (for example equal
+  timestamps), results that follow storage order, such as `first()`,
+  `last()` or `lag()`, can change after a partition is sealed, and can
+  differ between a leader and its replicas. Add a tiebreak column to
+  `ORDER BY` when it matters.
 - **No TLS.** `SSLRequest`/`GSSENCRequest` are refused; the listener is
   plaintext. Terminate TLS in front of it or keep it on a trusted
   network.

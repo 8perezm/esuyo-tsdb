@@ -40,7 +40,10 @@ use super::snapshot::{create_snapshot, SnapshotReceiver};
 
 use super::log::Wal;
 use super::net;
-use super::record::{decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind};
+use super::record::{
+    decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind, KIND_BATCH,
+    KIND_RAFT_MEMBERSHIP,
+};
 use super::state::{RaftStatusInfo, ReplState, Role};
 use crate::error::{Error, Result};
 use crate::types::Date;
@@ -789,6 +792,27 @@ impl RaftLogReaderImpl {
     }
 }
 
+/// Approximate length of a log entry's JSON wire form, for the
+/// AppendEntries batch bound in `limited_get_log_entries`. Replaces
+/// a full `serde_json::to_vec(entry)` per entry per poll (which
+/// base64-encodes every payload just to measure it, then discards
+/// the bytes). This is a heuristic cap, not a protocol limit: the
+/// estimate only needs the right order of magnitude — `Normal`
+/// payloads are base64 strings (4⌈n/3⌉ chars) inside a small
+/// LogId/payload envelope, so payload length × 4/3 + a fixed
+/// allowance tracks the real serialized size closely. Membership
+/// entries are rare and small; measure those exactly.
+fn estimated_entry_wire_len(entry: &RaftEntry) -> usize {
+    const ENVELOPE: usize = 128;
+    match &entry.payload {
+        EntryPayload::Normal(data) => data.0.len().saturating_mul(4) / 3 + ENVELOPE,
+        EntryPayload::Blank => ENVELOPE,
+        EntryPayload::Membership(m) => {
+            serde_json::to_vec(m).map_or(ENVELOPE, |v| v.len()) + ENVELOPE
+        }
+    }
+}
+
 impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
     async fn try_get_log_entries<
         RB: std::ops::RangeBounds<u64> + Clone + std::fmt::Debug + openraft::OptionalSend,
@@ -814,8 +838,6 @@ impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
         start: u64,
         end: u64,
     ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
-        let capped = end.min(start.saturating_add(500));
-        let mut entries = self.fetch_range(start, capped)?;
         // Bound the serialized batch (count and bytes): a newly
         // elected leader's streams start from `prev = None` and
         // would otherwise send the WHOLE log — many large insert
@@ -832,14 +854,17 @@ impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
         // short return is in-contract for `limited_*`.
         const MAX_BATCH_BYTES: usize = 256 * 1024;
         const MAX_BATCH_ENTRIES: usize = 32;
+        // Fetch at most one batch's worth up front (the count bound
+        // below): reading hundreds of WAL entries (one file open +
+        // decode + re-encode per entry) only to truncate to 32
+        // after measuring each serialized form wasted most of a
+        // catch-up poll.
+        let capped = end.min(start.saturating_add(MAX_BATCH_ENTRIES as u64));
+        let mut entries = self.fetch_range(start, capped)?;
         let mut total: usize = 0;
         let mut keep = entries.len();
         for (i, entry) in entries.iter().enumerate() {
-            if i >= MAX_BATCH_ENTRIES {
-                keep = i;
-                break;
-            }
-            total += serde_json::to_vec(entry).map_or(usize::MAX, |v| v.len());
+            total += estimated_entry_wire_len(entry);
             if total > MAX_BATCH_BYTES {
                 // Keep at least one entry even if it alone busts
                 // the byte budget: a single entry must be
@@ -1006,7 +1031,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 // call (append_at Ok(false)) are untouched.
                 let prev_last = wal.last_seq();
                 let mut failure: Option<Error> = None;
-                let mut appended_any = false;
+                let mut appended_through: u64 = 0;
                 for entry in &entries {
                     let rec = match entry_to_record(entry) {
                         Ok(r) => r,
@@ -1016,7 +1041,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                         }
                     };
                     match wal.append_at(&rec) {
-                        Ok(true) => appended_any = true,
+                        Ok(true) => appended_through = rec.seq,
                         Ok(false) => {}
                         Err(e) => {
                             failure = Some(e);
@@ -1027,17 +1052,29 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 // Every quorum-counted entry must be fsynced before the
                 // callback (and therefore any AppendEntries success or
                 // commit advancement) reports it durable. Skip the
-                // fsync when this call appended nothing new (empty
+                // wait when this call appended nothing new (empty
                 // append, or a replication retry whose entries are
                 // all duplicates): those bytes were already fsynced
                 // by the call that first appended them, and a
                 // redundant sync on every retry delays the ack past
                 // the heartbeat-bound RPC TTL under load, stalling
-                // commit advancement. Also skip when the appends
-                // already synced inline (`synced_seq` covers the
-                // tail): one fsync per batch, not two.
-                if failure.is_none() && appended_any && wal.synced_seq() < wal.last_seq() {
-                    if let Err(e) = wal.sync() {
+                // commit advancement.
+                //
+                // The wait goes through the group-commit flusher
+                // (`wait_synced_through`), NOT an explicit `wal.sync()`:
+                // `append_at` already notified the flusher, which
+                // fsyncs off-lock, so an explicit sync here took a
+                // SECOND fsync of the same bytes while holding the WAL
+                // inner lock (blocking appends and replication reads
+                // behind it). Waiting on the flusher's synced_seq
+                // costs exactly one fsync wave, coalesces with any
+                // concurrent appends' fsync, and still surfaces
+                // fsync faults promptly (fail-stop, below). Under
+                // `WalSync::Always` the inline sync in `append_at`
+                // already covered the tail, so the wait returns at
+                // once.
+                if failure.is_none() && appended_through > 0 {
+                    if let Err(e) = wal.wait_synced_through(appended_through) {
                         failure = Some(e);
                     }
                 }
@@ -2596,34 +2633,114 @@ fn raft_write_batch_window() -> Duration {
     })
 }
 
+/// Quiet period for bridge write batching: after this long with no
+/// new write arriving, the current batch is issued even if the
+/// hard collection window (`raft_write_batch_window`) has not
+/// expired. Every concurrent client has exactly one write
+/// outstanding, so a round of writes arrives as a burst: once the
+/// burst goes quiet the round is complete and waiting out the rest
+/// of the fixed window is pure added latency on every round (the
+/// old fixed 2 ms wait cost ~2 ms of every ~5 ms commit round at
+/// 8 clients). A straggler arriving after the quiet gap simply
+/// starts the next batch — correctness is unaffected (receive
+/// order == reservation order either way), and the hard window
+/// still caps total collection delay when arrivals keep coming.
+/// `ESUYO_RAFT_WRITE_BATCH_QUIET_MS=0` (or >= the hard window)
+/// reproduces drain-only / fixed-window collection respectively.
+fn raft_write_batch_quiet() -> Duration {
+    static QUIET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *QUIET.get_or_init(|| {
+        let ms = std::env::var("ESUYO_RAFT_WRITE_BATCH_QUIET_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5)
+            .clamp(0.0, 60_000.0);
+        Duration::from_secs_f64(ms / 1000.0)
+    })
+}
+
+/// When to stop collecting a write batch: at the hard deadline
+/// (first arrival + window), or `quiet` after the last write
+/// arrival, whichever comes first.
+fn batch_stop_at(
+    hard_deadline: tokio::time::Instant,
+    last_arrival: tokio::time::Instant,
+    quiet: Duration,
+) -> tokio::time::Instant {
+    hard_deadline.min(last_arrival + quiet)
+}
+
 /// Coalesce encoded write payloads (`[kind_byte][payload]` per
 /// statement, as built by `pipeline_submit`) into one `Batch`
 /// log entry's payload. Nested `Batch` kinds are flattened —
-/// apply iterates entries in order either way. `None` on any
-/// decode/encode failure: the caller then issues the writes
-/// singly, exactly as before batching.
+/// apply iterates entries in order either way.
+///
+/// This splices the already-encoded bytes instead of decoding
+/// every statement's columns and re-encoding them: the `Batch`
+/// payload is `[u32 count]` followed by `[kind u8][len u32]
+/// [payload]` frames, which is exactly how a single write's
+/// `[kind][payload]` bytes re-frame, and a nested batch's frames
+/// copy verbatim. The bridge runs on an async worker, so the old
+/// decode+encode of every coalesced statement (allocating every
+/// column vector twice) sat directly on the commit path of each
+/// batch. `None` on any malformed input (the caller then issues
+/// the writes singly, exactly as before batching).
 fn combine_write_datas<'a>(datas: impl IntoIterator<Item = &'a RaftData>) -> Option<RaftData> {
-    let mut kinds: Vec<RecordKind> = Vec::new();
-    let mut n = 0usize;
-    for data in datas {
-        n += 1;
-        let (byte, payload) = data.0.split_first()?;
-        match decode_payload(*byte, payload).ok()? {
-            RecordKind::Batch { entries } => kinds.extend(entries),
-            other => kinds.push(other),
+    let datas: Vec<&RaftData> = datas.into_iter().collect();
+    if datas.len() <= 1 {
+        return None;
+    }
+    let mut frames: Vec<u8> = Vec::new();
+    let mut count: u32 = 0;
+    for data in &datas {
+        let (kind_byte, payload) = data.0.split_first()?;
+        if *kind_byte == KIND_BATCH {
+            // Nested batch: copy its subentry frames verbatim
+            // after checking the declared count matches the
+            // bytes actually present.
+            let mut rest = payload;
+            let declared = rest.get(..4)?;
+            let declared = u32::from_le_bytes(declared.try_into().ok()?) as usize;
+            rest = rest.get(4..)?;
+            let mut seen = 0usize;
+            while !rest.is_empty() {
+                let (sub_kind, frame) = rest.split_first()?;
+                if *sub_kind == KIND_BATCH || *sub_kind == KIND_RAFT_MEMBERSHIP {
+                    return None;
+                }
+                let len_bytes = frame.get(..4)?;
+                let len = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
+                let frame_len = 5usize.checked_add(len)?;
+                let whole = rest.get(..frame_len)?;
+                frames.extend_from_slice(whole);
+                rest = rest.get(frame_len..)?;
+                seen += 1;
+            }
+            if seen != declared || seen == 0 {
+                return None;
+            }
+            count = count.checked_add(seen as u32)?;
+        } else {
+            // Membership records must never ride inside a Batch
+            // (the encoder rejects them there); fall back to
+            // issuing this write singly.
+            if *kind_byte == KIND_RAFT_MEMBERSHIP {
+                return None;
+            }
+            frames.push(*kind_byte);
+            frames.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frames.extend_from_slice(payload);
+            count = count.checked_add(1)?;
         }
     }
-    if n <= 1 {
+    if count == 0 || count > 100_000 {
         return None;
     }
-    if kinds.is_empty() {
-        return None;
-    }
-    let kind = RecordKind::Batch { entries: kinds };
-    let body = encode_payload(&kind).ok()?;
-    let mut data = Vec::with_capacity(1 + body.len());
-    data.push(kind_byte_of(&kind));
-    data.extend_from_slice(&body);
+    let mut data = Vec::with_capacity(1 + 4 + frames.len());
+    data.push(KIND_BATCH);
+    data.extend_from_slice(&count.to_le_bytes());
+    data.extend_from_slice(&frames);
     Some(RaftData(data))
 }
 
@@ -2695,11 +2812,24 @@ fn bridge_loop(
                         } else {
                             Duration::ZERO
                         };
-                        let deadline = tokio::time::Instant::now() + window;
+                        // Collection stops at the hard window OR
+                        // after a quiet gap with no new write
+                        // arrival (see `raft_write_batch_quiet`):
+                        // a burst of concurrent writers completes
+                        // long before the fixed window expires.
+                        let quiet = if window.is_zero() {
+                            Duration::ZERO
+                        } else {
+                            raft_write_batch_quiet().min(window)
+                        };
+                        let start = tokio::time::Instant::now();
+                        let hard_deadline = start + window;
+                        let mut last_arrival = start;
                         while batch.len() < batch_max {
                             match rx.try_recv() {
                                 Ok(BridgeMsg::Write { data, reply }) => {
                                     batch.push((data, reply));
+                                    last_arrival = tokio::time::Instant::now();
                                     continue;
                                 }
                                 Ok(other) => {
@@ -2714,9 +2844,14 @@ fn bridge_loop(
                             if window.is_zero() {
                                 break;
                             }
-                            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                            let stop = batch_stop_at(hard_deadline, last_arrival, quiet);
+                            if tokio::time::Instant::now() >= stop {
+                                break;
+                            }
+                            match tokio::time::timeout_at(stop, rx.recv()).await {
                                 Ok(Some(BridgeMsg::Write { data, reply })) => {
                                     batch.push((data, reply));
+                                    last_arrival = tokio::time::Instant::now();
                                 }
                                 Ok(Some(other)) => pending.push_back(other),
                                 Ok(None) => break,
@@ -3351,7 +3486,16 @@ pub async fn start_raft_node(
         election_timeout_min: election_min_eff,
         election_timeout_max: election_max_eff,
         heartbeat_interval: heartbeat_eff,
-        snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
+        // Openraft's own default (5000). Building a snapshot copies
+        // the whole data directory under the repl write lock (see
+        // `create_snapshot`), so at 500 logs a write-heavy leader
+        // stalls SM apply — and with it every client ack — for the
+        // full copy every 500 entries, a cost that grows with the
+        // table while the trigger does not. 5000 logs of WAL
+        // retention between snapshots is a few MB at typical entry
+        // sizes and keeps log-based follower catch-up available
+        // longer (purge is snapshot-gated).
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(5000),
         replication_lag_threshold: 1000,
         max_in_snapshot_log_to_keep: 100,
         max_payload_entries: 300,
@@ -3795,5 +3939,92 @@ mod tests {
         assert!(serde_json::from_str::<RaftData>("\"!!!\"").is_err());
         assert!(serde_json::from_str::<RaftData>("\"abc\"").is_err());
         assert!(serde_json::from_str::<RaftData>("\"ab=c\"").is_err());
+    }
+
+    #[test]
+    fn estimated_entry_wire_len_tracks_serialized_size() {
+        // The AppendEntries batch bound must never UNDER-estimate
+        // by much (an over-large RPC risks the TTL livelock the
+        // bound exists to prevent) and must scale with payload.
+        let entry = |payload: EntryPayload<TypeConfig>| RaftEntry {
+            log_id: make_log_id(1, 1, 7),
+            payload,
+        };
+        for n in [0usize, 3, 100, 3_000, 300_000] {
+            let e = entry(EntryPayload::Normal(RaftData(vec![7u8; n])));
+            let est = estimated_entry_wire_len(&e);
+            let real = serde_json::to_vec(&e).expect("serialize entry").len();
+            assert!(
+                est >= real.saturating_sub(64) && est <= real * 2 + 128,
+                "payload {n}: estimate {est} not within tolerance of real {real}"
+            );
+        }
+        // Blank (Noop) entries are tiny but never estimated at zero.
+        let blank = entry(EntryPayload::Blank);
+        assert!(estimated_entry_wire_len(&blank) >= 64);
+    }
+
+    #[test]
+    fn batch_stop_at_prefers_quiet_expiry_and_caps_at_hard_deadline() {
+        // Collection must end at the quiet expiry after the last
+        // arrival (burst complete: don't idle out the fixed
+        // window), and must never run past the hard deadline
+        // measured from the first arrival, however often arrivals
+        // reset the quiet timer. This bounds added collection
+        // latency at the configured window, exactly as before.
+        let first = tokio::time::Instant::now();
+        let hard = first + Duration::from_millis(2);
+        let quiet = Duration::from_micros(500);
+        // Burst went quiet quickly: stop well before the hard cap.
+        assert_eq!(batch_stop_at(hard, first, quiet), first + quiet);
+        assert!(batch_stop_at(hard, first, quiet) < hard);
+        // Arrivals keep resetting the timer: the hard cap wins.
+        let late = first + Duration::from_millis(10);
+        assert_eq!(batch_stop_at(hard, late, quiet), hard);
+        // Zero quiet (drain-only tuning): stop at the last arrival.
+        assert_eq!(batch_stop_at(hard, first, Duration::ZERO), first);
+    }
+
+    #[test]
+    fn combine_write_datas_splices_bytes_and_flattens_nested_batches() {
+        // Build encoded writes the way `pipeline_submit` does
+        // ([kind_byte][payload]) and check the spliced Batch
+        // decodes to the flattened entry sequence, in order.
+        let data_of = |kind: &RecordKind| {
+            let body = encode_payload(kind).expect("encode");
+            let mut d = vec![kind_byte_of(kind)];
+            d.extend_from_slice(&body);
+            RaftData(d)
+        };
+        let single = data_of(&RecordKind::Noop);
+        let nested = data_of(&RecordKind::Batch {
+            entries: vec![RecordKind::TermStart { term: 3 }, RecordKind::Noop],
+        });
+        let combined =
+            combine_write_datas([&single, &nested, &single]).expect("splice must succeed");
+        let (byte, payload) = combined.0.split_first().expect("kind byte");
+        let decoded = decode_payload(*byte, payload).expect("combined decodes");
+        match decoded {
+            RecordKind::Batch { entries } => {
+                assert_eq!(entries.len(), 4);
+                assert!(matches!(entries[0], RecordKind::Noop));
+                assert!(matches!(entries[1], RecordKind::TermStart { term: 3 }));
+                assert!(matches!(entries[2], RecordKind::Noop));
+                assert!(matches!(entries[3], RecordKind::Noop));
+            }
+            other => panic!("expected Batch, got {other:?}"),
+        }
+        // Malformed inputs fall back to singles (None), never a
+        // corrupt batch: truncated frame, declared-count mismatch,
+        // and a membership record (not allowed inside Batch).
+        let truncated = RaftData(vec![7, 1, 0, 0, 0, 5, 10, 0]);
+        assert!(combine_write_datas([&single, &truncated]).is_none());
+        let mut bad_count = nested.clone();
+        bad_count.0[1] = 99; // declared count lies about the frames
+        assert!(combine_write_datas([&single, &bad_count]).is_none());
+        let membership = data_of(&RecordKind::RaftMembership { bytes: vec![1, 2] });
+        assert!(combine_write_datas([&single, &membership]).is_none());
+        // A single write never combines.
+        assert!(combine_write_datas([&single]).is_none());
     }
 }

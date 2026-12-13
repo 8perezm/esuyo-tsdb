@@ -1713,6 +1713,18 @@ pub(crate) fn append_partitioned(
             pre_visible.insert(*date, handle.row_count_for_date(*date)?);
         }
     }
+    // A failure below truncates this statement's partitions by
+    // position, so none of them may be sealed (permuted) meanwhile.
+    // Only a statement spanning several dates can do that to itself:
+    // its append to a newer date auto-seals the older ones.
+    let held_dates: Vec<Date> = if partitions.len() > 1 {
+        partitions.iter().map(|(date, _)| *date).collect()
+    } else {
+        Vec::new()
+    };
+    for date in &held_dates {
+        handle.set_auto_seal_hold(*date, true);
+    }
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
     for (date, columns) in partitions {
@@ -1736,6 +1748,9 @@ pub(crate) fn append_partitioned(
                         }
                     }
                 }
+                for date in &held_dates {
+                    handle.set_auto_seal_hold(*date, false);
+                }
                 return Err(match rollback_err {
                     Some(rb) => Error::OutcomeUnknown(format!(
                         "standalone append failed ({e}); rollback to pre-statement \
@@ -1749,6 +1764,13 @@ pub(crate) fn append_partitioned(
     // ONE publish-write hold for the whole statement (see
     // `TableHandle::publish_visible_batch`).
     handle.publish_visible_batch(&publish_targets);
+    for date in &held_dates {
+        handle.set_auto_seal_hold(*date, false);
+    }
+    // Run the seal the hold postponed: nothing can roll back now.
+    if let Some(newest) = held_dates.iter().max() {
+        handle.auto_seal_older(*newest);
+    }
     Ok(total_rows)
 }
 
@@ -6030,6 +6052,231 @@ fn kern_minmax_b<F: Fn(usize) -> Option<u8>>(
     Ok(())
 }
 
+/// Direct-slice float min/max kernel: monomorphised element
+/// conversion (no per-row column-view dispatch). Ungrouped keeps the
+/// running best in a register and stores once; grouped scatters per
+/// row exactly like [`kern_minmax_f`] but reads the slice directly.
+/// NaN is NULL (storage sentinel), matching `F64Col::get`.
+#[allow(clippy::too_many_arguments)]
+fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
+    vals: &[T],
+    conv: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    let lim = len.min(vals.len());
+    if gids.is_none() {
+        let is_max = match accs.get(di) {
+            Some(Acc::MinMaxF(_, mx)) => *mx,
+            _ => return Err(internal_err("min/max accumulator mismatch")),
+        };
+        let mut best: Option<f64> = None;
+        if mask.is_all() {
+            for &raw in &vals[..lim] {
+                if let Some(v) = conv(raw) {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if is_max {
+                                v > cur
+                            } else {
+                                v < cur
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some(v);
+                    }
+                }
+            }
+        } else {
+            for (i, &raw) in vals.iter().enumerate().take(lim) {
+                if !kept(mask, i) {
+                    continue;
+                }
+                if let Some(v) = conv(raw) {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if is_max {
+                                v > cur
+                            } else {
+                                v < cur
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some(v);
+                    }
+                }
+            }
+        }
+        if let Some(c) = best.filter(|v| !v.is_nan()) {
+            match acc_at(accs, di)? {
+                Acc::MinMaxF(cur_best, mx) => {
+                    let replace = match cur_best {
+                        None => true,
+                        Some(cur) => {
+                            if *mx {
+                                c > *cur
+                            } else {
+                                c < *cur
+                            }
+                        }
+                    };
+                    if replace {
+                        *cur_best = Some(c);
+                    }
+                }
+                _ => return Err(internal_err("min/max accumulator mismatch")),
+            }
+        }
+        return Ok(());
+    }
+    for (i, &raw) in vals.iter().enumerate().take(lim) {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some(v) = conv(raw) {
+            match acc_at(accs, gid_at(gids, i) * stride + di)? {
+                Acc::MinMaxF(best, is_max) => {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if *is_max {
+                                v > *cur
+                            } else {
+                                v < *cur
+                            }
+                        }
+                    };
+                    if replace {
+                        *best = Some(v);
+                    }
+                }
+                _ => return Err(internal_err("min/max accumulator mismatch")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Direct-slice integer/timestamp min/max kernel (see
+/// [`kern_minmax_f_values`]); the conversion supplies the NULL test
+/// (`LONG_NULL` sentinel for storage slices, NaN for float slices
+/// converted with `as i64` truncation, as in [`kern_minmax_i`]).
+#[allow(clippy::too_many_arguments)]
+fn kern_minmax_i_values<T: Copy, F: Fn(T) -> Option<i64>>(
+    vals: &[T],
+    conv: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    let lim = len.min(vals.len());
+    if gids.is_none() {
+        let is_max = match accs.get(di) {
+            Some(Acc::MinMaxI(_, mx)) | Some(Acc::MinMaxTS(_, mx)) => *mx,
+            _ => return Err(internal_err("min/max accumulator mismatch")),
+        };
+        let mut best: Option<i64> = None;
+        if mask.is_all() {
+            for &raw in &vals[..lim] {
+                if let Some(v) = conv(raw) {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if is_max {
+                                v > cur
+                            } else {
+                                v < cur
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some(v);
+                    }
+                }
+            }
+        } else {
+            for (i, &raw) in vals.iter().enumerate().take(lim) {
+                if !kept(mask, i) {
+                    continue;
+                }
+                if let Some(v) = conv(raw) {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if is_max {
+                                v > cur
+                            } else {
+                                v < cur
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some(v);
+                    }
+                }
+            }
+        }
+        if let Some(c) = best {
+            match acc_at(accs, di)? {
+                Acc::MinMaxI(cur_best, mx) | Acc::MinMaxTS(cur_best, mx) => {
+                    let replace = match cur_best {
+                        None => true,
+                        Some(cur) => {
+                            if *mx {
+                                c > *cur
+                            } else {
+                                c < *cur
+                            }
+                        }
+                    };
+                    if replace {
+                        *cur_best = Some(c);
+                    }
+                }
+                _ => return Err(internal_err("min/max accumulator mismatch")),
+            }
+        }
+        return Ok(());
+    }
+    for (i, &raw) in vals.iter().enumerate().take(lim) {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some(v) = conv(raw) {
+            match acc_at(accs, gid_at(gids, i) * stride + di)? {
+                Acc::MinMaxI(best, is_max) | Acc::MinMaxTS(best, is_max) => {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if *is_max {
+                                v > *cur
+                            } else {
+                                v < *cur
+                            }
+                        }
+                    };
+                    if replace {
+                        *best = Some(v);
+                    }
+                }
+                _ => return Err(internal_err("min/max accumulator mismatch")),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run one aggregate definition's typed kernel over a chunk. `accs` is
 /// the flat per-group accumulator array (stride = number of defs);
 /// `gids` is `None` for the ungrouped single-group case.
@@ -6262,6 +6509,26 @@ fn apply_kernel(
         AggFunc::StringAgg => Err(internal_err("string_agg reached the typed kernel")),
         AggFunc::Min | AggFunc::Max => match accs.get(di) {
             Some(Acc::MinMaxF(..)) => match arg {
+                Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_f_values(
+                    s,
+                    |v: f64| (!v.is_nan()).then_some(v),
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
+                Some(ArgCol::I(I64Col::Slice(s))) => kern_minmax_f_values(
+                    s,
+                    |v: i64| (v != LONG_NULL).then_some(v as f64),
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
                 Some(ArgCol::F(c)) => {
                     kern_minmax_f(|i| c.get(i), accs, di, stride, gids, mask, len)
                 }
@@ -6314,6 +6581,26 @@ fn apply_kernel(
                 _ => Err(internal_err("min/max argument has no typed view")),
             },
             _ => match arg {
+                Some(ArgCol::I(I64Col::Slice(s))) => kern_minmax_i_values(
+                    s,
+                    |v: i64| (v != LONG_NULL).then_some(v),
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
+                Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_i_values(
+                    s,
+                    |v: f64| (!v.is_nan()).then_some(v as i64),
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
                 Some(ArgCol::I(c)) => {
                     kern_minmax_i(|i| c.get(i), accs, di, stride, gids, mask, len)
                 }
@@ -6919,6 +7206,580 @@ fn fused_acc_update(
     Ok(())
 }
 
+/// Fused one-pass float-slice aggregates for the ungrouped,
+/// unfiltered case: several defs over the *same* plain float column
+/// (the Q1 shape — `sum`/`avg`/`min`/`max`/`count(x)` over `px`) in
+/// a single scan of the slice. The shape is matched once per group
+/// (not per row), and the float sum uses the identical 4-lane
+/// assignment as [`kern_sum_float_slice`]'s ungrouped branch, so
+/// results are bit-identical to running the per-def kernels.
+/// `members` are `(def index, def)` pairs sharing the slice.
+fn kern_fused_float_slice(
+    slice: &[f64],
+    members: &[(usize, &AggregateDef)],
+    accs: &mut [Acc],
+) -> Result<()> {
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+    let mut best_min: Option<f64> = None;
+    let mut best_max: Option<f64> = None;
+    let (chunks, remainder) = slice.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        if !a.is_nan() {
+            s0 += a;
+            n0 += 1;
+            if best_min.is_none_or(|cur| a < cur) {
+                best_min = Some(a);
+            }
+            if best_max.is_none_or(|cur| a > cur) {
+                best_max = Some(a);
+            }
+        }
+        if !b.is_nan() {
+            s1 += b;
+            n1 += 1;
+            if best_min.is_none_or(|cur| b < cur) {
+                best_min = Some(b);
+            }
+            if best_max.is_none_or(|cur| b > cur) {
+                best_max = Some(b);
+            }
+        }
+        if !c.is_nan() {
+            s2 += c;
+            n2 += 1;
+            if best_min.is_none_or(|cur| c < cur) {
+                best_min = Some(c);
+            }
+            if best_max.is_none_or(|cur| c > cur) {
+                best_max = Some(c);
+            }
+        }
+        if !d.is_nan() {
+            s3 += d;
+            n3 += 1;
+            if best_min.is_none_or(|cur| d < cur) {
+                best_min = Some(d);
+            }
+            if best_max.is_none_or(|cur| d > cur) {
+                best_max = Some(d);
+            }
+        }
+    }
+    for &v in remainder {
+        if !v.is_nan() {
+            s0 += v;
+            n0 += 1;
+            if best_min.is_none_or(|cur| v < cur) {
+                best_min = Some(v);
+            }
+            if best_max.is_none_or(|cur| v > cur) {
+                best_max = Some(v);
+            }
+        }
+    }
+    let total = (s0 + s1) + (s2 + s3);
+    let total_n = n0 + n1 + n2 + n3;
+    for &(di, def) in members {
+        match acc_at(accs, di)? {
+            Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                *s += total;
+                *n += total_n;
+            }
+            Acc::Count(n) => {
+                debug_assert_eq!(def.func, AggFunc::Count);
+                *n += total_n;
+            }
+            Acc::MinMaxF(best, is_max) => {
+                let cand = if *is_max { best_max } else { best_min };
+                if let Some(c) = cand {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if *is_max {
+                                c > *cur
+                            } else {
+                                c < *cur
+                            }
+                        }
+                    };
+                    if replace {
+                        *best = Some(c);
+                    }
+                }
+            }
+            _ => return Err(internal_err("fused float accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+/// Fused one-pass integer-slice aggregates for the ungrouped,
+/// unfiltered case (see [`kern_fused_float_slice`]); the i128 sum
+/// uses the identical 4-lane assignment and checked merge as
+/// [`kern_sum_long_slice`]'s ungrouped branch. `LONG_NULL`
+/// (`i64::MIN`) is the NULL sentinel for both Long and Timestamp
+/// storage slices.
+fn kern_fused_long_slice(
+    slice: &[i64],
+    members: &[(usize, &AggregateDef)],
+    accs: &mut [Acc],
+) -> Result<()> {
+    let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+    let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+    let mut best_min: Option<i64> = None;
+    let mut best_max: Option<i64> = None;
+    let (chunks, remainder) = slice.as_chunks::<4>();
+    macro_rules! take {
+        ($v:expr, $s:ident, $n:ident) => {
+            if $v != LONG_NULL {
+                $s += i128::from($v);
+                $n += 1;
+                if best_min.is_none_or(|cur| $v < cur) {
+                    best_min = Some($v);
+                }
+                if best_max.is_none_or(|cur| $v > cur) {
+                    best_max = Some($v);
+                }
+            }
+        };
+    }
+    for &[a, b, c, d] in chunks {
+        take!(a, s0, n0);
+        take!(b, s1, n1);
+        take!(c, s2, n2);
+        take!(d, s3, n3);
+    }
+    for &v in remainder {
+        take!(v, s0, n0);
+    }
+    let total = (s0 + s1) + (s2 + s3);
+    let total_n = n0 + n1 + n2 + n3;
+    for &(di, def) in members {
+        match acc_at(accs, di)? {
+            Acc::SumLong(s, n) => {
+                *s = s
+                    .checked_add(total)
+                    .ok_or_else(|| overflow_msg(def.func == AggFunc::Avg))?;
+                *n += total_n;
+            }
+            Acc::AvgLong(s, n) => {
+                *s = s
+                    .checked_add(total)
+                    .ok_or_else(|| overflow_msg(def.func == AggFunc::Avg))?;
+                *n += total_n;
+            }
+            Acc::Count(n) => {
+                debug_assert_eq!(def.func, AggFunc::Count);
+                *n += total_n;
+            }
+            Acc::MinMaxI(best, is_max) | Acc::MinMaxTS(best, is_max) => {
+                let cand = if *is_max { best_max } else { best_min };
+                if let Some(c) = cand {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if *is_max {
+                                c > *cur
+                            } else {
+                                c < *cur
+                            }
+                        }
+                    };
+                    if replace {
+                        *best = Some(c);
+                    }
+                }
+            }
+            _ => return Err(internal_err("fused long accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+/// `(sum, n, min, max)` over a float slice with the same 4-lane
+/// assignment as [`kern_sum_float_slice`]'s ungrouped branch (NaN is
+/// NULL). Used by the run-based grouped kernels below.
+fn f64_slice_stats(s: &[f64]) -> (f64, u64, Option<f64>, Option<f64>) {
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+    let mut mn: Option<f64> = None;
+    let mut mx: Option<f64> = None;
+    macro_rules! take {
+        ($v:expr, $s:ident, $n:ident) => {
+            if !$v.is_nan() {
+                $s += $v;
+                $n += 1;
+                if mn.is_none_or(|c| $v < c) {
+                    mn = Some($v);
+                }
+                if mx.is_none_or(|c| $v > c) {
+                    mx = Some($v);
+                }
+            }
+        };
+    }
+    let (chunks, remainder) = s.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        take!(a, s0, n0);
+        take!(b, s1, n1);
+        take!(c, s2, n2);
+        take!(d, s3, n3);
+    }
+    for &v in remainder {
+        take!(v, s0, n0);
+    }
+    ((s0 + s1) + (s2 + s3), n0 + n1 + n2 + n3, mn, mx)
+}
+
+/// `(sum, n, min, max)` over an integer slice with the same 4-lane
+/// assignment as [`kern_sum_long_slice`]'s ungrouped branch
+/// (`LONG_NULL` is NULL).
+fn i64_slice_stats(s: &[i64]) -> (i128, u64, Option<i64>, Option<i64>) {
+    let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+    let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+    let mut mn: Option<i64> = None;
+    let mut mx: Option<i64> = None;
+    macro_rules! take {
+        ($v:expr, $s:ident, $n:ident) => {
+            if $v != LONG_NULL {
+                $s += i128::from($v);
+                $n += 1;
+                if mn.is_none_or(|c| $v < c) {
+                    mn = Some($v);
+                }
+                if mx.is_none_or(|c| $v > c) {
+                    mx = Some($v);
+                }
+            }
+        };
+    }
+    let (chunks, remainder) = s.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        take!(a, s0, n0);
+        take!(b, s1, n1);
+        take!(c, s2, n2);
+        take!(d, s3, n3);
+    }
+    for &v in remainder {
+        take!(v, s0, n0);
+    }
+    ((s0 + s1) + (s2 + s3), n0 + n1 + n2 + n3, mn, mx)
+}
+
+/// Maximal constant-`gid` runs of `gids[..len]`, or `None` when the
+/// runs exceed `max_runs` (early exit: interleaved keys stay on the
+/// per-row scatter kernels, which are faster there). Caller uses
+/// this only under an all-pass mask, where every row's gid is live.
+fn gid_runs_capped(
+    gids: &[u32],
+    len: usize,
+    max_runs: usize,
+) -> Option<Vec<(u32, std::ops::Range<usize>)>> {
+    if len == 0 || gids.len() < len {
+        return None;
+    }
+    let mut runs: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    let mut start = 0usize;
+    let mut cur = gids[0];
+    for (i, &g) in gids.iter().enumerate().take(len).skip(1) {
+        if g != cur {
+            runs.push((cur, start..i));
+            if runs.len() > max_runs {
+                return None;
+            }
+            cur = g;
+            start = i;
+        }
+    }
+    runs.push((cur, start..len));
+    (runs.len() <= max_runs).then_some(runs)
+}
+
+/// Run-based grouped kernel for one aggregate: when the group's
+/// rows form long contiguous runs in storage order (symbol-clustered
+/// slices, sorted keys), accumulate each run with the slice kernels
+/// into registers and merge once per run instead of scattering per
+/// row. Returns `None` for shapes that keep the per-row kernels
+/// (non-slice args, conversions that propagate errors, Welford,
+/// first/last, mul-fused operands). Float sums reassociate exactly
+/// like the ungrouped slice kernels (4-lane per run); integer sums
+/// and min/max are exact.
+#[allow(clippy::too_many_arguments)]
+fn kern_grouped_runs(
+    def: &AggregateDef,
+    arg: Option<&ArgCol<'_>>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    runs: &[(u32, std::ops::Range<usize>)],
+) -> Option<Result<()>> {
+    match def.func {
+        AggFunc::Count if def.star => {
+            for &(gid, ref range) in runs {
+                match acc_at(accs, gid as usize * stride + di) {
+                    Ok(Acc::Count(n)) => *n += (range.end - range.start) as u64,
+                    Ok(_) => return Some(Err(internal_err("count accumulator mismatch"))),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            Some(Ok(()))
+        }
+        AggFunc::Count => {
+            // Non-NULL count over a storage slice, per run.
+            enum Cnt<'a> {
+                F(&'a [f64]),
+                I(&'a [i64]),
+                Sym(&'a [u32]),
+            }
+            let cnt = match arg {
+                Some(ArgCol::F(F64Col::Slice(s))) => Cnt::F(s),
+                Some(ArgCol::I(I64Col::Slice(s))) => Cnt::I(s),
+                Some(ArgCol::Sym(s)) => Cnt::Sym(s),
+                _ => return None,
+            };
+            for &(gid, ref range) in runs {
+                let n = match &cnt {
+                    Cnt::F(s) => s
+                        .get(range.clone())
+                        .map_or(0, |v| v.iter().filter(|x| !x.is_nan()).count())
+                        as u64,
+                    Cnt::I(s) => s
+                        .get(range.clone())
+                        .map_or(0, |v| v.iter().filter(|x| **x != LONG_NULL).count())
+                        as u64,
+                    Cnt::Sym(s) => s
+                        .get(range.clone())
+                        .map_or(0, |v| v.iter().filter(|x| **x != SYMBOL_NULL).count())
+                        as u64,
+                };
+                match acc_at(accs, gid as usize * stride + di) {
+                    Ok(Acc::Count(c)) => *c += n,
+                    Ok(_) => return Some(Err(internal_err("count accumulator mismatch"))),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            Some(Ok(()))
+        }
+        AggFunc::Sum | AggFunc::Avg => {
+            let is_avg = def.func == AggFunc::Avg;
+            let float_acc = matches!(fresh_acc(def), Acc::SumFloat(..) | Acc::AvgFloat(..));
+            if float_acc {
+                if let Some(ArgCol::F(F64Col::Slice(s))) = arg {
+                    for &(gid, ref range) in runs {
+                        let (sum, n, _, _) = f64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
+                        match acc_at(accs, gid as usize * stride + di) {
+                            Ok(Acc::SumFloat(a, c)) | Ok(Acc::AvgFloat(a, c)) => {
+                                *a += sum;
+                                *c += n;
+                            }
+                            Ok(_) => {
+                                return Some(Err(internal_err("float sum accumulator mismatch")))
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    return Some(Ok(()));
+                }
+                if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
+                    for &(gid, ref range) in runs {
+                        let mut sum = 0.0f64;
+                        let mut n = 0u64;
+                        for &v in s.get(range.clone()).unwrap_or(&[]) {
+                            if v != LONG_NULL {
+                                sum += v as f64;
+                                n += 1;
+                            }
+                        }
+                        match acc_at(accs, gid as usize * stride + di) {
+                            Ok(Acc::SumFloat(a, c)) | Ok(Acc::AvgFloat(a, c)) => {
+                                *a += sum;
+                                *c += n;
+                            }
+                            Ok(_) => {
+                                return Some(Err(internal_err("float sum accumulator mismatch")))
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    return Some(Ok(()));
+                }
+                return None;
+            }
+            if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
+                for &(gid, ref range) in runs {
+                    let (sum, n, _, _) = i64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
+                    match acc_at(accs, gid as usize * stride + di) {
+                        Ok(Acc::SumLong(a, c)) | Ok(Acc::AvgLong(a, c)) => {
+                            match a.checked_add(sum) {
+                                Some(v) => *a = v,
+                                None => return Some(Err(overflow_msg(is_avg))),
+                            }
+                            *c += n;
+                        }
+                        Ok(_) => {
+                            return Some(Err(internal_err("integer sum accumulator mismatch")))
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                return Some(Ok(()));
+            }
+            None
+        }
+        AggFunc::Min | AggFunc::Max => {
+            let is_max = def.func == AggFunc::Max;
+            // Float accumulator over float / integer slices.
+            if matches!(fresh_acc(def), Acc::MinMaxF(..)) {
+                if let Some(ArgCol::F(F64Col::Slice(s))) = arg {
+                    for &(gid, ref range) in runs {
+                        let (_, _, mn, mx) = f64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
+                        let cand = if is_max { mx } else { mn };
+                        if let Some(c) = cand {
+                            match acc_at(accs, gid as usize * stride + di) {
+                                Ok(Acc::MinMaxF(best, m)) => {
+                                    let replace = match best {
+                                        None => true,
+                                        Some(cur) => {
+                                            if *m {
+                                                c > *cur
+                                            } else {
+                                                c < *cur
+                                            }
+                                        }
+                                    };
+                                    if replace {
+                                        *best = Some(c);
+                                    }
+                                }
+                                Ok(_) => {
+                                    return Some(Err(internal_err("min/max accumulator mismatch")))
+                                }
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+                    }
+                    return Some(Ok(()));
+                }
+                if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
+                    for &(gid, ref range) in runs {
+                        let (_, _, mn, mx) = i64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
+                        let cand = if is_max { mx } else { mn }.map(|v| v as f64);
+                        if let Some(c) = cand {
+                            match acc_at(accs, gid as usize * stride + di) {
+                                Ok(Acc::MinMaxF(best, m)) => {
+                                    let replace = match best {
+                                        None => true,
+                                        Some(cur) => {
+                                            if *m {
+                                                c > *cur
+                                            } else {
+                                                c < *cur
+                                            }
+                                        }
+                                    };
+                                    if replace {
+                                        *best = Some(c);
+                                    }
+                                }
+                                Ok(_) => {
+                                    return Some(Err(internal_err("min/max accumulator mismatch")))
+                                }
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+                    }
+                    return Some(Ok(()));
+                }
+                return None;
+            }
+            // Integer/timestamp accumulator over integer slices;
+            // float slices truncate toward zero per element exactly
+            // like `kern_minmax_i`'s closure (truncation is monotone,
+            // so the extremum converts identically).
+            if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
+                for &(gid, ref range) in runs {
+                    let (_, _, mn, mx) = i64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
+                    let cand = if is_max { mx } else { mn };
+                    if let Some(c) = cand {
+                        match acc_at(accs, gid as usize * stride + di) {
+                            Ok(Acc::MinMaxI(best, m)) | Ok(Acc::MinMaxTS(best, m)) => {
+                                let replace = match best {
+                                    None => true,
+                                    Some(cur) => {
+                                        if *m {
+                                            c > *cur
+                                        } else {
+                                            c < *cur
+                                        }
+                                    }
+                                };
+                                if replace {
+                                    *best = Some(c);
+                                }
+                            }
+                            Ok(_) => {
+                                return Some(Err(internal_err("min/max accumulator mismatch")))
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                }
+                return Some(Ok(()));
+            }
+            if let Some(ArgCol::F(F64Col::Slice(s))) = arg {
+                for &(gid, ref range) in runs {
+                    let mut cand: Option<i64> = None;
+                    for &v in s.get(range.clone()).unwrap_or(&[]) {
+                        if !v.is_nan() {
+                            let c = v as i64;
+                            let replace = match cand {
+                                None => true,
+                                Some(cur) => {
+                                    if is_max {
+                                        c > cur
+                                    } else {
+                                        c < cur
+                                    }
+                                }
+                            };
+                            if replace {
+                                cand = Some(c);
+                            }
+                        }
+                    }
+                    if let Some(c) = cand {
+                        match acc_at(accs, gid as usize * stride + di) {
+                            Ok(Acc::MinMaxI(best, m)) | Ok(Acc::MinMaxTS(best, m)) => {
+                                let replace = match best {
+                                    None => true,
+                                    Some(cur) => {
+                                        if *m {
+                                            c > *cur
+                                        } else {
+                                            c < *cur
+                                        }
+                                    }
+                                };
+                                if replace {
+                                    *best = Some(c);
+                                }
+                            }
+                            Ok(_) => {
+                                return Some(Err(internal_err("min/max accumulator mismatch")))
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                }
+                return Some(Ok(()));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<TypedChunk> {
     let dict = chunk.dict;
     let len = chunk.len;
@@ -6983,7 +7844,94 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
 
     if plan.group_by.is_empty() {
         let mut accs: Vec<Acc> = plan.aggregates.iter().map(fresh_acc).collect();
+        // Column-fused one-pass kernels for defs sharing one plain
+        // slice column (unfiltered only): the dispatch happens once
+        // per column group, unlike the per-row fused updater above.
+        let mut fused_done = vec![false; stride];
+        if mask_ref.is_all() && stride > 1 {
+            // (column idx, is_float_slice, member def indices)
+            let mut groups: Vec<(usize, bool, Vec<usize>)> = Vec::new();
+            for (di, def) in plan.aggregates.iter().enumerate() {
+                if mul_arg_vecs.get(di).and_then(|o| o.as_ref()).is_some() {
+                    continue;
+                }
+                let Some(Expr::Column { idx, .. }) = def.arg.as_ref() else {
+                    continue;
+                };
+                if !matches!(
+                    def.func,
+                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                ) {
+                    continue;
+                }
+                let is_float = match argcols.get(di).and_then(|o| o.as_ref()) {
+                    Some(ArgCol::F(F64Col::Slice(_)))
+                        if matches!(
+                            fresh_acc(def),
+                            Acc::SumFloat(..)
+                                | Acc::AvgFloat(..)
+                                | Acc::MinMaxF(..)
+                                | Acc::Count(_)
+                        ) =>
+                    {
+                        true
+                    }
+                    Some(ArgCol::I(I64Col::Slice(_)))
+                        if matches!(
+                            fresh_acc(def),
+                            Acc::SumLong(..)
+                                | Acc::AvgLong(..)
+                                | Acc::MinMaxI(..)
+                                | Acc::MinMaxTS(..)
+                                | Acc::Count(_)
+                        ) =>
+                    {
+                        false
+                    }
+                    _ => continue,
+                };
+                match groups
+                    .iter_mut()
+                    .find(|(c, f, _)| *c == *idx && *f == is_float)
+                {
+                    Some((_, _, members)) => members.push(di),
+                    None => groups.push((*idx, is_float, vec![di])),
+                }
+            }
+            for (_, is_float, members) in &groups {
+                if members.len() < 2 {
+                    continue;
+                }
+                let mem: Vec<(usize, &AggregateDef)> = members
+                    .iter()
+                    .map(|&di| (di, &plan.aggregates[di]))
+                    .collect();
+                if *is_float {
+                    if let Some(Some(ArgCol::F(F64Col::Slice(s)))) =
+                        argcols.get(members[0]).map(|o| o.as_ref())
+                    {
+                        let s: &[f64] = s;
+                        kern_fused_float_slice(s, &mem, &mut accs)?;
+                    } else {
+                        continue;
+                    }
+                } else if let Some(Some(ArgCol::I(I64Col::Slice(s)))) =
+                    argcols.get(members[0]).map(|o| o.as_ref())
+                {
+                    let s: &[i64] = s;
+                    kern_fused_long_slice(s, &mem, &mut accs)?;
+                } else {
+                    continue;
+                }
+                for &di in members {
+                    fused_done[di] = true;
+                }
+            }
+        }
         for (di, def) in plan.aggregates.iter().enumerate() {
+            if fused_done[di] {
+                continue;
+            }
             if let Some((Vector::FloatSlice(x), Vector::FloatSlice(y))) =
                 mul_arg_vecs.get(di).and_then(|o| o.as_ref())
             {
@@ -7022,12 +7970,34 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             accs.push(fresh_acc(def));
         }
     }
+    // Run-based grouped kernels: long constant-gid runs (clustered
+    // slices, sorted keys) accumulate per run instead of scattering
+    // per row. Only under an all-pass mask (every gid live); the
+    // capped scan falls back to per-row kernels on interleaved keys.
+    let runs: Option<Vec<(u32, std::ops::Range<usize>)>> = if mask_ref.is_all() && len >= 16 {
+        gid_runs_capped(&gids, len, (len / 8).max(1))
+    } else {
+        None
+    };
     for (di, def) in plan.aggregates.iter().enumerate() {
         if let Some((Vector::FloatSlice(x), Vector::FloatSlice(y))) =
             mul_arg_vecs.get(di).and_then(|o| o.as_ref())
         {
             kern_sum_float_mul_slice(x, y, &mut accs, di, stride, Some(&gids), mask_ref, len)?;
             continue;
+        }
+        if let Some(runs) = &runs {
+            if let Some(res) = kern_grouped_runs(
+                def,
+                argcols.get(di).and_then(|o| o.as_ref()),
+                &mut accs,
+                di,
+                stride,
+                runs,
+            ) {
+                res?;
+                continue;
+            }
         }
         apply_kernel(
             def,
@@ -7910,6 +8880,31 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
 // ---------------------------------------------------------------------------
 
 /// Execute a planned `SELECT` and fill `stats`.
+/// Whether the attribute selections for *every* scanned source
+/// enforce *every* WHERE conjunct exactly (the per-conjunct mask
+/// from [`attr_selection`]). When true the executor may run the
+/// scan with `where_expr = None`: selected rows are precisely the
+/// rows the filter would keep, so re-evaluating the predicate per
+/// row (tri-state mask / fused-predicate dispatch in every kernel)
+/// is redundant work. Conservative guards: no drop when a top-k
+/// trim is in play (the trimmed selection is a candidate superset
+/// by design, and the generic filter + sort/limit tail is the
+/// proved-correct combination there), and no drop unless the mask
+/// vector aligns with the conjunct list for every source.
+fn all_conjuncts_enforced(
+    plan: &SelectPlan,
+    conjuncts: &[Expr],
+    masks: &[Vec<bool>],
+    topk_matched: bool,
+) -> bool {
+    !topk_matched
+        && plan.where_expr.is_some()
+        && !conjuncts.is_empty()
+        && masks
+            .iter()
+            .all(|m| m.len() == conjuncts.len() && m.iter().all(|&b| b))
+}
+
 pub fn execute_select<'a>(
     engine: &crate::Engine,
     plan: &'a SelectPlan,
@@ -7971,7 +8966,7 @@ pub fn execute_select<'a>(
                     }
                 }
                 let conjuncts = where_conjuncts(plan);
-                let mut sels: Vec<SourceSelection> = sources
+                let (mut sels, sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .iter()
                     .zip(src_dates.iter())
                     .map(|(source, date)| {
@@ -7987,11 +8982,15 @@ pub fn execute_select<'a>(
                             now_ns,
                             engine.use_attributes(),
                         )
-                        .0
                     })
-                    .collect();
+                    .unzip();
+                let topk = if engine.use_attributes() {
+                    topk_shape(plan, handle.designated_ts_index())
+                } else {
+                    None
+                };
                 if engine.use_attributes() {
-                    if let Some((desc, k)) = topk_shape(plan, handle.designated_ts_index()) {
+                    if let Some((desc, k)) = topk {
                         let designated = handle.designated_ts_index();
                         for (sel, (source, date)) in
                             sels.iter_mut().zip(sources.iter().zip(src_dates.iter()))
@@ -8023,7 +9022,20 @@ pub fn execute_select<'a>(
                     .filter_map(|&idx| plan.schema.get(idx))
                     .map(|c| c.name.clone())
                     .collect();
-                run_select(plan, &sources, Some(&sels), dict, now_ns, stats)
+                // Selections enforce the whole WHERE clause for
+                // every source: run filter-free (see
+                // `all_conjuncts_enforced`).
+                let owned_plan: Option<SelectPlan>;
+                let eff_plan: &SelectPlan =
+                    if all_conjuncts_enforced(plan, &conjuncts, &sel_masks, topk.is_some()) {
+                        let mut p = plan.clone();
+                        p.where_expr = None;
+                        owned_plan = Some(p);
+                        owned_plan.as_ref().unwrap()
+                    } else {
+                        plan
+                    };
+                run_select(eff_plan, &sources, Some(&sels), dict, now_ns, stats)
             } else {
                 let conjuncts = where_conjuncts(plan);
                 // Snapshot acquisition is GROUPED under one
@@ -8052,7 +9064,7 @@ pub fn execute_select<'a>(
                         row_count: rc,
                     });
                 }
-                let mut sels: Vec<SourceSelection> = sources
+                let (mut sels, sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
@@ -8068,11 +9080,15 @@ pub fn execute_select<'a>(
                             now_ns,
                             engine.use_attributes(),
                         )
-                        .0
                     })
-                    .collect();
+                    .unzip();
+                let topk = if engine.use_attributes() {
+                    topk_shape(plan, handle.designated_ts_index())
+                } else {
+                    None
+                };
                 if engine.use_attributes() {
-                    if let Some((desc, k)) = topk_shape(plan, handle.designated_ts_index()) {
+                    if let Some((desc, k)) = topk {
                         let designated = handle.designated_ts_index();
                         for (sel, (source, date)) in sels
                             .iter_mut()
@@ -8099,7 +9115,20 @@ pub fn execute_select<'a>(
                 for (source, sel) in sources.iter().zip(sels.iter()) {
                     attr_stats_add(stats, source.row_count(), sel);
                 }
-                let result = run_select(plan, &sources, Some(&sels), dict, now_ns, stats);
+                // Selections enforce the whole WHERE clause for
+                // every source: run filter-free (see
+                // `all_conjuncts_enforced`).
+                let owned_plan: Option<SelectPlan>;
+                let eff_plan: &SelectPlan =
+                    if all_conjuncts_enforced(plan, &conjuncts, &sel_masks, topk.is_some()) {
+                        let mut p = plan.clone();
+                        p.where_expr = None;
+                        owned_plan = Some(p);
+                        owned_plan.as_ref().unwrap()
+                    } else {
+                        plan
+                    };
+                let result = run_select(eff_plan, &sources, Some(&sels), dict, now_ns, stats);
                 // Column pruning evidence: exactly the files the scan
                 // opened, deduped in first-open order.
                 let mut opened: Vec<String> = Vec::new();
@@ -11712,11 +12741,188 @@ fn parted_direct_agg(
     }
 }
 
+/// Per-column statistics for fused direct parted SAMPLE BY runs:
+/// one sequential pass over a run computes everything several
+/// aggregates over the same column need (Q9all: avg/min/max over
+/// `px`). Float summation is sequential in row order, exactly as
+/// [`parted_direct_agg`] does per aggregate, so results are
+/// identical. The i128 sum (and truncated int min/max) are only
+/// accumulated when some grouped def actually needs them, preserving
+/// `parted_direct_agg`'s error propagation (no spurious errors from
+/// defs that never convert).
+struct ColStats {
+    f_sum: f64,
+    i128_sum: i128,
+    n: u64,
+    f_min: Option<f64>,
+    f_max: Option<f64>,
+    i_min: Option<i64>,
+    i_max: Option<i64>,
+}
+
+fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
+    let (mut f_sum, mut n) = (0.0f64, 0u64);
+    let (mut f_min, mut f_max): (Option<f64>, Option<f64>) = (None, None);
+    let (mut i128_sum, mut i_min, mut i_max): (i128, Option<i64>, Option<i64>) = (0, None, None);
+    if need_i128 {
+        for &x in v {
+            if !x.is_nan() {
+                f_sum += x;
+                n += 1;
+                i128_sum += float_value_to_i128(x)?;
+                let xi = x as i64;
+                if i_min.is_none_or(|c| xi < c) {
+                    i_min = Some(xi);
+                }
+                if i_max.is_none_or(|c| xi > c) {
+                    i_max = Some(xi);
+                }
+                if f_min.is_none_or(|c| x < c) {
+                    f_min = Some(x);
+                }
+                if f_max.is_none_or(|c| x > c) {
+                    f_max = Some(x);
+                }
+            }
+        }
+    } else {
+        for &x in v {
+            if !x.is_nan() {
+                f_sum += x;
+                n += 1;
+                if f_min.is_none_or(|c| x < c) {
+                    f_min = Some(x);
+                }
+                if f_max.is_none_or(|c| x > c) {
+                    f_max = Some(x);
+                }
+            }
+        }
+    }
+    Ok(ColStats {
+        f_sum,
+        i128_sum,
+        n,
+        f_min,
+        f_max,
+        i_min,
+        i_max,
+    })
+}
+
+fn col_stats_i(v: &[i64], null: i64, need_f: bool) -> ColStats {
+    let (mut i128_sum, mut n) = (0i128, 0u64);
+    let (mut i_min, mut i_max): (Option<i64>, Option<i64>) = (None, None);
+    let mut f_sum = 0.0f64;
+    if need_f {
+        for &x in v {
+            if x != null {
+                i128_sum += i128::from(x);
+                f_sum += x as f64;
+                n += 1;
+                if i_min.is_none_or(|c| x < c) {
+                    i_min = Some(x);
+                }
+                if i_max.is_none_or(|c| x > c) {
+                    i_max = Some(x);
+                }
+            }
+        }
+    } else {
+        for &x in v {
+            if x != null {
+                i128_sum += i128::from(x);
+                n += 1;
+                if i_min.is_none_or(|c| x < c) {
+                    i_min = Some(x);
+                }
+                if i_max.is_none_or(|c| x > c) {
+                    i_max = Some(x);
+                }
+            }
+        }
+    }
+    // int->float conversion is monotone, so float extremes derive
+    // from the int extremes without a second accumulation branch.
+    ColStats {
+        f_sum,
+        i128_sum,
+        n,
+        f_min: i_min.map(|x| x as f64),
+        f_max: i_max.map(|x| x as f64),
+        i_min,
+        i_max,
+    }
+}
+
+/// Finalize one def from [`ColStats`], mirroring
+/// [`parted_direct_agg`] exactly for F/I views.
+fn finalize_from_stats(
+    def: &AggregateDef,
+    arg_ty: Option<SqlType>,
+    st: &ColStats,
+) -> Result<Value> {
+    match def.func {
+        AggFunc::Count => finalize_acc(&Acc::Count(st.n)),
+        AggFunc::Sum | AggFunc::Avg => {
+            let float_target = if def.func == AggFunc::Sum {
+                def.ty == SqlType::Float
+            } else {
+                arg_ty == Some(SqlType::Float)
+            };
+            if float_target {
+                if def.func == AggFunc::Sum {
+                    finalize_acc(&Acc::SumFloat(st.f_sum, st.n))
+                } else {
+                    finalize_acc(&Acc::AvgFloat(st.f_sum, st.n))
+                }
+            } else if def.func == AggFunc::Sum {
+                finalize_acc(&Acc::SumLong(st.i128_sum, st.n))
+            } else {
+                finalize_acc(&Acc::AvgLong(st.i128_sum, st.n))
+            }
+        }
+        AggFunc::Min | AggFunc::Max => {
+            let is_max = def.func == AggFunc::Max;
+            if def.ty == SqlType::Float {
+                finalize_acc(&Acc::MinMaxF(
+                    if is_max { st.f_max } else { st.f_min },
+                    is_max,
+                ))
+            } else if def.ty == SqlType::Timestamp {
+                finalize_acc(&Acc::MinMaxTS(
+                    if is_max { st.i_max } else { st.i_min },
+                    is_max,
+                ))
+            } else {
+                finalize_acc(&Acc::MinMaxI(
+                    if is_max { st.i_max } else { st.i_min },
+                    is_max,
+                ))
+            }
+        }
+        _ => Err(internal_err("direct parted SAMPLE BY arg shape changed")),
+    }
+}
+
+/// Whether `def` over an F/I slice needs the i128 accumulation
+/// (int-target Sum/Avg, or int-target Min/Max derived from floats).
+fn def_needs_i128(def: &AggregateDef, arg_ty: Option<SqlType>, is_float_view: bool) -> bool {
+    match def.func {
+        AggFunc::Sum => def.ty != SqlType::Float,
+        AggFunc::Avg => arg_ty != Some(SqlType::Float),
+        AggFunc::Min | AggFunc::Max => is_float_view && def.ty != SqlType::Float,
+        _ => false,
+    }
+}
+
 /// Bucket rows for one parted slice via gallop bucket boundaries +
 /// [`parted_direct_agg`] (Phase 7c Q9all): no per-chunk `make_chunk` /
 /// `eval_expr` / mask, no per-row fused dispatch. Semantics match
 /// the fused path it replaces for the eligible shapes (see
-/// `parted_sample_direct_ok`).
+/// `parted_sample_direct_ok`). Defs sharing one F/I column are fused
+/// into a single sequential stats pass per run; all other shapes
+/// fall back to per-def [`parted_direct_agg`].
 fn parted_sample_direct_rows(
     plan: &SelectPlan,
     schema: &[ColumnDef],
@@ -11742,6 +12948,67 @@ fn parted_sample_direct_rows(
             }
         }
     }
+    // Fused groups (computed once, not per bucket run): defs sharing
+    // one F/I column share one stats pass per run. Groups with <2
+    // members and all other shapes use parted_direct_agg as before.
+    // (col_idx, is_float_view, null_sentinel, need_i128, need_f)
+    let mut groups: Vec<(usize, bool, i64, bool, bool)> = Vec::new();
+    let mut group_of: Vec<Option<usize>> = vec![None; plan.aggregates.len()];
+    for (di, def) in plan.aggregates.iter().enumerate() {
+        if !matches!(
+            def.func,
+            AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+        ) {
+            continue;
+        }
+        if (matches!(def.func, AggFunc::Min | AggFunc::Max)) && def.ty == SqlType::Bool {
+            continue;
+        }
+        let (Some(Expr::Column { idx, .. }), Some(Some(slice_ref))) =
+            (&def.arg, arg_slices.get(di))
+        else {
+            continue;
+        };
+        let (is_float, null) = match slice_ref {
+            ColumnSlice::Float(_) => (true, 0i64),
+            ColumnSlice::Long(_) => (false, LONG_NULL),
+            ColumnSlice::Timestamp(_) => (false, i64::MIN),
+            _ => continue,
+        };
+        let arg_ty = arg_tys.get(di).copied().flatten();
+        let need_i = def_needs_i128(def, arg_ty, is_float);
+        let need_f = match def.func {
+            AggFunc::Sum => def.ty == SqlType::Float,
+            AggFunc::Avg => arg_ty == Some(SqlType::Float),
+            AggFunc::Min | AggFunc::Max => def.ty == SqlType::Float,
+            _ => false,
+        };
+        match groups
+            .iter_mut()
+            .position(|(c, f, _, _, _)| *c == *idx && *f == is_float)
+        {
+            Some(gi) => {
+                groups[gi].3 |= need_i;
+                groups[gi].4 |= need_f;
+                group_of[di] = Some(gi);
+            }
+            None => {
+                groups.push((*idx, is_float, null, need_i, need_f));
+                group_of[di] = Some(groups.len() - 1);
+            }
+        }
+    }
+    let mut group_counts: Vec<usize> = vec![0; groups.len()];
+    for g in group_of.iter().flatten() {
+        group_counts[*g] += 1;
+    }
+    let fused_groups: Vec<bool> = group_counts.iter().map(|&c| c >= 2).collect();
+    // Representative def per group (first member).
+    let mut group_rep: Vec<usize> = vec![0; groups.len()];
+    for (gi, rep) in group_rep.iter_mut().enumerate() {
+        *rep = group_of.iter().position(|&g| g == Some(gi)).unwrap_or(0);
+    }
+    let mut group_stats: Vec<Option<ColStats>> = (0..groups.len()).map(|_| None).collect();
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut pos = range.start;
     while pos < range.end {
@@ -11772,13 +13039,44 @@ fn parted_sample_direct_rows(
             Value::Timestamp(bucket)
         });
         row.push(key_value.clone());
+        for slot in group_stats.iter_mut() {
+            *slot = None;
+        }
         for (di, def) in plan.aggregates.iter().enumerate() {
-            row.push(parted_direct_agg(
-                def,
-                arg_tys.get(di).copied().flatten(),
-                arg_slices.get(di).and_then(|s| s.as_ref()),
-                &run,
-            )?);
+            let gi = group_of[di].filter(|&g| fused_groups[g]);
+            let value = if let Some(gi) = gi {
+                if group_stats[gi].is_none() {
+                    let (_, is_float, null, need_i, need_f) = groups[gi];
+                    let rep = group_rep[gi];
+                    let _ = is_float;
+                    let stats = match arg_slices.get(rep).and_then(|s| s.as_ref()) {
+                        Some(ColumnSlice::Float(v)) => {
+                            col_stats_f(v.get(run.clone()).unwrap_or(&[]), need_i)?
+                        }
+                        Some(ColumnSlice::Long(v)) => {
+                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f)
+                        }
+                        Some(ColumnSlice::Timestamp(v)) => {
+                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f)
+                        }
+                        _ => unreachable!("fused group view changed"),
+                    };
+                    group_stats[gi] = Some(stats);
+                }
+                finalize_from_stats(
+                    def,
+                    arg_tys.get(di).copied().flatten(),
+                    group_stats[gi].as_ref().unwrap(),
+                )?
+            } else {
+                parted_direct_agg(
+                    def,
+                    arg_tys.get(di).copied().flatten(),
+                    arg_slices.get(di).and_then(|s| s.as_ref()),
+                    &run,
+                )?
+            };
+            row.push(value);
         }
         out_rows.push(row);
         pos = run_end;
