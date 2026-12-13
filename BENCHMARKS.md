@@ -1358,7 +1358,7 @@ entries.
 
 ## Read re-measurement on `main` c4d9118 (1B rows, dev-02, 2026-12-13)
 
-Same clustered root as the 7b/7c campaign, unchanged by the run; idle server; warm = 2 warmups + median of 7, cold = 1 rep after cache drop. Q12 is p50 in ms, everything else seconds.
+In-process execution time only (no server, network or client decoding; see the end-to-end section below). Same clustered root as the 7b/7c campaign, unchanged by the run; idle server; warm = 2 warmups + median of 7, cold = 1 rep after cache drop. Q12 is p50 in ms, everything else seconds.
 
 | query | warm @4 | cold @4 | warm @20 |
 |---|---|---|---|
@@ -1379,3 +1379,18 @@ Same clustered root as the 7b/7c campaign, unchanged by the run; idle server; wa
 | Q10mat | 0.277 | 0.333 | 0.277 |
 | Q11 | 0.0059 | 0.0141 | 0.0052 |
 | Q12 | 0.016 | 0.0153 | 0.0174 |
+
+## End-to-end client timing over loopback (1B rows, dev-02, 2026-12-13)
+
+Server and client on the same machine, one open connection, 4 query threads, 2 warmups + median of 7, seconds. "bytes only" stops at the last byte received, without decoding.
+
+| query | rows | bytes only (text) | psycopg text | psycopg binary |
+|---|---|---|---|---|
+| Q8last10 | 10 | 0.0004 | 0.0001 | 0.0004 |
+| Q6 | 5,000 | 1.613 | 1.477 | 1.509 |
+| Q8latest | 5,000 | 0.011 | 0.011 | 0.010 |
+| Q11 | 107,364 | 0.075 | 0.105 | 0.041 |
+| Q10mat | 1,000,000 | 0.801 | 0.892 | 0.575 |
+| Q9all | 2,397,076 | 4.131 | 4.897 | 3.421 |
+
+Large results cost much more to send than to compute: Q9all executes in about 1.9 s but takes 3.4-4.9 s to reach a client.
