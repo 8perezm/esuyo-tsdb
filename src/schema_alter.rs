@@ -1448,6 +1448,10 @@ fn append_converted_range(
                         .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
                         .collect();
                     let chunk = ChunkView {
+                        // Rewrites see every physical row: positions must not move, and
+                        // tombstones are carried by the DELETE pointer, not applied here.
+                        base_row: 0,
+                        deleted: None,
                         slices,
                         len: n,
                         dict: &ctx.dict,
@@ -2687,6 +2691,10 @@ fn transform_mem_partitions(
                                 })
                                 .collect();
                             let chunk = ChunkView {
+                                // Rewrites see every physical row: positions must not move, and
+                                // tombstones are carried by the DELETE pointer, not applied here.
+                                base_row: 0,
+                                deleted: None,
                                 slices,
                                 len,
                                 dict: &ctx.dict,

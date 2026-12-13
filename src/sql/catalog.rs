@@ -3223,7 +3223,6 @@ mod tests {
             capacity: 1024,
             visible: Mutex::new(HashMap::new()),
             deleted: Mutex::new(HashMap::new()),
-            append_tokens: Mutex::new(HashMap::new()),
             read_only: true,
         };
         assert!(disk

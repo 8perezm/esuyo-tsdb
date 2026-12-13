@@ -67,7 +67,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::codec::Framed;
 
-use crate::sql::value::column_value;
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+
 use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
 
 mod copy;
@@ -1343,13 +1344,190 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
         .collect()
 }
 
+/// Rows encoded per batch by [`RowBatchStream`]: large enough to
+/// amortise rayon task overhead, small enough that the batch copy is
+/// a bounded (~hundreds of KiB for typical rows) slice of the result,
+/// never proportional to the total row count.
+const ROW_BATCH_ROWS: usize = 4096;
+/// Below this many remaining rows in a batch, encode sequentially
+/// (rayon task overhead would dominate).
+const ROW_BATCH_PARALLEL_MIN: usize = 1024;
+/// Framed write-buffer backpressure boundary pushed out from
+/// tokio-util's 8 KiB default: a row is ~100 bytes, so 8 KiB meant a
+/// socket write roughly every 85 rows. Terminal flushes (ReadyForQuery,
+/// PortalSuspended, Flush/Sync) still push everything out immediately.
+const WRITE_BACKPRESSURE_BYTES: usize = 128 * 1024;
+
+/// `fmt::Write` adapter over a `BytesMut` so std's float `Display`
+/// (the exact algorithm `format_float`/`Value::to_text` used via
+/// `format!`) can write straight into the row buffer with no
+/// intermediate `String` allocation. Byte-identical by construction:
+/// same formatter, different destination.
+struct BytesMutWriter<'a>(&'a mut BytesMut);
+
+impl std::fmt::Write for BytesMutWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.put_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Append `v` in decimal, no allocation. Byte-identical to
+/// `i64::to_string()` (including `i64::MIN` via `unsigned_abs`).
+fn put_i64_text(buf: &mut BytesMut, v: i64) {
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    let mut u = v.unsigned_abs();
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        buf.put_u8(b'-');
+    }
+    buf.put_slice(&tmp[pos..]);
+}
+
+/// Append `v` zero-padded to at least `width` digits (the semantics
+/// of `{:0width$}` for the non-negative values timestamps produce).
+fn put_padded_u64(buf: &mut BytesMut, v: u64, width: usize) {
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    let mut u = v;
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    let digits = tmp.len() - pos;
+    for _ in digits..width {
+        buf.put_u8(b'0');
+    }
+    buf.put_slice(&tmp[pos..]);
+}
+
+/// Append a year with `{:04}` semantics: zero-padded to total width
+/// 4, sign included for negative years (`-1` -> `-001`).
+fn put_year(buf: &mut BytesMut, year: i64) {
+    if year >= 0 {
+        put_padded_u64(buf, year as u64, 4);
+    } else {
+        buf.put_u8(b'-');
+        put_padded_u64(buf, year.unsigned_abs(), 3);
+    }
+}
+
+thread_local! {
+    /// One-entry civil-date cache for the pg text encoder, keyed by
+    /// exact day count. Time-series results are overwhelmingly
+    /// timestamp-ordered, so consecutive rows usually share a day and
+    /// skip `civil_from_days`' division chain entirely. A miss
+    /// recomputes the pure function, so results are identical.
+    static PG_CIVIL_CACHE: std::cell::Cell<(bool, i64, i64, u32, u32)> =
+        const { std::cell::Cell::new((false, 0, 0, 0, 0)) };
+}
+
+fn civil_from_days_pg(days: i64) -> (i64, u32, u32) {
+    if let Some(v) = PG_CIVIL_CACHE.with(|c| {
+        let (valid, d, y, m, dd) = c.get();
+        if valid && d == days {
+            Some((y, m, dd))
+        } else {
+            None
+        }
+    }) {
+        return v;
+    }
+    let v = crate::sql::value::civil_from_days(days);
+    PG_CIVIL_CACHE.with(|c| c.set((true, days, v.0, v.1, v.2)));
+    v
+}
+
+/// Append a timestamp formatted exactly like
+/// `crate::sql::value::format_timestamp_ns`
+/// (`YYYY-MM-DD HH:MM:SS.ffffff`, sub-microsecond digits truncated):
+/// same euclid split, same civil conversion, digits written directly.
+fn put_timestamp_text(buf: &mut BytesMut, ns: i64) {
+    let days = ns.div_euclid(crate::sql::value::NS_PER_DAY);
+    let rem = ns.rem_euclid(crate::sql::value::NS_PER_DAY);
+    let (year, month, day) = civil_from_days_pg(days);
+    let secs = rem / 1_000_000_000;
+    let sub_us = (rem % 1_000_000_000) / 1_000;
+    put_year(buf, year);
+    buf.put_u8(b'-');
+    put_padded_u64(buf, u64::from(month), 2);
+    buf.put_u8(b'-');
+    put_padded_u64(buf, u64::from(day), 2);
+    buf.put_u8(b' ');
+    put_padded_u64(buf, (secs / 3600) as u64, 2);
+    buf.put_u8(b':');
+    put_padded_u64(buf, ((secs % 3600) / 60) as u64, 2);
+    buf.put_u8(b':');
+    put_padded_u64(buf, (secs % 60) as u64, 2);
+    buf.put_u8(b'.');
+    put_padded_u64(buf, sub_us as u64, 6);
+}
+
+/// Append a finite-or-infinite float exactly like
+/// `crate::sql::value::format_float`: infinities use PG spelling,
+/// finite values go through std `Display` (identical bytes to
+/// `format!("{v}")`, written into `buf` instead of a fresh `String`).
+/// NaN renders as `NaN` here to match `format_float`; callers that
+/// follow `Value::to_text` semantics treat NaN as NULL before
+/// calling (see `encode_field` / `encode_field_from_column`).
+fn put_f64_text(buf: &mut BytesMut, v: f64) {
+    if v.is_infinite() {
+        buf.put_slice(if v > 0.0 { b"Infinity" } else { b"-Infinity" });
+    } else if v.is_nan() {
+        buf.put_slice(b"NaN");
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(BytesMutWriter(buf), "{v}");
+    }
+}
+
+/// Initial per-row buffer capacity: 4 bytes of length prefix plus a
+/// format-appropriate allowance per column. One allocation per row
+/// instead of the BytesMut::new() growth sequence; overshooting a
+/// little is cheaper than reallocating mid-row.
+fn row_capacity_hint(fields: &[FieldInfo]) -> usize {
+    fields
+        .iter()
+        .map(|f| {
+            4 + if f.format() == FieldFormat::Binary {
+                match f.datatype().oid() {
+                    // BOOL, INT8, FLOAT8, TIMESTAMP (all fixed width)
+                    16 => 1,
+                    20 | 701 | 1114 => 8,
+                    _ => 16,
+                }
+            } else {
+                match f.datatype().oid() {
+                    16 => 1,    // BOOL: t/f
+                    20 => 20,   // INT8: up to 20 digits
+                    701 => 24,  // FLOAT8: Display output
+                    1114 => 30, // TIMESTAMP: 26 chars
+                    _ => 16,    // VARCHAR: short-symbol allowance
+                }
+            }
+        })
+        .sum()
+}
+
 fn encode_row_bytes(values: &[Value], fields: &[FieldInfo]) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
-    let mut buf = BytesMut::new();
+    let mut buf = BytesMut::with_capacity(row_capacity_hint(fields));
     for (idx, field) in fields.iter().enumerate() {
-        let value = values.get(idx).cloned().unwrap_or(Value::Null);
-        encode_field(&mut buf, &value, field);
+        let value = values.get(idx).unwrap_or(&Value::Null);
+        encode_field(&mut buf, value, field);
     }
     DataRowOwned { data: buf }
 }
@@ -1383,9 +1561,16 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
             }
         }
     } else {
-        match value.to_text() {
-            Some(text) => buf.put_slice(text.as_bytes()),
-            None => is_null = true,
+        // Byte-identical to the old `value.to_text()` route (NaN float
+        // is NULL there), but with no per-cell String allocation.
+        match value {
+            Value::Null => is_null = true,
+            Value::Bool(b) => buf.put_u8(if *b { b't' } else { b'f' }),
+            Value::Long(v) => put_i64_text(buf, *v),
+            Value::Float(v) if v.is_nan() => is_null = true,
+            Value::Float(v) => put_f64_text(buf, *v),
+            Value::Text(s) => buf.put_slice(s.as_bytes()),
+            Value::Timestamp(ns) => put_timestamp_text(buf, *ns),
         }
     }
     if !is_null {
@@ -1400,35 +1585,119 @@ fn row_stream(
     rs: ResultSet,
     fields: Vec<FieldInfo>,
 ) -> impl futures::Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send + 'static {
-    futures::stream::unfold(
-        RowStreamState {
-            rs: Some(rs),
-            idx: 0,
-            fields: Arc::new(fields),
-        },
-        |mut state| async move {
-            let rs = state.rs.as_ref()?;
-            if state.idx >= rs.row_count() {
-                return None;
-            }
-            let fields = state.fields.clone();
-            let row_idx = state.idx;
-            state.idx += 1;
-            let owned = encode_row_stream_item(rs, row_idx, &fields);
-            Some((
-                Ok(pgwire::messages::data::DataRow::new(
-                    owned.data,
-                    i16::try_from(fields.len()).unwrap_or(i16::MAX),
-                )),
-                state,
-            ))
-        },
-    )
+    RowBatchStream::new(rs, fields)
 }
 
-/// Encode one field directly from its result column: text/symbol
-/// cells are written from the borrowed `&str` (no `Value::Text`
-/// clone, no `to_text()` clone). Other kinds keep the `Value` route.
+/// Batch row stream for [`QueryResponse`]: rows are encoded
+/// [`ROW_BATCH_ROWS`] at a time (in parallel on rayon for large
+/// batches) into a bounded buffer, then yielded one `DataRow` per
+/// poll in order. Polling a buffered row is just a `mem::take`, so
+/// pgwire's per-row feed loop no longer pays an async-unfold step
+/// plus a full encode between every socket-buffer flush.
+///
+/// Semantics are unchanged from the old per-row unfold stream:
+/// rows come out in result order, one `DataRow` each, and a
+/// partially consumed stream (portal suspension via
+/// `send_partial_query_response`) keeps its buffered batch and
+/// resumes at the next row. Memory beyond the `ResultSet` itself
+/// is one batch of encoded rows.
+struct RowBatchStream {
+    rs: Option<Arc<ResultSet>>,
+    idx: usize,
+    fields: Arc<Vec<FieldInfo>>,
+    field_count: i16,
+    hint: usize,
+    batch: Vec<BytesMut>,
+    batch_pos: usize,
+}
+
+impl RowBatchStream {
+    fn new(rs: ResultSet, fields: Vec<FieldInfo>) -> Self {
+        let hint = row_capacity_hint(&fields);
+        let field_count = i16::try_from(fields.len()).unwrap_or(i16::MAX);
+        RowBatchStream {
+            rs: Some(Arc::new(rs)),
+            idx: 0,
+            fields: Arc::new(fields),
+            field_count,
+            hint,
+            batch: Vec::new(),
+            batch_pos: 0,
+        }
+    }
+
+    /// Encode the next batch (`idx..idx+n`) and buffer it.
+    fn fill_batch(&mut self) {
+        let rs = match self.rs.clone() {
+            Some(rs) => rs,
+            None => return,
+        };
+        let total = rs.row_count();
+        debug_assert!(self.idx < total);
+        let end = (self.idx + ROW_BATCH_ROWS).min(total);
+        let fields = &self.fields;
+        let hint = self.hint;
+        let batch: Vec<BytesMut> = if end - self.idx >= ROW_BATCH_PARALLEL_MIN {
+            (self.idx..end)
+                .into_par_iter()
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint).data)
+                .collect()
+        } else {
+            (self.idx..end)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint).data)
+                .collect()
+        };
+        self.batch = batch;
+        self.batch_pos = 0;
+        self.idx = end;
+    }
+}
+
+impl futures::Stream for RowBatchStream {
+    type Item = PgWireResult<pgwire::messages::data::DataRow>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        loop {
+            if self.batch_pos < self.batch.len() {
+                let pos = self.batch_pos;
+                let data = std::mem::take(&mut self.batch[pos]);
+                self.batch_pos += 1;
+                if self.batch_pos == self.batch.len() {
+                    // Keep the Vec allocation (bounded by batch size);
+                    // the per-row buffers were taken out above.
+                    self.batch.clear();
+                    self.batch_pos = 0;
+                }
+                return std::task::Poll::Ready(Some(Ok(pgwire::messages::data::DataRow::new(
+                    data,
+                    self.field_count,
+                ))));
+            }
+            let Some(rs) = self.rs.as_ref() else {
+                return std::task::Poll::Ready(None);
+            };
+            if self.idx >= rs.row_count() {
+                // Release the result set as soon as the last batch is
+                // drained instead of holding it until the stream is
+                // dropped by the caller.
+                self.rs = None;
+                return std::task::Poll::Ready(None);
+            }
+            self.fill_batch();
+        }
+    }
+}
+
+/// Encode one field directly from its result column. Every column
+/// kind is written straight from the borrowed cell (no `Value`
+/// materialisation, no `to_text()` String): text/symbol cells from
+/// the borrowed `&str`, numbers/timestamps via the allocation-free
+/// writers above. Bytes are identical to the old route
+/// (`column_value(col, i).to_text()` for non-text kinds), including
+/// float NaN as NULL in text format and raw f64 bits in binary.
 fn encode_field_from_column(
     buf: &mut BytesMut,
     col: &crate::ResultColumn,
@@ -1479,26 +1748,42 @@ fn encode_field_from_column(
             }
         }
     } else {
-        // Real cells render from the `f32` (shortest round-trip text),
-        // not the widened `Value::Float` f64 expansion.
-        if let crate::ResultColumn::Real(v) = col {
-            match v.get(row_idx).copied().flatten() {
-                Some(x) => buf.put_slice(crate::sql::value::format_real(x).as_bytes()),
-                None => is_null = true,
-            }
-            if !is_null {
-                let len = i32::try_from(buf.len() - pos - 4).unwrap_or(i32::MAX);
-                if let Some(slot) = buf.get_mut(pos..pos + 4) {
-                    slot.copy_from_slice(&len.to_be_bytes());
+        match col {
+            crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
+                match col.as_text_at(row_idx) {
+                    Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                    _ => is_null = true,
                 }
             }
-            return;
-        }
-        match col.as_text_at(row_idx) {
-            Some(Some(s)) => buf.put_slice(s.as_bytes()),
-            Some(None) => is_null = true,
-            None => match column_value(col, row_idx).to_text() {
-                Some(text) => buf.put_slice(text.as_bytes()),
+            crate::ResultColumn::Bool(v) => match v.get(row_idx).copied().flatten() {
+                Some(b) => buf.put_u8(if b { b't' } else { b'f' }),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Short(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => put_i64_text(buf, i64::from(x)),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Int(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => put_i64_text(buf, i64::from(x)),
+                None => is_null = true,
+            },
+            // Shortest round-trip text of the `f32`, not of its `f64` widening.
+            crate::ResultColumn::Real(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_slice(crate::sql::value::format_real(x).as_bytes()),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => put_i64_text(buf, x),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Float(v) => match v.get(row_idx).copied().flatten() {
+                // Old route: Value::Float(NaN).to_text() is None (NULL).
+                Some(x) if x.is_nan() => is_null = true,
+                Some(x) => put_f64_text(buf, x),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Timestamp(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => put_timestamp_text(buf, ns),
                 None => is_null = true,
             },
         }
@@ -1511,9 +1796,20 @@ fn encode_field_from_column(
     }
 }
 
+#[allow(dead_code)] // sequential reference path exercised by tests/profiling
 fn encode_row_stream_item(rs: &ResultSet, row_idx: usize, fields: &[FieldInfo]) -> DataRowOwned {
-    // NOTE: pgwire's DataRow encoder writes the field count itself.
-    let mut buf = BytesMut::new();
+    encode_row_with_hint(rs, row_idx, fields, row_capacity_hint(fields))
+}
+
+fn encode_row_with_hint(
+    rs: &ResultSet,
+    row_idx: usize,
+    fields: &[FieldInfo],
+    hint: usize,
+) -> DataRowOwned {
+    // NOTE: pgwire's DataRow encoder writes the field count itself;
+    // `data` here holds only the per-column (length, bytes) pairs.
+    let mut buf = BytesMut::with_capacity(hint);
     for (idx, field) in fields.iter().enumerate() {
         match rs.columns.get(idx) {
             Some(col) => encode_field_from_column(&mut buf, col, row_idx, field),
@@ -1521,12 +1817,6 @@ fn encode_row_stream_item(rs: &ResultSet, row_idx: usize, fields: &[FieldInfo]) 
         }
     }
     DataRowOwned { data: buf }
-}
-
-struct RowStreamState {
-    rs: Option<ResultSet>,
-    idx: usize,
-    fields: Arc<Vec<FieldInfo>>,
 }
 
 fn query_response(rs: ResultSet, format: Option<&Format>) -> Response {
@@ -4478,6 +4768,11 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         limited,
         PgWireMessageServerCodec::new(DefaultClient::new(peer_addr, false)),
     );
+    // Push the write backpressure boundary out from tokio-util's
+    // 8 KiB default (see WRITE_BACKPRESSURE_BYTES): large results
+    // would otherwise flush the socket every ~85 rows. The buffer
+    // only grows to the boundary as data is actually fed.
+    socket.set_backpressure_boundary(WRITE_BACKPRESSURE_BYTES);
     // One deadline for the whole negotiation: repeating SSL/GSS
     // requests must not extend it.
     let negotiation_deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
@@ -5112,5 +5407,537 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Timer breakdown for large-result delivery (ignored: run with
+    /// `cargo test --release profile_encode_breakdown -- --ignored --nocapture`).
+    /// Prints per-component costs over a synthetic 7-column result set
+    /// shaped like the delivery benchmark (ts, symbol, 3 doubles, 2 longs).
+    #[test]
+    #[ignore]
+    fn profile_encode_breakdown() {
+        use std::hint::black_box;
+        let n = 400_000usize;
+        let base_ns: i64 = 1_767_225_600_000_000_000;
+        let mut ts = Vec::with_capacity(n);
+        let mut sym = Vec::with_capacity(n);
+        let mut a = Vec::with_capacity(n);
+        let mut b = Vec::with_capacity(n);
+        let mut c = Vec::with_capacity(n);
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n as i64 {
+            ts.push(Some(base_ns + i * 1_000_000));
+            sym.push(Some(format!("S{:04}", i % 5000)));
+            a.push(Some(((i * 12345) % 100000) as f64 / 100.0 + 0.01));
+            b.push(Some(((i * 98765) % 1000000) as f64 / 1000.0 + 0.001));
+            c.push(Some(((i * 55555) % 10000000) as f64 / 10000.0 + 0.0001));
+            x.push(Some(1_000_000 + i));
+            y.push(Some((i * 7) % 10_000_000));
+        }
+        let rs = ResultSet {
+            column_names: ["ts", "sym", "a", "b", "c", "x", "y"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            columns: vec![
+                crate::ResultColumn::Timestamp(ts),
+                crate::ResultColumn::Text(sym),
+                crate::ResultColumn::Float(a.clone()),
+                crate::ResultColumn::Float(b.clone()),
+                crate::ResultColumn::Float(c.clone()),
+                crate::ResultColumn::Long(x.clone()),
+                crate::ResultColumn::Long(y.clone()),
+            ],
+        };
+        let t0 = std::time::Instant::now();
+        let mut sink: usize = 0;
+        if let crate::ResultColumn::Timestamp(v) = &rs.columns[0] {
+            for v in v.iter().flatten() {
+                sink += crate::sql::value::format_timestamp_ns(*v).len();
+            }
+        }
+        eprintln!(
+            "profile ts_format_string_ms={} sink={sink}",
+            t0.elapsed().as_millis()
+        );
+        let t0 = std::time::Instant::now();
+        for col in [&a, &b, &c] {
+            for v in col.iter().flatten() {
+                sink += crate::sql::value::format_float(*v).len();
+            }
+        }
+        eprintln!(
+            "profile float3_format_string_ms={} sink={sink}",
+            t0.elapsed().as_millis()
+        );
+        let t0 = std::time::Instant::now();
+        for col in [&x, &y] {
+            for v in col.iter().flatten() {
+                sink += v.to_string().len();
+            }
+        }
+        eprintln!(
+            "profile long2_to_string_ms={} sink={sink}",
+            t0.elapsed().as_millis()
+        );
+        for (label, fmt) in [("text", None), ("binary", Some(Format::UnifiedBinary))] {
+            let fields = fields_from_result_set(&rs, fmt.as_ref());
+            let t0 = std::time::Instant::now();
+            for i in 0..n {
+                let row = encode_row_stream_item(&rs, i, &fields);
+                sink += row.data.len();
+            }
+            eprintln!(
+                "profile encode_row_{label}_ms={} sink={sink}",
+                t0.elapsed().as_millis()
+            );
+            let _ = black_box(sink);
+        }
+    }
+
+    // --- Differential tests: new fast encoders vs. the old ones ---
+    //
+    // The reference implementations below reproduce the pre-change
+    // encoding route exactly (`column_value(..).to_text()` for text,
+    // the explicit match for binary). Every value the wire format
+    // must preserve -- NULLs, infinities, NaN, negative zero,
+    // extreme doubles, nanosecond/pre-1970 timestamps -- is compared
+    // byte-for-byte, plus seeded-random values per type.
+
+    fn ref_encode_field_from_column_old(
+        buf: &mut BytesMut,
+        col: &crate::ResultColumn,
+        row_idx: usize,
+        field: &FieldInfo,
+    ) {
+        let pos = buf.len();
+        buf.put_i32(-1);
+        let mut is_null = false;
+        if field.format() == FieldFormat::Binary {
+            match col {
+                crate::ResultColumn::Bool(v) => match v.get(row_idx).copied().flatten() {
+                    Some(b) => buf.put_u8(if b { 1 } else { 0 }),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Short(v) => match v.get(row_idx).copied().flatten() {
+                    Some(x) => buf.put_i16(x),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Int(v) => match v.get(row_idx).copied().flatten() {
+                    Some(x) => buf.put_i32(x),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Real(v) => match v.get(row_idx).copied().flatten() {
+                    Some(x) => buf.put_f32(x),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
+                    Some(x) => buf.put_i64(x),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Float(v) => match v.get(row_idx).copied().flatten() {
+                    Some(x) => buf.put_f64(x),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Timestamp(v) => match v.get(row_idx).copied().flatten() {
+                    Some(ns) => {
+                        let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                        buf.put_i64(us);
+                    }
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
+                    match col.as_text_at(row_idx) {
+                        Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                        _ => is_null = true,
+                    }
+                }
+            }
+        } else if let crate::ResultColumn::Real(v) = col {
+            match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_slice(crate::sql::value::format_real(x).as_bytes()),
+                None => is_null = true,
+            }
+        } else {
+            match col.as_text_at(row_idx) {
+                Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                Some(None) => is_null = true,
+                None => match crate::sql::value::column_value(col, row_idx).to_text() {
+                    Some(text) => buf.put_slice(text.as_bytes()),
+                    None => is_null = true,
+                },
+            }
+        }
+        if !is_null {
+            let len = i32::try_from(buf.len() - pos - 4).unwrap_or(i32::MAX);
+            if let Some(slot) = buf.get_mut(pos..pos + 4) {
+                slot.copy_from_slice(&len.to_be_bytes());
+            }
+        }
+    }
+
+    fn ref_encode_field_value_old(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
+        let pos = buf.len();
+        buf.put_i32(-1);
+        let mut is_null = false;
+        if field.format() == FieldFormat::Binary {
+            match value {
+                Value::Null => is_null = true,
+                Value::Bool(b) => buf.put_u8(if *b { 1 } else { 0 }),
+                Value::Long(v) => buf.put_i64(*v),
+                Value::Float(v) => buf.put_f64(*v),
+                Value::Text(s) => buf.put_slice(s.as_bytes()),
+                Value::Timestamp(ns) => {
+                    let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                    buf.put_i64(us);
+                }
+            }
+        } else {
+            match value.to_text() {
+                Some(text) => buf.put_slice(text.as_bytes()),
+                None => is_null = true,
+            }
+        }
+        if !is_null {
+            let len = i32::try_from(buf.len() - pos - 4).unwrap_or(i32::MAX);
+            if let Some(slot) = buf.get_mut(pos..pos + 4) {
+                slot.copy_from_slice(&len.to_be_bytes());
+            }
+        }
+    }
+
+    /// Deterministic xorshift64* PRNG for seeded random test values.
+    struct TestRng(u64);
+    impl TestRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    #[test]
+    fn encode_from_column_matches_old_encoding_edges_and_random() {
+        let mut rng = TestRng(0x1234_5678_9abc_def0);
+        let edge_longs: Vec<Option<i64>> = [
+            None,
+            Some(0),
+            Some(1),
+            Some(-1),
+            Some(i64::MAX),
+            Some(i64::MIN),
+            Some(9),
+            Some(10),
+            Some(99),
+            Some(100),
+            Some(-100),
+            Some(1_234_567_890_123_456_789),
+            Some(-9_000_000_000_000_000_000),
+        ]
+        .into_iter()
+        .chain((0..2048).map(|_| Some(rng.next_u64() as i64)))
+        .collect();
+        let edge_floats: Vec<Option<f64>> = [
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(1.0),
+            Some(-1.0),
+            Some(10.0),
+            Some(f64::MAX),
+            Some(f64::MIN_POSITIVE),
+            Some(5e-324),
+            Some(-5e-324),
+            Some(1e-300),
+            Some(1e308),
+            Some(-1e308),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::NAN),
+            Some(std::f64::consts::PI),
+            Some(2.5),
+            Some(-2.5),
+            Some(100.0),
+            Some(1e15),
+            Some(1e16),
+            Some(1e20),
+            Some(1e21),
+            Some(1e-5),
+            Some(0.00001),
+            Some(123_456_789.0 + 0.123_456_789),
+        ]
+        .into_iter()
+        .chain((0..4096).map(|_| Some(f64::from_bits(rng.next_u64()))))
+        .collect();
+        let base_ns: i64 = 1_767_225_600_000_000_000;
+        let edge_ts: Vec<Option<i64>> = [
+            None,
+            Some(0),
+            Some(1),
+            Some(-1),
+            Some(999),
+            Some(1_000),
+            Some(-1_000),
+            Some(999_999),
+            Some(1_000_000),
+            Some(-1_000_000),
+            Some(-1_000_000_000),
+            Some(123_456_789_123_456_789),
+            Some(base_ns + 123_456_789),
+            Some(base_ns - 1),
+            Some(-62_000_000_000_000_000), // ~1968
+            Some(i64::MIN),
+            Some(i64::MIN + 1),
+            Some(i64::MAX),
+            Some(i64::MAX - 1),
+            Some(946_684_800_000_000_000), // PG epoch 2000-01-01
+        ]
+        .into_iter()
+        .chain((0..2048).map(|_| {
+            Some((rng.next_u64() % 9_000_000_000_000_000_000) as i64 - 4_500_000_000_000_000_000)
+        }))
+        .collect();
+        let snap = crate::sql::catalog::SymSnapshot::from_list(vec![
+            "AAA".to_string(),
+            "S0001".to_string(),
+            "héllo".to_string(),
+            String::new(),
+        ]);
+        let columns: Vec<(&str, crate::ResultColumn)> = vec![
+            (
+                "bool",
+                crate::ResultColumn::Bool(vec![
+                    None,
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                ]),
+            ),
+            ("long", crate::ResultColumn::Long(edge_longs)),
+            (
+                "short",
+                crate::ResultColumn::Short(
+                    [
+                        None,
+                        Some(0),
+                        Some(1),
+                        Some(-1),
+                        Some(i16::MAX),
+                        Some(i16::MIN),
+                    ]
+                    .into_iter()
+                    .chain((0..512).map(|_| Some(rng.next_u64() as i16)))
+                    .collect(),
+                ),
+            ),
+            (
+                "int",
+                crate::ResultColumn::Int(
+                    [
+                        None,
+                        Some(0),
+                        Some(1),
+                        Some(-1),
+                        Some(i32::MAX),
+                        Some(i32::MIN),
+                    ]
+                    .into_iter()
+                    .chain((0..512).map(|_| Some(rng.next_u64() as i32)))
+                    .collect(),
+                ),
+            ),
+            (
+                "real",
+                crate::ResultColumn::Real(
+                    [
+                        None,
+                        Some(0.0),
+                        Some(-0.0),
+                        Some(0.1),
+                        Some(f32::MAX),
+                        Some(f32::MIN_POSITIVE),
+                        Some(1e-45),
+                        Some(f32::INFINITY),
+                        Some(f32::NEG_INFINITY),
+                        Some(f32::NAN),
+                    ]
+                    .into_iter()
+                    .chain((0..2048).map(|_| Some(f32::from_bits(rng.next_u64() as u32))))
+                    .collect(),
+                ),
+            ),
+            ("float", crate::ResultColumn::Float(edge_floats)),
+            ("timestamp", crate::ResultColumn::Timestamp(edge_ts)),
+            (
+                "text",
+                crate::ResultColumn::Text(vec![
+                    None,
+                    Some(String::new()),
+                    Some("a".to_string()),
+                    Some("héllo wörld".to_string()),
+                    Some("x".repeat(10_000)),
+                    Some("0".to_string()),
+                    Some("2026-01-01 00:00:00.000000".to_string()),
+                ]),
+            ),
+            (
+                "symbol",
+                crate::ResultColumn::from_symbol_ids(
+                    vec![
+                        Some(0),
+                        Some(1),
+                        Some(2),
+                        Some(3),
+                        None,
+                        Some(4),
+                        Some(u32::MAX),
+                    ],
+                    &snap,
+                ),
+            ),
+        ];
+        for (kind, col) in &columns {
+            for fmt in [None, Some(Format::UnifiedBinary)] {
+                let rs = ResultSet {
+                    column_names: vec!["c".to_string()],
+                    columns: vec![col.clone()],
+                };
+                let fields = fields_from_result_set(&rs, fmt.as_ref());
+                for i in 0..col.len() {
+                    let mut new_buf = BytesMut::new();
+                    encode_field_from_column(&mut new_buf, col, i, &fields[0]);
+                    let mut old_buf = BytesMut::new();
+                    ref_encode_field_from_column_old(&mut old_buf, col, i, &fields[0]);
+                    assert_eq!(
+                        new_buf.as_ref(),
+                        old_buf.as_ref(),
+                        "{kind} format={fmt:?} row={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_value_matches_old_encoding_edges_and_random() {
+        let mut rng = TestRng(0xdead_beef_cafe_f00d);
+        let mut values: Vec<Value> = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Long(0),
+            Value::Long(i64::MIN),
+            Value::Long(i64::MAX),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(f64::MAX),
+            Value::Float(5e-324),
+            Value::Float(1e-300),
+            Value::Text(String::new()),
+            Value::Text("héllo".to_string()),
+            Value::Text("y".repeat(5000)),
+            Value::Timestamp(0),
+            Value::Timestamp(-1),
+            Value::Timestamp(-62_000_000_000_000_000),
+            Value::Timestamp(i64::MIN),
+            Value::Timestamp(i64::MAX),
+            Value::Timestamp(1_767_225_600_123_456_789),
+        ];
+        for _ in 0..2048 {
+            values.push(Value::Long(rng.next_u64() as i64));
+            values.push(Value::Float(f64::from_bits(rng.next_u64())));
+            values.push(Value::Timestamp(
+                (rng.next_u64() % 9_000_000_000_000_000_000) as i64 - 4_500_000_000_000_000_000,
+            ));
+        }
+        for format in [FieldFormat::Text, FieldFormat::Binary] {
+            let field = FieldInfo::new("c".to_string(), None, None, Type::TEXT, format);
+            for (i, v) in values.iter().enumerate() {
+                let mut new_buf = BytesMut::new();
+                encode_field(&mut new_buf, v, &field);
+                let mut old_buf = BytesMut::new();
+                ref_encode_field_value_old(&mut old_buf, v, &field);
+                assert_eq!(
+                    new_buf.as_ref(),
+                    old_buf.as_ref(),
+                    "value {i} format={format:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn row_batch_stream_matches_sequential_and_resumes() {
+        // 5000 rows: crosses the 4096 batch boundary and the parallel
+        // threshold, with NULLs and edge float/timestamp values mixed in.
+        let n = 5000usize;
+        let mut ts = Vec::with_capacity(n);
+        let mut sym = Vec::with_capacity(n);
+        let mut a = Vec::with_capacity(n);
+        let mut x = Vec::with_capacity(n);
+        for i in 0..n as i64 {
+            ts.push(if i % 997 == 0 {
+                None
+            } else {
+                Some(1_767_225_600_000_000_000 + i * 1_000_000 + (i % 1000))
+            });
+            sym.push(Some(format!("S{:04}", i % 5000)));
+            a.push(match i % 5 {
+                0 => None,
+                1 => Some(f64::INFINITY),
+                2 => Some(-0.0),
+                3 => Some(f64::NAN),
+                _ => Some(i as f64 / 7.0),
+            });
+            x.push(if i % 991 == 0 { None } else { Some(i * -3) });
+        }
+        let mk_rs = || ResultSet {
+            column_names: ["ts", "sym", "a", "x"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            columns: vec![
+                crate::ResultColumn::Timestamp(ts.clone()),
+                crate::ResultColumn::Text(sym.clone()),
+                crate::ResultColumn::Float(a.clone()),
+                crate::ResultColumn::Long(x.clone()),
+            ],
+        };
+        for fmt in [None, Some(Format::UnifiedBinary)] {
+            let rs = mk_rs();
+            let fields = fields_from_result_set(&rs, fmt.as_ref());
+            let expected: Vec<BytesMut> = (0..n)
+                .map(|i| encode_row_stream_item(&rs, i, &fields).data)
+                .collect();
+            let mut stream = Box::pin(row_stream(rs, fields));
+            let mut expected_iter = expected.iter().enumerate();
+            // Partial fetch (portal suspension): first 7 rows, then resume.
+            for _ in 0..7 {
+                let (i, exp) = expected_iter.next().expect("expected row");
+                let row = stream.next().await.expect("row present").expect("row ok");
+                assert_eq!(&row.data, exp, "format={fmt:?} row={i}");
+            }
+            for (i, exp) in expected_iter {
+                let row = stream.next().await.expect("row present").expect("row ok");
+                assert_eq!(&row.data, exp, "format={fmt:?} row={i}");
+            }
+            assert!(stream.next().await.is_none(), "format={fmt:?} stream ends");
+        }
+        // Empty result: stream is immediately done.
+        let rs = ResultSet {
+            column_names: vec!["c".to_string()],
+            columns: vec![crate::ResultColumn::Long(Vec::new())],
+        };
+        let fields = fields_from_result_set(&rs, None);
+        let mut stream = Box::pin(row_stream(rs, fields));
+        assert!(stream.next().await.is_none());
     }
 }
