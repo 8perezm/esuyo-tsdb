@@ -263,7 +263,7 @@ fn alter_applies_on_mem_and_disk() {
     ok(&engine, "ALTER TABLE t ALTER COLUMN px SET DATA TYPE LONG");
     assert_eq!(
         value_rows(&engine, "SELECT px FROM t ORDER BY ts"),
-        vec![vec![Value::Long(1)], vec![Value::Long(1)]]
+        vec![vec![Value::Long(2)], vec![Value::Long(2)]]
     );
     ok(&engine, "ALTER TABLE t DROP COLUMN n_copy");
     let rows = value_rows(&engine, "SELECT * FROM t ORDER BY ts");
@@ -276,8 +276,8 @@ fn alter_applies_on_mem_and_disk() {
     assert_eq!(
         value_rows(&engine, "SELECT px FROM t ORDER BY ts"),
         vec![
-            vec![Value::Long(1)],
-            vec![Value::Long(1)],
+            vec![Value::Long(2)],
+            vec![Value::Long(2)],
             vec![Value::Long(7)]
         ],
         "SET DEFAULT fills future omissions only"
@@ -323,9 +323,9 @@ fn alter_applies_on_mem_and_disk() {
     assert_eq!(
         value_rows(&engine, "SELECT px FROM t ORDER BY ts"),
         vec![
-            vec![Value::Long(1)],
-            vec![Value::Long(1)],
-            vec![Value::Long(1)],
+            vec![Value::Long(2)],
+            vec![Value::Long(2)],
+            vec![Value::Long(2)],
             vec![Value::Long(7)]
         ]
     );
@@ -349,7 +349,7 @@ fn alter_applies_on_mem_and_disk() {
         vec![
             Value::Timestamp(1_796_983_200_000_000_000),
             Value::Text("A".to_string()),
-            Value::Long(1),
+            Value::Long(2),
             Value::Float(10.0),
         ]
     );
@@ -380,7 +380,7 @@ fn alter_applies_on_mem_and_disk() {
     let engine = Engine::open(&root).expect("reopen");
     assert_eq!(
         value_rows(&engine, "SELECT px FROM t2 ORDER BY ts")[0],
-        vec![Value::Long(1)]
+        vec![Value::Long(2)]
     );
     assert_eq!(value_rows(&engine, "SELECT sym FROM t2").len(), 6);
 }
@@ -1944,17 +1944,17 @@ fn alter_on_disk_table_with_narrow_types() {
     // The Short-default fill on omission is verified on disk at the
     // end (day12 `s` gains a trailing 7).
     // Implicit retypes out of the narrow types (existing SQL targets):
-    // Real -> LONG truncates toward zero; Short -> DOUBLE widens.
+    // Real -> LONG rounds half to even, as CAST does; Short -> DOUBLE widens.
     ok(&engine, "ALTER TABLE t ALTER COLUMN r SET DATA TYPE LONG");
     assert_eq!(
         value_rows(&engine, "SELECT r FROM t ORDER BY ts"),
         vec![
-            vec![Value::Long(1)],
+            vec![Value::Long(2)],
             vec![Value::Null],
             vec![Value::Long(0)],
             vec![Value::Long(2)]
         ],
-        "Real->Long implicit conversion truncates (1.5->1, -0.25->0)"
+        "Real->Long implicit conversion rounds (1.5->2, -0.25->0)"
     );
     ok(
         &engine,
@@ -2010,8 +2010,8 @@ fn alter_on_disk_table_with_narrow_types() {
     // on the row inserted by omission.
     assert_eq!(stored_shorts(&root, day11, "s"), vec![7, SHORT_NULL]);
     assert_eq!(stored_shorts(&root, day12, "s"), vec![-32767, 7]);
-    // Real -> Long retype landed on disk (truncation).
-    assert_eq!(stored_longs(&root, day11, "r"), vec![1, LONG_NULL]);
+    // Real -> Long retype landed on disk (rounded).
+    assert_eq!(stored_longs(&root, day11, "r"), vec![2, LONG_NULL]);
     assert_eq!(stored_longs(&root, day12, "r"), vec![0, 2]);
     // Short -> DOUBLE copy landed on disk, NULLs preserved.
     let copy11 = stored_floats(&root, day11, "s_copy");
@@ -2133,7 +2133,7 @@ fn alter_wal_retypes_between_narrow_types_disk() {
             "genuine minimum must not become a silent NULL"
         );
     }
-    // Float -> Short truncates toward zero, NaN stays NULL.
+    // Float -> Short rounds half to even, NaN stays NULL.
     {
         let (_dir, engine) = fresh_numeric_engine(
             vec![1, 2, 3],
@@ -2151,8 +2151,8 @@ fn alter_wal_retypes_between_narrow_types_disk() {
         drop(engine);
         assert_eq!(
             stored_shorts(&_dir.path().join("db"), day11, "x"),
-            vec![1, SHORT_NULL, 0],
-            "Float->Short truncates toward zero, NaN stays NULL"
+            vec![2, SHORT_NULL, 0],
+            "Float->Short rounds, NaN stays NULL"
         );
     }
     // Float -> Short overflow and genuine minimum both fail.
@@ -2216,7 +2216,7 @@ fn alter_wal_retypes_between_narrow_types_disk() {
             "failed int->short retype leaves i={bad} unchanged"
         );
     }
-    // Real -> Int and Real -> Short truncate toward zero, NULL kept.
+    // Real -> Int and Real -> Short round half to even, NULL kept.
     for target in [ColumnType::Int, ColumnType::Short] {
         let (_dir, engine) = fresh_numeric_engine(
             vec![1, 2, 3],
@@ -2237,13 +2237,13 @@ fn alter_wal_retypes_between_narrow_types_disk() {
         match target {
             ColumnType::Int => assert_eq!(
                 stored_ints(&_dir.path().join("db"), day11, "r"),
-                vec![1, INT_NULL, 0],
-                "Real->Int truncates toward zero, NULL kept"
+                vec![2, INT_NULL, 0],
+                "Real->Int rounds, NULL kept"
             ),
             ColumnType::Short => assert_eq!(
                 stored_shorts(&_dir.path().join("db"), day11, "r"),
-                vec![1, SHORT_NULL, 0],
-                "Real->Short truncates toward zero, NULL kept"
+                vec![2, SHORT_NULL, 0],
+                "Real->Short rounds, NULL kept"
             ),
             other => panic!("unexpected target {other:?}"),
         }

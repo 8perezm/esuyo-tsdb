@@ -593,42 +593,45 @@ fn type_err(msg: String) -> Error {
     Error::TypeError(msg)
 }
 
-/// Float/real → smallint implicit conversion: trunc-toward-zero
-/// (the §4.4 matrix's float→long rule), NaN→NULL sentinel, and a
-/// range check on the truncated value — the type minimum itself
+/// Float/real → smallint implicit conversion: rounds half to even
+/// (as `CAST` does), NaN→NULL sentinel, and a
+/// range check on the rounded value — the type minimum itself
 /// (`-32768.0`, the NULL sentinel) and anything beyond the maximum
 /// is `22003`, never a silent NULL or wrap.
-fn trunc_checked_short(f: f64) -> Result<i16> {
+fn round_checked_short(f: f64) -> Result<i16> {
     if f.is_nan() {
         return Ok(SHORT_NULL);
     }
-    let t = f.trunc();
+    // Round half to even, as `CAST`, PostgreSQL and kdb+ do.
+    let t = f.round_ties_even();
     if t <= -32_768.0 || t >= 32_768.0 {
         return Err(Error::Overflow("smallint out of range".to_string()));
     }
     Ok(t as i16)
 }
 
-/// [`trunc_checked_short`] for `Int` targets.
-fn trunc_checked_int(f: f64) -> Result<i32> {
+/// [`round_checked_short`] for `Int` targets.
+fn round_checked_int(f: f64) -> Result<i32> {
     if f.is_nan() {
         return Ok(INT_NULL);
     }
-    let t = f.trunc();
+    // Round half to even, as `CAST`, PostgreSQL and kdb+ do.
+    let t = f.round_ties_even();
     if t <= -2_147_483_648.0 || t >= 2_147_483_648.0 {
         return Err(Error::Overflow("integer out of range".to_string()));
     }
     Ok(t as i32)
 }
 
-/// [`trunc_checked_short`] for `Long` targets: the truncated value
+/// [`round_checked_short`] for `Long` targets: the truncated value
 /// must not be the `LONG_NULL` sentinel nor beyond `i64::MAX`
 /// (no saturating cast — overflow is `22003`).
-fn trunc_checked_long(f: f64) -> Result<i64> {
+fn round_checked_long(f: f64) -> Result<i64> {
     if f.is_nan() {
         return Ok(LONG_NULL);
     }
-    let t = f.trunc();
+    // Round half to even, as `CAST`, PostgreSQL and kdb+ do.
+    let t = f.round_ties_even();
     if t <= -9_223_372_036_854_775_808.0 || t >= 9_223_372_036_854_775_808.0 {
         return Err(Error::Overflow("bigint out of range".to_string()));
     }
@@ -675,8 +678,8 @@ fn scalar_to_short(s: &Scalar) -> Result<i16> {
                 checked_short(*n)?
             }
         }
-        Scalar::Real(f) => trunc_checked_short(f64::from(*f))?,
-        Scalar::Float(f) => trunc_checked_short(*f)?,
+        Scalar::Real(f) => round_checked_short(f64::from(*f))?,
+        Scalar::Float(f) => round_checked_short(*f)?,
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to SMALLINT from {} requires USING",
@@ -705,8 +708,8 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
                 checked_int(*n)?
             }
         }
-        Scalar::Real(f) => trunc_checked_int(f64::from(*f))?,
-        Scalar::Float(f) => trunc_checked_int(*f)?,
+        Scalar::Real(f) => round_checked_int(f64::from(*f))?,
+        Scalar::Float(f) => round_checked_int(*f)?,
         Scalar::Symbol(_) | Scalar::Timestamp(_) => {
             return Err(type_err(format!(
                 "implicit conversion to INTEGER from {} requires USING",
@@ -716,7 +719,7 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
     })
 }
 
-/// To long: float/real trunc-toward-zero with a range check
+/// To long: float/real round half to even with a range check
 /// (NaN→NULL; the minimum and overflow are `22003`, never a silent
 /// NULL from a saturating cast), bool 0/1, integer widening,
 /// timestamp/long identity bits.
@@ -738,8 +741,8 @@ fn scalar_to_long(s: &Scalar) -> Result<i64> {
             }
         }
         Scalar::Long(n) => *n,
-        Scalar::Real(f) => trunc_checked_long(f64::from(*f))?,
-        Scalar::Float(f) => trunc_checked_long(*f)?,
+        Scalar::Real(f) => round_checked_long(f64::from(*f))?,
+        Scalar::Float(f) => round_checked_long(*f)?,
         Scalar::Timestamp(n) => *n,
         Scalar::Symbol(_) => {
             return Err(type_err(format!(

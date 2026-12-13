@@ -1299,13 +1299,15 @@ the cluster column's *values* change.
 - **REORDER COLUMNS:** argument must list every column id exactly once
   (22023 otherwise). Pure metadata (`.schema` order); designated-ts
   invariant checked (§4.7).
-- **ALTER COLUMN TYPE / USING:** implicit conversions without USING are
-  exactly: identity (same type ⇒ no-op rewrite skipped at build),
-  long↔float (long→float `as f64`; float→long trunc-toward-zero
-  saturating, NaN→NULL), long↔timestamp (identity bits),
-  bool→long/float (0/1), long→bool (0=false, else true; NULL→false —
-  bool has no NULL), float→bool likewise. Everything else (anything
-  to/from symbol, timestamp→bool/float) requires USING (42804).
+- **ALTER COLUMN TYPE / USING:** implicit conversions without USING are:
+  identity (same type ⇒ no-op rewrite skipped at build); between any of
+  smallint, integer, long, real and float (float→integer rounds half to
+  even, as `CAST`, PostgreSQL and kdb+ do; NaN→NULL; out of range or a
+  target's minimum value → 22003, never wrapped or saturated);
+  long↔timestamp (identity bits); bool→number (0/1); number→bool (0=false,
+  else true; NULL→false — bool has no NULL). Everything else (anything
+  to/from symbol or numeric, timestamp→other than long) requires USING
+  (42804).
   USING expr: scalar expression over the row (any columns may be
   referenced, PG-style), evaluated per row with the existing chunked
   evaluator over the *old* generation; result cast via the normal
