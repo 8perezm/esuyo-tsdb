@@ -187,7 +187,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--poll-interval-ms" => {
                 args.poll_interval_ms = take_num(&mut i, "--poll-interval-ms")?
                     .parse()
-                    .unwrap_or(500)
+                    .unwrap_or(250)
             }
             "--wait-for-seq-timeout-ms" => {
                 args.wait_for_seq_timeout_ms = take_num(&mut i, "--wait-for-seq-timeout-ms")?

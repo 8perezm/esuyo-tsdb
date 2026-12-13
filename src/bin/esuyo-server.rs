@@ -67,7 +67,8 @@ Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
 
 Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snapshot|add-node|remove-node> [arg]
        [--cluster-secret-file <path>] [--node-id <id>]
-       (raft mode: promote/demote disabled; add-node takes <id>=<raft-addr>, remove-node takes <id>)
+       (raft mode: promote/demote disabled; add-node takes <id>=<raft-addr>, remove-node takes <id>;
+        snapshot, add-node and remove-node are raft mode only)
 
 Offline clustering converter (Phase 7a; no running node needed — stop the
 server first; see docs/CLUSTERING.md):
