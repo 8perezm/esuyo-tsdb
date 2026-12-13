@@ -17097,6 +17097,16 @@ enum ProbeCol<'a> {
     B(&'a [u8]),
     S(&'a [u32]),
     SS(&'a [u32]),
+    /// Narrow storage widened on read (Short/Int as `I64` key words,
+    /// Short/Int/Real as `F64` key words), mirroring the build-side
+    /// relation widening and `gather_probe_slice`: without these arms
+    /// `probe_col_for` fell through to `None` and every probe row was
+    /// silently dropped (INNER -> no rows, LEFT -> NULL-extended).
+    ShortI(&'a [i16]),
+    IntI(&'a [i32]),
+    ShortF(&'a [i16]),
+    IntF(&'a [i32]),
+    RealF(&'a [f32]),
     None,
 }
 
@@ -17140,6 +17150,41 @@ impl ProbeCol<'_> {
                 }
                 stream_hash_bytes(dict.get_str(x)?)
             }
+            ProbeCol::ShortI(v) => {
+                let x = *v.get(pos)?;
+                if x == SHORT_NULL {
+                    return None;
+                }
+                (x as i64) as u64
+            }
+            ProbeCol::IntI(v) => {
+                let x = *v.get(pos)?;
+                if x == INT_NULL {
+                    return None;
+                }
+                (x as i64) as u64
+            }
+            ProbeCol::ShortF(v) => {
+                let x = *v.get(pos)?;
+                if x == SHORT_NULL {
+                    return None;
+                }
+                f64_key_word(x as f64)
+            }
+            ProbeCol::IntF(v) => {
+                let x = *v.get(pos)?;
+                if x == INT_NULL {
+                    return None;
+                }
+                f64_key_word(x as f64)
+            }
+            ProbeCol::RealF(v) => {
+                let x = *v.get(pos)?;
+                if x.is_nan() {
+                    return None;
+                }
+                f64_key_word(x as f64)
+            }
             ProbeCol::None => return None,
         })
     }
@@ -17175,6 +17220,14 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
         (ColumnSlice::Bool(v), KeyMode::BoolK) => ProbeCol::B(v),
         (ColumnSlice::Symbol(v), KeyMode::SymRaw) => ProbeCol::S(v),
         (ColumnSlice::Symbol(v), KeyMode::Str) => ProbeCol::SS(v),
+        // Narrow storage (Short/Int/Real): widen exactly like the
+        // build side's relation materialisation. Falling through to
+        // `ProbeCol::None` here silently dropped every probe row.
+        (ColumnSlice::Short(v), KeyMode::I64) => ProbeCol::ShortI(v),
+        (ColumnSlice::Int(v), KeyMode::I64) => ProbeCol::IntI(v),
+        (ColumnSlice::Short(v), KeyMode::F64) => ProbeCol::ShortF(v),
+        (ColumnSlice::Int(v), KeyMode::F64) => ProbeCol::IntF(v),
+        (ColumnSlice::Real(v), KeyMode::F64) => ProbeCol::RealF(v),
         _ => ProbeCol::None,
     }
 }
