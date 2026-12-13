@@ -262,11 +262,13 @@ impl Engine {
             // never on a read-only open (another process holds the
             // writer lock): recovery was already skipped by
             // `Database::open`, and truncating here would race the
-            // writer. `recover_all` itself refuses on read-only
-            // databases via `recover_partition`; skip the call so a
-            // read-only replicated open degrades to reads instead of
-            // an immediate error (replay appends then fail loudly
-            // with `Error::ReadOnly` at the table layer).
+            // writer. A read-only replicated open must not write
+            // ANYWHERE: skip recovery, the WAL open (which would
+            // truncate torn tails and spawn a flusher against the
+            // live writer's segments) and replay entirely, and
+            // serve reads from the column files. Unapplied log
+            // records are the writer's business; they become
+            // visible here only once the writer applies them.
             //
             // Damaged partitions are skipped by `recover_all` (with
             // `skipped_error` reports; the open already warned). WAL
@@ -279,9 +281,10 @@ impl Engine {
             // (In Raft mode the same applies when committed entries
             // are re-applied after startup.)
             if let Backend::Disk { db } = self.backend() {
-                if !db.is_read_only() {
-                    let _ = db.recover_all()?;
+                if db.is_read_only() {
+                    return Ok(());
                 }
+                let _ = db.recover_all()?;
             }
         } else if state.config().wal_dir.is_none() {
             // In-memory without an explicit WAL dir: log-less replication
