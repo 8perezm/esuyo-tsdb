@@ -2089,6 +2089,16 @@ impl RaftRuntime {
 
     /// Serialize leader proposals (plan -> propose -> ack) on the
     /// synchronous engine thread. Held by exec.rs write paths.
+    /// True once the Raft core task is gone (shut down, fatal, or
+    /// cancelled with its runtime). Metrics then stay frozen at their
+    /// last value, possibly still saying "leader", so blocking retry
+    /// loops must check this or they never end.
+    fn core_stopped(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let stopped = metrics.has_changed().is_err() || metrics.borrow().running_state.is_err();
+        stopped
+    }
+
     pub fn lock_write_gate(&self) -> std::sync::MutexGuard<'_, ()> {
         match self.write_gate.lock() {
             Ok(g) => g,
@@ -2371,6 +2381,11 @@ impl RaftRuntime {
             let last = state.wal().map(|w| w.last_seq()).unwrap_or(0);
             if applied >= last {
                 return Ok(());
+            }
+            if self.core_stopped() {
+                return Err(Error::NotLeader(
+                    "raft core stopped; statement not proposed".to_string(),
+                ));
             }
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -3129,6 +3144,10 @@ async fn admin_once(raft: &RaftHandle, op: &str, arg: &str) -> std::result::Resu
 /// streaming COPY holds none.
 fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state: &ReplState) {
     loop {
+        // This runs on a blocking thread, which runtime shutdown waits for.
+        if rt.core_stopped() {
+            return;
+        }
         let mut all_ok = true;
         {
             let _gate = rt.lock_write_gate();
