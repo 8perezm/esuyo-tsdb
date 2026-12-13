@@ -136,13 +136,6 @@ fn run(ty: (&str, &str, &str), cluster: &str) -> Vec<String> {
 
         drop(engine);
         let engine = Engine::open(dir.path()).expect("reopen");
-        // A table that never had rows is not yet durable (tracked
-        // separately); the expected side may be one.
-        for table in ["kept", "kept_r"] {
-            let _ = engine.execute(&format!(
-                "CREATE TABLE {table} (ts TIMESTAMP, sym SYMBOL, a {a}, b {b}, c {c}){cluster}"
-            ));
-        }
         failures.extend(check(
             &engine,
             "kept",
