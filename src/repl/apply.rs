@@ -82,7 +82,10 @@ impl crate::Engine {
                     other => std::slice::from_ref(other),
                 };
                 for entry in entries {
-                    if state.as_ref().is_some_and(|s| !s.is_on_disk(record.seq, entry)) {
+                    if state
+                        .as_ref()
+                        .is_some_and(|s| !s.is_on_disk(record.seq, entry))
+                    {
                         publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
                     }
                 }
