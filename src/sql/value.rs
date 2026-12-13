@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::sql::cancel::{check_token, CancelToken};
 use crate::sql::catalog::SymSnapshot;
 use crate::symbol::SharedSymbols;
-use crate::types::{ColumnType, Date};
+use crate::types::{checked_int, checked_short, ColumnType, Date};
 
 /// Logical SQL types known to the planner. `Symbol` is the dictionary-encoded
 /// storage type (`VARCHAR`/`TEXT`/`SYMBOL` columns); `Text` is a plain
@@ -24,8 +24,14 @@ use crate::types::{ColumnType, Date};
 pub enum SqlType {
     /// `BOOLEAN`
     Bool,
+    /// `SMALLINT`/`INT2` (stored as `i16`; `i16::MIN` is NULL)
+    Short,
+    /// `INTEGER`/`INT`/`INT4` (stored as `i32`; `i32::MIN` is NULL)
+    Int,
     /// `LONG`/`BIGINT`/`INT`/`INTEGER` (stored as `i64`)
     Long,
+    /// `REAL`/`FLOAT4` (stored as `f32`; NaN is NULL)
+    Real,
     /// `DOUBLE`/`FLOAT`/`REAL` (stored as `f64`; NaN is NULL)
     Float,
     /// Dictionary-encoded symbol (u32 index); NULL is `u32::MAX`
@@ -43,13 +49,13 @@ impl SqlType {
     pub fn from_column_type(ty: ColumnType) -> Self {
         match ty {
             ColumnType::Bool => SqlType::Bool,
-            // Temporary widening until task N2 adds dedicated
-            // SqlType::Short/Int/Real (and N3/N6 numeric); storage
-            // types are unreachable from DDL until then.
-            ColumnType::Short | ColumnType::Int | ColumnType::Long | ColumnType::Numeric => {
-                SqlType::Long
-            }
-            ColumnType::Real | ColumnType::Float => SqlType::Float,
+            ColumnType::Short => SqlType::Short,
+            ColumnType::Int => SqlType::Int,
+            // Numeric storage/SQL lands in tasks N3/N6; schema-only for
+            // now, surfaced widened to Long if ever reached.
+            ColumnType::Long | ColumnType::Numeric => SqlType::Long,
+            ColumnType::Real => SqlType::Real,
+            ColumnType::Float => SqlType::Float,
             ColumnType::Symbol => SqlType::Symbol,
             ColumnType::Timestamp => SqlType::Timestamp,
         }
@@ -59,7 +65,10 @@ impl SqlType {
     pub fn to_column_type(self) -> Option<ColumnType> {
         match self {
             SqlType::Bool => Some(ColumnType::Bool),
+            SqlType::Short => Some(ColumnType::Short),
+            SqlType::Int => Some(ColumnType::Int),
             SqlType::Long => Some(ColumnType::Long),
+            SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
             SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
             SqlType::Timestamp => Some(ColumnType::Timestamp),
@@ -71,7 +80,10 @@ impl SqlType {
     pub fn as_str(self) -> &'static str {
         match self {
             SqlType::Bool => "boolean",
+            SqlType::Short => "smallint",
+            SqlType::Int => "integer",
             SqlType::Long => "long",
+            SqlType::Real => "real",
             SqlType::Float => "double",
             SqlType::Symbol => "symbol",
             SqlType::Text => "text",
@@ -80,9 +92,17 @@ impl SqlType {
         }
     }
 
-    /// Whether this is one of the numeric types (`Long`/`Float`).
+    /// Whether this is one of the numeric types.
     pub fn is_numeric(self) -> bool {
-        matches!(self, SqlType::Long | SqlType::Float)
+        matches!(
+            self,
+            SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Real | SqlType::Float
+        )
+    }
+
+    /// Whether this is one of the integer types.
+    pub fn is_integer(self) -> bool {
+        matches!(self, SqlType::Short | SqlType::Int | SqlType::Long)
     }
 }
 
@@ -152,13 +172,38 @@ pub(crate) fn format_float(v: f64) -> String {
     }
 }
 
+/// Format an `f32` the Postgres `real` way: the shortest decimal that
+/// round-trips to the same `f32` (Rust's `Display` for `f32` already
+/// produces the shortest round-trip form, e.g. `0.1` for the `f32`
+/// nearest 0.1 — widening to `f64` first would print
+/// `0.10000000149011612` instead).
+pub(crate) fn format_real(v: f32) -> String {
+    if v.is_infinite() {
+        if v > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else if v.is_nan() {
+        "NaN".to_string()
+    } else {
+        format!("{v}")
+    }
+}
+
 /// One typed result column, column-wise with `None` for NULLs.
 #[derive(Debug, Clone)]
 pub enum ResultColumn {
     /// Boolean column.
     Bool(Vec<Option<bool>>),
+    /// Smallint column (`i16` values; `None` is NULL).
+    Short(Vec<Option<i16>>),
+    /// Integer column (`i32` values; `None` is NULL).
+    Int(Vec<Option<i32>>),
     /// Long column.
     Long(Vec<Option<i64>>),
+    /// Real column (`f32` values; NaN is stored as `None`).
+    Real(Vec<Option<f32>>),
     /// Float column (NaN is stored as `None`).
     Float(Vec<Option<f64>>),
     /// Text column (symbol columns land here when their values are
@@ -193,6 +238,14 @@ impl PartialEq for ResultColumn {
     /// executor chose to carry symbol values.
     fn eq(&self, other: &Self) -> bool {
         use ResultColumn as RC;
+        // Numeric-family columns compare by value across widths
+        // (a widened Long column equals the same smallint values in a
+        // Short column), so intermediate widening never changes
+        // observable equality — the wire format still depends on the
+        // concrete variant.
+        if is_numeric_column(self) && is_numeric_column(other) {
+            return numeric_columns_eq(self, other);
+        }
         match (self, other) {
             (
                 RC::Symbol {
@@ -230,6 +283,83 @@ impl PartialEq for ResultColumn {
     }
 }
 
+/// Whether this column is one of the numeric-family result columns.
+fn is_numeric_column(col: &ResultColumn) -> bool {
+    matches!(
+        col,
+        ResultColumn::Short(_)
+            | ResultColumn::Int(_)
+            | ResultColumn::Long(_)
+            | ResultColumn::Real(_)
+            | ResultColumn::Float(_)
+    )
+}
+
+/// One numeric cell widened for cross-width comparison: integers exact
+/// in `i64`, reals/doubles in `f64` (an `f32` widens exactly).
+#[derive(Clone, Copy, PartialEq)]
+enum NumCell {
+    I(i64),
+    F(f64),
+}
+
+fn numeric_cell(col: &ResultColumn, i: usize) -> Option<Option<NumCell>> {
+    use ResultColumn as RC;
+    let cell = match col {
+        RC::Short(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|x| NumCell::I(i64::from(x))),
+        RC::Int(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|x| NumCell::I(i64::from(x))),
+        RC::Long(v) => v.get(i).copied().flatten().map(NumCell::I),
+        RC::Real(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|x| !x.is_nan())
+            .map(|x| NumCell::F(f64::from(x))),
+        RC::Float(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|x| !x.is_nan())
+            .map(NumCell::F),
+        _ => return None,
+    };
+    Some(cell)
+}
+
+fn numeric_cells_eq(a: Option<NumCell>, b: Option<NumCell>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(NumCell::I(x)), Some(NumCell::I(y))) => x == y,
+        (Some(NumCell::F(x)), Some(NumCell::F(y))) => x == y,
+        (Some(NumCell::I(x)), Some(NumCell::F(y))) | (Some(NumCell::F(y)), Some(NumCell::I(x))) => {
+            // Exact for integral floats in i64 range (mirrors
+            // `compare_long_float` in expr.rs); else compare in f64.
+            if y == y.trunc()
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&y)
+            {
+                x == y as i64
+            } else {
+                x as f64 == y
+            }
+        }
+        _ => false,
+    }
+}
+
+fn numeric_columns_eq(a: &ResultColumn, b: &ResultColumn) -> bool {
+    a.len() == b.len()
+        && (0..a.len())
+            .all(|i| numeric_cells_eq(numeric_cell(a, i).flatten(), numeric_cell(b, i).flatten()))
+}
+
 /// Resolve one stored symbol cell (`None` = NULL) within a snapshot
 /// watermark; `None` also covers ids at/beyond the watermark.
 fn symbol_text_at(symbols: &SharedSymbols, len: usize, id: Option<u32>) -> Option<&str> {
@@ -255,7 +385,10 @@ impl ResultColumn {
     pub fn empty_for_type(ty: SqlType) -> Self {
         match ty {
             SqlType::Bool => ResultColumn::Bool(Vec::new()),
+            SqlType::Short => ResultColumn::Short(Vec::new()),
+            SqlType::Int => ResultColumn::Int(Vec::new()),
             SqlType::Long => ResultColumn::Long(Vec::new()),
+            SqlType::Real => ResultColumn::Real(Vec::new()),
             SqlType::Float => ResultColumn::Float(Vec::new()),
             SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
             SqlType::Symbol | SqlType::Text | SqlType::Null => ResultColumn::Text(Vec::new()),
@@ -296,7 +429,10 @@ impl ResultColumn {
     pub fn len(&self) -> usize {
         match self {
             ResultColumn::Bool(v) => v.len(),
+            ResultColumn::Short(v) => v.len(),
+            ResultColumn::Int(v) => v.len(),
             ResultColumn::Long(v) => v.len(),
+            ResultColumn::Real(v) => v.len(),
             ResultColumn::Float(v) => v.len(),
             ResultColumn::Text(v) => v.len(),
             ResultColumn::Symbol { ids, .. } => ids.len(),
@@ -314,7 +450,10 @@ impl ResultColumn {
     pub fn reserve(&mut self, additional: usize) {
         match self {
             ResultColumn::Bool(v) => v.reserve(additional),
+            ResultColumn::Short(v) => v.reserve(additional),
+            ResultColumn::Int(v) => v.reserve(additional),
             ResultColumn::Long(v) => v.reserve(additional),
+            ResultColumn::Real(v) => v.reserve(additional),
             ResultColumn::Float(v) => v.reserve(additional),
             ResultColumn::Text(v) => v.reserve(additional),
             ResultColumn::Symbol { ids, .. } => ids.reserve(additional),
@@ -458,6 +597,13 @@ impl ResultSet {
         for i in 0..n {
             let mut row = Vec::with_capacity(self.columns.len());
             for column in &self.columns {
+                // Real cells render from the `f32` value itself (the
+                // widened `Value::Float` route would print the exact
+                // binary expansion, e.g. `0.10000000149011612`).
+                if let ResultColumn::Real(v) = column {
+                    row.push(v.get(i).copied().flatten().map(format_real));
+                    continue;
+                }
                 // Borrowed-text fast path: the previous route cloned
                 // the stored `String` into a `Value` and cloned it
                 // again in `to_text` (two allocations per text cell);
@@ -479,8 +625,20 @@ pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
             Some(Some(b)) => Value::Bool(*b),
             _ => Value::Null,
         },
+        ResultColumn::Short(v) => match v.get(i) {
+            Some(Some(x)) => Value::Long(i64::from(*x)),
+            _ => Value::Null,
+        },
+        ResultColumn::Int(v) => match v.get(i) {
+            Some(Some(x)) => Value::Long(i64::from(*x)),
+            _ => Value::Null,
+        },
         ResultColumn::Long(v) => match v.get(i) {
             Some(Some(x)) => Value::Long(*x),
+            _ => Value::Null,
+        },
+        ResultColumn::Real(v) => match v.get(i) {
+            Some(Some(x)) => Value::Float(f64::from(*x)),
             _ => Value::Null,
         },
         ResultColumn::Float(v) => match v.get(i) {
@@ -516,6 +674,28 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
                 )))
             }
         },
+        ResultColumn::Short(v) => match value {
+            Value::Null => v.push(None),
+            Value::Long(x) => v.push(Some(checked_short(x)?)),
+            Value::Float(f) => v.push(Some(checked_short(float_to_i64_round(f)?)?)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a smallint result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::Int(v) => match value {
+            Value::Null => v.push(None),
+            Value::Long(x) => v.push(Some(checked_int(x)?)),
+            Value::Float(f) => v.push(Some(checked_int(float_to_i64_round(f)?)?)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in an integer result column",
+                    value_kind(&other)
+                )))
+            }
+        },
         ResultColumn::Long(v) => match value {
             Value::Null => v.push(None),
             // `i64::MIN` is a genuine long value here (the result column
@@ -526,6 +706,17 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in a long result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::Real(v) => match value {
+            Value::Null => v.push(None),
+            Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f as f32) }),
+            Value::Long(x) => v.push(Some(x as f32)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a real result column",
                     value_kind(&other)
                 )))
             }

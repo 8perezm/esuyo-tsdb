@@ -1274,13 +1274,31 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
 fn pg_type_of(ty: SqlType) -> Type {
     match ty {
         SqlType::Bool => Type::BOOL,
+        SqlType::Short => Type::INT2,
+        SqlType::Int => Type::INT4,
         SqlType::Long => Type::INT8,
+        SqlType::Real => Type::FLOAT4,
         SqlType::Float => Type::FLOAT8,
         SqlType::Symbol => Type::VARCHAR,
         // Same OID as result rows report for string columns.
         SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Null => Type::UNKNOWN,
+    }
+}
+
+/// PG `pg_type.typlen` for the type (negative = variable-width),
+/// reported in RowDescription.
+fn pg_type_size(ty: SqlType) -> i16 {
+    match ty {
+        SqlType::Bool => 1,
+        SqlType::Short => 2,
+        SqlType::Int => 4,
+        SqlType::Long => 8,
+        SqlType::Real => 4,
+        SqlType::Float => 8,
+        SqlType::Symbol | SqlType::Text | SqlType::Null => -1,
+        SqlType::Timestamp => 8,
     }
 }
 
@@ -1302,20 +1320,25 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
         .iter()
         .enumerate()
         .map(|(i, col)| {
-            let ty = match col {
-                crate::ResultColumn::Bool(_) => Type::BOOL,
-                crate::ResultColumn::Long(_) => Type::INT8,
-                crate::ResultColumn::Float(_) => Type::FLOAT8,
-                crate::ResultColumn::Text(_) => Type::VARCHAR,
-                crate::ResultColumn::Symbol { .. } => Type::VARCHAR,
-                crate::ResultColumn::Timestamp(_) => Type::TIMESTAMP,
+            // `typlen` is the PG fixed width reported in
+            // RowDescription (negative = variable-width).
+            let (ty, typlen) = match col {
+                crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
+                crate::ResultColumn::Short(_) => (Type::INT2, 2),
+                crate::ResultColumn::Int(_) => (Type::INT4, 4),
+                crate::ResultColumn::Long(_) => (Type::INT8, 8),
+                crate::ResultColumn::Real(_) => (Type::FLOAT4, 4),
+                crate::ResultColumn::Float(_) => (Type::FLOAT8, 8),
+                crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
+                crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
+                crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
             };
             let name = rs
                 .column_names
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| format!("column{i}"));
-            FieldInfo::new(name, None, None, ty, field_format(format, i))
+            FieldInfo::new(name, None, None, ty, field_format(format, i)).with_type_size(typlen)
         })
         .collect()
 }
@@ -1343,8 +1366,16 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
         match value {
             Value::Null => is_null = true,
             Value::Bool(b) => buf.put_u8(if *b { 1 } else { 0 }),
-            Value::Long(v) => buf.put_i64(*v),
-            Value::Float(v) => buf.put_f64(*v),
+            // Narrow wire types encode at their own width/OID.
+            Value::Long(v) => match *field.datatype() {
+                Type::INT2 => buf.put_i16(*v as i16),
+                Type::INT4 => buf.put_i32(*v as i32),
+                _ => buf.put_i64(*v),
+            },
+            Value::Float(v) => match *field.datatype() {
+                Type::FLOAT4 => buf.put_f32(*v as f32),
+                _ => buf.put_f64(*v),
+            },
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
@@ -1413,8 +1444,20 @@ fn encode_field_from_column(
                 Some(b) => buf.put_u8(if b { 1 } else { 0 }),
                 None => is_null = true,
             },
+            crate::ResultColumn::Short(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_i16(x),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Int(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_i32(x),
+                None => is_null = true,
+            },
             crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
                 Some(x) => buf.put_i64(x),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Real(v) => match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_f32(x),
                 None => is_null = true,
             },
             crate::ResultColumn::Float(v) => match v.get(row_idx).copied().flatten() {
@@ -1436,6 +1479,21 @@ fn encode_field_from_column(
             }
         }
     } else {
+        // Real cells render from the `f32` (shortest round-trip text),
+        // not the widened `Value::Float` f64 expansion.
+        if let crate::ResultColumn::Real(v) = col {
+            match v.get(row_idx).copied().flatten() {
+                Some(x) => buf.put_slice(crate::sql::value::format_real(x).as_bytes()),
+                None => is_null = true,
+            }
+            if !is_null {
+                let len = i32::try_from(buf.len() - pos - 4).unwrap_or(i32::MAX);
+                if let Some(slot) = buf.get_mut(pos..pos + 4) {
+                    slot.copy_from_slice(&len.to_be_bytes());
+                }
+            }
+            return;
+        }
         match col.as_text_at(row_idx) {
             Some(Some(s)) => buf.put_slice(s.as_bytes()),
             Some(None) => is_null = true,
@@ -1661,10 +1719,23 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
             "f" | "false" | "no" | "off" | "0" => Value::Bool(false),
             _ => return Err(bad("boolean")),
         },
-        Some(21) | Some(23) | Some(20) | Some(26) => {
-            Value::Long(text.trim().parse::<i64>().map_err(|_| bad("integer"))?)
+        Some(21) => {
+            let n: i64 = text.trim().parse().map_err(|_| bad("smallint"))?;
+            Value::Long(i64::from(crate::types::checked_short(n).map_err(|_| {
+                err_info("22003", "smallint out of range".to_string())
+            })?))
         }
-        Some(700) | Some(701) => Value::Float(
+        Some(23) => {
+            let n: i64 = text.trim().parse().map_err(|_| bad("integer"))?;
+            Value::Long(i64::from(crate::types::checked_int(n).map_err(|_| {
+                err_info("22003", "integer out of range".to_string())
+            })?))
+        }
+        Some(20) | Some(26) => Value::Long(text.trim().parse::<i64>().map_err(|_| bad("integer"))?),
+        Some(700) => Value::Float(f64::from(
+            text.trim().parse::<f32>().map_err(|_| bad("real"))?,
+        )),
+        Some(701) => Value::Float(
             text.trim()
                 .parse::<f64>()
                 .map_err(|_| bad("double precision"))?,
@@ -1897,6 +1968,7 @@ impl QueryParser for PgQueryParser {
                             pg_type_of(col.ty),
                             field_format(column_format, i),
                         )
+                        .with_type_size(pg_type_size(col.ty))
                     })
                     .collect())
             }

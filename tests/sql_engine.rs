@@ -1829,3 +1829,689 @@ fn plain_relation_shortcut_window_and_asof_shapes() {
         assert_eq!(desc_rows[2][3], None);
     });
 }
+
+// ---------------------------------------------------------------------------
+// N2: smallint / integer / real SQL layer (design §15)
+// ---------------------------------------------------------------------------
+
+/// Assert `sql` fails with a `22003` numeric-overflow error.
+fn assert_numeric_overflow(engine: &Engine, sql: &str) {
+    match engine.execute(sql) {
+        Err(Error::Overflow(msg)) => {
+            assert!(msg.contains("out of range"), "{sql}: {msg}");
+        }
+        other => panic!("expected Overflow out of range for {sql:?}, got {other:?}"),
+    }
+}
+
+/// Design §15 (N2): DDL -> insert -> select for each new type on both
+/// backends, including range boundaries, explicit NULLs, and the
+/// shortest-round-trip text rendering of `real`.
+#[test]
+fn numeric_types_ddl_insert_select_both_backends() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE nums (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)",
+        );
+        ok(
+            engine,
+            "INSERT INTO nums VALUES \
+             ('2026-12-11 10:00:00', 32767, 2147483647, 0.1), \
+             ('2026-12-11 10:01:00', -32767, -2147483647, -1.5), \
+             ('2026-12-11 10:02:00', NULL, NULL, NULL), \
+             ('2026-12-11 10:03:00', 0, 0, 0)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT s, i, r FROM nums ORDER BY ts"),
+            vec![
+                vec![
+                    Value::Long(32767),
+                    Value::Long(2147483647),
+                    Value::Float(f64::from(0.1f32)),
+                ],
+                vec![
+                    Value::Long(-32767),
+                    Value::Long(-2147483647),
+                    Value::Float(-1.5)
+                ],
+                vec![Value::Null, Value::Null, Value::Null],
+                vec![Value::Long(0), Value::Long(0), Value::Float(0.0)],
+            ]
+        );
+        // Real text is the f32 shortest round-trip, not the widened
+        // f64 expansion (0.10000000149011612).
+        assert_eq!(
+            text_rows(engine, "SELECT r FROM nums WHERE s = 32767"),
+            vec![vec![some("0.1")]]
+        );
+        // NULL is distinguishable from the stored 0 row.
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM nums WHERE s IS NULL"),
+            vec![vec![Value::Long(1)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM nums WHERE s = 0"),
+            vec![vec![Value::Long(1)]]
+        );
+    });
+}
+
+/// Alias spellings map to the same storage types; `FLOAT(p)` splits
+/// at p = 24/25 and rejects out-of-range precisions;
+/// information_schema reports the PG16 precision/radix/scale values.
+#[test]
+fn numeric_aliases_float_precision_and_catalog_rows() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE ali (ts TIMESTAMP, a INT2, b INT4, c INT, d FLOAT4, \
+             e REAL, f FLOAT(24), g FLOAT(25), h DOUBLE PRECISION, ln BIGINT)",
+        );
+        ok(
+            engine,
+            "INSERT INTO ali VALUES \
+             ('2026-12-11 10:00:00', 1, 2, 3, 1.5, 2.5, 3.5, 4.5, 5.5, 6)",
+        );
+        let rows = text_rows(
+            engine,
+            "SELECT column_name, data_type, numeric_precision, \
+             numeric_precision_radix, numeric_scale \
+             FROM information_schema.columns WHERE table_name = 'ali' \
+             ORDER BY ordinal_position",
+        );
+        assert_eq!(rows[0][0], some("ts"));
+        assert_eq!(
+            rows[1..].to_vec(),
+            vec![
+                vec![
+                    some("a"),
+                    some("smallint"),
+                    some("16"),
+                    some("2"),
+                    some("0")
+                ],
+                vec![some("b"), some("integer"), some("32"), some("2"), some("0")],
+                vec![some("c"), some("integer"), some("32"), some("2"), some("0")],
+                vec![some("d"), some("real"), some("24"), some("2"), None],
+                vec![some("e"), some("real"), some("24"), some("2"), None],
+                vec![some("f"), some("real"), some("24"), some("2"), None],
+                vec![
+                    some("g"),
+                    some("double precision"),
+                    some("53"),
+                    some("2"),
+                    None
+                ],
+                vec![
+                    some("h"),
+                    some("double precision"),
+                    some("53"),
+                    some("2"),
+                    None
+                ],
+                vec![some("ln"), some("bigint"), some("64"), some("2"), some("0")],
+            ]
+        );
+        // FLOAT(p): 25..=53 is double precision, 54+ and 0 error out.
+        for sql in [
+            "CREATE TABLE bad54 (ts TIMESTAMP, x FLOAT(54))",
+            "CREATE TABLE bad0 (ts TIMESTAMP, x FLOAT(0))",
+        ] {
+            assert!(engine.execute(sql).is_err(), "expected error for {sql:?}");
+        }
+        ok(engine, "CREATE TABLE ok53 (ts TIMESTAMP, x FLOAT(53))");
+        // Serial types are deliberately unsupported for now: an
+        // error, never a silently-plain column.
+        assert!(
+            engine
+                .execute("CREATE TABLE ser (ts TIMESTAMP, id SERIAL)")
+                .is_err(),
+            "SERIAL must error, not silently create a plain column"
+        );
+    });
+}
+
+/// Casts to the narrow types are range-checked (`22003`); the
+/// in-band NULL minimum can never be produced by a cast either.
+#[test]
+fn numeric_cast_overflow_and_minimum_errors() {
+    both_backends(|engine| {
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(32767 AS smallint)"),
+            vec![vec![Value::Long(32767)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(-32767 AS smallint)"),
+            vec![vec![Value::Long(-32767)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(2147483647 AS integer)"),
+            vec![vec![Value::Long(2147483647)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT CAST('32767' AS smallint)"),
+            vec![vec![Value::Long(32767)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(1.5 AS real)"),
+            vec![vec![Value::Float(1.5)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(NULL AS smallint)"),
+            vec![vec![Value::Null]]
+        );
+        assert_numeric_overflow(engine, "SELECT CAST(32768 AS smallint)");
+        assert_numeric_overflow(engine, "SELECT CAST(40000 AS smallint)");
+        assert_numeric_overflow(engine, "SELECT CAST(-32768 AS smallint)");
+        assert_numeric_overflow(engine, "SELECT CAST(2147483648 AS integer)");
+        assert_numeric_overflow(engine, "SELECT CAST(-2147483648 AS integer)");
+        assert_numeric_overflow(engine, "SELECT CAST('40000' AS smallint)");
+        assert_numeric_overflow(engine, "SELECT CAST(40000.0 AS smallint)");
+    });
+}
+
+/// Every write path into a narrow column is range-checked:
+/// literal, text literal, and widened arithmetic stored back.
+/// Explicit NULL and in-range extremes still write.
+#[test]
+fn numeric_insert_overflow_rejected_both_backends() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE t (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 32768, 1, 1.0)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', -32768, 1, 1.0)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1, 2147483648, 1.0)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1, -2147483648, 1.0)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', '40000', 1, 1.0)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', CAST(32767 AS smallint) + 1, 1, 1.0)",
+        );
+        // Failed inserts committed nothing.
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM t"),
+            vec![vec![Value::Long(0)]]
+        );
+        ok(
+            engine,
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00', 32767, 2147483647, 1.0), \
+             ('2026-12-11 10:01:00', NULL, NULL, NULL)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM t"),
+            vec![vec![Value::Long(2)]]
+        );
+    });
+}
+
+/// PG arithmetic typing: smallint o smallint -> integer (32767 + 1
+/// is fine as an expression), integer overflow errors, mixing with
+/// bigint widens past the int4 ceiling, real arithmetic rounds to
+/// f32 identically in the scalar and column paths.
+#[test]
+fn numeric_arithmetic_typing_and_overflow() {
+    both_backends(|engine| {
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT CAST(32767 AS smallint) + CAST(1 AS smallint)"
+            ),
+            vec![vec![Value::Long(32768)]]
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT CAST(30000 AS smallint) * CAST(30000 AS smallint)"
+            ),
+            vec![vec![Value::Long(900_000_000)]]
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT CAST(2147483647 AS integer) - CAST(1 AS integer)"
+            ),
+            vec![vec![Value::Long(2147483646)]]
+        );
+        assert_numeric_overflow(
+            engine,
+            "SELECT CAST(2147483647 AS integer) + CAST(1 AS integer)",
+        );
+        assert_numeric_overflow(
+            engine,
+            "SELECT CAST(100000 AS integer) * CAST(100000 AS integer)",
+        );
+        // integer o bigint widens to bigint: no int4 ceiling.
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(2147483647 AS integer) + 1"),
+            vec![vec![Value::Long(2147483648)]]
+        );
+        // Unary minus promotes smallint/integer to integer.
+        assert_eq!(
+            value_rows(engine, "SELECT -CAST(32767 AS smallint)"),
+            vec![vec![Value::Long(-32767)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT -CAST(5 AS integer)"),
+            vec![vec![Value::Long(-5)]]
+        );
+        // Real arithmetic: f64 compute then one f32 rounding.
+        let expect = f64::from((f64::from(0.1f32) + f64::from(0.2f32)) as f32);
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(0.1 AS real) + CAST(0.2 AS real)"),
+            vec![vec![Value::Float(expect)]]
+        );
+        // real o double -> double (unrounded f64).
+        assert_eq!(
+            value_rows(engine, "SELECT CAST(0.1 AS real) + 0.2"),
+            vec![vec![Value::Float(f64::from(0.1f32) + 0.2)]]
+        );
+        // The typed column path rounds identically.
+        ok(engine, "CREATE TABLE m (ts TIMESTAMP, r REAL)");
+        ok(
+            engine,
+            "INSERT INTO m VALUES \
+             ('2026-12-11 10:00:00', 0.1), ('2026-12-11 10:01:00', 0.2)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT r + r FROM m ORDER BY ts"),
+            vec![
+                vec![Value::Float(f64::from(0.2f32))],
+                vec![Value::Float(f64::from(0.4f32))],
+            ]
+        );
+    });
+}
+
+/// Aggregates widen exactly where PG widens: `sum(smallint)` and
+/// `sum(integer)` return bigint with no narrow-width overflow,
+/// `sum(real)` returns real (f64 accumulation, f32 rounding at
+/// finalize). `avg` on the int family keeps the pre-N2 Float
+/// result (TEMPORARY until N3 `Decimal`, design §15).
+#[test]
+fn numeric_aggregate_widening() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE agg (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)",
+        );
+        ok(
+            engine,
+            "INSERT INTO agg VALUES \
+             ('2026-12-11 10:00:00', 32767, 2147483647, 1.5), \
+             ('2026-12-11 10:01:00', 32767, 2147483647, 2.25), \
+             ('2026-12-11 10:02:00', NULL, NULL, NULL)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sum(s) FROM agg"),
+            vec![vec![Value::Long(65534)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sum(i) FROM agg"),
+            vec![vec![Value::Long(4294967294)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sum(r) FROM agg"),
+            vec![vec![Value::Float(3.75)]]
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT sum(r) FROM agg"),
+            vec![vec![some("3.75")]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT avg(s) FROM agg"),
+            vec![vec![Value::Float(32767.0)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT avg(r) FROM agg"),
+            vec![vec![Value::Float(1.875)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT min(s), max(s), min(r), max(r) FROM agg"),
+            vec![vec![
+                Value::Long(32767),
+                Value::Long(32767),
+                Value::Float(1.5),
+                Value::Float(2.25),
+            ]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT count(s), count(*) FROM agg"),
+            vec![vec![Value::Long(2), Value::Long(3)]]
+        );
+        // Empty input: sum is NULL (PG), count is 0.
+        ok(
+            engine,
+            "CREATE TABLE empty_agg (ts TIMESTAMP, s SMALLINT, r REAL)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sum(s), sum(r), count(s) FROM empty_agg"),
+            vec![vec![Value::Null, Value::Null, Value::Long(0)]]
+        );
+    });
+}
+
+/// Cross-width semantics (design §11): a SMALLINT/INTEGER column
+/// compares, joins, groups and orders exactly like the same data
+/// held in a LONG column, including against bigint literals and
+/// bigint join partners.
+#[test]
+fn numeric_cross_width_compare_join_group_order() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE narrow (ts TIMESTAMP, k SMALLINT, v INTEGER, sym SYMBOL)",
+        );
+        ok(
+            engine,
+            "CREATE TABLE wide (ts TIMESTAMP, k LONG, v LONG, sym SYMBOL)",
+        );
+        ok(engine, "CREATE TABLE probe (ts TIMESTAMP, k LONG)");
+        let narrow_rows = "('2026-12-11 10:00:00', 1, 10, 'A'), \
+                           ('2026-12-11 10:00:01', 2, 20, 'A'), \
+                           ('2026-12-11 10:00:02', 2, 30, 'B'), \
+                           ('2026-12-11 10:00:03', 3, 40, 'B'), \
+                           ('2026-12-11 10:00:04', NULL, 50, 'B')";
+        ok(engine, &format!("INSERT INTO narrow VALUES {narrow_rows}"));
+        ok(engine, &format!("INSERT INTO wide VALUES {narrow_rows}"));
+        ok(
+            engine,
+            "INSERT INTO probe VALUES \
+             ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2), \
+             ('2026-12-11 10:00:03', 9)",
+        );
+        let compare_both = |sql_narrow: &str, sql_wide: &str| {
+            let n = value_rows(engine, sql_narrow);
+            let w = value_rows(engine, sql_wide);
+            assert_eq!(n, w, "narrow={sql_narrow:?} wide={sql_wide:?}");
+            n
+        };
+        // GROUP BY over the narrow key matches the LONG shape.
+        let grouped = compare_both(
+            "SELECT k, COUNT(*), sum(v) FROM narrow GROUP BY k ORDER BY k",
+            "SELECT k, COUNT(*), sum(v) FROM wide GROUP BY k ORDER BY k",
+        );
+        assert!(
+            grouped.contains(&vec![Value::Long(2), Value::Long(2), Value::Long(50)]),
+            "grouped rows: {grouped:?}"
+        );
+        // Equality/range against bigint literals on narrow columns.
+        assert_eq!(
+            compare_both(
+                "SELECT COUNT(*) FROM narrow WHERE k = 2",
+                "SELECT COUNT(*) FROM wide WHERE k = 2",
+            ),
+            vec![vec![Value::Long(2)]]
+        );
+        compare_both(
+            "SELECT COUNT(*) FROM narrow WHERE v >= 30 AND k < 3",
+            "SELECT COUNT(*) FROM wide WHERE v >= 30 AND k < 3",
+        );
+        compare_both(
+            "SELECT COUNT(*) FROM narrow WHERE k IS NULL",
+            "SELECT COUNT(*) FROM wide WHERE k IS NULL",
+        );
+        // ORDER BY over narrow values.
+        compare_both(
+            "SELECT k, v FROM narrow ORDER BY v DESC LIMIT 3",
+            "SELECT k, v FROM wide ORDER BY v DESC LIMIT 3",
+        );
+        // Bigint probe joining to the narrow key (and to LONG):
+        // probe 1 -> 1 row, probe 2 -> 2 rows, probe 9 -> 0 rows.
+        assert_eq!(
+            compare_both(
+                "SELECT COUNT(*) FROM probe p JOIN narrow x ON p.k = x.k",
+                "SELECT COUNT(*) FROM probe p JOIN wide x ON p.k = x.k",
+            ),
+            vec![vec![Value::Long(3)]]
+        );
+    });
+}
+
+/// ASOF JOIN with narrow payload columns produces exactly the
+/// all-LONG result (design §11), for both the direct and the
+/// aggregate matcher shapes.
+#[test]
+fn numeric_asof_join_matches_long_results() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, qty LONG)",
+        );
+        ok(
+            engine,
+            "CREATE TABLE quotes_n (ts TIMESTAMP, sym SYMBOL, bid SMALLINT, ask REAL)",
+        );
+        ok(
+            engine,
+            "CREATE TABLE quotes_w (ts TIMESTAMP, sym SYMBOL, bid LONG, ask DOUBLE)",
+        );
+        ok(
+            engine,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAPL', 100), \
+             ('2026-12-11 10:00:30', 'AAPL', 200), \
+             ('2026-12-11 10:01:00', 'MSFT', 50)",
+        );
+        let quotes = "('2026-12-11 09:59:00', 'AAPL', 10, 10.5), \
+                      ('2026-12-11 10:00:45', 'AAPL', 11, 11.5), \
+                      ('2026-12-11 10:00:45', 'MSFT', 21, 21.5)";
+        ok(engine, &format!("INSERT INTO quotes_n VALUES {quotes}"));
+        ok(engine, &format!("INSERT INTO quotes_w VALUES {quotes}"));
+        let narrow = value_rows(
+            engine,
+            "SELECT t.qty, q.bid, q.ask FROM trades t ASOF JOIN quotes_n q \
+             ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+        );
+        let wide = value_rows(
+            engine,
+            "SELECT t.qty, q.bid, q.ask FROM trades t ASOF JOIN quotes_w q \
+             ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+        );
+        assert_eq!(narrow, wide);
+        assert_eq!(
+            narrow,
+            vec![
+                vec![Value::Long(100), Value::Long(10), Value::Float(10.5)],
+                vec![Value::Long(200), Value::Long(10), Value::Float(10.5)],
+                vec![Value::Long(50), Value::Long(21), Value::Float(21.5)],
+            ]
+        );
+        // Aggregate ASOF over the narrow payloads.
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT sum(q.bid) FROM trades t ASOF JOIN quotes_n q ON (t.sym = q.sym)"
+            ),
+            value_rows(
+                engine,
+                "SELECT sum(q.bid) FROM trades t ASOF JOIN quotes_w q ON (t.sym = q.sym)"
+            )
+        );
+    });
+}
+
+/// INSERT ... RETURNING surfaces the stored values at the narrow
+/// types (real via shortest f32 text).
+#[test]
+fn numeric_insert_returning() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE ret (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)",
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "INSERT INTO ret VALUES ('2026-12-11 10:00:00', 7, 42, 0.1) \
+                 RETURNING s, i, r",
+            ),
+            vec![vec![
+                Value::Long(7),
+                Value::Long(42),
+                Value::Float(f64::from(0.1f32)),
+            ]]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "INSERT INTO ret VALUES ('2026-12-11 10:01:00', 8, 43, 0.1) \
+                 RETURNING r",
+            ),
+            vec![vec![some("0.1")]]
+        );
+        let rows = value_rows(
+            engine,
+            "INSERT INTO ret VALUES ('2026-12-11 10:02:00', NULL, NULL, NULL) \
+             RETURNING *",
+        );
+        assert_eq!(rows[0][1], Value::Null);
+        assert_eq!(rows[0][3], Value::Null);
+    });
+}
+
+/// ALTER TABLE planning with the narrow types (execution lands in
+/// task B5, so valid ALTERs report `Unsupported` after planning —
+/// see `alter_execute_unsupported_until_b5`): an out-of-range
+/// ADD COLUMN default is rejected at plan time with `22003`, a
+/// LONG -> SMALLINT retype requires USING (not in the implicit
+/// matrix), and in-range narrow ALTERs plan cleanly. Nothing is
+/// applied by any of these statements yet.
+#[test]
+fn numeric_alter_add_column_and_retype_planning() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
+        ok(
+            engine,
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00', 5), ('2026-12-11 10:01:00', 40000)",
+        );
+        let unsupported_b5 = |sql: &str| match engine.execute(sql) {
+            Err(Error::Unsupported(msg)) => {
+                assert!(msg.contains("B5"), "{sql}: {msg}");
+            }
+            other => panic!("expected Unsupported(B5) for {sql:?}, got {other:?}"),
+        };
+        // Valid narrow ALTERs plan fine (execution is B5).
+        unsupported_b5("ALTER TABLE t ADD COLUMN s SMALLINT DEFAULT 7");
+        unsupported_b5("ALTER TABLE t ADD COLUMN i INTEGER DEFAULT 2147483647");
+        unsupported_b5(
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT \
+             USING CAST(n AS smallint)",
+        );
+        unsupported_b5(
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE REAL \
+             USING CAST(n AS real)",
+        );
+        // Out-of-range defaults are rejected at plan time (22003).
+        assert_numeric_overflow(
+            engine,
+            "ALTER TABLE t ADD COLUMN bad SMALLINT DEFAULT 40000",
+        );
+        assert_numeric_overflow(
+            engine,
+            "ALTER TABLE t ADD COLUMN bad2 INTEGER DEFAULT 2147483648",
+        );
+        assert_numeric_overflow(
+            engine,
+            "ALTER TABLE t ADD COLUMN bad3 SMALLINT DEFAULT -32768",
+        );
+        // LONG -> SMALLINT without USING is not an implicit retype.
+        match engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT") {
+            Err(Error::TypeError(msg)) => {
+                assert!(msg.contains("without USING"), "{msg}");
+            }
+            other => panic!("expected TypeError(without USING), got {other:?}"),
+        }
+        // Nothing was applied: schema and data are untouched.
+        assert_eq!(
+            value_rows(engine, "SELECT n FROM t ORDER BY ts"),
+            vec![vec![Value::Long(5)], vec![Value::Long(40000)]]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT data_type FROM information_schema.columns \
+                 WHERE table_name = 't' AND column_name = 'n'",
+            ),
+            vec![vec![some("bigint")]]
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 't'",
+            ),
+            vec![vec![Value::Long(2)]],
+            "no column was added by the unexecuted ALTERs"
+        );
+    });
+}
+
+/// On-disk widths through the SQL layer: SMALLINT is 2 B/row,
+/// INTEGER/REAL 4 B/row; values survive reopen (disk backend only).
+#[test]
+fn numeric_on_disk_widths_and_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = Engine::open(dir.path()).expect("open disk engine");
+        ok(
+            &engine,
+            "CREATE TABLE w (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO w VALUES \
+             ('2026-12-11 10:00:00', 1, 2, 0.5), \
+             ('2026-12-11 10:01:00', NULL, NULL, NULL), \
+             ('2026-12-11 10:02:00', -3, -4, -0.25)",
+        );
+    }
+    let tdir = dir.path().join("2026.12.11").join("w");
+    assert_eq!(
+        std::fs::metadata(tdir.join("s")).expect("s file").len(),
+        3 * 2,
+        "smallint is 2 B/row"
+    );
+    assert_eq!(
+        std::fs::metadata(tdir.join("i")).expect("i file").len(),
+        3 * 4,
+        "integer is 4 B/row"
+    );
+    assert_eq!(
+        std::fs::metadata(tdir.join("r")).expect("r file").len(),
+        3 * 4,
+        "real is 4 B/row"
+    );
+    assert_eq!(
+        std::fs::metadata(tdir.join("ts")).expect("ts file").len(),
+        3 * 8
+    );
+
+    let engine = Engine::open(dir.path()).expect("reopen disk engine");
+    assert_eq!(
+        value_rows(&engine, "SELECT s, i, r FROM w ORDER BY ts"),
+        vec![
+            vec![Value::Long(1), Value::Long(2), Value::Float(0.5)],
+            vec![Value::Null, Value::Null, Value::Null],
+            vec![Value::Long(-3), Value::Long(-4), Value::Float(-0.25)],
+        ]
+    );
+}

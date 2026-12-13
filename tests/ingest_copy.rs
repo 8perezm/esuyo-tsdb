@@ -1120,3 +1120,182 @@ async fn copy_crossing_segment_commits_both_succeed() {
     );
     server.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// N2: smallint / integer / real through COPY (design §12, §15)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn copy_narrow_types_text_csv_and_overflow_rejects() {
+    let (addr, server, engine) = start_server(100_000).await;
+    engine
+        .execute("CREATE TABLE nums (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)")
+        .expect("create nums");
+    let client = connect(addr).await;
+
+    // Text COPY: range extremes + \N nulls.
+    let payload: &[u8] =
+        b"2026-12-11 10:00:00\t32767\t2147483647\t0.1\n2026-12-11 10:00:01\t\\N\t\\N\t\\N\n";
+    let n = copy_in_payload(&client, "COPY nums FROM STDIN", payload, 3)
+        .await
+        .expect("copy text");
+    assert_eq!(n, 2);
+    let rows = simple_rows(&client, "SELECT s, i, r FROM nums ORDER BY ts").await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("32767".to_string()),
+                Some("2147483647".to_string()),
+                Some("0.1".to_string())
+            ],
+            vec![None, None, None],
+        ]
+    );
+
+    // Out-of-range text is a 22003 and commits nothing new.
+    let err = copy_in_payload(
+        &client,
+        "COPY nums FROM STDIN",
+        b"2026-12-11 10:02:00\t40000\t1\t1.5\n",
+        1000,
+    )
+    .await
+    .expect_err("smallint overflow in COPY text");
+    assert!(
+        err_message(&err).contains("smallint out of range"),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.as_db_error().map(|e| e.code().code()),
+        Some("22003"),
+        "{err:?}"
+    );
+    assert_eq!(count(&client, "nums").await, 2);
+
+    // CSV round-trip, then the integer sentinel minimum is rejected.
+    let n = copy_in_payload(
+        &client,
+        "COPY nums FROM STDIN WITH (FORMAT csv)",
+        b"2026-12-11 10:03:00,-5,-6,-1.25\n",
+        4,
+    )
+    .await
+    .expect("copy csv");
+    assert_eq!(n, 1);
+    let err = copy_in_payload(
+        &client,
+        "COPY nums FROM STDIN WITH (FORMAT csv)",
+        b"2026-12-11 10:04:00,1,-2147483648,1.5\n",
+        1000,
+    )
+    .await
+    .expect_err("integer minimum in COPY csv");
+    assert!(
+        err_message(&err).contains("integer out of range"),
+        "{err:?}"
+    );
+    assert_eq!(count(&client, "nums").await, 3);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_narrow_types_binary_widths_and_stdout() {
+    let (addr, server, engine) = start_server(100_000).await;
+    engine
+        .execute("CREATE TABLE nums (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL)")
+        .expect("create nums");
+    let client = connect(addr).await;
+
+    fn field(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    // Binary COPY IN at PG widths: ts i64, s i16, i i32, r f32.
+    let mut payload = binary_header();
+    payload.extend_from_slice(&4i16.to_be_bytes());
+    field(&mut payload, &850_298_402_000_000i64.to_be_bytes());
+    field(&mut payload, &(-32767i16).to_be_bytes());
+    field(&mut payload, &(-42i32).to_be_bytes());
+    field(&mut payload, &0.25f32.to_be_bytes());
+    payload.extend_from_slice(&(-1i16).to_be_bytes());
+    let n = copy_in_payload(
+        &client,
+        "COPY nums FROM STDIN WITH (FORMAT binary)",
+        &payload,
+        5,
+    )
+    .await
+    .expect("copy binary");
+    assert_eq!(n, 1);
+    let rows = simple_rows(&client, "SELECT s, i, r FROM nums").await;
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("-32767".to_string()),
+            Some("-42".to_string()),
+            Some("0.25".to_string())
+        ]]
+    );
+
+    // A 4-byte SMALLINT field is a width error, not a silent
+    // truncation, and lands nothing.
+    let mut bad = binary_header();
+    bad.extend_from_slice(&4i16.to_be_bytes());
+    field(&mut bad, &850_298_402_000_000i64.to_be_bytes());
+    bad.extend_from_slice(&4i32.to_be_bytes());
+    bad.extend_from_slice(&7i32.to_be_bytes());
+    field(&mut bad, &42i32.to_be_bytes());
+    field(&mut bad, &1.0f32.to_be_bytes());
+    bad.extend_from_slice(&(-1i16).to_be_bytes());
+    let err = copy_in_payload(
+        &client,
+        "COPY nums FROM STDIN WITH (FORMAT binary)",
+        &bad,
+        1000,
+    )
+    .await
+    .expect_err("4-byte smallint field must error");
+    assert!(err_message(&err).contains("smallint"), "{err:?}");
+    assert_eq!(count(&client, "nums").await, 1);
+
+    // COPY TO text: real renders via shortest f32 text.
+    let mut raw = RawConn::connect(addr).await;
+    let (data, tags) = raw.simple_query("COPY nums TO STDOUT").await;
+    let text = String::from_utf8(data).expect("utf8");
+    assert!(text.contains("\t0.25\n"), "{text:?}");
+    assert_eq!(tags, vec!["COPY 1".to_string()]);
+
+    // COPY TO binary: field lengths are the PG widths (8, 2, 4, 4)
+    // and the narrow payloads are byte-exact.
+    let (data, tags) = raw
+        .simple_query("COPY nums TO STDOUT WITH (FORMAT binary)")
+        .await;
+    assert_eq!(tags, vec!["COPY 1".to_string()]);
+    assert!(data.starts_with(b"PGCOPY\n\xff\r\n\0"), "{data:?}");
+    let mut i = 19usize; // signature (11) + flags (4) + header-extension length (4)
+    let ncols = i16::from_be_bytes(data[i..i + 2].try_into().expect("ncols"));
+    i += 2;
+    assert_eq!(ncols, 4);
+    let mut lens = Vec::new();
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..ncols {
+        let len = i32::from_be_bytes(data[i..i + 4].try_into().expect("len"));
+        i += 4;
+        lens.push(len);
+        if len >= 0 {
+            bodies.push(data[i..i + len as usize].to_vec());
+            i += len as usize;
+        } else {
+            bodies.push(Vec::new());
+        }
+    }
+    assert_eq!(lens, vec![8, 2, 4, 4]);
+    assert_eq!(bodies[1], (-32767i16).to_be_bytes().to_vec());
+    assert_eq!(bodies[2], (-42i32).to_be_bytes().to_vec());
+    assert_eq!(bodies[3], 0.25f32.to_be_bytes().to_vec());
+
+    server.shutdown().await;
+}

@@ -5657,14 +5657,20 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
     let kind = match def.func {
         AggFunc::Count => AggKind::Count(0),
         AggFunc::Sum => {
-            if def.ty == SqlType::Float {
+            // sum(real) accumulates in f64 and rounds to f32 at
+            // finalize/append (§8.3 D16 deviation); sum(float) in f64;
+            // integer-family sums accumulate i128 (PG widens to bigint).
+            if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 AggKind::SumFloat(0.0, 0)
             } else {
                 AggKind::SumLong(0, 0)
             }
         }
         AggFunc::Avg => {
-            if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Float)) {
+            if matches!(
+                def.arg.as_ref().map(|a| a.ty()),
+                Some(SqlType::Float) | Some(SqlType::Real)
+            ) {
                 AggKind::AvgFloat(0.0, 0)
             } else {
                 AggKind::AvgLong(0, 0)
@@ -6334,27 +6340,30 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
     match def.func {
         AggFunc::Count => Acc::Count(0),
         AggFunc::Sum => {
-            if def.ty == SqlType::Float {
+            if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 Acc::SumFloat(0.0, 0)
             } else {
                 Acc::SumLong(0, 0)
             }
         }
         AggFunc::Avg => {
-            if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Float)) {
+            if matches!(
+                def.arg.as_ref().map(|a| a.ty()),
+                Some(SqlType::Float) | Some(SqlType::Real)
+            ) {
                 Acc::AvgFloat(0.0, 0)
             } else {
                 Acc::AvgLong(0, 0)
             }
         }
         AggFunc::Min => match def.ty {
-            SqlType::Float => Acc::MinMaxF(None, false),
+            SqlType::Float | SqlType::Real => Acc::MinMaxF(None, false),
             SqlType::Timestamp => Acc::MinMaxTS(None, false),
             SqlType::Bool => Acc::MinMaxB(None, false),
             _ => Acc::MinMaxI(None, false),
         },
         AggFunc::Max => match def.ty {
-            SqlType::Float => Acc::MinMaxF(None, true),
+            SqlType::Float | SqlType::Real => Acc::MinMaxF(None, true),
             SqlType::Timestamp => Acc::MinMaxTS(None, true),
             SqlType::Bool => Acc::MinMaxB(None, true),
             _ => Acc::MinMaxI(None, true),
@@ -9581,12 +9590,27 @@ fn vector_to_result_column(
         Vector::BoolSlice(s) => ResultColumn::Bool(s.iter().map(|&b| Some(b != 0)).collect()),
         Vector::BoolVec(s) => ResultColumn::Bool(s.clone()),
         Vector::BoolOptSlice(s) => ResultColumn::Bool(s.to_vec()),
+        Vector::ShortSlice(s) => ResultColumn::Short(
+            s.iter()
+                .map(|&x| if x == SHORT_NULL { None } else { Some(x) })
+                .collect(),
+        ),
+        Vector::IntSlice(s) => ResultColumn::Int(
+            s.iter()
+                .map(|&x| if x == INT_NULL { None } else { Some(x) })
+                .collect(),
+        ),
         Vector::LongSlice(s) => ResultColumn::Long(
             s.iter()
                 .map(|&x| if x == LONG_NULL { None } else { Some(x) })
                 .collect(),
         ),
         Vector::LongVec(s) => ResultColumn::Long(s.clone()),
+        Vector::RealSlice(s) => ResultColumn::Real(
+            s.iter()
+                .map(|&x| if x.is_nan() { None } else { Some(x) })
+                .collect(),
+        ),
         Vector::FloatSlice(s) => ResultColumn::Float(
             s.iter()
                 .map(|&x| if x.is_nan() { None } else { Some(x) })
@@ -9605,7 +9629,10 @@ fn vector_to_result_column(
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
+        (ResultColumn::Short(_), SqlType::Short) => true,
+        (ResultColumn::Int(_), SqlType::Int) => true,
         (ResultColumn::Long(_), SqlType::Long) => true,
+        (ResultColumn::Real(_), SqlType::Real) => true,
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Text(_), _) => expected_text,
@@ -9640,6 +9667,33 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             *v = out;
         }
         ResultColumn::Long(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, &x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x);
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Short(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, &x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x);
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Int(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, &x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x);
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Real(v) => {
             let mut out = Vec::with_capacity(kept);
             for (i, &x) in v.iter().enumerate() {
                 if mask.get(i).copied().unwrap_or(false) {
@@ -9805,7 +9859,10 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
         }
         match (d, s) {
             (ResultColumn::Bool(a), ResultColumn::Bool(mut b)) => a.append(&mut b),
+            (ResultColumn::Short(a), ResultColumn::Short(mut b)) => a.append(&mut b),
+            (ResultColumn::Int(a), ResultColumn::Int(mut b)) => a.append(&mut b),
             (ResultColumn::Long(a), ResultColumn::Long(mut b)) => a.append(&mut b),
+            (ResultColumn::Real(a), ResultColumn::Real(mut b)) => a.append(&mut b),
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
@@ -9860,6 +9917,21 @@ fn gather_result_columns(
                     .map(|&p| b.get(p as usize).copied().flatten())
                     .collect(),
             ),
+            ResultColumn::Short(b) => ResultColumn::Short(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Int(b) => ResultColumn::Int(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Real(b) => ResultColumn::Real(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
             ResultColumn::Float(b) => ResultColumn::Float(
                 perm.iter()
                     .map(|&p| b.get(p as usize).copied().flatten())
@@ -9901,6 +9973,30 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                 }
             }
             ResultColumn::Long(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Short(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Int(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Real(v) => {
                 if offset > 0 {
                     v.drain(0..offset.min(v.len()));
                 }
@@ -10980,8 +11076,11 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
     matches!(
         (col, ty),
         (RelCol::Bool(_), SqlType::Bool)
-            | (RelCol::Long(_), SqlType::Long)
-            | (RelCol::Float(_), SqlType::Float)
+            | (
+                RelCol::Long(_),
+                SqlType::Long | SqlType::Short | SqlType::Int
+            )
+            | (RelCol::Float(_), SqlType::Float | SqlType::Real)
             | (RelCol::Timestamp(_), SqlType::Timestamp)
             | (
                 RelCol::Symbol(_),
@@ -11017,6 +11116,37 @@ fn relcol_to_result_column(
             v.iter()
                 .take(n)
                 .map(|&x| if x.is_nan() { None } else { Some(x) })
+                .collect(),
+        ),
+        // Widened materialised columns convert back to the narrow
+        // result types (range-checked; out-of-range declines so the
+        // caller falls back to the checked generic path).
+        (RelCol::Long(v), SqlType::Short) => {
+            let mut out = Vec::with_capacity(n.min(v.len()));
+            for &x in v.iter().take(n) {
+                if x == LONG_NULL {
+                    out.push(None);
+                } else {
+                    out.push(Some(checked_short(x).ok()?));
+                }
+            }
+            ResultColumn::Short(out)
+        }
+        (RelCol::Long(v), SqlType::Int) => {
+            let mut out = Vec::with_capacity(n.min(v.len()));
+            for &x in v.iter().take(n) {
+                if x == LONG_NULL {
+                    out.push(None);
+                } else {
+                    out.push(Some(checked_int(x).ok()?));
+                }
+            }
+            ResultColumn::Int(out)
+        }
+        (RelCol::Float(v), SqlType::Real) => ResultColumn::Real(
+            v.iter()
+                .take(n)
+                .map(|&x| if x.is_nan() { None } else { Some(x as f32) })
                 .collect(),
         ),
         (RelCol::Timestamp(v), SqlType::Timestamp) => ResultColumn::Timestamp(
@@ -11594,12 +11724,21 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Long | SqlType::Null => RelCol::Long(
+        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => RelCol::Long(
             vals.iter()
                 .map(|v| match v {
                     Value::Long(x) => *x,
                     Value::Float(f) => *f as i64,
                     _ => LONG_NULL,
+                })
+                .collect(),
+        ),
+        SqlType::Real => RelCol::Float(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Float(f) => f64::from(*f as f32),
+                    Value::Long(x) => f64::from(*x as f32),
+                    _ => f64::NAN,
                 })
                 .collect(),
         ),
@@ -12799,7 +12938,7 @@ fn compute_window_column_fast(
                         }
                     }
                 }
-                AggFunc::Sum if def.ty == SqlType::Float => {
+                AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
                     let Some(arg) = &arg_col else {
                         return None;
                     };
@@ -13244,7 +13383,7 @@ fn compute_window_columns_generic(
                             }
                         }
                     }
-                    AggFunc::Sum if def.ty == SqlType::Float => {
+                    AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
                         let mut pref = vec![0f64; m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
@@ -13904,6 +14043,9 @@ fn parted_direct_agg(
     enum RunView<'a> {
         F(&'a [f64]),
         I(&'a [i64], i64),
+        S(&'a [i16]),
+        I32(&'a [i32]),
+        R(&'a [f32]),
         B(&'a [u8]),
         Sym(&'a [u32]),
         None,
@@ -13918,11 +14060,9 @@ fn parted_direct_agg(
         Some(ColumnSlice::Timestamp(v)) => RunView::I(sub(v, range), i64::MIN),
         Some(ColumnSlice::Bool(v)) => RunView::B(sub(v, range)),
         Some(ColumnSlice::Symbol(v)) => RunView::Sym(sub(v, range)),
-        // Short/Int/Real aggregate kernels are task N2; the types
-        // are unreachable from DDL until then.
-        Some(ColumnSlice::Short(_)) | Some(ColumnSlice::Int(_)) | Some(ColumnSlice::Real(_)) => {
-            RunView::None
-        }
+        Some(ColumnSlice::Short(v)) => RunView::S(sub(v, range)),
+        Some(ColumnSlice::Int(v)) => RunView::I32(sub(v, range)),
+        Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -13930,16 +14070,19 @@ fn parted_direct_agg(
             let n: u64 = match &view {
                 RunView::None | RunView::B(_) => run_len as u64,
                 RunView::F(v) => v.iter().filter(|x| !x.is_nan()).count() as u64,
+                RunView::R(v) => v.iter().filter(|x| !x.is_nan()).count() as u64,
                 RunView::I(v, null) => v.iter().filter(|x| *x != null).count() as u64,
+                RunView::S(v) => v.iter().filter(|x| **x != SHORT_NULL).count() as u64,
+                RunView::I32(v) => v.iter().filter(|x| **x != INT_NULL).count() as u64,
                 RunView::Sym(v) => v.iter().filter(|x| **x != SYMBOL_NULL).count() as u64,
             };
             finalize_acc(&Acc::Count(n))
         }
         AggFunc::Sum | AggFunc::Avg => {
             let float_target = if def.func == AggFunc::Sum {
-                def.ty == SqlType::Float
+                matches!(def.ty, SqlType::Float | SqlType::Real)
             } else {
-                arg_ty == Some(SqlType::Float)
+                matches!(arg_ty, Some(SqlType::Float) | Some(SqlType::Real))
             };
             if float_target {
                 let (mut sum, mut n) = (0f64, 0u64);
@@ -13952,10 +14095,34 @@ fn parted_direct_agg(
                             }
                         }
                     }
+                    RunView::R(v) => {
+                        for &x in *v {
+                            if !x.is_nan() {
+                                sum += f64::from(x);
+                                n += 1;
+                            }
+                        }
+                    }
                     RunView::I(v, null) => {
                         for &x in *v {
                             if x != *null {
                                 sum += x as f64;
+                                n += 1;
+                            }
+                        }
+                    }
+                    RunView::S(v) => {
+                        for &x in *v {
+                            if x != SHORT_NULL {
+                                sum += f64::from(x);
+                                n += 1;
+                            }
+                        }
+                    }
+                    RunView::I32(v) => {
+                        for &x in *v {
+                            if x != INT_NULL {
+                                sum += f64::from(x);
                                 n += 1;
                             }
                         }
@@ -13973,6 +14140,22 @@ fn parted_direct_agg(
                     RunView::I(v, null) => {
                         for &x in *v {
                             if x != *null {
+                                sum += i128::from(x);
+                                n += 1;
+                            }
+                        }
+                    }
+                    RunView::S(v) => {
+                        for &x in *v {
+                            if x != SHORT_NULL {
+                                sum += i128::from(x);
+                                n += 1;
+                            }
+                        }
+                    }
+                    RunView::I32(v) => {
+                        for &x in *v {
+                            if x != INT_NULL {
                                 sum += i128::from(x);
                                 n += 1;
                             }
@@ -13997,7 +14180,7 @@ fn parted_direct_agg(
         }
         AggFunc::Min | AggFunc::Max => {
             let is_max = def.func == AggFunc::Max;
-            if def.ty == SqlType::Float {
+            if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 let mut best: Option<f64> = None;
                 let mut consider = |x: f64| {
                     let replace = match best {
@@ -14026,6 +14209,27 @@ fn parted_direct_agg(
                         for &x in *v {
                             if x != *null {
                                 consider(x as f64);
+                            }
+                        }
+                    }
+                    RunView::R(v) => {
+                        for &x in *v {
+                            if !x.is_nan() {
+                                consider(f64::from(x));
+                            }
+                        }
+                    }
+                    RunView::S(v) => {
+                        for &x in *v {
+                            if x != SHORT_NULL {
+                                consider(f64::from(x));
+                            }
+                        }
+                    }
+                    RunView::I32(v) => {
+                        for &x in *v {
+                            if x != INT_NULL {
+                                consider(f64::from(x));
                             }
                         }
                     }
@@ -14060,6 +14264,20 @@ fn parted_direct_agg(
                         for &x in *v {
                             if x != *null {
                                 merge_best_i(&mut best, is_max, Some(x));
+                            }
+                        }
+                    }
+                    RunView::S(v) => {
+                        for &x in *v {
+                            if x != SHORT_NULL {
+                                merge_best_i(&mut best, is_max, Some(i64::from(x)));
+                            }
+                        }
+                    }
+                    RunView::I32(v) => {
+                        for &x in *v {
+                            if x != INT_NULL {
+                                merge_best_i(&mut best, is_max, Some(i64::from(x)));
                             }
                         }
                     }
@@ -16415,8 +16633,13 @@ impl RelCol {
     fn empty_like(ty: SqlType) -> RelCol {
         match ty {
             SqlType::Bool => RelCol::Bool(Vec::new()),
-            SqlType::Long | SqlType::Null => RelCol::Long(Vec::new()),
-            SqlType::Float => RelCol::Float(Vec::new()),
+            // Materialised relations carry Short/Int widened to Long
+            // and Real widened to Float (sentinel-mapped); the declared
+            // SqlType converts back at result time.
+            SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => {
+                RelCol::Long(Vec::new())
+            }
+            SqlType::Real | SqlType::Float => RelCol::Float(Vec::new()),
             SqlType::Symbol => RelCol::Symbol(Vec::new()),
             SqlType::Timestamp => RelCol::Timestamp(Vec::new()),
             SqlType::Text => RelCol::Text(Vec::new()),
@@ -18317,11 +18540,14 @@ impl GatheredCol {
     fn null_for(ty: SqlType, n: usize) -> GatheredCol {
         match ty {
             SqlType::Bool => GatheredCol::BoolOpt(vec![None; n]),
-            SqlType::Float => GatheredCol::Float(vec![f64::NAN; n]),
+            SqlType::Real | SqlType::Float => GatheredCol::Float(vec![f64::NAN; n]),
             SqlType::Symbol => GatheredCol::Symbol(vec![SYMBOL_NULL; n]),
             SqlType::Timestamp => GatheredCol::Timestamp(vec![i64::MIN; n]),
             SqlType::Text => GatheredCol::Text(vec![None; n]),
-            SqlType::Long | SqlType::Null => GatheredCol::Long(vec![LONG_NULL; n]),
+            // Join-gathered columns stay widened (see RelCol).
+            SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => {
+                GatheredCol::Long(vec![LONG_NULL; n])
+            }
         }
     }
 

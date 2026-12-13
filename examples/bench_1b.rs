@@ -1073,6 +1073,18 @@ fn cell_str(col: &ResultColumn, i: usize) -> String {
             Some(x) => x.to_string(),
             None => "NULL".into(),
         },
+        ResultColumn::Short(v) => match v[i] {
+            Some(x) => x.to_string(),
+            None => "NULL".into(),
+        },
+        ResultColumn::Int(v) => match v[i] {
+            Some(x) => x.to_string(),
+            None => "NULL".into(),
+        },
+        ResultColumn::Real(v) => match v[i] {
+            Some(x) => format!("f{:08x}", x.to_bits()),
+            None => "NULL".into(),
+        },
         ResultColumn::Float(v) => match v[i] {
             Some(x) => format!("f{:016x}", x.to_bits()),
             None => "NULL".into(),
@@ -1191,6 +1203,18 @@ fn result_summary(rs: &ResultSet) -> String {
                 out.push_str(&format!(" c{}_n={}", j, nn));
             }
             ResultColumn::Bool(v) => {
+                let nn = v.iter().filter(|x| x.is_some()).count();
+                out.push_str(&format!(" c{}_n={}", j, nn));
+            }
+            ResultColumn::Short(v) => {
+                let nn = v.iter().filter(|x| x.is_some()).count();
+                out.push_str(&format!(" c{}_n={}", j, nn));
+            }
+            ResultColumn::Int(v) => {
+                let nn = v.iter().filter(|x| x.is_some()).count();
+                out.push_str(&format!(" c{}_n={}", j, nn));
+            }
+            ResultColumn::Real(v) => {
                 let nn = v.iter().filter(|x| x.is_some()).count();
                 out.push_str(&format!(" c{}_n={}", j, nn));
             }

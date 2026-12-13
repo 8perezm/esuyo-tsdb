@@ -314,3 +314,95 @@ fn wal_sync_policies_all_durable_across_reopen() {
         wal.close().expect("close");
     }
 }
+
+/// WAL codec round-trip for the numeric types (design §15 task N2
+/// proving area "WAL replay"): schema-only records carry
+/// Short/Int/Real column types, data records carry the narrow
+/// payloads with in-band NULL sentinels, across reopen.
+#[test]
+fn wal_numeric_schema_and_data_roundtrip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal_dir = dir.path().join("wal");
+    let schema = vec![
+        ColumnDef::new("ts", ColumnType::Timestamp).expect("col"),
+        ColumnDef::new("s", ColumnType::Short).expect("col"),
+        ColumnDef::new("i", ColumnType::Int).expect("col"),
+        ColumnDef::new("r", ColumnType::Real).expect("col"),
+        ColumnDef::new("ln", ColumnType::Long).expect("col"),
+        ColumnDef::new("f", ColumnType::Float).expect("col"),
+    ];
+    let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("open wal");
+    wal.append(
+        RecordKind::CreateTable {
+            name: "nums".to_string(),
+            schema,
+            cluster_by: None,
+        },
+        1,
+    )
+    .expect("create");
+    wal.append(
+        RecordKind::Append {
+            table: "nums".to_string(),
+            date: Date::new(2026, 12, 11).expect("date"),
+            start_row: 0,
+            columns: vec![
+                ColumnData::Timestamp(vec![100, 200]),
+                ColumnData::Short(vec![7, i16::MIN]),
+                ColumnData::Int(vec![42, i32::MIN]),
+                ColumnData::Real(vec![1.5, f32::NAN]),
+                ColumnData::Long(vec![-9, i64::MIN]),
+                ColumnData::Float(vec![2.5, f64::NAN]),
+            ],
+        },
+        1,
+    )
+    .expect("append");
+    wal.close().expect("close");
+
+    let wal2 = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("reopen wal");
+    let all = wal2.read_from(0, 10).expect("range");
+    assert_eq!(all.len(), 2);
+    match &all[0].kind {
+        RecordKind::CreateTable { schema: got, .. } => {
+            let tys: Vec<ColumnType> = got.iter().map(|c| c.ty).collect();
+            assert_eq!(
+                tys,
+                vec![
+                    ColumnType::Timestamp,
+                    ColumnType::Short,
+                    ColumnType::Int,
+                    ColumnType::Real,
+                    ColumnType::Long,
+                    ColumnType::Float,
+                ]
+            );
+        }
+        other => panic!("expected CreateTable, got {other:?}"),
+    }
+    match &all[1].kind {
+        RecordKind::Append { columns, .. } => {
+            match &columns[1] {
+                ColumnData::Short(v) => assert_eq!(v, &vec![7, i16::MIN]),
+                o => panic!("expected Short payload, got {o:?}"),
+            }
+            match &columns[2] {
+                ColumnData::Int(v) => assert_eq!(v, &vec![42, i32::MIN]),
+                o => panic!("expected Int payload, got {o:?}"),
+            }
+            match &columns[3] {
+                ColumnData::Real(v) => {
+                    assert_eq!(v[0].to_bits(), 1.5f32.to_bits());
+                    assert!(v[1].is_nan(), "real NULL sentinel survives");
+                }
+                o => panic!("expected Real payload, got {o:?}"),
+            }
+            match &columns[4] {
+                ColumnData::Long(v) => assert_eq!(v, &vec![-9, i64::MIN]),
+                o => panic!("expected Long payload, got {o:?}"),
+            }
+        }
+        other => panic!("expected Append, got {other:?}"),
+    }
+    wal2.close().expect("close2");
+}
