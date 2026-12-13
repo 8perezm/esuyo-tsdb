@@ -201,6 +201,13 @@ impl Database {
     /// replicated engine's WAL replay runs afterwards (see
     /// `Engine::init_replication`) and reproduces any torn batch
     /// positionally.
+    ///
+    /// A *damaged* partition (bad `.schema`, missing/unreadable
+    /// column file) never fails the open: recovery skips it
+    /// byte-for-byte untouched, prints a warning naming it, and the
+    /// partition's report carries `skipped_error`; the same error
+    /// surfaces again on access to that partition, while every
+    /// other partition opens and reads normally.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
@@ -225,7 +232,17 @@ impl Database {
             lock_guard: Mutex::new(Some(guard)),
         };
         if !read_only {
-            db.recover_all()?;
+            let reports = db.recover_all()?;
+            for report in &reports {
+                if let Some(error) = &report.skipped_error {
+                    eprintln!(
+                        "warning: recovery skipped damaged partition {}: {error} \
+                         — left untouched; the error will surface on access \
+                         to that partition",
+                        report.path.display()
+                    );
+                }
+            }
         }
         Ok(db)
     }
@@ -437,7 +454,10 @@ impl Database {
     fn root_subdirs(&self) -> Result<Vec<PathBuf>> {
         let mut dirs = Vec::new();
         for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
+            // A single unreadable entry must not fail discovery of
+            // every other directory (recovery-on-open reports the
+            // damage per partition instead).
+            let Ok(entry) = entry else { continue };
             if entry.path().is_dir() {
                 dirs.push(entry.path());
             }
@@ -450,13 +470,28 @@ impl Database {
     /// partition `.schema` file found on disk.
     pub fn table(&self, name: &str) -> Result<Table> {
         validate_name(name)?;
+        // A damaged partition (unreadable/corrupt `.schema`) must
+        // not hide a healthy partition of the same table behind it:
+        // skip bad schemas while searching for a readable one, and
+        // only surface the damage when NO partition carries a
+        // readable schema. Accessing the damaged partition itself
+        // (via `Table::partition`) still returns the schema error.
+        let mut first_schema_error: Option<Error> = None;
         for date_dir in self.root_subdirs()? {
             let schema_path = date_dir.join(name).join(".schema");
             // A torn (empty) `.schema` from a kill during partition
             // creation carries no schema; skip it and let a complete
             // partition (or WAL replay of `CreateTable`) supply one.
             if schema_path.exists() && !schema_file_is_empty(&schema_path) {
-                let schema = read_schema_file(&schema_path)?;
+                let schema = match read_schema_file(&schema_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if first_schema_error.is_none() {
+                            first_schema_error = Some(e);
+                        }
+                        continue;
+                    }
+                };
                 let mut table = Table::new(
                     self.root.clone(),
                     name.to_string(),
@@ -474,7 +509,10 @@ impl Database {
                 return Ok(table);
             }
         }
-        Err(Error::TableNotFound(name.to_string()))
+        match first_schema_error {
+            Some(e) => Err(e),
+            None => Err(Error::TableNotFound(name.to_string())),
+        }
     }
 
     /// Names of all discoverable tables (those with at least one partition
@@ -482,8 +520,13 @@ impl Database {
     pub fn tables(&self) -> Result<Vec<String>> {
         let mut names = BTreeSet::new();
         for date_dir in self.root_subdirs()? {
-            for entry in fs::read_dir(&date_dir)? {
-                let entry = entry?;
+            // One unreadable date directory must not fail discovery
+            // of every other table.
+            let Ok(entries) = fs::read_dir(&date_dir) else {
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else { continue };
                 let schema_path = entry.path().join(".schema");
                 if entry.path().is_dir()
                     && schema_path.exists()
@@ -522,6 +565,7 @@ impl Database {
                 discarded_attrs: false,
                 discarded_gidx: Vec::new(),
                 quarantined_files: Vec::new(),
+                skipped_error: None,
             });
         }
         let schema_path = path.join(".schema");
@@ -539,6 +583,7 @@ impl Database {
                 discarded_attrs: false,
                 discarded_gidx: Vec::new(),
                 quarantined_files: Vec::new(),
+                skipped_error: None,
             });
         };
         recover_partition_dir(&path, &schema)
@@ -546,7 +591,20 @@ impl Database {
 
     /// Recover every partition under the root from torn appends,
     /// returning one report per partition directory found.
+    ///
+    /// A damaged partition (bad `.schema`, missing/unreadable
+    /// column file, any other per-partition recovery error) does
+    /// NOT fail the whole pass: it is skipped byte-for-byte
+    /// untouched and reported with `skipped_error` set, so one bad
+    /// partition can never stop the database — or its other
+    /// partitions — from opening. The error surfaces again on
+    /// access to that partition. (An explicit
+    /// [`Database::recover_partition`] call for one partition still
+    /// returns the error directly.) Only root-level failures
+    /// (the root itself unreadable) and the read-only refusal
+    /// propagate as `Err`.
     pub fn recover_all(&self) -> Result<Vec<RecoveryReport>> {
+        self.ensure_writable()?;
         let mut reports = Vec::new();
         for date_dir in self.root_subdirs()? {
             let date_name = match date_dir.file_name().and_then(|n| n.to_str()) {
@@ -556,13 +614,41 @@ impl Database {
             let Ok(date) = crate::types::Date::parse(&date_name) else {
                 continue;
             };
-            for entry in fs::read_dir(&date_dir)? {
-                let entry = entry?;
+            let entries = match fs::read_dir(&date_dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    reports.push(RecoveryReport::skipped(
+                        date_dir.clone(),
+                        format!(
+                            "cannot read partition directory {}: {e}",
+                            date_dir.display()
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(en) => en,
+                    Err(e) => {
+                        reports.push(RecoveryReport::skipped(
+                            date_dir.clone(),
+                            format!("cannot read entry in {}: {e}", date_dir.display()),
+                        ));
+                        continue;
+                    }
+                };
                 if !entry.path().is_dir() || !entry.path().join(".schema").exists() {
                     continue;
                 }
                 if let Ok(table_name) = entry.file_name().into_string() {
-                    reports.push(self.recover_partition(&table_name, date)?);
+                    let partition_path = date_dir.join(&table_name);
+                    match self.recover_partition(&table_name, date) {
+                        Ok(report) => reports.push(report),
+                        Err(e) => {
+                            reports.push(RecoveryReport::skipped(partition_path, e.to_string()))
+                        }
+                    }
                 }
             }
         }

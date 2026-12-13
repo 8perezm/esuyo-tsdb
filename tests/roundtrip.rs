@@ -273,8 +273,11 @@ fn torn_empty_schema_file_is_tolerated_and_rewritten() -> Result<()> {
         assert_eq!(p_day.row_count()?, 1);
     }
 
-    // Failure case: a NON-empty corrupt `.schema` is still a hard error
-    // (tolerance is scoped to the 0-byte torn-create remnant only).
+    // Failure case: a NON-empty corrupt `.schema` still surfaces its
+    // error ON ACCESS (tolerance is scoped to the 0-byte torn-create
+    // remnant only) — but it must NOT fail the whole database open:
+    // recovery-on-open skips the damaged partition untouched and
+    // reports it, while other partitions open normally.
     {
         let bad_root = dir.path().join("bad-db");
         let bad_dir = bad_root.join(torn_day).join("trades");
@@ -283,11 +286,19 @@ fn torn_empty_schema_file_is_tolerated_and_rewritten() -> Result<()> {
         let db = Database::open(&bad_root)?;
         assert!(
             db.table("trades").is_err(),
-            "corrupt non-empty .schema must error, got Ok"
+            "corrupt non-empty .schema must error on access, got Ok"
         );
+        let reports = db.recover_all()?;
         assert!(
-            db.recover_all().is_err(),
-            "recover_all must error on corrupt non-empty .schema"
+            reports
+                .iter()
+                .any(|r| r.path == bad_dir && r.skipped_error.is_some()),
+            "recover_all must report the skipped damaged partition: {reports:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(bad_dir.join(".schema"))?,
+            "not-a-schema-line\n",
+            "skipped partition must be left untouched"
         );
     }
     Ok(())

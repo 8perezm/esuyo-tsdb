@@ -14,6 +14,20 @@ use esuyo_tsdb::{
     LogRecord, QueryResult, RecordKind, ReplConfig, ReplState, Value, Wal, WalConfig, WalSync,
 };
 
+/// Serialize this file's tests. `server_refuses_...` forks child
+/// processes (lock-holder test binary, `esuyo-server`); between
+/// fork and exec the child briefly shares this process's open file
+/// descriptions, so a concurrently running test that drops and
+/// re-opens a database on the same root can see its `<root>/.lock`
+/// `try_lock` fail (`WouldBlock`) against the still-shared locked
+/// description and open read-only. Serializing the file removes
+/// that fork-window race deterministically.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ts(ns: i64) -> i64 {
     1_765_440_000_000_000_000 + ns
 }
@@ -112,6 +126,7 @@ fn snapshot_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
 // ---------------------------------------------------------------------
 #[test]
 fn standalone_reopen_recovers_torn_columns() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     {
@@ -167,6 +182,7 @@ fn standalone_reopen_recovers_torn_columns() {
 /// byte-identical.
 #[test]
 fn healthy_store_repeated_reopens_leave_files_byte_identical() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     {
@@ -200,14 +216,18 @@ fn healthy_store_repeated_reopens_leave_files_byte_identical() {
 }
 
 // ---------------------------------------------------------------------
-// Continuation 1: a missing column file beside nonempty columns must
-// fail loudly and modify NOTHING (recovery must never be the thing
-// that destroys data).
+// Continuation 1: a missing column file beside nonempty columns
+// makes recovery SKIP that partition and modify NOTHING (recovery
+// must never be the thing that destroys data), while the rest of
+// the database opens normally.
 // ---------------------------------------------------------------------
 #[test]
-fn missing_column_file_open_errors_and_modifies_nothing() {
+fn missing_column_file_partition_skipped_others_open() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
+    let good_date = Date::new(2026, 12, 11).expect("date");
+    let bad_date = Date::new(2026, 12, 12).expect("date");
     {
         let engine = Engine::open(&root).expect("open");
         engine
@@ -218,21 +238,47 @@ fn missing_column_file_open_errors_and_modifies_nothing() {
                 "INSERT INTO trades VALUES \
                  ('2026-12-11 10:00:00','AAPL',1.5),('2026-12-11 10:00:01','MSFT',2.5)",
             )
-            .expect("insert");
+            .expect("insert good");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12 09:00:00','NVDA',3.5)")
+            .expect("insert bad");
     }
-    let part = root.join("2026.12.11").join("trades");
-    std::fs::remove_file(part.join("px")).expect("delete px column file");
+    let bad_part = root.join("2026.12.12").join("trades");
+    std::fs::remove_file(bad_part.join("px")).expect("delete px column file");
     let before = snapshot_tree(&root);
-    match Engine::open(&root) {
-        Err(Error::CorruptColumnFile(_)) => {}
-        Err(e) => panic!("missing column file must be CorruptColumnFile, got {e:?}"),
-        Ok(_) => panic!("missing column file beside nonempty columns must fail to open"),
-    }
+
+    // The whole database still opens.
+    let db = Database::open(&root).expect("open must skip the damaged partition");
     let after = snapshot_tree(&root);
     assert_eq!(
         after, before,
-        "refused recovery must leave every remaining file byte-identical"
+        "skipped recovery must leave every remaining file byte-identical"
     );
+    // The report names the skipped partition with its error.
+    let reports = db.recover_all().expect("recover_all must not fail overall");
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.path == bad_part && r.skipped_error.is_some()),
+        "skipped partition must be reported: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.path == bad_part || r.skipped_error.is_none()),
+        "healthy partition must not be skipped: {reports:?}"
+    );
+    // Access to the damaged partition surfaces the error...
+    let table = db.table("trades").expect("table handle");
+    let bad = table.partition(bad_date).expect("partition handle");
+    assert!(
+        matches!(bad.row_count(), Err(Error::CorruptColumnFile(_))),
+        "damaged partition access must surface CorruptColumnFile"
+    );
+    drop(bad);
+    // ...while the healthy partition reads normally.
+    let good = table.partition(good_date).expect("good partition");
+    assert_eq!(good.row_count().expect("good rows"), 2);
 }
 
 /// Continuation 1 (quarantine branch): truncating implausibly many
@@ -241,6 +287,7 @@ fn missing_column_file_open_errors_and_modifies_nothing() {
 /// `<col>.quarantine-*` file first instead of being deleted.
 #[test]
 fn implausible_truncation_quarantines_cut_bytes() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     {
@@ -316,6 +363,7 @@ fn implausible_truncation_quarantines_cut_bytes() {
 // ---------------------------------------------------------------------
 #[test]
 fn held_lock_second_open_is_read_only_and_skips_recovery() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     {
@@ -406,6 +454,7 @@ fn held_lock_second_open_is_read_only_and_skips_recovery() {
 
 #[test]
 fn second_open_same_process_shares_writer_lock() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let db1 = Database::open(&root).expect("db1");
@@ -428,6 +477,7 @@ fn second_open_same_process_shares_writer_lock() {
 /// a body/tail boundary divergence are rejected.
 #[test]
 fn sealed_overlap_large_body_replay_and_divergence() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, state) = repl_engine(dir.path(), Role::Replica, "r-sealed-big");
     let date = Date::new(2026, 12, 11).expect("date");
@@ -601,6 +651,7 @@ fn sealed_overlap_large_body_replay_and_divergence() {
 // ---------------------------------------------------------------------
 #[test]
 fn repl_dict_tail_loss_healed_by_replay() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     {
@@ -648,6 +699,7 @@ fn repl_dict_tail_loss_healed_by_replay() {
 /// indexes by in-order replay.
 #[test]
 fn repl_dict_multi_symbol_tail_loss_healed_in_order() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let syms = ["AAPL", "MSFT", "NVDA", "GOOG"];
@@ -693,6 +745,7 @@ fn repl_dict_multi_symbol_tail_loss_healed_in_order() {
 // ---------------------------------------------------------------------
 #[test]
 fn divergent_overlap_rejected_identical_overlap_ok() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, state) = repl_engine(dir.path(), Role::Replica, "r-div");
     engine
@@ -800,6 +853,7 @@ fn divergent_overlap_rejected_identical_overlap_ok() {
 /// keep positional verification.
 #[test]
 fn sealed_overlap_verification_across_reordering() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, state) = repl_engine(dir.path(), Role::Replica, "r-sealed");
     let date = Date::new(2026, 12, 11).expect("date");
@@ -882,6 +936,7 @@ fn sealed_overlap_verification_across_reordering() {
 // ---------------------------------------------------------------------
 #[test]
 fn attrs_missing_ts_key_does_not_persist_sorted_true() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let date = Date::new(2026, 12, 11).expect("date");
@@ -963,6 +1018,7 @@ fn attrs_missing_ts_key_does_not_persist_sorted_true() {
 #[cfg(feature = "fault-inject")]
 #[test]
 fn wal_append_fails_loudly_under_fsync_fault() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let wal = Wal::open(
         dir.path().join("wal"),
@@ -1001,6 +1057,7 @@ fn wal_append_fails_loudly_under_fsync_fault() {
 #[cfg(feature = "fault-inject")]
 #[test]
 fn create_snapshot_propagates_wal_sync_error() {
+    let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("node");
     let (engine, state) = repl_engine(&root, Role::Leader, "snap-fault");
@@ -1021,4 +1078,264 @@ fn create_snapshot_propagates_wal_sync_error() {
     wal.set_fault_fsync(false);
     esuyo_tsdb::repl::snapshot::create_snapshot(&engine, &state, &snap_dir)
         .expect("snapshot after disarm");
+}
+
+// ---------------------------------------------------------------------
+// Skip-on-open per damage kind: bad `.schema`, unreadable schema
+// file. (Missing column file: `missing_column_file_partition_
+// skipped_others_open` above.)
+// ---------------------------------------------------------------------
+#[test]
+fn bad_schema_partition_skipped_others_open() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let good_date = Date::new(2026, 12, 11).expect("date");
+    let bad_date = Date::new(2026, 12, 10).expect("earlier bad date");
+    {
+        let engine = Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00','AAPL',1.5)")
+            .expect("insert good");
+    }
+    // Bad partition sorts BEFORE the good one; discovery must skip
+    // its garbage schema and still find the table.
+    let bad_part = root.join("2026.12.10").join("trades");
+    std::fs::create_dir_all(&bad_part).expect("bad part dir");
+    std::fs::write(bad_part.join(".schema"), "not-a-schema-line\n").expect("bad schema");
+    std::fs::write(bad_part.join("ts"), [0u8; 8]).expect("bad ts");
+    let before = snapshot_tree(&bad_part);
+
+    let db = Database::open(&root).expect("open must skip the bad-schema partition");
+    assert_eq!(
+        snapshot_tree(&bad_part),
+        before,
+        "skipped partition must be left byte-for-byte untouched"
+    );
+    let reports = db.recover_all().expect("recover_all must not fail overall");
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.path == bad_part && r.skipped_error.is_some()),
+        "bad-schema partition must be reported skipped: {reports:?}"
+    );
+    // Table discovery skips the bad (earlier) partition and finds the good one.
+    let table = db.table("trades").expect("table via good partition");
+    assert_eq!(table.schema().len(), 3);
+    // Access to the damaged partition surfaces the schema error...
+    match table.partition(bad_date) {
+        Err(Error::InvalidSchemaFile(_)) => {}
+        other => panic!(
+            "bad-schema partition access must be InvalidSchemaFile, got {:?}",
+            other.map(|_| "Ok(partition)")
+        ),
+    }
+    // ...while the healthy partition reads normally.
+    assert_eq!(
+        table
+            .partition(good_date)
+            .expect("good")
+            .row_count()
+            .expect("rows"),
+        1
+    );
+    // An engine also opens (discovery does not fail the whole database).
+    drop(table);
+    drop(db);
+    let engine = Engine::open(&root).expect("engine open skips bad partition");
+    assert!(engine.is_on_disk());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_schema_partition_skipped_others_open() {
+    let _serial = serial();
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let good_date = Date::new(2026, 12, 11).expect("date");
+    let bad_date = Date::new(2026, 12, 12).expect("date");
+    {
+        let engine = Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00','AAPL',1.5)")
+            .expect("insert good");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12 09:00:00','NVDA',2.5)")
+            .expect("insert bad");
+    }
+    let bad_part = root.join("2026.12.12").join("trades");
+    let schema_path = bad_part.join(".schema");
+    std::fs::set_permissions(&schema_path, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 schema");
+
+    let db = Database::open(&root).expect("open must skip the unreadable partition");
+    let reports = db.recover_all().expect("recover_all must not fail overall");
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.path == bad_part && r.skipped_error.is_some()),
+        "unreadable-schema partition must be reported skipped: {reports:?}"
+    );
+    let table = db.table("trades").expect("table via good partition");
+    assert!(
+        table.partition(bad_date).is_err(),
+        "unreadable partition access must surface an error"
+    );
+    assert_eq!(
+        table
+            .partition(good_date)
+            .expect("good")
+            .row_count()
+            .expect("rows"),
+        1,
+        "healthy partition still reads"
+    );
+    drop(table);
+    drop(db);
+    std::fs::set_permissions(&schema_path, std::fs::Permissions::from_mode(0o644))
+        .expect("restore schema perms");
+}
+
+/// Replicated startup decision: WAL replay into a skipped (damaged)
+/// partition must NOT silently drop its records. Replay re-derives
+/// the damage on access and fails loudly without advancing
+/// `applied_seq`, so the engine refuses to open instead of losing
+/// log records past the damage.
+#[test]
+fn repl_replay_into_skipped_partition_fails_loudly() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("node");
+    {
+        let (engine, _state) = repl_engine(&root, Role::Leader, "r-skip-replay");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00','AAPL',1.5)")
+            .expect("insert (WAL-logged)");
+        // applied_seq is persisted lazily, so reopening replays the
+        // WAL records into the (now damaged) partition.
+    }
+    let part = root.join("2026.12.11").join("trades");
+    std::fs::remove_file(part.join("px")).expect("damage: remove px column");
+
+    let rcfg = ReplConfig {
+        node_id: "r-skip-replay".to_string(),
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg).expect("repl state");
+    let opts = EngineOptions {
+        replication: Some(state),
+        ..EngineOptions::default()
+    };
+    match Engine::open_with_options(&root, opts) {
+        Err(Error::CorruptColumnFile(_)) => {}
+        Err(e) => panic!("replay into skipped partition must fail loudly, got {e:?}"),
+        Ok(_) => panic!("replicated open must refuse instead of silently dropping WAL records"),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Server startup: refuse (non-zero exit, clear message) when a real
+// second process holds the data-directory writer lock. The holder
+// is this test binary re-exec'd as a child that opens the database
+// (taking the OS lock) and sleeps; the parent then launches the
+// real `esuyo-server` binary at the same data dir.
+// ---------------------------------------------------------------------
+#[test]
+fn lock_holder_child_process() {
+    let _serial = serial();
+    let Some(dir) = std::env::var_os("ESUYO_LOCK_HOLDER_DIR") else {
+        return; // not the child invocation: nothing to do
+    };
+    let root = std::path::PathBuf::from(dir);
+    let db = Database::open(&root).expect("holder child open");
+    assert!(
+        !db.is_read_only(),
+        "holder child must hold the writer lock (not read-only)"
+    );
+    std::fs::write(root.join("holder.ready"), "ready").expect("ready marker");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[test]
+fn server_refuses_start_when_data_dir_locked_by_other_process() {
+    let _serial = serial();
+    use std::process::{Command, Stdio};
+    if std::env::var_os("ESUYO_LOCK_HOLDER_DIR").is_some() {
+        return; // child invocation of the holder test, not the parent
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("store");
+    std::fs::create_dir_all(&root).expect("store dir");
+
+    // Real second process holding the writer lock.
+    let mut holder = Command::new(std::env::current_exe().expect("current exe"))
+        .args(["lock_holder_child_process", "--exact", "--nocapture"])
+        .env("ESUYO_LOCK_HOLDER_DIR", &root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lock holder child");
+    let ready = root.join("holder.ready");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lock holder child did not become ready"
+        );
+        assert!(
+            holder.try_wait().expect("holder poll").is_none(),
+            "lock holder child exited early"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Launch the real server at the locked data dir.
+    let mut server = Command::new(env!("CARGO_BIN_EXE_esuyo-server"))
+        .args(["--data-dir", root.to_str().expect("root path")])
+        .args(["--listen", "127.0.0.1:0"])
+        .args(["--auth", "trust"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn esuyo-server");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if server.try_wait().expect("server poll").is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "esuyo-server did not refuse the locked data dir (still running)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = server.wait_with_output().expect("server output");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    assert!(
+        !output.status.success(),
+        "server must exit non-zero on a locked data dir; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("refusing to start") && stderr.contains("locked by another process"),
+        "server refusal must be clear; stderr: {stderr}"
+    );
+    // With the holder gone the lock is free again: a writer open works.
+    let db = Database::open(&root).expect("open after holder exit");
+    assert!(!db.is_read_only(), "lock released with the holder process");
 }

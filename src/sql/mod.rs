@@ -159,7 +159,20 @@ impl Engine {
         for name in names {
             let (schema, cluster_by) = match self.backend() {
                 Backend::Disk { db } => {
-                    let table = db.table(&name)?;
+                    // A table whose every partition schema is damaged
+                    // (unreadable/corrupt `.schema`) is skipped with a
+                    // warning instead of failing the whole open: other
+                    // tables/partitions stay readable. Accessing the
+                    // skipped table then surfaces `TableNotFound` at
+                    // the catalog level (the precise schema error is
+                    // available via `Database::table`).
+                    let table = match db.table(&name) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("warning: skipping table {name:?} during discovery: {e}");
+                            continue;
+                        }
+                    };
                     (
                         table.schema().to_vec(),
                         table.cluster_by().map(str::to_string),
@@ -239,6 +252,17 @@ impl Engine {
             // read-only replicated open degrades to reads instead of
             // an immediate error (replay appends then fail loudly
             // with `Error::ReadOnly` at the table layer).
+            //
+            // Damaged partitions are skipped by `recover_all` (with
+            // `skipped_error` reports; the open already warned). WAL
+            // replay into a skipped partition must NOT silently drop
+            // its records: `apply_append` re-derives the damage on
+            // access (`CorruptColumnFile`/`InvalidSchemaFile` from
+            // `row_count_for_date`) and the error propagates out of
+            // `replay_wal` without advancing `applied_seq` — the
+            // engine refuses to open rather than lose log records.
+            // (In Raft mode the same applies when committed entries
+            // are re-applied after startup.)
             if let Backend::Disk { db } = self.backend() {
                 if !db.is_read_only() {
                     let _ = db.recover_all()?;
@@ -311,6 +335,16 @@ impl Engine {
     /// Whether this engine's tables live on disk.
     pub fn is_on_disk(&self) -> bool {
         self.backend.is_disk()
+    }
+
+    /// Whether this (disk) engine was opened read-only because
+    /// another process holds the data directory's writer lock.
+    /// In-memory engines are never read-only in this sense.
+    pub fn is_read_only(&self) -> bool {
+        match self.backend() {
+            Backend::Disk { db } => db.is_read_only(),
+            Backend::Mem { .. } => false,
+        }
     }
 
     /// The on-disk root, if this is an on-disk engine.

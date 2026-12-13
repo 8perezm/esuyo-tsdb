@@ -111,6 +111,14 @@ pub struct RecoveryReport {
     /// explain, the dropped bytes are copied here first (in the
     /// storage directory) instead of being deleted outright.
     pub quarantined_files: Vec<PathBuf>,
+    /// Damage that made recovery-on-open skip this partition
+    /// entirely (bad `.schema`, a missing/unreadable column file,
+    /// …): the partition was left byte-for-byte untouched and this
+    /// same error surfaces again on access to the partition.
+    /// `Database::recover_all` (and therefore `Database::open`)
+    /// collects these instead of failing the whole database: one
+    /// damaged partition must never stop the others from opening.
+    pub skipped_error: Option<String>,
 }
 
 impl RecoveryReport {
@@ -123,6 +131,16 @@ impl RecoveryReport {
             discarded_attrs: false,
             discarded_gidx: Vec::new(),
             quarantined_files: Vec::new(),
+            skipped_error: None,
+        }
+    }
+
+    /// Report for a partition recovery skipped because of damage
+    /// (see [`RecoveryReport::skipped_error`]): nothing was modified.
+    pub(crate) fn skipped(path: PathBuf, error: String) -> Self {
+        RecoveryReport {
+            skipped_error: Some(error),
+            ..RecoveryReport::empty(path)
         }
     }
 
@@ -838,7 +856,12 @@ impl Partition {
         let mut rows: Option<usize> = None;
         for column in &self.schema {
             let path = self.storage_dir.join(&column.name);
-            match fs::metadata(&path) {
+            // A missing column file counts as 0 rows (same invariant
+            // as recovery): all-missing/all-empty is a never-written
+            // partition (0 rows), but a missing file beside nonempty
+            // columns is corruption and surfaces via the mismatch
+            // check below instead of silently reading as fewer rows.
+            let count = match fs::metadata(&path) {
                 Ok(metadata) => {
                     let width = column.ty.width() as u64;
                     if !metadata.len().is_multiple_of(width) {
@@ -848,23 +871,31 @@ impl Partition {
                             metadata.len()
                         )));
                     }
-                    let count = (metadata.len() / width) as usize;
-                    match rows {
-                        None => rows = Some(count),
-                        Some(previous) if previous != count => {
-                            return Err(Error::CorruptColumnFile(format!(
-                                "column {:?} has {count} rows but earlier columns have {previous}",
-                                column.name
-                            )));
-                        }
-                        Some(_) => {}
-                    }
+                    (metadata.len() / width) as usize
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(e) => return Err(Error::Io(e)),
+            };
+            match rows {
+                None => rows = Some(count),
+                Some(previous) if previous != count => {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "column {:?} has {count} rows but earlier columns have {previous}",
+                        column.name
+                    )));
+                }
+                Some(_) => {}
             }
         }
         Ok(rows.unwrap_or_default())
+    }
+
+    /// Whether any present column file of this partition holds bytes
+    /// (missing-file corruption check for lazy column access).
+    fn partition_has_nonempty_column(&self) -> bool {
+        self.schema.iter().any(|column| {
+            fs::metadata(self.storage_dir.join(&column.name)).is_ok_and(|meta| meta.len() > 0)
+        })
     }
 
     /// Names of columns that have been accessed so far (memory-mapped on first
@@ -911,8 +942,10 @@ impl Partition {
 
     /// Get (mapping on first use) the mmap for schema column `idx`.
     ///
-    /// Missing or zero-length files yield `None` (an empty column): a
-    /// zero-length mmap is invalid, so empty files are never mapped.
+    /// Missing-in-an-empty-partition or zero-length files yield
+    /// `None` (an empty column): a zero-length mmap is invalid, so
+    /// empty files are never mapped. A missing file beside nonempty
+    /// columns is `CorruptColumnFile`.
     fn mmap_for_index(&self, idx: usize) -> Result<Option<Arc<Mmap>>> {
         let cell = match self.mmaps.get(idx) {
             Some(cell) => cell,
@@ -962,7 +995,21 @@ impl Partition {
                     Some(Arc::new(mmap))
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Missing file: an empty column only for a never-written
+            // (all-missing/all-empty) partition. Beside nonempty
+            // columns it is corruption (same invariant as recovery)
+            // and must surface here rather than read as empty.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.partition_has_nonempty_column() {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "column file {} is missing beside nonempty columns \
+                         in partition {}",
+                        path.display(),
+                        self.path.display()
+                    )));
+                }
+                None
+            }
             Err(e) => return Err(Error::Io(e)),
         };
         self.record_opened(&column.name.clone());
