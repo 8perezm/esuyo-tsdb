@@ -116,12 +116,12 @@ Benchmarks run in CI from phase 2 onwards so regressions show up early.
 | Postgres catalog compatibility takes longer than expected | Target three named clients first; add others by demand |
 | Raft is complex and easy to get wrong | Use a proven Rust Raft library; ship manual failover first |
 | Group-by performance trails kdb+ | Hash grouping without row copies; benchmark from phase 2 |
-| mmap behaves differently across operating systems | Support Linux first; test crash recovery early |
+| mmap behaves differently across operating systems | v1 is Linux-only: support Linux only; test crash recovery early |
 | Scope grows beyond v1 | Hold the out-of-scope list in the first section |
 
 Open questions:
 
-- Which licence: Apache 2.0, AGPL or another?
+- Which licence: Apache 2.0, AGPL or another? (Resolved: Apache-2.0.)
 - Should a q-style front end be added later for existing kdb+ users?
-- Is Linux-only acceptable for v1?
+- Is Linux-only acceptable for v1? (Resolved: yes — v1 is Linux-only.)
 - What is the project name?

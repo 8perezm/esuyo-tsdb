@@ -1,5 +1,8 @@
 # Ingest: COPY, batched INSERT, Raft pipelining, small writes
 
+> Some measurements below were taken on a Windows laptop during
+> development. v1 supports Linux only (see the README).
+
 This document records the Phase 7b ingest work: making every real-client
 ingest path fast — PostgreSQL `COPY`, multi-row and prepared `INSERT`,
 gateway COPY pass-through, Raft write pipelining/group commit, and
