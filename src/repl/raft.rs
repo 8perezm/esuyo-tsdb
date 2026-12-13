@@ -47,8 +47,140 @@ use crate::types::Date;
 
 /// Client request payload carried by Raft log entries: a single WAL
 /// record kind encoded as `[kind_byte][encode_payload(kind)]`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// Serde form: a base64 string. The derived form (JSON number array)
+/// made serializing + parsing one large statement entry cost tens of
+/// milliseconds in debug builds — over openraft's heartbeat-bound RPC
+/// TTL (the replication stream wraps each AppendEntries RPC in
+/// `timeout(heartbeat_interval)`), so a 6000-row statement could never
+/// commit-replicate on a slow Windows debug build: the leader kept
+/// resending while followers kept acking `Success` into timed-out
+/// futures. Base64 is ~4x smaller on the wire and fast both ways.
+/// Deserialization still accepts the legacy array form so a rolling
+/// upgrade does not strand peers mid-flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RaftData(pub Vec<u8>);
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_val(c: u8) -> std::result::Result<u32, String> {
+    match c {
+        b'A'..=b'Z' => Ok((c - b'A') as u32),
+        b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+        b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(format!("invalid base64 byte {c:#x}")),
+    }
+}
+
+fn b64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!("base64 length {} not a multiple of 4", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        if pad > 0 && (i + 1) * 4 != bytes.len() || pad > 2 {
+            return Err("base64 padding only allowed at the end (max 2)".to_string());
+        }
+        if chunk[0] == b'=' || chunk[1] == b'=' || (chunk[2] == b'=' && chunk[3] != b'=') {
+            return Err("base64 padding in invalid position".to_string());
+        }
+        let v = |j: usize| -> std::result::Result<u32, String> {
+            if chunk[j] == b'=' {
+                Ok(0)
+            } else {
+                b64_val(chunk[j])
+            }
+        };
+        let n = (v(0)? << 18) | (v(1)? << 12) | (v(2)? << 6) | v(3)?;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+impl serde::Serialize for RaftData {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&b64_encode(&self.0))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RaftData {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RaftData;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("base64 string or array of bytes")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<RaftData, E> {
+                b64_decode(s)
+                    .map(RaftData)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                s: String,
+            ) -> std::result::Result<RaftData, E> {
+                self.visit_str(&s)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<RaftData, A::Error> {
+                // Legacy derived form: JSON array of byte values.
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(RaftData(out))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
 
 openraft::declare_raft_types!(
     pub TypeConfig:
@@ -645,7 +777,41 @@ impl RaftLogReader<TypeConfig> for RaftLogReaderImpl {
         end: u64,
     ) -> std::result::Result<Vec<RaftEntry>, StorageError<u64>> {
         let capped = end.min(start.saturating_add(500));
-        self.fetch_range(start, capped)
+        let mut entries = self.fetch_range(start, capped)?;
+        // Bound the serialized batch (count and bytes): a newly
+        // elected leader's streams start from `prev = None` and
+        // would otherwise send the WHOLE log — many large insert
+        // entries — as one AppendEntries RPC. That RPC's
+        // serialize + transmit + follower parse/WAL-append exceeds
+        // the heartbeat-bound RPC TTL under load; openraft's outer
+        // timeout cancels it mid-flight, the follower's ack never
+        // reaches the leader, `matched` never advances and commit
+        // freezes (the visibility test measured exactly this
+        // livelock: terms climbing, commit stuck, SM never
+        // applying). Bounded batches let each ack land within the
+        // TTL so progress accumulates entry by entry. The stream
+        // advances `next_index` by the last entry returned, so a
+        // short return is in-contract for `limited_*`.
+        const MAX_BATCH_BYTES: usize = 256 * 1024;
+        const MAX_BATCH_ENTRIES: usize = 32;
+        let mut total: usize = 0;
+        let mut keep = entries.len();
+        for (i, entry) in entries.iter().enumerate() {
+            if i >= MAX_BATCH_ENTRIES {
+                keep = i;
+                break;
+            }
+            total += serde_json::to_vec(entry).map_or(usize::MAX, |v| v.len());
+            if total > MAX_BATCH_BYTES {
+                // Keep at least one entry even if it alone busts
+                // the byte budget: a single entry must be
+                // sendable for progress to be possible at all.
+                keep = i.max(1);
+                break;
+            }
+        }
+        entries.truncate(keep);
+        Ok(entries)
     }
 }
 
@@ -786,45 +952,74 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 return Err(e);
             }
         };
-        let do_append = |wal: &Wal| -> std::result::Result<(), Error> {
-            // Remember the pre-append tail so a failed append (e.g. an
-            // fsync failure after the frames were written) can be
-            // rolled back: fail-stop must never leave an unacked,
-            // unsynced batch in the log where a restarted node could
-            // later commit it. Entries already present before this
-            // call (append_at Ok(false)) are untouched.
-            let prev_last = wal.last_seq();
-            let mut failure: Option<Error> = None;
-            for entry in &entries {
-                let rec = match entry_to_record(entry) {
-                    Ok(r) => r,
-                    Err(se) => {
-                        failure = Some(Error::Io(std::io::Error::other(se.to_string())));
-                        break;
+        let first_log_id = entries.first().map(|en| en.log_id);
+        // WAL append + fsync on a blocking thread: running it inline
+        // parks an async worker for the full sync duration, which
+        // under load starves heartbeat/RPC timers on the shared
+        // runtime and blows the heartbeat-bound AppendEntries TTL.
+        let append_res = {
+            let wal = Arc::clone(&wal);
+            tokio::task::spawn_blocking(move || -> std::result::Result<(), Error> {
+                // Remember the pre-append tail so a failed append (e.g. an
+                // fsync failure after the frames were written) can be
+                // rolled back: fail-stop must never leave an unacked,
+                // unsynced batch in the log where a restarted node could
+                // later commit it. Entries already present before this
+                // call (append_at Ok(false)) are untouched.
+                let prev_last = wal.last_seq();
+                let mut failure: Option<Error> = None;
+                let mut appended_any = false;
+                for entry in &entries {
+                    let rec = match entry_to_record(entry) {
+                        Ok(r) => r,
+                        Err(se) => {
+                            failure = Some(Error::Io(std::io::Error::other(se.to_string())));
+                            break;
+                        }
+                    };
+                    match wal.append_at(&rec) {
+                        Ok(true) => appended_any = true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
                     }
-                };
-                if let Err(e) = wal.append_at(&rec) {
-                    failure = Some(e);
-                    break;
                 }
-            }
-            // Every quorum-counted entry must be fsynced before the
-            // callback (and therefore any AppendEntries success or
-            // commit advancement) reports it durable.
-            if failure.is_none() {
-                if let Err(e) = wal.sync() {
-                    failure = Some(e);
+                // Every quorum-counted entry must be fsynced before the
+                // callback (and therefore any AppendEntries success or
+                // commit advancement) reports it durable. Skip the
+                // fsync when this call appended nothing new (empty
+                // append, or a replication retry whose entries are
+                // all duplicates): those bytes were already fsynced
+                // by the call that first appended them, and a
+                // redundant sync on every retry delays the ack past
+                // the heartbeat-bound RPC TTL under load, stalling
+                // commit advancement. Also skip when the appends
+                // already synced inline (`synced_seq` covers the
+                // tail): one fsync per batch, not two.
+                if failure.is_none() && appended_any && wal.synced_seq() < wal.last_seq() {
+                    if let Err(e) = wal.sync() {
+                        failure = Some(e);
+                    }
                 }
-            }
-            if let Some(e) = failure {
-                if wal.last_seq() > prev_last {
-                    let _ = wal.truncate_after(prev_last);
+                if let Some(e) = failure {
+                    if wal.last_seq() > prev_last {
+                        let _ = wal.truncate_after(prev_last);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-            Ok(())
+                Ok(())
+            })
+            .await
         };
-        match do_append(&wal) {
+        let append_res = match append_res {
+            Ok(r) => r,
+            Err(join_err) => Err(Error::Io(std::io::Error::other(format!(
+                "raft log append task panicked: {join_err}"
+            )))),
+        };
+        match append_res {
             Ok(()) => {
                 callback.log_io_completed(Ok(()));
                 Ok(())
@@ -837,9 +1032,8 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                     ),
                     other => std::io::Error::other(format!("raft log append/sync failed: {other}")),
                 };
-                let subject = entries
-                    .first()
-                    .map(|en| openraft::ErrorSubject::Log(en.log_id))
+                let subject = first_log_id
+                    .map(openraft::ErrorSubject::Log)
                     .unwrap_or(openraft::ErrorSubject::Logs);
                 let se = StorageError::from_io_error(subject, openraft::ErrorVerb::Write, ioe);
                 callback.log_io_completed(Err(std::io::Error::other(se.to_string())));
@@ -989,7 +1183,21 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         for entry in entries {
             let log_id = entry.log_id;
             let rec = entry_to_record(&entry)?;
-            self.engine.apply_log_record(&rec).map_err(|e| {
+            // Column-store apply is synchronous (file appends, fsyncs,
+            // publish locks): run it on a blocking thread instead of
+            // parking an async worker, mirroring install_snapshot.
+            // Awaiting the join preserves entry order and the
+            // commit-before-apply reply semantics.
+            let engine = Arc::clone(&self.engine);
+            let rec_c = rec.clone();
+            let joined = tokio::task::spawn_blocking(move || engine.apply_log_record(&rec_c)).await;
+            let apply_res = match joined {
+                Ok(r) => r,
+                Err(join_err) => Err(Error::Io(std::io::Error::other(format!(
+                    "raft sm apply task panicked: {join_err}"
+                )))),
+            };
+            apply_res.map_err(|e| {
                 map_storage_err(
                     e,
                     openraft::ErrorSubject::Apply(log_id),
@@ -2783,11 +2991,39 @@ pub async fn start_raft_node(
     }
     engine.init_replication()?;
     let meta = RaftMetaFile::open(&state).map_err(Error::Io)?;
+    // Effective timing floors. Floor the heartbeat at 150ms (the
+    // production default): openraft derives the AppendEntries RPC
+    // TTL from the heartbeat interval, and a very small heartbeat
+    // leaves a large entry's serialize+transmit+parse no budget on
+    // a slow or loaded node — the replication stream then cancels
+    // every attempt at the TTL and the entry never commits
+    // (followers ack Success into already-dropped futures).
+    //
+    // Floor the election timeouts to a lease margin over the
+    // EFFECTIVE heartbeat: openraft's leader lease is
+    // `election_timeout_max`, followers campaign only after
+    // lease + rand(min..max), and with a floored 150ms heartbeat a
+    // 300-600ms election range leaves only ~4 heartbeats of lease
+    // margin — under load a follower missing a few heartbeats
+    // campaigns with a stale log, forces the leader to step down
+    // (HigherVote), and the cluster livelocks in election churn
+    // without ever committing (measured in the raft visibility
+    // test: terms climbing past 40, commit frozen). Production
+    // defaults (500-1000ms at 150ms heartbeat) sit at a ~6.7x
+    // lease margin; require at least 4x for the minimum (600ms)
+    // and preserve the configured range width above it.
+    let heartbeat_eff = cfg.heartbeat_ms.max(150);
+    let election_min_eff = cfg
+        .election_timeout_min_ms
+        .max(heartbeat_eff.saturating_mul(4));
+    let election_max_eff = cfg.election_timeout_max_ms.max(
+        election_min_eff.saturating_add(cfg.election_timeout_max_ms - cfg.election_timeout_min_ms),
+    );
     let config = Config {
         cluster_name: "esuyo".to_string(),
-        election_timeout_min: cfg.election_timeout_min_ms,
-        election_timeout_max: cfg.election_timeout_max_ms,
-        heartbeat_interval: cfg.heartbeat_ms.max(10),
+        election_timeout_min: election_min_eff,
+        election_timeout_max: election_max_eff,
+        heartbeat_interval: heartbeat_eff,
         snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
         replication_lag_threshold: 1000,
         max_in_snapshot_log_to_keep: 100,
@@ -2822,8 +3058,8 @@ pub async fn start_raft_node(
         peers: peers_plain.clone(),
         read_mode: cfg.read_mode,
         write_timeout: cfg.write_timeout(),
-        election_timeout_min_ms: cfg.election_timeout_min_ms,
-        election_timeout_max_ms: cfg.election_timeout_max_ms,
+        election_timeout_min_ms: election_min_eff,
+        election_timeout_max_ms: election_max_eff,
         write_gate: Mutex::new(()),
         pipeline_inner: Mutex::new(PipelineInner::default()),
         pipeline_cond: Condvar::new(),
@@ -2885,4 +3121,38 @@ pub async fn start_raft_node(
         }
     }
     Ok(runtime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raft_data_serde_roundtrip_and_legacy_form() {
+        // New form: base64 string, compact on the wire.
+        for payload in [
+            Vec::new(),
+            vec![0u8],
+            vec![1, 2],
+            vec![255, 0, 127],
+            (0u8..=255).collect::<Vec<u8>>(),
+            vec![7u8; 10_000],
+        ] {
+            let data = RaftData(payload.clone());
+            let text = serde_json::to_string(&data).expect("serialize");
+            assert!(
+                text.starts_with('"'),
+                "expected base64 string form: {text:.40}"
+            );
+            let back: RaftData = serde_json::from_str(&text).expect("deserialize");
+            assert_eq!(back, data);
+        }
+        // Legacy derived form (JSON number array) still decodes.
+        let legacy: RaftData = serde_json::from_str("[1,2,255,0]").expect("legacy array form");
+        assert_eq!(legacy.0, vec![1, 2, 255, 0]);
+        // Invalid base64 is an error, never a panic or truncation.
+        assert!(serde_json::from_str::<RaftData>("\"!!!\"").is_err());
+        assert!(serde_json::from_str::<RaftData>("\"abc\"").is_err());
+        assert!(serde_json::from_str::<RaftData>("\"ab=c\"").is_err());
+    }
 }

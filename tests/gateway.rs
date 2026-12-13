@@ -1745,7 +1745,17 @@ async fn copy_in_out_through_gateway() {
             .expect("raw closed");
         saw_z = tag == b'Z';
     }
-    assert_eq!(gw_count(&client, "SELECT COUNT(*) FROM trades").await, 3);
+    // Count on the SAME session that ran the COPY: it has observed
+    // CommandComplete + ReadyForQuery from the backend that applied
+    // the COPY, so the read cannot race replica lag. (The `client`
+    // session may be pinned to a different backend that has not
+    // applied the COPY yet — asserting through it flaked.)
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT COUNT(*) FROM trades")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "count after copy: {msgs:?}");
+    let rows = data_rows(&msgs);
+    assert_eq!(rows[0][0].as_deref(), Some("3"), "count after COPY IN");
 
     // COPY TO STDOUT through the gateway (simple query, raw).
     let msgs = raw.roundtrip(&[query_frame("COPY trades TO STDOUT")]).await;

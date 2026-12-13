@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::database::Database;
 use crate::error::{Error, Result};
@@ -920,23 +920,109 @@ pub struct TableHandle {
     /// publishing takes it write-exclusive briefly to advance the
     /// watermark map. Held only for map/cache bookkeeping — never
     /// across appends, flushes or scans.
-    publish_lock: RwLock<()>,
+    publish_gate: PublishGate,
 }
 
-/// Read guard for a publish lock (poison-recovering, like
-/// [`crate::lock`] for mutexes).
-fn publish_read_guard(lock: &RwLock<()>) -> std::sync::RwLockReadGuard<'_, ()> {
-    match lock.read() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+/// Writer-preferring read/write gate for atomic publish (design
+/// §3.6). Readers share; the (brief) publisher takes it exclusively.
+/// Once a writer is QUEUED, new readers block instead of barging in
+/// ahead of it: on Windows `SRWLOCK` (std `RwLock`) a steady stream
+/// of staggered readers can starve a waiting writer indefinitely —
+/// measured in the Raft visibility test, where three polling
+/// readers repeatedly delayed the state-machine apply's publish
+/// under parallel-suite load until entry replies timed out far
+/// downstream. Writers among themselves are not FIFO (publishers
+/// are effectively serialized upstream: standalone by
+/// `commit_lock`, replicated by the apply order), but every queued
+/// writer eventually wins ahead of any new reader.
+struct PublishGate {
+    state: Mutex<PublishGateState>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct PublishGateState {
+    readers: usize,
+    writer_active: bool,
+    writers_waiting: usize,
+}
+
+/// Shared (read) hold on a [`PublishGate`]; released on drop.
+struct PublishReadGuard<'a> {
+    gate: &'a PublishGate,
+}
+
+/// Exclusive (write) hold on a [`PublishGate`]; released on drop.
+struct PublishWriteGuard<'a> {
+    gate: &'a PublishGate,
+}
+
+impl PublishGate {
+    fn new() -> Self {
+        PublishGate {
+            state: Mutex::new(PublishGateState::default()),
+            available: Condvar::new(),
+        }
+    }
+
+    /// Lock the gate state, recovering the guard if a previous
+    /// holder panicked (same poison discipline as [`crate::lock`]).
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PublishGateState> {
+        crate::lock(&self.state)
+    }
+
+    fn wait<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, PublishGateState>,
+    ) -> std::sync::MutexGuard<'a, PublishGateState> {
+        match self.available.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Acquire a shared hold, blocking while a writer is active OR
+    /// waiting (writer preference — no reader barging).
+    fn read(&self) -> PublishReadGuard<'_> {
+        let mut state = self.lock_state();
+        while state.writer_active || state.writers_waiting > 0 {
+            state = self.wait(state);
+        }
+        state.readers += 1;
+        PublishReadGuard { gate: self }
+    }
+
+    /// Acquire the exclusive hold, blocking until all current
+    /// readers drain and any earlier writer finishes.
+    fn write(&self) -> PublishWriteGuard<'_> {
+        let mut state = self.lock_state();
+        state.writers_waiting += 1;
+        while state.writer_active || state.readers > 0 {
+            state = self.wait(state);
+        }
+        state.writers_waiting -= 1;
+        state.writer_active = true;
+        PublishWriteGuard { gate: self }
     }
 }
 
-/// Write guard for a publish lock (poison-recovering).
-fn publish_write_guard(lock: &RwLock<()>) -> std::sync::RwLockWriteGuard<'_, ()> {
-    match lock.write() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+impl Drop for PublishReadGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock_state();
+        state.readers -= 1;
+        if state.readers == 0 {
+            // Wake a queued writer (readers cannot barge ahead of
+            // it); harmless when nobody waits.
+            self.gate.available.notify_all();
+        }
+    }
+}
+
+impl Drop for PublishWriteGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock_state();
+        state.writer_active = false;
+        self.gate.available.notify_all();
     }
 }
 
@@ -1159,7 +1245,7 @@ impl TableHandle {
     /// between partitions and observe a mixed watermark set.
     pub(crate) fn publish_visible_batch(&self, targets: &[(Date, usize)]) {
         if let TableKind::Disk(disk) = &self.kind {
-            let _gate = publish_write_guard(&self.publish_lock);
+            let _gate = self.publish_gate.write();
             for &(date, rows) in targets {
                 disk.publish_visible_inner(date, rows);
             }
@@ -1175,7 +1261,7 @@ impl TableHandle {
     pub(crate) fn disk_snapshot(&self, date: Date) -> Result<DiskSnapshot> {
         match &self.kind {
             TableKind::Disk(disk) => {
-                let _gate = publish_read_guard(&self.publish_lock);
+                let _gate = self.publish_gate.read();
                 disk.snapshot_inner(date, false)
             }
             TableKind::Mem(_) => Err(Error::Unsupported(
@@ -1194,7 +1280,7 @@ impl TableHandle {
     pub(crate) fn disk_snapshots_grouped(&self, dates: &[Date]) -> Vec<Result<DiskSnapshot>> {
         match &self.kind {
             TableKind::Disk(disk) => {
-                let _gate = publish_read_guard(&self.publish_lock);
+                let _gate = self.publish_gate.read();
                 dates
                     .iter()
                     .map(|date| disk.snapshot_inner(*date, false))
@@ -1218,7 +1304,7 @@ impl TableHandle {
     pub(crate) fn disk_snapshot_physical(&self, date: Date) -> Result<DiskSnapshot> {
         match &self.kind {
             TableKind::Disk(disk) => {
-                let _gate = publish_read_guard(&self.publish_lock);
+                let _gate = self.publish_gate.read();
                 disk.snapshot_physical_inner(date)
             }
             TableKind::Mem(_) => Err(Error::Unsupported(
@@ -1305,7 +1391,7 @@ impl TableHandle {
             kind: TableKind::Mem(mem),
             cluster_by: None,
             commit_lock: std::sync::Mutex::new(()),
-            publish_lock: RwLock::new(()),
+            publish_gate: PublishGate::new(),
         }))
     }
 
@@ -1394,7 +1480,7 @@ impl TableHandle {
                     .unwrap_or(0))
             }
             TableKind::Disk(disk) => {
-                let _gate = publish_read_guard(&self.publish_lock);
+                let _gate = self.publish_gate.read();
                 disk.visible_count(date)
             }
         }
@@ -1404,7 +1490,9 @@ impl TableHandle {
     /// Symbols arrive as `SymbolStr` (or raw validated indexes).
     /// Disk appends are NOT published here — the caller publishes the
     /// whole statement/record at its end (see the disk branch).
-    pub fn append_columns_data(
+    /// Crate-private: the publish counterpart is crate-private too, so
+    /// external callers could append rows no reader could ever see.
+    pub(crate) fn append_columns_data(
         &self,
         date: Date,
         columns: Vec<ColumnData>,
@@ -1487,7 +1575,7 @@ impl TableHandle {
                 // serve rows being cut). The watermark is set
                 // absolutely (not monotonic publish): physical rows
                 // were just cut to `keep_rows`.
-                let _gate = publish_write_guard(&self.publish_lock);
+                let _gate = self.publish_gate.write();
                 {
                     let table = disk.lock();
                     table.truncate_partition_to(date, keep_rows)?;
@@ -2097,7 +2185,7 @@ impl crate::Engine {
             kind,
             cluster_by,
             commit_lock: std::sync::Mutex::new(()),
-            publish_lock: RwLock::new(()),
+            publish_gate: PublishGate::new(),
         }))
     }
 
@@ -2201,5 +2289,137 @@ mod tests {
         );
         // Absent partitions are unaffected by the corruption.
         assert_eq!(handle.row_count_for_date(absent).expect("absent ok"), 0);
+    }
+
+    /// Public write-path audit (A1 continuation): every catalog write
+    /// path must leave readers seeing correct data.
+    /// `append_rows` publishes its single partition immediately;
+    /// `append_columns_data` deliberately does NOT publish (its
+    /// caller — standalone statement append or record apply —
+    /// publishes the whole statement/record; it is crate-private
+    /// because external callers have no publish counterpart), so
+    /// its rows are invisible until the publish lands.
+    #[test]
+    fn append_rows_publishes_append_columns_data_does_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        let handle = engine.lookup_table("t").expect("lookup");
+        let date = Date::new(2026, 12, 11).expect("date");
+        // ns for 2026-12-11 10:00:00 / 10:00:01 via a probe insert.
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 0)")
+            .expect("probe");
+        let base_ns = {
+            let handle2 = engine.lookup_table("t").expect("lookup");
+            let snap = handle2.disk_snapshot(date).expect("snapshot");
+            let col = snap.partition.timestamp_column("ts").expect("ts col");
+            col[0]
+        };
+
+        // append_rows: visible immediately after return.
+        let rows = vec![
+            vec![Value::Timestamp(base_ns + 1_000_000_000), Value::Long(1)],
+            vec![Value::Timestamp(base_ns + 2_000_000_000), Value::Long(2)],
+        ];
+        assert_eq!(
+            handle.append_rows(date, &rows, None).expect("append_rows"),
+            2
+        );
+        assert_eq!(handle.row_count_for_date(date).expect("visible"), 3);
+        assert_eq!(
+            handle.disk_snapshot(date).expect("snapshot").row_count,
+            3,
+            "readers must see append_rows rows at once"
+        );
+
+        // append_columns_data: physical only until publish.
+        let appended = handle
+            .append_columns_data(
+                date,
+                vec![
+                    ColumnData::Timestamp(vec![base_ns + 3_000_000_000]),
+                    ColumnData::Long(vec![3]),
+                ],
+                None,
+            )
+            .expect("append_columns_data");
+        assert_eq!(appended, 1);
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            4
+        );
+        assert_eq!(
+            handle.row_count_for_date(date).expect("visible"),
+            3,
+            "unpublished append must stay invisible"
+        );
+        handle.publish_visible(date, 4);
+        assert_eq!(handle.row_count_for_date(date).expect("visible"), 4);
+        assert_eq!(handle.disk_snapshot(date).expect("snapshot").row_count, 4);
+    }
+
+    /// The publish gate is writer-preferring: once a publisher is
+    /// queued, NEW readers must block behind it instead of barging
+    /// (std `RwLock` on Windows is an SRWLOCK, where staggered
+    /// readers can starve a waiting writer indefinitely — the raft
+    /// visibility test measured exactly that stall downstream as
+    /// apply replies timing out). Concurrent readers still share
+    /// when no writer waits.
+    #[test]
+    fn publish_gate_writer_preference_blocks_new_readers() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let gate = Arc::new(PublishGate::new());
+        // Shared acquisition: a second reader joins freely.
+        {
+            let _r1 = gate.read();
+            let _r2 = gate.read();
+        }
+
+        // Hold one read; queue a writer behind it.
+        let first = gate.read();
+        let (tx_w, rx_w) = mpsc::channel::<&str>();
+        let gate_w = Arc::clone(&gate);
+        let writer = std::thread::spawn(move || {
+            let _g = gate_w.write();
+            tx_w.send("writer").expect("report writer");
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        // Deterministic rendezvous: wait until the writer is queued.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if gate.lock_state().writers_waiting == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "writer never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // A new reader must NOT barge ahead of the queued writer.
+        let (tx_r, rx_r) = mpsc::channel::<&str>();
+        let gate_r = Arc::clone(&gate);
+        let reader = std::thread::spawn(move || {
+            let _g = gate_r.read();
+            tx_r.send("reader").expect("report reader");
+        });
+        assert!(
+            rx_r.recv_timeout(Duration::from_millis(200)).is_err(),
+            "new reader barged ahead of a queued writer"
+        );
+
+        // Draining the current reader lets the writer in FIRST.
+        drop(first);
+        assert_eq!(
+            rx_w.recv_timeout(Duration::from_secs(5)),
+            Ok("writer"),
+            "queued writer must acquire before any new reader"
+        );
+        assert_eq!(rx_r.recv_timeout(Duration::from_secs(5)), Ok("reader"));
+        writer.join().expect("writer thread");
+        reader.join().expect("reader thread");
     }
 }
