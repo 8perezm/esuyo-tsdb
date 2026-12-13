@@ -2412,13 +2412,12 @@ fn numeric_alter_add_column_and_retype() {
             engine,
             "ALTER TABLE t ADD COLUMN bad3 SMALLINT DEFAULT -32768",
         );
-        match engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT") {
-            Err(Error::TypeError(msg)) => {
-                assert!(msg.contains("without USING"), "{msg}");
-            }
-            other => panic!("expected TypeError(without USING), got {other:?}"),
-        }
-        // 40000 does not fit: the retype fails as a whole.
+        // 40000 does not fit: the retype fails as a whole, with or
+        // without USING (bigint -> smallint is implicit, as in PostgreSQL).
+        assert_numeric_overflow(
+            engine,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT",
+        );
         assert_numeric_overflow(
             engine,
             "ALTER TABLE t ALTER COLUMN n SET DATA TYPE SMALLINT \

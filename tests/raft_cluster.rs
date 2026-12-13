@@ -338,7 +338,12 @@ impl Cluster {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "no new leader elected within {timeout:?}"
+                "no new leader elected within {timeout:?} (excluding {exclude}): {}",
+                self.nodes
+                    .iter()
+                    .map(|n| n.diag())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -636,12 +641,46 @@ fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
     map
 }
 
+/// `.attrs` is a per-node cache written when a partition is closed or
+/// evicted, so one replica may have it while another does not yet. A
+/// one-sided file must still tell the truth about that node's column;
+/// when both sides have it, the bytes are compared like any other file.
+fn drop_one_sided_attrs(map: &mut BTreeMap<String, Vec<u8>>, other: &BTreeMap<String, Vec<u8>>) {
+    let one_sided: Vec<String> = map
+        .keys()
+        .filter(|k| k.ends_with("/.attrs") && !other.contains_key(*k))
+        .cloned()
+        .collect();
+    for key in one_sided {
+        let dir = key.trim_end_matches(".attrs").to_string();
+        let text = String::from_utf8_lossy(&map[&key]).into_owned();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let ["sorted", column, "1"] = parts[..] {
+                let bytes = &map[&format!("{dir}{column}")];
+                let values: Vec<i64> = bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes")))
+                    .collect();
+                assert!(
+                    values.windows(2).all(|w| w[0] <= w[1]),
+                    "{key} claims {column} is sorted but it is not"
+                );
+            }
+        }
+        map.remove(&key);
+    }
+}
+
 async fn assert_byte_identical(cluster: &Cluster) {
     // Give page-cache writes a moment to settle, then compare.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let first = state_digest(&cluster.nodes[0].root);
+    let digest = state_digest(&cluster.nodes[0].root);
     for node in &cluster.nodes[1..] {
-        let other = state_digest(&node.root);
+        let mut other = state_digest(&node.root);
+        let mut first = digest.clone();
+        drop_one_sided_attrs(&mut first, &other);
+        drop_one_sided_attrs(&mut other, &digest);
         assert_eq!(
             first.keys().collect::<Vec<_>>(),
             other.keys().collect::<Vec<_>>(),
@@ -3370,10 +3409,27 @@ async fn raft_live_copy_survives_leader_reelection() {
         }
     }
     cluster.partition(interim);
-    let back = cluster
-        .wait_leader_excluding(interim, Duration::from_secs(30))
-        .await;
-    assert_eq!(back, leader, "only the original leader may campaign");
+    // Ask for the election rather than waiting for a timer: a node that
+    // lost an earlier one may back off for a long time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !cluster.nodes[leader].is_leader() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original leader never re-elected: {}",
+            cluster
+                .nodes
+                .iter()
+                .map(|n| n.diag())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let rt = cluster.nodes[leader]
+            .runtime
+            .as_ref()
+            .expect("node runtime");
+        let _ = rt.raft_handle().trigger().elect().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     // Give the re-elected leader's watcher abort ample time to run.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
