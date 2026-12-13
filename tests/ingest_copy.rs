@@ -463,3 +463,313 @@ async fn copy_to_stdout_formats_over_raw_socket() {
 
     server.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the adversarial-review COPY findings (5, 7, 9-12).
+// ---------------------------------------------------------------------------
+
+fn binary_header() -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+    buf.extend_from_slice(&0i32.to_be_bytes());
+    buf.extend_from_slice(&0i32.to_be_bytes());
+    buf
+}
+
+fn err_message(err: &tokio_postgres::Error) -> String {
+    err.as_db_error()
+        .map(|e| e.message().to_string())
+        .unwrap_or_else(|| err.to_string())
+}
+
+#[tokio::test]
+async fn copy_csv_header_match_mismatch_errors() {
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    let payload: &[u8] = b"wrong,headers,here,nope\n2026-12-11 10:00:00,AAPL,1.5,3\n";
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, HEADER match)",
+        payload,
+        5,
+    )
+    .await
+    .expect_err("HEADER match with mismatched names must error");
+    let msg = err_message(&err);
+    assert!(
+        msg.contains("header") && msg.contains("wrong"),
+        "expected a header mismatch error naming the field, got: {msg}"
+    );
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_csv_header_match_on_headerless_data_errors() {
+    // NOTE: the original review repro asserted count == 2 here. That
+    // assertion is wrong: PostgreSQL COPY is atomic, so a failed COPY
+    // inserts nothing; and under esuyo's documented chunk-commit
+    // semantics the header check fails before any row is parsed, so
+    // no chunk is ever committed either. Correct expectation: error
+    // and zero rows (not 2, and not 1 with the first row dropped).
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    let payload: &[u8] = b"2026-12-11 10:00:00,AAPL,1.5,3\n2026-12-11 10:00:01,MSFT,2.5,4\n";
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, HEADER match)",
+        payload,
+        7,
+    )
+    .await
+    .expect_err("HEADER match on headerless data must error");
+    assert!(err_message(&err).contains("header"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_header_match_correct_header_ok() {
+    let (addr, server, engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    // Exact match, in order.
+    let n = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, HEADER match)",
+        b"ts,sym,px,qty\n2026-12-11 10:00:00,AAPL,1.5,3\n",
+        3,
+    )
+    .await
+    .expect("matching header must be accepted");
+    assert_eq!(n, 1);
+    // Quoted header names are compared by value.
+    let n = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, HEADER match)",
+        b"\"ts\",\"sym\",\"px\",\"qty\"\n2026-12-11 10:00:01,MSFT,2.5,4\n",
+        4,
+    )
+    .await
+    .expect("quoted matching header must be accepted");
+    assert_eq!(n, 1);
+    // Text format with a column list: the expected names are the
+    // listed columns in list order (PG's attnumlist).
+    engine
+        .execute("CREATE TABLE t2 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create t2");
+    let n = copy_in_payload(
+        &client,
+        "COPY t2 (qty, ts, sym, px) FROM STDIN WITH (HEADER match)",
+        b"qty\tts\tsym\tpx\n3\t2026-12-11 10:00:02\tGOOG\t3.5\n",
+        5,
+    )
+    .await
+    .expect("column-list header match must be accepted");
+    assert_eq!(n, 1);
+    assert_eq!(count(&client, "trades").await, 2);
+    assert_eq!(count(&client, "t2").await, 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_header_match_wrong_field_count_and_text_mismatch_error() {
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    // CSV: too few header fields.
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, HEADER match)",
+        b"ts,sym\n2026-12-11 10:00:00,AAPL,1.5,3\n",
+        6,
+    )
+    .await
+    .expect_err("short header must error");
+    assert!(err_message(&err).contains("header"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    // Text format: wrong names.
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (HEADER match)",
+        b"nope\tnope\tnope\tnope\n2026-12-11 10:00:00\tAAPL\t1.5\t3\n",
+        6,
+    )
+    .await
+    .expect_err("text HEADER match mismatch must error");
+    assert!(err_message(&err).contains("header"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    // Empty stream under HEADER match: the header line is missing.
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, HEADER match)",
+        b"",
+        4,
+    )
+    .await
+    .expect_err("missing header line must error");
+    assert!(err_message(&err).contains("header"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_binary_empty_stream_errors() {
+    // PostgreSQL's ReceiveCopyBinaryHeader reads the 11-byte
+    // signature unconditionally, so a zero-byte stream is a
+    // signature error, not a successful zero-row COPY.
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT binary)",
+        b"",
+        4,
+    )
+    .await
+    .expect_err("empty binary COPY (no header) must error");
+    assert!(
+        err_message(&err).contains("signature"),
+        "expected signature error, got: {err:?}"
+    );
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_binary_bool_byte_2_errors() {
+    let (addr, server, engine) = start_server(100_000).await;
+    engine
+        .execute("CREATE TABLE flags (ts TIMESTAMP, flag BOOLEAN, qty LONG)")
+        .expect("create flags");
+    let client = connect(addr).await;
+    let us: i64 = 850_298_400_000_000;
+    let mut p = binary_header();
+    p.extend_from_slice(&3i16.to_be_bytes());
+    p.extend_from_slice(&8i32.to_be_bytes());
+    p.extend_from_slice(&us.to_be_bytes());
+    p.extend_from_slice(&1i32.to_be_bytes());
+    p.push(2); // invalid bool byte: PostgreSQL requires 0 or 1
+    p.extend_from_slice(&8i32.to_be_bytes());
+    p.extend_from_slice(&7i64.to_be_bytes());
+    p.extend_from_slice(&(-1i16).to_be_bytes());
+    let err = copy_in_payload(&client, "COPY flags FROM STDIN WITH (FORMAT binary)", &p, 3)
+        .await
+        .expect_err("binary bool byte 2 must error");
+    assert!(err_message(&err).contains("boolean"), "{err:?}");
+    assert_eq!(count(&client, "flags").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_csv_multibyte_delimiter_rejected() {
+    // PostgreSQL: DELIMITER "must be a single one-byte character".
+    // (The review repro's assertion demanded the copy succeed; the
+    // task decision, matching PG, is a clear spec-time rejection.)
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    let payload = "2026-12-11 10:00:00éAAPLé1.5é3\n";
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv, DELIMITER 'é')",
+        payload.as_bytes(),
+        3,
+    )
+    .await
+    .expect_err("multibyte CSV delimiter must be rejected");
+    let msg = err_message(&err);
+    assert!(
+        msg.contains("single byte"),
+        "expected a clear single-byte delimiter error, got: {msg}"
+    );
+    // Spec-error-at-start desyncs tokio-postgres (see
+    // copy_unknown_table_and_bad_spec_error); reconnect to count.
+    drop(client);
+    let client = connect(addr).await;
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_embedded_nul_errors() {
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    // Text format: raw NUL byte in a symbol field.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(b"2026-12-11 10:00:00\tA");
+    payload.push(0);
+    payload.extend_from_slice(b"B\t1.5\t3\n");
+    let err = copy_in_payload(&client, "COPY trades FROM STDIN", &payload, 4)
+        .await
+        .expect_err("embedded NUL in symbol must error");
+    assert!(err_message(&err).contains("NUL"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    // Text format: NUL produced by a \x00 escape.
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN",
+        b"2026-12-11 10:00:00\tA\\x00B\t1.5\t3\n",
+        4,
+    )
+    .await
+    .expect_err("escaped NUL in symbol must error");
+    assert!(err_message(&err).contains("NUL"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    // CSV format: raw NUL in a field.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(b"2026-12-11 10:00:00,A");
+    payload.push(0);
+    payload.extend_from_slice(b"B,1.5,3\n");
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv)",
+        &payload,
+        4,
+    )
+    .await
+    .expect_err("embedded NUL in CSV field must error");
+    assert!(err_message(&err).contains("NUL"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_ts_out_of_range_errors_all_formats() {
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    // Text: year 9999 saturates in i64 ns and must error.
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN",
+        b"9999-01-01 00:00:00\tAAPL\t1.5\t3\n",
+        1000,
+    )
+    .await
+    .expect_err("text COPY year-9999 timestamp must error");
+    assert!(err_message(&err).contains("range"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    // CSV: year 1677 is before the i64-ns range (and must not become
+    // a silent NULL timestamp).
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv)",
+        b"1677-01-01 00:00:00,AAPL,1.5,3\n",
+        5,
+    )
+    .await
+    .expect_err("CSV COPY year-1677 timestamp must error");
+    assert!(err_message(&err).contains("range"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    // Binary: a PG-epoch microsecond count whose nanosecond
+    // conversion overflows i64.
+    let payload = binary_payload(&[(300_000_000_000_000_000, "AAPL", 1.5, 3)]);
+    let err = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT binary)",
+        &payload,
+        7,
+    )
+    .await
+    .expect_err("binary COPY out-of-range timestamp must error");
+    assert!(err_message(&err).contains("range"), "{err:?}");
+    assert_eq!(count(&client, "trades").await, 0);
+    server.shutdown().await;
+}

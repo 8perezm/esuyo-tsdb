@@ -385,7 +385,7 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
             // is `Option`-based); the storage-slice sentinel only applies
             // to borrowed column data.
             Value::Long(x) => v.push(Some(x)),
-            Value::Float(f) => v.push(Some(float_to_i64_trunc(f)?)),
+            Value::Float(f) => v.push(Some(float_to_i64_round(f)?)),
             other => {
                 return Err(Error::TypeError(format!(
                     "cannot store {} value in a long result column",
@@ -437,6 +437,10 @@ fn value_kind(v: &Value) -> &'static str {
 }
 
 /// Truncating float->long conversion with range/finiteness checks.
+/// Retained only for the internal `round()`/`trunc()` function paths,
+/// whose operand has already been rounded/truncated to an integral
+/// float before conversion; user-visible casts use
+/// [`float_to_i64_round`].
 pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
     if !f.is_finite() {
         return Err(Error::TypeError(format!(
@@ -448,6 +452,25 @@ pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
         return Err(Error::Overflow(format!("double {f} is out of long range")));
     }
     Ok(f.trunc() as i64)
+}
+
+/// PostgreSQL float8->int8 conversion (`dtoi8` in PG's `float.c`):
+/// round to nearest, ties to even (`rint()`), then range-check the
+/// *rounded* value so a value just outside the range that rounds back
+/// in is accepted. NaN and infinities are errors (`rint` passes them
+/// through and the range check rejects them).
+pub(crate) fn float_to_i64_round(f: f64) -> Result<i64> {
+    if !f.is_finite() {
+        return Err(Error::TypeError(format!(
+            "cannot cast non-finite double {f} to long"
+        )));
+    }
+    let r = f.round_ties_even();
+    // 2^63 is exactly representable; -2^63 is i64::MIN.
+    if r >= 9_223_372_036_854_775_808.0 || r < -9_223_372_036_854_775_808.0 {
+        return Err(Error::Overflow(format!("double {f} is out of long range")));
+    }
+    Ok(r as i64)
 }
 
 /// The result of [`crate::Engine::execute`]: either a result set or a
@@ -666,6 +689,27 @@ fn split_ns(ns: i64) -> (i64, u32, u32, i64, i64, i64, i64) {
     )
 }
 
+/// Combine civil date/time parts into timestamp ns with exact
+/// (i128) arithmetic, rejecting results outside the representable
+/// range. The supported range is `(i64::MIN, i64::MAX]`: `i64::MIN`
+/// is the TIMESTAMP NULL/`TIMESTAMP_NULL` sentinel, so the one
+/// nanosecond that maps to it cannot be a real timestamp. (PostgreSQL
+/// stores timestamps as int64 microseconds with a much wider civil
+/// range and likewise rejects out-of-range input; esuyo's nanosecond
+/// storage saturates at roughly 1677..2262 and must reject anything
+/// beyond instead of wrapping/saturating onto another instant.)
+fn timestamp_ns_from_parts(days: i64, secs: i64, sub_ns: i64, offset_ns: i64) -> Option<i64> {
+    let ns = i128::from(days) * i128::from(NS_PER_DAY)
+        + i128::from(secs) * i128::from(NS_PER_SECOND)
+        + i128::from(sub_ns)
+        - i128::from(offset_ns);
+    if ns <= i128::from(i64::MIN) || ns > i128::from(i64::MAX) {
+        None
+    } else {
+        Some(ns as i64)
+    }
+}
+
 /// Parse a timestamp string to ns since the epoch (UTC). Accepts
 /// `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS[.fraction]` and the `T` separator
 /// variant, with an optional trailing `Z`.
@@ -729,11 +773,9 @@ fn parse_timestamp_fast(text: &str) -> Option<i64> {
         return None;
     }
     let days = days_from_civil_validated(year, month, day)?;
-    Some(
-        days.saturating_mul(NS_PER_DAY)
-            .saturating_add((hour * 3600 + minute * 60 + second).saturating_mul(NS_PER_SECOND))
-            .saturating_add(sub_ns),
-    )
+    // Out-of-range results fall through to the general parser, which
+    // reports them as errors (never a saturated instant).
+    timestamp_ns_from_parts(days, hour * 3600 + minute * 60 + second, sub_ns, 0)
 }
 
 pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
@@ -884,11 +926,11 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             sub_ns = digits.parse().map_err(|_| invalid())?;
         }
     }
-    Ok(days
-        .saturating_mul(NS_PER_DAY)
-        .saturating_add(secs.saturating_mul(NS_PER_SECOND))
-        .saturating_add(sub_ns)
-        .saturating_sub(offset_ns))
+    timestamp_ns_from_parts(days, secs, sub_ns, offset_ns).ok_or_else(|| {
+        Error::TypeError(format!(
+            "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+        ))
+    })
 }
 
 /// Format timestamp `ns` as `YYYY-MM-DD HH:MM:SS.ffffff` (microsecond
@@ -980,6 +1022,63 @@ mod tests {
             Date::new(2026, 12, 11).expect("date")
         );
         assert_eq!(start_of_day_ns(ns2), ns);
+    }
+
+    #[test]
+    fn timestamp_out_of_range_rejected_not_saturated() {
+        // Years far outside the i64-ns range must error (the old
+        // saturating arithmetic stored year 9999 as 2262 and year
+        // 1677 as the NULL sentinel instead).
+        assert!(parse_timestamp_ns("9999-01-01 00:00:00").is_err());
+        assert!(parse_timestamp_ns("1677-01-01 00:00:00").is_err());
+        assert!(parse_timestamp_ns("9999-01-01").is_err());
+        // The exact representable bounds: i64::MAX and i64::MIN + 1.
+        assert_eq!(
+            parse_timestamp_ns("2262-04-11 23:47:16.854775807").expect("max ns"),
+            i64::MAX
+        );
+        assert_eq!(
+            parse_timestamp_ns("1677-09-21 00:12:43.145224193").expect("min ns + 1"),
+            i64::MIN + 1
+        );
+        // One nanosecond past either end (the low end is the NULL
+        // sentinel itself).
+        assert!(parse_timestamp_ns("2262-04-11 23:47:16.854775808").is_err());
+        assert!(parse_timestamp_ns("1677-09-21 00:12:43.145224192").is_err());
+        // A timezone offset that brings the instant back into range
+        // is accepted (range check applies to the UTC instant).
+        assert!(parse_timestamp_ns("2262-04-12 01:47:16.854775807+02:00").is_ok());
+        assert!(parse_timestamp_ns("1677-01-01 00:00:00+00:00").is_err());
+    }
+
+    #[test]
+    fn float_to_i64_round_pg_semantics() {
+        // Round half to even (PG `rint`), not truncation.
+        assert_eq!(float_to_i64_round(1.9).expect("1.9"), 2);
+        assert_eq!(float_to_i64_round(-1.9).expect("-1.9"), -2);
+        assert_eq!(float_to_i64_round(2.5).expect("2.5"), 2);
+        assert_eq!(float_to_i64_round(3.5).expect("3.5"), 4);
+        assert_eq!(float_to_i64_round(-2.5).expect("-2.5"), -2);
+        assert_eq!(float_to_i64_round(0.5).expect("0.5"), 0);
+        assert_eq!(float_to_i64_round(-0.5).expect("-0.5"), 0);
+        assert_eq!(float_to_i64_round(1.4).expect("1.4"), 1);
+        // Range edges: the largest f64 below 2^63 rounds to itself
+        // and fits; 2^63 itself does not.
+        assert_eq!(
+            float_to_i64_round(9_223_372_036_854_775_000.0).expect("in range"),
+            i64::MAX - 1023
+        );
+        assert_eq!(
+            float_to_i64_round(-9_223_372_036_854_775_808.0).expect("min"),
+            i64::MIN
+        );
+        assert!(float_to_i64_round(9_223_372_036_854_775_808.0).is_err());
+        assert!(float_to_i64_round(1e30).is_err());
+        assert!(float_to_i64_round(-1e30).is_err());
+        // Non-finite values are errors (PG: integer out of range).
+        assert!(float_to_i64_round(f64::NAN).is_err());
+        assert!(float_to_i64_round(f64::INFINITY).is_err());
+        assert!(float_to_i64_round(f64::NEG_INFINITY).is_err());
     }
 
     #[test]

@@ -262,3 +262,183 @@ fn fast_insert_fallback_shapes_still_work() {
         );
     });
 }
+
+/// Regression (adversarial review): the fast INSERT parser used to
+/// accept PostgreSQL text-boolean spellings (`yes`/`on`/`y`/`t` and
+/// their false counterparts) as *bare words*, while the AST parser
+/// (correctly, like PostgreSQL) treats them as column references.
+/// Only TRUE/FALSE are bare-word boolean literals; the wider set is
+/// still valid as quoted text boolean input. Both the fast-template
+/// shape and an AST-forcing shape (`1 + 0` in another column) must
+/// behave identically.
+#[test]
+fn fast_insert_bare_bool_words_match_ast_path() {
+    both_backends(|engine| {
+        ok(engine, DDL);
+        // Bare TRUE/FALSE are real boolean literals on both paths.
+        ok(
+            engine,
+            "INSERT INTO trades VALUES ('2026-12-11 09:00:00', 'T', 1.0, 1, true), \
+             ('2026-12-11 09:01:00', 'F', 1.0, 1, false)",
+        );
+        for word in ["yes", "y", "on", "t", "no", "n", "off", "f"] {
+            // Fast-template shape: simple literal row.
+            let fast_sql = format!(
+                "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1.0, 1, {word})"
+            );
+            let fast_err = engine
+                .execute(&fast_sql)
+                .expect_err("bare non-true/false word must not be a boolean literal");
+            // AST shape: the `1 + 0` expression forces the AST path.
+            let ast_sql = format!(
+                "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1.0, 1 + 0, {word})"
+            );
+            let ast_err = engine
+                .execute(&ast_sql)
+                .expect_err("AST path must agree: bare word is not a boolean literal");
+            // Neither path may silently store the word as text ('t'/'f'
+            // would be indistinguishable from a real boolean read-back,
+            // so the count is the assertion that matters).
+            assert_eq!(
+                text_rows(engine, "SELECT COUNT(*) FROM trades"),
+                vec![vec![some("2")]],
+                "word {word:?} must insert nothing (fast err: {fast_err}, ast err: {ast_err})"
+            );
+        }
+        // Quoted text boolean input keeps the full PostgreSQL set.
+        ok(
+            engine,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 11:00:00', 'YES', 1.0, 1, 'yes'), \
+             ('2026-12-11 11:01:00', 'NO', 1.0, 1, 'no'), \
+             ('2026-12-11 11:02:00', 'ON', 1.0, 1, 'on'), \
+             ('2026-12-11 11:03:00', 'OFF', 1.0, 1, 'off'), \
+             ('2026-12-11 11:04:00', 'T', 1.0, 1, 't'), \
+             ('2026-12-11 11:05:00', 'F', 1.0, 1, 'f')",
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT sym, up FROM trades WHERE ts >= '2026-12-11 11:00:00' ORDER BY ts"
+            ),
+            vec![
+                vec![some("YES"), some("t")],
+                vec![some("NO"), some("f")],
+                vec![some("ON"), some("t")],
+                vec![some("OFF"), some("f")],
+                vec![some("T"), some("t")],
+                vec![some("F"), some("f")],
+            ]
+        );
+    });
+}
+
+/// Regression: timestamps outside the i64-ns range used to saturate
+/// onto the 2262 max (or the NULL sentinel at the low end) instead
+/// of erroring, on both the fast and AST INSERT paths.
+#[test]
+fn insert_timestamp_out_of_range_errors() {
+    both_backends(|engine| {
+        ok(engine, DDL);
+        for (ts, label) in [
+            ("9999-01-01 00:00:00", "above max (fast shape)"),
+            ("1677-01-01 00:00:00", "below min (fast shape)"),
+        ] {
+            let sql = format!("INSERT INTO trades VALUES ('{ts}', 'AAPL', 1.0, 1, true)");
+            assert!(
+                engine.execute(&sql).is_err(),
+                "{label}: expected error for {ts}"
+            );
+        }
+        // AST shapes: CAST and the typed TIMESTAMP literal.
+        assert!(engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 (CAST('9999-01-01 00:00:00' AS TIMESTAMP), 'AAPL', 1.0, 1, true)"
+            )
+            .is_err());
+        assert!(engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 (TIMESTAMP '1677-01-01 00:00:00', 'AAPL', 1.0, 1, true)"
+            )
+            .is_err());
+        assert_eq!(
+            text_rows(engine, "SELECT COUNT(*) FROM trades"),
+            vec![vec![some("0")]]
+        );
+        // The exact representable bounds insert fine: i64::MIN + 1 and
+        // i64::MAX nanoseconds (formatted at microsecond precision).
+        ok(
+            engine,
+            "INSERT INTO trades VALUES \
+             ('1677-09-21 00:12:43.145224193', 'MIN', 1.0, 1, true), \
+             ('2262-04-11 23:47:16.854775807', 'MAX', 1.0, 1, true)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT sym, ts FROM trades ORDER BY ts"),
+            vec![
+                vec![some("MIN"), some("1677-09-21 00:12:43.145224")],
+                vec![some("MAX"), some("2262-04-11 23:47:16.854775")],
+            ]
+        );
+    });
+}
+
+/// Regression: inserting a float into a LONG column must round like
+/// a PostgreSQL float8->int8 cast (round half to even), on both the
+/// fast and AST paths, and NaN/infinitely-large values must error
+/// instead of saturating/truncating.
+#[test]
+fn insert_float_into_long_rounds_pg() {
+    both_backends(|engine| {
+        ok(engine, DDL);
+        // Fast-template shape: bare float literals into qty (LONG).
+        ok(
+            engine,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'A', 1.0, 1.9, true), \
+             ('2026-12-11 10:01:00', 'B', 1.0, 2.5, true), \
+             ('2026-12-11 10:02:00', 'C', 1.0, 3.5, true), \
+             ('2026-12-11 10:03:00', 'D', 1.0, -1.9, true)",
+        );
+        // AST shape: arithmetic expressions force the CAST/push_typed path.
+        ok(
+            engine,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:04:00', 'E', 1.0, 1.9 + 0.0, true), \
+             ('2026-12-11 10:05:00', 'F', 1.0, -2.5 + 0.0, true), \
+             ('2026-12-11 10:06:00', 'G', 1.0, 0.5 + 0.0, true)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT sym, qty FROM trades ORDER BY ts"),
+            vec![
+                vec![some("A"), some("2")],
+                vec![some("B"), some("2")],
+                vec![some("C"), some("4")],
+                vec![some("D"), some("-2")],
+                vec![some("E"), some("2")],
+                vec![some("F"), some("-2")],
+                vec![some("G"), some("0")],
+            ]
+        );
+        // Non-finite / out-of-range floats error atomically on both paths.
+        // (AST NaN is not in the error list: NaN is esuyo's FLOAT NULL
+        // sentinel, so CAST('NaN' AS DOUBLE) evaluates to NULL before
+        // the LONG conversion -- unlike the fast path, which preserves
+        // the NaN float and rejects it here.)
+        for sql in [
+            // Fast shape: ::double cast of NaN text into LONG.
+            "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'X', 1.0, 'NaN'::double, true)",
+            // AST shapes.
+            "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'X', 1.0, CAST('inf' AS DOUBLE), true)",
+            "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'X', 1.0, CAST('1e30' AS DOUBLE), true)",
+        ] {
+            assert!(engine.execute(sql).is_err(), "expected error for: {sql}");
+        }
+        assert_eq!(
+            text_rows(engine, "SELECT COUNT(*) FROM trades"),
+            vec![vec![some("7")]]
+        );
+    });
+}

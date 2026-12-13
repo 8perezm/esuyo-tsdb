@@ -143,12 +143,65 @@ SELECT CASE 2 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END
 query I
 SELECT CAST(1.9 AS LONG)
 ----
-1
+2
+
+query I
+SELECT CAST(-1.9 AS LONG)
+----
+-2
+
+query I
+SELECT CAST(2.5 AS LONG)
+----
+2
+
+query I
+SELECT CAST(3.5 AS LONG)
+----
+4
+
+query I
+SELECT CAST(-2.5 AS LONG)
+----
+-2
+
+query I
+SELECT CAST(0.5 AS LONG)
+----
+0
+
+query I
+SELECT CAST(-0.5 AS LONG)
+----
+0
+
+query I
+SELECT 1.9::bigint
+----
+2
+
+query I
+SELECT 2.5::bigint
+----
+2
 
 query I
 SELECT CAST('42' AS LONG)
 ----
 42
+
+# NaN is esuyo's FLOAT NULL sentinel, so 'NaN'::double is NULL here
+# (unlike PostgreSQL, where it is a real NaN value and this cast errors).
+query I
+SELECT CAST('NaN'::double AS LONG)
+----
+NULL
+
+statement error
+SELECT CAST('inf'::double AS LONG)
+
+statement error
+SELECT CAST('1e30'::double AS LONG)
 
 query R
 SELECT CAST(3 AS DOUBLE)
@@ -324,6 +377,45 @@ query T
 SELECT date_trunc('hour', CAST('2026-12-11 10:20:30' AS TIMESTAMP))
 ----
 2026-12-11 10:00:00.000000
+
+# Timestamp range: i64-ns storage covers (1677-09-21 00:12:43.145224193,
+# 2262-04-11 23:47:16.854775807]; out-of-range input errors instead of
+# saturating onto a boundary instant or the NULL sentinel.
+query T
+SELECT CAST('2262-04-11 23:47:16.854775807' AS TIMESTAMP)
+----
+2262-04-11 23:47:16.854775
+
+query T
+SELECT CAST('1677-09-21 00:12:43.145224193' AS TIMESTAMP)
+----
+1677-09-21 00:12:43.145224
+
+statement error
+SELECT CAST('9999-01-01 00:00:00' AS TIMESTAMP)
+
+statement error
+SELECT CAST('1677-01-01 00:00:00' AS TIMESTAMP)
+
+statement error
+SELECT TIMESTAMP '9999-01-01 00:00:00'
+
+statement error
+SELECT CAST('2262-04-11 23:47:16.854775807' AS TIMESTAMP) + 1
+
+statement error
+SELECT CAST('1677-09-21 00:12:43.145224193' AS TIMESTAMP) - 1
+
+query T
+SELECT to_timestamp(0)
+----
+1970-01-01 00:00:00.000000
+
+statement error
+SELECT to_timestamp(100000000000000000000.0)
+
+statement error
+SELECT to_timestamp(-100000000000000000000.0)
 
 statement error
 SELECT 1 / 0
