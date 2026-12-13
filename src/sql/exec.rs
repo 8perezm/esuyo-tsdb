@@ -8433,15 +8433,20 @@ fn compute_window_column_fast(
                 let mut outv = vec![f64::NAN; n];
                 if matches!(def.func, WindowFunc::Lag | WindowFunc::Lead) {
                     let is_lag = matches!(def.func, WindowFunc::Lag);
-                    let off = def.offset as i64;
+                    // i128: a u64 offset above i64::MAX must stay
+                    // "always out of range", never wrap/overflow.
+                    let off = def.offset as i128;
                     for &(gs, ge) in &segs {
                         let m = (ge - gs) as i64;
                         for i in 0..m {
-                            let target = if is_lag { i - off } else { i + off };
-                            if target >= 0 && target < m {
+                            let target: i128 = if is_lag {
+                                i as i128 - off
+                            } else {
+                                i as i128 + off
+                            };
+                            if target >= 0 && target < m as i128 {
                                 let v = vals[gs + target as usize];
-                                outv[gs + i as usize] =
-                                    if v.is_nan() { f64::NAN } else { v };
+                                outv[gs + i as usize] = if v.is_nan() { f64::NAN } else { v };
                             }
                         }
                     }
@@ -8749,12 +8754,13 @@ fn compute_window_column_fast(
                     return None;
                 };
                 for (pos, &row) in sorted.iter().enumerate() {
-                    let target = if is_lag {
-                        pos as i64 - def.offset as i64
+                    // i128: see the identity-path lag/lead note.
+                    let target: i128 = if is_lag {
+                        pos as i128 - def.offset as i128
                     } else {
-                        pos as i64 + def.offset as i64
+                        pos as i128 + def.offset as i128
                     };
-                    let v = if target >= 0 && (target as usize) < m {
+                    let v = if target >= 0 && target < m as i128 {
                         arg.scalar(sorted[target as usize] as usize)
                     } else if let Some(d) = &default_col {
                         d.scalar(row as usize)
@@ -9120,12 +9126,13 @@ fn compute_window_columns_generic(
                 WindowFunc::Lag | WindowFunc::Lead => {
                     let is_lag = matches!(def.func, WindowFunc::Lag);
                     for (pos, &row) in sorted.iter().enumerate() {
-                        let target = if is_lag {
-                            pos as i64 - def.offset as i64
+                        // i128: see the identity-path lag/lead note.
+                        let target: i128 = if is_lag {
+                            pos as i128 - def.offset as i128
                         } else {
-                            pos as i64 + def.offset as i64
+                            pos as i128 + def.offset as i128
                         };
-                        if target >= 0 && (target as usize) < m {
+                        if target >= 0 && target < m as i128 {
                             result[row] = arg_vals[sorted[target as usize]].clone();
                         } else if let Some(dv) = &default_vals {
                             result[row] = dv[row].clone();
