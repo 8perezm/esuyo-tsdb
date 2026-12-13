@@ -230,9 +230,19 @@ impl Engine {
         };
         let is_disk = self.is_on_disk();
         if is_disk {
-            // Torn column-append recovery before WAL replay.
+            // Torn column-append recovery before WAL replay — but
+            // never on a read-only open (another process holds the
+            // writer lock): recovery was already skipped by
+            // `Database::open`, and truncating here would race the
+            // writer. `recover_all` itself refuses on read-only
+            // databases via `recover_partition`; skip the call so a
+            // read-only replicated open degrades to reads instead of
+            // an immediate error (replay appends then fail loudly
+            // with `Error::ReadOnly` at the table layer).
             if let Backend::Disk { db } = self.backend() {
-                let _ = db.recover_all()?;
+                if !db.is_read_only() {
+                    let _ = db.recover_all()?;
+                }
             }
         } else if state.config().wal_dir.is_none() {
             // In-memory without an explicit WAL dir: log-less replication
@@ -272,12 +282,17 @@ impl Engine {
         }
         if let Backend::Disk { db } = self.backend() {
             db.close_symbol_writer()?;
+            // The root directory itself is renamed next; the `.lock`
+            // handle pointing into it must be released first
+            // (Windows) and is reacquired in the new root on reopen.
+            db.release_root_lock();
         }
         Ok(())
     }
 
     pub(crate) fn reopen_after_snapshot_swap(&self) -> Result<()> {
         if let Backend::Disk { db } = self.backend() {
+            db.reacquire_root_lock()?;
             db.reload_symbols()?;
         }
         self.discover_disk_tables()

@@ -52,6 +52,7 @@ fn is_skipped_rel(rel: &Path) -> bool {
         || first_s == ".repl_state"
         || first_s == ".repl_state.tmp"
         || first_s == ".snapshots"
+        || first_s == ".lock"
         || first_s == "snapshot.manifest"
     {
         return true;

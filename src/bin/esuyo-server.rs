@@ -574,6 +574,16 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
             }
         }
     };
+    // The converter rewrites data files in place: it must hold the
+    // data directory's writer lock (refuses clearly while a server
+    // is running) instead of racing a live writer's recovery/appends.
+    let _lock = match esuyo_tsdb::Database::lock_data_dir(root) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("esuyo-server admin cluster: {e}");
+            return ExitCode::from(1);
+        }
+    };
     match esuyo_tsdb::cluster::seal_table_dir(root, &table, &column) {
         Ok(outcomes) => {
             let mut total_rows: usize = 0;

@@ -106,6 +106,11 @@ pub struct RecoveryReport {
     pub discarded_attrs: bool,
     /// Symbol columns whose stale `<col>.gidx` file was discarded.
     pub discarded_gidx: Vec<String>,
+    /// Quarantine files holding cut-off column suffixes: when
+    /// recovery truncates more rows than any torn append batch can
+    /// explain, the dropped bytes are copied here first (in the
+    /// storage directory) instead of being deleted outright.
+    pub quarantined_files: Vec<PathBuf>,
 }
 
 impl RecoveryReport {
@@ -117,6 +122,7 @@ impl RecoveryReport {
             partial_bytes_dropped: 0,
             discarded_attrs: false,
             discarded_gidx: Vec::new(),
+            quarantined_files: Vec::new(),
         }
     }
 
@@ -126,7 +132,82 @@ impl RecoveryReport {
             || self.partial_bytes_dropped > 0
             || self.discarded_attrs
             || !self.discarded_gidx.is_empty()
+            || !self.quarantined_files.is_empty()
     }
+}
+
+/// Rows (summed across columns) beyond which a truncation can no
+/// longer be explained by one torn append batch. Every writer in
+/// this engine issues statement-sized batches (SQL `INSERT` values
+/// lists and COPY chunks are bounded well below this), so dropping
+/// more than this many rows means something else went wrong (bad
+/// copy, external damage): the cut bytes are then quarantined to
+/// `<col>.quarantine-*` files instead of deleted outright. The
+/// partition is still truncated to a readable common row count.
+const IMPLAUSIBLE_TORN_ROWS: usize = 1_000_000;
+
+/// Copy the suffix of `file_path` starting at byte `from` into a
+/// quarantine file beside it and fsync it; returns the new path.
+/// Used before destructive truncation of implausible row counts so
+/// the bytes survive for manual salvage.
+fn quarantine_suffix(file_path: &Path, from: u64) -> Result<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = file_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "col".to_string());
+    let dest =
+        file_path.with_file_name(format!("{name}.quarantine-{}-{stamp}", std::process::id()));
+    let mut src = File::open(file_path)?;
+    src.seek(SeekFrom::Start(from))?;
+    let mut out = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&dest)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+    }
+    out.sync_all()?;
+    Ok(dest)
+}
+
+/// Streaming `is_sorted` over a little-endian i64 file (constant
+/// memory, unlike reading the whole column). Returns `None` on any
+/// I/O error. Assumes whole elements only (recovery truncates
+/// partial tails before calling).
+fn is_sorted_i64_file(path: &Path) -> Option<bool> {
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    let mut prev: Option<i64> = None;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&buf[..n]);
+        let whole = carry.len() / 8 * 8;
+        for chunk in carry[..whole].as_chunks::<8>().0 {
+            let v = i64::from_le_bytes(*chunk);
+            if prev.is_some_and(|p| v < p) {
+                return Some(false);
+            }
+            prev = Some(v);
+        }
+        carry.drain(..whole);
+    }
+    Some(true)
 }
 
 /// Recover a partition directory from a torn column-by-column append:
@@ -137,40 +218,91 @@ impl RecoveryReport {
 /// is any `<col>.gidx` that fails validation against the recovered row
 /// count (both regenerate lazily). Returns what was repaired.
 ///
-/// This runs no-op on a clean partition. Callers must not hold writers
-/// or live mmaps for the partition (a crashed node's writers are gone;
-/// [`crate::Table::recover_partition`] drops its writer first).
+/// Healthy partitions cost metadata only: no column data is read
+/// unless something was actually truncated (see the `.attrs` repair
+/// below), so open scales with partition count, not rows.
+///
+/// Safety invariants (recovery runs on every open, so it must never
+/// be the thing that destroys data):
+/// * A **missing** column file while any present column file holds
+///   bytes is [`Error::CorruptColumnFile`] and *nothing is modified*.
+///   Writers create every column file (empty) before writing any
+///   data (`Table::open_writer`), and seals publish whole
+///   generations atomically, so a torn append can leave files of
+///   unequal length but never a missing file beside nonempty ones —
+///   that shape means deletion/external damage. (All-present-empty
+///   or all-missing is an interrupted partition *creation* and
+///   recovers as an empty partition.)
+/// * Truncating more than [`IMPLAUSIBLE_TORN_ROWS`] rows cannot be
+///   one torn batch either: the cut suffixes are quarantined to
+///   `<col>.quarantine-*` files (reported, fsynced) before the
+///   truncation, never silently deleted.
+///
+/// Callers must not hold writers or live mmaps for the partition (a
+/// crashed node's writers are gone; [`crate::Table::recover_partition`]
+/// drops its writer first). The data-dir writer lock (see
+/// `Database::open`) keeps a second process from racing this.
 pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::empty(path.to_path_buf());
     if !path.is_dir() {
         return Ok(report);
     }
+    let storage = resolve_storage_dir(path);
+    // Phase A (read-only): snapshot column metadata. The missing-file
+    // check runs before ANY modification (including generation
+    // cleanup) so a corrupt partition is left byte-for-byte intact.
+    let mut row_counts: Vec<usize> = Vec::with_capacity(schema.len());
+    let mut any_missing = false;
+    let mut any_nonempty_present = false;
+    for column in schema {
+        let file_path = storage.join(&column.name);
+        match fs::metadata(&file_path) {
+            Ok(meta) => {
+                if meta.len() > 0 {
+                    any_nonempty_present = true;
+                }
+                let width = column.ty.width() as u64;
+                let partial = (meta.len() % width) as usize;
+                report.partial_bytes_dropped = report.partial_bytes_dropped.saturating_add(partial);
+                row_counts.push((meta.len() / width) as usize);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                any_missing = true;
+                row_counts.push(0);
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    if any_missing && any_nonempty_present {
+        return Err(Error::CorruptColumnFile(format!(
+            "partition {} has a missing column file beside nonempty columns; \
+             refusing recovery (no files modified) — restore the missing file \
+             or remove the partition directory",
+            path.display()
+        )));
+    }
     // Phase 7a: drop leftover seal temp dirs / superseded generations,
     // then recover the live generation's column files. `CURRENT`
     // survived (or not) atomically, so the live generation is whole.
     cleanup_partition_generations(path);
-    let storage = resolve_storage_dir(path);
-    let mut row_counts: Vec<usize> = Vec::with_capacity(schema.len());
-    for column in schema {
-        let file_path = storage.join(&column.name);
-        let rows = match fs::metadata(&file_path) {
-            Ok(meta) => {
-                let width = column.ty.width() as u64;
-                let partial = (meta.len() % width) as usize;
-                report.partial_bytes_dropped = report.partial_bytes_dropped.saturating_add(partial);
-                (meta.len() / width) as usize
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(Error::Io(e)),
-        };
-        row_counts.push(rows);
-    }
     let min_rows = row_counts.iter().copied().min().unwrap_or(0);
     report.row_count = min_rows;
-    for (column, &rows) in schema.iter().zip(row_counts.iter()) {
-        report.rows_dropped = report
-            .rows_dropped
-            .saturating_add(rows.saturating_sub(min_rows));
+    let mut rows_dropped_total: usize = 0;
+    for &rows in row_counts.iter() {
+        rows_dropped_total = rows_dropped_total.saturating_add(rows.saturating_sub(min_rows));
+    }
+    report.rows_dropped = rows_dropped_total;
+    let implausible = rows_dropped_total > IMPLAUSIBLE_TORN_ROWS;
+    if implausible {
+        for (column, &rows) in schema.iter().zip(row_counts.iter()) {
+            if rows > min_rows {
+                let desired = (min_rows as u64).saturating_mul(column.ty.width() as u64);
+                let q = quarantine_suffix(&storage.join(&column.name), desired)?;
+                report.quarantined_files.push(q);
+            }
+        }
+    }
+    for column in schema.iter() {
         let file_path = storage.join(&column.name);
         if let Ok(meta) = fs::metadata(&file_path) {
             let desired = (min_rows as u64).saturating_mul(column.ty.width() as u64);
@@ -180,62 +312,89 @@ pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<Recove
             }
         }
     }
-    // Repair a stale `.attrs`: recompute the sorted flag over the
-    // recovered designated timestamp column and compare, and restore
-    // the `cluster` line when the live generation carries a valid
-    // `.parted` index but `.attrs` lost (or never recorded) it — the
-    // seal crash window between the CURRENT flip and the final
-    // `.attrs` rewrite. For clustered partitions the corrected file
-    // keeps (or regains) its `cluster` line.
+    // Repair a stale `.attrs` WITHOUT reading column data on the
+    // healthy path: the ts column is only scanned when this recovery
+    // actually truncated something (data changed under the flag). On
+    // an untouched partition the stored flag is trusted as-is, except
+    // for metadata-only inconsistencies:
+    // * live clustered generation (valid `.parted`): the exact sorted
+    //   flag is derivable from the parted offsets (sorted iff at most
+    //   one nonempty slice) — this heals the seal crash window
+    //   between the CURRENT flip and the final `.attrs` rewrite
+    //   without touching the column;
+    // * a `cluster` line naming a column with no valid live
+    //   `.parted` is stale (seal never flipped): drop the line.
+    // For clustered partitions the corrected file keeps (or regains)
+    // its `cluster` line.
+    let truncated_anything = report.rows_dropped > 0 || report.partial_bytes_dropped > 0;
     let attrs_path = path.join(".attrs");
-    let live_cluster = schema
+    let live_cluster_pi: Option<(String, PartedIndex)> = schema
         .iter()
         .filter(|c| c.ty == ColumnType::Symbol)
         .find_map(|column| match PartedIndex::load(&storage, &column.name) {
-            Ok(Some(pi)) if pi.body_rows() <= min_rows => Some(column.name.clone()),
+            Ok(Some(pi)) if pi.body_rows() <= min_rows => Some((column.name.clone(), pi)),
             _ => None,
         });
+    let live_cluster = live_cluster_pi.as_ref().map(|(name, _)| name.clone());
     if attrs_path.exists() || live_cluster.is_some() {
         if let Some(def) = schema.iter().find(|c| c.ty == ColumnType::Timestamp) {
-            let ts_path = storage.join(&def.name);
-            let computed = match fs::read(&ts_path) {
-                Ok(bytes) => {
-                    let mut values = Vec::with_capacity(bytes.len() / 8);
-                    for chunk in bytes.as_chunks::<8>().0 {
-                        values.push(i64::from_le_bytes(*chunk));
-                    }
-                    Some(attributes::is_sorted(&values))
-                }
-                Err(_) => None,
-            };
             let flags = attributes::read_attrs(path).unwrap_or_default();
             let stored = flags.get(&def.name).copied();
             let existing_cluster = attributes::read_cluster(path);
-            let desired_cluster = live_cluster.clone().or_else(|| existing_cluster.clone());
+            // Desired cluster line: the live generation's column when
+            // sealed; otherwise keep an existing line only if it still
+            // names a column with a valid live parted index.
+            let desired_cluster = match &live_cluster {
+                Some(name) => Some(name.clone()),
+                None => existing_cluster.clone().filter(|name| {
+                    schema
+                        .iter()
+                        .any(|c| &c.name == name && c.ty == ColumnType::Symbol)
+                        && matches!(
+                            PartedIndex::load(&storage, name),
+                            Ok(Some(pi)) if pi.body_rows() <= min_rows
+                        )
+                }),
+            };
             let mut new_flags = flags.clone();
             let mut changed = false;
-            if let Some(computed) = computed {
-                if stored != Some(computed) {
-                    new_flags.insert(def.name.clone(), computed);
+            if truncated_anything {
+                // Data changed under the flag: recompute by streaming
+                // the (truncated) ts column — constant memory.
+                let computed = is_sorted_i64_file(&storage.join(&def.name));
+                if let Some(computed) = computed {
+                    if stored != Some(computed) {
+                        new_flags.insert(def.name.clone(), computed);
+                        changed = true;
+                    }
+                }
+            } else if let Some((_, pi)) = &live_cluster_pi {
+                // Untouched sealed partition: exact flag from offsets.
+                let non_empty_slices = pi.offsets().windows(2).filter(|w| w[1] > w[0]).count();
+                let expected = non_empty_slices <= 1;
+                if stored != Some(expected) {
+                    new_flags.insert(def.name.clone(), expected);
                     changed = true;
                 }
             }
+            // Untouched unsealed partition: trust the stored flag (a
+            // missing flag is recomputed lazily by readers/writers).
             if desired_cluster != existing_cluster {
                 changed = true;
             }
             if changed {
                 report.discarded_attrs = true;
-                if desired_cluster.is_some() || stored.is_none() {
+                if truncated_anything && desired_cluster.is_none() && stored.is_some() {
+                    // Present-but-wrong flag with no cluster anywhere:
+                    // discard the file (legacy behaviour; reads then
+                    // recompute the flag by scanning).
+                    let _ = fs::remove_file(&attrs_path);
+                } else {
                     let _ = attributes::write_attrs_atomic_cluster(
                         path,
                         &new_flags,
                         desired_cluster.as_deref(),
                     );
-                } else {
-                    // Present-but-wrong flag with no cluster anywhere:
-                    // discard the file (legacy behaviour; reads then
-                    // recompute the flag by scanning).
-                    let _ = fs::remove_file(&attrs_path);
                 }
             }
         } else if let Some(cluster) = &live_cluster {
@@ -595,7 +754,12 @@ impl Partition {
         let rows = self.row_count()?;
         let closed = self.is_closed();
         let loaded = if closed {
-            GroupIndex::load(&self.storage_dir, column, rows)
+            // Structural load is O(header + offsets); the O(rows)
+            // position walk happens here, at first use (once per
+            // cached index), not at open/recovery. A position-corrupt
+            // file rebuilds (and re-persists) below instead of being
+            // trusted as row indexes.
+            GroupIndex::load(&self.storage_dir, column, rows).filter(|gi| gi.validate_positions())
         } else {
             None
         };

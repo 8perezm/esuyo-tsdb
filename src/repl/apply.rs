@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::record::{row_count_of, slice_columns_tail, LogRecord, RecordKind};
+use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
 use crate::types::{ColumnData, ColumnSlice, ColumnType, Date, SYMBOL_NULL};
@@ -304,10 +305,18 @@ impl crate::Engine {
     /// * Sealed partition with `start_row < body_rows`: a seal has
     ///   physically reordered the body by `(sym, ts)`, so positional
     ///   comparison against pre-seal offsets is meaningless and
-    ///   legitimate replay must not error. The record's prefix rows
-    ///   must instead be a sub-multiset of all stored rows (rows are
-    ///   append-only and seals only permute them, so a genuinely
-    ///   replayed record's rows are all still present somewhere).
+    ///   legitimate replay must not error. The prefix is split at
+    ///   `body_rows`: rows claiming body positions must be a
+    ///   sub-multiset of the sealed **body**, rows past it are the
+    ///   post-seal tail and must match positionally. Body membership
+    ///   is checked structurally (see `verify_sealed_body`): group by
+    ///   cluster symbol, binary-search the timestamp inside the
+    ///   symbol's contiguous `.parted` slice, and multiset-compare
+    ///   only the candidate stored rows — O(record rows × log n),
+    ///   never a whole-partition key map. (Rows are append-only and
+    ///   seals only permute them, so a genuinely replayed record's
+    ///   rows are all still present in the body segment they were
+    ///   appended to.)
     ///
     /// Any mismatch is a divergent log: fail loudly with
     /// `CorruptLog` and do not advance `applied_seq` (the caller
@@ -323,6 +332,7 @@ impl crate::Engine {
         overlap: usize,
         columns: &[ColumnData],
     ) -> Result<()> {
+        let _ = current;
         let interned = self.intern_record_symbols(columns)?;
         let divergent = |detail: String| {
             Error::CorruptLog(format!(
@@ -331,40 +341,314 @@ impl crate::Engine {
             ))
         };
         let record_keys = record_row_keys(columns, &interned, 0..overlap)?;
-        let body_rows = handle
-            .parted_index_for(date)?
-            .map(|pi| pi.body_rows())
-            .unwrap_or(0);
-        if body_rows > 0 && (body_rows as u64) > start_row {
-            // Sealed body reordered rows: multiset containment.
-            let stored = self.stored_row_keys(handle, date, 0..current as usize)?;
-            let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::new();
-            for key in &stored {
-                *counts.entry(key.clone()).or_insert(0) += 1;
+        if let Some((cluster_idx, pi)) = self.sealed_parted_index(handle, date)? {
+            let body_rows = pi.body_rows();
+            if body_rows > 0 && (body_rows as u64) > start_row {
+                return self.verify_sealed_overlap(
+                    handle,
+                    date,
+                    start_row,
+                    overlap,
+                    &record_keys,
+                    cluster_idx,
+                    &pi,
+                    &divergent,
+                );
             }
-            for (i, key) in record_keys.iter().enumerate() {
-                match counts.get_mut(key) {
-                    Some(c) if *c > 0 => *c -= 1,
-                    _ => {
-                        return Err(divergent(format!(
-                            "record row {i} {key:?} is not present in the \
-                             sealed partition ({} rows stored)",
-                            stored.len()
-                        )))
-                    }
+        }
+        let lo = start_row as usize;
+        let stored = self.stored_row_keys(handle, date, lo..lo + overlap)?;
+        for i in 0..overlap {
+            if stored[i] != record_keys[i] {
+                return Err(divergent(format!(
+                    "record row {i} {:?} != stored row {} {:?}",
+                    record_keys[i],
+                    lo + i,
+                    stored[i]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(cluster column index, parted index)` for a sealed
+    /// partition, from table config or (offline-converted, disk
+    /// only) the partition's persisted `.attrs` cluster line.
+    /// `None` = not (yet) sealed clustered.
+    fn sealed_parted_index(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+    ) -> Result<Option<(usize, Arc<PartedIndex>)>> {
+        let schema = handle.schema();
+        let idx_of = |name: &str| schema.iter().position(|c| c.name == name);
+        if let Some(col) = handle.cluster_by() {
+            let Some(idx) = idx_of(col) else {
+                return Err(Error::CorruptLog(format!(
+                    "cluster column {col:?} not in schema of {:?}",
+                    handle.name()
+                )));
+            };
+            return Ok(handle.parted_index_for(date)?.map(|pi| (idx, pi)));
+        }
+        if !handle.is_in_memory() {
+            let snap = handle.disk_snapshot(date)?;
+            if let Some((col, pi)) = snap.partition.cluster_parted_index()? {
+                let Some(idx) = idx_of(&col) else {
+                    return Err(Error::CorruptLog(format!(
+                        "cluster column {col:?} not in schema of {:?}",
+                        handle.name()
+                    )));
+                };
+                return Ok(Some((idx, pi)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sealed-prefix verification split at `body_rows`: the body
+    /// part goes to `verify_sealed_body`; the tail part (record rows
+    /// claiming positions `>= body_rows`) must match the stored tail
+    /// positionally, exactly like the unsealed branch.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sealed_overlap<F: Fn(String) -> Error>(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        start_row: u64,
+        overlap: usize,
+        record_keys: &[Vec<CellKey>],
+        cluster_idx: usize,
+        pi: &Arc<PartedIndex>,
+        divergent: &F,
+    ) -> Result<()> {
+        let body_rows = pi.body_rows();
+        let start = start_row as usize;
+        debug_assert!(start < body_rows);
+        let body_overlap = overlap.min(body_rows - start);
+        if overlap > body_overlap {
+            let lo = body_rows;
+            let tail_len = overlap - body_overlap;
+            let stored = self.stored_row_keys(handle, date, lo..lo + tail_len)?;
+            for (k, rec) in record_keys[body_overlap..].iter().enumerate() {
+                if stored[k] != *rec {
+                    return Err(divergent(format!(
+                        "record row {} {:?} != stored tail row {} {:?}",
+                        body_overlap + k,
+                        rec,
+                        lo + k,
+                        stored[k]
+                    )));
                 }
             }
+        }
+        if body_overlap == 0 {
+            return Ok(());
+        }
+        let body_keys = &record_keys[..body_overlap];
+        let ts_idx = handle
+            .schema()
+            .iter()
+            .position(|c| c.ty == ColumnType::Timestamp);
+        if handle.is_in_memory() {
+            let guard = handle
+                .mem_guard()
+                .ok_or_else(|| Error::CorruptLog("internal: mem table without mem guard".into()))?;
+            let cols = guard.get(&date).ok_or_else(|| {
+                Error::CorruptLog(format!(
+                    "internal: overlapping Append to absent mem partition {date}"
+                ))
+            })?;
+            let row_key = |r: usize| -> Result<Vec<CellKey>> {
+                let mut row = Vec::with_capacity(cols.len());
+                for col in cols.iter() {
+                    row.push(mem_cell_key(col, r)?);
+                }
+                Ok(row)
+            };
+            let ts_at = |r: usize| -> Result<i64> {
+                match ts_idx {
+                    Some(ti) => match mem_cell_key(&cols[ti], r)? {
+                        CellKey::Int(v) => Ok(v),
+                        other => Err(divergent(format!(
+                            "stored timestamp cell at row {r} is {other:?}, not an integer"
+                        ))),
+                    },
+                    None => Err(divergent(
+                        "internal: timestamp probe on a schema without a timestamp column"
+                            .to_string(),
+                    )),
+                }
+            };
+            self.verify_sealed_body(
+                body_keys,
+                &row_key,
+                &ts_at,
+                cluster_idx,
+                ts_idx,
+                pi,
+                divergent,
+            )
         } else {
-            let lo = start_row as usize;
-            let stored = self.stored_row_keys(handle, date, lo..lo + overlap)?;
-            for i in 0..overlap {
-                if stored[i] != record_keys[i] {
+            let snap = handle.disk_snapshot(date)?;
+            let slices: Vec<ColumnSlice<'_>> = handle
+                .schema()
+                .iter()
+                .map(|def| snap.partition.column(&def.name))
+                .collect::<Result<Vec<_>>>()?;
+            let row_key = |r: usize| -> Result<Vec<CellKey>> {
+                let mut row = Vec::with_capacity(slices.len());
+                for slice in &slices {
+                    row.push(slice_cell_key(slice, r)?);
+                }
+                Ok(row)
+            };
+            let ts_at = |r: usize| -> Result<i64> {
+                match ts_idx {
+                    Some(ti) => match slice_cell_key(&slices[ti], r)? {
+                        CellKey::Int(v) => Ok(v),
+                        other => Err(divergent(format!(
+                            "stored timestamp cell at row {r} is {other:?}, not an integer"
+                        ))),
+                    },
+                    None => Err(divergent(
+                        "internal: timestamp probe on a schema without a timestamp column"
+                            .to_string(),
+                    )),
+                }
+            };
+            self.verify_sealed_body(
+                body_keys,
+                &row_key,
+                &ts_at,
+                cluster_idx,
+                ts_idx,
+                pi,
+                divergent,
+            )
+        }
+    }
+
+    /// Check that every record body row (the first `body_keys.len()`
+    /// record rows, claiming pre-seal positions `< body_rows`) is
+    /// present in the sealed body with exact duplicate counts,
+    /// without materialising keys for the whole partition:
+    ///
+    /// * group record rows by their cluster-symbol cell — every
+    ///   stored row with that symbol lives in the one contiguous
+    ///   `.parted` slice for it (`null_slice` for NULL symbols);
+    /// * with a timestamp column (the seal order is
+    ///   `(sym, ts, old_pos)`, so timestamps are non-decreasing
+    ///   inside each slice): sort each group's rows by ts,
+    ///   binary-search the ts run inside the slice, and
+    ///   multiset-compare only those candidate stored rows;
+    /// * without a timestamp column: multiset-compare against the
+    ///   symbol's whole slice (still bounded by that slice, not the
+    ///   partition).
+    ///
+    /// Decomposition is exact: a candidate stored row can only match
+    /// a record row sharing its symbol and ts cells, both of which
+    /// are part of every row key, so the (symbol, ts) groups
+    /// partition both sides and per-group sub-multiset containment
+    /// is equivalent to whole-body containment — including duplicate
+    /// counts within each run.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sealed_body<F: Fn(String) -> Error>(
+        &self,
+        body_keys: &[Vec<CellKey>],
+        row_key: &dyn Fn(usize) -> Result<Vec<CellKey>>,
+        ts_at: &dyn Fn(usize) -> Result<i64>,
+        cluster_idx: usize,
+        ts_idx: Option<usize>,
+        pi: &PartedIndex,
+        divergent: &F,
+    ) -> Result<()> {
+        let mut groups: HashMap<CellKey, Vec<usize>> = HashMap::new();
+        for (i, row) in body_keys.iter().enumerate() {
+            let sym = row
+                .get(cluster_idx)
+                .cloned()
+                .ok_or_else(|| divergent(format!("record row {i} has no cluster cell")))?;
+            groups.entry(sym).or_default().push(i);
+        }
+        for (sym, idxs) in groups {
+            let slice = match &sym {
+                CellKey::SymIdx(id) => pi.slice(*id),
+                CellKey::SymNull => pi.null_slice(),
+                other => {
                     return Err(divergent(format!(
-                        "record row {i} {:?} != stored row {} {:?}",
-                        record_keys[i],
-                        lo + i,
-                        stored[i]
-                    )));
+                        "cluster cell {other:?} is not a symbol key"
+                    )))
+                }
+            };
+            if let Some(ti) = ts_idx {
+                // Sort this group's record rows by ts value.
+                let mut keyed: Vec<(i64, usize)> = Vec::with_capacity(idxs.len());
+                for &i in &idxs {
+                    let v = match body_keys[i].get(ti) {
+                        Some(CellKey::Int(v)) => *v,
+                        other => {
+                            return Err(divergent(format!(
+                                "record row {i} timestamp cell {other:?} is not an integer"
+                            )))
+                        }
+                    };
+                    keyed.push((v, i));
+                }
+                keyed.sort_by_key(|&(v, _)| v);
+                let mut run_start = 0usize;
+                while run_start < keyed.len() {
+                    let v = keyed[run_start].0;
+                    let mut run_end = run_start + 1;
+                    while run_end < keyed.len() && keyed[run_end].0 == v {
+                        run_end += 1;
+                    }
+                    let lo = ts_lower_bound(ts_at, &slice, v, false)?;
+                    let hi = ts_lower_bound(ts_at, &slice, v, true)?;
+                    if lo >= hi {
+                        let i = keyed[run_start].1;
+                        return Err(divergent(format!(
+                            "record row {i} {:?} (ts={v}) is not present in the \
+                             sealed body slice {slice:?} for symbol {sym:?}",
+                            body_keys[i]
+                        )));
+                    }
+                    let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::new();
+                    for r in lo..hi {
+                        *counts.entry(row_key(r)?).or_insert(0) += 1;
+                    }
+                    for &(_, i) in &keyed[run_start..run_end] {
+                        match counts.get_mut(&body_keys[i]) {
+                            Some(c) if *c > 0 => *c -= 1,
+                            _ => {
+                                return Err(divergent(format!(
+                                    "record row {i} {:?} is not present in the \
+                                     sealed body (ts={v} run at stored rows \
+                                     {lo}..{hi} of symbol {sym:?}'s slice {slice:?})",
+                                    body_keys[i]
+                                )))
+                            }
+                        }
+                    }
+                    run_start = run_end;
+                }
+            } else {
+                let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::new();
+                for r in slice.clone() {
+                    *counts.entry(row_key(r)?).or_insert(0) += 1;
+                }
+                for &i in &idxs {
+                    match counts.get_mut(&body_keys[i]) {
+                        Some(c) if *c > 0 => *c -= 1,
+                        _ => {
+                            return Err(divergent(format!(
+                                "record row {i} {:?} is not present in the \
+                                 sealed body slice {slice:?} for symbol {sym:?} \
+                                 (no timestamp column to narrow by)",
+                                body_keys[i]
+                            )))
+                        }
+                    }
                 }
             }
         }
@@ -650,6 +934,32 @@ fn float_key_bits(v: f64) -> u64 {
     } else {
         v.to_bits()
     }
+}
+
+/// First index in `slice` whose stored timestamp is `>= v`
+/// (`upper == false`) or `> v` (`upper == true`), by binary search
+/// over the sealed slice (timestamps are non-decreasing inside a
+/// symbol slice by the `(sym, ts, old_pos)` seal order). `ts_at`
+/// reads one stored timestamp cell.
+fn ts_lower_bound(
+    ts_at: &dyn Fn(usize) -> Result<i64>,
+    slice: &Range<usize>,
+    v: i64,
+    upper: bool,
+) -> Result<usize> {
+    let mut lo = slice.start;
+    let mut hi = slice.end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let t = ts_at(mid)?;
+        let advance = if upper { t <= v } else { t < v };
+        if advance {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
 }
 
 fn sym_cell_key(idx: u32) -> CellKey {

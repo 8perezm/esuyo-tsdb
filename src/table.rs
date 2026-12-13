@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cluster::{seal_partition_dir, SealOutcome};
@@ -133,6 +134,10 @@ pub struct Table {
     writers: Arc<Mutex<HashMap<Date, PartitionWriter>>>,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
+    /// Shared with the owning [`crate::Database`]: true when the
+    /// database was opened read-only (another process holds the
+    /// writer lock). Every write path refuses before touching disk.
+    read_only: Arc<AtomicBool>,
 }
 
 impl Table {
@@ -141,6 +146,7 @@ impl Table {
         name: String,
         schema: Vec<ColumnDef>,
         symbols: Arc<Mutex<SymbolDictionary>>,
+        read_only: Arc<AtomicBool>,
     ) -> Self {
         Table {
             root,
@@ -149,7 +155,25 @@ impl Table {
             symbols,
             writers: Arc::new(Mutex::new(HashMap::new())),
             cluster_by: None,
+            read_only,
         }
+    }
+
+    /// Whether this table's database is read-only (see the field).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Err(Error::ReadOnly(format!(
+                "table {:?} at {} is read-only (another process holds the \
+                 writer lock); writes are refused",
+                self.name,
+                self.root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Configure (or clear) the `CLUSTER BY` symbol column: sealed
@@ -421,8 +445,12 @@ impl Table {
         // Torn-append recovery: a crash mid-batch can leave column files
         // with different lengths. Truncate to the minimum common row
         // count before opening writers (the WAL replay that follows on a
-        // replicated node reproduces the rest positionally).
-        let _ = recover_partition_dir(path, &self.schema)?;
+        // replicated node reproduces the rest positionally). A read-only
+        // database never truncates (its appends are refused earlier;
+        // this is defence in depth).
+        if !self.is_read_only() {
+            let _ = recover_partition_dir(path, &self.schema)?;
+        }
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
         for definition in &self.schema {
@@ -452,6 +480,7 @@ impl Table {
     ///
     /// Returns the number of rows appended.
     pub fn append(&mut self, date: Date, batch: crate::types::Batch) -> Result<usize> {
+        self.ensure_writable()?;
         let columns = batch.into_columns();
         self.validate_batch(&columns)?;
         let path = self.partition_path(date);
@@ -576,6 +605,7 @@ impl Table {
     /// form the tail segment. Errors if the table has no cluster
     /// column configured or persisted. Idempotent.
     pub fn seal_partition(&self, date: Date) -> Result<SealOutcome> {
+        self.ensure_writable()?;
         let root = self.partition_path(date);
         let Some(col) = self.seal_column_for(&root) else {
             return Err(Error::Unsupported(format!(
@@ -643,6 +673,9 @@ impl Table {
     /// durability precedes the columns referencing it; see
     /// [`Table::flush_partition_buffers_and_symbols`]).
     pub fn flush(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Ok(()); // read-only tables hold no writers/dictionary writer
+        }
         crate::lock(&self.symbols).flush()?;
         let mut writers = crate::lock(&self.writers);
         for writer in writers.values_mut() {
@@ -656,6 +689,8 @@ impl Table {
     /// partition's columns agree on a common row count; a WAL replay on a
     /// replicated node then reproduces any torn batch positionally.
     pub fn recover_partition(&self, date: Date) -> Result<RecoveryReport> {
+        // Recovery truncates files; a read-only handle must never run it.
+        self.ensure_writable()?;
         {
             let mut writers = crate::lock(&self.writers);
             if let Some(mut writer) = writers.remove(&date) {
@@ -671,6 +706,7 @@ impl Table {
     /// marker. Later appends to `date` fail with
     /// [`crate::Error::PartitionClosed`], including after reopen.
     pub fn close_partition(&self, date: Date) -> Result<()> {
+        self.ensure_writable()?;
         let mut writer_state: Option<(String, bool)> = None;
         {
             let mut writers = crate::lock(&self.writers);

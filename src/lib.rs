@@ -62,7 +62,7 @@ mod table;
 mod types;
 
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
-pub use database::Database;
+pub use database::{Database, RootLockGuard};
 pub use error::{Error, Result};
 pub use partition::Partition;
 pub use repl::{

@@ -143,6 +143,12 @@ pub enum Error {
     #[error("read-only replica: {0}")]
     ReadOnlyReplica(String),
 
+    /// A write was attempted on a database opened read-only (another
+    /// process holds the data directory's writer lock). Reads remain
+    /// available; recovery was skipped for this open.
+    #[error("read-only: {0}")]
+    ReadOnly(String),
+
     /// Replication could not complete an operation (ack-mode timeout,
     /// WAL disabled for a leader, snapshot on an in-memory engine, …).
     #[error("replication error: {0}")]

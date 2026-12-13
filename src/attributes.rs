@@ -479,12 +479,19 @@ impl GroupIndex {
         Ok(())
     }
 
-    /// Load and validate `<dir>/<col>.gidx`. Returns `None` when the
-    /// file is missing or fails validation (bad magic/version, wrong
-    /// length, row-count mismatch with `expected_rows`, offsets that
-    /// are not a monotone 0..row_count partition, or stored positions
-    /// that are out of range, not strictly ascending within a group,
-    /// or not a permutation of `0..row_count`) — callers rebuild.
+    /// Load `<dir>/<col>.gidx` with *structural* validation only:
+    /// magic/version, file length vs header, row-count mismatch with
+    /// `expected_rows`, and offsets that are not a monotone
+    /// 0..row_count partition. Returns `None` on any of those —
+    /// callers rebuild.
+    ///
+    /// The stored **positions** are deliberately not walked here:
+    /// that is O(rows) page-ins (4 B/row) and must not happen on
+    /// healthy-store open. Callers that are about to trust positions
+    /// as row indexes must call [`GroupIndex::validate_positions`]
+    /// first (the partition grouped-index path does, once per cached
+    /// index, and rebuilds on failure) — see its docs for the exact
+    /// invariants.
     pub fn load(dir: &Path, col: &str, expected_rows: usize) -> Option<GroupIndex> {
         let path = Self::file_path(dir, col);
         // mmap instead of reading the whole file: opening costs
@@ -533,39 +540,6 @@ impl GroupIndex {
             return None;
         }
         let pos_at = GIDX_HEADER_LEN + offsets_len * 8;
-        // Validate the stored positions, not just the offsets table:
-        // every position must be `< row_count`, strictly ascending
-        // within its group, and each row must appear in exactly one
-        // group (a permutation of `0..row_count`). An out-of-range or
-        // duplicated position would otherwise be trusted by queries
-        // as a row index (panic or silently wrong slices); any
-        // violation rejects the file so callers rebuild it.
-        {
-            let mut seen = vec![0u64; row_count.div_ceil(64)];
-            for group in 0..offsets.len().saturating_sub(1) {
-                let lo = offsets[group] as usize;
-                let hi = offsets[group + 1] as usize;
-                let mut prev: Option<u32> = None;
-                for idx in lo..hi {
-                    let at = pos_at + idx * 4;
-                    let pos_bytes = bytes.get(at..at + 4)?;
-                    let pos = u32::from_le_bytes(pos_bytes.try_into().ok()?);
-                    if (pos as usize) >= row_count {
-                        return None;
-                    }
-                    if prev.is_some_and(|p| pos <= p) {
-                        return None;
-                    }
-                    prev = Some(pos);
-                    let word = &mut seen[(pos as usize) / 64];
-                    let bit = 1u64 << ((pos as usize) % 64);
-                    if *word & bit != 0 {
-                        return None;
-                    }
-                    *word |= bit;
-                }
-            }
-        }
         Some(GroupIndex {
             offsets,
             positions: PosStorage::Mapped {
@@ -576,6 +550,52 @@ impl GroupIndex {
             row_count,
             num_symbols,
         })
+    }
+
+    /// Full validation of the stored **positions**: every position
+    /// must be `< row_count`, strictly ascending within its group,
+    /// and each row must appear in exactly one group (a permutation
+    /// of `0..row_count`). An out-of-range or duplicated position
+    /// would otherwise be trusted by queries as a row index (panic
+    /// or silently wrong slices).
+    ///
+    /// This walks every position (O(rows) page-ins over the mmap),
+    /// so it is intentionally NOT done by [`GroupIndex::load`] —
+    /// healthy-store open stays O(header + offsets). The partition
+    /// grouped-index path calls this once when a persisted index is
+    /// first about to be used and rebuilds on `false`; an in-memory
+    /// built index is valid by construction but the check is cheap
+    /// relative to the build that produced it.
+    pub fn validate_positions(&self) -> bool {
+        let positions = self.positions.as_slice();
+        if positions.len() != self.row_count {
+            return false;
+        }
+        let mut seen = vec![0u64; self.row_count.div_ceil(64)];
+        for group in 0..self.offsets.len().saturating_sub(1) {
+            let lo = self.offsets[group] as usize;
+            let hi = self.offsets[group + 1] as usize;
+            let mut prev: Option<u32> = None;
+            for idx in lo..hi {
+                let Some(&pos) = positions.get(idx) else {
+                    return false;
+                };
+                if (pos as usize) >= self.row_count {
+                    return false;
+                }
+                if prev.is_some_and(|p| pos <= p) {
+                    return false;
+                }
+                prev = Some(pos);
+                let word = &mut seen[(pos as usize) / 64];
+                let bit = 1u64 << ((pos as usize) % 64);
+                if *word & bit != 0 {
+                    return false;
+                }
+                *word |= bit;
+            }
+        }
+        true
     }
 
     /// Corruption error helper kept for callers that prefer hard errors
@@ -857,11 +877,13 @@ mod tests {
         assert!(GroupIndex::load(dir.path(), "nope", 5).is_none());
     }
 
-    /// Suspected-item regression: `GroupIndex::load` must validate the
-    /// stored positions themselves. An out-of-range position would be
-    /// used as a row index by queries (panic / wrong slices); a
-    /// duplicated position across groups silently mis-prunes. Both
-    /// must reject the file so callers rebuild it.
+    /// Suspected-item regression: corrupt stored positions must be
+    /// detected before queries trust them as row indexes. `load`
+    /// itself is structural-only (healthy open must not walk 4 B/row
+    /// of positions); `validate_positions` — called by the partition
+    /// grouped-index path before first use — must reject both an
+    /// out-of-range position and a non-ascending/duplicated one, so
+    /// callers rebuild the file.
     #[test]
     fn group_index_load_rejects_corrupt_positions() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -876,28 +898,32 @@ mod tests {
             std::fs::write(&path, &bytes).expect("write gidx");
         };
 
-        // Valid file loads.
+        // Valid file loads and validates.
         gi.save(dir.path(), "sym").expect("save");
-        assert!(GroupIndex::load(dir.path(), "sym", 5).is_some());
+        let loaded = GroupIndex::load(dir.path(), "sym", 5).expect("load");
+        assert!(loaded.validate_positions());
+        drop(loaded); // release the mmap before rewriting (Windows)
 
-        // Out-of-range position -> rejected.
+        // Out-of-range position -> validation fails (load is
+        // structural-only, so it still returns Some).
         gi.save(dir.path(), "sym").expect("resave");
         set_pos(0, 9999);
+        let loaded = GroupIndex::load(dir.path(), "sym", 5).expect("structural load");
         assert!(
-            GroupIndex::load(dir.path(), "sym", 5).is_none(),
+            !loaded.validate_positions(),
             "out-of-range position must invalidate the index"
         );
+        drop(loaded);
 
-        // Position duplicated across groups (still in range and
-        // locally ascending is impossible to arrange here, so also
-        // break ascending order within the group) -> rejected.
-        gi.save(dir.path(), "sym").expect("resave");
+        // Non-ascending/duplicated position -> validation fails.
         // Group for symbol 3 holds positions [0,2,3] at slots
         // offsets[3]..offsets[4]; make the middle one descend.
+        gi.save(dir.path(), "sym").expect("resave");
         let off3 = gi.offsets[3] as usize;
         set_pos(off3 + 1, 0);
+        let loaded = GroupIndex::load(dir.path(), "sym", 5).expect("structural load");
         assert!(
-            GroupIndex::load(dir.path(), "sym", 5).is_none(),
+            !loaded.validate_positions(),
             "non-ascending/duplicated position must invalidate the index"
         );
     }
