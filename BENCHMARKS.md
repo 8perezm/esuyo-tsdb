@@ -1177,3 +1177,19 @@ PostgreSQL-like (committed prefix, error at the failing execute,
 rest of the pipeline skipped until Sync); covered by
 `tests/pg_protocol.rs::pipelined_unnamed_parse_per_row_coalesces_and_prefix_on_error`
 and `::pipelined_unnamed_parse_durable_across_restart`.
+
+Review follow-up (parent `27c7eec` vs fix `f9f12c1`, 7 alternating
+ABBA rounds, 200K rows/case, fresh data dir per run, host load
+3–17 on 20 cores from other tenants): the single-run named /
+executemany deltas in the table above are inside host noise.
+Medians (min–max): named pipeline parent 90,836 (33,307–169,831)
+vs fix 112,222 (78,255–167,958), paired median ratio 1.27;
+psycopg executemany parent 148,250 (4,346–247,465) vs fix 149,445
+(115,064–161,973), paired median 1.00; multi-row VALUES parent
+72,614 (34,251–85,450) vs fix 76,079 (60,662–101,448), paired
+median 1.08; unnamed pipeline parent 872 (500–1,065) vs fix
+73,599 (31,760–109,943), paired median 84×. No regression
+detected on the named/executemany paths; the same binary's
+run-to-run spread (up to 5×) dwarfs the originally reported
+single-run deltas. Raw logs: `ab-v1-r1-3.log`, `ab-v1-r4-7.log`
+on the bench host.

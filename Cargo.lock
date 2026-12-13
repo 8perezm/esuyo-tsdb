@@ -473,6 +473,7 @@ dependencies = [
  "pgwire",
  "rayon",
  "regex",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",

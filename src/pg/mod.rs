@@ -2753,7 +2753,11 @@ impl ExtendedQueryHandler for Backend {
             return Ok(());
         }
         if let Err(e) = store_parsed_statement(client, &message, self.query_parser()).await {
-            let _ = flush_deferred(&self.inner, client).await;
+            // Flush the committed prefix before reporting the parse
+            // error — but if that flush itself fails, the earlier
+            // failure is the one reported: the prefix could not be
+            // acknowledged, so the parse error must not mask it.
+            let flush_result = flush_deferred(&self.inner, client).await;
             {
                 let mut g = lock_session(&session);
                 g.skip_until_sync = true;
@@ -2763,7 +2767,10 @@ impl ExtendedQueryHandler for Backend {
             if client.transaction_status() == TransactionStatus::Transaction {
                 client.set_transaction_status(TransactionStatus::Error);
             }
-            return Err(e);
+            return Err(match flush_result {
+                Err(flush_err) => flush_err,
+                Ok(_) => e,
+            });
         }
         // Queue this ParseComplete after the last deferred execute
         // so far (`deferred_execute_seq` is the next execute's seq).
@@ -3429,5 +3436,188 @@ mod tests {
         ));
         assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
         assert!(decode_text(Some(23), "nope").is_err());
+    }
+
+    /// Client whose Sink fails every send with a marked io error
+    /// (for `parse_error_reports_earlier_flush_failure`). The
+    /// ClientInfo state the handler actually reads (transaction
+    /// status, session extensions, portal store) is real; the
+    /// rest is inert defaults.
+    struct FailingClient {
+        extensions: pgwire::api::SessionExtensions,
+        metadata: HashMap<String, String>,
+        store: MemPortalStore<PgStatement>,
+        tx_status: TransactionStatus,
+        protocol_version: pgwire::messages::ProtocolVersion,
+        state: pgwire::api::PgWireConnectionState,
+    }
+
+    impl FailingClient {
+        fn new() -> Self {
+            FailingClient {
+                extensions: pgwire::api::SessionExtensions::new(),
+                metadata: HashMap::new(),
+                store: MemPortalStore::new(),
+                tx_status: TransactionStatus::Idle,
+                protocol_version: pgwire::messages::ProtocolVersion::default(),
+                state: pgwire::api::PgWireConnectionState::default(),
+            }
+        }
+    }
+
+    impl ClientInfo for FailingClient {
+        fn socket_addr(&self) -> SocketAddr {
+            "127.0.0.1:54321".parse().expect("addr")
+        }
+        fn is_secure(&self) -> bool {
+            false
+        }
+        fn protocol_version(&self) -> pgwire::messages::ProtocolVersion {
+            self.protocol_version
+        }
+        fn set_protocol_version(&mut self, version: pgwire::messages::ProtocolVersion) {
+            self.protocol_version = version;
+        }
+        fn pid_and_secret_key(&self) -> (i32, pgwire::messages::startup::SecretKey) {
+            (0, pgwire::messages::startup::SecretKey::default())
+        }
+        fn set_pid_and_secret_key(
+            &mut self,
+            _pid: i32,
+            _key: pgwire::messages::startup::SecretKey,
+        ) {
+        }
+        fn state(&self) -> pgwire::api::PgWireConnectionState {
+            self.state
+        }
+        fn set_state(&mut self, state: pgwire::api::PgWireConnectionState) {
+            self.state = state;
+        }
+        fn transaction_status(&self) -> TransactionStatus {
+            self.tx_status
+        }
+        fn set_transaction_status(&mut self, status: TransactionStatus) {
+            self.tx_status = status;
+        }
+        fn metadata(&self) -> &HashMap<String, String> {
+            &self.metadata
+        }
+        fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+            &mut self.metadata
+        }
+        fn session_extensions(&self) -> &pgwire::api::SessionExtensions {
+            &self.extensions
+        }
+        fn sni_server_name(&self) -> Option<&str> {
+            None
+        }
+        fn client_certificates<'a>(&self) -> Option<&[rustls_pki_types::CertificateDer<'a>]> {
+            None
+        }
+    }
+
+    impl ClientPortalStore for FailingClient {
+        type PortalStore = MemPortalStore<PgStatement>;
+
+        fn portal_store(&self) -> &Self::PortalStore {
+            &self.store
+        }
+    }
+
+    impl Sink<PgWireBackendMessage> for FailingClient {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: PgWireBackendMessage,
+        ) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("FLUSH_SINK_MARKER"))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Regression (review of Bug #22): a Parse error arriving while
+    /// a deferred batch is pending flushes the committed prefix
+    /// first; if that flush itself fails, the *flush* failure is
+    /// the one reported — the parse error must not mask it.
+    #[tokio::test]
+    async fn parse_error_reports_earlier_flush_failure() {
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute(
+                "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, \
+                 qty LONG, flag BOOLEAN)",
+            )
+            .expect("create");
+        let cfg = PgConfig {
+            auth: AuthMode::Trust,
+            ..PgConfig::default()
+        };
+        let backend = Backend {
+            inner: ServerInner::new(engine, cfg).expect("server inner"),
+        };
+        let mut client = FailingClient::new();
+        // One good row pending in the deferred batch; its flush
+        // will execute it against the engine, then fail to deliver
+        // the BindComplete (FailingClient sink).
+        let session = session_state(&client, "esuyo");
+        {
+            let mut g = lock_session(&session);
+            g.deferred = Some(DeferredExecutes {
+                sql: "INSERT INTO trades (ts, sym, px, qty, flag) VALUES ($1,$2,$3,$4,$5)"
+                    .to_string(),
+                param_oids: vec![Some(1114), Some(1043), Some(701), Some(20), Some(16)],
+                sets: vec![vec![
+                    Value::Timestamp(PG_EPOCH_US * 1000),
+                    Value::Text("AAPL".to_string()),
+                    Value::Float(1.5),
+                    Value::Long(7),
+                    Value::Bool(true),
+                ]],
+                binds_sent: 0,
+                first_seq: 0,
+            });
+            g.deferred_binds = 1;
+            g.deferred_execute_seq = 1;
+        }
+        let err = backend
+            .on_parse(
+                &mut client,
+                Parse::new(
+                    Some("bad".to_string()),
+                    "SELEC nonsense FROM".to_string(),
+                    vec![],
+                ),
+            )
+            .await
+            .expect_err("bad parse with a failing flush must error");
+        assert!(
+            matches!(&err, PgWireError::IoError(e) if e.to_string().contains("FLUSH_SINK_MARKER")),
+            "earlier flush failure must be reported, got: {err:?}"
+        );
+        assert!(
+            lock_session(&session).skip_until_sync,
+            "pipeline aborted until Sync"
+        );
     }
 }

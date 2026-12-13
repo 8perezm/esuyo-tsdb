@@ -36,6 +36,10 @@ serde_json = { version = "1", optional = true }
 # (WAL fsync fault hook) without production binaries carrying it.
 esuyo-tsdb = { path = ".", features = ["fault-inject"] }
 tempfile = "3"
+# Test-only: pgwire's ClientInfo (server-api-ring) names this type in
+# client_certificates(); the fake client in src/pg/mod.rs tests must
+# name it too. Already in Cargo.lock transitively via pgwire.
+rustls-pki-types = "1"
 tokio-postgres = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 futures = "0.3"
