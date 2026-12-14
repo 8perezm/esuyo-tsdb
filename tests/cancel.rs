@@ -46,7 +46,33 @@ fn day_base(part: usize) -> i64 {
     DAY11_BASE - ((PARTITIONS - 1 - part) as i64) * DAY_NS
 }
 
+/// The shared dataset lives in a `static`, which is never dropped, and
+/// a run can be killed before any exit hook. So each run removes what
+/// processes that are gone left behind. Each leftover is over 100 MB.
+fn remove_abandoned_datasets() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("esuyo_cancel_"))
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        // Without /proc there is no telling, so leave them all.
+        let abandoned = pid.is_some_and(|pid| {
+            std::path::Path::new("/proc").is_dir()
+                && !std::path::Path::new(&format!("/proc/{pid}")).exists()
+        });
+        if abandoned {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn build_engine() -> Arc<Engine> {
+    remove_abandoned_datasets();
     let dir = std::env::temp_dir().join(format!(
         "esuyo_cancel_{}_{}",
         std::process::id(),
