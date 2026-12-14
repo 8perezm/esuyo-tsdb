@@ -68,7 +68,8 @@ query message. Supported:
   actions in one statement are applied together)
 - `INSERT ... VALUES` (single- or multi-row, optional column list,
   bare `DEFAULT` cells and `DEFAULT VALUES`), `INSERT ... SELECT`, and
-  `INSERT ... RETURNING` (`DELETE ... RETURNING` is unsupported)
+  `INSERT ... RETURNING`; `DELETE ... RETURNING` is supported too
+  (column lists, `*`, expressions, aliases; see below)
 - `SELECT` with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
   `LIMIT`/`OFFSET`, `DISTINCT`; joins (`INNER`/`JOIN`, `LEFT [OUTER]
   JOIN`, `CROSS JOIN`, comma joins, `ON`, `USING`); scalar subqueries,
@@ -136,14 +137,21 @@ subqueries, recursive CTEs, and other statements outside the list above.
 Column options in `ALTER TABLE` such as `NOT NULL` are unsupported
 (`0A000`).
 
-`DELETE FROM t [WHERE ...]` is supported on disk and in-memory tables:
-it masks the rows that matched when the statement started, so it is
-all-or-nothing and `INSERT`/`COPY`/`SELECT` keep running; the tag is
-`DELETE n` (`n` = rows newly deleted). Rows appended after the scan
-began survive. On disk, deleted rows keep their space until the
-partition is sealed or an `ALTER` rewrites it; on in-memory tables the
-rows are filtered from the vectors in place. `CLUSTER BY` tables work
-in Raft mode too, where every layout change is logged. Details are in
+`DELETE FROM t [WHERE ...] [RETURNING ...]` is supported on disk and
+in-memory tables (standalone, manual replication and Raft): it masks the
+rows that matched when the statement started, so it is all-or-nothing
+and `INSERT`/`COPY`/`SELECT` keep running; the tag is `DELETE n`
+(`n` = rows newly deleted). Rows appended after the scan began survive.
+`RETURNING` returns exactly the rows the statement deleted, with the
+projected expressions' result types; it uses the same simple/extended
+protocol path as `INSERT ... RETURNING` and keeps the `DELETE n` tag.
+To bound memory a RETURNING result over 1,000,000 rows is rejected with
+SQLSTATE `53200` before anything is deleted (`ESUYO_DELETE_RETURNING_MAX_ROWS`
+overrides the limit); plain `DELETE` is not limited. On disk, deleted
+rows keep their space until the partition is sealed or an `ALTER`
+rewrites it; on in-memory tables the rows are filtered from the vectors
+in place. `CLUSTER BY` tables work in Raft mode too, where every layout
+change is logged. Details are in
 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md#deleting-rows).
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over

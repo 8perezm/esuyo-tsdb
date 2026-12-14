@@ -856,11 +856,13 @@ pub fn execute_plan<'a>(
             table,
             where_expr,
             referenced_cols,
+            returning,
         } => execute_delete(
             engine,
             table,
             where_expr.as_ref(),
             referenced_cols,
+            returning,
             dict,
             now_ns,
             stats,
@@ -1804,6 +1806,10 @@ struct StagedDelete {
     state: crate::partition::DeletedState,
     prev_txid: Option<u64>,
     prev_had_bitmap: bool,
+    /// Pre-delete tombstone state, pinned by the statement snapshot.
+    /// Used by RETURNING to exclude rows a previous DELETE had already
+    /// removed (re-deleting a tombstoned row is a no-op, §2.4).
+    prev_state: Option<Arc<crate::partition::DeletedState>>,
 }
 
 /// Best-effort removal of this statement's not-yet-committed
@@ -1929,11 +1935,260 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+// ---------------------------------------------------------------------------
+// DELETE ... RETURNING support
+// ---------------------------------------------------------------------------
+
+/// Documented hard cap on the rows a single `DELETE ... RETURNING` may
+/// materialise. The deleted rows are captured column-wise from the
+/// statement snapshot before the commit marker so the result is exactly
+/// the rows this statement removes; a cap keeps that capture bounded. A
+/// statement whose matched-row count exceeds it is rejected *before*
+/// anything is deleted (SQLSTATE 53200). Plain `DELETE` never consults it.
+pub const DELETE_RETURNING_MAX_ROWS: usize = 1_000_000;
+
+/// Effective limit for this process. `ESUYO_DELETE_RETURNING_MAX_ROWS`
+/// (a positive integer) overrides the documented default; operators can
+/// lower it for a tighter memory budget or raise it deliberately.
+pub fn delete_returning_max_rows() -> usize {
+    std::env::var("ESUYO_DELETE_RETURNING_MAX_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DELETE_RETURNING_MAX_ROWS)
+}
+
+fn delete_returning_limit_error(rows: u64) -> Error {
+    let limit = delete_returning_max_rows();
+    Error::ResultTooLarge(format!(
+        "DELETE ... RETURNING would return {rows} rows, above the \
+         documented limit of {limit}; nothing was deleted (narrow the \
+         WHERE clause or omit RETURNING)"
+    ))
+}
+
+/// Reject an oversized RETURNING result before any commit happens.
+/// Plain DELETE (empty `returning`) is never limited.
+pub(crate) fn check_delete_returning_limit(returning: &[ProjectionItem], rows: u64) -> Result<()> {
+    if !returning.is_empty() && rows > delete_returning_max_rows() as u64 {
+        return Err(delete_returning_limit_error(rows));
+    }
+    Ok(())
+}
+
+/// Final result of a DELETE that actually removed rows: the captured
+/// RETURNING rows when there is a clause, otherwise the `DELETE n` tag.
+fn delete_final_result(returning_rows: Option<ResultSet>, rows_affected: u64) -> QueryResult {
+    match returning_rows {
+        Some(rs) => QueryResult::Rows(rs),
+        None => QueryResult::Command {
+            tag: "DELETE".to_string(),
+            rows_affected,
+        },
+    }
+}
+
+/// The `DELETE 0` fast path: a bare command tag without RETURNING, an
+/// empty but correctly-typed row result with it.
+fn delete_zero_result(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    returning: &[ProjectionItem],
+    now_ns: i64,
+) -> Result<QueryResult> {
+    if returning.is_empty() {
+        Ok(QueryResult::Command {
+            tag: "DELETE".to_string(),
+            rows_affected: 0,
+        })
+    } else {
+        Ok(QueryResult::Rows(empty_returning_result(
+            engine, schema, returning, now_ns,
+        )?))
+    }
+}
+
+/// An empty but correctly-typed `RETURNING` result (e.g. `DELETE 0` with
+/// RETURNING, or a predicate that prunes every partition).
+fn empty_returning_result(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    returning: &[ProjectionItem],
+    now_ns: i64,
+) -> Result<ResultSet> {
+    let empty: Vec<ColumnData> = schema.iter().map(|d| empty_column_data(d.ty)).collect();
+    returning_result(engine, schema, returning, &empty, 0, now_ns)
+}
+
+/// Which schema columns a `RETURNING` projection actually reads. Only
+/// these are captured (from the statement snapshot, at deleted positions),
+/// so a wide table with `RETURNING ts` pays for one column, not every
+/// column. Aggregate arguments live in a registry and are never in the
+/// projection expression tree (aggregates are rejected for DELETE
+/// RETURNING at plan time), so `collect_columns` is exhaustive here.
+fn returning_columns(returning: &[ProjectionItem]) -> BTreeSet<usize> {
+    let mut cols = BTreeSet::new();
+    for item in returning {
+        item.expr.collect_columns(&mut cols);
+    }
+    cols
+}
+
+fn empty_column_data(ct: ColumnType) -> ColumnData {
+    match ct {
+        ColumnType::Bool => ColumnData::Bool(Vec::new()),
+        ColumnType::Short => ColumnData::Short(Vec::new()),
+        ColumnType::Int => ColumnData::Int(Vec::new()),
+        ColumnType::Long => ColumnData::Long(Vec::new()),
+        ColumnType::Real => ColumnData::Real(Vec::new()),
+        ColumnType::Float => ColumnData::Float(Vec::new()),
+        ColumnType::Symbol => ColumnData::Symbol(Vec::new()),
+        ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
+        ColumnType::Numeric => ColumnData::NumericVar(Vec::new()),
+        ColumnType::Uuid => ColumnData::Uuid(Vec::new()),
+    }
+}
+
+/// Gather the values at `positions` from one column slice into an owned
+/// column, preserving the schema's null sentinels/types. `None` yields
+/// an empty column of the schema type (the row count keeps alignment).
+fn gather_column(
+    slice: Option<ColumnSlice<'_>>,
+    positions: &[usize],
+    ct: ColumnType,
+) -> ColumnData {
+    let Some(slice) = slice else {
+        return empty_column_data(ct);
+    };
+    match slice {
+        ColumnSlice::Bool(v) => ColumnData::Bool(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(0))
+                .collect(),
+        ),
+        ColumnSlice::Short(v) => ColumnData::Short(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(SHORT_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Int(v) => ColumnData::Int(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(INT_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Long(v) => ColumnData::Long(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(LONG_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Real(v) => ColumnData::Real(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(REAL_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Float(v) => ColumnData::Float(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(FLOAT_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Symbol(v) => ColumnData::Symbol(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(SYMBOL_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Timestamp(v) => ColumnData::Timestamp(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(TIMESTAMP_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Numeric8 { coeff, .. } => ColumnData::Numeric8(
+            positions
+                .iter()
+                .map(|&p| coeff.get(p).copied().unwrap_or(NUMERIC8_NULL))
+                .collect(),
+        ),
+        ColumnSlice::Numeric16 { coeff, .. } => ColumnData::Numeric16(
+            positions
+                .iter()
+                .map(|&p| coeff.get(p).copied().unwrap_or(NUMERIC16_NULL))
+                .collect(),
+        ),
+        ColumnSlice::NumericVar { offsets, blob } => ColumnData::NumericVar(
+            positions
+                .iter()
+                .map(|&p| var_decimal_at(offsets, blob, p))
+                .collect(),
+        ),
+        ColumnSlice::Uuid(v) => ColumnData::Uuid(
+            positions
+                .iter()
+                .map(|&p| v.get(p).copied().unwrap_or(UUID_NULL))
+                .collect(),
+        ),
+    }
+}
+
+fn extend_column_data(dst: &mut ColumnData, src: &ColumnData) {
+    match (dst, src) {
+        (ColumnData::Bool(d), ColumnData::Bool(s)) => d.extend_from_slice(s),
+        (ColumnData::Short(d), ColumnData::Short(s)) => d.extend_from_slice(s),
+        (ColumnData::Int(d), ColumnData::Int(s)) => d.extend_from_slice(s),
+        (ColumnData::Long(d), ColumnData::Long(s)) => d.extend_from_slice(s),
+        (ColumnData::Real(d), ColumnData::Real(s)) => d.extend_from_slice(s),
+        (ColumnData::Float(d), ColumnData::Float(s)) => d.extend_from_slice(s),
+        (ColumnData::Symbol(d), ColumnData::Symbol(s)) => d.extend_from_slice(s),
+        (ColumnData::SymbolStr(d), ColumnData::SymbolStr(s)) => d.extend_from_slice(s),
+        (ColumnData::Timestamp(d), ColumnData::Timestamp(s)) => d.extend_from_slice(s),
+        (ColumnData::Numeric8(d), ColumnData::Numeric8(s)) => d.extend_from_slice(s),
+        (ColumnData::Numeric16(d), ColumnData::Numeric16(s)) => d.extend_from_slice(s),
+        (ColumnData::NumericVar(d), ColumnData::NumericVar(s)) => d.extend_from_slice(s),
+        (ColumnData::Uuid(d), ColumnData::Uuid(s)) => d.extend_from_slice(s),
+        // A mismatched pair can only come from a bug in the caller (the
+        // accumulator is built from the same schema types as `src`).
+        _ => {}
+    }
+}
+
+/// Physical positions newly deleted by this statement: set in the
+/// successor bitmap but not in the predecessor's (whole-mode predecessors
+/// cover `[0, snapshot_end)`). Re-deleting an already-tombstoned row is a
+/// no-op and is never returned by RETURNING (design §2.4).
+fn deleted_positions(
+    bm: Option<&crate::partition::DeletedBitmap>,
+    prev: Option<&crate::partition::DeletedState>,
+    snapshot_end: usize,
+) -> Vec<usize> {
+    (0..snapshot_end)
+        .filter(|&p| {
+            let newly = match bm {
+                Some(bm) => bm.is_set(p),
+                None => true, // whole-partition mode
+            };
+            newly && !prev.is_some_and(|s| s.is_deleted(p))
+        })
+        .collect()
+}
+
+// The DELETE executor takes the snapshot, predicate, column-pruning set,
+// RETURNING projection, symbol dictionary, timestamp and stats as separate
+// borrows; grouping them into a struct would add indirection to the hot
+// path for a single call site. The optional `returning` slice keeps the
+// no-RETURNING hot path allocation-free.
+#[allow(clippy::too_many_arguments)]
 fn execute_delete(
     engine: &crate::Engine,
     table: &str,
     where_expr: Option<&Expr>,
     referenced_cols: &BTreeSet<usize>,
+    returning: &[ProjectionItem],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
@@ -1948,6 +2203,11 @@ fn execute_delete(
     // the write gate + pipeline barrier path (task 7), exactly like the
     // other DDL writes; the applier owns the layout fence.
     let handle = engine.lookup_table(table)?;
+    let schema = handle.schema();
+    // RETURNING capture is computed once, off the hot scan path. For a
+    // plain DELETE `capture_cols` is empty and no capture work is done.
+    let capture_cols = returning_columns(returning);
+    let mut delete_returning_rows: Option<ResultSet> = None;
     // CLUSTER BY tables are supported in cluster mode (design §8.4.3,
     // option O1): layout changes only through the log — the leader
     // proposes `SealPartition` records that every node applies at the
@@ -1967,6 +2227,7 @@ fn execute_delete(
             table,
             where_expr,
             referenced_cols,
+            returning,
             dict,
             now_ns,
             stats,
@@ -1983,12 +2244,8 @@ fn execute_delete(
     // Pruning (§5.2): an unknown-symbol conjunct empties the
     // whole statement without opening anything.
     let pruning = prune_from_where(where_expr, designated, dict, now_ns);
-    let delete_zero = || QueryResult::Command {
-        tag: "DELETE".to_string(),
-        rows_affected: 0,
-    };
     if pruning.unknown_symbol {
-        return Ok(delete_zero());
+        return delete_zero_result(engine, schema, returning, now_ns);
     }
     let dates: Vec<Date> = handle
         .list_dates()?
@@ -1996,7 +2253,7 @@ fn execute_delete(
         .filter(|d| date_in_pruning(*d, &pruning))
         .collect();
     if dates.is_empty() {
-        return Ok(delete_zero());
+        return delete_zero_result(engine, schema, returning, now_ns);
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each
@@ -2065,6 +2322,7 @@ fn execute_delete(
                 state,
                 prev_txid,
                 prev_had_bitmap,
+                prev_state: prev,
             });
             total_newly += newly;
             continue;
@@ -2188,22 +2446,91 @@ fn execute_delete(
             state,
             prev_txid,
             prev_had_bitmap,
+            prev_state: prev,
         });
         total_newly += newly;
     }
 
-    // §6.4 zero-row fast exit: no journal, no files.
+    // Memory bound (RETURNING only): reject an oversized result BEFORE the
+    // commit marker, so the statement deletes nothing and writes no files.
+    check_delete_returning_limit(returning, total_newly)?;
+
+    // §6.4 zero-row fast exit: no journal, no files. RETURNING still
+    // returns an empty, correctly-typed result set (PostgreSQL `DELETE 0`
+    // with a row description but no DataRows).
     if total_newly == 0 {
-        return Ok(delete_zero());
+        return delete_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // Capture the rows this statement actually removes, from the pinned
+    // statement snapshot (before the commit/publish invalidates it).
+    // Rows appended after the snapshot sit beyond `snapshot_end` and are
+    // never captured, even if they match the predicate. Concurrent DELETEs
+    // are serialized by the delete lock, so their rows are absent from the
+    // successor bitmap's newly-set bits. This pass costs nothing for a
+    // plain DELETE (the common case) — no I/O, no allocation.
+    if !returning.is_empty() {
+        let mut captured: Vec<ColumnData> =
+            schema.iter().map(|d| empty_column_data(d.ty)).collect();
+        for (date, snap) in &parts {
+            let Some(s) = staged.iter().find(|s| s.date == *date) else {
+                continue;
+            };
+            let positions = deleted_positions(
+                s.bitmap.as_ref(),
+                s.prev_state.as_deref(),
+                s.pointer.snapshot_end as usize,
+            );
+            if positions.is_empty() {
+                continue;
+            }
+            check_token(cancel)?;
+            let source = PartitionSource::Disk {
+                partition: &snap.partition,
+                row_count: s.pointer.snapshot_end as usize,
+                deleted: None,
+            };
+            for &idx in &capture_cols {
+                let slice = source.column_slice(schema, idx).map_err(|e| {
+                    if live_generation_name(&s.part_root) == snap.partition.generation_name() {
+                        e
+                    } else {
+                        Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} changed layout during DELETE; \
+                             retry the statement"
+                        ))
+                    }
+                })?;
+                extend_column_data(
+                    &mut captured[idx],
+                    &gather_column(Some(slice), &positions, schema[idx].ty),
+                );
+            }
+        }
+        let returned = returning_result(
+            engine,
+            schema,
+            returning,
+            &captured,
+            total_newly as usize,
+            now_ns,
+        )?;
+        // Everything above is pre-marker; from here the commit owns the
+        // statement. The captured rows are exactly the ones the bitmaps
+        // will delete, so we can return them after a successful commit.
+        delete_returning_rows = Some(returned);
+    }
 
     // Replicated commit plumbing (§7/§8): a single WAL `DeleteCommit`
     // is the marker; apply is shared with followers and replay. The
     // scan above is byte-for-byte the standalone scan. No bitmap file
     // is written here — the apply arm owns it on every node.
     if engine.replication().is_some() {
-        return commit_delete_replicated(
+        // The commit helper builds a bare Command tag; RETURNING instead
+        // returns the captured rows with the DELETE tag (set in the pg
+        // layer). Both transports share the scan and the capture above.
+        commit_delete_replicated(
             engine,
             &handle,
             table,
@@ -2213,7 +2540,8 @@ fn execute_delete(
             now_ns,
             total_newly,
             cancel,
-        );
+        )?;
+        return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
     // §6.2 step 2: bitmap files durable before the marker.
@@ -2329,6 +2657,8 @@ fn execute_delete(
             .map(|s| (s.date, Arc::new(s.state.clone())))
             .collect();
         handle.publish_deleted_batch(&targets);
+        #[cfg(feature = "server")]
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
         delete_fault_after_marker(DELETE_FAULT_AFTER_PUBLISH, txid)?;
 
         // Step 6 (journal half): the delete is published; a
@@ -2364,10 +2694,7 @@ fn execute_delete(
         }
     }
 
-    Ok(QueryResult::Command {
-        tag: "DELETE".to_string(),
-        rows_affected: total_newly,
-    })
+    Ok(delete_final_result(delete_returning_rows, total_newly))
 }
 
 /// Execute `DELETE` on an in-memory table (design §16).
@@ -2389,6 +2716,7 @@ fn execute_delete_mem(
     table: &str,
     where_expr: Option<&Expr>,
     referenced_cols: &BTreeSet<usize>,
+    returning: &[ProjectionItem],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
@@ -2406,13 +2734,12 @@ fn execute_delete_mem(
     let schema_version = handle.schema_version();
     let designated = handle.designated_ts_index();
 
+    let schema = handle.schema();
+    let capture_cols = returning_columns(returning);
+    let mut delete_returning_rows: Option<ResultSet> = None;
     let pruning = prune_from_where(where_expr, designated, dict, now_ns);
-    let delete_zero = || QueryResult::Command {
-        tag: "DELETE".to_string(),
-        rows_affected: 0,
-    };
     if pruning.unknown_symbol {
-        return Ok(delete_zero());
+        return delete_zero_result(engine, schema, returning, now_ns);
     }
     let dates: Vec<Date> = handle
         .list_dates()?
@@ -2420,7 +2747,7 @@ fn execute_delete_mem(
         .filter(|d| date_in_pruning(*d, &pruning))
         .collect();
     if dates.is_empty() {
-        return Ok(delete_zero());
+        return delete_zero_result(engine, schema, returning, now_ns);
     }
 
     // Snapshot: clone under a brief read hold, pin the rewrite gen.
@@ -2432,7 +2759,6 @@ fn execute_delete_mem(
     let txid = crate::Engine::new_tx_id();
     let mut changes: Vec<(Date, usize, Vec<u8>)> = Vec::with_capacity(dates.len());
     let mut total_newly: u64 = 0;
-    let schema = handle.schema();
 
     for date in &dates {
         let Some(cols) = snapshot.get(date) else {
@@ -2494,10 +2820,58 @@ fn execute_delete_mem(
         changes.push((*date, snapshot_end, bm.as_bytes().to_vec()));
     }
 
+    // Memory bound (RETURNING only), before any publish/log.
+    check_delete_returning_limit(returning, total_newly)?;
+
     if total_newly == 0 {
-        return Ok(delete_zero());
+        return delete_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // Capture the deleted rows from the mem snapshot before the publish
+    // physically filters them. Mem tables remove rows in place, so the
+    // snapshot already excludes rows a prior DELETE removed: every set
+    // bit is newly deleted by this statement (no predecessor bitmap).
+    if !returning.is_empty() {
+        let mut captured: Vec<ColumnData> =
+            schema.iter().map(|d| empty_column_data(d.ty)).collect();
+        for (date, snapshot_end, bitmap) in &changes {
+            let Some(cols) = snapshot.get(date) else {
+                continue;
+            };
+            let positions = if bitmap.is_empty() {
+                (0..*snapshot_end).collect::<Vec<_>>()
+            } else {
+                let bm = DeletedBitmap::from_bytes(bitmap.clone(), *snapshot_end)?;
+                (0..*snapshot_end)
+                    .filter(|&p| bm.is_set(p))
+                    .collect::<Vec<_>>()
+            };
+            if positions.is_empty() {
+                continue;
+            }
+            check_token(cancel)?;
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: *snapshot_end,
+            };
+            for &idx in &capture_cols {
+                let slice = source.column_slice(schema, idx)?;
+                extend_column_data(
+                    &mut captured[idx],
+                    &gather_column(Some(slice), &positions, schema[idx].ty),
+                );
+            }
+        }
+        delete_returning_rows = Some(returning_result(
+            engine,
+            schema,
+            returning,
+            &captured,
+            total_newly as usize,
+            now_ns,
+        )?);
+    }
 
     // Verify, inside the publish lock, that this handle is still the
     // catalog's table and that ALTER did not move the schema version.
@@ -2524,7 +2898,7 @@ fn execute_delete_mem(
     // Replicated modes: one durable DeleteCommit is the marker; the
     // apply path (leader + followers + WAL replay) filters the columns.
     if engine.replication().is_some() {
-        return commit_delete_mem_replicated(
+        commit_delete_mem_replicated(
             engine,
             handle,
             table,
@@ -2535,15 +2909,15 @@ fn execute_delete_mem(
             total_newly,
             cancel,
             verify,
-        );
+        )?;
+        return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
     // Standalone: one generation-checked write hold publishes all dates.
     if mem.publish_delete(schema, Some(gen), 0, &changes, verify)? {
-        Ok(QueryResult::Command {
-            tag: "DELETE".to_string(),
-            rows_affected: total_newly,
-        })
+        #[cfg(feature = "server")]
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
+        Ok(delete_final_result(delete_returning_rows, total_newly))
     } else {
         Err(Error::SchemaChanged(format!(
             "table {table:?} layout changed during DELETE (seal/DELETE raced \
@@ -4299,21 +4673,37 @@ pub(crate) fn append_partitioned(
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, true);
     }
-    // Standalone (no-WAL) in-memory writes have no apply path to feed the
-    // subscription hub, so decode the committed rows here and publish them
-    // as a live-only tick after the single visibility publish below.
+    // Standalone (no-WAL) writes — disk AND in-memory — have no apply
+    // path to feed the subscription hub, so decode the committed rows
+    // here and publish them as a live-only tick after the single
+    // visibility publish below. (This branch is only reached when no
+    // WAL is ready; replicated writes feed the hub from apply.)
+    //
+    // The subscriber check runs under the commit lock held since
+    // above, and subscription attach registers + captures its cursor
+    // under the same lock: a writer that sees zero subscribers is
+    // therefore serialized entirely before or after the attach. Before
+    // (zero): no decode at all, but the live seq still advances inside
+    // the visibility publish and a seq-only marker tick is left, so a
+    // later explicit resume errors instead of silently skipping these
+    // rows, while a fresh attach captures a cursor past them (they
+    // are in its baseline). After (≥1): rows are decoded and ticked.
     #[cfg(feature = "server")]
-    let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = if handle.is_in_memory() {
-        let mut rows = Vec::new();
-        for (_date, columns) in &partitions {
-            for values in crate::sql::subscription::columns_to_rows(columns) {
-                let ordinal = rows.len() as u64;
-                rows.push(crate::sql::subscription::TickRow { ordinal, values });
+    let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = {
+        if handle.has_live_subscribers() {
+            let mut rows = Vec::new();
+            for (_date, columns) in &partitions {
+                for values in
+                    crate::sql::subscription::columns_to_rows_defs(columns, Some(handle.schema()))
+                {
+                    let ordinal = rows.len() as u64;
+                    rows.push(crate::sql::subscription::TickRow { ordinal, values });
+                }
             }
+            Some(rows)
+        } else {
+            None
         }
-        Some(rows)
-    } else {
-        None
     };
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
@@ -4352,12 +4742,23 @@ pub(crate) fn append_partitioned(
         }
     }
     // ONE publish-write hold for the whole statement (see
-    // `TableHandle::publish_visible_batch`).
-    handle.publish_visible_batch(&publish_targets);
+    // `TableHandle::publish_visible_batch`). Standalone live writes
+    // advance `publish_seq` inside that same hold and feed the hub
+    // here, still under the commit lock (see the check above).
     #[cfg(feature = "server")]
-    if let Some(rows) = live_rows {
-        handle.publish_live_kind(crate::sql::subscription::TickKind::Rows, rows);
+    {
+        let seq = handle.publish_visible_batch_live(&publish_targets);
+        match live_rows {
+            Some(rows) => handle.subscription_hub.publish_kind(
+                seq,
+                crate::sql::subscription::TickKind::Rows,
+                rows,
+            ),
+            None => handle.subscription_hub.publish(seq),
+        }
     }
+    #[cfg(not(feature = "server"))]
+    handle.publish_visible_batch(&publish_targets);
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, false);
     }
@@ -4538,6 +4939,37 @@ struct CopyTxTrack {
     rows: u64,
 }
 
+/// Standalone COPY live-row retention (server feature only). Rows are
+/// decoded and held only while a subscriber is attached from the
+/// COPY's first chunk; see `land_subchunk_standalone` for the state
+/// machine. `gap` = a subscriber attached (or re-attached) after some
+/// chunks were not retained; `overflow` = a retention cap was hit.
+/// Either publishes a marker tick at commit (never a partial feed)
+/// while the COPY itself succeeds unchanged.
+#[cfg(feature = "server")]
+#[derive(Default)]
+struct LiveCopyRetention {
+    rows: Option<Vec<crate::sql::subscription::TickRow>>,
+    bytes: usize,
+    overflow: bool,
+    gap: bool,
+}
+
+/// Rough retained-size estimate for one decoded tick row (mirrors the
+/// ring's per-row accounting, plus text payload).
+#[cfg(feature = "server")]
+fn tick_row_estimate(values: &[crate::Value]) -> usize {
+    let mut n = 64usize;
+    for v in values {
+        n += match v {
+            crate::Value::Text(s) => s.len(),
+            crate::Value::Numeric(d) => d.to_var_blob().len(),
+            _ => 0,
+        };
+    }
+    n
+}
+
 /// Frontend state for one atomic COPY transaction. Owned by
 /// `CopyInState`; every method runs on the COPY feed thread except
 /// `abort_on_drop`'s detached replicated abort.
@@ -4551,6 +4983,10 @@ pub(crate) struct CopyTxState {
     journal: Option<CopyJournal>,
     tracks: BTreeMap<Date, CopyTxTrack>,
     landed_rows: u64,
+    /// Standalone-mode live-row retention for the commit tick (no WAL
+    /// to re-read rows from). Unused in WAL modes.
+    #[cfg(feature = "server")]
+    live_retention: LiveCopyRetention,
 }
 
 #[cfg(feature = "server")]
@@ -4671,6 +5107,8 @@ impl CopyTxState {
             journal: None,
             tracks: BTreeMap::new(),
             landed_rows: 0,
+            #[cfg(feature = "server")]
+            live_retention: LiveCopyRetention::default(),
         };
         // Live-frontend registration: the Raft orphan abort skips
         // txids with a live frontend on this node (removed on
@@ -4955,6 +5393,58 @@ impl CopyTxState {
         cancel: Option<&CancelToken>,
     ) -> Result<u64> {
         let slice_rows = Self::slice_rows(&slices);
+        // Retain decoded rows for the live-only subscription tick at
+        // commit: standalone mode has no WAL for a producer to re-read.
+        // Retention is subscriber-gated per chunk and all-or-nothing:
+        // * no subscriber now -> decode nothing, retain nothing (any
+        //   previously retained rows are dropped, costing no memory
+        //   while nobody listens);
+        // * subscriber present but earlier chunks were skipped ->
+        //   `gap` (commit publishes a marker, never a partial feed);
+        // * subscriber present from the first chunk -> retain, until
+        //   a retention cap trips (`overflow`, also a marker).
+        #[cfg(feature = "server")]
+        {
+            use crate::sql::subscription::{LIVE_COPY_MAX_BYTES, LIVE_COPY_MAX_ROWS};
+            let st = &mut self.live_retention;
+            if !st.overflow && !st.gap {
+                if handle.has_live_subscribers() {
+                    if st.rows.is_none() && self.landed_rows > 0 {
+                        st.gap = true;
+                    } else {
+                        let base = st.rows.as_ref().map_or(0, Vec::len);
+                        let mut fresh: Vec<crate::sql::subscription::TickRow> = Vec::new();
+                        let mut fresh_bytes = 0usize;
+                        for (_, columns) in &slices {
+                            for values in crate::sql::subscription::columns_to_rows_defs(
+                                columns,
+                                Some(handle.schema()),
+                            ) {
+                                fresh_bytes += tick_row_estimate(&values);
+                                fresh.push(crate::sql::subscription::TickRow {
+                                    ordinal: (base + fresh.len()) as u64,
+                                    values,
+                                });
+                            }
+                        }
+                        if base as u64 + fresh.len() as u64 > LIVE_COPY_MAX_ROWS
+                            || st.bytes + fresh_bytes > LIVE_COPY_MAX_BYTES
+                        {
+                            st.overflow = true;
+                            st.rows = None;
+                            st.bytes = 0;
+                        } else {
+                            st.bytes += fresh_bytes;
+                            st.rows.get_or_insert_with(Vec::new).extend(fresh);
+                        }
+                    }
+                } else {
+                    // Nobody listening: retain nothing from here on.
+                    st.rows = None;
+                    st.bytes = 0;
+                }
+            }
+        }
         let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
         for (date, columns) in slices {
             // Segment-only on disk (owner decision): the chunk
@@ -5422,8 +5912,37 @@ impl CopyTxState {
             }
         }
         let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
+        #[cfg(not(feature = "server"))]
         if !batch.is_empty() {
             handle.publish_visible_batch(&batch);
+        }
+        // Live-only tick for standalone subscribers (discard outcomes
+        // returned above, so only committed rows are ever published).
+        // The live seq advances inside the visibility publish (same
+        // gate hold, still under the commit lock); the tick is the
+        // retained rows, or a marker when retention was impossible:
+        // seq-only for a gap / zero-subscriber COPY (a crossing
+        // subscriber errors clearly), Overflow past the caps.
+        #[cfg(feature = "server")]
+        if !batch.is_empty() {
+            let seq = handle.publish_visible_batch_live(&batch);
+            let hub = &handle.subscription_hub;
+            if self.live_retention.gap {
+                hub.publish(seq);
+            } else if self.live_retention.overflow {
+                hub.publish_kind(
+                    seq,
+                    crate::sql::subscription::TickKind::Overflow,
+                    Vec::new(),
+                );
+            } else {
+                match self.live_retention.rows.take() {
+                    Some(rows) if !rows.is_empty() => {
+                        hub.publish_kind(seq, crate::sql::subscription::TickKind::Rows, rows)
+                    }
+                    _ => hub.publish(seq),
+                }
+            }
         }
         drop(_commit);
         let _ = engine.take_tx_outcome(self.txid);
@@ -5800,7 +6319,7 @@ fn execute_insert<'a>(
     let partitions = builder.take_partitions();
     append_partitioned(engine, &handle, partitions, stats.cancel_token())?;
     if capture_returning {
-        return Ok(QueryResult::Rows(insert_returning_result(
+        return Ok(QueryResult::Rows(returning_result(
             engine,
             &schema,
             &insert.returning,
@@ -5815,10 +6334,14 @@ fn execute_insert<'a>(
     })
 }
 
-/// Evaluate the RETURNING projection over the captured inserted rows.
-/// Runs after the append so a fresh symbol snapshot resolves the
-/// just-interned symbol strings.
-fn insert_returning_result(
+/// Evaluate a `RETURNING` projection over captured column-wise rows.
+/// Shared by `INSERT ... RETURNING` (materialised values, run after the
+/// append so a fresh symbol snapshot resolves just-interned strings) and
+/// `DELETE ... RETURNING` (values captured from the statement snapshot
+/// before the commit marker). Column types come from the planned
+/// expressions, so the pgwire `RowDescription` is correct on both
+/// simple and extended protocols.
+fn returning_result(
     engine: &crate::Engine,
     schema: &[ColumnDef],
     returning: &[ProjectionItem],
@@ -32203,6 +32726,27 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn delete_returning_limit_rejects_only_oversized_returning() {
+        let returning = [ProjectionItem {
+            expr: Expr::Literal(Value::Null),
+            name: "x".to_string(),
+        }];
+        let limit = delete_returning_max_rows() as u64;
+        // Plain DELETE has no limit even for a huge row count.
+        assert!(check_delete_returning_limit(&[], limit + 1).is_ok());
+        // RETURNING at/below the limit is fine; above fails with a clear
+        // ResultTooLarge before any commit (the caller checks pre-marker).
+        assert!(check_delete_returning_limit(&returning, limit).is_ok());
+        match check_delete_returning_limit(&returning, limit + 1) {
+            Err(Error::ResultTooLarge(msg)) => {
+                assert!(msg.contains("nothing was deleted"), "{msg}");
+                assert!(msg.contains(&limit.to_string()), "{msg}");
+            }
+            other => panic!("expected ResultTooLarge, got {other:?}"),
+        }
+    }
 
     /// The N5 regression fix: decimal literals aimed at DOUBLE/REAL are
     /// resolved straight to `Float` (no `Decimal` built); every other

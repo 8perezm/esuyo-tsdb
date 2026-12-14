@@ -915,6 +915,7 @@ impl crate::Engine {
                 changes.push((part.date, part.snapshot_end as usize, part.bitmap.clone()));
             }
             if changes.is_empty() {
+                handle.publish_deleted_batch_at(&[], record_seq);
                 return Ok(());
             }
             let active = Arc::clone(&handle);
@@ -931,6 +932,9 @@ impl crate::Engine {
                 Ok(())
             };
             mem.publish_delete(handle.schema(), None, txid, &changes, verify)?;
+            // Advance the subscription watermark/hub at this commit's seq
+            // (mem publish has no WAL publish step of its own).
+            handle.publish_deleted_batch_at(&[], record_seq);
             return Ok(());
         }
         let root = self.root().ok_or_else(|| {
@@ -1036,6 +1040,10 @@ impl crate::Engine {
             for (part_root, prev_txid) in superseded {
                 let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
             }
+        } else if !partitions.is_empty() {
+            // Fully-duplicate delete: nothing to publish, but the
+            // subscription watermark must still advance past this seq.
+            handle.publish_deleted_batch_at(&[], record_seq);
         }
         Ok(())
     }
