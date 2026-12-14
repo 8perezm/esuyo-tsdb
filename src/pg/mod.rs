@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -731,8 +731,15 @@ impl StartupHandler for EnumStartupHandler {
 // Session state and session-level statements
 // ---------------------------------------------------------------------------
 
+/// Monotonic id per pgwire connection, used as the `currval` session key
+/// (design §10.6). Ids never repeat for the life of the server process.
+static NEXT_SEQUENCE_SESSION: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 struct SessionState {
+    /// Unique per-connection sequence session (0 is reserved for embedded
+    /// callers that have no pgwire session).
+    seq_session_id: u64,
     params: HashMap<String, String>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
@@ -833,9 +840,12 @@ where
     C: ClientInfo,
 {
     let _ = fallback_user;
-    client
-        .session_extensions()
-        .get_or_insert_with(|| std::sync::Mutex::new(SessionState::default()))
+    client.session_extensions().get_or_insert_with(|| {
+        std::sync::Mutex::new(SessionState {
+            seq_session_id: NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed),
+            ..SessionState::default()
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1261,6 +1271,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
         EngineError::NotNull(_) => "23502",
+        EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
         EngineError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "53100",
@@ -3129,6 +3140,8 @@ where
     // CancelRequest (watcher task) or the statement deadline aborts
     // the blocking engine call at its next chunk checkpoint.
     let timeout_ms = resolve_statement_timeout(inner, &session);
+    // N4b: one currval namespace per pgwire connection (design §10.6).
+    let seq_session_id = lock_session(&session).seq_session_id;
     let arming = arm_query_cancel(client, timeout_ms).await;
     let token = arming.token.clone();
     let engine = inner.engine.clone();
@@ -3152,14 +3165,20 @@ where
                 let hints = hints.clone();
                 let tok = token.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
-                    e.execute_params_typed_cancel(&sql_owned, &values, &hints, tok)
+                    e.execute_params_typed_cancel_in_session(
+                        &sql_owned,
+                        &values,
+                        &hints,
+                        tok,
+                        seq_session_id,
+                    )
                 })
                 .await
             }
             None => {
                 let tok = token.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
-                    e.execute_with_cancel(&sql_owned, tok)
+                    e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
                 .await
             }
@@ -3755,6 +3774,7 @@ where
     };
     let arming = arm_query_cancel_with_timeout(client, remaining).await;
     let token = arming.token.clone();
+    let seq_session_id = lock_session(&session).seq_session_id;
 
     // Pre-validate coalescing eligibility; anything unexpected falls
     // back to plain per-set execution (identical wire behaviour).
@@ -3788,7 +3808,13 @@ where
                 let engine = inner.engine.clone();
                 let tok = token.clone();
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
-                    e.execute_params_typed_cancel(&sql_owned, &set_owned, &hints_owned, tok)
+                    e.execute_params_typed_cancel_in_session(
+                        &sql_owned,
+                        &set_owned,
+                        &hints_owned,
+                        tok,
+                        seq_session_id,
+                    )
                 })
                 .await
                 {
@@ -5190,6 +5216,11 @@ mod tests {
             "40001"
         );
         assert_eq!(code_of(&EngineError::LogGap("gap".to_string())), "55000");
+        assert_eq!(
+            code_of(&EngineError::SeqUndefined("my_seq".to_string())),
+            "55000",
+            "currval before nextval is object_not_in_prerequisite_state (N4b)"
+        );
         assert_eq!(
             code_of(&EngineError::Io(std::io::Error::from(
                 std::io::ErrorKind::NotFound

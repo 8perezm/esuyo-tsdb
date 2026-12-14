@@ -348,6 +348,17 @@ impl crate::Engine {
                 // floor still knows the high-water (review issue 2).
                 self.sequences.observe(*seq_id, *high_water)?;
             }
+            RecordKind::SeqSetVal {
+                seq_id,
+                value,
+                is_called,
+            } => {
+                // Explicit operator action: absolute set in log order, not
+                // behind the max-set rule (design §10.6). Applied on leader
+                // and followers alike; `observe_setval` persists `.seq`
+                // before this record counts as applied.
+                self.sequences.observe_setval(*seq_id, *value, *is_called)?;
+            }
             RecordKind::TermStart { term } => {
                 if let Some(s) = &state {
                     s.set_term(*term)?;
@@ -1581,11 +1592,8 @@ impl crate::Engine {
         // (review issue 4). `applied_seq` therefore covers every SeqAlloc
         // as soon as the statement applies, and a failed write's tail
         // truncation rolls the marker back together with its rows.
-        let marks = self.sequences.pending();
-        let mut pending: Vec<RecordKind> = marks
-            .iter()
-            .map(|&(seq_id, high_water)| RecordKind::SeqAlloc { seq_id, high_water })
-            .collect();
+        let ops = self.sequences.pending();
+        let mut pending: Vec<RecordKind> = ops.iter().map(|op| op.into_record()).collect();
         let kind = if pending.is_empty() {
             kind
         } else {
@@ -1651,7 +1659,7 @@ impl crate::Engine {
         // last_write_seq together with applied_seq.
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
-                self.sequences.mark_logged(&marks);
+                self.sequences.mark_logged(&ops);
                 Ok(record)
             }
             Err(e) => {
@@ -1780,13 +1788,19 @@ impl crate::Engine {
         orig: Error,
     ) -> Result<LogRecord> {
         // A serial INSERT is logged as a batch of `[SeqAlloc..., Append...]`.
-        // `SeqAlloc` writes no partitions, so it does not turn a rollback-
-        // able all-Append statement into an OutcomeUnknown poison case.
+        // Sequence records write no partitions, so they do not turn a
+        // rollback-able all-Append statement into an OutcomeUnknown poison
+        // case (a `setval` in the same statement behaves the same way).
         let all_append = match &record.kind {
             RecordKind::Append { .. } => true,
-            RecordKind::Batch { entries } => entries
-                .iter()
-                .all(|e| matches!(e, RecordKind::Append { .. } | RecordKind::SeqAlloc { .. })),
+            RecordKind::Batch { entries } => entries.iter().all(|e| {
+                matches!(
+                    e,
+                    RecordKind::Append { .. }
+                        | RecordKind::SeqAlloc { .. }
+                        | RecordKind::SeqSetVal { .. }
+                )
+            }),
             _ => false,
         };
         let poison = |state: &std::sync::Arc<crate::repl::state::ReplState>,

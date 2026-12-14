@@ -219,6 +219,9 @@ impl crate::Engine {
                 continue;
             }
             rewrite_statement(self, &mut attempt)?;
+            // N4b: Describe must type `nextval`/`currval`/`setval` without
+            // executing them (a dry run that allocates would burn ids).
+            super::seq_functions::rewrite_plan_only(&mut attempt)?;
             match self.plan_parsed(&attempt, extras.clone()) {
                 Ok(p) => {
                     plan = Some(p);
@@ -292,6 +295,20 @@ impl crate::Engine {
         self.execute_params_typed_token(sql, params, param_oids, Some(token))
     }
 
+    /// Like [`Engine::execute_params_typed_cancel`], with an explicit
+    /// session id for the session-local `currval` of design §10.6.
+    pub fn execute_params_typed_cancel_in_session(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+        token: std::sync::Arc<crate::sql::CancelToken>,
+        session_id: u64,
+    ) -> Result<QueryResult> {
+        let _session = super::sequences::enter_session(session_id);
+        self.execute_params_typed_cancel(sql, params, param_oids, token)
+    }
+
     pub(crate) fn execute_params_typed_token(
         &self,
         sql: &str,
@@ -361,7 +378,15 @@ impl crate::Engine {
             .collect();
         substitute_params(&mut stmt, params, &hints)?;
         rewrite_statement(self, &mut stmt)?;
-        Ok(self.execute_parsed(&stmt, extras, token)?.0)
+        // N4b: the extended protocol has its own parse/execute path, so the
+        // sequence-function rewrite and WAL flush must happen here too.
+        let touched =
+            super::seq_functions::rewrite(self, &mut stmt, super::sequences::current_session_id())?;
+        let result = self.execute_parsed(&stmt, extras, token)?.0;
+        if touched {
+            super::seq_functions::flush_pending(self)?;
+        }
+        Ok(result)
     }
 }
 
@@ -4085,7 +4110,7 @@ fn collect_children_read<'a>(expr: &'a sast::Expr, out: &mut Vec<&'a sast::Expr>
 
 // Mutable walker (post-order), mirroring the read walker shapes.
 
-fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
+pub(super) fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {

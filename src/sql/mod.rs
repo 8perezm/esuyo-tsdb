@@ -31,6 +31,7 @@ pub(crate) mod expr;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
+pub(crate) mod seq_functions;
 pub(crate) mod sequences;
 pub(crate) mod ts_syntax;
 pub(crate) mod tx;
@@ -512,6 +513,28 @@ impl Engine {
         Ok(self.execute_with_stats(sql)?.0)
     }
 
+    /// Like [`Engine::execute`], but with an explicit session id for the
+    /// session-local `currval` of design §10.6. pgwire gives each
+    /// connection its own id; embedded callers without a session concept
+    /// use [`sequences::DEFAULT_SESSION_ID`] via `execute` (all such calls
+    /// then share one currval namespace, which is documented in the user
+    /// guide). The guard is restored even when the statement fails.
+    pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        let _session = sequences::enter_session(session_id);
+        self.execute(sql)
+    }
+
+    /// Like [`Engine::execute_with_cancel`], with a session id for `currval`.
+    pub fn execute_with_cancel_in_session(
+        &self,
+        sql: &str,
+        token: Arc<CancelToken>,
+        session_id: u64,
+    ) -> Result<QueryResult> {
+        let _session = sequences::enter_session(session_id);
+        self.execute_with_cancel(sql, token)
+    }
+
     /// Like [`Engine::execute`], also returning per-query execution
     /// statistics (partitions scanned after pruning, rows scanned,
     /// columns opened). Every call is recorded in the metrics
@@ -593,7 +616,18 @@ impl Engine {
         let (mut stmt, extras) = self.parse_one(sql)?;
         pg_compat::maybe_refresh(self, sql)?;
         pg_compat::rewrite_statement(self, &mut stmt)?;
-        self.execute_parsed(&stmt, extras, token)
+        // N4b: evaluate sequence functions against the leader allocator and
+        // the session's currval, replacing them with integer literals before
+        // the planner sees them. This must happen after the read-only fast
+        // paths above so a `SELECT nextval(...)` on a follower is refused.
+        let touched = seq_functions::rewrite(self, &mut stmt, sequences::current_session_id())?;
+        let (result, stats) = self.execute_parsed(&stmt, extras, token)?;
+        if touched {
+            // A SELECT has no INSERT commit path to drain pending sequence
+            // operations into the WAL; do it here, under the write lock.
+            seq_functions::flush_pending(self)?;
+        }
+        Ok((result, stats))
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
