@@ -138,10 +138,28 @@ fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
     // Tombstones AND into every mask (§10.2 generic path): a deleted
     // row is invisible even when the WHERE clause keeps it. No state
     // (`deleted == None`) or no bits in this chunk ⇒ unchanged.
+    // Word-at-a-time (design section 19): one bitmap word covers
+    // 64 mask entries — fully tombstoned blocks fill false, mixed
+    // blocks clear by register bit, tombstone-free blocks (the
+    // common case when deletes cluster elsewhere in the partition)
+    // keep the evaluated mask untouched.
     if chunk.any_deleted() {
-        for (i, keep) in mask.iter_mut().enumerate() {
-            if *keep && chunk.deleted_at(i) {
-                *keep = false;
+        if let Some(state) = &chunk.deleted {
+            let mut i = 0usize;
+            while i < chunk.len {
+                let blen = (chunk.len - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(chunk.base_row + i) & bmask;
+                if word == bmask {
+                    mask[i..i + blen].fill(false);
+                } else if word != 0 {
+                    for j in 0..blen {
+                        if ((word >> j) & 1) == 1 {
+                            mask[i + j] = false;
+                        }
+                    }
+                }
+                i += blen;
             }
         }
     }
@@ -290,6 +308,19 @@ enum MaskPred<'a> {
     /// (one refcount bump per 64Ki-row chunk) so the mask never borrows
     /// past the chunk view's anonymous lifetime.
     Deleted(std::sync::Arc<crate::partition::DeletedState>, usize),
+    /// Fused single-comparison predicate ANDed with the chunk's
+    /// tombstone bitmap (design §19): a filtered scan over a
+    /// tombstoned chunk keeps the fused kernel shape — no per-row
+    /// tri-state materialisation — and the slice kernels apply the
+    /// bitmap a 64-row word at a time (whole words with no
+    /// tombstones run the unmodified fused loop, whole words of
+    /// tombstones are skipped). `base` is the chunk's physical
+    /// `base_row`.
+    PredDeleted(
+        FusedPred<'a>,
+        std::sync::Arc<crate::partition::DeletedState>,
+        usize,
+    ),
 }
 
 impl MaskPred<'_> {
@@ -300,12 +331,44 @@ impl MaskPred<'_> {
             MaskPred::Tri(m) => m.get(i).copied().unwrap_or(0) == 1,
             MaskPred::Pred(p) => p.test(i),
             MaskPred::Deleted(state, base) => !state.is_deleted(base + i),
+            MaskPred::PredDeleted(p, state, base) => p.test(i) && !state.is_deleted(base + i),
         }
     }
 
     #[inline]
     fn is_all(&self) -> bool {
         matches!(self, MaskPred::All)
+    }
+
+    /// The tombstone state + chunk base when this mask carries a
+    /// bitmap (`Deleted` / `PredDeleted`), else `None`.
+    fn deleted_state_base(&self) -> Option<(&crate::partition::DeletedState, usize)> {
+        match self {
+            MaskPred::Deleted(state, base) => Some((state, *base)),
+            MaskPred::PredDeleted(_, state, base) => Some((state, *base)),
+            _ => None,
+        }
+    }
+
+    /// Tombstone bits for the 64-row block starting at local row
+    /// `i` (`i` a multiple of 64 in the word-at-a-time kernels),
+    /// masked to `block_len` rows. Zero for masks without a bitmap.
+    #[inline]
+    fn deleted_word_at(&self, i: usize, block_len: usize) -> u64 {
+        match self.deleted_state_base() {
+            Some((state, base)) => state.deleted_word(base + i) & deleted_block_mask(block_len),
+            None => 0,
+        }
+    }
+}
+
+/// Bits valid in a partial final 64-row block.
+#[inline]
+fn deleted_block_mask(block_len: usize) -> u64 {
+    if block_len >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << block_len) - 1
     }
 }
 
@@ -406,23 +469,37 @@ fn fused_cmp_pred<'a>(
 /// Row filter for one chunk's `WHERE` clause: fused predicate for a
 /// single comparison, materialized tri-state mask otherwise.
 fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<MaskPred<'a>> {
-    // Tombstones in this chunk force a materialized tri mask with
-    // deleted rows zeroed (§10.2): never `All` (the unfiltered slice
-    // kernels would count deleted rows) and never a fused `Pred`
-    // (it cannot see the bitmap). Kernels gated on `mask.is_all()`
-    // then decline their slice shortcuts automatically, and
-    // `kern_count_star` loops the mask instead of taking `len`.
+    // Tombstones in this chunk must never reach the `All` kernels
+    // (they would count deleted rows), but they no longer force a
+    // materialised tri mask either (§19): no-`WHERE` scans keep the
+    // bitmap-backed `Deleted` variant and single-comparison
+    // predicates keep their fused form ANDed with the bitmap
+    // (`PredDeleted`), so the typed kernels stay usable word-at-a-
+    // time. Only predicates with no fused form fall back to a tri
+    // mask with deleted rows zeroed (§10.2).
     if chunk.any_deleted() {
-        // No predicate: the bitmap alone decides the mask. Keeping it
-        // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
-        // `sum(px)` and friends stay on their per-column slice kernels
-        // with a single bit test per row, the §3.5 full-scan budget.
-        if expr.is_none() {
-            if let Some(state) = &chunk.deleted {
+        if let Some(state) = &chunk.deleted {
+            // No predicate: the bitmap alone decides the mask. Keeping it
+            // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
+            // `sum(px)` and friends stay on their per-column slice kernels
+            // with a single bit test per row, the §3.5 full-scan budget.
+            let Some(expr) = expr else {
                 return Ok(MaskPred::Deleted(
                     std::sync::Arc::clone(state),
                     chunk.base_row,
                 ));
+            };
+            if let Expr::Binary {
+                op, left, right, ..
+            } = expr
+            {
+                if let Some(pred) = fused_cmp_pred(*op, left, right, chunk)? {
+                    return Ok(MaskPred::PredDeleted(
+                        pred,
+                        std::sync::Arc::clone(state),
+                        chunk.base_row,
+                    ));
+                }
             }
         }
         let mut tri = match expr {
@@ -448,6 +525,208 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
         }
     }
     Ok(MaskPred::Tri(eval_tri(expr, chunk)?))
+}
+
+/// Predicate hits for one DELETE chunk as raw bitmap bytes (row
+/// `i` of the chunk = byte `i / 8`, bit `1 << (i % 8)`), built a
+/// 64-row word at a time: per-row work is one predicate test plus
+/// a register bit-or, and the word is stored once per 64 rows —
+/// the scan-side half of the section 19 budget (the SELECT kernel
+/// shape, plus bit-setting). `mask` here never carries tombstones
+/// (the DELETE chunk view has `deleted: None`), so `Deleted`/
+/// `PredDeleted` cannot occur; they map to zero bytes defensively.
+fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len.div_ceil(8)];
+    match mask {
+        MaskPred::All => {
+            bytes.fill(0xFF);
+            let rem = len % 8;
+            if rem != 0 {
+                if let Some(last) = bytes.last_mut() {
+                    *last = (1u8 << rem) - 1;
+                }
+            }
+        }
+        MaskPred::Tri(m) => {
+            // Byte-at-a-time packing (8 independent compares per
+            // store; rows past the slice or past `len` are 0).
+            let mut it = m.iter().take(len);
+            for out in bytes.iter_mut() {
+                let mut byte = 0u8;
+                for j in 0..8 {
+                    if it.next().copied().unwrap_or(0) == 1 {
+                        byte |= 1 << j;
+                    }
+                }
+                *out = byte;
+            }
+        }
+        MaskPred::Pred(pred) => {
+            // Variant-hoisted scan (section 19): dispatch on the
+            // predicate shape once, then stream the column slice
+            // through the comparison without per-row `.get()` bounds
+            // checks or op re-dispatch. Semantics identical to
+            // `FusedPred::test`: NULL/NaN/out-of-slice rows are 0.
+            fn pack<I: Iterator<Item = bool>>(bytes: &mut [u8], mut it: I) {
+                // Byte-at-a-time: 8 independent predicate results
+                // pack into one store (no serial 64-bit accumulator
+                // chain); the fixed trip count also lets LLVM turn
+                // the compare run into a movemask sequence. `bytes`
+                // covers `ceil(len / 8)` rows and the iterator
+                // yields `take(len)` items, so trailing bits past
+                // the slice stay 0.
+                for out in bytes.iter_mut() {
+                    let mut byte = 0u8;
+                    for j in 0..8 {
+                        if it.next().unwrap_or(false) {
+                            byte |= 1 << j;
+                        }
+                    }
+                    *out = byte;
+                }
+            }
+            match pred {
+                FusedPred::CmpF64(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            !v.is_nan()
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpI64(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != LONG_NULL
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
+                // Narrow/numeric variants added by the typed-kernel
+                // integration must pack the same keep set as
+                // `FusedPred::test` (NULL sentinels never keep, values
+                // widened to i64 for the narrow tiers). Missing these
+                // arms made the DELETE scan fail to compile after the
+                // merge; they also keep `DELETE … WHERE s < …` on the
+                // fused word-at-a-time path instead of silently
+                // dropping every match.
+                FusedPred::CmpI16(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != SHORT_NULL
+                                && c.is_some_and(|c| {
+                                    let (v, c) = (i64::from(v), i64::from(c));
+                                    match op {
+                                        BinaryOp::Eq => v == c,
+                                        BinaryOp::NotEq => v != c,
+                                        BinaryOp::Lt => v < c,
+                                        BinaryOp::LtEq => v <= c,
+                                        BinaryOp::Gt => v > c,
+                                        BinaryOp::GtEq => v >= c,
+                                        _ => false,
+                                    }
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpI32(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != INT_NULL
+                                && c.is_some_and(|c| {
+                                    let (v, c) = (i64::from(v), i64::from(c));
+                                    match op {
+                                        BinaryOp::Eq => v == c,
+                                        BinaryOp::NotEq => v != c,
+                                        BinaryOp::Lt => v < c,
+                                        BinaryOp::LtEq => v <= c,
+                                        BinaryOp::Gt => v > c,
+                                        BinaryOp::GtEq => v >= c,
+                                        _ => false,
+                                    }
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpNum8(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != NUMERIC8_NULL
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpBool(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            let v = v != 0;
+                            c.is_some_and(|c| match op {
+                                BinaryOp::Eq => v == c,
+                                BinaryOp::NotEq => v != c,
+                                BinaryOp::Lt => !v && c,
+                                BinaryOp::LtEq => v <= c,
+                                BinaryOp::Gt => v && !c,
+                                BinaryOp::GtEq => v >= c,
+                                _ => false,
+                            })
+                        }),
+                    );
+                }
+                FusedPred::SymCmp(s, kind, negated) => {
+                    let (kind, negated) = (*kind, *negated);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&idx| {
+                            idx != SYMBOL_NULL
+                                && match kind {
+                                    SymConst::NullConst => false,
+                                    SymConst::Known(r) => (idx == r) != negated,
+                                    SymConst::Unknown => negated,
+                                }
+                        }),
+                    );
+                }
+            }
+        }
+        MaskPred::Deleted(..) | MaskPred::PredDeleted(..) => {}
+    }
+    bytes
 }
 
 /// Build a [`ChunkView`] for `range` of `source`, opening only the
@@ -1436,6 +1715,75 @@ impl Drop for DeleteHolds<'_> {
 /// schema and aborts the statement with `SchemaChanged` (§12).
 /// Replicated engines and in-memory tables return `Unsupported`
 /// (tasks 6-7 / 11) — never a silent no-op.
+/// Scan pool for DELETE chunk tasks: every core but one, so a
+/// concurrent INSERT keeps a free core during the scan burst
+/// (design section 19 INSERT-interference gate). The global pool
+/// (sized to all cores) starves insert threads for the whole scan
+/// — p99 latency spikes even though the scan itself is short.
+/// Built once per process; `None` on 1–2 core hosts (no spare core
+/// to protect) or if pool creation fails (global pool fallback).
+///
+/// The spare core alone was not enough: on a busy shared host the
+/// `cores-1` scan threads still competed with INSERTs for scheduling
+/// and pushed the during-DELETE INSERT p99 from 1.04x to ~1.41x of
+/// baseline. Scan workers therefore run at a lower OS priority
+/// (Unix `nice`; raising nice needs no privileges). CFS gives the
+/// nice-0 INSERT thread a large weight advantage, so inserts keep
+/// flowing, while an uncontended scan still gets full CPU (nice is
+/// only a scheduling tie-break, not a speed cap) — the §19 scan gate
+/// is unchanged.
+/// Default nice for DELETE scan workers (Unix only). A positive value
+/// lowers OS priority without privileges; `0` disables the adjustment
+/// (useful for A/B measurement). Overridable with `ESUYO_DELETE_NICE`.
+#[cfg(unix)]
+const DELETE_SCAN_NICE: i32 = 10;
+
+#[cfg(unix)]
+fn delete_scan_nice() -> i32 {
+    std::env::var("ESUYO_DELETE_NICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DELETE_SCAN_NICE)
+}
+
+fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            return None;
+        }
+        // Tuning hooks (documented in BENCHMARKS.md): allow A/B of the
+        // INSERT-interference mitigation without a rebuild. Defaults
+        // are the shipped choice; invalid values fall back to defaults.
+        let threads = std::env::var("ESUYO_DELETE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(cores - 1);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: `PRIO_PROCESS`/`0` means the calling thread,
+                // and a positive nice (lower priority) never needs
+                // elevated privileges. The result is advisory: on a
+                // platform that ignores it the old behaviour remains.
+                unsafe {
+                    let nice = delete_scan_nice();
+                    if nice != 0 {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                    }
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 fn execute_delete(
     engine: &crate::Engine,
     table: &str,
@@ -1584,9 +1932,7 @@ fn execute_delete(
         if let Some(prev_state) = &prev {
             if prev_state.bitmap.is_empty() {
                 let upto = prev_state.snapshot_end.min(snapshot_end);
-                for row in 0..upto {
-                    bm.set(row);
-                }
+                bm.fill_below(upto);
             } else {
                 let mut bytes = vec![0u8; bm.len()];
                 let n = bytes.len().min(prev_state.bitmap.len());
@@ -1605,57 +1951,84 @@ fn execute_delete(
             row_count: snapshot_end,
             deleted: None,
         };
-        let mut newly: u64 = 0;
-        let mut start = 0usize;
-        while start < snapshot_end {
-            check_token(cancel)?;
-            let end = (start + CHUNK_ROWS).min(snapshot_end);
-            let range = start..end;
-            let mut slices: Vec<Option<ChunkCol<'_>>> =
-                (0..handle.schema().len()).map(|_| None).collect();
-            for &idx in referenced_cols {
-                // A seal also removes the files of the generation it
-                // replaced, if this column was not mapped yet.
-                let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
-                    if live_generation_name(&part_root) == snap.partition.generation_name() {
-                        return e;
+        // Parallel chunk scan (design section 5.3/19): chunk tasks
+        // run on the DELETE scan pool (all cores but one — see
+        // `delete_scan_pool`) and each returns its predicate hits
+        // as raw bitmap bytes (built a 64-row word at a time),
+        // collected in chunk order. The serial merge ORs each
+        // chunk's bytes into the successor bitmap —
+        // already-tombstoned rows are already set there, so
+        // `or_chunk_bytes`' newly count excludes them exactly
+        // like the old hand-ANDed per-row loop (§2.4). Results are
+        // positionally deterministic regardless of scheduling.
+        let ranges: Vec<std::ops::Range<usize>> = {
+            let mut v = Vec::new();
+            let mut s = 0usize;
+            while s < snapshot_end {
+                let e = (s + CHUNK_ROWS).min(snapshot_end);
+                v.push(s..e);
+                s = e;
+            }
+            v
+        };
+        let schema_len = handle.schema().len();
+        // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
+        // yield the OS thread between chunk tasks so a concurrent
+        // INSERT can run. Default off; the shipped mitigation is the
+        // lower-priority scan pool above.
+        let yield_between_chunks = std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
+        let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
+            ranges
+                .par_iter()
+                .map(|range| -> Result<(usize, Vec<u8>)> {
+                    check_token(cancel)?;
+                    let mut slices: Vec<Option<ChunkCol<'_>>> =
+                        (0..schema_len).map(|_| None).collect();
+                    for &idx in referenced_cols {
+                        // A seal also removes the files of the generation it
+                        // replaced, if this column was not mapped yet.
+                        let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
+                            if live_generation_name(&part_root) == snap.partition.generation_name()
+                            {
+                                return e;
+                            }
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {date} changed layout during DELETE \
+                             (a seal raced the scan); retry the statement"
+                            ))
+                        })?;
+                        slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
                     }
-                    Error::SchemaChanged(format!(
-                        "table {table:?} partition {date} changed layout during DELETE \
-                         (a seal raced the scan); retry the statement"
-                    ))
-                })?;
-                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
-            }
-            let chunk = ChunkView {
-                slices,
-                len: end - start,
-                deleted: None,
-                base_row: start,
-                dict,
-                now_ns,
-            };
-            // Use the same fused single-comparison predicate the SELECT
-            // kernel uses (§19 scan budget): `eval_tri` would materialise
-            // a Vec<i8> per chunk and evaluate through the generic tri
-            // path, while `where_mask_pred` keeps a simple comparison
-            // inline. `FusedPred::test` returns false for NULL/NaN, the
-            // same keep set as `eval_tri == 1` (§10.2).
-            let mask = where_mask_pred(where_expr, &chunk)?;
-            for i in 0..chunk.len {
-                if !mask.test(i) {
-                    continue;
-                }
-                let row = start + i;
-                if prev.as_ref().is_some_and(|s| s.is_deleted(row)) {
-                    continue;
-                }
-                if !bm.is_set(row) {
-                    bm.set(row);
-                    newly += 1;
-                }
-            }
-            start = end;
+                    let chunk = ChunkView {
+                        slices,
+                        len: range.end - range.start,
+                        deleted: None,
+                        base_row: range.start,
+                        dict,
+                        now_ns,
+                    };
+                    // Use the same fused single-comparison predicate the SELECT
+                    // kernel uses (section 19 scan budget): `eval_tri` would
+                    // materialise a Vec<i8> per chunk and evaluate through the
+                    // generic tri path, while `where_mask_pred` keeps a simple
+                    // comparison inline. `FusedPred::test` returns false for
+                    // NULL/NaN, the same keep set as `eval_tri == 1` (§10.2).
+                    let mask = where_mask_pred(where_expr, &chunk)?;
+                    let bytes = delete_chunk_pred_bytes(&mask, chunk.len);
+                    if yield_between_chunks {
+                        std::thread::yield_now();
+                    }
+                    Ok((range.start, bytes))
+                })
+                .collect::<Result<Vec<(usize, Vec<u8>)>>>()
+        };
+        let chunk_bytes = match delete_scan_pool() {
+            Some(pool) => pool.install(scan_chunks)?,
+            None => scan_chunks()?,
+        };
+        let mut newly: u64 = 0;
+        for (start, bytes) in &chunk_bytes {
+            newly += bm.or_chunk_bytes(*start, bytes) as u64;
         }
         if newly == 0 {
             continue;
@@ -9687,6 +10060,28 @@ fn count_filtered<K: Copy, F: Fn(K) -> bool>(keys: &[K], keep: F) -> u64 {
     keys.iter().filter(|&k| keep(*k)).count() as u64
 }
 
+/// A fused predicate re-based on the `[start, start + len)` window
+/// of its column slice (for the word-at-a-time `PredDeleted`
+/// kernels, which count/sum one 64-row block at a time).
+fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> FusedPred<'a> {
+    fn window<T>(s: &[T], start: usize, len: usize) -> &[T] {
+        let lo = start.min(s.len());
+        let hi = lo.saturating_add(len).min(s.len());
+        &s[lo..hi]
+    }
+    match *pred {
+        FusedPred::CmpF64(s, c, op) => FusedPred::CmpF64(window(s, start, len), c, op),
+        FusedPred::CmpI64(s, c, op) => FusedPred::CmpI64(window(s, start, len), c, op),
+        FusedPred::CmpI16(s, c, op) => FusedPred::CmpI16(window(s, start, len), c, op),
+        FusedPred::CmpI32(s, c, op) => FusedPred::CmpI32(window(s, start, len), c, op),
+        FusedPred::CmpNum8(s, c, op) => FusedPred::CmpNum8(window(s, start, len), c, op),
+        FusedPred::CmpBool(s, c, op) => FusedPred::CmpBool(window(s, start, len), c, op),
+        FusedPred::SymCmp(s, kind, negated) => {
+            FusedPred::SymCmp(window(s, start, len), kind, negated)
+        }
+    }
+}
+
 /// Ungrouped `count(*)` under a fused single-comparison filter.
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
@@ -9832,6 +10227,33 @@ fn kern_count_star(
             MaskPred::Pred(_) => count_star_pred(mask, len),
             MaskPred::Deleted(state, base) => {
                 (len - (state.deleted_below(*base + len) - state.deleted_below(*base))) as u64
+            }
+            MaskPred::PredDeleted(pred, _, _) => {
+                // Word-at-a-time (§19): tombstone-free blocks take
+                // the fused count over the sub-slice, fully
+                // tombstoned blocks are skipped, mixed blocks test
+                // predicate + word bit per row.
+                let mut add: u64 = 0;
+                let mut i = 0usize;
+                while i < len {
+                    let blen = (len - i).min(64);
+                    let bmask = deleted_block_mask(blen);
+                    let word = mask.deleted_word_at(i, blen);
+                    if word == bmask {
+                        // every row in the block is tombstoned
+                    } else if word == 0 {
+                        let sub = fused_pred_subslice(pred, i, blen);
+                        add += count_star_pred(&MaskPred::Pred(sub), blen);
+                    } else {
+                        for j in 0..blen {
+                            if ((word >> j) & 1) == 0 && pred.test(i + j) {
+                                add += 1;
+                            }
+                        }
+                    }
+                    i += blen;
+                }
+                add
             }
         };
         match acc_at(accs, di)? {
@@ -10242,31 +10664,129 @@ fn kern_sum_float_slice(
             let s = &slice[..len.min(slice.len())];
             let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
-            let (chunks, remainder) = s.as_chunks::<4>();
-            for (ci, &[a, b, c, d]) in chunks.iter().enumerate() {
-                let r = *base + ci * 4;
-                let va = !state.is_deleted(r) && !a.is_nan();
-                let vb = !state.is_deleted(r + 1) && !b.is_nan();
-                let vc = !state.is_deleted(r + 2) && !c.is_nan();
-                let vd = !state.is_deleted(r + 3) && !d.is_nan();
-                s0 += if va { a } else { 0.0 };
-                s1 += if vb { b } else { 0.0 };
-                s2 += if vc { c } else { 0.0 };
-                s3 += if vd { d } else { 0.0 };
-                n0 += u64::from(va);
-                n1 += u64::from(vb);
-                n2 += u64::from(vc);
-                n3 += u64::from(vd);
-            }
-            for (j, &v) in remainder.iter().enumerate() {
-                let ok = !state.is_deleted(*base + chunks.len() * 4 + j) && !v.is_nan();
-                s0 += if ok { v } else { 0.0 };
-                n0 += u64::from(ok);
+            // Word-at-a-time (design section 19 full-scan budget):
+            // one bitmap word covers 64 rows. Tombstone-free words
+            // run the unmodified 4-lane reduction over the block,
+            // fully tombstoned words are skipped without touching
+            // the column, and mixed words take branchless selects
+            // from bits held in a register. Block starts are
+            // multiples of 64 locally, so the four lanes keep the
+            // exact global-position assignment of the unfiltered
+            // kernel.
+            let mut i = 0usize;
+            while i < s.len() {
+                let blen = (s.len() - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == 0 {
+                    let (chunks, remainder) = s[i..i + blen].as_chunks::<4>();
+                    for &[a, b, c, d] in chunks {
+                        if !a.is_nan() {
+                            s0 += a;
+                            n0 += 1;
+                        }
+                        if !b.is_nan() {
+                            s1 += b;
+                            n1 += 1;
+                        }
+                        if !c.is_nan() {
+                            s2 += c;
+                            n2 += 1;
+                        }
+                        if !d.is_nan() {
+                            s3 += d;
+                            n3 += 1;
+                        }
+                    }
+                    for &v in remainder {
+                        if !v.is_nan() {
+                            s0 += v;
+                            n0 += 1;
+                        }
+                    }
+                } else if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else {
+                    let mut w = word;
+                    let mut j = i;
+                    let end = i + blen;
+                    while j + 4 <= end {
+                        let va = (w & 1) == 0 && !s[j].is_nan();
+                        let vb = ((w >> 1) & 1) == 0 && !s[j + 1].is_nan();
+                        let vc = ((w >> 2) & 1) == 0 && !s[j + 2].is_nan();
+                        let vd = ((w >> 3) & 1) == 0 && !s[j + 3].is_nan();
+                        s0 += if va { s[j] } else { 0.0 };
+                        s1 += if vb { s[j + 1] } else { 0.0 };
+                        s2 += if vc { s[j + 2] } else { 0.0 };
+                        s3 += if vd { s[j + 3] } else { 0.0 };
+                        n0 += u64::from(va);
+                        n1 += u64::from(vb);
+                        n2 += u64::from(vc);
+                        n3 += u64::from(vd);
+                        w >>= 4;
+                        j += 4;
+                    }
+                    while j < end {
+                        let ok = (w & 1) == 0 && !s[j].is_nan();
+                        s0 += if ok { s[j] } else { 0.0 };
+                        n0 += u64::from(ok);
+                        w >>= 1;
+                        j += 1;
+                    }
+                }
+                i += blen;
             }
             match acc_at(accs, di)? {
                 Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
                     *s += (s0 + s1) + (s2 + s3);
                     *n += n0 + n1 + n2 + n3;
+                }
+                _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
+    }
+    if gids.is_none() {
+        if let MaskPred::PredDeleted(pred, state, base) = mask {
+            // Fused-filtered sum under tombstones, word-at-a-time:
+            // tombstone-free blocks run the plain filtered loop
+            // over the block, fully tombstoned blocks are skipped,
+            // mixed blocks AND the predicate with the word's bits.
+            // Sequential accumulation order matches the generic
+            // filtered loop below (skipped rows contribute no add).
+            let s_limit = len.min(slice.len());
+            let mut sum: f64 = 0.0;
+            let mut count: u64 = 0;
+            let mut i = 0usize;
+            while i < s_limit {
+                let blen = (s_limit - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else if word == 0 {
+                    for (off, &v) in slice[i..i + blen].iter().enumerate() {
+                        let valid = pred.test(i + off) && !v.is_nan();
+                        sum += if valid { v } else { 0.0 };
+                        count += u64::from(valid);
+                    }
+                } else {
+                    for j in 0..blen {
+                        let idx = i + j;
+                        let v = slice[idx];
+                        let valid = ((word >> j) & 1) == 0 && pred.test(idx) && !v.is_nan();
+                        sum += if valid { v } else { 0.0 };
+                        count += u64::from(valid);
+                    }
+                }
+                i += blen;
+            }
+            // Rows beyond the slice can never contribute a non-NULL
+            // term, matching the generic loop's NaN fallback.
+            match acc_at(accs, di)? {
+                Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                    *s += sum;
+                    *n += count;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
             }
@@ -10519,6 +11039,46 @@ fn sum_long_i64_filtered<F: Fn(i64) -> bool>(vals: &[i64], keys: &[i64], keep: F
     (sum, count)
 }
 
+/// Specialised fused-filter sum over one 64-row window of `vals`
+/// (the `PredDeleted` word-at-a-time path): `vals` starts at chunk
+/// row `start`, and the predicate's key slice is windowed from the
+/// same offset (the helpers zip, so they stop at `vals.len()`).
+/// `None` for shapes with no specialised helper (the caller then
+/// runs the generic per-row loop).
+fn sum_long_fused_window(pred: &FusedPred<'_>, vals: &[i64], start: usize) -> Option<(i128, u64)> {
+    match pred {
+        FusedPred::CmpF64(px, Some(c), op) => {
+            let keys = &px[start.min(px.len())..];
+            Some(match op {
+                BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v == *c),
+                BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v != *c),
+                BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v < *c),
+                BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v <= *c),
+                BinaryOp::Gt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v > *c),
+                BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v >= *c),
+                _ => return None,
+            })
+        }
+        FusedPred::CmpI64(px, Some(c), op) => {
+            let keys = &px[start.min(px.len())..];
+            Some(match op {
+                BinaryOp::Eq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v == *c),
+                BinaryOp::NotEq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v != *c),
+                BinaryOp::Lt => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v < *c),
+                BinaryOp::LtEq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v <= *c),
+                BinaryOp::Gt => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v > *c),
+                BinaryOp::GtEq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v >= *c),
+                _ => return None,
+            })
+        }
+        FusedPred::SymCmp(px, kind, negated) => {
+            let keys = &px[start.min(px.len())..];
+            Some(sum_long_sym_filtered(vals, keys, *kind, *negated))
+        }
+        _ => None,
+    }
+}
+
 fn sum_long_sym_filtered(vals: &[i64], keys: &[u32], kind: SymConst, negated: bool) -> (i128, u64) {
     let mut sum: i128 = 0;
     let mut count: u64 = 0;
@@ -10588,6 +11148,124 @@ fn kern_sum_long_slice(
             _ => return Err(internal_err("integer sum accumulator mismatch")),
         }
         return Ok(());
+    }
+    if gids.is_none() {
+        if let MaskPred::Deleted(state, base) = mask {
+            // Tombstone-only sum, word-at-a-time (design section
+            // 19): tombstone-free blocks run the unmodified 4-lane
+            // i64 reduction, fully tombstoned blocks are skipped,
+            // mixed blocks mask by register bits. i128 addition is
+            // associative here (a chunk is far too short to
+            // overflow), so lane regrouping cannot change the sum.
+            let lim = len.min(slice.len());
+            let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+            let mut count: u64 = 0;
+            let mut i = 0usize;
+            while i < lim {
+                let blen = (lim - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == 0 {
+                    let (chunks, remainder) = slice[i..i + blen].as_chunks::<4>();
+                    for &[a, b, c, d] in chunks {
+                        if a != LONG_NULL {
+                            s0 += i128::from(a);
+                            count += 1;
+                        }
+                        if b != LONG_NULL {
+                            s1 += i128::from(b);
+                            count += 1;
+                        }
+                        if c != LONG_NULL {
+                            s2 += i128::from(c);
+                            count += 1;
+                        }
+                        if d != LONG_NULL {
+                            s3 += i128::from(d);
+                            count += 1;
+                        }
+                    }
+                    for &v in remainder {
+                        if v != LONG_NULL {
+                            s0 += i128::from(v);
+                            count += 1;
+                        }
+                    }
+                } else if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else {
+                    let mut sum: i128 = 0;
+                    for j in 0..blen {
+                        let v = slice[i + j];
+                        let valid = ((word >> j) & 1) == 0 && v != LONG_NULL;
+                        sum += i128::from(v) & -i128::from(valid);
+                        count += u64::from(valid);
+                    }
+                    s0 += sum;
+                }
+                i += blen;
+            }
+            match acc_at(accs, di)? {
+                Acc::SumLong(s, n) | Acc::AvgLong(s, n) => {
+                    *s = s
+                        .checked_add((s0 + s1) + (s2 + s3))
+                        .ok_or_else(|| overflow_msg(is_avg))?;
+                    *n += count;
+                }
+                _ => return Err(internal_err("integer sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
+        if let MaskPred::PredDeleted(pred, state, base) = mask {
+            // Fused-filtered i64 sum under tombstones, word-at-a-
+            // time: tombstone-free blocks take the specialised
+            // zipped helpers over the block window, fully
+            // tombstoned blocks are skipped, mixed blocks AND the
+            // predicate with the word's bits.
+            let lim = len.min(slice.len());
+            let mut sum: i128 = 0;
+            let mut count: u64 = 0;
+            let mut i = 0usize;
+            while i < lim {
+                let blen = (lim - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else if word == 0 {
+                    match sum_long_fused_window(pred, &slice[i..i + blen], i) {
+                        Some((s, n)) => {
+                            sum += s;
+                            count += n;
+                        }
+                        None => {
+                            for (off, &v) in slice[i..i + blen].iter().enumerate() {
+                                let valid = pred.test(i + off) && v != LONG_NULL;
+                                sum += i128::from(v) & -i128::from(valid);
+                                count += u64::from(valid);
+                            }
+                        }
+                    }
+                } else {
+                    for j in 0..blen {
+                        let idx = i + j;
+                        let v = slice[idx];
+                        let valid = ((word >> j) & 1) == 0 && pred.test(idx) && v != LONG_NULL;
+                        sum += i128::from(v) & -i128::from(valid);
+                        count += u64::from(valid);
+                    }
+                }
+                i += blen;
+            }
+            match acc_at(accs, di)? {
+                Acc::SumLong(s, n) | Acc::AvgLong(s, n) => {
+                    *s = s.checked_add(sum).ok_or_else(|| overflow_msg(is_avg))?;
+                    *n += count;
+                }
+                _ => return Err(internal_err("integer sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
     }
     if gids.is_none() && !mask.is_all() {
         // Fused single-comparison filters get a dedicated zipped loop
@@ -15207,18 +15885,26 @@ pub fn execute_select<'a>(
                         }
                     }
                 }
-                // Tombstones inside a selection decline it (§10.2):
-                // widen to the full partition range and clear the
-                // enforced mask so `all_conjuncts_enforced` cannot
-                // strip the WHERE clause — the generic masked path
-                // (mask ANDs `!deleted`) then decides every row.
-                // Selections missing every tombstone keep full speed.
+                // Tombstones inside a selection no longer decline
+                // it (design section 19): Range/Ranges tasks carry
+                // the partition's deleted state with the correct
+                // `base_row` (the typed kernels apply the bitmap
+                // word-at-a-time, the generic paths AND `!deleted`),
+                // and Positions tasks pre-filter tombstoned
+                // positions before gathering — so a narrow index
+                // selection stays narrow instead of widening to a
+                // full-partition scan for one tombstone. The one
+                // exception is a top-k trimmed selection: trimming
+                // kept the first/last k selection rows assuming
+                // they are live, so with tombstones inside it we
+                // still widen (and clear the enforced mask) rather
+                // than risk returning fewer than k live rows.
                 for ((sel, mask), source) in sels
                     .iter_mut()
                     .zip(sel_masks.iter_mut())
                     .zip(sources.iter())
                 {
-                    if selection_intersects_deleted(source, sel) {
+                    if topk.is_some() && selection_intersects_deleted(source, sel) {
                         *sel = SourceSelection::Range(0..source.row_count());
                         for m in mask.iter_mut() {
                             *m = false;
@@ -28501,7 +29187,7 @@ impl SelectStreamScanner {
             })
             .collect();
         let conjuncts = where_conjuncts(&plan);
-        let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
+        let (sels, sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
             .iter()
             .zip(scanned_dates.iter())
             .map(|(source, date)| {
@@ -28519,20 +29205,13 @@ impl SelectStreamScanner {
                 )
             })
             .unzip();
-        // Tombstones inside a selection widen it to the full partition
-        // range and clear the enforced mask, exactly as in execute_select.
-        for ((sel, mask), source) in sels
-            .iter_mut()
-            .zip(sel_masks.iter_mut())
-            .zip(sources.iter())
-        {
-            if selection_intersects_deleted(source, sel) {
-                *sel = SourceSelection::Range(0..source.row_count());
-                for m in mask.iter_mut() {
-                    *m = false;
-                }
-            }
-        }
+        // Tombstones inside a selection do not widen it (design
+        // section 19): this scanner applies no top-k trim, and
+        // `run_select`'s Range tasks carry the deleted state while
+        // Positions tasks pre-filter tombstoned positions, exactly
+        // as in the materialised executor. Narrow selections
+        // (grouped-symbol gathers, parted slices, ts ranges) stay
+        // narrow; the masked kernels decide every gathered row.
         let mut plan = plan;
         if all_conjuncts_enforced(&plan, &conjuncts, &sel_masks, false) {
             plan.where_expr = None;
@@ -29672,11 +30351,649 @@ mod tests {
             vec![vec![tomb_some(&expected_sum.to_string())]],
             "sum(px) full scan must skip tombstones, keep appended tail"
         );
-        // A fused predicate with tombstones present still materialises
-        // the tri mask and returns the correct live subset.
+        // A fused predicate with tombstones present runs through the
+        // PredDeleted word kernels and returns the correct live subset.
         assert_eq!(
             tomb_text(&engine, "SELECT count(*), sum(px) FROM t WHERE px >= 30.0"),
             vec![vec![tomb_some("11"), tomb_some("385")]]
+        );
+    }
+
+    #[test]
+    fn tombstone_differential_random_deletes_all_shapes() {
+        // Differential coverage for the word-at-a-time tombstone
+        // kernels (design section 19): random tombstones (seeded,
+        // forced 64-row word boundaries included) over a typed
+        // table with NULLs and narrow/numeric columns, asserted
+        // shape-by-shape against a logical model built from the
+        // pre-delete capture — filtered (fused + tri), unfiltered,
+        // grouped, SAMPLE BY, ASOF, LATEST ON, window, COPY TO
+        // (streaming scanner) and sealed-clustered selections.
+        #[derive(Clone)]
+        struct Row {
+            ts: String,
+            sym: String,
+            px: Option<i64>,
+            qty: Option<i64>,
+            s: Option<i64>,
+            iv: Option<i64>,
+            r: Option<f64>,
+            amt_cents: Option<i64>,
+            flag: bool,
+            raw: Vec<Option<String>>,
+        }
+        fn parse_cents(text: &str) -> i64 {
+            let (neg, t) = match text.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, text),
+            };
+            let (dollars, frac) = match t.split_once('.') {
+                Some((d, f)) => (d, f),
+                None => (t, ""),
+            };
+            let mut cents: i64 = dollars.parse().unwrap_or(0) * 100;
+            let mut f = frac.to_string();
+            while f.len() < 2 {
+                f.push('0');
+            }
+            cents += f[..2].parse::<i64>().unwrap_or(0);
+            if neg {
+                -cents
+            } else {
+                cents
+            }
+        }
+        fn fmt_num(v: f64) -> String {
+            if v == v.trunc() && v.abs() < 9.0e15 {
+                format!("{}", v as i64)
+            } else {
+                format!("{v}")
+            }
+        }
+        fn opt_i64(cell: &Option<String>) -> Option<i64> {
+            cell.as_deref().map(|t| t.parse::<f64>().unwrap() as i64)
+        }
+        fn opt_f64(cell: &Option<String>) -> Option<f64> {
+            cell.as_deref().map(|t| t.parse::<f64>().unwrap())
+        }
+
+        const N: usize = 700;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let captured: Vec<Vec<Option<String>>>;
+        let quote_capture: Vec<Vec<Option<String>>>;
+        let sealed_capture: Vec<Vec<Option<String>>>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+                 s SMALLINT, iv INTEGER, r REAL, amt NUMERIC(10,2), flag BOOLEAN)",
+            );
+            let syms = ["AAA", "BBB", "CCC"];
+            let mut values = String::new();
+            for i in 0..N {
+                let sec = i * 37;
+                let px = if i % 89 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}.0", (i * 37) % 500)
+                };
+                let qty = if i % 83 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", (i * 13) % 1000)
+                };
+                let s = if i % 79 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", ((i * 29) % 200) as i64 - 100)
+                };
+                let iv = if i % 71 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", ((i * 41) % 100_000) as i64 - 50_000)
+                };
+                let r = if i % 73 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", (((i * 17) % 200) as i64 - 50) as f64 / 4.0)
+                };
+                let cents = ((i * 7) % 1000) as i64 - 200;
+                let amt = format!(
+                    "{}{}.{:02}",
+                    if cents < 0 { "-" } else { "" },
+                    cents.abs() / 100,
+                    cents.abs() % 100
+                );
+                values.push_str(&format!(
+                    "('2026-12-11 {:02}:{:02}:{:02}', '{}', {px}, {qty}, {s}, {iv}, {r}, {amt}, {}),",
+                    sec / 3600,
+                    (sec / 60) % 60,
+                    sec % 60,
+                    syms[i % 3],
+                    i % 5 < 2,
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            captured = tomb_text(
+                &engine,
+                "SELECT ts, sym, px, qty, s, iv, r, amt, flag FROM t",
+            );
+            assert_eq!(captured.len(), N);
+
+            tomb_ok(
+                &engine,
+                "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE)",
+            );
+            let mut qvalues = String::new();
+            for i in 0..120 {
+                let sec = i * 120;
+                qvalues.push_str(&format!(
+                    "('2026-12-11 {:02}:{:02}:{:02}', '{}', {}.0),",
+                    sec / 3600,
+                    (sec / 60) % 60,
+                    sec % 60,
+                    syms[i % 3],
+                    i * 3,
+                ));
+            }
+            qvalues.pop();
+            tomb_ok(&engine, &format!("INSERT INTO quotes VALUES {qvalues}"));
+            quote_capture = tomb_text(&engine, "SELECT ts, sym, bid FROM quotes");
+            assert_eq!(quote_capture.len(), 120);
+
+            tomb_ok(
+                &engine,
+                "CREATE TABLE c (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) \
+                 CLUSTER BY (sym)",
+            );
+            let mut cvalues = String::new();
+            for i in 0..260 {
+                let sec = i * 61;
+                cvalues.push_str(&format!(
+                    "('2026-12-11 {:02}:{:02}:{:02}', '{}', {}.0, {}),",
+                    sec / 3600,
+                    (sec / 60) % 60,
+                    sec % 60,
+                    syms[i % 3],
+                    (i * 11) % 400,
+                    i % 500,
+                ));
+            }
+            cvalues.pop();
+            tomb_ok(&engine, &format!("INSERT INTO c VALUES {cvalues}"));
+            tomb_ok(&engine, "SEAL TABLE c FOR DATE '2026-12-11'");
+            sealed_capture = tomb_text(&engine, "SELECT ts, sym, px, qty FROM c");
+            assert_eq!(sealed_capture.len(), 260);
+        }
+
+        let rows: Vec<Row> = captured
+            .iter()
+            .map(|raw| Row {
+                ts: raw[0].clone().expect("ts"),
+                sym: raw[1].clone().expect("sym"),
+                px: opt_i64(&raw[2]),
+                qty: opt_i64(&raw[3]),
+                s: opt_i64(&raw[4]),
+                iv: opt_i64(&raw[5]),
+                r: opt_f64(&raw[6]),
+                amt_cents: raw[7].as_deref().map(parse_cents),
+                flag: matches!(raw[8].as_deref(), Some("t" | "true" | "TRUE" | "True")),
+                raw: raw.clone(),
+            })
+            .collect();
+        let mut lcg: u64 = 0xC0FF_EE12_3456;
+        let mut next_rand = move || {
+            lcg ^= lcg << 13;
+            lcg ^= lcg >> 7;
+            lcg ^= lcg << 17;
+            lcg
+        };
+        let boundary = [0usize, 1, 63, 64, 65, 127, 128, 191, 192, 255, 699];
+        let deleted: Vec<usize> = (0..N)
+            .filter(|&i| next_rand() % 5 < 2 || boundary.contains(&i))
+            .collect();
+        let live: Vec<Row> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !deleted.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+        assert!(!live.is_empty() && deleted.len() > 100);
+
+        let qdeleted: Vec<usize> = (0..120).filter(|_| next_rand() % 3 == 0).collect();
+        let qrows: Vec<(String, String, Option<String>)> = quote_capture
+            .iter()
+            .map(|raw| {
+                (
+                    raw[0].clone().expect("qts"),
+                    raw[1].clone().expect("qsym"),
+                    raw[2].clone(),
+                )
+            })
+            .collect();
+        let live_quotes: Vec<&(String, String, Option<String>)> = qrows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !qdeleted.contains(i))
+            .map(|(_, q)| q)
+            .collect();
+
+        let sealed_rows: Vec<Row> = sealed_capture
+            .iter()
+            .map(|raw| Row {
+                ts: raw[0].clone().expect("ts"),
+                sym: raw[1].clone().expect("sym"),
+                px: opt_i64(&raw[2]),
+                qty: opt_i64(&raw[3]),
+                s: None,
+                iv: None,
+                r: None,
+                amt_cents: None,
+                flag: false,
+                raw: raw.clone(),
+            })
+            .collect();
+        let cdeleted: Vec<usize> = (0..260)
+            .filter(|&i| next_rand() % 5 < 2 || [0usize, 63, 64, 127, 128, 259].contains(&i))
+            .collect();
+        let sealed_live: Vec<Row> = sealed_rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !cdeleted.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+
+        tomb_write(&root, "2026.12.11", "t", 970, N, &deleted);
+        tomb_write(&root, "2026.12.11", "quotes", 971, 120, &qdeleted);
+        tomb_write(&root, "2026.12.11", "c", 972, 260, &cdeleted);
+
+        let eng = std::sync::Arc::new(crate::Engine::open(&root).expect("reopen tombstoned"));
+
+        // Plain storage-order scan: exact text-row equality.
+        assert_eq!(
+            tomb_text(&eng, "SELECT ts, sym, px, qty, s, iv, r, amt, flag FROM t"),
+            live.iter().map(|r| r.raw.clone()).collect::<Vec<_>>(),
+            "plain scan"
+        );
+
+        // Aggregate helper over a predicate-filtered live set.
+        let agg_expected = |pred: &dyn Fn(&Row) -> bool| -> Vec<Option<String>> {
+            let sel: Vec<&Row> = live.iter().filter(|r| pred(r)).collect();
+            let sum_i = |get: &dyn Fn(&Row) -> Option<i64>| -> Option<String> {
+                if sel.iter().any(|r| get(r).is_some()) {
+                    Some(sel.iter().filter_map(|r| get(r)).sum::<i64>().to_string())
+                } else {
+                    None
+                }
+            };
+            let sum_r = if sel.iter().any(|r| r.r.is_some()) {
+                Some(fmt_num(sel.iter().filter_map(|r| r.r).sum()))
+            } else {
+                None
+            };
+            vec![
+                tomb_some(&sel.len().to_string()),
+                sum_i(&|r: &Row| r.px),
+                sum_i(&|r: &Row| r.qty),
+                sum_i(&|r: &Row| r.s),
+                sum_i(&|r: &Row| r.iv),
+                sum_r,
+            ]
+        };
+        let agg_sql = "SELECT count(*), sum(px), sum(qty), sum(s), sum(iv), sum(r) FROM t";
+        let p_true: &dyn Fn(&Row) -> bool = &|_| true;
+        let p_px_lt: &dyn Fn(&Row) -> bool = &|r: &Row| r.px.is_some_and(|v| v < 25);
+        let p_qty_ge: &dyn Fn(&Row) -> bool = &|r: &Row| r.qty.is_some_and(|v| v >= 500);
+        let p_sym: &dyn Fn(&Row) -> bool = &|r: &Row| r.sym == "BBB";
+        let p_s_lt: &dyn Fn(&Row) -> bool = &|r: &Row| r.s.is_some_and(|v| v < 0);
+        let p_r_ge: &dyn Fn(&Row) -> bool = &|r: &Row| r.r.is_some_and(|v| v >= 5.0);
+        let p_amt_gt: &dyn Fn(&Row) -> bool = &|r: &Row| r.amt_cents.is_some_and(|v| v > 500);
+        let p_flag: &dyn Fn(&Row) -> bool = &|r: &Row| r.flag;
+        let p_conj: &dyn Fn(&Row) -> bool =
+            &|r: &Row| r.px.is_some_and(|v| v >= 10) && r.qty.is_some_and(|v| v < 900);
+        for (label, sql, pred) in [
+            ("no-where full scan", agg_sql.to_string(), p_true),
+            (
+                "fused f64 lt",
+                format!("{agg_sql} WHERE px < 25.0"),
+                p_px_lt,
+            ),
+            (
+                "fused i64 gte",
+                format!("{agg_sql} WHERE qty >= 500"),
+                p_qty_ge,
+            ),
+            (
+                "fused sym eq",
+                format!("{agg_sql} WHERE sym = 'BBB'"),
+                p_sym,
+            ),
+            ("tri smallint lt", format!("{agg_sql} WHERE s < 0"), p_s_lt),
+            ("real gte", format!("{agg_sql} WHERE r >= 5.0"), p_r_ge),
+            (
+                "numeric gt",
+                format!("{agg_sql} WHERE amt > 5.00"),
+                p_amt_gt,
+            ),
+            (
+                "fused bool eq",
+                format!("{agg_sql} WHERE flag = true"),
+                p_flag,
+            ),
+            (
+                "tri conjunct",
+                format!("{agg_sql} WHERE px >= 10.0 AND qty < 900"),
+                p_conj,
+            ),
+        ] {
+            assert_eq!(
+                tomb_text(&eng, &sql),
+                vec![agg_expected(pred)],
+                "{label}: {sql}"
+            );
+        }
+        // NULL-aware counts over the tombstoned set.
+        let null_px = live.iter().filter(|r| r.px.is_none()).count();
+        assert_eq!(
+            tomb_text(&eng, "SELECT count(*) FROM t WHERE px IS NULL"),
+            vec![vec![tomb_some(&null_px.to_string())]],
+            "px IS NULL count"
+        );
+        let null_qty_filtered = live
+            .iter()
+            .filter(|r| r.qty.is_none() && r.px.is_some_and(|v| v >= 100))
+            .count();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT count(*) FROM t WHERE qty IS NULL AND px >= 100.0"
+            ),
+            vec![vec![tomb_some(&null_qty_filtered.to_string())]],
+            "qty IS NULL + fused conjunct count"
+        );
+
+        // Grouped aggregates.
+        let mut grouped: std::collections::BTreeMap<String, (usize, i64, i64)> =
+            std::collections::BTreeMap::new();
+        for r in &live {
+            let e = grouped.entry(r.sym.clone()).or_default();
+            e.0 += 1;
+            e.1 += r.px.unwrap_or(0);
+            e.2 += r.qty.unwrap_or(0);
+        }
+        let grouped_expected: Vec<Vec<Option<String>>> = grouped
+            .iter()
+            .map(|(sym, (c, spx, sq))| {
+                vec![
+                    tomb_some(sym),
+                    tomb_some(&c.to_string()),
+                    tomb_some(&spx.to_string()),
+                    tomb_some(&sq.to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT sym, count(*), sum(px), sum(qty) FROM t GROUP BY sym ORDER BY sym"
+            ),
+            grouped_expected,
+            "grouped"
+        );
+
+        // SAMPLE BY 1h bucket sums.
+        let bucket_of = |ts: &str| format!("{}:00:00.000000", &ts[..13]);
+        let mut sampled: std::collections::BTreeMap<(String, String), (usize, i64)> =
+            std::collections::BTreeMap::new();
+        for r in &live {
+            let e = sampled
+                .entry((bucket_of(&r.ts), r.sym.clone()))
+                .or_default();
+            e.0 += 1;
+            e.1 += r.px.unwrap_or(0);
+        }
+        let sampled_expected: Vec<Vec<Option<String>>> = sampled
+            .iter()
+            .map(|((b, sym), (c, spx))| {
+                vec![
+                    tomb_some(b),
+                    tomb_some(sym),
+                    tomb_some(&c.to_string()),
+                    tomb_some(&spx.to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT ts, sym, COUNT(*), SUM(px) FROM t SAMPLE BY 1h ORDER BY ts, sym"
+            ),
+            sampled_expected,
+            "sample by"
+        );
+
+        // LATEST ON: newest live row per symbol (ts text sorts).
+        let mut latest: std::collections::BTreeMap<String, &Row> =
+            std::collections::BTreeMap::new();
+        for r in &live {
+            let upd = latest
+                .get(&r.sym)
+                .is_none_or(|cur| r.ts.as_str() > cur.ts.as_str());
+            if upd {
+                latest.insert(r.sym.clone(), r);
+            }
+        }
+        let latest_expected: Vec<Vec<Option<String>>> = latest
+            .iter()
+            .map(|(sym, r)| vec![tomb_some(sym), r.raw[2].clone(), r.raw[3].clone()])
+            .collect();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT sym, px, qty FROM t LATEST ON ts PARTITION BY sym ORDER BY sym"
+            ),
+            latest_expected,
+            "latest on"
+        );
+
+        // Window lag walks live rows only.
+        let mut win_rows: Vec<&Row> = live.iter().collect();
+        win_rows.sort_by(|a, b| a.sym.cmp(&b.sym).then_with(|| a.ts.cmp(&b.ts)));
+        let mut window_expected: Vec<Vec<Option<String>>> = Vec::new();
+        let mut prev: Option<(String, Option<String>)> = None;
+        for r in &win_rows {
+            let lag = match &prev {
+                Some((psym, ppx)) if *psym == r.sym => ppx.clone(),
+                _ => None,
+            };
+            window_expected.push(vec![tomb_some(&r.sym), r.raw[2].clone(), lag]);
+            prev = Some((r.sym.clone(), r.raw[2].clone()));
+        }
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT sym, px, lag(px) OVER (PARTITION BY sym ORDER BY ts) AS l \
+                 FROM t ORDER BY sym, ts"
+            ),
+            window_expected,
+            "window lag"
+        );
+
+        // ASOF: each live trade takes the newest live quote at or
+        // before its ts (same symbol), NULL when none exists.
+        let mut asof_expected: Vec<Vec<Option<String>>> = Vec::new();
+        let mut trades_sorted: Vec<&Row> = live.iter().collect();
+        trades_sorted.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.sym.cmp(&b.sym)));
+        for t in &trades_sorted {
+            let best = live_quotes
+                .iter()
+                .filter(|q| q.1 == t.sym && q.0.as_str() <= t.ts.as_str())
+                .max_by(|a, b| a.0.cmp(&b.0));
+            asof_expected.push(vec![tomb_some(&t.sym), best.and_then(|q| q.2.clone())]);
+        }
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT t.sym, q.bid FROM t ASOF JOIN quotes q ON (t.sym = q.sym) \
+                 ORDER BY t.ts, t.sym"
+            ),
+            asof_expected,
+            "asof"
+        );
+
+        // COPY TO shape: the streaming CopyOutScanner (tiny chunks
+        // force range boundaries) over a symbol-filtered scan must
+        // emit exactly the live matching rows in storage order.
+        {
+            let (plan, dict, now_ns) =
+                stream_select_plan(&eng, "SELECT ts, sym, px, qty FROM t WHERE sym = 'BBB'");
+            let mut scanner = CopyOutScanner::new(eng.clone(), plan, dict, now_ns, None, 7)
+                .expect("copy scanner");
+            let mut streamed: Vec<Vec<Option<String>>> = Vec::new();
+            while let Some(rs) = scanner.next_chunk().expect("copy chunk") {
+                streamed.extend(rs.to_text_rows());
+            }
+            let copy_expected: Vec<Vec<Option<String>>> = live
+                .iter()
+                .filter(|r| r.sym == "BBB")
+                .map(|r| r.raw[..4].to_vec())
+                .collect();
+            assert_eq!(streamed, copy_expected, "copy-to streaming scan");
+        }
+
+        // Sealed clustered table: parted selections must stay
+        // correct (and narrow) under tombstones.
+        let sealed_bbb: Vec<&Row> = sealed_live.iter().filter(|r| r.sym == "BBB").collect();
+        assert_eq!(
+            tomb_text(&eng, "SELECT count(*), sum(px) FROM c WHERE sym = 'BBB'"),
+            vec![vec![
+                tomb_some(&sealed_bbb.len().to_string()),
+                tomb_some(
+                    &sealed_bbb
+                        .iter()
+                        .filter_map(|r| r.px)
+                        .sum::<i64>()
+                        .to_string()
+                ),
+            ]],
+            "sealed sym-filtered aggregate"
+        );
+        let mut aaa_px: Vec<Option<String>> = sealed_live
+            .iter()
+            .filter(|r| r.sym == "AAA")
+            .map(|r| r.raw[2].clone())
+            .collect();
+        aaa_px.sort_by_key(|c| opt_i64(c).unwrap_or(0));
+        let aaa_expected: Vec<Vec<Option<String>>> = aaa_px.into_iter().map(|c| vec![c]).collect();
+        assert_eq!(
+            tomb_text(&eng, "SELECT px FROM c WHERE sym = 'AAA' ORDER BY px"),
+            aaa_expected,
+            "sealed sym-filtered rows"
+        );
+        assert_eq!(
+            tomb_text(&eng, "SELECT ts, sym, px, qty FROM c"),
+            sealed_live
+                .iter()
+                .map(|r| r.raw.clone())
+                .collect::<Vec<_>>(),
+            "sealed plain scan"
+        );
+    }
+
+    #[test]
+    fn delete_scan_parallel_chunks_matches_expected_counts() {
+        // The parallel DELETE scan (section 19) spans more than one
+        // CHUNK_ROWS chunk: newly counts must exclude rows already
+        // tombstoned by a successor merge, and the multi-chunk
+        // bitmap must land on exactly the modelled live set.
+        const N: usize = 300_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+        }
+        {
+            let db = crate::Database::open(&root).expect("bulk db");
+            let ids: Vec<u32> = (0..100)
+                .map(|s| db.intern_symbol(&format!("S{s:04}")).expect("intern"))
+                .collect();
+            let date = crate::Date::parse("2026.12.11").expect("date");
+            let mut handle = db.table("t").expect("table");
+            let mut done = 0usize;
+            while done < N {
+                let take = 50_000usize.min(N - done);
+                let ts: Vec<i64> = (0..take)
+                    .map(|j| 1_767_000_000_000_000_000i64 + (done + j) as i64 * 1_000_000)
+                    .collect();
+                let sy: Vec<u32> = (0..take).map(|j| ids[(done + j) % 100]).collect();
+                let px: Vec<f64> = (0..take).map(|j| ((done + j) % 1000) as f64).collect();
+                handle
+                    .append(
+                        date,
+                        crate::Batch::new(vec![
+                            crate::ColumnData::Timestamp(ts),
+                            crate::ColumnData::Symbol(sy),
+                            crate::ColumnData::Float(px),
+                        ]),
+                    )
+                    .expect("append");
+                done += take;
+            }
+            handle.flush().expect("flush");
+        }
+        let engine = crate::Engine::open(&root).expect("open delete");
+        let expect_lt = |limit: usize| (0..N).filter(|i| i % 1000 < limit).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px < 250.0"),
+            expect_lt(250),
+            "first delete newly count"
+        );
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px < 500.0"),
+            expect_lt(500) - expect_lt(250),
+            "successor excludes already-tombstoned rows"
+        );
+        let live_count = (0..N).filter(|i| i % 1000 >= 500).count();
+        let live_sum: i64 = (0..N)
+            .filter(|i| i % 1000 >= 500)
+            .map(|i| (i % 1000) as i64)
+            .sum();
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*), sum(px) FROM t"),
+            vec![vec![
+                tomb_some(&live_count.to_string()),
+                tomb_some(&live_sum.to_string())
+            ]],
+            "live set after two chunk-spanning deletes"
+        );
+        let expect_sym = (0..N).filter(|i| i % 1000 >= 500 && i % 100 == 7).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px >= 500.0 AND sym = 'S0007'"),
+            expect_sym,
+            "multi-conjunct delete newly count"
+        );
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(
+                &(live_count - expect_sym as usize).to_string()
+            )]],
+            "live count after symbol delete"
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(
+                &(live_count - expect_sym as usize).to_string()
+            )]],
+            "parallel-scan bitmap persists across restart"
         );
     }
 
@@ -29842,6 +31159,318 @@ mod tests {
         }
         let engine = crate::Engine::open(&root).expect("reopen");
         assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+    }
+
+    #[test]
+    fn delete_chunk_pred_bytes_matches_row_model_all_variants() {
+        // The DELETE scan packs a fused predicate's keep set into raw
+        // bitmap bytes one row at a time. The typed-kernel integration
+        // added the narrow/numeric `FusedPred` variants; pin every
+        // variant (and NULL sentinels) against `FusedPred::test` at
+        // word and partial-word boundaries. A missing arm used to drop
+        // matching rows silently (and made the crate fail to compile).
+        fn check(mask: &MaskPred<'_>, len: usize, what: &str) {
+            let bytes = delete_chunk_pred_bytes(mask, len);
+            assert_eq!(bytes.len(), len.div_ceil(8), "{what} len {len}");
+            for i in 0..len {
+                let got = (bytes[i / 8] >> (i % 8)) & 1 == 1;
+                assert_eq!(got, mask.test(i), "{what} len {len} row {i}");
+            }
+            if !len.is_multiple_of(8) {
+                assert_eq!(
+                    bytes.last().copied().unwrap_or(0) >> (len % 8),
+                    0,
+                    "{what} len {len} trailing bits must be zero"
+                );
+            }
+        }
+        const CAP: usize = 300;
+        let f64s: Vec<f64> = (0..CAP)
+            .map(|i| {
+                if i % 11 == 0 {
+                    f64::NAN
+                } else {
+                    (i % 50) as f64
+                }
+            })
+            .collect();
+        let i64s: Vec<i64> = (0..CAP)
+            .map(|i| {
+                if i % 13 == 0 {
+                    LONG_NULL
+                } else {
+                    (i as i64 % 100) - 20
+                }
+            })
+            .collect();
+        let i16s: Vec<i16> = (0..CAP)
+            .map(|i| {
+                if i % 17 == 0 {
+                    SHORT_NULL
+                } else {
+                    (i % 60) as i16 - 30
+                }
+            })
+            .collect();
+        let i32s: Vec<i32> = (0..CAP)
+            .map(|i| {
+                if i % 19 == 0 {
+                    INT_NULL
+                } else {
+                    (i as i32 * 7 % 1000) - 500
+                }
+            })
+            .collect();
+        let num8: Vec<i64> = (0..CAP)
+            .map(|i| {
+                if i % 23 == 0 {
+                    NUMERIC8_NULL
+                } else {
+                    (i as i64 * 13 % 3000) - 1000
+                }
+            })
+            .collect();
+        let bools: Vec<u8> = (0..CAP).map(|i| (i % 2) as u8).collect();
+        let syms: Vec<u32> = (0..CAP)
+            .map(|i| {
+                if i % 29 == 0 {
+                    SYMBOL_NULL
+                } else {
+                    (i % 3) as u32
+                }
+            })
+            .collect();
+        let preds: Vec<(&str, MaskPred<'_>)> = vec![
+            (
+                "f64 lt",
+                MaskPred::Pred(FusedPred::CmpF64(&f64s, Some(20.0), BinaryOp::Lt)),
+            ),
+            (
+                "f64 null const",
+                MaskPred::Pred(FusedPred::CmpF64(&f64s, None, BinaryOp::Eq)),
+            ),
+            (
+                "i64 gte",
+                MaskPred::Pred(FusedPred::CmpI64(&i64s, Some(10), BinaryOp::GtEq)),
+            ),
+            (
+                "i16 lt",
+                MaskPred::Pred(FusedPred::CmpI16(&i16s, Some(-5), BinaryOp::Lt)),
+            ),
+            (
+                "i16 null const",
+                MaskPred::Pred(FusedPred::CmpI16(&i16s, None, BinaryOp::GtEq)),
+            ),
+            (
+                "i32 gt",
+                MaskPred::Pred(FusedPred::CmpI32(&i32s, Some(100), BinaryOp::Gt)),
+            ),
+            (
+                "num8 lt",
+                MaskPred::Pred(FusedPred::CmpNum8(&num8, Some(0), BinaryOp::Lt)),
+            ),
+            (
+                "num8 null const",
+                MaskPred::Pred(FusedPred::CmpNum8(&num8, None, BinaryOp::Eq)),
+            ),
+            (
+                "bool eq",
+                MaskPred::Pred(FusedPred::CmpBool(&bools, Some(true), BinaryOp::Eq)),
+            ),
+            (
+                "sym eq",
+                MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), false)),
+            ),
+            (
+                "sym not eq",
+                MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), true)),
+            ),
+        ];
+        for len in [
+            0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 130, 255, 256, 257, 299,
+        ] {
+            for (name, mask) in &preds {
+                check(mask, len, name);
+            }
+        }
+        // Compound predicates (OR / NOT / IS NULL) materialise a Tri
+        // mask; the no-predicate case is `All`. Both must pack exactly
+        // to their per-row model at the same boundaries.
+        let tri: Vec<i8> = (0..CAP)
+            .map(|i| {
+                if i % 5 == 0 {
+                    1
+                } else if i % 5 == 1 {
+                    -1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        for len in [0usize, 1, 8, 64, 65, 129, 257] {
+            check(&MaskPred::Tri(tri[..len].to_vec()), len, "tri");
+            check(&MaskPred::All, len, "all");
+        }
+    }
+
+    #[test]
+    fn delete_scan_narrow_numeric_and_compound_predicates_match_model() {
+        // End-to-end: DELETE predicates over narrow/numeric columns
+        // take the newly-added fused pack arms; OR / NOT / IS NULL
+        // take the Tri path. Compare each statement's newly-deleted
+        // count and the surviving id set against a plain Rust model.
+        // N crosses the 64/128/192/256-row word boundaries and ends
+        // on a partial word (rows 256..260).
+        #[derive(Clone)]
+        struct Row {
+            id: i64,
+            s: Option<i32>,
+            iv: Option<i32>,
+            amt_cents: Option<i64>,
+        }
+        type Case<'a> = (&'a str, fn(&Row) -> bool);
+        const N: usize = 260;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE m (ts TIMESTAMP, id INTEGER, s SMALLINT, iv INTEGER, \
+             amt NUMERIC(10,2))",
+        );
+        let mut values = String::new();
+        for i in 0..N {
+            let sec = i * 13;
+            let s = if i % 17 == 0 {
+                "NULL".to_string()
+            } else {
+                ((i % 60) as i64 - 30).to_string()
+            };
+            let iv = if i % 19 == 0 {
+                "NULL".to_string()
+            } else {
+                (i as i64 * 7 % 1000 - 500).to_string()
+            };
+            let cents = (i as i64 * 13 % 3000) - 1000;
+            let amt = format!(
+                "{}{}.{:02}",
+                if cents < 0 { "-" } else { "" },
+                cents.abs() / 100,
+                cents.abs() % 100
+            );
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', {}, {}, {}, {}),",
+                sec / 3600,
+                (sec / 60) % 60,
+                sec % 60,
+                i,
+                s,
+                iv,
+                amt
+            ));
+        }
+        values.pop();
+        tomb_ok(&engine, &format!("INSERT INTO m VALUES {values}"));
+
+        let mut live: Vec<Row> = (0..N)
+            .map(|i| Row {
+                id: i as i64,
+                s: if i % 17 == 0 {
+                    None
+                } else {
+                    Some((i % 60) as i32 - 30)
+                },
+                iv: if i % 19 == 0 {
+                    None
+                } else {
+                    Some((i as i32 * 7 % 1000) - 500)
+                },
+                amt_cents: Some((i as i64 * 13 % 3000) - 1000),
+            })
+            .collect();
+
+        let cases: Vec<Case<'_>> = vec![
+            ("DELETE FROM m WHERE s < -5", |r| {
+                r.s.is_some_and(|v| v < -5)
+            }),
+            ("DELETE FROM m WHERE iv >= 100", |r| {
+                r.iv.is_some_and(|v| v >= 100)
+            }),
+            ("DELETE FROM m WHERE amt > 10.00", |r| {
+                r.amt_cents.is_some_and(|v| v > 1000)
+            }),
+            ("DELETE FROM m WHERE s < 0 OR iv >= 200", |r| {
+                r.s.is_some_and(|v| v < 0) || r.iv.is_some_and(|v| v >= 200)
+            }),
+            ("DELETE FROM m WHERE NOT (iv = 0)", |r| {
+                r.iv.is_some_and(|v| v != 0)
+            }),
+            ("DELETE FROM m WHERE iv IS NULL", |r| r.iv.is_none()),
+        ];
+        for (sql, pred) in cases {
+            let expected = live.iter().filter(|r| pred(r)).count() as u64;
+            assert_eq!(del_tag(&engine, sql), expected, "DELETE count for {sql}");
+            live.retain(|r| !pred(r));
+            let ids: Vec<i64> = tomb_scan_nums(&engine, "SELECT id FROM m ORDER BY id");
+            let expected_ids: Vec<i64> = live.iter().map(|r| r.id).collect();
+            assert_eq!(ids, expected_ids, "survivors after {sql}");
+        }
+    }
+
+    #[test]
+    fn delete_scan_uuid_predicate_matches_model() {
+        // UUID has no fused predicate, so a DELETE on a UUID column
+        // takes the materialised Tri path; it must still honour the
+        // NULL sentinel and word boundaries against a simple model.
+        const A: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+        const B: &str = "00000000-0000-0000-0000-000000000002";
+        const C: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        const N: usize = 130; // crosses the 64/128-row words + partial tail
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE u (ts TIMESTAMP, id INTEGER, k UUID)");
+        let mut values = String::new();
+        for i in 0..N {
+            let sec = i * 11;
+            let k = match i % 4 {
+                0 => format!("'{A}'"),
+                1 => format!("'{B}'"),
+                2 => "NULL".to_string(),
+                _ => format!("'{C}'"),
+            };
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', {}, {k}),",
+                sec / 3600,
+                (sec / 60) % 60,
+                sec % 60,
+                i
+            ));
+        }
+        values.pop();
+        tomb_ok(&engine, &format!("INSERT INTO u VALUES {values}"));
+
+        let expected = (0..N).filter(|&i| i % 4 == 0).count() as u64;
+        assert_eq!(
+            del_tag(&engine, &format!("DELETE FROM u WHERE k = '{A}'")),
+            expected
+        );
+        let mut live: Vec<i64> = (0..N).filter(|&i| i % 4 != 0).map(|i| i as i64).collect();
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+            live
+        );
+
+        let expected_null = live.iter().filter(|&&id| id as usize % 4 == 2).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM u WHERE k IS NULL"),
+            expected_null
+        );
+        live.retain(|&id| id as usize % 4 != 2);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+            live
+        );
     }
 
     #[test]
