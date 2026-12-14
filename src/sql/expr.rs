@@ -113,7 +113,8 @@ pub enum AggFunc {
     PercentileDisc,
     /// `wavg(weight, value)` — weighted average (`sum(w*v)/sum(w)`).
     WAvg,
-    /// `vwap(price, size)` — volume-weighted average price.
+    /// `vwap(price, size)` — volume-weighted average price
+    /// (`sum(price*size)/sum(size)`; the second operand is the weight).
     VWap,
     /// `weighted_sum(weight, value)` — weighted sum (`sum(w*v)`).
     WeightedSum,

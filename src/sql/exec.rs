@@ -8705,6 +8705,24 @@ enum Acc {
     /// path's scale/dscale exactly (see `num_dec_at_scale`).
     SumNum(NumSumState),
     AvgNum(NumSumState),
+    /// Typed weighted accumulator for `wavg`/`vwap`/`weighted_sum`
+    /// over float/real/integer columns: `sum(w*v)` and `sum(w)`,
+    /// accumulated in f64 exactly like the generic `FinAggState::Weighted`
+    /// so results stay bit-identical regardless of chunk/thread layout.
+    WFloat {
+        swv: f64,
+        sw: f64,
+        n: u64,
+        sum_only: bool,
+    },
+    /// Exact-decimal weighted accumulator for fixed-tier NUMERIC
+    /// columns, mirroring the generic `FinAggState::WeightedDec`.
+    WNum {
+        swv: Decimal,
+        sw: Decimal,
+        n: u64,
+        sum_only: bool,
+    },
     /// Typed numeric min/max: the winning coefficient at the locked
     /// scale, or the winning original `Decimal` once scales mix.
     MinMaxNum {
@@ -8813,6 +8831,40 @@ fn numeric_typed_ok(def: &AggregateDef) -> bool {
         },
         _ => true,
     }
+}
+
+/// Whether a weighted aggregate (`wavg`/`vwap`/`weighted_sum`) can run
+/// on the typed columnar kernels. Both operands must be plain columns
+/// of the kind implied by the aggregate's result type: non-NUMERIC
+/// (float/real/integer) for the f64 kernel, fixed-tier NUMERIC for the
+/// exact-decimal kernel. Everything else stays on the generic
+/// collecting path.
+fn weighted_typed_ok(def: &AggregateDef) -> bool {
+    if !def.func.is_weighted() {
+        return false;
+    }
+    let numeric = matches!(def.ty, SqlType::Numeric(_));
+    let column_kind = |e: Option<&Expr>| match e {
+        Some(Expr::Column { .. }) => {
+            matches!(e.map(Expr::ty), Some(SqlType::Numeric(_))) == numeric
+        }
+        _ => false,
+    };
+    if !column_kind(def.arg.as_ref()) || !column_kind(def.extra_args.first()) {
+        return false;
+    }
+    if numeric {
+        return [def.arg.as_ref(), def.extra_args.first()]
+            .into_iter()
+            .flatten()
+            .all(|e| match e.ty() {
+                SqlType::Numeric(tm) => {
+                    numeric_precision(tm).is_some_and(|p| (1..=38).contains(&p))
+                }
+                _ => false,
+            });
+    }
+    true
 }
 
 /// The generic path's partial sum for `coeff × 10^-scale` terms:
@@ -9178,16 +9230,31 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
         }
-        // Median/array_agg/financial aggregates are routed to the generic
-        // path by `agg_mode`.
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => {
+            // `agg_mode` only routes eligible weighted aggregates here.
+            let sum_only = def.func == AggFunc::WeightedSum;
+            if matches!(def.ty, SqlType::Numeric(_)) {
+                Acc::WNum {
+                    swv: Decimal::zero(0),
+                    sw: Decimal::zero(0),
+                    n: 0,
+                    sum_only,
+                }
+            } else {
+                Acc::WFloat {
+                    swv: 0.0,
+                    sw: 0.0,
+                    n: 0,
+                    sum_only,
+                }
+            }
+        }
+        // Median/array_agg/percentiles are routed to the generic path.
         AggFunc::Median
         | AggFunc::ArrayAgg
         | AggFunc::StringAgg
         | AggFunc::PercentileCont
-        | AggFunc::PercentileDisc
-        | AggFunc::WAvg
-        | AggFunc::VWap
-        | AggFunc::WeightedSum => Acc::Val(None),
+        | AggFunc::PercentileDisc => Acc::Val(None),
     }
 }
 
@@ -9254,6 +9321,40 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
         Acc::MinMaxTS(best, _) => best.map_or(Value::Null, Value::Timestamp),
         Acc::MinMaxF(best, _) => best.map_or(Value::Null, float_value),
         Acc::MinMaxB(best, _) => best.map_or(Value::Null, |b| Value::Bool(b != 0)),
+        Acc::WFloat {
+            swv,
+            sw,
+            n,
+            sum_only,
+            ..
+        } => {
+            if *n == 0 {
+                Value::Null
+            } else if *sum_only {
+                float_value(*swv)
+            } else if *sw == 0.0 {
+                Value::Null
+            } else {
+                float_value(*swv / *sw)
+            }
+        }
+        Acc::WNum {
+            swv,
+            sw,
+            n,
+            sum_only,
+            ..
+        } => {
+            if *n == 0 {
+                Value::Null
+            } else if *sum_only {
+                Value::Numeric(swv.clone())
+            } else if sw.is_zero() {
+                Value::Null
+            } else {
+                Value::Numeric(swv.div(sw)?)
+            }
+        }
         Acc::Val(v) => v.clone().unwrap_or(Value::Null),
         Acc::FirstIdx(_) | Acc::LastIdx(_) => Value::Null,
         Acc::Welford {
@@ -9366,6 +9467,34 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
             },
         ) => {
             welford_merge(n, mean, m2, shift, bn, bmean, bm2, bshift);
+        }
+        (
+            Acc::WFloat { swv, sw, n, .. },
+            Acc::WFloat {
+                swv: owv,
+                sw: ow,
+                n: on,
+                ..
+            },
+        ) => {
+            // Deterministic task-order fold, exactly like SumFloat's
+            // partial merge: identical at any rayon thread count.
+            *swv += owv;
+            *sw += ow;
+            *n += on;
+        }
+        (
+            Acc::WNum { swv, sw, n, .. },
+            Acc::WNum {
+                swv: owv,
+                sw: ow,
+                n: on,
+                ..
+            },
+        ) => {
+            *swv = swv.add(&owv)?;
+            *sw = sw.add(&ow)?;
+            *n += on;
         }
         (Acc::Val(d), Acc::Val(s)) => match def.func {
             AggFunc::First => {
@@ -9780,6 +9909,209 @@ fn kern_sum_float<F: Fn(usize) -> Option<Result<f64>>>(
                     *n += 1;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract one f64 operand from a typed argument column (NULL/NaN → None).
+#[inline(always)]
+fn wf_val(col: &ArgCol<'_>, i: usize) -> Option<f64> {
+    match col {
+        ArgCol::F(c) => c.get(i).filter(|v| !v.is_nan()),
+        ArgCol::I(c) => c.get(i).map(|v| v as f64),
+        _ => None,
+    }
+}
+
+/// Typed weighted kernel for `wavg`/`vwap`/`weighted_sum` over
+/// float/real/integer columns. Accumulates `sum(w*v)` and `sum(w)` in f64
+/// in row order, exactly like `FinAggState::Weighted`; partials merge in
+/// task order, so the result is identical at any thread count. Pairs with
+/// a NULL/NaN operand are skipped.
+#[allow(clippy::too_many_arguments)]
+fn kern_wfloat(
+    weight: &ArgCol<'_>,
+    value: &ArgCol<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        // Ungrouped: hoist the column match out of the loop and keep the
+        // accumulators in registers, as the other slice kernels do.
+        let (mut swv, mut sw, mut n) = (0.0f64, 0.0f64, 0u64);
+        match (weight, value) {
+            (ArgCol::F(x), ArgCol::F(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (
+                        x.get(i).filter(|v| !v.is_nan()),
+                        y.get(i).filter(|v| !v.is_nan()),
+                    ) {
+                        swv += w * v;
+                        sw += w;
+                        n += 1;
+                    }
+                }
+            }
+            (ArgCol::F(x), ArgCol::I(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (x.get(i).filter(|v| !v.is_nan()), y.get(i)) {
+                        swv += w * v as f64;
+                        sw += w;
+                        n += 1;
+                    }
+                }
+            }
+            (ArgCol::I(x), ArgCol::F(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i).filter(|v| !v.is_nan())) {
+                        swv += w as f64 * v;
+                        sw += w as f64;
+                        n += 1;
+                    }
+                }
+            }
+            (ArgCol::I(x), ArgCol::I(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
+                        swv += w as f64 * v as f64;
+                        sw += w as f64;
+                        n += 1;
+                    }
+                }
+            }
+            _ => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (wf_val(weight, i), wf_val(value, i)) {
+                        swv += w * v;
+                        sw += w;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        match acc_at(accs, di)? {
+            Acc::WFloat {
+                swv: dswv,
+                sw: dsw,
+                n: dn,
+                ..
+            } => {
+                *dswv += swv;
+                *dsw += sw;
+                *dn += n;
+            }
+            _ => return Err(internal_err("weighted float accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    let gids = gids.unwrap_or(&[]);
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let (Some(w), Some(v)) = (wf_val(weight, i), wf_val(value, i)) {
+            match acc_at(accs, gid_at(Some(gids), i) * stride + di)? {
+                Acc::WFloat {
+                    swv: dswv,
+                    sw: dsw,
+                    n: dn,
+                    ..
+                } => {
+                    *dswv += w * v;
+                    *dsw += w;
+                    *dn += 1;
+                }
+                _ => return Err(internal_err("weighted float accumulator mismatch")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the exact Decimal pair for one fixed-tier numeric weighted row.
+#[inline(always)]
+fn wnum_dec(col: &ArgCol<'_>, i: usize) -> Option<Result<Decimal>> {
+    match col {
+        ArgCol::Num8(s, scale) => match s.get(i) {
+            Some(&v) if v != NUMERIC8_NULL => Some(Ok(Decimal::from_coeff8(v, *scale))),
+            _ => None,
+        },
+        ArgCol::Num16(s, scale) => match s.get(i) {
+            Some(&v) if v != NUMERIC16_NULL => Some(Ok(Decimal::from_coeff16(v, *scale))),
+            _ => None,
+        },
+        ArgCol::NumDec(s) => match s.get(i) {
+            Some(Some(d)) => Some(Ok(d.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Exact-decimal typed weighted kernel, mirroring
+/// `FinAggState::WeightedDec` (`sum(w*v)` and `sum(w)` with Decimal adds).
+#[allow(clippy::too_many_arguments)]
+fn kern_wnum<F: Fn(usize) -> Option<Result<(Decimal, Decimal)>>>(
+    get: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        let idx = di;
+        for i in 0..len {
+            if !kept(mask, i) {
+                continue;
+            }
+            if let Some((w, v)) = get(i).transpose()? {
+                match acc_at(accs, idx)? {
+                    Acc::WNum { swv, sw, n, .. } => {
+                        *swv = swv.add(&w.mul(&v)?)?;
+                        *sw = sw.add(&w)?;
+                        *n += 1;
+                    }
+                    _ => return Err(internal_err("weighted numeric accumulator mismatch")),
+                }
+            }
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some((w, v)) = get(i).transpose()? {
+            match acc_at(accs, gid_at(gids, i) * stride + di)? {
+                Acc::WNum { swv, sw, n, .. } => {
+                    *swv = swv.add(&w.mul(&v)?)?;
+                    *sw = sw.add(&w)?;
+                    *n += 1;
+                }
+                _ => return Err(internal_err("weighted numeric accumulator mismatch")),
             }
         }
     }
@@ -11116,6 +11448,7 @@ fn kern_welford<F: Fn(usize) -> Option<f64>>(
 fn apply_kernel(
     def: &AggregateDef,
     arg: Option<&ArgCol<'_>>,
+    extra: Option<&ArgCol<'_>>,
     accs: &mut [Acc],
     di: usize,
     stride: usize,
@@ -11125,6 +11458,25 @@ fn apply_kernel(
     dict: &SymSnapshot,
 ) -> Result<()> {
     match def.func {
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra, accs.get(di)) {
+            (Some(a), Some(b), Some(Acc::WFloat { .. })) => {
+                kern_wfloat(a, b, accs, di, stride, gids, mask, len)
+            }
+            (Some(a), Some(b), Some(Acc::WNum { .. })) => kern_wnum(
+                |i| match (wnum_dec(a, i), wnum_dec(b, i)) {
+                    (Some(Ok(w)), Some(Ok(v))) => Some(Ok((w, v))),
+                    (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
+                    _ => None,
+                },
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
+            _ => Err(internal_err("weighted aggregate argument shape changed")),
+        },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
         AggFunc::Count | AggFunc::First | AggFunc::Last => match arg {
             Some(ArgCol::I(c)) => kern_count_first_last(
@@ -11585,11 +11937,9 @@ fn apply_kernel(
                 _ => Err(internal_err("min/max argument has no typed view")),
             },
         },
-        AggFunc::PercentileCont
-        | AggFunc::PercentileDisc
-        | AggFunc::WAvg
-        | AggFunc::VWap
-        | AggFunc::WeightedSum => Err(internal_err("financial aggregate reached the typed kernel")),
+        AggFunc::PercentileCont | AggFunc::PercentileDisc => {
+            Err(internal_err("percentile reached the typed kernel"))
+        }
     }
 }
 
@@ -12057,15 +12407,20 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| d.distinct) {
         return AggMode::Generic;
     }
-    // Median and array_agg collect values per group in the generic path.
-    // Financial aggregates (percentiles / weighted averages) also use the
-    // collecting generic state: their accumulators are order-independent
-    // and merge deterministically across chunk tasks.
+    // Median/array_agg/string_agg and ordered-set percentiles collect
+    // values per group in the generic path. Weighted aggregates use the
+    // typed columnar kernels when both operands are eligible plain
+    // columns (`weighted_typed_ok`); otherwise they fall back to the
+    // generic collecting state.
     if plan.aggregates.iter().any(|d| {
         matches!(
             d.func,
-            AggFunc::Median | AggFunc::ArrayAgg | AggFunc::StringAgg
-        ) || d.func.is_financial()
+            AggFunc::Median
+                | AggFunc::ArrayAgg
+                | AggFunc::StringAgg
+                | AggFunc::PercentileCont
+                | AggFunc::PercentileDisc
+        ) || (d.func.is_weighted() && !weighted_typed_ok(d))
     }) {
         return AggMode::Generic;
     }
@@ -13137,8 +13492,19 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         }
         mul_arg_vecs.push(fused);
     }
+    // Second operand for weighted aggregates (percentile fraction for
+    // ordered-set ones, value for wavg/vwap/weighted_sum).
+    let mut extra_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(stride);
+    for def in &plan.aggregates {
+        match def.extra_args.first() {
+            Some(extra) => extra_vecs.push(Some(eval_expr(extra, chunk)?)),
+            None => extra_vecs.push(None),
+        }
+    }
     let argcols: Vec<Option<ArgCol<'_>>> =
         arg_vecs.iter().map(|o| o.as_ref().map(arg_col)).collect();
+    let extra_argcols: Vec<Option<ArgCol<'_>>> =
+        extra_vecs.iter().map(|o| o.as_ref().map(arg_col)).collect();
     // NOTE (Phase 7a B2 A/B): a dispatch-per-row fused kernel was
     // measured 2-4x slower than the per-aggregate slice kernels
     // below on the laptop (chunk working sets fit in cache, so
@@ -13246,6 +13612,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             apply_kernel(
                 def,
                 argcols.get(di).and_then(|o| o.as_ref()),
+                extra_argcols.get(di).and_then(|o| o.as_ref()),
                 &mut accs,
                 di,
                 stride,
@@ -13427,6 +13794,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         apply_kernel(
             def,
             argcols.get(di).and_then(|o| o.as_ref()),
+            extra_argcols.get(di).and_then(|o| o.as_ref()),
             &mut accs,
             di,
             stride,
@@ -20409,11 +20777,15 @@ fn try_sample_by_streaming(
     // Numeric Sum/Avg/Min/Max stream through generic `AggState`
     // here; decline those shapes so the materialised route runs
     // the typed coefficient kernels instead (correct either way).
+    // Weighted aggregates have two operands: the per-slot streaming
+    // loop is single-operand, so let the materialised route run their
+    // typed two-column kernels as well.
     if plan.aggregates.iter().any(|d| {
-        matches!(
+        (matches!(
             d.func,
             AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-        ) && matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+        ) && matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))))
+            || d.func.is_weighted()
     }) {
         return None;
     }

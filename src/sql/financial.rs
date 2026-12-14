@@ -53,6 +53,41 @@ pub(crate) enum FinAggState {
     },
 }
 
+/// Small helper for percentile finalisation. For small groups a full
+/// stable sort is cheapest; for large groups we only ever need the one or
+/// two order statistics at the fraction's positions, so we keep the
+/// values unsorted and use std's introselect (`select_nth_unstable_by`,
+/// O(n) average) per requested index instead of an O(n log n) full sort.
+enum ValueOrder {
+    Sorted(Vec<Value>),
+    Selected(Vec<Value>),
+}
+
+impl ValueOrder {
+    const SELECT_THRESHOLD: usize = 128;
+
+    fn new(values: &[Value], dict: &SymSnapshot) -> Self {
+        if values.len() <= Self::SELECT_THRESHOLD {
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| compare_values(a, b, dict));
+            ValueOrder::Sorted(sorted)
+        } else {
+            ValueOrder::Selected(values.to_vec())
+        }
+    }
+
+    fn at(&mut self, k: usize, dict: &SymSnapshot) -> Value {
+        match self {
+            ValueOrder::Sorted(sorted) => sorted[k].clone(),
+            ValueOrder::Selected(values) => {
+                let (_, mid, _) =
+                    values.select_nth_unstable_by(k, |a, b| compare_values(a, b, dict));
+                mid.clone()
+            }
+        }
+    }
+}
+
 impl FinAggState {
     /// Build a fresh state from the planned aggregate definition.
     pub(crate) fn new(def: &AggregateDef) -> Self {
@@ -254,12 +289,11 @@ impl FinAggState {
                 if values.is_empty() || fraction.is_null() {
                     return Ok(Value::Null);
                 }
-                let mut sorted: Vec<Value> = values.clone();
-                sorted.sort_by(|a, b| compare_values(a, b, dict));
-                let n = sorted.len();
+                let n = values.len();
+                let mut ord = ValueOrder::new(values, dict);
                 if *discrete {
                     let idx = ((p * n as f64).ceil() as i64 - 1).clamp(0, n as i64 - 1);
-                    return Ok(sorted[idx as usize].clone());
+                    return Ok(ord.at(idx as usize, dict));
                 }
                 if *numeric {
                     let frac = if let Value::Numeric(d) = fraction {
@@ -268,31 +302,31 @@ impl FinAggState {
                         Decimal::from_f64(p)
                     };
                     if n == 1 {
-                        return Ok(sorted[0].clone());
+                        return Ok(ord.at(0, dict));
                     }
                     let pos = frac.mul(&Decimal::from_i64(n as i64 - 1))?;
                     let lo_dec = pos.trunc(0);
                     let lo = lo_dec.to_f64() as usize;
                     let weight = pos.sub(&lo_dec)?;
-                    let a = as_decimal(&sorted[lo])?;
+                    let a = as_decimal(&ord.at(lo, dict))?;
                     if lo + 1 >= n || weight.is_zero() {
                         return Ok(Value::Numeric(a));
                     }
-                    let b = as_decimal(&sorted[lo + 1])?;
+                    let b = as_decimal(&ord.at(lo + 1, dict))?;
                     let interpolated = a.add(&weight.mul(&b.sub(&a)?)?)?;
                     Ok(Value::Numeric(interpolated))
                 } else {
                     if n == 1 {
-                        return Ok(float_value(as_f64(&sorted[0])?));
+                        return Ok(float_value(as_f64(&ord.at(0, dict))?));
                     }
                     let pos = p * (n - 1) as f64;
                     let lo = pos.floor() as usize;
                     let frac = pos - lo as f64;
-                    let a = as_f64(&sorted[lo])?;
+                    let a = as_f64(&ord.at(lo, dict))?;
                     if lo + 1 >= n || frac == 0.0 {
                         return Ok(float_value(a));
                     }
-                    let b = as_f64(&sorted[lo + 1])?;
+                    let b = as_f64(&ord.at(lo + 1, dict))?;
                     Ok(float_value(a + frac * (b - a)))
                 }
             }

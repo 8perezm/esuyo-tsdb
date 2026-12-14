@@ -7349,10 +7349,21 @@ impl<'a> ExprPlanner<'a> {
         } else {
             SqlType::Float
         };
+        // `wavg(weight, value)` and `weighted_sum(weight, value)` keep the
+        // first operand as the weight. `vwap(price, size)` is the finance
+        // convention `sum(price*size)/sum(size)`, so the *second* operand
+        // is the weight: swap them into the accumulator's (weight, value)
+        // argument order. This makes vwap(px, qty) equal
+        // sum(px*qty)/sum(qty) exactly.
+        let (weight, value) = if func == AggFunc::VWap {
+            (second, first)
+        } else {
+            (first, second)
+        };
         Ok(self.register_aggregate(AggregateDef {
             func,
-            arg: Some(first),
-            extra_args: vec![second],
+            arg: Some(weight),
+            extra_args: vec![value],
             delim: None,
             distinct: false,
             star: false,

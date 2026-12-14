@@ -792,24 +792,31 @@ fraction outside `[0,1]` is a type error. `WITHIN GROUP (ORDER BY ...
 DESC)` and combining an ordered-set aggregate with `OVER` are not
 supported.
 
-`wavg(weight, value)`, `vwap(price, size)` and
-`weighted_sum(weight, value)` compute `sum(w*v)/sum(w)` and `sum(w*v)`;
-`wsum` is an alias for `weighted_sum`. Pairs where either operand is
-NULL are skipped, a zero total weight gives NULL for the averages, and
-`NUMERIC` operands use exact decimal accumulators. They can appear in
-plain selects, `GROUP BY`, `WHERE`-filtered queries, `SAMPLE BY`
-buckets, and `HAVING`, just like `sum`/`avg`:
+`wavg(weight, value)` and `weighted_sum(weight, value)` compute
+`sum(weight*value)/sum(weight)` and `sum(weight*value)`; `wsum` is an
+alias for `weighted_sum`. `vwap(price, size)` follows the finance
+convention `sum(price*size)/sum(size)` — its **second** operand is the
+weight. Pairs where either operand is NULL are skipped, a zero total
+weight gives NULL for the averages, and `NUMERIC` operands use exact
+decimal accumulators. They can appear in plain selects, `GROUP BY`,
+`WHERE`-filtered queries, `SAMPLE BY` buckets, and `HAVING`, just like
+`sum`/`avg`:
 
 ```sql
 SELECT sym, wavg(qty, px), vwap(px, qty), weighted_sum(qty, px)
 FROM trades GROUP BY sym ORDER BY sym;
 ```
 
-These aggregates use the collecting generic kernel (the same one as
-`median`): each chunk keeps scalar float/decimal accumulators (or an
-ordered value list for percentiles), and partial states merge in task
-order. Results are therefore identical at any rayon thread count and
-with or without DELETE tombstones.
+When both operands are plain columns of an eligible type (double,
+real, integer family, or fixed-tier `NUMERIC(p,s)`), these aggregates
+run typed columnar kernels: float/real/integer pairs accumulate in f64,
+NUMERIC pairs in exact `Decimal`. They cover ungrouped, grouped,
+filtered, tombstoned and `SAMPLE BY` queries (the parted/streaming
+SAMPLE BY routes defer to the typed materialised kernel). Other shapes
+fall back to the generic collecting kernel. In both cases partial
+states merge in deterministic task order, so results are byte-identical
+at any rayon thread count. Ordered-set percentiles likewise use
+introselect on large groups instead of a full sort.
 
 ### Moving and row-to-row window functions
 

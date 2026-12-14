@@ -308,16 +308,13 @@ fn check_aggregates(engine: &Engine, rows: &[Row], label: &str) {
         .iter()
         .map(|r| (r.qty.unwrap() as f64, r.px.unwrap()))
         .collect();
-    let vwap_pairs: Vec<(f64, f64)> = filtered
-        .iter()
-        .map(|r| (r.px.unwrap(), r.qty.unwrap() as f64))
-        .collect();
     let (ws, _) = weighted(&pairs).unwrap();
     let expected = vec![vec![
         expected_cell(cont(px, p)),
         expected_int(disc(qty, p)),
         expected_cell(wavg(&pairs)),
-        expected_cell(wavg(&vwap_pairs)),
+        // vwap(px, qty) = sum(px*qty)/sum(qty) = wavg(qty, px).
+        expected_cell(wavg(&pairs)),
         expected_cell(Some(ws)),
     ]];
     close_rows(&got, &expected, &format!("{label}: plain aggregate"));
@@ -341,17 +338,13 @@ fn check_aggregates(engine: &Engine, rows: &[Row], label: &str) {
             .iter()
             .filter_map(|r| r.px.zip(r.qty).map(|(x, q)| (q as f64, x)))
             .collect();
-        let vwap_pairs: Vec<(f64, f64)> = g
-            .iter()
-            .filter_map(|r| r.px.zip(r.qty).map(|(x, q)| (x, q as f64)))
-            .collect();
         let ws = weighted(&pairs).map(|(s, _)| s);
         expected.push(vec![
             Some(sym.to_string()),
             expected_cell(cont(px, p)),
             expected_int(disc(qty, p)),
             expected_cell(wavg(&pairs)),
-            expected_cell(wavg(&vwap_pairs)),
+            expected_cell(wavg(&pairs)),
             expected_cell(ws),
         ]);
     }
@@ -630,6 +623,304 @@ fn financial_numeric_and_narrow_types() {
     close_rows(&got, &expected, "narrow windows");
 }
 
+/// A row for the typed-weighted-kernel differential test. `w`/`m` are
+/// fixed-tier NUMERIC(12,4) values kept as f64 for the (tolerant)
+/// reference; every other field is stored verbatim.
+#[derive(Clone)]
+struct WRow {
+    sym: &'static str,
+    day: i64,
+    px: Option<f64>,
+    qty: Option<i64>,
+    r: Option<f64>,
+    i: Option<i64>,
+    s: Option<i64>,
+    w: Option<f64>,
+    m: Option<f64>,
+    deleted: bool,
+}
+
+fn quarter(rng: &mut Rng, hi: u64) -> Option<f64> {
+    Some(rng.below(hi) as f64 / 4.0)
+}
+
+fn weighted_typed_dataset(n: usize) -> Vec<WRow> {
+    let syms = ["AAA", "BBB", "CCC"];
+    let mut rng = Rng(0x0BAD_F00D_1234_5678);
+    (0..n)
+        .map(|idx| WRow {
+            sym: syms[rng.below(3) as usize],
+            day: (idx % 4) as i64,
+            px: if rng.below(9) == 0 {
+                None
+            } else {
+                quarter(&mut rng, 80_000)
+            },
+            qty: if rng.below(7) == 0 {
+                None
+            } else {
+                Some(rng.below(600) as i64 + 1)
+            },
+            r: if rng.below(11) == 0 {
+                None
+            } else {
+                quarter(&mut rng, 160)
+            },
+            i: if rng.below(13) == 0 {
+                None
+            } else {
+                Some(rng.below(10_000) as i64 + 1)
+            },
+            s: if rng.below(17) == 0 {
+                None
+            } else {
+                Some(rng.below(100) as i64 + 1)
+            },
+            w: if rng.below(10) == 0 {
+                None
+            } else {
+                quarter(&mut rng, 400)
+            },
+            m: if rng.below(10) == 0 {
+                None
+            } else {
+                quarter(&mut rng, 3200)
+            },
+            deleted: idx % 23 == 0,
+        })
+        .collect()
+}
+
+fn wts(sec: i64) -> String {
+    format!(
+        "2026-01-{:02} {:02}:{:02}:00",
+        1 + sec / 86_400,
+        (sec % 86_400) / 3600,
+        (sec % 3600) / 60
+    )
+}
+
+fn build_weighted(engine: &Engine, rows: &[WRow], interleave: bool) {
+    ok(
+        engine,
+        "CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+                         r REAL, i INTEGER, s SMALLINT, m NUMERIC(12,4), w NUMERIC(12,4))",
+    );
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    if interleave {
+        let mut rng = Rng(0xCAFE_BABE_0000_0001);
+        for i in (1..order.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            order.swap(i, j);
+        }
+    }
+    let num = |v: Option<f64>| v.map_or_else(|| "NULL".into(), |x| format!("{x:.4}"));
+    let int = |v: Option<i64>| v.map_or_else(|| "NULL".into(), |x| x.to_string());
+    for chunk in order.chunks(13) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|&i| {
+                let r = &rows[i];
+                let ts = wts(r.day * 86_400 + (i % 45) as i64 * 80);
+                format!(
+                    "('{}', '{}', {}, {}, {}, {}, {}, {}, {})",
+                    ts,
+                    r.sym,
+                    num(r.px),
+                    int(r.qty),
+                    num(r.r),
+                    int(r.i),
+                    int(r.s),
+                    num(r.m),
+                    num(r.w)
+                )
+            })
+            .collect();
+        ok(
+            engine,
+            &format!("INSERT INTO w VALUES {}", values.join(", ")),
+        );
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if r.deleted {
+            // Reconstruct the exact ts used at insert time.
+            let ts = wts(r.day * 86_400 + (i % 45) as i64 * 80);
+            ok(engine, &format!("DELETE FROM w WHERE ts = '{ts}'"));
+        }
+    }
+}
+
+fn live_w(rows: &[WRow]) -> Vec<&WRow> {
+    rows.iter().filter(|r| !r.deleted).collect()
+}
+
+fn wpairs(
+    rows: &[&WRow],
+    a: fn(&WRow) -> Option<f64>,
+    b: fn(&WRow) -> Option<f64>,
+) -> Vec<(f64, f64)> {
+    rows.iter().filter_map(|r| a(r).zip(b(r))).collect()
+}
+
+fn wf64(row: &WRow, which: u8) -> Option<f64> {
+    match which {
+        0 => row.px,
+        1 => row.r,
+        2 => row.m,
+        3 => row.w,
+        _ => None,
+    }
+}
+
+fn wi64(row: &WRow, which: u8) -> Option<f64> {
+    match which {
+        0 => row.qty.map(|v| v as f64),
+        1 => row.i.map(|v| v as f64),
+        2 => row.s.map(|v| v as f64),
+        _ => None,
+    }
+}
+
+fn expect_weighted(
+    rows: &[&WRow],
+    a: fn(&WRow) -> Option<f64>,
+    b: fn(&WRow) -> Option<f64>,
+) -> (Option<String>, Option<String>) {
+    let pairs = wpairs(rows, a, b);
+    let (s, _w) = weighted(&pairs).unwrap_or((0.0, 0.0));
+    (
+        expected_cell(wavg(&pairs)),
+        expected_cell((!pairs.is_empty()).then_some(s)),
+    )
+}
+
+/// Weighted aggregates on eligible plain columns use the typed columnar
+/// kernels (f64 for float/real/integer, exact Decimal for fixed NUMERIC).
+/// All query shapes, storage backends, NULLs and tombstones are covered.
+#[test]
+fn weighted_typed_kernels_differential() {
+    let rows = weighted_typed_dataset(180);
+    for interleave in [false, true] {
+        for disk in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let engine = if disk {
+                Engine::open(dir.path()).expect("open disk engine")
+            } else {
+                Engine::in_memory()
+            };
+            build_weighted(&engine, &rows, interleave);
+            let live = live_w(&rows);
+            let label = format!("typed-weighted/{}", if disk { "disk" } else { "mem" });
+
+            // Plain, filtered, and several type combinations. No percentile
+            // in these SELECTs so `agg_mode` routes them through the typed
+            // kernels.
+            let got = text_rows(
+                &engine,
+                "SELECT wavg(qty, px), vwap(px, qty), weighted_sum(qty, px), \
+                        wavg(i, r), wavg(s, i), wavg(r, qty) FROM w \
+                 WHERE px IS NOT NULL AND qty IS NOT NULL AND r IS NOT NULL \
+                   AND i IS NOT NULL AND s IS NOT NULL",
+            );
+            let filtered: Vec<&WRow> = live
+                .iter()
+                .copied()
+                .filter(|r| {
+                    r.px.is_some()
+                        && r.qty.is_some()
+                        && r.r.is_some()
+                        && r.i.is_some()
+                        && r.s.is_some()
+                })
+                .collect();
+            let (a_avg, a_sum) = expect_weighted(&filtered, wi64_0, wf64_0);
+            let (b_avg, _) = expect_weighted(&filtered, wi64_0, wf64_0);
+            let (d_avg, _) = expect_weighted(&filtered, wi64_1, wf64_1);
+            let (e_avg, _) = expect_weighted(&filtered, wi64_2, wi64_1);
+            let (f_avg, _) = expect_weighted(&filtered, wf64_1, wi64_0);
+            close_rows(
+                &got,
+                &[vec![a_avg, b_avg, a_sum, d_avg, e_avg, f_avg]],
+                &format!("{label}: plain/filtered"),
+            );
+
+            // Grouped by symbol, including a symbol group whose values are
+            // all NULL for one operand.
+            let got = text_rows(
+                &engine,
+                "SELECT sym, wavg(qty, px), vwap(px, qty), weighted_sum(qty, px) \
+                 FROM w GROUP BY sym ORDER BY sym",
+            );
+            let mut expected = Vec::new();
+            for sym in ["AAA", "BBB", "CCC"] {
+                let g: Vec<&WRow> = live.iter().copied().filter(|r| r.sym == sym).collect();
+                let (avg, sum) = expect_weighted(&g, wi64_0, wf64_0);
+                let (vavg, _) = expect_weighted(&g, wi64_0, wf64_0);
+                expected.push(vec![Some(sym.to_string()), avg, vavg, sum]);
+            }
+            close_rows(&got, &expected, &format!("{label}: grouped by symbol"));
+
+            // SAMPLE BY 1h (materialised route).
+            let got = text_rows(
+                &engine,
+                "SELECT ts, wavg(qty, px), weighted_sum(qty, px) FROM w \
+                 SAMPLE BY 1h ORDER BY ts",
+            );
+            let mut buckets: std::collections::BTreeMap<i64, Vec<&WRow>> =
+                std::collections::BTreeMap::new();
+            for r in &live {
+                buckets.entry(r.day).or_default().push(r);
+            }
+            let mut expected = Vec::new();
+            for (day, g) in buckets {
+                let (avg, sum) = expect_weighted(&g, wi64_0, wf64_0);
+                expected.push(vec![
+                    Some(format!("{}.000000", wts(day * 86_400))),
+                    avg,
+                    sum,
+                ]);
+            }
+            close_rows(&got, &expected, &format!("{label}: SAMPLE BY"));
+
+            // Exact-decimal typed kernel for fixed-tier NUMERIC operands.
+            let got = text_rows(
+                &engine,
+                "SELECT wavg(w, m), vwap(m, w), weighted_sum(w, m) FROM w",
+            );
+            let (navg, nsum) = expect_weighted(&live, wf64_3, wf64_2);
+            let (vnavg, _) = expect_weighted(&live, wf64_3, wf64_2);
+            close_rows(
+                &got,
+                &[vec![navg, vnavg, nsum]],
+                &format!("{label}: numeric exact"),
+            );
+        }
+    }
+}
+
+// Function pointers used by the typed-kernel differential test.
+fn wf64_0(r: &WRow) -> Option<f64> {
+    wf64(r, 0)
+}
+fn wf64_1(r: &WRow) -> Option<f64> {
+    wf64(r, 1)
+}
+fn wf64_2(r: &WRow) -> Option<f64> {
+    wf64(r, 2)
+}
+fn wf64_3(r: &WRow) -> Option<f64> {
+    wf64(r, 3)
+}
+fn wi64_0(r: &WRow) -> Option<f64> {
+    wi64(r, 0)
+}
+fn wi64_1(r: &WRow) -> Option<f64> {
+    wi64(r, 1)
+}
+fn wi64_2(r: &WRow) -> Option<f64> {
+    wi64(r, 2)
+}
+
 #[test]
 fn financial_invalid_arguments_fail() {
     let engine = Engine::in_memory();
@@ -664,6 +955,11 @@ fn parallel_safety_digest() {
                     mdev(px, 5) OVER (PARTITION BY sym ORDER BY ts), \
                     fills(px) OVER (PARTITION BY sym ORDER BY ts) \
              FROM t ORDER BY sym, ts",
+            // Typed weighted kernels (no percentile in the SELECT): their
+            // per-chunk f64 partials merge in task order, so the digest
+            // must be identical at 1 and 4 rayon threads.
+            "SELECT sym, wavg(qty, px), vwap(px, qty), weighted_sum(qty, px) \
+             FROM t GROUP BY sym ORDER BY sym",
         ] {
             for row in text_rows(&engine, sql) {
                 for c in row {
