@@ -3621,6 +3621,34 @@ impl Partition {
         })
     }
 
+    /// Pin every piece of disk-derived state a reader needs for the rest
+    /// of a statement: the column mmaps, the `.attrs` sorted flags and
+    /// the cluster/parted metadata.
+    ///
+    /// The caller holds the table lock. A SEAL takes that same lock while
+    /// it flips `CURRENT`, rewrites `.attrs` and removes the superseded
+    /// generation's files, so pinning here cannot interleave with it.
+    /// Afterwards a snapshot clone answers every `column()` /
+    /// `sorted_attr()` / `cluster_parted_index()` from the shared caches:
+    /// no later lazy open can fail because a seal removed a file, and an
+    /// `.attrs` rewrite cannot retarget this snapshot's pruning to a
+    /// different row order.
+    ///
+    /// Best-effort: a genuinely missing or corrupt file is left for the
+    /// real reader to surface, preserving column-pruning semantics (an
+    /// unused bad column never breaks an otherwise valid query).
+    pub(crate) fn pin_snapshot_state(&self) {
+        for idx in 0..self.schema.len() {
+            let _ = self.mmap_for_index(idx);
+        }
+        for col in &self.schema {
+            let _ = self.sorted_attr(&col.name);
+        }
+        if let Some(col) = self.cluster_column() {
+            let _ = self.parted_index(&col);
+        }
+    }
+
     /// Names of columns that have been accessed so far (memory-mapped on first
     /// access; empty/missing files are recorded too, without mapping), in
     /// first-access order. Supports asserting column pruning in tests.
