@@ -2413,6 +2413,10 @@ fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Re
 #[derive(Debug, Clone)]
 pub(crate) enum RawScalar<'a> {
     Null,
+    /// The SQL `DEFAULT` keyword in an INSERT cell: `push_row` replaces
+    /// it with the target column's declared default (serial `nextval`
+    /// allocated there, just like an omitted column).
+    Default,
     Bool(bool),
     Long(i64),
     Float(f64),
@@ -2439,6 +2443,7 @@ impl<'a> RawScalar<'a> {
     fn kind(&self) -> &'static str {
         match self {
             RawScalar::Null => "null",
+            RawScalar::Default => "default",
             RawScalar::Bool(_) => "boolean",
             RawScalar::Long(_) => "long",
             RawScalar::Float(_) => "double",
@@ -2460,7 +2465,7 @@ impl<'a> RawScalar<'a> {
     /// scalar lands in a symbol/text column, as the old cast path did).
     fn to_text_string(&self) -> String {
         match self {
-            RawScalar::Null => String::new(),
+            RawScalar::Null | RawScalar::Default => String::new(),
             RawScalar::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             RawScalar::Long(v) => v.to_string(),
             RawScalar::Float(f) => format_float(*f),
@@ -2554,6 +2559,11 @@ pub(crate) fn empty_column_for_def(def: &ColumnDef) -> ColumnData {
 fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
     Ok(match v {
         RawScalar::Null => None,
+        RawScalar::Default => {
+            return Err(Error::TypeError(
+                "DEFAULT is not a numeric value (only valid in INSERT VALUES)".into(),
+            ))
+        }
         RawScalar::Long(n) => Some(Decimal::from_i64(*n)),
         RawScalar::Float(f) => Some(Decimal::from_f64(*f)),
         RawScalar::Numeric(d) => Some(d.clone()),
@@ -2816,6 +2826,32 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
     }
 }
 
+/// Resolve a column's declared default into a concrete scalar.
+/// Serial defaults are allocated from the leader's sequence allocator
+/// here (the same place untargeted columns are filled), so an explicit
+/// `DEFAULT` cell consumes a sequence value exactly like an omission.
+/// A free function over disjoint fields keeps `push_row`'s mutable
+/// borrow of `by_date` intact.
+fn resolve_default_scalar(
+    schema: &[ColumnDef],
+    sequences: Option<&Arc<SequenceAllocator>>,
+    idx: usize,
+) -> Result<Option<RawScalar<'static>>> {
+    let def = match schema.get(idx) {
+        Some(def) => def,
+        None => return Ok(None),
+    };
+    match &def.default {
+        Some(ColumnDefault::NextVal(seq_id)) => match sequences {
+            Some(alloc) => Ok(Some(RawScalar::Long(alloc.next_value(*seq_id, def.ty)?))),
+            // Unit-test scratch builders have no allocator; production
+            // builders always carry the engine's allocator.
+            None => Ok(Some(RawScalar::Null)),
+        },
+        other => Ok(other.as_ref().map(default_raw_scalar)),
+    }
+}
+
 /// Accumulates rows into per-date typed columns for one table.
 /// Rows are supplied in target-column order; untargeted schema
 /// columns receive NULL sentinels. All validation happens here,
@@ -2897,20 +2933,22 @@ impl PartitionedColumns {
                     .copied()
                     .flatten()
                     .and_then(|pos| row.get(pos));
-                // An untargeted designated column falls back to its
-                // schema default for routing (design §4.1 omission
-                // fill); an explicitly targeted NULL still errors.
-                let default_owned = if targeted.is_none() {
-                    self.schema
-                        .get(didx)
-                        .and_then(|def| def.default.as_ref())
-                        .map(default_raw_scalar)
+                let explicit_default = matches!(targeted, Some(RawScalar::Default));
+                // An untargeted designated column (or an explicit
+                // `DEFAULT` cell) falls back to its schema default for
+                // routing; an explicitly targeted NULL still errors.
+                let default_owned = if targeted.is_none() || explicit_default {
+                    resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)?
                 } else {
                     None
                 };
-                let scalar: &RawScalar<'_> = targeted
-                    .or(default_owned.as_ref())
-                    .unwrap_or(&RawScalar::Null);
+                let scalar: &RawScalar<'_> = if explicit_default {
+                    default_owned.as_ref().unwrap_or(&RawScalar::Null)
+                } else {
+                    targeted
+                        .or(default_owned.as_ref())
+                        .unwrap_or(&RawScalar::Null)
+                };
                 match scalar {
                     RawScalar::Null => Err(Error::TypeError(
                         "cannot insert NULL into the designated timestamp column".into(),
@@ -2993,27 +3031,26 @@ impl PartitionedColumns {
             // (design §10.3). An explicit NULL into a serial column is
             // rejected at ingest (decision D9, SQLSTATE 23502).
             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
-            let (default_owned, use_row) = match self.target_map[idx] {
-                Some(_) => (None, true),
-                None => match &def.default {
-                    Some(ColumnDefault::NextVal(seq_id)) => match &self.sequences {
-                        Some(alloc) => match alloc.next_value(*seq_id, def.ty) {
-                            Ok(v) => (Some(RawScalar::Long(v)), false),
-                            Err(e) => {
-                                push_result = Err(e);
-                                break;
-                            }
-                        },
-                        // A builder without an allocator (unit-test
-                        // scratch) fills NULL; production builders always
-                        // carry the engine's allocator.
-                        None => (Some(RawScalar::Null), false),
-                    },
-                    other => (other.as_ref().map(default_raw_scalar), false),
-                },
+            let target_pos = self.target_map[idx];
+            let explicit_default = target_pos
+                .and_then(|pos| row.get(pos))
+                .is_some_and(|v| matches!(v, RawScalar::Default));
+            let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
+                (None, true)
+            } else {
+                // Untargeted column or explicit `DEFAULT`: one shared
+                // resolver so a serial default allocates a fresh id in
+                // both cases (design §10.3).
+                match resolve_default_scalar(&self.schema, self.sequences.as_ref(), idx) {
+                    Ok(d) => (d, false),
+                    Err(e) => {
+                        push_result = Err(e);
+                        break;
+                    }
+                }
             };
             let scalar: &RawScalar<'_> = if use_row {
-                let pos = self.target_map[idx].expect("use_row");
+                let pos = target_pos.expect("use_row");
                 if is_serial && matches!(row[pos], RawScalar::Null) {
                     push_result = Err(Error::NotNull(format!(
                         "null value in column {:?} violates not-null constraint",
@@ -4611,13 +4648,27 @@ fn execute_insert<'a>(
                 if ri & (CHUNK_ROWS - 1) == 0 {
                     stats.check_cancel()?;
                 }
+                // Keep `values` alive until `push_row` returns: text
+                // scalars borrow their String. DEFAULT cells skip
+                // evaluation entirely and carry the marker that makes
+                // `push_row` resolve the column's declared default.
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
-                    let vector = eval_expr(expr, &chunk)?;
-                    values.push(vector.get_value(0, dict));
+                    if matches!(expr, Expr::Default) {
+                        values.push(Value::Null); // placeholder, never read
+                    } else {
+                        let vector = eval_expr(expr, &chunk)?;
+                        values.push(vector.get_value(0, dict));
+                    }
                 }
-                let scalars: Vec<RawScalar<'_>> =
-                    values.iter().map(RawScalar::from_value).collect();
+                let mut scalars = Vec::with_capacity(row.len());
+                for (expr, value) in row.iter().zip(&values) {
+                    if matches!(expr, Expr::Default) {
+                        scalars.push(RawScalar::Default);
+                    } else {
+                        scalars.push(RawScalar::from_value(value));
+                    }
+                }
                 builder.push_row(&scalars)?;
             }
         }
@@ -4752,8 +4803,8 @@ fn insert_returning_result(
 //
 // A hand-written cursor parser for the ingest shape
 // `INSERT INTO t [(cols)] VALUES (...), (...)` with literal values
-// (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, typed strings)
-// and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
+// (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, DEFAULT, typed
+// strings) and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
 // else (expressions, RETURNING, ON CONFLICT, INSERT ... SELECT,
 // subqueries) returns `None` and the caller falls back to the AST
 // path, preserving its exact semantics and errors.
@@ -4781,6 +4832,8 @@ pub(crate) enum FastText {
 #[derive(Debug, Clone)]
 pub(crate) enum FastValue {
     Null,
+    /// The bare SQL `DEFAULT` keyword in a VALUES cell.
+    Default,
     Bool(bool),
     Long(i64),
     Float(f64),
@@ -5272,6 +5325,7 @@ impl<'a> FastCursor<'a> {
                 let lw = w.to_ascii_lowercase();
                 match lw.as_str() {
                     "null" => FastValue::Null,
+                    "default" => FastValue::Default,
                     // Only TRUE/FALSE are bare-word boolean literals,
                     // matching the AST parser (and PostgreSQL, where
                     // yes/on/y/t/... are column references). The
@@ -5401,7 +5455,7 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
                 _ => return None,
             }
         }
-        // `VALUES (DEFAULT, ...)` and empty rows fall back.
+        // Empty rows fall back to the AST path for its error message.
         if row.is_empty() {
             return None;
         }
@@ -5448,8 +5502,8 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
 }
 
 fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<'a>> {
-    if matches!(raw, RawScalar::Null) {
-        return Ok(RawScalar::Null);
+    if matches!(raw, RawScalar::Null | RawScalar::Default) {
+        return Ok(raw);
     }
     match kind {
         FastCast::Bool => match &raw {
@@ -5594,6 +5648,7 @@ fn eval_fast_value<'a>(
 ) -> Result<RawScalar<'a>> {
     Ok(match template {
         FastValue::Null => RawScalar::Null,
+        FastValue::Default => RawScalar::Default,
         FastValue::Bool(b) => RawScalar::Bool(*b),
         FastValue::Long(n) => RawScalar::Long(*n),
         FastValue::Float(f) => RawScalar::Float(*f),
@@ -18219,9 +18274,11 @@ fn rewrite_expr(
         }
     }
     Ok(match expr {
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Window { .. } => {
-            expr.clone()
-        }
+        Expr::Literal(_)
+        | Expr::Default
+        | Expr::Column { .. }
+        | Expr::Aggregate { .. }
+        | Expr::Window { .. } => expr.clone(),
         Expr::ScalarSubquery { plan, ty } => {
             let rs = execute_query(engine, plan, dict, now_ns, stats)?;
             let rows = rs.rows();
