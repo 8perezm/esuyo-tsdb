@@ -2932,7 +2932,7 @@ fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> R
     let mut stack: Vec<&Expr> = vec![expr];
     while let Some(e) = stack.pop() {
         match e {
-            Expr::Literal(_) => {}
+            Expr::Literal(_) | Expr::Default => {}
             Expr::Column { .. } => {
                 if !allow_columns {
                     return unsupported(format!(
@@ -3082,25 +3082,43 @@ fn plan_insert(
         }
         target_columns = Some(cols);
     }
-    let source_ast = ins
-        .source
-        .as_ref()
-        .ok_or_else(|| Error::TypeError("INSERT without a VALUES or SELECT source".into()))?;
-    // `VALUES (...)` has its own shape; everything else is a query.
-    let values = extract_values(source_ast);
-    let source = match values {
-        Some(rows) => {
-            let mut planned_rows = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut planned = Vec::with_capacity(row.len());
-                for e in row {
-                    planned.push(plan_value_expr(engine, &e, base_ctx)?);
-                }
-                planned_rows.push(planned);
-            }
-            InsertSource::Values(planned_rows)
+    // sqlparser represents `INSERT INTO t DEFAULT VALUES` with no source
+    // query at all. It is the only INSERT shape without a source that gets
+    // past the checks above (SET/OVERWRITE/etc. are rejected earlier), so
+    // plan it as one row of DEFAULT cells in target-column order.
+    let source = match &ins.source {
+        None => {
+            let width = match &target_columns {
+                Some(cols) => cols.len(),
+                None => engine.lookup_table(&table)?.schema().len(),
+            };
+            InsertSource::Values(vec![vec![Expr::Default; width]])
         }
-        None => InsertSource::Query(Box::new(plan_query(engine, source_ast, base_ctx)?)),
+        Some(source_ast) => {
+            // `VALUES (...)` has its own shape; everything else is a query.
+            match extract_values(source_ast) {
+                Some(rows) => {
+                    let mut planned_rows = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut planned = Vec::with_capacity(row.len());
+                        for e in row {
+                            // The generic dialect parses a bare `DEFAULT`
+                            // in VALUES as an identifier. It is a keyword
+                            // only when unquoted (a quoted "default" remains
+                            // a column reference, and fails as usual).
+                            planned.push(if is_default_expr(&e) {
+                                Expr::Default
+                            } else {
+                                plan_value_expr(engine, &e, base_ctx)?
+                            });
+                        }
+                        planned_rows.push(planned);
+                    }
+                    InsertSource::Values(planned_rows)
+                }
+                None => InsertSource::Query(Box::new(plan_query(engine, source_ast, base_ctx)?)),
+            }
+        }
     };
     let returning = match &ins.returning {
         None => Vec::new(),
@@ -3208,6 +3226,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 return true;
             }
             Expr::Literal(_)
+            | Expr::Default
             | Expr::Column { .. }
             | Expr::Aggregate { .. }
             | Expr::Window { .. } => {}
@@ -3430,6 +3449,15 @@ fn extract_values(query: &sast::Query) -> Option<Vec<Vec<AstExpr>>> {
         sast::SetExpr::Query(inner) => extract_values(inner),
         _ => None,
     }
+}
+
+/// Whether an AST expression is the bare, unquoted `DEFAULT` keyword.
+/// sqlparser's generic dialect (used by this engine) parses it as an
+/// identifier; a quoted `"default"` is a real column reference and must
+/// keep resolving as one.
+fn is_default_expr(ast: &AstExpr) -> bool {
+    matches!(ast, AstExpr::Identifier(id)
+        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
 }
 
 /// Plan one `VALUES` expression: a constant expression with no columns,
@@ -5011,7 +5039,7 @@ fn validate_grouped(expr: &Expr, group_by: &[Expr]) -> Result<()> {
         }
     }
     match expr {
-        Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => Ok(()),
         Expr::Column { name, .. } => type_error(format!(
             "column {name:?} must appear in the GROUP BY clause or be used in an aggregate"
         )),
