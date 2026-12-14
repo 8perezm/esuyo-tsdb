@@ -347,6 +347,15 @@ fn revalidate_before_publish(
     Ok(())
 }
 
+static COMPRESSIONS_PUBLISHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many compressed generations this process has published. Writers
+/// use it to know when an earlier "not compressed" answer is stale.
+pub(crate) fn compressions_published() -> u64 {
+    COMPRESSIONS_PUBLISHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Compress one partition directory (`<root>/<date>/<table>`).
 /// See the module docs for the publish protocol. Idempotent:
 /// an already-compressed live generation is a no-op returning its
@@ -474,6 +483,7 @@ pub fn compress_partition_dir(
     fs::rename(&staging, &gen_dir)?;
     sync_dir(root)?;
     flip_current(root, &generation)?;
+    COMPRESSIONS_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     fault_checkpoint(4)?;
 
     // Layout v2 beside the flip (single-writer rule): epoch+1 over
