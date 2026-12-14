@@ -1207,7 +1207,10 @@ fn execute_delete(
         }
         check_token(cancel)?;
         let part_root = snap.partition.path().to_path_buf();
-        let gen_name = live_generation_name(&part_root);
+        // Row positions belong to the generation the snapshot reads,
+        // which a seal may already have replaced. The commit recheck
+        // compares it with the live one.
+        let gen_name = snap.partition.generation_name();
         let layout = current_layout_desc(&part_root)?;
         let prev = snap.deleted.clone();
         let prev_txid = prev.as_ref().map(|s| s.txid);
@@ -1272,7 +1275,17 @@ fn execute_delete(
             let mut slices: Vec<Option<ChunkCol<'_>>> =
                 (0..handle.schema().len()).map(|_| None).collect();
             for &idx in referenced_cols {
-                let slice = source.column_slice(handle.schema(), idx)?;
+                // A seal also removes the files of the generation it
+                // replaced, if this column was not mapped yet.
+                let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
+                    if live_generation_name(&part_root) == snap.partition.generation_name() {
+                        return e;
+                    }
+                    Error::SchemaChanged(format!(
+                        "table {table:?} partition {date} changed layout during DELETE \
+                         (a seal raced the scan); retry the statement"
+                    ))
+                })?;
                 slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
             }
             let chunk = ChunkView {
@@ -1552,6 +1565,15 @@ fn commit_delete_replicated(
                     s.date
                 )));
             }
+            // A commit that landed since the scan would have its
+            // tombstones undone by this bitmap.
+            let current = crate::partition::DeletedPointer::read_from(&s.part_root)?;
+            if current.map(|p| p.txid) != s.prev_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during DELETE; retry the statement",
+                    s.date
+                )));
+            }
         }
         Ok(())
     };
@@ -1595,21 +1617,6 @@ fn commit_delete_replicated(
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
         recheck()?;
-        for s in staged {
-            // A clustered partition is safe here: seals are logged and
-            // applied in order on every node (§8.4.3), so the captured
-            // layout descriptor matches everywhere, and the apply path
-            // fences a node whose layout diverged (§8.4.5). Only the
-            // tombstone-generation recheck below is needed to catch a
-            // concurrent DELETE that moved the pointer under our scan.
-            let current = crate::partition::DeletedPointer::read_from(&s.part_root)?;
-            if current.map(|p| p.txid) != s.prev_txid {
-                return Err(Error::SchemaChanged(format!(
-                    "table {table:?} partition {} changed during DELETE; retry the statement",
-                    s.date
-                )));
-            }
-        }
         check_token(cancel)?;
         rt.propose_blocking(vec![kind])?;
         gc_superseded_delete_bitmaps(staged, txid);
@@ -23667,6 +23674,160 @@ fn execute_union(
     let entries = apply_offset_limit(entries, union.offset, union.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
     ResultSet::from_rows(names, &types, out_rows)
+}
+
+// ---------------------------------------------------------------------------
+// COPY TO STDOUT streaming scan (bounded memory)
+// ---------------------------------------------------------------------------
+
+/// Bounded-memory, partition-by-partition scanner for the simple
+/// single-table SELECT shape used by `COPY ... TO STDOUT`.
+///
+/// The constructor acquires one consistent snapshot of every scanned
+/// partition (published watermark + tombstone bitmap) under a single
+/// publish-read hold, exactly like the normal SELECT path. The returned
+/// `Arc<Partition>`s are immutable generations: they pin the *view*
+/// without holding a publish lock, so a slow COPY consumer never blocks
+/// INSERT/DELETE/SEAL/ALTER. `next_chunk` runs the same projection and
+/// filter kernels as `run_select` over one bounded row range and returns
+/// an owned `ResultSet` for just that range.
+pub struct CopyOutScanner {
+    plan: SelectPlan,
+    dict: Arc<SymSnapshot>,
+    now_ns: i64,
+    token: Option<Arc<CancelToken>>,
+    chunk_rows: usize,
+    /// Disk snapshots, all acquired up front (one consistent view).
+    snapshots: Vec<super::catalog::DiskSnapshot>,
+    part_idx: usize,
+    row_start: usize,
+}
+
+impl CopyOutScanner {
+    /// Only the simple single-table, projection + WHERE shape can be
+    /// streamed. Everything that needs the whole relation (ORDER BY,
+    /// GROUP BY, DISTINCT, LIMIT/OFFSET, aggregates, joins, windows,
+    /// SAMPLE BY, LATEST ON) goes through the existing materialised
+    /// SELECT path instead.
+    pub fn supports(plan: &SelectPlan) -> bool {
+        plan.source.is_none()
+            && plan.table.is_some()
+            && !plan.is_aggregate
+            && plan.group_by.is_empty()
+            && plan.having.is_none()
+            && plan.aggregates.is_empty()
+            && !plan.distinct
+            && plan.order_by.is_empty()
+            && plan.limit.is_none()
+            && plan.offset == 0
+            && plan.windows.is_empty()
+            && plan.sample_by.is_none()
+            && plan.latest_on.is_none()
+    }
+
+    pub fn new(
+        engine: Arc<crate::Engine>,
+        plan: SelectPlan,
+        dict: Arc<SymSnapshot>,
+        now_ns: i64,
+        token: Option<Arc<CancelToken>>,
+        chunk_rows: usize,
+    ) -> Result<Self> {
+        if !Self::supports(&plan) {
+            return Err(Error::Unsupported(
+                "COPY TO STDOUT cannot stream this query".to_string(),
+            ));
+        }
+        let handle = engine.lookup_table(plan.table.as_deref().unwrap_or(""))?;
+        let all_dates = handle.list_dates()?;
+        let pruning = prune_partitions(&plan, handle.designated_ts_index(), dict.as_ref(), now_ns);
+        let scanned_dates: Vec<Date> = if pruning.unknown_symbol {
+            Vec::new()
+        } else {
+            all_dates
+                .iter()
+                .copied()
+                .filter(|date| date_in_pruning(*date, &pruning))
+                .collect()
+        };
+        // An in-memory table has no snapshot that could be held across
+        // network waits, and materialising it is consistent.
+        if handle.is_in_memory() {
+            return Err(Error::Unsupported(
+                "COPY TO STDOUT cannot stream an in-memory table".to_string(),
+            ));
+        }
+        let mut snapshots = Vec::with_capacity(scanned_dates.len());
+        for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+            let snap = snap?;
+            // Map the columns now: ALTER, SEAL or DROP may remove a
+            // partition's files before the scan reaches it.
+            for &idx in &plan.referenced_columns {
+                if let Some(column) = plan.schema.get(idx) {
+                    snap.partition.column(&column.name)?;
+                }
+            }
+            snapshots.push(snap);
+        }
+        Ok(Self {
+            plan,
+            dict,
+            now_ns,
+            token,
+            chunk_rows: chunk_rows.max(1),
+            snapshots,
+            part_idx: 0,
+            row_start: 0,
+        })
+    }
+
+    /// Next bounded result chunk, or `None` when the scan is complete.
+    /// Statement timeout / CancelRequest is checked between chunks.
+    pub fn next_chunk(&mut self) -> Result<Option<ResultSet>> {
+        check_token(self.token.as_deref())?;
+        loop {
+            if self.part_idx >= self.snapshots.len() {
+                return Ok(None);
+            }
+            let (next_row, rs) = {
+                let mut stats = ExecStats {
+                    cancel_token: self.token.clone(),
+                    ..ExecStats::default()
+                };
+                stats.check_cancel()?;
+                let snap = &self.snapshots[self.part_idx];
+                let rc = snap.row_count;
+                if self.row_start >= rc {
+                    self.part_idx += 1;
+                    self.row_start = 0;
+                    continue;
+                }
+                let end = (self.row_start + self.chunk_rows).min(rc);
+                let source = PartitionSource::Disk {
+                    partition: snap.partition.as_ref(),
+                    row_count: rc,
+                    deleted: snap.deleted.clone(),
+                };
+                let sources = [source];
+                let sels = [SourceSelection::Range(self.row_start..end)];
+                let rs = run_select(
+                    &self.plan,
+                    &sources,
+                    Some(&sels),
+                    &self.dict,
+                    self.now_ns,
+                    &mut stats,
+                )?;
+                (end, rs)
+            };
+            self.row_start = next_row;
+            if rs.row_count() == 0 {
+                // WHERE filtered every row of this range; try the next.
+                continue;
+            }
+            return Ok(Some(rs));
+        }
+    }
 }
 
 #[cfg(test)]

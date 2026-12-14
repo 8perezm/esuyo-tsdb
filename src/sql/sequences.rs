@@ -43,6 +43,8 @@ struct SequenceState {
     /// direct `wal.append` outside the lock is never needed (review #4).
     /// One entry per sequence, so it cannot grow unbounded.
     pending: BTreeMap<u64, i64>,
+    /// `.seq` may be behind `next` because a write of it failed.
+    dirty: bool,
 }
 
 /// The engine's sequence allocator. Shared by the ingest builder (which
@@ -151,13 +153,17 @@ impl SequenceAllocator {
             // Reserve [hi_now, hi_now + SEQ_BLOCK), clamped to the type's
             // maximum. A block never hands out a value above `max`.
             let new_hi = hi_now.saturating_add(SEQ_BLOCK).min(max.saturating_add(1));
-            guard.next.insert(seq_id, new_hi);
-            guard.blocks.insert(seq_id, (hi_now, new_hi));
             // Durability before hand-out: persist `.seq` so a crash before
             // the batch is logged still cannot reissue a handed-out value
             // (review issue 5). The WAL record is logged later, under the
-            // same lock as the rows that use this block.
-            self.persist_locked(&guard.next)?;
+            // same lock as the rows that use this block. The block exists
+            // only once that has succeeded.
+            let mut next = guard.next.clone();
+            next.insert(seq_id, new_hi);
+            self.persist_locked(&next)?;
+            guard.next = next;
+            guard.dirty = false;
+            guard.blocks.insert(seq_id, (hi_now, new_hi));
             guard
                 .pending
                 .entry(seq_id)
@@ -202,11 +208,9 @@ impl SequenceAllocator {
     pub(crate) fn observe(&self, seq_id: u64, high_water: i64) -> Result<()> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.next.entry(seq_id).or_insert(1);
-        if high_water > *entry {
+        let raised = high_water > *entry;
+        if raised {
             *entry = high_water;
-            // Durable before `set_applied`; on a follower this is the only
-            // write of `.seq` (it never allocates a block itself).
-            self.persist_locked(&guard.next)?;
         }
         // An observed high-water invalidates a live block only when it
         // reaches *beyond* the block's ceiling. An observation equal to the
@@ -219,6 +223,14 @@ impl SequenceAllocator {
             .is_some_and(|&(_, hi)| hi < high_water)
         {
             guard.blocks.remove(&seq_id);
+        }
+        // Durable before `set_applied`; on a follower this is the only
+        // write of `.seq` (it never allocates a block itself). A failed
+        // write is retried even when the mark no longer raises anything.
+        if raised || guard.dirty {
+            guard.dirty = true;
+            self.persist_locked(&guard.next)?;
+            guard.dirty = false;
         }
         Ok(())
     }

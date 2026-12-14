@@ -525,7 +525,8 @@ pub(crate) fn write_deleted_bitmap(
     }
     let target = partition_root.join(deleted_bitmap_file_name(txid));
     fs::rename(&staging, &target)?;
-    sync_dir_best_effort(partition_root);
+    // Strict: a pointer must never outlive the bitmap it names.
+    sync_dir(partition_root)?;
     Ok(target)
 }
 
@@ -685,7 +686,9 @@ impl DeletedPointer {
             f.sync_all()?;
         }
         fs::rename(&tmp, partition_root.join(DELETED_POINTER_FILE))?;
-        sync_dir_best_effort(partition_root);
+        // Strict: once the caller drops its journal or checkpoints the
+        // record, nothing would redo a lost rename.
+        sync_dir(partition_root)?;
         Ok(())
     }
 
@@ -3141,6 +3144,16 @@ impl Partition {
     /// legacy (generation 0) partitions.
     pub fn storage_dir(&self) -> &Path {
         &self.storage_dir
+    }
+
+    /// Name of the generation this snapshot reads, as
+    /// [`live_generation_name`] would have reported it when the snapshot
+    /// opened. A later seal does not change it.
+    pub(crate) fn generation_name(&self) -> String {
+        match self.storage_dir.file_name().and_then(|n| n.to_str()) {
+            Some(name) if is_generation_name(name) => name.to_string(),
+            _ => LEGACY_GEN_NAME.to_string(),
+        }
     }
 
     /// Cluster column recorded in `.attrs` (`cluster <col>` line), if

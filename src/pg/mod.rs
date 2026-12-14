@@ -72,6 +72,7 @@ use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
 
 mod copy;
+mod copy_out;
 use copy::{CopyDirection, CopyInState, CopySpec};
 
 /// Startup-phase per-message timeout (slow-loris protection).
@@ -3279,39 +3280,151 @@ fn start_copy_in(
     ))
 }
 
+/// Column definitions for a projected SELECT used by `COPY (SELECT ...)`.
+/// The COPY encoders only need the column type (binary field codec) and
+/// name (CSV/TEXT header), so a planner output type converts directly.
+fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types::ColumnDef> {
+    use crate::types::{ColumnDef, ColumnType};
+    sel.output_names()
+        .into_iter()
+        .zip(sel.output_types())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            let (cty, typmod): (ColumnType, i32) = match ty {
+                SqlType::Bool => (ColumnType::Bool, -1),
+                SqlType::Short => (ColumnType::Short, -1),
+                SqlType::Int => (ColumnType::Int, -1),
+                SqlType::Long => (ColumnType::Long, -1),
+                SqlType::Real => (ColumnType::Real, -1),
+                SqlType::Float => (ColumnType::Float, -1),
+                SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
+                SqlType::Timestamp => (ColumnType::Timestamp, -1),
+                SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
+            };
+            ColumnDef {
+                name,
+                ty: cty,
+                id: (i + 1) as u32,
+                default: None,
+                typmod,
+            }
+        })
+        .collect()
+}
+
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
-/// encode the result rows in the requested wire format. Runs under
-/// the statement cancellation token (both the SELECT and the
-/// encoding pass check it).
+/// encode the result rows in the requested wire format.
+///
+/// Plain table COPY and simple `COPY (SELECT ...)` (projection + WHERE)
+/// stream in bounded memory over a consistent partition snapshot.
+/// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
+/// original materialise-then-encode path. Both paths check the statement
+/// cancellation token.
 async fn copy_out_response<C>(inner: &Arc<ServerInner>, client: &C, spec: CopySpec) -> Response
 where
     C: ClientInfo,
 {
-    let handle = match inner.engine.lookup_table(&spec.table) {
-        Ok(h) => h,
-        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
-    };
-    let schema = handle.schema().to_vec();
-    let target_indexes =
-        match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
-        };
-    let defs: Vec<crate::types::ColumnDef> =
-        target_indexes.iter().map(|&i| schema[i].clone()).collect();
-    let cols_sql = defs
-        .iter()
-        .map(|d| quote_ident(&d.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table));
     let engine = inner.engine.clone();
     let session = session_state(client, &inner.config.user);
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
     let tok = arming.token.clone();
+
+    // Build the SELECT text: the explicit COPY (query), or the canonical
+    // projection over the named table.
+    let (sql, table_defs) = if let Some(query) = spec.query.as_deref() {
+        (query.to_string(), None)
+    } else {
+        let handle = match engine.lookup_table(&spec.table) {
+            Ok(h) => h,
+            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        };
+        let schema = handle.schema().to_vec();
+        let target_indexes =
+            match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+            };
+        let defs: Vec<crate::types::ColumnDef> =
+            target_indexes.iter().map(|&i| schema[i].clone()).collect();
+        let cols_sql = defs
+            .iter()
+            .map(|d| quote_ident(&d.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table)),
+            Some(defs),
+        )
+    };
+
+    // Plan the SELECT once. Planning is cheap and gives us the exact
+    // projection/WHERE shape plus the dictionary/now snapshot needed
+    // by the streaming scanner.
+    let (stmt, extras) = match engine.parse_one(&sql) {
+        Ok(v) => v,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
+    let ts_cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+        extras,
+    )));
+    let plan = match crate::sql::plan::plan_statement(&engine, &stmt, ts_cursor.clone()) {
+        Ok(p) => p,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
+    if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    let dict = engine.symbol_snapshot();
+    let now_ns = crate::sql::value::now_ns();
+
+    let streamable_sel = match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel)
+                if crate::sql::exec::CopyOutScanner::supports(sel)
+                    && sel.table.as_deref().is_some_and(|t| {
+                        engine.lookup_table(t).is_ok_and(|h| !h.is_in_memory())
+                    }) =>
+            {
+                Some(sel.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(sel) = streamable_sel {
+        let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
+        let ncols = defs.len();
+        let format_code = spec.format.wire_code();
+        let scanner = match crate::sql::exec::CopyOutScanner::new(
+            engine,
+            sel,
+            dict,
+            now_ns,
+            Some(tok),
+            inner.config.copy_chunk_rows,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        };
+        let stream =
+            copy_out::start_copy_out_stream(scanner, spec, defs, arming.token.clone(), arming);
+        return Response::CopyOut(CopyResponse::new(format_code, ncols, stream));
+    }
+
+    // Non-streamable shapes: original full-materialisation path.
+    let defs = table_defs.unwrap_or_else(|| match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel) => copy_out_column_defs(sel),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    });
+    let format_code = spec.format.wire_code();
+    let ncols = defs.len();
+    let tok2 = tok.clone();
     let result = run_engine_blocking(engine, arming.token.clone(), move |e| {
-        e.execute_with_cancel(&sql, tok)
+        e.execute_with_cancel(&sql, tok2)
     })
     .await;
     let response = match result {
@@ -3323,11 +3436,7 @@ where
                             .into_iter()
                             .map(|c| Ok(pgwire::messages::copy::CopyData::new(Bytes::from(c)))),
                     );
-                    Response::CopyOut(CopyResponse::new(
-                        spec.format.wire_code(),
-                        defs.len(),
-                        stream,
-                    ))
+                    Response::CopyOut(CopyResponse::new(format_code, ncols, stream))
                 }
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             }
