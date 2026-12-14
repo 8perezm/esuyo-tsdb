@@ -2844,6 +2844,10 @@ pub(crate) struct PartitionedColumns {
     /// Leader sequence allocator for serial default substitution. `None`
     /// on builders that cannot allocate (unit tests, in-memory scratch).
     sequences: Option<Arc<SequenceAllocator>>,
+    /// Optional schema-order RETURNING capture. Defaults (notably serial
+    /// `nextval`) are resolved inside `push_row`, so the returned values
+    /// must be captured there rather than from the caller's input row.
+    capture: Option<Vec<ColumnData>>,
 }
 
 impl PartitionedColumns {
@@ -2868,7 +2872,21 @@ impl PartitionedColumns {
             by_date: BTreeMap::new(),
             total_rows: 0,
             sequences,
+            capture: None,
         }
+    }
+
+    /// Capture the materialised (default-resolved) row of every subsequent
+    /// push, in schema order, for `INSERT ... RETURNING`.
+    pub(crate) fn enable_returning_capture(&mut self) {
+        if self.capture.is_none() {
+            self.capture = Some(self.schema.iter().map(empty_column_for_def).collect());
+        }
+    }
+
+    /// Take the captured RETURNING columns (empty when capture was off).
+    pub(crate) fn take_returning_capture(&mut self) -> Vec<ColumnData> {
+        self.capture.take().unwrap_or_default()
     }
 
     pub(crate) fn total_rows(&self) -> u64 {
@@ -2954,6 +2972,11 @@ impl PartitionedColumns {
         // All columns share one length between rows (the invariant
         // this rollback restores), so a single base length suffices.
         let base_len = cols.first().map_or(0, column_len);
+        let capture_base_len = self
+            .capture
+            .as_ref()
+            .map(|c| c.first().map_or(0, column_len))
+            .unwrap_or(0);
         let mut push_result: Result<()> = Ok(());
         for (idx, def) in self.schema.iter().enumerate() {
             // Reuse the timestamp parsed for partition routing.
@@ -2961,6 +2984,14 @@ impl PartitionedColumns {
                 if let Some(ns) = ts_ns {
                     if let ColumnData::Timestamp(out) = &mut cols[idx] {
                         out.push(ns);
+                        // The designated column takes this fast path and
+                        // `continue`s below, so mirror the value into the
+                        // RETURNING capture too or its columns desync.
+                        if let Some(rc) = self.capture.as_mut() {
+                            if let ColumnData::Timestamp(cap) = &mut rc[idx] {
+                                cap.push(ns);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -3010,10 +3041,25 @@ impl PartitionedColumns {
                 push_result = Err(e);
                 break;
             }
+            // Capture the SAME resolved scalar that was just stored: an
+            // omitted serial column's allocated id lives only in `scalar`
+            // here, so a separate capture from the caller's input would
+            // return NULL for it.
+            if let Some(rc) = self.capture.as_mut() {
+                if let Err(e) = push_typed(&mut rc[idx], def, scalar) {
+                    push_result = Err(e);
+                    break;
+                }
+            }
         }
         if let Err(e) = push_result {
             for col in cols.iter_mut() {
                 truncate_column(col, base_len);
+            }
+            if let Some(rc) = self.capture.as_mut() {
+                for col in rc.iter_mut() {
+                    truncate_column(col, capture_base_len);
+                }
             }
             return Err(e);
         }
@@ -3051,6 +3097,11 @@ impl PartitionedColumns {
                 for col in cols.iter_mut() {
                     truncate_column(col, len);
                 }
+            }
+        }
+        if let Some(rc) = self.capture.as_mut() {
+            for col in rc.iter_mut() {
+                truncate_column(col, total as usize);
             }
         }
     }
@@ -4549,14 +4600,12 @@ fn execute_insert<'a>(
         designated,
         Some(engine.sequences()),
     );
-    // RETURNING capture: converted (storage-typed) copies of the
-    // inserted rows, in input order, evaluated after the append.
+    // RETURNING capture: the builder records each row's *materialised*
+    // values (including defaults such as serial nextval) in schema order.
     let capture_returning = !insert.returning.is_empty();
-    let mut returning_cols: Vec<ColumnData> = if capture_returning {
-        schema.iter().map(empty_column_for_def).collect()
-    } else {
-        Vec::new()
-    };
+    if capture_returning {
+        builder.enable_returning_capture();
+    }
 
     match &insert.source {
         InsertSource::Values(rows) => {
@@ -4582,9 +4631,6 @@ fn execute_insert<'a>(
                 let scalars: Vec<RawScalar<'_>> =
                     values.iter().map(RawScalar::from_value).collect();
                 builder.push_row(&scalars)?;
-                if capture_returning {
-                    capture_inserted_row(&schema, &target_indexes, &scalars, &mut returning_cols)?;
-                }
             }
         }
         InsertSource::Query(select) => {
@@ -4603,14 +4649,16 @@ fn execute_insert<'a>(
                 }
                 let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
                 builder.push_row(&scalars)?;
-                if capture_returning {
-                    capture_inserted_row(&schema, &target_indexes, &scalars, &mut returning_cols)?;
-                }
             }
         }
     }
 
     let total = builder.total_rows();
+    let returning_cols = if capture_returning {
+        builder.take_returning_capture()
+    } else {
+        Vec::new()
+    };
     let partitions = builder.take_partitions();
     append_partitioned(engine, &handle, partitions, stats.cancel_token())?;
     if capture_returning {
@@ -4627,28 +4675,6 @@ fn execute_insert<'a>(
         tag: "INSERT".to_string(),
         rows_affected: total,
     })
-}
-
-/// Append one inserted row (in target-column order) to the RETURNING
-/// capture columns (schema order, storage-typed via `push_typed`, so
-/// the returned rows show stored values — e.g. a text literal inserted
-/// into a TIMESTAMP column comes back as a timestamp).
-fn capture_inserted_row(
-    schema: &[ColumnDef],
-    target_indexes: &[usize],
-    scalars: &[RawScalar<'_>],
-    returning_cols: &mut [ColumnData],
-) -> Result<()> {
-    let null = RawScalar::Null;
-    for (idx, def) in schema.iter().enumerate() {
-        let scalar = target_indexes
-            .iter()
-            .position(|&t| t == idx)
-            .and_then(|pos| scalars.get(pos))
-            .unwrap_or(&null);
-        push_typed(&mut returning_cols[idx], def, scalar)?;
-    }
-    Ok(())
 }
 
 /// Evaluate the RETURNING projection over the captured inserted rows.

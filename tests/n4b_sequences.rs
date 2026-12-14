@@ -97,6 +97,54 @@ fn nextval_currval_setval_semantics() {
     });
 }
 
+/// `INSERT ... RETURNING` must project the *materialised* row, including
+/// values supplied by defaults. Previously a serial column left out of the
+/// target list was captured from the caller's input as NULL even though the
+/// stored row carried the allocated id, so clients using
+/// `RETURNING id` saw NULL (and could not track the generated key).
+#[test]
+fn insert_returning_reports_materialised_defaults() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE r (ts TIMESTAMP, id SERIAL, tag SYMBOL)",
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "INSERT INTO r (ts, tag) VALUES ('2026-12-11 10:00:00', 'A') RETURNING id, tag"
+            ),
+            vec![vec![Some("1".into()), Some("A".into())]]
+        );
+        let star = text_rows(
+            engine,
+            "INSERT INTO r (ts, tag) VALUES ('2026-12-11 10:01:00', 'B') RETURNING *",
+        );
+        assert_eq!(
+            star[0][1],
+            Some("2".into()),
+            "second serial value must be 2"
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT id FROM r ORDER BY ts"),
+            vec![vec![Some("1".into())], vec![Some("2".into())]],
+            "RETURNING values must match the stored rows"
+        );
+        // A plain constant default is projected too. Defaults are declared
+        // via ALTER TABLE in this dialect (CREATE TABLE has no column
+        // options).
+        ok(engine, "CREATE TABLE d (ts TIMESTAMP)");
+        ok(engine, "ALTER TABLE d ADD COLUMN n LONG DEFAULT 7");
+        assert_eq!(
+            text_rows(
+                engine,
+                "INSERT INTO d (ts) VALUES ('2026-12-11 10:00:00') RETURNING n"
+            ),
+            vec![vec![Some("7".into())]]
+        );
+    });
+}
+
 #[test]
 fn sequence_functions_in_insert_values_and_column_lists() {
     both_backends(|engine| {
