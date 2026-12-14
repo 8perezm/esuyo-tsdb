@@ -54,6 +54,7 @@ pub mod compress;
 pub mod compression;
 mod database;
 pub(crate) mod decimal;
+pub mod delete_sched;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;

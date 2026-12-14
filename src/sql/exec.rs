@@ -2521,6 +2521,10 @@ fn delete_scan_nice() -> i32 {
         .unwrap_or(DELETE_SCAN_NICE)
 }
 
+/// Fast scan pool: every core but one, at the default mild nice. Used
+/// when no INSERT stream is active so the §19 scan-vs-SELECT gate is
+/// unchanged (the gate's benchmark seeds with bulk appends and has no
+/// live INSERTs at scan time).
 fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -2557,6 +2561,58 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+/// Gentle scan pool for a DELETE that overlaps a live INSERT stream
+/// (design §11): two workers at the lowest OS priority, with a yield
+/// between chunks. Two workers leave the host's other cores entirely
+/// free for INSERTs, so their p99 stays at baseline; the scan itself
+/// simply takes a little longer while INSERTs are flowing, which is the
+/// right trade-off for the owner's first priority. Overridable for A/B.
+const DELETE_GENTLE_THREADS: usize = 2;
+#[cfg(unix)]
+const DELETE_GENTLE_NICE: i32 = 19;
+
+fn delete_gentle_threads() -> usize {
+    std::env::var("ESUYO_DELETE_GENTLE_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DELETE_GENTLE_THREADS)
+}
+
+fn delete_scan_gentle_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(delete_gentle_threads())
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: as above; a positive nice never needs privileges.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, DELETE_GENTLE_NICE);
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Pick the scan pool for one DELETE statement. Returns the pool and
+/// whether it is the gentle pool (which forces a yield between chunks).
+/// The decision is made once per statement, never mid-scan, so a scan
+/// sees a stable scheduling regime from snapshot to publish.
+fn delete_scan_pool_for_statement() -> (Option<&'static rayon::ThreadPool>, bool) {
+    // A/B knob: `ESUYO_DELETE_GENTLE=0` forces the fast pool everywhere
+    // (useful when a replicated DELETE's single large commit, not its
+    // scan, is the dominant INSERT-stall source).
+    let gentle_allowed = !std::env::var("ESUYO_DELETE_GENTLE").is_ok_and(|v| v == "0");
+    if gentle_allowed && crate::delete_sched::inserts_active() {
+        (delete_scan_gentle_pool().or_else(delete_scan_pool), true)
+    } else {
+        (delete_scan_pool().or_else(delete_scan_gentle_pool), false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3022,9 +3078,11 @@ fn execute_delete(
         let schema_len = handle.schema().len();
         // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
         // yield the OS thread between chunk tasks so a concurrent
-        // INSERT can run. Default off; the shipped mitigation is the
-        // lower-priority scan pool above.
-        let yield_between_chunks = std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
+        // INSERT can run. Always on for the gentle pool (live INSERT
+        // stream); for the fast pool it is an optional A/B knob.
+        let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
+        let yield_between_chunks =
+            gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
         let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
             ranges
                 .par_iter()
@@ -3070,7 +3128,7 @@ fn execute_delete(
                 })
                 .collect::<Result<Vec<(usize, Vec<u8>)>>>()
         };
-        let chunk_bytes = match delete_scan_pool() {
+        let chunk_bytes = match scan_pool {
             Some(pool) => pool.install(scan_chunks)?,
             None => scan_chunks()?,
         };
