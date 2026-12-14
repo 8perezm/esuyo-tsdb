@@ -433,8 +433,12 @@ pub enum InsertSource {
 pub struct AggregateDef {
     /// Aggregate function.
     pub func: AggFunc,
-    /// Argument expression (`None` for `count(*)`).
+    /// Argument expression (`None` for `count(*)`). For ordered-set
+    /// aggregates this is the `WITHIN GROUP (ORDER BY ...)` expression.
     pub arg: Option<Expr>,
+    /// Extra arguments: the fraction for `percentile_*`, the second
+    /// operand (`value` / `size`) for `wavg`/`vwap`/`weighted_sum`.
+    pub extra_args: Vec<Expr>,
     /// `string_agg` literal delimiter (`None` = NULL delimiter, or n/a).
     pub delim: Option<String>,
     /// `DISTINCT` was specified.
@@ -509,6 +513,15 @@ pub enum WindowFunc {
     LastValue,
     /// `sum/avg/min/max/count(x)` over the frame.
     Agg(AggFunc),
+    /// `mavg/mavg/msum/mmin/mmax/mcount/mdev(x, n)` over the trailing
+    /// `n` rows of the current partition. `offset` carries `n`.
+    Moving(AggFunc),
+    /// `deltas(x)` — the difference from the previous row in-partition.
+    Deltas,
+    /// `ratios(x)` — `x / previous x` in-partition.
+    Ratios,
+    /// `fills(x)` — forward-fill NULLs in-partition.
+    Fills,
 }
 
 /// One frame bound (`ROWS` offsets or default `RANGE` peers).
@@ -3848,6 +3861,9 @@ fn refresh_referenced(plan: &mut SelectPlan) {
         if let Some(arg) = &def.arg {
             arg.collect_columns(&mut columns);
         }
+        for arg in &def.extra_args {
+            arg.collect_columns(&mut columns);
+        }
     }
     if let Some(sample) = &plan.sample_by {
         columns.insert(sample.ts_idx);
@@ -4626,6 +4642,9 @@ fn plan_select_inner(
         if let Some(arg) = &def.arg {
             arg.collect_columns(&mut referenced_columns);
         }
+        for arg in &def.extra_args {
+            arg.collect_columns(&mut referenced_columns);
+        }
     }
     if let Some(sample) = &sample_by {
         referenced_columns.insert(sample.ts_idx);
@@ -4854,6 +4873,26 @@ fn parse_window_frame(f: &sast::WindowFrame) -> Result<WindowFrame> {
         }
     }
     Ok(WindowFrame { rows, start, end })
+}
+
+/// Window size for a moving aggregate given without an explicit second
+/// argument: `ROWS BETWEEN (n-1) PRECEDING AND CURRENT ROW`.
+fn moving_window_size(name: &str, frame: Option<WindowFrame>) -> Result<u64> {
+    match frame {
+        Some(fr)
+            if fr.rows
+                && matches!(fr.end, FrameBound::CurrentRow)
+                && matches!(fr.start, FrameBound::Preceding(_)) =>
+        {
+            let FrameBound::Preceding(k) = fr.start else {
+                unreachable!()
+            };
+            Ok(k.saturating_add(1))
+        }
+        _ => Err(Error::TypeError(format!(
+            "{name} requires a row-count argument, e.g. {name}(x, 3), or a ROWS n PRECEDING frame"
+        ))),
+    }
 }
 
 /// Plan a `GROUP BY` / `ORDER BY` item: ordinals and output aliases clone
@@ -6818,9 +6857,6 @@ impl<'a> ExprPlanner<'a> {
         if f.filter.is_some() {
             return unsupported("aggregate FILTER clauses");
         }
-        if !f.within_group.is_empty() {
-            return unsupported("WITHIN GROUP");
-        }
         if f.null_treatment.is_some() {
             return unsupported("NULL treatment clauses");
         }
@@ -6849,6 +6885,9 @@ impl<'a> ExprPlanner<'a> {
         };
 
         if let Some(over) = &f.over {
+            if !f.within_group.is_empty() {
+                return unsupported("WITHIN GROUP combined with OVER");
+            }
             return self.plan_window(&name, &arg_asts, distinct, over);
         }
 
@@ -6856,7 +6895,22 @@ impl<'a> ExprPlanner<'a> {
             if !allow_agg {
                 return type_error(format!("aggregate function {name} is not allowed here"));
             }
+            if !f.within_group.is_empty() {
+                if !agg.is_ordered_set() {
+                    return unsupported(format!("WITHIN GROUP with {name}"));
+                }
+                if distinct {
+                    return unsupported(format!("DISTINCT with {name}"));
+                }
+                return self.plan_financial_aggregate(agg, &arg_asts, &f.within_group);
+            }
+            if agg.is_financial() {
+                return self.plan_financial_aggregate(agg, &arg_asts, &[]);
+            }
             return self.plan_aggregate(agg, &arg_asts, distinct);
+        }
+        if !f.within_group.is_empty() {
+            return unsupported("WITHIN GROUP with a non-aggregate function");
         }
         if distinct {
             return unsupported(format!("DISTINCT in scalar function {name}"));
@@ -7032,6 +7086,106 @@ impl<'a> ExprPlanner<'a> {
                 let ty = a.ty();
                 (WindowFunc::LastValue, Some(a), false, 0, None, ty)
             }
+            "mavg" | "msum" | "mmin" | "mmax" | "mcount" | "mdev" => {
+                if distinct {
+                    return unsupported(format!("DISTINCT in {name}"));
+                }
+                let star = arg_asts.len() == 1
+                    && matches!(
+                        arg_asts[0],
+                        sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
+                    );
+                if star && name != "mcount" {
+                    return type_error(format!("{name}(*) is not supported"));
+                }
+                let (arg, n) = if star {
+                    (None, moving_window_size(name, frame)?)
+                } else {
+                    if arg_asts.is_empty() || arg_asts.len() > 2 {
+                        return type_error(format!("{name} expects (value, n) arguments"));
+                    }
+                    let a = arg_expr(self, 0)?;
+                    require_numeric(a.ty(), name)?;
+                    let n = match arg_asts.get(1) {
+                        Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                            let n = const_u64_literal(e).ok_or_else(|| {
+                                Error::TypeError(format!(
+                                    "{name} window size must be a positive integer constant"
+                                ))
+                            })?;
+                            // A frame, when present, must agree with the
+                            // argument so there is one unambiguous window.
+                            if let Some(fr) = frame {
+                                if moving_window_size(name, Some(fr))? != n {
+                                    return type_error(format!(
+                                        "{name} window size disagrees with the OVER frame"
+                                    ));
+                                }
+                            }
+                            n
+                        }
+                        None => moving_window_size(name, frame)?,
+                        _ => {
+                            return type_error(format!(
+                                "{name} window size must be a non-negative integer constant"
+                            ))
+                        }
+                    };
+                    (Some(a), n)
+                };
+                if n == 0 {
+                    return type_error(format!("{name} window size must be positive"));
+                }
+                let func = match name {
+                    "mavg" => WindowFunc::Moving(AggFunc::Avg),
+                    "msum" => WindowFunc::Moving(AggFunc::Sum),
+                    "mmin" => WindowFunc::Moving(AggFunc::Min),
+                    "mmax" => WindowFunc::Moving(AggFunc::Max),
+                    "mcount" => WindowFunc::Moving(AggFunc::Count),
+                    _ => WindowFunc::Moving(AggFunc::StddevSamp), // mdev
+                };
+                let ty = match name {
+                    "mcount" => SqlType::Long,
+                    "mavg" | "mdev" => SqlType::Float,
+                    "msum" => {
+                        numeric_result_ty(arg.as_ref().map(|a| a.ty()).unwrap_or(SqlType::Long))
+                    }
+                    _ => arg.as_ref().map(|a| a.ty()).unwrap_or(SqlType::Long),
+                };
+                (func, arg, star, n, None, ty)
+            }
+            "deltas" | "ratios" => {
+                if distinct {
+                    return unsupported(format!("DISTINCT in {name}"));
+                }
+                if arg_asts.len() != 1 {
+                    return type_error(format!("{name} expects exactly one argument"));
+                }
+                let a = arg_expr(self, 0)?;
+                require_numeric(a.ty(), name)?;
+                let ty = if name == "ratios" {
+                    SqlType::Float
+                } else {
+                    a.ty()
+                };
+                let func = if name == "ratios" {
+                    WindowFunc::Ratios
+                } else {
+                    WindowFunc::Deltas
+                };
+                (func, Some(a), false, 0, None, ty)
+            }
+            "fills" => {
+                if distinct {
+                    return unsupported("DISTINCT in fills");
+                }
+                if arg_asts.len() != 1 {
+                    return type_error("fills expects exactly one argument");
+                }
+                let a = arg_expr(self, 0)?;
+                let ty = a.ty();
+                (WindowFunc::Fills, Some(a), false, 0, None, ty)
+            }
             _ => {
                 let agg = AggFunc::from_name(name)
                     .ok_or_else(|| Error::Unsupported(format!("window function {name}")))?;
@@ -7102,6 +7256,121 @@ impl<'a> ExprPlanner<'a> {
         }))
     }
 
+    /// Plan the ordered-set (`percentile_* ... WITHIN GROUP`) and
+    /// two-operand weighted aggregates. Both keep their extra operands
+    /// on the `AggregateDef` so the executor can evaluate them beside
+    /// the primary argument.
+    fn plan_financial_aggregate(
+        &mut self,
+        func: AggFunc,
+        arg_asts: &[sast::FunctionArg],
+        within: &[sast::OrderByExpr],
+    ) -> Result<Expr> {
+        let expr_arg = |planner: &mut Self, ast: &sast::FunctionArg| -> Result<Expr> {
+            match ast {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                    planner.plan(e, false)
+                }
+                _ => type_error(format!("{} expects expression arguments", func.as_str())),
+            }
+        };
+        if func.is_ordered_set() {
+            if arg_asts.len() != 1 {
+                return type_error(format!("{} expects exactly one argument", func.as_str()));
+            }
+            if within.len() != 1 {
+                return unsupported(format!(
+                    "{} requires exactly one WITHIN GROUP (ORDER BY ...) expression",
+                    func.as_str()
+                ));
+            }
+            let ob = &within[0];
+            if !matches!(ob.options.sort, None | Some(sast::OrderBySort::Asc)) {
+                return unsupported(format!(
+                    "{} WITHIN GROUP (ORDER BY ... DESC)",
+                    func.as_str()
+                ));
+            }
+            if ob.with_fill.is_some() {
+                return unsupported("WITHIN GROUP ORDER BY ... WITH FILL");
+            }
+            let fraction = expr_arg(self, &arg_asts[0])?;
+            require_numeric(fraction.ty(), "percentile fraction")?;
+            // Reject an out-of-range literal at planning time; a
+            // column-valued fraction is checked per group at finalize.
+            if let Expr::Literal(v) = &fraction {
+                let p = match v {
+                    Value::Float(x) => Some(*x),
+                    Value::Long(x) => Some(*x as f64),
+                    Value::Numeric(d) => Some(d.to_f64()),
+                    _ => None,
+                };
+                if p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+                    return Err(Error::TypeError(
+                        "percentile fraction must be between 0 and 1".into(),
+                    ));
+                }
+            }
+            let value = self.plan(&ob.expr, false)?;
+            let ty = match func {
+                AggFunc::PercentileCont => {
+                    if matches!(value.ty(), SqlType::Numeric(_)) {
+                        SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                    } else {
+                        SqlType::Float
+                    }
+                }
+                _ => value.ty(),
+            };
+            return Ok(self.register_aggregate(AggregateDef {
+                func,
+                arg: Some(value),
+                extra_args: vec![fraction],
+                delim: None,
+                distinct: false,
+                star: false,
+                ty,
+            }));
+        }
+        if !within.is_empty() {
+            return unsupported(format!("WITHIN GROUP with {}", func.as_str()));
+        }
+        if arg_asts.len() != 2 {
+            return type_error(format!("{} expects exactly two arguments", func.as_str()));
+        }
+        let first = expr_arg(self, &arg_asts[0])?;
+        let second = expr_arg(self, &arg_asts[1])?;
+        require_numeric(first.ty(), func.as_str())?;
+        require_numeric(second.ty(), func.as_str())?;
+        let ty = if matches!(first.ty(), SqlType::Numeric(_))
+            || matches!(second.ty(), SqlType::Numeric(_))
+        {
+            SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+        } else {
+            SqlType::Float
+        };
+        // `wavg(weight, value)` and `weighted_sum(weight, value)` keep the
+        // first operand as the weight. `vwap(price, size)` is the finance
+        // convention `sum(price*size)/sum(size)`, so the *second* operand
+        // is the weight: swap them into the accumulator's (weight, value)
+        // argument order. This makes vwap(px, qty) equal
+        // sum(px*qty)/sum(qty) exactly.
+        let (weight, value) = if func == AggFunc::VWap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        Ok(self.register_aggregate(AggregateDef {
+            func,
+            arg: Some(weight),
+            extra_args: vec![value],
+            delim: None,
+            distinct: false,
+            star: false,
+            ty,
+        }))
+    }
+
     fn plan_aggregate(
         &mut self,
         func: AggFunc,
@@ -7123,6 +7392,7 @@ impl<'a> ExprPlanner<'a> {
             let def = AggregateDef {
                 func,
                 arg: None,
+                extra_args: Vec::new(),
                 delim: None,
                 distinct: false,
                 star: true,
@@ -7195,10 +7465,21 @@ impl<'a> ExprPlanner<'a> {
             }
             AggFunc::Min | AggFunc::Max | AggFunc::First | AggFunc::Last => arg.ty(),
             AggFunc::ArrayAgg | AggFunc::StringAgg => SqlType::Text,
+            // Routed to `plan_financial_aggregate` before reaching here.
+            AggFunc::PercentileCont
+            | AggFunc::PercentileDisc
+            | AggFunc::WAvg
+            | AggFunc::VWap
+            | AggFunc::WeightedSum => {
+                return Err(Error::Unsupported(
+                    "financial aggregate reached the generic planner".into(),
+                ))
+            }
         };
         let def = AggregateDef {
             func,
             arg: Some(arg),
+            extra_args: Vec::new(),
             delim: agg_delim,
             distinct,
             star: false,

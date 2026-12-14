@@ -28,6 +28,7 @@ pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub(crate) mod exec;
 pub(crate) mod expr;
+pub(crate) mod financial;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;

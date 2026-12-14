@@ -105,6 +105,19 @@ pub enum AggFunc {
     ArrayAgg,
     /// `string_agg(col, delim)` (literal delimiter only, generic path)
     StringAgg,
+    /// `percentile_cont(fraction) WITHIN GROUP (ORDER BY col)`
+    /// (continuous percentile, linear interpolation).
+    PercentileCont,
+    /// `percentile_disc(fraction) WITHIN GROUP (ORDER BY col)`
+    /// (discrete percentile: an actual input value).
+    PercentileDisc,
+    /// `wavg(weight, value)` — weighted average (`sum(w*v)/sum(w)`).
+    WAvg,
+    /// `vwap(price, size)` — volume-weighted average price
+    /// (`sum(price*size)/sum(size)`; the second operand is the weight).
+    VWap,
+    /// `weighted_sum(weight, value)` — weighted sum (`sum(w*v)`).
+    WeightedSum,
 }
 
 impl AggFunc {
@@ -125,6 +138,11 @@ impl AggFunc {
             AggFunc::Median => "median",
             AggFunc::ArrayAgg => "array_agg",
             AggFunc::StringAgg => "string_agg",
+            AggFunc::PercentileCont => "percentile_cont",
+            AggFunc::PercentileDisc => "percentile_disc",
+            AggFunc::WAvg => "wavg",
+            AggFunc::VWap => "vwap",
+            AggFunc::WeightedSum => "weighted_sum",
         }
     }
 
@@ -145,8 +163,31 @@ impl AggFunc {
             "median" => Some(AggFunc::Median),
             "array_agg" => Some(AggFunc::ArrayAgg),
             "string_agg" => Some(AggFunc::StringAgg),
+            "percentile_cont" => Some(AggFunc::PercentileCont),
+            "percentile_disc" => Some(AggFunc::PercentileDisc),
+            "wavg" => Some(AggFunc::WAvg),
+            "vwap" => Some(AggFunc::VWap),
+            "weighted_sum" | "wsum" => Some(AggFunc::WeightedSum),
             _ => None,
         }
+    }
+
+    /// Ordered-set aggregate (`percentile_* ... WITHIN GROUP`): the
+    /// primary argument is the `ORDER BY` value and `extra_args[0]`
+    /// holds the fraction.
+    pub fn is_ordered_set(self) -> bool {
+        matches!(self, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+    }
+
+    /// Two-argument weighted aggregate: `extra_args[0]` is the second
+    /// operand (value / size).
+    pub fn is_weighted(self) -> bool {
+        matches!(self, AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum)
+    }
+
+    /// Any aggregate implemented by the financial kernels (generic path).
+    pub fn is_financial(self) -> bool {
+        self.is_ordered_set() || self.is_weighted()
     }
 }
 
