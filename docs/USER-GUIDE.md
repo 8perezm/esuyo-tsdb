@@ -289,6 +289,51 @@ INSERT INTO events (ts, id, note) VALUES ('2026-12-11 10:04:00', NULL, 'e');
 Serial columns are refused with `0A000` in Raft mode (use standalone
 or manual replication), and they cannot be added with `ALTER TABLE`.
 
+### Sequence functions: `nextval`, `currval`, `setval`
+
+The sequence behind a serial column can also be driven explicitly. Pass the
+name returned by `pg_get_serial_sequence` (both `<table>_<column>_seq` and
+the catalog's internal `sequence_<id>` spelling are accepted):
+
+```sql
+SELECT nextval('events_id_seq');        -- 1, then 2, 3, ...
+SELECT currval('events_id_seq');        -- last value this session obtained
+SELECT setval('events_id_seq', 100);    -- 100; next nextval returns 101
+SELECT setval('events_id_seq', 200, false); -- next nextval returns 200 itself
+```
+
+`nextval`/`currval`/`setval` work anywhere a scalar expression is allowed:
+in a `SELECT` list, in `INSERT ... VALUES` and `INSERT` column lists, and in
+`INSERT ... SELECT` projections, including inside expressions such as
+`nextval('events_id_seq') + 1`.
+
+PostgreSQL-compatible details and deviations:
+
+- `currval` is **per session**. It returns the last value *this* session
+  obtained, whether from an explicit `nextval` or from an omitted serial
+  column (the serial default calls the same allocator). Calling it before
+  any `nextval` on that sequence errors `55000` ("currval of sequence ...
+  is not yet defined in this session"). `setval` deliberately does **not**
+  change `currval`, matching PostgreSQL.
+- `setval` defaults to `is_called = true`; pass `false` to make the value
+  itself be handed out next. Values outside the sequence's integer width
+  error `22003`.
+- An explicit `nextval` advances the sequence even when its result is put
+  into a serial column; an ordinary explicit value never does.
+- A sequence call is evaluated **once per call site**, like `now()`, not
+  once per row of a multi-row scan. `SELECT nextval('s') FROM t` returns
+  the same value for every row. This is a deviation from PostgreSQL's
+  row-by-row evaluation.
+- `nextval` and `setval` are writes even inside `SELECT`: a follower refuses
+  them with `25006`, and they are refused with `0A000` in Raft mode (as are
+  serial columns). They are logged through the leader's write path.
+- Values are **never reused after a failure, restart, or promotion**. Each
+  block reservation is fsynced to `<data-root>/.seq` before any value is
+  handed out, and sequence WAL records apply with absolute high-water
+  semantics. A failed statement therefore leaves a gap, not a reusable id.
+  `setval` is replayed in log order (an explicit operator action may lower
+  the high-water).
+
 ## Altering a table
 
 `ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
@@ -298,8 +343,10 @@ TYPE <type>` and `ALTER COLUMN <col> SET/DROP DEFAULT`; several
 comma-separated actions in one statement are applied together, but
 `RENAME TO` must stand alone. Column options such as `NOT NULL` stay
 unsupported, and a `BOOLEAN` column added without a `DEFAULT` cannot be
-omitted from later inserts (it has no NULL). A table with live DELETE
-tombstones refuses ALTER until it is sealed (see
+omitted from later inserts (it has no NULL). `ALTER TABLE` preserves row
+order and count, so it carries any committed DELETE tombstones into the
+rewritten generation: deleted rows stay deleted and live rows stay live
+across an ALTER, on clustered and unclustered tables alike (see
 [Deleting rows](#deleting-rows)).
 
 ```sql
@@ -430,23 +477,32 @@ DELETE FROM d WHERE sym = 'AAPL';
 'DELETE 0'
 ```
 
-A table with live tombstones refuses `ALTER TABLE`; sealing vacuums
-them away and unblocks it. `SEAL TABLE` reports the number of
-*partitions* sealed, not rows.
+`ALTER TABLE` works directly on a table with live tombstones: it carries
+the delete bitmaps into the rewritten generation, so the deleted rows
+stay hidden and `SEAL` is not required first. `SEAL TABLE` (when the
+table is clustered) vacuums tombstones away as part of sealing and
+reports the number of *partitions* sealed, not rows.
 
 ```sql
 ALTER TABLE d ADD COLUMN qty LONG;
-SEAL TABLE d;
-ALTER TABLE d ADD COLUMN qty LONG;
 SELECT sym, px, qty FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'MSFT';
+ALTER TABLE d ADD COLUMN qty2 LONG;
+SELECT sym, px, qty, qty2 FROM d ORDER BY ts;
 ```
 
 ```text
-0A000: unsupported SQL: ALTER TABLE "d" is refused while tombstone deletions are present; SEAL the table to vacuum them first
-'SEAL TABLE 1'
 'ALTER TABLE'
 [('MSFT', 200.0, None)]
+'DELETE 1'
+'ALTER TABLE'
+[]
 ```
+
+The first ALTER carries the `AAPL` tombstones forward; the second
+carries the `MSFT` tombstone, leaving the table empty. Neither ALTER
+brings a deleted row back. On a table that still has visible rows,
+the ALTERed column reads as `None` for those rows.
 
 Limits (each `0A000`), verified against live servers:
 
@@ -478,23 +534,17 @@ Limits (each `0A000`), verified against live servers:
   0A000: unsupported SQL: DELETE on a CLUSTER BY table is not available in cluster mode yet
   ```
 
-- **Known bug:** the "SEAL the table to vacuum them first" advice does
-  not work for a table *without* `CLUSTER BY`, because `SEAL` requires
-  a clustered column and there is no `VACUUM` SQL statement, so ALTER
-  stays blocked forever after a DELETE on such a table:
-
-  ```sql
-  SEAL TABLE nc;
-  ALTER TABLE nc ADD COLUMN q LONG;
-  ```
-  ```text
-  0A000: unsupported SQL: table "nc" has no CLUSTER BY column configured
-  0A000: unsupported SQL: ALTER TABLE "nc" is refused while tombstone deletions are present; SEAL the table to vacuum them first
-  ```
+- **No `VACUUM` statement:** reclaimed space from deleted rows comes
+  from `SEAL TABLE` (clustered tables) and from being carried forward
+  across ALTER; there is no standalone `VACUUM` SQL statement. This no
+  longer blocks ALTER: unclustered tables can be altered after a DELETE
+  without sealing.
 
 Deletes replicate through the WAL in manual mode and Raft (unclustered
 tables), and a replica whose partition layout diverged fences to a
 snapshot instead of applying row positions from another node's layout.
+ALTER carries tombstones forward on every node identically, including
+on followers and across restarts.
 
 ## Time-series queries
 
@@ -798,8 +848,8 @@ WAL/transport formats, snapshots, ack modes — are in
 [`docs/REPLICATION.md`](REPLICATION.md).
 
 All nodes share one long random cluster secret (mutual HMAC
-authentication, protocol v2; every node, gateway and admin client must
-speak protocol v2 — there is no rolling upgrade from v1):
+authentication, protocol v3; every node, gateway and admin client must
+speak protocol v3 — there is no rolling upgrade from v2 or v1):
 
 ```sh
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
@@ -979,8 +1029,8 @@ each verified against the code/tests on this branch:
 - **Not available:** `UPDATE` and the `VACUUM` statement (`0A000`).
   `DELETE` is supported with the limits described in
   [Deleting rows](#deleting-rows), including the in-memory and Raft
-  refusals and the ALTER-blocked-by-tombstones rule (with the
-  unclustered-table bug noted there). `SMALLINT`/`INTEGER`/`REAL`/
+  refusals. `ALTER TABLE` carries committed tombstones forward, so a
+  DELETE does not block it on any table. `SMALLINT`/`INTEGER`/`REAL`/
   `NUMERIC(p,s)`/`SERIAL` are real column types now — see
   [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 - **`ALTER TABLE` is supported** for `ADD COLUMN [IF NOT EXISTS]
@@ -988,8 +1038,9 @@ each verified against the code/tests on this branch:
   <name>`, `RENAME TO <new-name>`, `RENAME [COLUMN] <col> TO <col>`,
   `ALTER COLUMN <col> TYPE <type>` and `ALTER COLUMN <col>
   SET/DROP DEFAULT`, including multiple comma-separated actions in
-  one statement; `RENAME TO` must stand alone. It is refused while a
-  table carries live DELETE tombstones until the partition is sealed
+  one statement; `RENAME TO` must stand alone. Deleted rows stay
+  deleted across an ALTER on clustered and unclustered tables: the
+  tombstone bitmaps are carried into the rewritten generation
   ([Deleting rows](#deleting-rows)). Column options such as `NOT NULL`
   are unsupported (`0A000`), and serial pseudo-types cannot be added
   with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
@@ -1040,6 +1091,14 @@ each verified against the code/tests on this branch:
   finishes first; a write already past its log/propose point always
   applies in full. Defaults `--max-connections 100` (excess gets
   `53300`), `--max-message-bytes 16777216`.
+- **`esuyo_result_memory_limit` / `--result-memory-limit-bytes` rejects,
+  does not bound memory.** Default `0` (off). When enabled, a query
+  that *must* materialise its result (e.g. `ORDER BY`, `GROUP BY`,
+  a derived table) is rejected with SQLSTATE `53200` if the finished
+  result exceeds the limit. The check happens **after** the result is
+  built, so it saves no memory and only turns some queries that would
+  otherwise work into errors; simple `SELECT`s stream in bounded memory
+  regardless. Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
   `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
@@ -1050,7 +1109,7 @@ each verified against the code/tests on this branch:
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
-- **Replication/Raft specifics:** protocol v2 is a stop-all upgrade
+- **Replication/Raft specifics:** protocol v3 is a stop-all upgrade
   (no rolling compatibility); without a cluster secret, replication is
   loopback-only corruption detection, not authentication. Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and

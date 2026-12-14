@@ -221,6 +221,9 @@ impl crate::Engine {
                 continue;
             }
             rewrite_statement(self, &mut attempt)?;
+            // N4b: Describe must type `nextval`/`currval`/`setval` without
+            // executing them (a dry run that allocates would burn ids).
+            super::seq_functions::rewrite_plan_only(&mut attempt)?;
             match self.plan_parsed(&attempt, extras.clone()) {
                 Ok(p) => {
                     plan = Some(p);
@@ -294,6 +297,20 @@ impl crate::Engine {
         self.execute_params_typed_token(sql, params, param_oids, Some(token))
     }
 
+    /// Like [`Engine::execute_params_typed_cancel`], with an explicit
+    /// session id for the session-local `currval` of design §10.6.
+    pub fn execute_params_typed_cancel_in_session(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+        token: std::sync::Arc<crate::sql::CancelToken>,
+        session_id: u64,
+    ) -> Result<QueryResult> {
+        let _session = super::sequences::enter_session(session_id);
+        self.execute_params_typed_cancel(sql, params, param_oids, token)
+    }
+
     pub(crate) fn execute_params_typed_token(
         &self,
         sql: &str,
@@ -363,8 +380,49 @@ impl crate::Engine {
             .collect();
         substitute_params(&mut stmt, params, &hints)?;
         rewrite_statement(self, &mut stmt)?;
-        Ok(self.execute_parsed(&stmt, extras, token, overlay)?.0)
+        // N4b: the extended protocol has its own parse/execute path, so the
+        // sequence-function rewrite and WAL flush must happen here too.
+        let touched =
+            super::seq_functions::rewrite(self, &mut stmt, super::sequences::current_session_id())?;
+        let result = self.execute_parsed(&stmt, extras, token, overlay)?.0;
+        if touched {
+            super::seq_functions::flush_pending(self)?;
+        }
+        Ok(result)
     }
+}
+
+/// Parse one statement and bind extended-protocol parameters into its
+/// AST, returning the rewritten statement plus time-series extras.
+/// Shared by the materialised executor and the streaming SELECT path so
+/// both plan the *same* statement (errors stay identical when streaming
+/// declines a shape and falls back).
+pub(crate) fn parse_one_with_params(
+    engine: &crate::Engine,
+    sql: &str,
+    params: &[Value],
+    hints: &[Option<u32>],
+) -> Result<(sast::Statement, super::ts_syntax::TsExtras)> {
+    let (mut stmt, extras) = engine.parse_one(sql)?;
+    maybe_refresh(engine, sql)?;
+    let count = placeholder_count(&stmt);
+    if count > MAX_PLACEHOLDER_PARAMS {
+        return Err(Error::TypeError(format!(
+            "statement requires {count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
+        )));
+    }
+    if params.len() != count {
+        return Err(Error::TypeError(format!(
+            "bind supplies {} parameters, but prepared statement requires {count}",
+            params.len()
+        )));
+    }
+    let hints: Vec<Option<u32>> = (0..count)
+        .map(|i| hints.get(i).copied().flatten())
+        .collect();
+    substitute_params(&mut stmt, params, &hints)?;
+    rewrite_statement(engine, &mut stmt)?;
+    Ok((stmt, extras))
 }
 
 fn dummy_value(oid: Option<u32>) -> Value {
@@ -4087,7 +4145,7 @@ fn collect_children_read<'a>(expr: &'a sast::Expr, out: &mut Vec<&'a sast::Expr>
 
 // Mutable walker (post-order), mirroring the read walker shapes.
 
-fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
+pub(super) fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {

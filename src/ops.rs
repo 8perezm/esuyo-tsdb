@@ -51,6 +51,38 @@ pub enum OpsError {
 
 pub type OpsResult<T> = std::result::Result<T, OpsError>;
 
+// Test-only fault injection: fail the fsync of a file copied into a
+// backup (ENOSPC simulation), so a test can prove a failed backup is
+// never advertised as a valid one. One-shot, thread-local.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static BACKUP_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm/disarm the backup-file fsync fault on the calling thread: the
+/// next backup file sync fails with a simulated disk-full error and
+/// the hook auto-disarms. Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_backup_sync_fault(on: bool) {
+    BACKUP_SYNC_FAULT.with(|c| c.set(on));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn backup_sync_check() -> OpsResult<()> {
+    if BACKUP_SYNC_FAULT.with(|c| c.replace(false)) {
+        return Err(OpsError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected backup file sync failure (simulated ENOSPC)",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn backup_sync_check() -> OpsResult<()> {
+    Ok(())
+}
+
 fn invalid(msg: impl Into<String>) -> OpsError {
     OpsError::Invalid(msg.into())
 }
@@ -1821,6 +1853,7 @@ fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<(u64, u32)> {
         hasher.update(&buf[..n]);
         total += n as u64;
     }
+    backup_sync_check()?;
     output.sync_all()?;
     Ok((total, hasher.finish()))
 }

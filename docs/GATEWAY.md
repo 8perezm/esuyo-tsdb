@@ -95,8 +95,22 @@ classes of `Parse` messages are remembered per statement name; `Bind`/
 |---|---|
 | writes, DDL, admin (`esuyo_*`) calls, transaction control | leader |
 | reads/selects (incl. `SHOW`, catalog queries) | eligible replica per consistency mode (below), else leader |
+| `SELECT`/CTE containing `nextval`, `setval` or `currval` | leader (see below) |
 | unknown/unclassifiable | leader (safe default) |
 | close-only batches (`Close`+`Sync`, as tokio-postgres sends after each execute) | leader, uncounted |
+
+`nextval`/`setval` mutate the durable sequence allocator and are
+WAL-logged with the statement (design §10.6/§18); a replica refuses
+them with `25006` and must never hand out an unallocated value.
+`currval` reads allocator state local to the backend that served the
+`nextval`, so read-spreading it would report "currval undefined".
+All three are therefore leader-bound even when spelled as ordinary
+`SELECT` expressions (including inside CTEs, comments-prefixed, mixed
+case, and via Parse/Bind/Execute). Classification is deliberately
+conservative: a false positive only costs a leader round trip. DELETE
+(including on in-memory and symbol-clustered tables), ALTER, SEAL,
+COPY and multi-statement batches are likewise leader-bound regardless
+of case or leading comments.
 
 Eligible replicas are healthy and within `--max-lag-records` (and
 `--max-lag-ms`) of the leader's last seq. Reads spread round-robin
@@ -225,7 +239,17 @@ leaves no tasks behind when a session ends (backends are closed in
 the session cleanup path). Covered by `tests/gateway.rs` (fuzz
 robustness, auth matrix, read spread, consistency/hints, lag
 exclusion, prepared/portal replay, transaction pinning, cancel
-forwarding, COPY pass-through, failover with fenced old leader).
+forwarding, COPY pass-through, failover with fenced old leader) and
+`tests/gateway_write_routing.rs` (every write form including
+`nextval`/`setval`/`currval`, in-memory/clustered DELETE, SEAL, COPY,
+CTE/multi-statement/comment/case/extended-protocol variants, sequence
+writes and named statements across promotion, mid-transaction backend
+death, 10k-row streamed results without loss, many concurrent clients,
+malformed frames).
+
+`currval` is leader-routed for the same reason; a fresh session that
+never called `nextval` still gets the engine's usual "not yet defined"
+error.
 
 ## Operational notes
 

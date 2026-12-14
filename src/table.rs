@@ -176,7 +176,8 @@ fn column_write_fault_check() -> Result<()> {
         }
         if cur == 0 {
             c.set(-1);
-            return Err(Error::Io(std::io::Error::other(
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
                 "injected column write failure (simulated ENOSPC)",
             )));
         }
@@ -206,7 +207,8 @@ pub fn set_partition_truncate_fault() {
 fn truncate_fault_check() -> Result<()> {
     let armed = TRUNCATE_FAIL_NEXT.with(|c| c.replace(false));
     if armed {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected partition truncate failure",
         )));
     }

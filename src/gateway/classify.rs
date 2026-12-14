@@ -177,12 +177,50 @@ fn contains_word(haystack_lower: &str, word: &str) -> bool {
         .any(|w| w == word)
 }
 
+/// Whether the statement calls a sequence function. `nextval` and
+/// `setval` allocate/set durable sequence state on the leader and are
+/// WAL-logged with the statement (design §10.6/§18); a replica must
+/// never see them (it would refuse with `25006`, or hand out a value
+/// the leader never allocated). `currval` reads session-local
+/// allocator state held by the backend that called `nextval`, so a
+/// read spread onto another backend would report "currval undefined".
+/// Routing all three to the leader keeps them on the session's pooled
+/// leader connection.
+///
+/// Deliberately conservative: a false positive only sends a statement
+/// to the leader, while a false negative would misroute a write.
+fn mentions_sequence_fn(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    for name in ["nextval", "setval", "currval"] {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(name) {
+            let start = from + pos;
+            let end = start + name.len();
+            let before_ok = if start == 0 {
+                true
+            } else {
+                let prev = lower.as_bytes()[start - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            };
+            let after_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if before_ok && after_ok {
+                return true;
+            }
+            from = end;
+        }
+    }
+    false
+}
+
 /// Classify one SQL statement (already split if multi-statement).
 pub fn classify_one(sql: &str) -> Class {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
     let upper_rest = rest.to_ascii_uppercase();
-    match word.as_str() {
+    let class = match word.as_str() {
         "" => Class::Read,
         "SELECT" | "VALUES" => {
             let lower = s.to_ascii_lowercase();
@@ -239,6 +277,11 @@ pub fn classify_one(sql: &str) -> Class {
         | "LOCK" | "REFRESH" | "MERGE" | "PREPARE" | "EXECUTE" | "CALL" | "DO" | "LISTEN"
         | "UNLISTEN" | "NOTIFY" | "CHECKPOINT" => Class::Write,
         _ => Class::Write,
+    };
+    if class.is_read() && mentions_sequence_fn(s) {
+        Class::Write
+    } else {
+        class
     }
 }
 
@@ -565,6 +608,60 @@ mod tests {
             classify_query("SELECT 1; INSERT INTO t VALUES (1)"),
             Class::Write
         );
+    }
+
+    #[test]
+    fn sequence_functions_are_writes_even_in_select_and_cte() {
+        // nextval/setval are leader-bound even though PostgreSQL spells
+        // them as SELECT expressions: the allocator and its WAL live on
+        // the leader (design §10.6/§18). A replica would refuse them.
+        assert_eq!(classify_one("SELECT nextval('t_id_seq')"), Class::Write);
+        assert_eq!(classify_one("select NEXTVAL('t_id_seq')"), Class::Write);
+        assert_eq!(classify_one("SELECT setval('t_id_seq', 7)"), Class::Write);
+        assert_eq!(
+            classify_one("/* c */ SELECT pg_catalog.nextval('t_id_seq')"),
+            Class::Write
+        );
+        assert_eq!(
+            classify_one("WITH n AS (SELECT nextval('s')) SELECT * FROM n"),
+            Class::Write
+        );
+        assert_eq!(classify_one("SELECT 1 + nextval('s') AS n"), Class::Write);
+        // currval reads session-local allocator state, so it must stay
+        // on the same (leader) backend that served the nextval.
+        assert_eq!(classify_one("SELECT currval('t_id_seq')"), Class::Write);
+        // A name that merely ends in "nextval" is not a call site...
+        assert_eq!(classify_one("SELECT my_nextval FROM t"), Class::Read);
+        // ...but a false positive only costs a leader round trip.
+        assert_eq!(classify_one("SELECT 'nextval'"), Class::Write);
+        assert_eq!(
+            classify_query("SELECT 1; SELECT setval('s', 2)"),
+            Class::Write
+        );
+        // No panic on empty input or a call site at offset zero.
+        assert!(!mentions_sequence_fn(""));
+        assert!(mentions_sequence_fn("nextval('s')"));
+        assert!(mentions_sequence_fn("SELECT \"nextval\" FROM t"));
+    }
+
+    #[test]
+    fn write_forms_classify_as_writes() {
+        // All write spellings must be leader-bound; in-memory and
+        // symbol-clustered DELETE are ordinary DELETE statements and
+        // must not be mistaken for reads.
+        for sql in [
+            "DELETE FROM t WHERE n = 1",
+            "delete from clustered_t where sym = 'A'",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "WITH u AS (UPDATE t SET n=1 RETURNING *) SELECT * FROM u",
+            "ALTER TABLE t ADD COLUMN n LONG",
+            "SEAL TABLE t FOR DATE '2026-12-11'",
+            "COPY t FROM STDIN",
+            "COPY t TO STDOUT",
+            "  -- leading comment\nINSERT INTO t VALUES (1)",
+        ] {
+            assert_eq!(classify_one(sql), Class::Write, "sql={sql}");
+        }
     }
 
     #[test]

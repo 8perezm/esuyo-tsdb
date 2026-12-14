@@ -178,8 +178,8 @@ impl Mitm {
                     let _ = upstream.set_nodelay(true);
                     let (mut c_read, mut c_write) = client.into_split();
                     let (mut u_read, mut u_write) = upstream.into_split();
-                    // Set when the client's Hello advertises protocol
-                    // v2 (post-upgrade framing carries seq+MAC).
+                    // Set when the client's Hello advertises the current
+                    // protocol version (framing carries seq+MAC).
                     let secure = Arc::new(AtomicBool::new(false));
                     {
                         let secure = Arc::clone(&secure);
@@ -188,7 +188,7 @@ impl Mitm {
                                 if raw.len() >= 9 && raw[4] == 2 {
                                     let proto =
                                         u32::from_le_bytes(raw[5..9].try_into().unwrap_or([0; 4]));
-                                    secure.store(proto == 2, Ordering::SeqCst);
+                                    secure.store(proto == 3, Ordering::SeqCst);
                                 }
                                 if u_write.write_all(&raw).await.is_err() {
                                     break;
@@ -517,10 +517,10 @@ async fn rogue_leader_without_secret_is_refused() {
             };
             let sub_c = Arc::clone(&sub_c);
             tokio::spawn(async move {
-                // Challenge (v2 shape; a v1 client ignores the extra
-                // leading fields and replies in v1 shape).
+                // Challenge (current protocol shape; a v1 client ignores
+                // the extra leading fields and replies in v1 shape).
                 let mut chal = Vec::new();
-                w_u32(&mut chal, 2);
+                w_u32(&mut chal, 3);
                 chal.extend_from_slice(&[7u8; 32]);
                 w_u64(&mut chal, 7);
                 w_str(&mut chal, "rogue-leader");
