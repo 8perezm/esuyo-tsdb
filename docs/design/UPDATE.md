@@ -259,3 +259,48 @@ last-update-txid make races `SchemaChanged` and replay idempotent, mirroring
   test clients), `UPDATE n` tags, RETURNING types.
 - Gates: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D
   warnings`, full `cargo test --all-features --no-fail-fast`.
+
+---
+
+## 12. Index-driven scan (fast path)
+
+The §9 single-row numbers are the historical pre-index baseline: the
+executor used to scan `[0, snapshot_end)` sequentially for every
+partition a statement touched. UPDATE and DELETE now reuse the SELECT
+executor's `attr_selection` machinery per partition: sorted-designated-ts
+binary search narrows a contiguous span, an exact parted-symbol slice or
+group-index position list narrows to candidate rows, and the full `WHERE`
+is re-evaluated on every candidate. The selection is a *superset hint*
+only — never a correctness input — so a stale or non-selective index can
+only cost speed, never rows. Partitions are scanned in parallel on the
+existing cooperative scan pool (the gentle pool still protects a live
+INSERT stream), and SET expressions stay sequential when a statement
+contains an order-sensitive `DEFAULT`/serial expression.
+
+`ESUYO_MUTATION_LEGACY_SCAN=1` forces the old full sequential scan for
+differential tests and before/after measurement; disabling
+`EngineOptions::use_attributes` also disables the index narrowing.
+`execute_with_stats` reports `rows_skipped_by_ts_search` /
+`rows_skipped_by_group_index` for mutations, the same counters SELECT
+uses.
+
+Release measurements on the shared bench server (1M-row disk table,
+20-core host, `cargo test --release --all-features --test
+update_speed_bench -- --ignored`, median of two alternating runs):
+
+| statement | before (HEAD) | after | speedup |
+|---|---|---|---|
+| 1-row UPDATE, `WHERE sym='S3' AND n=12345` | 1.65 ms | 0.94 ms | 1.75x |
+| 1-row UPDATE, `WHERE n=12345` (no index) | 1.96 ms | 1.35 ms | 1.45x |
+| 1-row DELETE, `WHERE sym='S3' AND n=...` | 3.85 ms | 3.09 ms | 1.25x |
+| 200 small UPDATEs + grouped read | 275 ms | 143 ms | 1.92x |
+| grouped SUM read after overlays | 2.71 ms | 2.74 ms | ~1x |
+
+**Overlay memory bound.** A materialised patched column is O(partition
+rows) bytes, so a process-wide cache keyed by update txid would retain
+one stale full image per past update forever. Overlay caches are now
+per-snapshot (a query's `Partition` clone owns them and frees them when
+the statement ends); resident memory is bounded by concurrent readers,
+not by the number of updates applied. `set_updated_state` also drops the
+template's images when the live overlay changes. The read-after-200-
+updates measurement above shows no latency regression from this bound.
