@@ -1731,8 +1731,23 @@ fn execute_vacuum(
                 check_token(cancel)?;
                 match handle.vacuum_waste_for_date(*d) {
                     Some(Ok((_phys, below, _bytes))) if below > 0 => {
-                        crate::bg_vacuum::schedule_handle(Arc::clone(handle), *d, true)?;
-                        mine.push(*d);
+                        // In-place COPY deferral (standalone mirror of
+                        // the replicated apply barrier): an open tail
+                        // records positional coordinates a vacuum flip
+                        // would scramble. Defer to the pending-vacuum
+                        // queue — tx commit/abort drains it exactly —
+                        // and do NOT wait for it here (the statement
+                        // returns; the drain publishes later, exactly
+                        // like a deferred seal). A chunk landing after
+                        // this check is caught by the tail hold the
+                        // background worker rechecks before its build
+                        // and again under the publish guards.
+                        if engine.tx_must_defer_seal(handle, *d) {
+                            engine.tx_defer_vacuum(handle.name(), *d, None, 0);
+                        } else {
+                            crate::bg_vacuum::schedule_handle(Arc::clone(handle), *d, true)?;
+                            mine.push(*d);
+                        }
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e),
@@ -1877,6 +1892,13 @@ fn auto_vacuum_candidates(engine: &crate::Engine, handle: &TableHandle) -> Vec<D
         return Vec::new();
     }
     let opts = engine.options();
+    // Opt-in only: the default ratio (1.0) can never be exceeded
+    // (deleted/physical <= 1), so the sweep is disabled. Skip the
+    // per-partition waste scan entirely instead of paying it
+    // synchronously after every DELETE and at engine open.
+    if opts.vacuum_min_waste_ratio >= 1.0 {
+        return Vec::new();
+    }
     let dates = match handle.list_dates() {
         Ok(d) => d,
         Err(_) => return Vec::new(),
@@ -1928,7 +1950,13 @@ pub(crate) fn run_auto_vacuum_sweep_table(engine: &crate::Engine, table: &str) {
         }
     } else {
         for d in candidates {
-            let _ = crate::bg_vacuum::schedule_handle(Arc::clone(&handle), d, false);
+            // Same in-place COPY deferral as explicit standalone
+            // VACUUM: never flip a generation under an open tail.
+            if engine.tx_must_defer_seal(&handle, d) {
+                engine.tx_defer_vacuum(table, d, None, 0);
+            } else {
+                let _ = crate::bg_vacuum::schedule_handle(Arc::clone(&handle), d, false);
+            }
         }
     }
 }
@@ -2645,6 +2673,13 @@ fn execute_delete(
     // bits against a layout the publish is about to replace.
     if let Some(root) = engine.root() {
         crate::bg_seal::wait_all_settled(root);
+        // A pending background VACUUM flips the generation and
+        // shrinks physical coordinates exactly like a vacuuming
+        // seal (DELETE §9.5). Without this wait the snapshot below
+        // pins the pre-flip layout and the commit recheck fails
+        // the DELETE with a spurious layout-change error whenever
+        // a vacuum was merely in flight. Settle first, then pin.
+        crate::bg_vacuum::wait_all_settled(root);
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each

@@ -28,7 +28,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -454,16 +454,45 @@ pub(crate) fn write_permuted_column(
     perm: &[u32],
     out_path: &Path,
 ) -> Result<()> {
+    write_permuted_column_inner(storage, def, perm, out_path, 1 << 20, Duration::ZERO)
+}
+
+/// Throttled variant for background rewrites that must coexist with
+/// live INSERTs (vacuum builds): writes in `chunk_rows`-row chunks
+/// with a courtesy `pause` between chunks so page-cache writeback
+/// and CPU are spread over the build instead of arriving as one
+/// burst that stalls concurrent appends (INSERT p99 gate). Output
+/// bytes are identical to [`write_permuted_column`] — only the
+/// pacing differs. Small permutations pay no pause at all.
+pub(crate) fn write_permuted_column_throttled(
+    storage: &Path,
+    def: &ColumnDef,
+    perm: &[u32],
+    out_path: &Path,
+    chunk_rows: usize,
+    pause: Duration,
+) -> Result<()> {
+    write_permuted_column_inner(storage, def, perm, out_path, chunk_rows, pause)
+}
+
+fn write_permuted_column_inner(
+    storage: &Path,
+    def: &ColumnDef,
+    perm: &[u32],
+    out_path: &Path,
+    chunk_rows: usize,
+    pause: Duration,
+) -> Result<()> {
+    let chunk_rows = chunk_rows.max(1);
     let width = def.require_fixed_width()?;
     let mmap = map_column(storage, &def.name, width)?;
     let file = std::fs::File::create(out_path)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file.try_clone()?);
-    const CHUNK_ROWS: usize = 1 << 20;
-    let mut buf: Vec<u8> = Vec::with_capacity(CHUNK_ROWS * width);
+    let mut buf: Vec<u8> = Vec::with_capacity(chunk_rows * width);
     let zero_row = vec![0u8; width];
     match &mmap {
         Some(src) => {
-            for chunk in perm.chunks(CHUNK_ROWS) {
+            for (i, chunk) in perm.chunks(chunk_rows).enumerate() {
                 buf.clear();
                 for &old in chunk {
                     let at = old as usize * width;
@@ -473,16 +502,22 @@ pub(crate) fn write_permuted_column(
                     }
                 }
                 writer.write_all(&buf)?;
+                if !pause.is_zero() && (i + 1) * chunk_rows < perm.len() {
+                    std::thread::sleep(pause);
+                }
             }
         }
         None => {
             buf.clear();
-            buf.resize(CHUNK_ROWS * width, 0);
+            buf.resize(chunk_rows * width, 0);
             let mut remaining = perm.len();
             while remaining > 0 {
-                let n = remaining.min(CHUNK_ROWS);
+                let n = remaining.min(chunk_rows);
                 writer.write_all(&buf[..n * width])?;
                 remaining -= n;
+                if !pause.is_zero() && remaining > 0 {
+                    std::thread::sleep(pause);
+                }
             }
         }
     }

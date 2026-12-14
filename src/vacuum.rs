@@ -38,7 +38,8 @@ static VACUUM_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
 /// Arm a one-shot fault at checkpoint `point` (0 = disarmed):
 /// 1 = after staging dir creation, 2 = after columns written,
 /// 3 = after `.parted`/manifest sync (before flip),
-/// 4 = after the `CURRENT` flip (before `.layout`), 5 = before cleanup.
+/// 4 = after the `CURRENT` flip (before `.layout`), 5 = before cleanup,
+/// 6 = after the generation rename, before the `CURRENT` flip.
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_vacuum_fault(point: u32) {
     VACUUM_FAULT_POINT.store(point, Ordering::SeqCst);
@@ -140,8 +141,10 @@ pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, 
     Ok((rows, below, waste))
 }
 
-/// Default auto-vacuum thresholds (design D2): >20% of the partition
-/// wasted AND >10 MiB reclaimable.
+/// Auto-vacuum thresholds (design D2): the tombstone fraction must
+/// exceed `min_ratio` AND reclaimable bytes must exceed `min_bytes`.
+/// The engine default ratio is 1.0 (opt-in only), so this only fires
+/// once an operator lowers the ratio (historically >20% >10 MiB).
 pub(crate) fn meets_thresholds(
     physical: usize,
     deleted: usize,
@@ -243,6 +246,24 @@ pub struct VacuumOutcome {
     pub deleted_removed: usize,
     pub elapsed_ms: u64,
     pub already_vacuumed: bool,
+    /// Superseded paths (old generation / decoded mirror / legacy
+    /// files) the caller must delete AFTER releasing the publish
+    /// guards. Deleting them inside the writers guard stalls
+    /// INSERTs for the whole unlink sweep; recovery GCs leftovers
+    /// if the caller crashes first.
+    pub(crate) superseded_cleanup: Vec<PathBuf>,
+}
+
+/// Delete superseded paths collected at publish time (dirs and
+/// files; best-effort, recovery is the backstop).
+pub(crate) fn run_superseded_cleanup(paths: &[PathBuf]) {
+    for p in paths {
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(p);
+        } else {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 /// Build the vacuumed generation for `fence` into `.vacuum-tmp-*`.
@@ -253,9 +274,31 @@ pub(crate) fn build_vacuum_generation(
     fence: VacuumFence,
     honor_fault: bool,
 ) -> Result<BuiltVacuum> {
+    // A failed build (e.g. disk-full mid-copy) must not strand its
+    // staging/decoded mirrors until the next build or a restart
+    // reuses the generation number: discard both here.
+    let gen_name = next_generation_name(root);
+    let tmp_dir = root.join(format!(".vacuum-tmp-{gen_name}"));
+    let decoded_dir = root.join(format!(".vacuum-decoded-{gen_name}"));
+    match build_vacuum_generation_inner(root, schema, fence, honor_fault, &gen_name) {
+        Ok(built) => Ok(built),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let _ = fs::remove_dir_all(&decoded_dir);
+            Err(e)
+        }
+    }
+}
+
+fn build_vacuum_generation_inner(
+    root: &Path,
+    schema: &[ColumnDef],
+    fence: VacuumFence,
+    honor_fault: bool,
+    gen_name: &str,
+) -> Result<BuiltVacuum> {
     let storage = resolve_storage_dir(root);
     let compressed = CompressionPlan::load(&storage, schema)?.is_some();
-    let gen_name = next_generation_name(root);
 
     let (read_dir, decoded_dir) = if compressed {
         let decoded = root.join(format!(".vacuum-decoded-{gen_name}"));
@@ -287,7 +330,24 @@ pub(crate) fn build_vacuum_generation(
                 &tmp_dir.join(&def.name),
             )?;
         } else {
-            crate::cluster::write_permuted_column(&read_dir, def, &perm, &tmp_dir.join(&def.name))?;
+            // Throttled permuted writes: pace the rewrite in
+            // 64K-row chunks with a 2 ms courtesy pause so the
+            // burst of copied pages does not stall INSERTs
+            // appending to the live generation (release bench
+            // gate: INSERT p99 during VACUUM <= 1.1x). Bytes are
+            // identical to the unthrottled writer. The pacing
+            // floor is ~32M rows/s per column — a background
+            // rewrite yielding to foreground appends. (Stronger
+            // pacing measured worse: the publish-time tail merge
+            // grows with build duration.)
+            crate::cluster::write_permuted_column_throttled(
+                &read_dir,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                64 * 1024,
+                std::time::Duration::from_millis(2),
+            )?;
         }
         std::thread::yield_now();
     }
@@ -323,7 +383,7 @@ pub(crate) fn build_vacuum_generation(
         read_dir,
         decoded_dir,
         tmp_dir,
-        gen_name,
+        gen_name: gen_name.to_string(),
         tail_merged_to: fence.rows,
         fence,
         survivors,
@@ -399,12 +459,23 @@ pub(crate) fn publish_built_vacuum(
         .as_ref()
         .map_or(0, |d| d.deleted_below(built.fence.rows));
 
+    // Descriptor marker inside the generation, fsynced before the
+    // flip: a crash after the flip but before the root `.layout`
+    // write (fault 4) leaves the intended epoch+1 descriptor in the
+    // live generation itself, and recovery heals the root `.layout`
+    // from it exactly — no epoch guessing, no stale v2 codec_crc
+    // hard-error on a compressed generation.
+    desc.write_atomic(&built.tmp_dir)?;
+    sync_dir(&built.tmp_dir)?;
     let gen_dir = root.join(&built.gen_name);
     if gen_dir.exists() {
         let _ = fs::remove_dir_all(&gen_dir);
     }
     fs::rename(&built.tmp_dir, &gen_dir)?;
     sync_dir(root)?;
+    if honor_fault {
+        fault_checkpoint(6)?;
+    }
     flip_current(root, &built.gen_name)?;
     if honor_fault {
         fault_checkpoint(4)?;
@@ -421,10 +492,14 @@ pub(crate) fn publish_built_vacuum(
             let _ = fs::remove_file(root.join(deleted_bitmap_file_name(state.txid)));
         }
     }
+    // Superseded-generation cleanup is DEFERRED to the caller
+    // (after it releases the publish guards): unlinking the old
+    // generation and the decoded mirror under the writers guard
+    // stalls concurrent INSERTs for the whole sweep.
+    let mut superseded_cleanup: Vec<PathBuf> = Vec::new();
     if let Some(d) = &built.decoded_dir {
-        let _ = fs::remove_dir_all(d);
+        superseded_cleanup.push(d.clone());
     }
-    // Superseded-generation cleanup (best-effort; recovery GCs leftovers).
     if built.source_storage != gen_dir {
         if is_generation_name(
             built
@@ -433,9 +508,9 @@ pub(crate) fn publish_built_vacuum(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default(),
         ) {
-            let _ = fs::remove_dir_all(&built.source_storage);
+            superseded_cleanup.push(built.source_storage.clone());
         } else {
-            remove_legacy_files(root, schema);
+            superseded_cleanup.extend(legacy_cleanup_paths(root, schema));
         }
     }
     Ok(VacuumOutcome {
@@ -444,20 +519,23 @@ pub(crate) fn publish_built_vacuum(
         deleted_removed,
         elapsed_ms: started.elapsed().as_millis() as u64,
         already_vacuumed: false,
+        superseded_cleanup,
     })
 }
 
-fn remove_legacy_files(root: &Path, schema: &[ColumnDef]) {
+fn legacy_cleanup_paths(root: &Path, schema: &[ColumnDef]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     for def in schema {
-        let _ = fs::remove_file(root.join(&def.name));
-        let _ = fs::remove_file(PathBuf::from(crate::types::var_blob_file_name(
+        paths.push(root.join(&def.name));
+        paths.push(PathBuf::from(crate::types::var_blob_file_name(
             &root.join(&def.name).to_string_lossy(),
         )));
-        let _ = fs::remove_file(crate::attributes::GroupIndex::file_path(root, &def.name));
+        paths.push(crate::attributes::GroupIndex::file_path(root, &def.name));
     }
     if let Some(col) = crate::attributes::read_cluster(root) {
-        let _ = fs::remove_file(crate::attributes::PartedIndex::file_path(root, &col));
+        paths.push(crate::attributes::PartedIndex::file_path(root, &col));
     }
+    paths
 }
 
 /// Synchronous vacuum of one partition directory (standalone Table
@@ -482,6 +560,7 @@ pub fn vacuum_partition_dir(
                 deleted_removed: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 already_vacuumed: true,
+                superseded_cleanup: Vec::new(),
             });
         }
         let built = build_vacuum_generation(root, schema, fence, true)?;
@@ -490,6 +569,8 @@ pub fn vacuum_partition_dir(
         match publish_built_vacuum(root, schema, built, true) {
             Ok(mut o) => {
                 o.elapsed_ms = started.elapsed().as_millis() as u64;
+                run_superseded_cleanup(&o.superseded_cleanup);
+                o.superseded_cleanup.clear();
                 return Ok(o);
             }
             Err(Error::SchemaChanged(_)) => {

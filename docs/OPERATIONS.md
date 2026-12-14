@@ -290,16 +290,21 @@ the survivors:
   no-op (mem DELETE already reclaims at publish). What it does **not**
   reclaim: symbol-dictionary entries (append-only; a symbol whose
   rows all died keeps its slot).
-- **Auto-vacuum sweep:** at engine open, after each successful
-  `DELETE`, and on a periodic timer (`ESUYO_VACUUM_SWEEP_SECS`,
-  default 60), partitions whose tombstone waste exceeds **20% of the
-  partition and 10 MiB** are vacuumed in the background
-  (`EngineOptions::vacuum_min_waste_ratio` / `vacuum_min_waste_bytes`,
-  env overrides `ESUYO_VACUUM_MIN_RATIO` / `ESUYO_VACUUM_MIN_BYTES`).
-  On replicated nodes only the leader sweeps, logging a
-  `VacuumPartition` record (kind 21) per partition; followers apply it
-  deterministically and never sweep locally, so every node's files
-  stay byte-identical.
+- **Auto-vacuum sweep (opt-in, off by default):** by default the
+  sweep never reclaims anything — the default waste ratio is `1.0`,
+  which no partition can exceed, so there is no unrequested ~2x disk
+  rewrite at open / after DELETEs / on the periodic timer, and no
+  sweep latency on the DELETE path. Opt in by lowering the ratio
+  (e.g. `ESUYO_VACUUM_MIN_RATIO=0.2`): then, at engine open, after
+  each successful `DELETE`, and on a periodic timer
+  (`ESUYO_VACUUM_SWEEP_SECS`, default 60), partitions whose tombstone
+  waste exceeds the configured ratio **and 10 MiB** are vacuumed in
+  the background (`EngineOptions::vacuum_min_waste_ratio` /
+  `vacuum_min_waste_bytes`, env overrides
+  `ESUYO_VACUUM_MIN_RATIO` / `ESUYO_VACUUM_MIN_BYTES`). On replicated
+  nodes only the leader sweeps, logging a `VacuumPartition` record
+  (kind 21) per partition; followers apply it deterministically and
+  never sweep locally, so every node's files stay byte-identical.
 
 A partition can therefore be logically empty while its files stay large.
 That is expected; check logical size with `SELECT COUNT(*)`, not `du`.

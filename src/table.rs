@@ -726,6 +726,14 @@ impl Table {
         }
     }
 
+    /// Whether `date` is currently auto-seal-held (an in-place COPY
+    /// tail is open on it). Vacuum publish consults the same hold:
+    /// flipping the generation would scramble the invisible tail's
+    /// recorded coordinates exactly like a seal permutation would.
+    pub(crate) fn auto_seal_hold(&self, date: Date) -> bool {
+        crate::lock(&self.auto_seal_holds).contains(&date)
+    }
+
     /// Hold (or release) the `append`-triggered auto-seal of
     /// `date` for one in-flight standalone DELETE scan (see the
     /// `delete_holds` field). Refcounted: balanced set/release
@@ -1754,6 +1762,7 @@ impl Table {
                     deleted_removed: 0,
                     elapsed_ms: 0,
                     already_vacuumed: true,
+                    superseded_cleanup: Vec::new(),
                 });
             }
             let built = crate::vacuum::build_vacuum_generation(&root, &schema, fence, true)?;
@@ -1763,7 +1772,13 @@ impl Table {
                 crate::vacuum::publish_built_vacuum(&root, &schema, built, true)
             });
             match result {
-                Ok(o) => return Ok(o),
+                Ok(mut o) => {
+                    // Writers guard released: deferred superseded
+                    // cleanup runs here, never under the guard.
+                    crate::vacuum::run_superseded_cleanup(&o.superseded_cleanup);
+                    o.superseded_cleanup.clear();
+                    return Ok(o);
+                }
                 Err(Error::SchemaChanged(_)) => {
                     let _ = std::fs::remove_dir_all(&tmp_dir);
                     if let Some(d) = &decoded_dir {

@@ -94,13 +94,14 @@ fn sweep_interval() -> Duration {
 fn coord() -> &'static Coordinator {
     COORD.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
+        let worker_tx = tx.clone();
         let c = Coordinator {
             tx: Mutex::new(Some(tx)),
             state: Mutex::new(State::default()),
         };
         std::thread::Builder::new()
             .name("bg-vacuum".into())
-            .spawn(move || worker(rx))
+            .spawn(move || worker(rx, worker_tx))
             .expect("spawn bg-vacuum worker");
         // Periodic auto-vacuum sweep over registered engines.
         std::thread::Builder::new()
@@ -422,11 +423,13 @@ fn mark_done(
     cv.notify_all();
 }
 
-fn worker(rx: Receiver<Job>) {
+fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
     for mut job in rx {
-        let panicked =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_job(&mut job)))
-                .is_err();
+        let tx_ref = &tx;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_job(&mut job, tx_ref)
+        }))
+        .is_err();
         if panicked {
             stats_add(|s| s.retries += 1);
             mark_done(
@@ -469,7 +472,7 @@ fn refresh_fence(job: &mut Job) -> bool {
     }
 }
 
-fn process_job(job: &mut Job) {
+fn process_job(job: &mut Job, tx: &Sender<Job>) {
     {
         let mut state = coord().state.lock().expect("bg-vacuum state");
         if let Some(slot) = state.slots.get_mut(&(job.root.clone(), job.date)) {
@@ -481,6 +484,37 @@ fn process_job(job: &mut Job) {
     loop {
         if target_retired(job) {
             mark_done(&job.done, None, None);
+            return;
+        }
+        // In-place COPY deferral, race-closing half: the schedule
+        // sites check the tx registry, but a chunk can land after
+        // scheduling (and after the fence). The chunk-land hold is
+        // set before any tail byte lands, so observing it here (and
+        // again under the publish guards) means the invisible
+        // tail's recorded coordinates are still positional — a
+        // vacuum flip would scramble them (commit would publish
+        // against shifted rows; abort truncation would cut wrong
+        // rows). Defer by requeueing behind other jobs; the done
+        // signal stays pending, so explicit statements keep waiting
+        // for the eventual publish exactly as they wait for a build.
+        if job.handle.auto_seal_hold(job.date) {
+            let again = Job {
+                handle: Arc::clone(&job.handle),
+                table: job.table.clone(),
+                root: job.root.clone(),
+                date: job.date,
+                schema: job.schema.clone(),
+                fence: job.fence.clone(),
+                expected_desc: job.expected_desc,
+                attempts: job.attempts,
+                explicit: job.explicit,
+                done: Arc::clone(&job.done),
+            };
+            let txc = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = txc.send(again);
+            });
             return;
         }
         pause(1);
@@ -624,42 +658,61 @@ fn publish(
             }
         }
     }
-    let _commit = job.handle.commit_guard();
-    let _seal_pub = crate::cluster::seal_publish_guard();
-    let _pub_gate = job.handle.publish_write_guard();
-    let outcome = table.with_writers_for_seal(job.date, || {
-        if target_retired(job) {
-            return Err(PublishError::Fence);
-        }
-        let current =
-            crate::vacuum::vacuum_fence_of(&job.root, &job.schema, job.fence.schema_version)
-                .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
-        if !crate::vacuum::same_state(&job.fence, &current) {
-            return Err(PublishError::Fence);
-        }
-        if current.rows < built.tail_merged_to {
-            return Err(PublishError::Fence);
-        }
-        crate::vacuum::publish_built_vacuum(&job.root, &job.schema, built, job.explicit).map_err(
-            |e| match e {
-                Error::SchemaChanged(_) => PublishError::Fence,
-                other => PublishError::Io(err_tuple(&other).0, format!("{other}")),
-            },
-        )
-    });
-    let outcome = outcome?;
-    {
-        let handle = &job.handle;
-        handle.invalidate_date_bg(job.date);
-        if let Some(deleted) = &job.fence.deleted {
-            let below = deleted.deleted_below(job.fence.rows);
-            if below > 0 {
-                if let Ok(current_visible) = handle.row_count_for_date_gated(job.date) {
-                    handle.set_visible_count_gated(job.date, current_visible.saturating_sub(below));
+    let mut outcome = {
+        let _commit = job.handle.commit_guard();
+        let _seal_pub = crate::cluster::seal_publish_guard();
+        let _pub_gate = job.handle.publish_write_guard();
+        let outcome = table.with_writers_for_seal(job.date, || {
+            if target_retired(job) {
+                return Err(PublishError::Fence);
+            }
+            // Publish-time COPY hold recheck (see the pre-build
+            // defer in process_job): a chunk that landed during
+            // the build holds the partition; aborting here drops
+            // the built generation and the fence-refresh loop
+            // rebuilds once the tx resolves — never flip under an
+            // open in-place tail.
+            if job.handle.auto_seal_hold(job.date) {
+                return Err(PublishError::Fence);
+            }
+            let current =
+                crate::vacuum::vacuum_fence_of(&job.root, &job.schema, job.fence.schema_version)
+                    .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+            if !crate::vacuum::same_state(&job.fence, &current) {
+                return Err(PublishError::Fence);
+            }
+            if current.rows < built.tail_merged_to {
+                return Err(PublishError::Fence);
+            }
+            crate::vacuum::publish_built_vacuum(&job.root, &job.schema, built, job.explicit)
+                .map_err(|e| match e {
+                    Error::SchemaChanged(_) => PublishError::Fence,
+                    other => PublishError::Io(err_tuple(&other).0, format!("{other}")),
+                })
+        });
+        let outcome = outcome?;
+        {
+            let handle = &job.handle;
+            handle.invalidate_date_bg(job.date);
+            if let Some(deleted) = &job.fence.deleted {
+                let below = deleted.deleted_below(job.fence.rows);
+                if below > 0 {
+                    if let Ok(current_visible) = handle.row_count_for_date_gated(job.date) {
+                        handle.set_visible_count_gated(
+                            job.date,
+                            current_visible.saturating_sub(below),
+                        );
+                    }
                 }
             }
         }
-    }
+        outcome
+    };
+    // Publish guards released above: the deferred superseded
+    // unlink sweep (old generation + decoded mirror) runs here,
+    // never under the writers guard INSERTs queue behind.
+    crate::vacuum::run_superseded_cleanup(&outcome.superseded_cleanup);
+    outcome.superseded_cleanup.clear();
     Ok(outcome)
 }
 

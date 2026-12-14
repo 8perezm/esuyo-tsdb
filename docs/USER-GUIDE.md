@@ -525,9 +525,12 @@ rows *newly* deleted, so a second run prints `DELETE 0`. Rows appended
 after the scan began sit past its snapshot and survive — re-run the
 statement to catch them. On disk, deleted rows still occupy space until
 the partition is vacuumed: run `VACUUM TABLE t [FOR DATE 'YYYY-MM-DD']`
-(bare `VACUUM` = all tables), wait for a `SEAL`, or let the threshold
-auto-vacuum sweep (waste >20% and >10 MiB; at open, after DELETEs, and
-periodically) reclaim it. Vacuum rewrites the partition with survivors
+(bare `VACUUM` = all tables) or wait for a `SEAL`. The threshold
+auto-vacuum sweep is **off by default** — it would rewrite partitions
+behind your back (at open, after DELETEs, and periodically); opt in by
+setting a waste ratio below 1.0 (`ESUYO_VACUUM_MIN_RATIO`, e.g. `0.2`
+for waste >20% and >10 MiB, the historical default) via
+`EngineOptions::vacuum_min_waste_ratio`. Vacuum rewrites the partition with survivors
 only — INSERTs keep flowing during the rewrite — and returns the bare
 tag `VACUUM`. It does not reclaim symbol-dictionary entries. On
 in-memory tables `VACUUM` is a successful no-op (the rows are already

@@ -106,10 +106,19 @@ pub struct EngineOptions {
     pub replication: Option<std::sync::Arc<crate::repl::ReplState>>,
     /// Auto-vacuum waste-ratio threshold (DELETE design D2): a
     /// partition is swept when tombstoned rows exceed this fraction
-    /// of its physical rows. Default 0.2 (`ESUYO_VACUUM_MIN_RATIO`).
+    /// of its physical rows. Auto-vacuum is OFF by default: the
+    /// default ratio is 1.0, which no partition can exceed
+    /// (deleted/physical <= 1), so the background sweep never
+    /// rewrites a partition unasked — an unrequested ~2x disk
+    /// rewrite after DELETEs, at open, and on a timer costs write
+    /// amplification and INSERT latency that must be opted into.
+    /// Opt in with a lower ratio (e.g. 0.2 via
+    /// `ESUYO_VACUUM_MIN_RATIO` or this field) plus the bytes
+    /// threshold below; explicit `VACUUM` is unaffected either way.
     pub vacuum_min_waste_ratio: f64,
     /// Auto-vacuum minimum reclaimable-bytes threshold (D2).
-    /// Default 10 MiB (`ESUYO_VACUUM_MIN_BYTES`).
+    /// Default 10 MiB (`ESUYO_VACUUM_MIN_BYTES`). Only consulted
+    /// when auto-vacuum is opted in (ratio < 1.0).
     pub vacuum_min_waste_bytes: u64,
 }
 
@@ -119,7 +128,9 @@ impl Default for EngineOptions {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.2);
+            // Default 1.0 = auto-vacuum opt-in only (see the field
+            // docs): no partition's waste ratio can exceed it.
+            .unwrap_or(1.0);
         let bytes = std::env::var("ESUYO_VACUUM_MIN_BYTES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -260,6 +271,8 @@ impl Engine {
         // Auto-vacuum sweep (DELETE design §9.6): reclaim partitions
         // whose tombstone waste clears the configured thresholds.
         // Best-effort; leader-only on replicated nodes (inside).
+        // Off by default (ratio 1.0): candidate scan is a no-op
+        // unless the operator opted in.
         exec::run_auto_vacuum_sweep(&engine);
         Ok(engine)
     }

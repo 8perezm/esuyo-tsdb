@@ -53,7 +53,11 @@ fn layout_epoch(root: &Path, date: &str, table: &str) -> u64 {
     it.next().expect("epoch").parse().expect("epoch u64")
 }
 
-// The fault/pause hooks are process-global; serialize hook tests.
+// The fault/pause hooks are process-global, and ANY concurrent
+// VACUUM build in this process can consume an armed fault — so
+// every test here serializes on this lock, not just the ones that
+// arm hooks (locked-out tests previously flaked with injected
+// faults surfacing in unrelated VACUUMs).
 static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn hook_lock() -> std::sync::MutexGuard<'static, ()> {
     HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -79,6 +83,7 @@ const SURVIVORS: &str = "SELECT n FROM t WHERE n >= 50 ORDER BY n";
 
 #[test]
 fn vacuum_plain_open_partition_reclaims_and_keeps_survivors() {
+    let _g = hook_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let engine = Engine::open(&root).expect("open");
@@ -141,6 +146,7 @@ fn vacuum_plain_open_partition_reclaims_and_keeps_survivors() {
 
 #[test]
 fn vacuum_bare_all_tables_and_mem_noop() {
+    let _g = hook_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let engine = Engine::open(&root).expect("open");
@@ -173,6 +179,7 @@ fn vacuum_bare_all_tables_and_mem_noop() {
 
 #[test]
 fn vacuum_sealed_clustered_preserves_order_and_parted() {
+    let _g = hook_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let engine = Engine::open(&root).expect("open");
@@ -226,6 +233,7 @@ fn vacuum_sealed_clustered_preserves_order_and_parted() {
 
 #[test]
 fn vacuum_compressed_recompresses_with_manifest() {
+    let _g = hook_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let engine = Engine::open(&root).expect("open");
@@ -297,6 +305,7 @@ fn vacuum_fault_in_build_leaves_old_data_intact() {
 
 #[test]
 fn vacuum_sweep_threshold_trigger() {
+    let _g = hook_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     // Tiny thresholds: any waste qualifies.
@@ -343,6 +352,7 @@ fn repl_engine(root: &Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplSta
 
 #[test]
 fn vacuum_replicates_kind21_and_follower_converges() {
+    let _g = hook_lock();
     let ldir = tempfile::tempdir().expect("leader dir");
     let rdir = tempfile::tempdir().expect("replica dir");
     let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
@@ -482,6 +492,7 @@ fn vacuum_insert_during_build_tail_merges() {
 
 #[test]
 fn vacuum_unknown_table_errors() {
+    let _g = hook_lock();
     let engine = Engine::in_memory();
     let err = engine
         .execute("VACUUM TABLE nosuch")

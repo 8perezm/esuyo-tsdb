@@ -2487,6 +2487,143 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------
+    // Standalone VACUUM deferral under an open in-place COPY tail
+    // (mirror of the replicated VacuumPartition barrier in apply):
+    // a vacuum flip permutes physical rows, which would scramble
+    // the tail's recorded start_row — commit would publish against
+    // shifted rows and abort-truncate would cut the wrong rows.
+    // Standalone VACUUM must defer to the pending-vacuum queue and
+    // drain exactly on tx resolution.
+    // -----------------------------------------------------------------
+
+    fn standalone_vacuum_defer_setup(
+        txid: u64,
+    ) -> (tempfile::TempDir, Arc<crate::Engine>, Date, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+        // One tombstone (px 1.0): a vacuum has reclaimable waste.
+        engine
+            .execute("DELETE FROM trades WHERE px < 2.0")
+            .expect("delete");
+        engine.tx_begin_local(txid, "trades", 1).expect("begin");
+        engine
+            .tx_land_local_chunk(txid, 0, &[tx_test_chunk(date, 2, 2)])
+            .expect("land in-place tail");
+        let part_root = root.join(date.to_string()).join("trades");
+        (dir, engine, date, part_root)
+    }
+
+    fn select_px(engine: &crate::Engine) -> Vec<f64> {
+        let result = engine
+            .execute("SELECT px FROM trades ORDER BY px")
+            .expect("select px");
+        let crate::QueryResult::Rows(rs) = result else {
+            panic!("expected rows, got {result:?}");
+        };
+        rs.rows()
+            .iter()
+            .map(|row| match &row[0] {
+                crate::Value::Float(v) => *v,
+                other => panic!("expected Float px, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn wait_standalone_vacuum_drained(part_root: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while part_root.join(".deleted").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred standalone vacuum did not drain after tx resolution"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn standalone_vacuum_defers_under_inplace_tail_abort_exact() {
+        let (_dir, engine, date, part_root) = standalone_vacuum_defer_setup(7201);
+        assert_eq!(select_px(&engine), vec![2.0], "tail invisible pre-vacuum");
+        let handle = engine.lookup_table("trades").expect("handle");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            4,
+            "seed 2 + invisible tail 2"
+        );
+
+        // VACUUM must defer (pending queue), not flip under the tail.
+        engine
+            .execute("VACUUM TABLE trades FOR DATE '2026-12-11'")
+            .expect("vacuum defers");
+        assert!(
+            part_root.join(".deleted").exists(),
+            "vacuum must not publish while the in-place tail is open"
+        );
+        assert_eq!(select_px(&engine), vec![2.0]);
+
+        // Abort truncates the tail, then drains the deferred vacuum.
+        engine.tx_abort_local(7201).expect("abort");
+        wait_standalone_vacuum_drained(&part_root);
+        assert_eq!(
+            select_px(&engine),
+            vec![2.0],
+            "survivor exact after abort + drained vacuum"
+        );
+        // Post-abort INSERT lands exactly after the survivors: no
+        // resurrected tail bytes, no phantom row.
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'AAPL', 7.0)")
+            .expect("post-abort insert");
+        assert_eq!(select_px(&engine), vec![2.0, 7.0]);
+    }
+
+    #[test]
+    fn standalone_vacuum_defers_under_inplace_tail_commit_exact() {
+        let (_dir, engine, date, part_root) = standalone_vacuum_defer_setup(7202);
+        engine
+            .execute("VACUUM TABLE trades FOR DATE '2026-12-11'")
+            .expect("vacuum defers");
+        assert!(
+            part_root.join(".deleted").exists(),
+            "vacuum must not publish while the in-place tail is open"
+        );
+
+        // Standalone commit exactly as the COPY frontend sequences
+        // it: reentrant commit lock across merge + visibility
+        // publish (so the drained vacuum's publish, which takes the
+        // same lock, adjusts an already-published watermark), then
+        // the deferred live fsync completion.
+        let parts = [TxPartitionCommit {
+            date,
+            placement: TxPlacement::InPlace,
+            start_row: 2,
+            row_count: 2,
+        }];
+        let handle = engine.lookup_table("trades").expect("handle");
+        let targets = {
+            let _commit = handle.commit_guard();
+            let targets = engine
+                .tx_commit_local(7202, "trades", 1, &parts)
+                .expect("commit");
+            let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
+            handle.publish_visible_batch(&batch);
+            targets
+        };
+        assert_eq!(targets.len(), 1, "one published partition target");
+        engine
+            .tx_finish_deferred_sync(&handle, 7202, &parts)
+            .expect("deferred sync");
+        wait_standalone_vacuum_drained(&part_root);
+        assert_eq!(
+            select_px(&engine),
+            vec![2.0, 9.0, 9.0],
+            "survivor + committed tail exact after drained vacuum"
+        );
+    }
+
     fn tx_test_var_engine(dir: &Path) -> Arc<crate::Engine> {
         let engine = Arc::new(crate::Engine::open(dir).expect("engine"));
         engine

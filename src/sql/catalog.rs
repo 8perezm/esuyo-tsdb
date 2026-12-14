@@ -1883,6 +1883,15 @@ impl TableHandle {
         }
     }
 
+    /// Whether `date` is auto-seal-held (in-place COPY tail open).
+    /// See `Table::auto_seal_hold`.
+    pub(crate) fn auto_seal_hold(&self, date: Date) -> bool {
+        match &self.kind {
+            TableKind::Mem(_) => false,
+            TableKind::Disk(disk) => disk.lock().auto_seal_hold(date),
+        }
+    }
+
     /// Hold (or release) the `append`-triggered auto-seal of `date`
     /// for an in-flight standalone DELETE scan (design §12:
     /// auto-seal *defers* partitions with an open DELETE instead
@@ -2170,6 +2179,7 @@ impl TableHandle {
                 deleted_removed: 0,
                 elapsed_ms: 0,
                 already_vacuumed: true,
+                superseded_cleanup: Vec::new(),
             }),
             TableKind::Disk(disk) => {
                 let _commit = self.commit_guard();
