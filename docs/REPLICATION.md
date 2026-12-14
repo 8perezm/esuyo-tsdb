@@ -29,6 +29,20 @@ with `Error::ReadOnlyReplica`, surfaced over PostgreSQL as SQLSTATE
 **`25006`** (`read_only_sql_transaction`). Applying replicated records
 inside a replica is of course allowed.
 
+**Subscription cursor (`publish_seq`).** For live `COPY … WITH (SUBSCRIBE)`,
+the client's durable position is the WAL `seq` of a committed record plus an
+intra-record ordinal (the `esuyo_seq`/`esuyo_ordinal` envelope columns), not a
+physical row offset — seal/vacuum and failover permute offsets. Each
+`TableHandle` carries a `publish_seq` watermark advanced **inside** the
+publish-gate write hold, so "rows visible" and "cursor reachable" become true
+at the same instant. The replication `applied_seq` is deliberately advanced
+*after* the gate is released, so it must not be used as the subscription
+cursor (it would duplicate rows across a baseline/replay boundary). A
+subscriber that reconnects with `FROM_SEQ`/`FROM_ORDINAL` re-reads records from
+the WAL and drops the already-delivered ordinal prefix, giving exactly-once
+replay across disconnect and listener restart (`tests/pubsub_replay.rs`). See
+`docs/design/PUBSUB.md` §5.1/§17.
+
 Manual failover:
 
 - `promote` — bump the persisted term, write a `TermStart` record and

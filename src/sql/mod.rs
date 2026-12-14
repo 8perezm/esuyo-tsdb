@@ -34,6 +34,8 @@ pub mod pg_compat;
 pub(crate) mod plan;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
+#[cfg(feature = "server")]
+pub(crate) mod subscription;
 pub(crate) mod ts_syntax;
 pub(crate) mod tx;
 pub mod value;

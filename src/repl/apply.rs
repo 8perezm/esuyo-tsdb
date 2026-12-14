@@ -190,7 +190,7 @@ impl crate::Engine {
             }
         }
         for (handle, targets) in &groups {
-            handle.publish_visible_batch(targets);
+            handle.publish_visible_batch_at(targets, record.seq);
         }
         if let Some(s) = &state {
             s.set_term(record.term).ok();
@@ -939,7 +939,7 @@ impl crate::Engine {
             crate::sql::exec::DELETE_FAULT_BEFORE_APPLY_PUBLISH,
         )?;
         if !targets.is_empty() {
-            handle.publish_deleted_batch(&targets);
+            handle.publish_deleted_batch_at(&targets, record_seq);
             for (part_root, prev_txid) in superseded {
                 let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
             }
