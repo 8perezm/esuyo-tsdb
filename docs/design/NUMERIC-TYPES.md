@@ -6,6 +6,16 @@
 > ("ATOMIC" below). Read/write performance matter equally: every choice below
 > is costed for both the append path and the scan path, because columns are
 > fixed-width memory-mapped files today and most queries are scans.
+>
+> **Implementation status (task N6 landed):** variable-tier offset-pair
+> storage is in the tree. **Deviation from §5.4:** NULL is encoded as a
+> zero-length offset span (`offsets[i] == offsets[i+1]`), NOT the specified
+> `u64::MAX` sentinel. This is unambiguous because no value can encode to
+> zero bytes (finite records have a 12-byte header, specials a 1-byte kind),
+> and readers validate every non-empty span at map time so a torn or
+> malformed record raises `CorruptColumnFile` rather than silently reading
+> as NULL. Offsets are validated monotonic and within the blob on the same
+> path. See §16 deviation 9.
 
 ---
 
@@ -412,6 +422,10 @@ have unbounded coefficient size, so fixed width is impossible. Design:
   next offset still valid). A blob record may also carry a NULL flag;
   the offset sentinel is authoritative (it is what recovery sees without
   touching the blob).
+  **Landed deviation:** the implementation uses `offsets[i] == offsets[i+1]`
+  (a zero-length span) instead of the `u64::MAX` sentinel; §6.3's kind 0
+  stays unused. No value encodes to zero bytes, so a zero-length span is
+  unambiguous, and readers reject torn records / bad offsets before decode.
 - **Recovery with a torn pair** (extends `recover_partition_dir_inner`):
   - `rows_offsets = floor(len(offsets_file)/8) − 1` (a torn trailing
     entry drops).
@@ -1043,7 +1057,7 @@ New tags after ATOMIC's 0–4 (never renumbered):
 | 7 | `TAG_REAL` | `f32` LE × rows |
 | 8 | `TAG_NUMERIC_F8` | `i64` coeffs LE × rows (scale from schema typmod at apply) |
 | 9 | `TAG_NUMERIC_F16` | `i128` coeffs LE × rows |
-| 10 | `TAG_NUMERIC_VAR` | per row: `u32` len + blob record (§6.3); `len = u32::MAX` ⇒ NULL (invariant: a real record is ≪ 4 GiB — PG max numeric ≈ 18 KiB of limbs) |
+| 10 | `TAG_NUMERIC_VAR` | per row: `u32` len + blob record (§6.3); `len = u32::MAX` ⇒ NULL per design, **landed deviation: `len = 0` ⇒ NULL** (same zero-length encoding as the offset pair; no value encodes to 0 bytes) |
 
 `tag_for_column_type` / `column_type_for_tag` (`record.rs:568-581`) and
 the decode width table (`record.rs:613`) learn the new arms; variable
@@ -1226,7 +1240,8 @@ assert), `0.1+0.2 = 0.3` true, existing float-literal query corpus
 re-run with expected-diff list reviewed. Land alone — never bundled
 with N2/N3 changes, so a revert is one commit.
 
-**N6 — Variable numeric tier (removes §5.5 deviation).**
+**N6 — Variable numeric tier (removes §5.5 deviation).** **Landed, with the
+§5.4 NULL-encoding deviation recorded in the status line and §16.**
 Offset-pair storage (§5.4): partition recovery/truncate pairs,
 `mmap_for_index` pair cache, TX staging pairs + `TX_COMMIT`
 `var_blob_len`, snapshot skip-list inclusion, WAL tag 10, scan slow
@@ -1284,6 +1299,10 @@ follow-up.
 8. int8-vs-float8 comparison exactness: follows whatever N2 pins from
    current `compare_long_float` (§11.1) — may differ from PG's lossy
    convert-to-float8 in edge cases >2^53.
+9. Variable-tier NULL is a zero-length offset span, not the §5.4/§6.3
+   `u64::MAX` / kind-0 sentinel (N6 implementation deviation). Safe
+   because no value encodes to zero bytes; torn records and corrupt
+   offsets are hard errors, never NULL.
 
 ---
 

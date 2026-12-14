@@ -4021,8 +4021,17 @@ impl Partition {
     /// real reader to surface, preserving column-pruning semantics (an
     /// unused bad column never breaks an otherwise valid query).
     pub(crate) fn pin_snapshot_state(&self) {
-        for idx in 0..self.schema.len() {
+        for (idx, column) in self.schema.iter().enumerate() {
             let _ = self.mmap_for_index(idx);
+            // A variable numeric column is an (offsets, ~var blob)
+            // pair. `mmap_for_index` cannot map it (no fixed width),
+            // so pin the pair explicitly: both files are mapped here,
+            // under the table lock, before a concurrent SEAL can
+            // remove the superseded generation. A later lazy open of
+            // just the blob would otherwise fail mid-statement.
+            if column.is_variable_numeric() {
+                let _ = self.var_pair_for_index(idx);
+            }
         }
         for col in &self.schema {
             let _ = self.sorted_attr(&col.name);
@@ -4277,6 +4286,36 @@ impl Partition {
                                 .map_err(|e| Error::Mmap(e.to_string()))?,
                         ))
                     };
+                    // A zero-length span is the only NULL encoding. Any
+                    // non-empty span must hold exactly one canonical
+                    // record (design §6.3): a torn write leaves a short
+                    // or malformed record here. Reject it now instead
+                    // of letting a decoder failure degrade to NULL —
+                    // otherwise corruption silently destroys values.
+                    if let Some(blob) = &blob_mmap {
+                        let bytes: &[u8] = blob;
+                        for (i, w) in offsets.windows(2).enumerate() {
+                            let (lo, hi) = (w[0], w[1]);
+                            if lo == hi {
+                                continue; // NULL
+                            }
+                            let span = bytes.get(lo as usize..hi as usize).ok_or_else(|| {
+                                Error::CorruptColumnFile(format!(
+                                    "{}: numeric-var span {lo}..{hi} for row {i} exceeds blob",
+                                    offsets_path.display()
+                                ))
+                            })?;
+                            if crate::decimal::Decimal::var_blob_record_len(span)
+                                != Some(span.len())
+                            {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "{}: numeric-var record for row {i} at {lo}..{hi} \
+                                     is torn or malformed",
+                                    offsets_path.display()
+                                )));
+                            }
+                        }
+                    }
                     Some((Arc::new(mmap), blob_mmap))
                 }
             }
@@ -4587,6 +4626,72 @@ mod tests {
             matches!(part.column("n"), Err(Error::CorruptColumnFile(_))),
             "out-of-range offset must error"
         );
+    }
+
+    /// NULL is a zero-length span, so a corrupt/torn record inside a
+    /// non-empty span must be an error: if decode failures were
+    /// swallowed as `None` the value would silently become NULL and a
+    /// torn write would look like legitimate data (design §5.4).
+    #[test]
+    fn numeric_var_corrupt_record_must_not_read_as_null() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(dir.path(), "ts", 8);
+        // One row claiming a 12-byte finite record, but the blob holds
+        // zero bytes (kind 0 = reserved, never written by `to_var_blob`).
+        let mut offs = 0u64.to_le_bytes().to_vec();
+        offs.extend_from_slice(&12u64.to_le_bytes());
+        fs::write(dir.path().join("n"), &offs).expect("offsets");
+        fs::write(
+            dir.path().join(crate::types::var_blob_file_name("n")),
+            [0u8; 12],
+        )
+        .expect("blob");
+        let part = Partition::new(
+            dir.path().to_path_buf(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            var_schema(),
+        );
+        match part.column("n") {
+            Err(Error::CorruptColumnFile(_)) => {}
+            Ok(slice) => panic!("corrupt record silently read as NULL: {slice:?}"),
+            other => panic!("expected CorruptColumnFile, got {other:?}"),
+        }
+    }
+
+    /// Corrupt offsets must be reported, never panic or perform an
+    /// out-of-bounds read: descending spans, offsets beyond the blob
+    /// and absurd (`u64::MAX`) offsets are all corruption.
+    #[test]
+    fn numeric_var_read_rejects_descending_and_huge_offsets() {
+        for offsets in [
+            vec![0u64, 20, 10],   // non-monotonic
+            vec![0u64, u64::MAX], // beyond any blob
+            vec![9u64, 10],       // offsets[0] must be 0
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_file(dir.path(), "ts", 8);
+            let mut raw = Vec::new();
+            for off in &offsets {
+                raw.extend_from_slice(&off.to_le_bytes());
+            }
+            fs::write(dir.path().join("n"), &raw).expect("offsets");
+            fs::write(
+                dir.path().join(crate::types::var_blob_file_name("n")),
+                vec![1u8; 20],
+            )
+            .expect("blob");
+            let part = Partition::new(
+                dir.path().to_path_buf(),
+                Date::new(2026, 12, 11).expect("date"),
+                "trades".to_string(),
+                var_schema(),
+            );
+            assert!(
+                matches!(part.column("n"), Err(Error::CorruptColumnFile(_))),
+                "offsets {offsets:?} must error"
+            );
+        }
     }
 
     /// `var_blob_len_at` is the DELETE/rollback truncation primitive:

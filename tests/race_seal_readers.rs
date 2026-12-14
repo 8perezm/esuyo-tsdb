@@ -52,6 +52,36 @@ fn float_rows(result: esuyo_tsdb::Result<QueryResult>) -> Vec<f64> {
         .collect()
 }
 
+fn var_rows(result: esuyo_tsdb::Result<QueryResult>) -> Vec<Vec<Option<String>>> {
+    let rs = match result.expect("reader must not fail while a SEAL runs") {
+        QueryResult::Rows(rs) => rs,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    rs.to_text_rows()
+}
+
+/// Seed a clustered table with an unconstrained numeric column. The
+/// first older-day row fixes the symbol order so a seal of 2026-12-11
+/// really permutes (and rewrites) the variable pair.
+fn seed_var_table(engine: &Arc<Engine>) {
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v NUMERIC) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-10 10:00:00', 'A', 1.5)")
+        .expect("seed symbol order");
+    for i in 0..8 {
+        engine
+            .execute(&format!(
+                "INSERT INTO t VALUES ('2026-12-11 10:{i:02}:00', '{}', {i}.25)",
+                if i % 2 == 0 { "B" } else { "A" }
+            ))
+            .expect("insert");
+    }
+}
+
+const VAR_SQL: &str = "SELECT v FROM t WHERE ts >= '2026-12-11' ORDER BY ts";
+
 fn open(root: &std::path::Path) -> Arc<Engine> {
     Arc::new(Engine::open(root).expect("open disk engine"))
 }
@@ -94,6 +124,73 @@ fn select_seal_race_reads_its_own_generation() {
 
     let got = float_rows(query.join().expect("select thread"));
     assert_eq!(got, (0..8).map(|i| i as f64).collect::<Vec<_>>());
+}
+
+/// Variable numeric columns are a `(<col>, <col>~var)` pair. Pinning the
+/// offsets mmap alone is not enough: the blob is mapped lazily on first
+/// read, so a SEAL that removes the superseded generation between
+/// snapshot acquisition and the scan would make the reader fail. The
+/// snapshot must pin both files of the pair.
+#[test]
+fn select_numeric_var_seal_race_reads_its_own_generation() {
+    let _serial = PAUSE_SERIAL.lock().unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open(dir.path());
+    seed_var_table(&engine);
+    // Do NOT issue a baseline SELECT here: that would warm the cached
+    // template's var mmap and hide the missing pin in `pin_snapshot_state`.
+    let expected = (0..8)
+        .map(|i| vec![Some(format!("{i}.25"))])
+        .collect::<Vec<Vec<Option<String>>>>();
+
+    arm_snapshot_pause_for("t");
+    let eng = Arc::clone(&engine);
+    let query = std::thread::spawn(move || eng.execute(VAR_SQL));
+    wait_pause("select numeric-var");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal");
+    release_snapshot_pause();
+
+    assert_eq!(var_rows(query.join().expect("select thread")), expected);
+}
+
+/// The same race through an auto-seal triggered by a newer-day append.
+/// The offsets and blob mmaps must both be pinned under the table lock
+/// before the publish-read hold is released.
+#[test]
+fn auto_seal_during_numeric_var_select_is_harmless() {
+    let _serial = PAUSE_SERIAL.lock().unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open(dir.path());
+    engine
+        .execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, v NUMERIC) CLUSTER BY (sym)")
+        .expect("create u");
+    for i in 0..8 {
+        engine
+            .execute(&format!(
+                "INSERT INTO u VALUES ('2026-12-10 10:{i:02}:00', '{}', {i}.5)",
+                if i % 2 == 0 { "A" } else { "B" }
+            ))
+            .expect("insert older day");
+    }
+    let sql = "SELECT v FROM u WHERE ts < '2026-12-11' ORDER BY ts";
+    // Expected values are hardcoded for the same reason as above.
+    let expected = (0..8)
+        .map(|i| vec![Some(format!("{i}.5"))])
+        .collect::<Vec<Vec<Option<String>>>>();
+
+    arm_snapshot_pause_for("u");
+    let eng = Arc::clone(&engine);
+    let query = std::thread::spawn(move || eng.execute(sql));
+    wait_pause("select numeric-var(auto-seal)");
+    // First batch into a newer date auto-seals the older partition.
+    engine
+        .execute("INSERT INTO u VALUES ('2026-12-11 10:00:00', 'A', 100.5)")
+        .expect("insert newer day (auto-seals u)");
+    release_snapshot_pause();
+
+    assert_eq!(var_rows(query.join().expect("select thread")), expected);
 }
 
 /// The seal rewrites `.attrs` (a single-symbol body becomes globally

@@ -2448,10 +2448,11 @@ fn alter_wal_retypes_on_mem_engine() {
     }
 }
 
-/// Variable-tier NUMERIC (unconstrained or precision > 38) in a
-/// WAL `AlterTable` final schema fails cleanly with `Unsupported`
-/// — never a division by a width of 0 or a panic — and leaves the
-/// schema unchanged, on disk and mem alike.
+/// Retyping an existing column TO the variable numeric tier in a WAL
+/// `AlterTable` fails cleanly with `Unsupported` — never a division by a
+/// width of 0 or a panic — and leaves the schema unchanged, on disk and
+/// mem alike. Adding a NEW variable column is supported post-N6 (it is
+/// an empty `(offsets, ~var)` pair, read back as NULL).
 #[test]
 fn alter_variable_numeric_fails_unsupported() {
     let _g = alter_test_lock();
@@ -2503,7 +2504,10 @@ fn alter_variable_numeric_fails_unsupported() {
             vec![vec![Value::Long(1)]]
         );
     }
-    // Disk: ADD COLUMN numeric(100,2) (variable tier).
+    // Disk: ADD COLUMN numeric(100,2) (variable tier) is supported
+    // post-N6: the new column is an empty (offsets, ~var) pair and its
+    // existing rows read back as NULL. Only a variable REWRITE target
+    // (the retype cases above) stays Unsupported.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("db");
@@ -2513,11 +2517,11 @@ fn alter_variable_numeric_fails_unsupported() {
         let mut final_schema = two_col(col_with("n", ColumnType::Long, None));
         final_schema.push(col_numeric("amount", "numeric(100,2)"));
         let res = apply(&engine, final_schema, vec![AlterOp::AddColumn { id: 3 }]);
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "add numeric(100,2): {res:?}"
+        assert!(res.is_ok(), "add numeric(100,2): {res:?}");
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t"),
+            vec![vec![Value::Null]]
         );
-        assert!(engine.execute("SELECT amount FROM t").is_err());
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
             vec![vec![Value::Long(1)]]

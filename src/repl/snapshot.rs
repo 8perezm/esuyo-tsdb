@@ -270,10 +270,32 @@ pub fn create_snapshot(
                     .collect::<Vec<_>>()
                     .join("/");
                 for def in handle.schema() {
-                    trunc_limits.insert(
-                        format!("{storage_rel_s}/{}", def.name),
-                        visible * def.require_fixed_width()? as u64,
-                    );
+                    let offsets_rel = format!("{storage_rel_s}/{}", def.name);
+                    if def.is_variable_numeric() {
+                        // A variable tier file pair: offsets hold
+                        // `rows + 1` entries (not `rows × width`), and
+                        // the committed blob prefix ends at
+                        // `offsets[visible]`. Truncating either file
+                        // with the fixed-width rule loses values.
+                        trunc_limits.insert(
+                            offsets_rel.clone(),
+                            visible.saturating_add(1).saturating_mul(8),
+                        );
+                        let blob_rel = crate::types::var_blob_file_name(&offsets_rel);
+                        let blob_limit = if visible == 0 && !root.join(&offsets_rel).exists() {
+                            0
+                        } else {
+                            crate::partition::var_blob_len_at(
+                                &root.join(&offsets_rel),
+                                &root.join(&blob_rel),
+                                visible,
+                            )?
+                        };
+                        trunc_limits.insert(blob_rel, blob_limit);
+                    } else {
+                        trunc_limits
+                            .insert(offsets_rel, visible * def.require_fixed_width()? as u64);
+                    }
                 }
             }
         }

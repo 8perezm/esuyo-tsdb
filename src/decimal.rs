@@ -994,6 +994,25 @@ impl Decimal {
         }
     }
 
+    /// Exact byte length of the canonical record starting at `bytes[0]`,
+    /// or `None` for an unknown/truncated header. A variable-tier span
+    /// whose length differs from this value is a torn/corrupt record,
+    /// not NULL (NULL is a zero-length span, design §5.4). Used by the
+    /// storage reader to reject damage before any row is decoded.
+    pub(crate) fn var_blob_record_len(bytes: &[u8]) -> Option<usize> {
+        let kind = *bytes.first()?;
+        match kind {
+            2..=4 => Some(1),
+            1 => {
+                let header: [u8; 12] = bytes.get(..12)?.try_into().ok()?;
+                let limbs = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+                let len = 12usize.checked_add(limbs.checked_mul(4)?)?;
+                (bytes.len() >= len).then_some(len)
+            }
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // PostgreSQL binary format (§12.3)
     // ------------------------------------------------------------------
@@ -2111,6 +2130,40 @@ mod tests {
             Decimal::from_pg_binary(&bytes).unwrap().to_display_string(),
             "0.00"
         );
+    }
+
+    /// The implementation encodes NULL as a zero-length offset span
+    /// instead of the design's `u64::MAX` sentinel (§5.4). That is only
+    /// sound if NO representable value can encode to zero bytes: a
+    /// finite record always has a 12-byte header, every special has a
+    /// 1-byte kind. This test pins that invariant across the whole
+    /// value space we can construct (including zero, specials and a
+    /// 200-digit coefficient), so an empty span is unambiguously NULL.
+    #[test]
+    fn var_blob_no_value_encodes_to_zero_bytes() {
+        let mut cases: Vec<Decimal> = [
+            "0",
+            "0.00",
+            "1",
+            "-1",
+            "1.5",
+            "-0.25",
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890.00123",
+        ]
+        .iter()
+        .map(|s| d(s))
+        .collect();
+        cases.extend([Decimal::Nan, Decimal::PosInf, Decimal::NegInf]);
+        cases.push(d(&format!("{}.0001", "9".repeat(200))));
+        for value in cases {
+            let bytes = value.to_var_blob();
+            assert!(
+                !bytes.is_empty(),
+                "{:?} encoded to a zero-byte span (would be read as NULL)",
+                value.to_display_string()
+            );
+        }
     }
 
     #[test]

@@ -2765,6 +2765,10 @@ pub(crate) fn data_to_mem_columns(
                 coeff: v,
                 scale: i32::from(def.scale()),
             },
+            (ColumnType::Numeric, ColumnData::NumericVar(v)) => MemColumn::NumericVar {
+                values: v,
+                pair: std::sync::OnceLock::new(),
+            },
             (ColumnType::Symbol, ColumnData::SymbolStr(v)) => {
                 // Per-batch repeat cache (Phase 7b): ingest batches
                 // repeat a small symbol set heavily; a capped linear
@@ -2928,33 +2932,40 @@ pub(crate) fn build_disk_columns(
                         other => Ok(Some(value_to_decimal(other)?)),
                     })
                     .collect::<Result<Vec<Option<Decimal>>>>()?;
-                match def.precision() {
-                    Some(p) if p >= 19 => ColumnData::Numeric16(
-                        decimals
-                            .iter()
-                            .map(|d| match d {
-                                None => Ok(NUMERIC16_NULL),
-                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
-                                    FixedCoeff::F16(c) => Ok(c),
-                                    FixedCoeff::F8(c) => Ok(i128::from(c)),
-                                },
-                            })
-                            .collect::<Result<Vec<i128>>>()?,
-                    ),
-                    _ => ColumnData::Numeric8(
-                        decimals
-                            .iter()
-                            .map(|d| match d {
-                                None => Ok(NUMERIC8_NULL),
-                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
-                                    FixedCoeff::F8(c) => Ok(c),
-                                    FixedCoeff::F16(_) => {
-                                        Err(Error::Overflow("numeric field overflow".into()))
-                                    }
-                                },
-                            })
-                            .collect::<Result<Vec<i64>>>()?,
-                    ),
+                if def.is_variable_numeric() {
+                    // Variable tier keeps exact decimals; rounding through
+                    // `to_fixed_coeff` would error for unconstrained / p>38
+                    // typmods (and silently lose digits otherwise).
+                    ColumnData::NumericVar(decimals)
+                } else {
+                    match def.precision() {
+                        Some(p) if p >= 19 => ColumnData::Numeric16(
+                            decimals
+                                .iter()
+                                .map(|d| match d {
+                                    None => Ok(NUMERIC16_NULL),
+                                    Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                        FixedCoeff::F16(c) => Ok(c),
+                                        FixedCoeff::F8(c) => Ok(i128::from(c)),
+                                    },
+                                })
+                                .collect::<Result<Vec<i128>>>()?,
+                        ),
+                        _ => ColumnData::Numeric8(
+                            decimals
+                                .iter()
+                                .map(|d| match d {
+                                    None => Ok(NUMERIC8_NULL),
+                                    Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                        FixedCoeff::F8(c) => Ok(c),
+                                        FixedCoeff::F16(_) => {
+                                            Err(Error::Overflow("numeric field overflow".into()))
+                                        }
+                                    },
+                                })
+                                .collect::<Result<Vec<i64>>>()?,
+                        ),
+                    }
                 }
             }
         };
@@ -3584,6 +3595,48 @@ mod tests {
     use super::*;
     use crate::Engine;
     use std::io::Write as _;
+
+    /// `build_disk_columns` must keep variable-tier decimals exact for both
+    /// unconstrained NUMERIC and precision > 38. Forcing these through
+    /// `to_fixed_coeff` either errors ("numeric field overflow") or silently
+    /// truncates digits — both are data loss on the `append_rows` path.
+    #[test]
+    fn build_disk_columns_preserves_variable_numeric() {
+        let wide = "1234567890123456789012345678901234567890.01";
+        let mut wide_typmod = ColumnDef::new("w", ColumnType::Numeric).expect("w");
+        wide_typmod.typmod = crate::types::encode_numeric_typmod(100, 2);
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("v", ColumnType::Numeric).expect("v"),
+            wide_typmod,
+        ];
+        let rows = vec![
+            vec![Value::Timestamp(1), Value::Text(wide.into()), Value::Null],
+            vec![Value::Timestamp(2), Value::Null, Value::Text(wide.into())],
+        ];
+        let cols = build_disk_columns(&schema, &rows).expect("var columns");
+        let ColumnData::NumericVar(v) = &cols[1] else {
+            panic!(
+                "unconstrained NUMERIC must build NumericVar, got {:?}",
+                cols[1]
+            );
+        };
+        assert_eq!(
+            v[0].as_ref().map(ToString::to_string).as_deref(),
+            Some(wide),
+            "unconstrained var value lost digits"
+        );
+        assert!(v[1].is_none());
+        let ColumnData::NumericVar(w) = &cols[2] else {
+            panic!("p>38 NUMERIC must build NumericVar, got {:?}", cols[2]);
+        };
+        assert!(w[0].is_none());
+        assert_eq!(
+            w[1].as_ref().map(ToString::to_string).as_deref(),
+            Some(wide),
+            "p>38 var value lost digits"
+        );
+    }
 
     /// `list_dates_with_rows` leaves out the empty epoch partition
     /// while `list_dates` keeps it (zero-row durability), on both

@@ -75,11 +75,15 @@ impl PartitionWriter {
                 for value in values {
                     if let Some(d) = value {
                         let record = d.to_var_blob();
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        column_write_fault_check()?;
                         blob.write_all(&record)?;
                         cur += record.len() as u64;
                     }
                     off_buf.extend_from_slice(&cur.to_le_bytes());
                 }
+                #[cfg(any(test, feature = "fault-inject"))]
+                column_write_fault_check()?;
                 self.columns[idx].write_all(&off_buf)?;
                 offsets_growth[idx] = values.len() as u64 * 8;
                 new_blob_lens[idx] = Some(cur);
@@ -98,26 +102,24 @@ impl PartitionWriter {
     }
 
     /// Flush userspace buffers to the OS (enough for mmap readers to see rows).
+    /// Blob bytes go first: an offsets entry that becomes visible before
+    /// its record would make a reader map a blob shorter than the span
+    /// the offsets claim (design §5.4).
     fn flush_buffers(&mut self) -> Result<()> {
-        for writer in &mut self.columns {
-            writer.flush()?;
-        }
         for blob in self.var_blobs.iter_mut().flatten() {
             blob.flush()?;
+        }
+        for writer in &mut self.columns {
+            writer.flush()?;
         }
         Ok(())
     }
 
-    /// Flush buffers and fsync every column file (offsets first, then
-    /// blobs: the blob must be durable before its offsets become
-    /// visible, design §5.4).
+    /// Flush buffers and fsync every column file. Variable numeric
+    /// blobs are synced BEFORE their offsets: an offset that becomes
+    /// durable must never point at blob bytes a crash could lose
+    /// (design §5.4).
     fn sync_all(&mut self) -> Result<()> {
-        for (writer, path) in self.columns.iter_mut().zip(self.paths.iter()) {
-            writer.flush()?;
-            writer.get_mut().sync_all()?;
-            crate::note_insert_fsync();
-            record_synced_file(path);
-        }
         for (blob, path) in self
             .var_blobs
             .iter_mut()
@@ -126,6 +128,12 @@ impl PartitionWriter {
         {
             blob.flush()?;
             blob.get_mut().sync_all()?;
+            crate::note_insert_fsync();
+            record_synced_file(path);
+        }
+        for (writer, path) in self.columns.iter_mut().zip(self.paths.iter()) {
+            writer.flush()?;
+            writer.get_mut().sync_all()?;
             crate::note_insert_fsync();
             record_synced_file(path);
         }
@@ -1063,6 +1071,19 @@ impl Table {
         }
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
+            if definition.is_variable_numeric() {
+                // Blob first, then offsets (design §5.4): a dirty
+                // eviction must not leave committed offsets pointing
+                // at blob bytes that were never made durable.
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &file_path.to_string_lossy(),
+                ));
+                if blob_path.exists() {
+                    let blob = OpenOptions::new().append(true).open(&blob_path)?;
+                    blob.sync_all()?;
+                    record_synced_file(&blob_path);
+                }
+            }
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
