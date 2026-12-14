@@ -402,6 +402,7 @@ pub fn execute_plan<'a>(
             LogicalPlan::Create { .. }
                 | LogicalPlan::Drop { .. }
                 | LogicalPlan::Insert(_)
+                | LogicalPlan::Delete { .. }
                 | LogicalPlan::Seal { .. }
                 | LogicalPlan::Alter(_)
                 | LogicalPlan::RenameTable { .. }
@@ -1026,17 +1027,19 @@ fn execute_delete(
         DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState,
     };
 
-    // Manual WAL mode (a server with a data directory, leader with no
-    // followers) is supported: the scan is shared and only the commit
-    // plumbing forks to a WAL marker (§7). Raft stays refused with the
-    // task-7 message until the pipeline flow lands.
-    if engine.is_raft_mode() {
-        return Err(Error::Unsupported(format!(
-            "DELETE FROM {table:?} is not available in replicated mode yet \
-             (standalone execution only)"
-        )));
-    }
+    // Standalone, manual WAL and Raft all share this scan (§7); only the
+    // commit plumbing forks. Raft proposes the single DeleteCommit through
+    // the write gate + pipeline barrier path (task 7), exactly like the
+    // other DDL writes; the applier owns the layout fence.
     let handle = engine.lookup_table(table)?;
+    // Nodes seal CLUSTER BY partitions on their own schedules, so row
+    // positions can differ between them, and a Raft node cannot yet
+    // resync when they do.
+    if engine.is_raft_mode() && handle.cluster_by().is_some() {
+        return Err(Error::Unsupported(
+            "DELETE on a CLUSTER BY table is not available in cluster mode yet".into(),
+        ));
+    }
     // CLUSTER BY tables are supported while serving replicas: row
     // positions are node-local, so a replica whose layout diverged is
     // fenced to a snapshot instead of applying bits to the wrong rows
@@ -1395,13 +1398,30 @@ fn execute_delete(
     })
 }
 
-/// Replicated (manual WAL) commit for a DELETE (design §§7–8). The
-/// per-partition successor bitmaps were computed by the shared scan;
-/// this logs ONE `DeleteCommit` frame (the durable point of no return)
-/// and applies it locally through the same path followers and startup
-/// replay use. The repl write lock serialises the layout recheck with
-/// the log+apply, so no seal/ALTER can move a descriptor between the
-/// check and the marker (§8.2 step 4).
+/// Best-effort removal of the bitmap files superseded by a committed
+/// DELETE (recovery's orphan-GC is the backstop, §18 step 5).
+fn gc_superseded_delete_bitmaps(staged: &[StagedDelete], txid: u64) {
+    for s in staged {
+        if s.prev_had_bitmap {
+            if let Some(prev_txid) = s.prev_txid {
+                if prev_txid != txid {
+                    let _ = std::fs::remove_file(
+                        s.part_root
+                            .join(crate::partition::deleted_bitmap_file_name(prev_txid)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Replicated (manual WAL or Raft) commit for a DELETE (design §§7–8).
+/// The per-partition successor bitmaps were computed by the shared scan;
+/// this commits ONE `DeleteCommit` record (the durable point of no
+/// return) and applies it locally through the same path followers and
+/// startup replay use. The transport's write gate serialises the layout
+/// recheck with the commit, so no seal/ALTER can move a descriptor
+/// between the check and the marker (§8.2 step 4).
 #[allow(clippy::too_many_arguments)]
 fn commit_delete_replicated(
     engine: &crate::Engine,
@@ -1417,30 +1437,33 @@ fn commit_delete_replicated(
     use crate::partition::{current_layout_desc, live_generation_name};
     use crate::repl::{DeletePartitionCommit, RecordKind};
 
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    if handle.is_retired()
-        || !engine
-            .lookup_table(table)
-            .is_ok_and(|h| Arc::ptr_eq(&h, handle))
-        || handle.schema_version() != schema_version
-    {
-        return Err(Error::SchemaChanged(format!(
-            "table {table:?} changed during DELETE; retry the statement"
-        )));
-    }
-    for s in staged {
-        if live_generation_name(&s.part_root) != s.pointer.gen_name
-            || current_layout_desc(&s.part_root)? != s.pointer.layout
+    // The layout/schema recheck is identical for both transports; the
+    // caller holds whichever gate serialises layout events (Raft write
+    // gate, or the manual repl write lock) while it runs.
+    let recheck = || -> Result<()> {
+        if handle.is_retired()
+            || !engine
+                .lookup_table(table)
+                .is_ok_and(|h| Arc::ptr_eq(&h, handle))
+            || handle.schema_version() != schema_version
         {
             return Err(Error::SchemaChanged(format!(
-                "table {table:?} partition {} changed layout during DELETE \
-                 (seal/ALTER raced the scan); retry the statement",
-                s.date
+                "table {table:?} changed during DELETE; retry the statement"
             )));
         }
-    }
-    check_token(cancel)?;
-    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+        for s in staged {
+            if live_generation_name(&s.part_root) != s.pointer.gen_name
+                || current_layout_desc(&s.part_root)? != s.pointer.layout
+            {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed layout during DELETE \
+                     (seal/ALTER raced the scan); retry the statement",
+                    s.date
+                )));
+            }
+        }
+        Ok(())
+    };
 
     let partitions: Vec<DeletePartitionCommit> = staged
         .iter()
@@ -1463,27 +1486,63 @@ fn commit_delete_replicated(
         now_ns,
         partitions,
     };
-    // `log_and_apply_locked` fsyncs the frame before local apply; a
-    // crash in between is healed by WAL replay (§18). No rollback is
-    // possible past the marker — a local apply failure poisons the
-    // node until restart, which replays the committed record.
+
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        // Raft (task 7): one DeleteCommit entry proposed through the
+        // same write-gate + pipeline-barrier path as CREATE/SEAL/ALTER.
+        // The barrier drains in-flight appends and the applied-through
+        // wait ensures the scan planned against an up-to-date catalog;
+        // the recheck under the gate aborts with 40001 if a logged
+        // seal/ALTER moved a descriptor during the scan. propose_blocking
+        // waits for commit AND local apply, so an acked DELETE is never
+        // lost and a failed proposal publishes nothing.
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        recheck()?;
+        for s in staged {
+            // The same holds for a partition clustered by hand. And
+            // another leader may have deleted from it since the scan,
+            // whose tombstones this bitmap would undo.
+            if s.pointer.layout != crate::partition::LayoutDesc::default() {
+                return Err(Error::Unsupported(format!(
+                    "DELETE on the clustered partition {} is not available in cluster mode yet",
+                    s.date
+                )));
+            }
+            let current = crate::partition::DeletedPointer::read_from(&s.part_root)?;
+            if current.map(|p| p.txid) != s.prev_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during DELETE; retry the statement",
+                    s.date
+                )));
+            }
+        }
+        check_token(cancel)?;
+        rt.propose_blocking(vec![kind])?;
+        gc_superseded_delete_bitmaps(staged, txid);
+        return Ok(QueryResult::Command {
+            tag: "DELETE".to_string(),
+            rows_affected: total_newly,
+        });
+    }
+
+    // Manual WAL leader: fsync the frame before local apply; a crash in
+    // between is healed by WAL replay (§18). No rollback is possible
+    // past the marker — a local apply failure poisons the node until
+    // restart, which replays the committed record.
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    recheck()?;
+    check_token(cancel)?;
+    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
     let rec = engine.log_and_apply_locked(kind)?;
     engine.wait_ack_mode(rec.seq)?;
 
-    // Best-effort GC of superseded bitmaps (recovery orphan-GC is the
-    // backstop, §18 step 5).
-    for s in staged {
-        if s.prev_had_bitmap {
-            if let Some(prev_txid) = s.prev_txid {
-                if prev_txid != txid {
-                    let _ = std::fs::remove_file(
-                        s.part_root
-                            .join(crate::partition::deleted_bitmap_file_name(prev_txid)),
-                    );
-                }
-            }
-        }
-    }
+    gc_superseded_delete_bitmaps(staged, txid);
     Ok(QueryResult::Command {
         tag: "DELETE".to_string(),
         rows_affected: total_newly,

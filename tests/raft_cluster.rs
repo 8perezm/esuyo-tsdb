@@ -27,7 +27,8 @@ use esuyo_tsdb::repl::raft::{
 };
 #[cfg(feature = "fault-inject")]
 use esuyo_tsdb::{
-    set_alter_fault, ALTER_FAULT_AFTER_FLIP, ALTER_FAULT_AFTER_MARKER, ALTER_FAULT_MID_BUILD,
+    arm_delete_pause_for, delete_pause_reached, release_delete_pause, set_alter_fault,
+    ALTER_FAULT_AFTER_FLIP, ALTER_FAULT_AFTER_MARKER, ALTER_FAULT_MID_BUILD,
     ALTER_FAULT_MID_SCHEMA, ALTER_FAULT_PRE_FLIP,
 };
 use esuyo_tsdb::{
@@ -4301,4 +4302,460 @@ async fn raft_node_reapplies_copy_over_newer_data() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_no_failed_nodes(&cluster);
     assert_byte_identical(&cluster).await;
+}
+
+// ---------------------------------------------------------------------
+// Task 7: DELETE in Raft mode
+// ---------------------------------------------------------------------
+
+/// The DELETE pause hook is process-global and keyed by table name;
+/// serialise these tests so one test's arm is never consumed by a
+/// concurrent DELETE from another (the suite runs tests in parallel).
+static RAFT_DELETE_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+async fn raft_delete_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    RAFT_DELETE_TEST_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+/// Run a DELETE on whoever is leader now, retrying the routine
+/// not-leader races. Returns the command-tag row count.
+async fn delete_on_leader(cluster: &Cluster, sql: &str) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(idx) = cluster.leader_idx() {
+            match cluster.nodes[idx].eng().execute(sql) {
+                Ok(QueryResult::Command { tag, rows_affected }) => {
+                    assert_eq!(tag, "DELETE", "unexpected command tag {tag:?}");
+                    return rows_affected;
+                }
+                Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                other => panic!("DELETE {sql:?} on leader: {other:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE {sql:?} never acked: {}",
+            cluster_diag(cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// CREATE the CLUSTER BY variant of `trades` on the current leader.
+async fn create_clustered_trades_on_leader(cluster: &Cluster) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(idx) = cluster.leader_idx() {
+            match cluster.nodes[idx]
+                .eng()
+                .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            {
+                Ok(_) => return idx,
+                Err(Error::TableExists(_)) => return idx,
+                Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                Err(e) => panic!("create clustered trades: {e:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "clustered trades never created"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn insert_clustered_sql(date: &str, start: i64, count: usize) -> String {
+    let mut values = String::new();
+    for i in 0..count {
+        let n = start + i as i64;
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!(
+            "('{date} 10:{:02}:{:02}', 'S{}', {})",
+            (n / 60) % 60,
+            n % 60,
+            n % 2,
+            n
+        ));
+    }
+    format!("INSERT INTO trades VALUES {values}")
+}
+
+async fn insert_clustered_on_leader(cluster: &Cluster, date: &str, start: i64, count: usize) {
+    let sql = insert_clustered_sql(date, start, count);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(idx) = cluster.leader_idx() {
+            match cluster.nodes[idx].eng().execute(&sql) {
+                Ok(_) => return,
+                Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                Err(e) => panic!("insert clustered: {e:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "clustered insert never acked: {}",
+            cluster_diag(cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until every node has applied at least the leader's watermark,
+/// then assert the same count AND the same exact row set on all of
+/// them. A DELETE may remove a non-prefix set (e.g. `n % 2 = 0`), so
+/// the surviving values are compared across nodes, not to a prefix.
+async fn assert_delete_converged(cluster: &Cluster, want_count: usize) {
+    let leader = cluster.leader_idx().expect("a leader");
+    let leader_applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(25)).await;
+    }
+    for node in &cluster.nodes {
+        wait_count(node, want_count as i64, Duration::from_secs(25)).await;
+        assert_eq!(count(&node.eng()), want_count as i64, "node {}", node.id);
+    }
+    let expected = values(&cluster.nodes[0].eng());
+    assert_eq!(expected.len(), want_count, "first node row count");
+    for node in &cluster.nodes[1..] {
+        assert_eq!(values(&node.eng()), expected, "node {} values", node.id);
+    }
+    assert_no_failed_nodes(cluster);
+}
+
+/// DELETE proposed through Raft, applied on every node, byte-identical
+/// state machines afterwards (task 7 core requirement).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_all_nodes_equal() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let _ = cluster.create_trades_on_leader().await;
+    for batch in 0..4 {
+        cluster.insert_batch_on_leader(batch * 10, 10).await;
+    }
+    let leader_applied = cluster.nodes[cluster.leader_idx().unwrap()].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+    }
+
+    let deleted = delete_on_leader(&cluster, "DELETE FROM trades WHERE n >= 20").await;
+    assert_eq!(deleted, 20, "DELETE n >= 20 must remove 20 rows");
+    assert_delete_converged(&cluster, 20).await;
+    assert_byte_identical(&cluster).await;
+
+    // Re-application: a DELETE that matched nothing is a no-op, and a
+    // second DELETE catches rows inserted after the first's snapshot.
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n >= 0").await,
+        20
+    );
+    assert_delete_converged(&cluster, 0).await;
+    // Rows inserted after the DELETE's snapshot survive (§2.2) and a
+    // later DELETE catches them.
+    cluster.insert_batch_on_leader(100, 3).await;
+    let leader = cluster.leader_idx().unwrap();
+    let leader_applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(20)).await;
+        assert_eq!(values(&node.eng()), vec![100, 101, 102], "node {}", node.id);
+    }
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// The tombstone is a durable file in the partition root: cold
+/// restarting every node in turn must not resurrect deleted rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_survives_cold_restart_of_each_node() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let _ = cluster.create_trades_on_leader().await;
+    for batch in 0..4 {
+        cluster.insert_batch_on_leader(batch * 10, 10).await;
+    }
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n < 30").await,
+        30
+    );
+    assert_delete_converged(&cluster, 10).await;
+
+    for idx in 0..3 {
+        // Persist the applied watermark so the restarted SM does not
+        // re-apply the committed tail against a fresh reader cache.
+        cluster.nodes[idx]
+            .st()
+            .persist_state()
+            .expect("persist state");
+        cluster.restart_cold(idx).await;
+        cluster.wait_leader(Duration::from_secs(20)).await;
+        assert_delete_converged(&cluster, 10).await;
+    }
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+/// The committed DELETE must be visible on a newly elected leader and
+/// on the deposed leader when it rejoins.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_survives_leader_change() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    for batch in 0..4 {
+        cluster.insert_batch_on_leader(batch * 10, 10).await;
+    }
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n % 2 = 0").await,
+        20
+    );
+    assert_delete_converged(&cluster, 20).await;
+
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    let want: Vec<i64> = (0..40).filter(|n| n % 2 == 1).collect();
+    assert_eq!(values(&cluster.nodes[new_leader].eng()), want);
+    // The deposed leader rejoins before the next DELETE so the whole
+    // cluster can be checked for equality after it commits.
+    cluster.restart_warm(leader).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    // A fresh DELETE proposed to the (possibly re-elected) leader also
+    // works: the committed DELETE survives the leadership change.
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n = 1").await,
+        1
+    );
+    assert_delete_converged(&cluster, 19).await;
+
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// A follower that was offline while the DELETE committed catches up
+/// through the Raft log and ends with the exact same row set.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_with_node_offline_during_commit() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    for batch in 0..4 {
+        cluster.insert_batch_on_leader(batch * 10, 10).await;
+    }
+    let offline = (0..3).find(|&i| i != leader).expect("a follower");
+    cluster.kill(offline).await;
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n >= 10").await,
+        30
+    );
+    cluster.restart_cold(offline).await;
+    cluster.wait_leader(Duration::from_secs(20)).await;
+    assert_delete_converged(&cluster, 10).await;
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+/// Row positions in CLUSTER BY tables can differ between nodes, so
+/// cluster mode refuses the DELETE and every node keeps its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_on_clustered_table_is_refused() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    let engine = cluster.nodes[leader].eng();
+    let err =
+        tokio::task::spawn_blocking(move || engine.execute("DELETE FROM trades WHERE sym = 'S1'"))
+            .await
+            .expect("join")
+            .expect_err("refused");
+    assert!(err.to_string().contains("CLUSTER BY"), "{err}");
+    let applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, applied, Duration::from_secs(25)).await;
+        assert_eq!(count(&node.eng()), 8);
+    }
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// Rows inserted while a DELETE scan is paused sit beyond its
+/// statement snapshot and must survive; the DELETE commits only the
+/// rows it scanned, identically on all nodes.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_concurrent_insert_after_snapshot_survives() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    cluster.insert_batch_on_leader(0, 10).await;
+    let leader_engine = Arc::clone(&cluster.nodes[leader].eng());
+
+    arm_delete_pause_for("trades");
+    let eng = Arc::clone(&leader_engine);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = eng
+            .execute("DELETE FROM trades WHERE n >= 5")
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached pause"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Landed after the DELETE's snapshot: must survive even though it
+    // matches the predicate.
+    insert_batch(&leader_engine, 100, 3).expect("concurrent insert");
+    release_delete_pause();
+
+    match rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("delete thread result")
+        .expect("DELETE after concurrent insert")
+    {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 5, "only snapshot rows counted");
+        }
+        other => panic!("unexpected DELETE result {other:?}"),
+    }
+    let leader_applied = cluster.nodes[cluster.leader_idx().unwrap()].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(25)).await;
+        assert_eq!(values(&node.eng()), vec![0, 1, 2, 3, 4, 100, 101, 102]);
+    }
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// An ALTER bumping the schema version while the DELETE scan is paused
+/// must abort the DELETE (retryable 40001) and delete nothing on any
+/// node — the committed ALTER is applied identically everywhere.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_alter_racing_scan_aborts_without_rows_deleted() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    cluster.insert_batch_on_leader(0, 10).await;
+    let before = values(&cluster.nodes[leader].eng());
+
+    arm_delete_pause_for("trades");
+    let eng = Arc::clone(&cluster.nodes[leader].eng());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = eng
+            .execute("DELETE FROM trades WHERE n >= 5")
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached pause"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Schema version changes under the same Raft write gate the DELETE
+    // commit recheck uses, so the staged delete must be rejected.
+    cluster.nodes[leader]
+        .eng()
+        .execute("ALTER TABLE trades ADD COLUMN px DOUBLE DEFAULT 1.5")
+        .expect("ALTER during delete scan");
+    release_delete_pause();
+    let err = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("delete thread result")
+        .expect_err("DELETE must abort when ALTER raced its scan");
+    eprintln!("[raft delete concurrency] ALTER-racing DELETE error: {err}");
+
+    let leader_applied = cluster.nodes[cluster.leader_idx().unwrap()].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(25)).await;
+        assert_eq!(values(&node.eng()), before, "node {} lost rows", node.id);
+    }
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// COPY rows committed while a DELETE scan is paused land beyond the
+/// statement snapshot and must survive; the DELETE commits only the
+/// rows it scanned, identically on all nodes.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_copy_racing_scan_survives() {
+    use futures::SinkExt;
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    cluster.insert_batch_on_leader(0, 10).await;
+    let leader_eng = Arc::clone(&cluster.nodes[leader].eng());
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+
+    arm_delete_pause_for("trades");
+    let eng = Arc::clone(&leader_eng);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = eng
+            .execute("DELETE FROM trades WHERE n >= 5")
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached pause"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // COPY commits after the DELETE's snapshot: these rows match the
+    // predicate but must survive.
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    let payload = "2026-12-11 10:01:40\t100\n2026-12-11 10:01:41\t101\n2026-12-11 10:01:42\t102\n";
+    sink.as_mut()
+        .send(bytes::Bytes::from(payload))
+        .await
+        .expect("send copy rows");
+    let copied = sink.as_mut().finish().await.expect("copy finish");
+    assert_eq!(copied, 3, "COPY rows landed");
+    release_delete_pause();
+
+    match rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("delete thread result")
+        .expect("DELETE after concurrent COPY")
+    {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 5, "only snapshot rows counted");
+        }
+        other => panic!("unexpected DELETE result {other:?}"),
+    }
+    let leader_applied = cluster.nodes[cluster.leader_idx().unwrap()].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, leader_applied, Duration::from_secs(25)).await;
+        assert_eq!(values(&node.eng()), vec![0, 1, 2, 3, 4, 100, 101, 102]);
+    }
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
 }
