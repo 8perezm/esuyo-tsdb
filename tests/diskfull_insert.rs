@@ -183,43 +183,91 @@ fn symbol_dictionary_flush_enospc_is_clean() {
     assert_eq!(syms(&engine), vec!["AAPL", "BRAND-NEW-SYMBOL"]);
 }
 
-/// WAL fsync ENOSPC on the replicated leader: the statement fails as
-/// disk-full, applies no rows, logs no record (so restart cannot
-/// resurrect it), and the same INSERT succeeds after the fault clears.
+/// WAL fsync ENOSPC on the replicated leader under group commit: the
+/// record was already logged (the pipelined submit indexed it) before
+/// the shared fsync wave failed, so the failure is NOT a clean
+/// disk-full error — the statement is `OutcomeUnknown` and the node
+/// is poisoned until restart. The retained record is never applied
+/// or visible in the poisoned process (and a retry there is refused
+/// as poisoned before logging, never a clean success), but a restart
+/// replays exactly the retained records: restart consistency is
+/// "every acknowledged row,
+/// plus exactly the logged-but-unacknowledged OutcomeUnknown rows".
 #[test]
-fn wal_fsync_enospc_neither_applies_nor_replays() {
+fn wal_fsync_enospc_after_logging_is_outcome_unknown_and_replays_after_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let sql = "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'MSFT', 2.0)";
+    let retained_rows: i64;
     {
         let (engine, state) = repl_open(&root, "wal-enospc");
         engine
             .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
             .expect("create");
-        let before = state.wal().expect("wal").last_seq();
-        state.wal().expect("wal").set_fault_fsync(true);
+        let wal = state.wal().expect("wal");
+        let before = wal.last_seq();
+        wal.set_fault_fsync(true);
         let err = engine
             .execute(sql)
             .expect_err("WAL fsync ENOSPC must fail INSERT");
-        state.wal().expect("wal").set_fault_fsync(false);
+        wal.set_fault_fsync(false);
 
         assert!(
-            is_disk_full(&err),
-            "WAL fsync ENOSPC must map to 53100, got {err:?}"
+            matches!(&err, Error::OutcomeUnknown(m) if m.contains("poisoned")),
+            "fsync failure after logging must be OutcomeUnknown + poisoned, got {err:?}"
         );
-        assert_eq!(count(&engine), 0, "row with unsynced WAL became visible");
-        assert_eq!(
-            state.wal().expect("wal").last_seq(),
-            before,
-            "failed statement logged a record"
+        assert_eq!(count(&engine), 0, "unapplied retained row became visible");
+        assert!(
+            state.apply_poison().is_some(),
+            "fsync wave failure must poison the node until restart"
+        );
+        assert!(
+            wal.last_seq() > before,
+            "the logged-but-unsynced record must be retained, not truncated"
         );
 
-        engine.execute(sql).expect("retry after WAL fault clears");
-        assert_eq!(count(&engine), 1);
+        // Retry in the poisoned process: refused before logging (the
+        // poisoned-apply ReadOnlyReplica), never a clean success,
+        // never visible.
+        let err2 = engine
+            .execute(sql)
+            .expect_err("poisoned node must not accept the retry cleanly");
+        assert!(
+            matches!(&err2, Error::OutcomeUnknown(_))
+                || matches!(&err2, Error::ReadOnlyReplica(m) if m.contains("poisoned")),
+            "retry on a poisoned node must be OutcomeUnknown or a poisoned refusal, got {err2:?}"
+        );
+        assert_eq!(count(&engine), 0, "poisoned retry became visible");
+        retained_rows = (wal.last_seq() - before) as i64;
+        assert!(retained_rows >= 1, "at least the first record is retained");
     }
+    // Restart: replay applies exactly the retained records — no fewer
+    // (the OutcomeUnknown row(s) reconcile), no duplicates beyond the
+    // logged copies — and the node is healthy again.
     let (engine, state) = repl_open(&root, "wal-enospc");
-    assert_eq!(count(&engine), 1, "restart resurrected the failed INSERT");
+    assert_eq!(
+        count(&engine),
+        retained_rows,
+        "restart must replay exactly the retained records"
+    );
+    assert_eq!(
+        syms(&engine),
+        vec!["MSFT".to_string(); retained_rows as usize]
+    );
     assert_eq!(state.applied_seq(), state.wal().expect("wal").last_seq());
+    assert!(state.apply_poison().is_none(), "restart clears the poison");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00', 'NVDA', 3.0)")
+        .expect("node must accept writes again after restart");
+    assert_eq!(count(&engine), retained_rows + 1);
+    drop(engine);
+    drop(state);
+    let (engine, _state) = repl_open(&root, "wal-enospc");
+    assert_eq!(
+        count(&engine),
+        retained_rows + 1,
+        "post-restart write survives"
+    );
 }
 
 /// WAL compaction: ENOSPC on the post-deletion directory sync must

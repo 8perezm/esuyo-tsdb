@@ -30,8 +30,10 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
 
 /// Collect the `(table, date)` partitions a plain INSERT-path record
-/// touches. Returns `true` only for an `Append` or a `Batch` made solely
-/// of Appends, so the caller can use the cheap partition-scoped seal
+/// touches. Returns `true` only for an `Append` (or a `Batch` made
+/// solely of Appends plus layout-neutral `SeqAlloc`/`Noop` entries —
+/// the pipelined submit prepends `SeqAlloc` marks to its Append
+/// batch), so the caller can use the cheap partition-scoped seal
 /// barrier instead of the coarse `wait_all`. A record with any other
 /// entry kind (`SealPartition`, `DeleteCommit`, transactions, schema
 /// changes, …) falls back to `wait_all` because it can change layout
@@ -42,12 +44,89 @@ fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> b
             out.push((table.clone(), *date));
             true
         }
+        // Layout-neutral bookkeeping: a SeqAlloc apply is a max-set on
+        // the sequence high-water mark and touches no rows or files.
+        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
         RecordKind::Batch { entries } => entries.iter().all(|e| collect_insert_targets(e, out)),
         _ => false,
     }
 }
 
+/// Whether sealing `date` could VACUUM live tombstones out of it
+/// (shrinking its physical row count): a clustered disk partition,
+/// not already carrying a sealed body (a seal round skips those),
+/// with live tombstones the seal would filter. On replicated nodes
+/// sealing happens ONLY through logged `SealPartition` records, and
+/// every seal-logging path drains the pipeline (barrier) before
+/// logging, so no pipelined reservation can span a vacuum; this
+/// detector backs the post-seal checkpoint in
+/// `apply_log_record_inner` (replaying pre-seal appends into the
+/// vacuumed tree would be positional nonsense).
+pub(crate) fn auto_seal_vacuum_risk(handle: &TableHandle, date: Date) -> bool {
+    if handle.is_in_memory() {
+        return false;
+    }
+    if handle.seal_column_for_date(date).is_none() {
+        return false;
+    }
+    let snaps = handle.disk_snapshots_grouped(&[date]);
+    let Some(Ok(snap)) = snaps.first() else {
+        return false;
+    };
+    if !snap.deleted.as_ref().is_some_and(|d| d.deleted_count > 0) {
+        return false;
+    }
+    !matches!(snap.partition.cluster_parted_index(), Ok(Some(_)))
+}
+
+/// RAII completion ticket for one pipelined submission: completes the
+/// in-flight count exactly once on drop unless already disarmed by an
+/// explicit completion, so a panic (or any future early `?`) between
+/// submission and completion can never strand `pipeline_in_flight`
+/// and hang every later barrier.
+struct PipelineTicketGuard {
+    state: Arc<crate::repl::state::ReplState>,
+    done: bool,
+}
+
+impl Drop for PipelineTicketGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.state.pipeline_complete();
+        }
+    }
+}
+
 impl crate::Engine {
+    /// Partitions a record could VACUUM (seal away tombstoned rows).
+    /// Replaying appends that precede such a seal into the already-
+    /// vacuumed tree is not positional any more — the rows are gone —
+    /// so the seal's apply must checkpoint `applied_seq` past those
+    /// appends (see `apply_log_record_inner`). Unsealed, tombstoned,
+    /// clustered disk partitions are the only ones a seal can shrink.
+    fn vacuum_watch(&self, kind: &RecordKind) -> Vec<(Arc<TableHandle>, Date)> {
+        let mut out: Vec<(Arc<TableHandle>, Date)> = Vec::new();
+        let mut watch = |table: &str, date: Date| {
+            if let Ok(handle) = self.lookup_table(table) {
+                if auto_seal_vacuum_risk(&handle, date) {
+                    out.push((handle, date));
+                }
+            }
+        };
+        // Only logged seal records need this: pipelined appends
+        // apply in WAL order and never seal by themselves (logged
+        // sealing), and every seal-logging path drains the pipeline
+        // (barrier) before logging, so no reservation spans a
+        // vacuum. Probing on every append would stat column files
+        // on the hot path.
+        match kind {
+            RecordKind::SealPartition { table, date }
+            | RecordKind::ClosePartition { table, date } => watch(table, *date),
+            _ => {}
+        }
+        out
+    }
+
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
     pub fn apply_log_record(&self, record: &LogRecord) -> Result<()> {
@@ -81,28 +160,47 @@ impl crate::Engine {
             return Err(self.write_ban_error());
         }
         let _gate = state.as_ref().map(|s| s.snapshot_gate_read());
-        // Determinism barrier: a `SealPartition` record at an earlier
-        // log position scheduled a background build on this node; before
-        // applying a record whose row positions depend on that partition's
-        // layout, wait for the seal of the SAME partition to publish. The
-        // build runs off the apply path, but the layout seen at each log
-        // position is identical on the leader and every follower. Only a
-        // short publish is waited for; no record blocks on the expensive
-        // permutation itself.
+        // Watch partitions this record might vacuum: a filtering seal
+        // removes rows, so replay of earlier appends into the sealed
+        // tree would false-diverge. Checkpoint after apply if one did.
+        let vacuum_watch = self.vacuum_watch(&record.kind);
+        // Background-seal determinism barrier. A `SealPartition`
+        // record at an earlier log position only SCHEDULED a build on
+        // this node; the publish (generation flip, and tombstone
+        // vacuum when live) lands asynchronously. `start_row`s in the
+        // log are canonical WAL coordinates: the physical count a
+        // record addresses is the count AFTER every prior seal at its
+        // log position (the synchronous-seal semantics). Two cases:
         //
-        // The barrier is partition-scoped on the INSERT hot path: an
-        // Append to day 11 must not wait on a seal of day 10 (different
-        // physical rows). Non-INSERT layout-sensitive records (DELETE,
-        // transactions, schema changes) use the coarse `wait_all`, since
-        // they can span partitions and are not latency-critical.
+        // * INSERT-path records wait only for a pending VACUUMING seal
+        //   of the exact `(table, date)` partitions they touch. A
+        //   non-vacuum seal leaves the physical count unchanged (it
+        //   only permutes the body), so an Append may land before the
+        //   publish (merged as tail) or after it (appended as tail)
+        //   with identical bytes — and a rollover burst into the new
+        //   day never waits on the old day's build at all. A vacuuming
+        //   seal shrinks the count, so same-partition appends must
+        //   apply after it publishes — exactly what the leader's
+        //   reservation side waits for too (see `exec.rs`
+        //   `wait_pending_vacuum` at the reserve sites), so no publish
+        //   ever falls between a reservation and its apply.
+        // * Every other record (DELETE, transactions, schema changes,
+        //   seal records themselves) waits for all in-flight seals to
+        //   settle: their positions/layouts are computed against the
+        //   settled post-seal generation.
+        //
+        // Both waits settle fully (no timeout escape): proceeding on
+        // a timeout would apply positions against the wrong layout.
+        // Append apply never seals by itself on a replicated node:
+        // sealing happens only by applying logged SealPartition /
+        // ClosePartition records, and every seal-logging path drains
+        // the pipeline (barrier) before logging (see `vacuum_watch`).
         if let Some(root) = self.root() {
-            let timeout = std::time::Duration::from_secs(30);
-            let mut targets: Vec<(String, crate::types::Date)> = Vec::new();
-            let insert_record = collect_insert_targets(&record.kind, &mut targets);
-            if insert_record {
-                crate::bg_seal::wait_partitions(root, &targets, timeout);
+            let mut targets: Vec<(String, Date)> = Vec::new();
+            if collect_insert_targets(&record.kind, &mut targets) {
+                crate::bg_seal::wait_pending_vacuum(root, &targets);
             } else {
-                crate::bg_seal::wait_all(root, timeout);
+                crate::bg_seal::wait_all_settled(root);
             }
         }
         // One statement, one log record: entries apply in order
@@ -176,8 +274,12 @@ impl crate::Engine {
         // DeleteCommit — checkpointing here covers every filtering
         // seal. The WAL still owns durability: this is a lag reducer,
         // not a per-record state fsync (§18 / `checkpoint_applied`).
+        let vacuumed = vacuum_watch
+            .iter()
+            .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
         if removes_a_table_name(&record.kind)
             || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+            || vacuumed
         {
             self.checkpoint_applied()?;
         }
@@ -631,7 +733,12 @@ impl crate::Engine {
                             // short on every node; the streaming rewrite
                             // runs off the apply path (bg-seal module).
                             // Replicas still seal only through the log.
-                            crate::bg_seal::schedule_handle(Arc::clone(&handle), *date, false)?;
+                            crate::bg_seal::schedule_handle_at(
+                                Arc::clone(&handle),
+                                *date,
+                                false,
+                                record_seq,
+                            )?;
                         }
                         Err(e) => eprintln!(
                             "[repl] skipping invalid SealPartition for {table:?} at {date}: {e}"
@@ -1012,6 +1119,7 @@ impl crate::Engine {
                 | ColumnData::Float(_)
                 | ColumnData::Numeric8(_)
                 | ColumnData::Numeric16(_)
+                | ColumnData::NumericVar(_)
                 | ColumnData::Timestamp(_) => {}
                 ColumnData::Symbol(_) => {
                     return Err(Error::CorruptLog(
@@ -1751,6 +1859,12 @@ impl crate::Engine {
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
                 self.sequences.mark_logged(&ops);
+                // Keep the WAL bounded even when every follower is dead:
+                // startup replay is too early to help a long-running
+                // leader. Throttled to at most one directory scan/second.
+                if !raft_mode {
+                    state.maybe_apply_retention();
+                }
                 Ok(record)
             }
             Err(e) => {
@@ -2051,8 +2165,247 @@ impl crate::Engine {
 
     /// Log and apply with the write lock taken (admin/promote paths).
     pub fn log_and_apply(&self, kind: RecordKind) -> Result<LogRecord> {
+        // Serial writer: barrier first so no pipelined INSERT record
+        // can sit appended-but-unapplied ahead of this record (the
+        // follower would apply them in WAL order, the leader would
+        // not — divergence).
+        let state = self.replication();
+        let _barrier = match &state {
+            Some(s) => Some(s.pipeline_barrier_begin()?),
+            None => None,
+        };
         let _lock = self.repl_write_lock().lock();
         self.log_and_apply_locked(kind)
+    }
+
+    /// Submit one pipelined INSERT statement to the WAL
+    /// (`docs/GROUP-COMMIT-DESIGN.md` §3.2 steps 1–2): reserve
+    /// positional `start_row`s, preflight, prepend pending `SeqAlloc`
+    /// marks and append the frame WITHOUT waiting for the fsync.
+    /// The caller MUST hold the pipeline submit lock (so WAL seq
+    /// order equals reservation order) and MUST drop it before
+    /// [`Self::pipeline_finish_insert`].
+    ///
+    /// Failure rule (design §3.2 step 4, PostgreSQL-style): a
+    /// preflight failure, or a WAL append failure that indexed
+    /// nothing (`wal.last_seq()` unchanged), rewinds the reservation
+    /// and returns the clean error — nothing was logged, the
+    /// statement is retryable, and the next submit reseeds/reuses
+    /// the counters. A failure after the record was indexed poisons
+    /// the pipeline and the node and returns
+    /// [`Error::OutcomeUnknown`]; the record is retained (later
+    /// frames may already follow it, so truncation is unsafe).
+    pub(crate) fn pipeline_submit_insert(
+        &self,
+        table: &str,
+        partitions: Vec<(Date, Vec<ColumnData>)>,
+    ) -> Result<LogRecord> {
+        let state = self
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let wal = state
+            .wal()
+            .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let handle = self.lookup_table(table)?;
+        // Canonical-coordinate seed barrier: a VACUUMING seal of a
+        // touched partition scheduled between the caller's pre-wait
+        // and this submit must publish before the seed below reads
+        // the physical count, or the reservation would name
+        // pre-vacuum positions the apply barrier then (correctly)
+        // refuses. The caller holds the submit lock here; waiting
+        // under it is the rare raced case only (the pre-wait in
+        // `exec.rs` covers the common one without holding the lock),
+        // and the publish never needs the submit lock.
+        if let Some(root) = self.root() {
+            let targets: Vec<(String, Date)> = partitions
+                .iter()
+                .map(|(d, _)| (table.to_string(), *d))
+                .collect();
+            crate::bg_seal::wait_pending_vacuum(root, &targets);
+        }
+        let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
+        for (date, columns) in &partitions {
+            let rows = columns.first().map_or(0, ColumnData::len) as u64;
+            let seed = handle.physical_row_count_for_date(*date)? as u64;
+            specs.push((table.to_string(), *date, rows, seed));
+        }
+        let starts = state.pipeline_reserve(&specs);
+        let reservations: Vec<(String, Date, u64)> = specs
+            .iter()
+            .map(|(t, d, rows, _)| (t.clone(), *d, *rows))
+            .collect();
+        // Build the Append entries with the reserved starts.
+        let mut appends: Vec<RecordKind> = Vec::with_capacity(partitions.len());
+        for ((date, columns), start_row) in partitions.into_iter().zip(starts) {
+            appends.push(RecordKind::Append {
+                table: table.to_string(),
+                date,
+                start_row,
+                columns,
+            });
+        }
+        // SeqAlloc marks: snapshot under the submit lock, prepend to
+        // the batch, and only mark logged once the frame is indexed.
+        // A duplicate mark (two in-flight statements from the same
+        // block) is safe: apply is idempotent max-set.
+        let marks = self.sequences.pending();
+        let kind = if marks.is_empty() && appends.len() == 1 {
+            appends.into_iter().next().unwrap_or(RecordKind::Noop)
+        } else {
+            let mut entries: Vec<RecordKind> =
+                marks.iter().copied().map(|op| op.into_record()).collect();
+            entries.extend(appends);
+            RecordKind::Batch { entries }
+        };
+        // Preflight exactly as the serial path (deterministic
+        // failures surface before anything is logged).
+        if let Err(e) = self.preflight_appends(&kind) {
+            state.pipeline_rewind(&reservations);
+            return Err(e);
+        }
+        let prev_last = wal.last_seq();
+        match wal.append_no_wait(kind, state.term()) {
+            Ok(record) => {
+                self.sequences.mark_logged(&marks);
+                state.pipeline_note_submitted(record.seq);
+                Ok(record)
+            }
+            Err(e) => {
+                if wal.last_seq() == prev_last {
+                    // Nothing indexed: clean failure, rewind.
+                    state.pipeline_rewind(&reservations);
+                    Err(e)
+                } else {
+                    // Indexed but failed (e.g. Always + fsync fault):
+                    // the record stays in the WAL; poison the node
+                    // and report outcome-unknown. In-flight count is
+                    // completed here (no ticket is handed out).
+                    state.poison_apply(format!(
+                        "pipelined wal append failed ({e}) after indexing seq {}; \
+                         record retained unapplied",
+                        prev_last + 1
+                    ));
+                    state.pipeline_complete();
+                    Err(Error::OutcomeUnknown(format!(
+                        "wal append failed ({e}); outcome unknown: record seq {} was \
+                         indexed but not synced; record retained unapplied; node \
+                         poisoned until restart",
+                        prev_last + 1
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Finish one pipelined INSERT submitted by
+    /// [`Self::pipeline_submit_insert`] (`docs/GROUP-COMMIT-DESIGN.md`
+    /// §3.2 steps 2–4): wait for the shared group fsync, wait for the
+    /// apply turn, then apply under `repl_write_lock` in WAL order.
+    /// Holds NO submit lock, so concurrent submitters keep feeding
+    /// the fsync wave. Any failure after logging poisons the node
+    /// and returns [`Error::OutcomeUnknown`] for this statement;
+    /// every other in-flight statement of the wave observes the
+    /// poison at its fsync/turn wait and also returns
+    /// OutcomeUnknown — no success is ever reported for a record
+    /// that was not applied. Returns the record's seq on success
+    /// (the caller then runs the ack-mode wait off-lock).
+    pub(crate) fn pipeline_finish_insert(&self, record: LogRecord) -> Result<u64> {
+        // No seal can land between this statement's reservation and
+        // its apply: every seal-logging path takes the pipeline
+        // barrier (draining this statement) before logging its seal
+        // record, and append apply itself never seals.
+        let seq = self.pipeline_finish_insert_inner(record)?;
+        // Idle drain: with nothing in flight, drop the positional
+        // counters (under the submit lock, holding no other lock —
+        // the documented order is submit → repl_write, and the
+        // finisher's ticket already completed inside the inner call).
+        // The next submission then reseeds from current physical
+        // counts, including any shrink a logged seal's vacuum
+        // caused while this pipeline was busy; a barrier in
+        // between would have cleared them anyway, this just does not
+        // wait for one. Busy pipelines skip the clear untouched.
+        if let Some(state) = self.replication() {
+            let _submit = state.pipeline_submit_lock();
+            state.pipeline_clear_if_idle();
+        }
+        Ok(seq)
+    }
+
+    fn pipeline_finish_insert_inner(&self, record: LogRecord) -> Result<u64> {
+        let state = self
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let wal = state
+            .wal()
+            .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        // Exactly-once completion ticket: every exit below disarms it
+        // after completing explicitly; a panic between submission and
+        // completion still completes on unwind instead of stranding
+        // the in-flight count (later barriers would hang on it).
+        let mut ticket = PipelineTicketGuard {
+            state: Arc::clone(&state),
+            done: false,
+        };
+        // Shared group fsync (off-lock).
+        if let Err(e) = wal.wait_synced_through(record.seq) {
+            state.poison_apply(format!(
+                "pipelined wal fsync failed ({e}) for seq {}; records retained \
+                 unapplied",
+                record.seq
+            ));
+            state.pipeline_complete();
+            ticket.done = true;
+            return Err(Error::OutcomeUnknown(format!(
+                "wal fsync failed ({e}); outcome unknown: seq {} may or may not \
+                 be durable; node poisoned until restart",
+                record.seq
+            )));
+        }
+        // Apply turn (off-lock): all earlier records applied first,
+        // so dictionary assignment and visibility stay in WAL order.
+        if let Err(e) = state.wait_pipeline_turn(record.seq) {
+            state.pipeline_complete();
+            ticket.done = true;
+            return Err(e);
+        }
+        let _lock = self.repl_write_lock().lock();
+        if let Some(reason) = state.apply_poison() {
+            state.pipeline_complete();
+            ticket.done = true;
+            return Err(Error::OutcomeUnknown(format!(
+                "apply not attempted for seq {}: leader apply state poisoned \
+                 ({reason}); outcome unknown, restart required",
+                record.seq
+            )));
+        }
+        match self.apply_log_record_inner(&record, true) {
+            Ok(()) => {
+                state.pipeline_complete();
+                ticket.done = true;
+                // Keep the WAL bounded with a dead follower, as the
+                // serial path does. Later records still in flight are
+                // above `applied_seq`, which retention never drops.
+                state.maybe_apply_retention();
+                Ok(record.seq)
+            }
+            Err(e) => {
+                state.poison_apply(format!(
+                    "pipelined apply failed for seq {}: {e}",
+                    record.seq
+                ));
+                state.pipeline_complete();
+                ticket.done = true;
+                Err(Error::OutcomeUnknown(format!(
+                    "apply failed ({e}); outcome unknown: record seq {} retained \
+                     unapplied in WAL order; node poisoned until restart; \
+                     re-read and reconcile after restart",
+                    record.seq
+                )))
+            }
+        }
     }
 
     /// Wait for the configured ack mode for `seq` (leader write path).
@@ -2095,6 +2448,7 @@ impl crate::Engine {
                 "cannot promote while a layout fence requires a snapshot resync".into(),
             ));
         }
+        let _barrier = state.pipeline_barrier_begin()?;
         let _lock = self.repl_write_lock().lock();
         let term = state.bump_term()?;
         state.set_role(crate::repl::Role::Leader)?;
@@ -2120,6 +2474,7 @@ impl crate::Engine {
                 "manual demote is disabled in raft mode; leader election is automatic".into(),
             ));
         }
+        let _barrier = state.pipeline_barrier_begin()?;
         let _lock = self.repl_write_lock().lock();
         if let Some(a) = leader_addr {
             state.set_leader_addr(Some(a))?;
@@ -2157,6 +2512,7 @@ impl crate::Engine {
         }
         if let Some(state) = self.replication() {
             if state.wal().is_some() {
+                let _barrier = state.pipeline_barrier_begin()?;
                 let _lock = self.repl_write_lock().lock();
                 if !state.is_write_allowed() {
                     return Err(state.read_only_error());
@@ -2198,7 +2554,7 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
 
 /// Write out every dirty page of the filesystem holding `root`.
 /// v1 targets Linux; elsewhere this does nothing.
-fn sync_filesystem(root: &std::path::Path) -> Result<()> {
+pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -2266,6 +2622,9 @@ enum CellKey {
     /// Numeric coefficient at the column scale (`None` = NULL); the
     /// tier is fixed per column, so raw coefficients compare equal.
     Numeric(Option<i128>),
+    /// Variable-tier numeric value, canonicalised to a value-key
+    /// string (unbounded coefficients do not fit `i128`).
+    NumericBig(Option<String>),
 }
 
 /// Canonical bits for a float cell: all NaNs (the float NULL) collapse
@@ -2365,6 +2724,10 @@ fn record_row_keys(
                     .get(r)
                     .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x)))
                     .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::NumericVar(v) => v
+                    .get(r)
+                    .map(|d| CellKey::NumericBig(d.as_ref().map(|x| x.canonical_key())))
+                    .ok_or_else(|| missing_cell(ci, r))?,
                 ColumnData::Symbol(v) => v
                     .get(r)
                     .map(|&x| sym_cell_key(x))
@@ -2406,6 +2769,9 @@ fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
         MemColumn::Numeric16 { coeff, .. } => coeff
             .get(row)
             .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x))),
+        MemColumn::NumericVar { values, .. } => values
+            .get(row)
+            .map(|d| CellKey::NumericBig(d.as_ref().map(|x| x.canonical_key()))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }
@@ -2431,6 +2797,20 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
         ColumnSlice::Numeric16 { coeff, .. } => coeff
             .get(row)
             .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x))),
+        ColumnSlice::NumericVar { offsets, blob } => {
+            let (Some(&lo), Some(&hi)) = (offsets.get(row), offsets.get(row + 1)) else {
+                return Err(missing_cell(0, row));
+            };
+            let d = if lo == hi {
+                None
+            } else {
+                Some(crate::decimal::Decimal::from_var_blob(
+                    blob.get(lo as usize..hi as usize)
+                        .ok_or_else(|| missing_cell(0, row))?,
+                )?)
+            };
+            Some(CellKey::NumericBig(d.map(|x| x.canonical_key())))
+        }
     };
     key.ok_or_else(|| missing_cell(0, row))
 }

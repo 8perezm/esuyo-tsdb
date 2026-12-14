@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::decimal::{Decimal, FixedCoeff};
+use crate::decimal::{Decimal, FixedCoeff, MAX_COEFF_DIGITS, MAX_DIGITS_BEFORE_POINT};
 use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, ColumnData, ColumnDef, ColumnDefault, ColumnSlice,
@@ -229,6 +229,14 @@ enum MaskPred<'a> {
     All,
     Tri(Vec<i8>),
     Pred(FusedPred<'a>),
+    /// Tombstone-only filter (no `WHERE`): consult the chunk's bitmap
+    /// directly instead of materialising a per-row tri mask. The typed
+    /// slice kernels then pay one cache-resident bit test per row (§3.5)
+    /// and keep their unfiltered column shape, so a full scan over a
+    /// tombstoned partition stays near baseline. Holds an owned `Arc`
+    /// (one refcount bump per 64Ki-row chunk) so the mask never borrows
+    /// past the chunk view's anonymous lifetime.
+    Deleted(std::sync::Arc<crate::partition::DeletedState>, usize),
 }
 
 impl MaskPred<'_> {
@@ -238,6 +246,7 @@ impl MaskPred<'_> {
             MaskPred::All => true,
             MaskPred::Tri(m) => m.get(i).copied().unwrap_or(0) == 1,
             MaskPred::Pred(p) => p.test(i),
+            MaskPred::Deleted(state, base) => !state.is_deleted(base + i),
         }
     }
 
@@ -329,6 +338,18 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
     // then decline their slice shortcuts automatically, and
     // `kern_count_star` loops the mask instead of taking `len`.
     if chunk.any_deleted() {
+        // No predicate: the bitmap alone decides the mask. Keeping it
+        // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
+        // `sum(px)` and friends stay on their per-column slice kernels
+        // with a single bit test per row, the §3.5 full-scan budget.
+        if expr.is_none() {
+            if let Some(state) = &chunk.deleted {
+                return Ok(MaskPred::Deleted(
+                    std::sync::Arc::clone(state),
+                    chunk.base_row,
+                ));
+            }
+        }
         let mut tri = match expr {
             None => vec![1i8; chunk.len],
             Some(expr) => eval_tri(expr, chunk)?,
@@ -549,6 +570,25 @@ fn lock_repl_write_cancellable<'a>(
     }
 }
 
+/// Acquire the manual-pipeline submit lock cancellably (same 1 ms
+/// slice pattern as [`lock_repl_write_cancellable`]). The lock is
+/// only ever held over reserve+append or by a barrier's serial
+/// section, so the wait is short; the token is honoured while
+/// queued, before anything is logged.
+fn lock_pipeline_submit_cancellable<'a>(
+    state: &'a crate::repl::state::ReplState,
+    cancel: Option<&CancelToken>,
+) -> Result<parking_lot::MutexGuard<'a, ()>> {
+    loop {
+        let slice = std::time::Duration::from_millis(1);
+        if let Some(guard) = state.try_pipeline_submit_lock(slice) {
+            check_token(cancel)?;
+            return Ok(guard);
+        }
+        check_token(cancel)?;
+    }
+}
+
 fn repl_create(
     engine: &crate::Engine,
     name: &str,
@@ -602,6 +642,7 @@ fn repl_create(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // One statement = one log record: OR REPLACE is Drop+Create in a
     // single Batch frame so a crash cannot leave the table dropped
@@ -731,6 +772,7 @@ fn repl_seal(
             rows_affected: sealed,
         });
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     if dates.is_empty() {
         return Ok(QueryResult::Command {
@@ -783,13 +825,21 @@ fn auto_seal_preflight_targets(
 }
 
 /// Manual-WAL leader auto-seal: log+apply the `SealPartition` records a
-/// date roll triggers, under the repl write lock the caller already
-/// holds, before the Append batch is logged. `wait_ack_mode` keeps the
-/// seal durable before any row lands so even a leader crash between a
-/// write and its seal cannot lose the layout event. `exclude` dates
-/// are dropped from the round (COPY preflight excludes the dates the
-/// in-flight transaction itself is landing — those seal at commit,
-/// once their rows are live, not over segment-only dirs mid-stream).
+/// date roll triggers, before the triggering statement reserves or logs
+/// anything. Raft parity (`raft_auto_seal_preflight`): the trigger check
+/// above is lock-free (the fast path takes NO barrier); only a date roll
+/// takes the pipeline barrier + repl write lock. The barrier drains
+/// every in-flight pipelined INSERT, so a seal record can never fall
+/// between a statement's reservation and its apply — its vacuum would
+/// shrink the partition under the reserved `start_row` (LogGap) — and
+/// the serial seal apply can never jump ahead of an earlier pipelined
+/// record in WAL order. Targets are recomputed from the post-barrier
+/// catalog (drained applies have landed), `exclude` drops dates the
+/// in-flight COPY itself is landing (those seal at commit, once their
+/// rows are live, not over segment-only dirs mid-stream), and
+/// `wait_ack_mode` keeps the seal durable before any row lands so even
+/// a leader crash between a write and its seal cannot lose the layout
+/// event. The caller must hold NO pipeline/repl lock.
 fn repl_auto_seal_preflight(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -797,18 +847,28 @@ fn repl_auto_seal_preflight(
     exclude: &[crate::types::Date],
     cancel: Option<&CancelToken>,
 ) -> Result<()> {
-    let Some((_, targets)) = auto_seal_preflight_targets(handle, dates, 0)? else {
+    let Some((before, _)) = auto_seal_preflight_targets(handle, dates, 0)? else {
         return Ok(());
     };
-    let targets: Vec<Date> = targets
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    let fresh = engine.lookup_table(handle.name())?;
+    let targets: Vec<Date> = fresh
+        .auto_seal_targets(before)
         .into_iter()
         .filter(|d| !exclude.contains(d))
         .collect();
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
     if targets.is_empty() {
         return Ok(());
     }
     check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(handle.name(), &targets))?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -825,10 +885,39 @@ fn spans_multiple_dates(dates: &[Date]) -> bool {
 /// older partition(s) it spans (single multi-date INSERT, fast
 /// INSERT, coalesced executemany batch) could not seal them in the
 /// preflight — they did not exist yet. Recompute targets AFTER the
-/// append (the caller holds the repl write lock and the rows are
-/// already logged+applied+acked) and log the seals. A failure here
-/// is outcome-unknown (the rows landed); callers map the error.
+/// append (the rows are already logged+applied+acked) and log the
+/// seals. A failure here is outcome-unknown (the rows landed);
+/// callers map the error.
+///
+/// This wrapper takes the pipeline barrier + repl write lock itself
+/// (Raft parity: `raft_post_append_auto_seal` takes gate + barrier):
+/// the barrier drains any statement that reserved rows in those
+/// partitions meanwhile, so the logged seal can never fall between
+/// its reservation and its apply, nor apply out of WAL order. The
+/// caller must hold NO pipeline/repl lock; callers that already hold
+/// the barrier + write lock (COPY commit) use
+/// `manual_post_append_auto_seal_locked` directly instead.
 fn manual_post_append_auto_seal(
+    engine: &crate::Engine,
+    table_name: &str,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    manual_post_append_auto_seal_locked(engine, table_name, touched, cancel)
+}
+
+/// `manual_post_append_auto_seal` core for callers that already hold
+/// the pipeline barrier + repl write lock (COPY commit, whose barrier
+/// drained the pipeline before the commit marker).
+fn manual_post_append_auto_seal_locked(
     engine: &crate::Engine,
     table_name: &str,
     touched: &[Date],
@@ -953,9 +1042,34 @@ fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<
     };
     for d in dates {
         let part = root.join(d.to_string()).join(table);
-        crate::bg_seal::wait_seal_result(&part, *d, std::time::Duration::from_secs(30))?;
+        crate::bg_seal::wait_seal_result_settled(&part, *d)?;
     }
     Ok(())
+}
+
+/// Canonical-coordinate reserve barrier (group commit × bg-seal): if a
+/// pending background seal of any touched partition will VACUUM
+/// tombstones, its publish shrinks that partition's physical row
+/// count, so it must land BEFORE this statement reserves `start_row`s
+/// (the seed is read after the wait, and the pipeline counters were
+/// cleared by the seal-logging barrier). Non-vacuum seals leave the
+/// count unchanged and never block here, so a rollover burst into the
+/// new day still never waits on the old day's build. Must be called
+/// BEFORE the pipeline submit lock is taken (waiting under it would
+/// stall every other partition's reserves behind one partition's
+/// build). Mirrors the apply-side barrier in
+/// `apply_log_record_inner`.
+fn wait_vacuum_before_reserve(
+    engine: &crate::Engine,
+    table: &str,
+    dates: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    let targets: Vec<(String, Date)> = dates.iter().map(|d| (table.to_string(), *d)).collect();
+    crate::bg_seal::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
 }
 
 /// Standalone (no WAL) `SEAL TABLE`: schedule the build in the background
@@ -984,12 +1098,21 @@ fn execute_seal(
     }
     // Design §2.5: standalone seal serializes against whole-
     // statement writers via the table commit lock (reentrant, so
-    // the per-partition seal's own guard composes).
-    let _commit = handle.commit_guard();
-    let sealed = partitions_with_rows(engine, table, &dates)?;
-    for d in &dates {
-        crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
-    }
+    // the per-partition seal's own guard composes). The guard is
+    // held only while scheduling: the worker's publish re-takes
+    // the same lock for the flip + watermark adjustment, so
+    // holding it across the settle wait deadlocks (waiter holds
+    // commit, worker publish waits for commit). An ALTER swap
+    // landing during the build invalidates the job's fence via
+    // the retired-handle checks in `bg_seal::publish`.
+    let sealed = {
+        let _commit = handle.commit_guard();
+        let sealed = partitions_with_rows(engine, table, &dates)?;
+        for d in &dates {
+            crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
+        }
+        sealed
+    };
     wait_bg_seals(engine, handle.name(), &dates)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
@@ -1369,8 +1492,10 @@ fn execute_delete(
     // on the leader and every follower. Only DELETE waits here; INSERT,
     // COPY and SELECT never do. DELETE is already serialized by
     // `delete_guard`, and the seal publish takes a different mutex.
+    // The wait settles fully: proceeding on a timeout would compute
+    // bits against a layout the publish is about to replace.
     if let Some(root) = engine.root() {
-        crate::bg_seal::wait_all(root, std::time::Duration::from_secs(30));
+        crate::bg_seal::wait_all_settled(root);
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each
@@ -1502,12 +1627,15 @@ fn execute_delete(
                 dict,
                 now_ns,
             };
-            let tri: Vec<i8> = match where_expr {
-                None => vec![1; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
-            };
-            for (i, t) in tri.iter().enumerate() {
-                if *t != 1 {
+            // Use the same fused single-comparison predicate the SELECT
+            // kernel uses (§19 scan budget): `eval_tri` would materialise
+            // a Vec<i8> per chunk and evaluate through the generic tri
+            // path, while `where_mask_pred` keeps a simple comparison
+            // inline. `FusedPred::test` returns false for NULL/NaN, the
+            // same keep set as `eval_tri == 1` (§10.2).
+            let mask = where_mask_pred(where_expr, &chunk)?;
+            for i in 0..chunk.len {
+                if !mask.test(i) {
                     continue;
                 }
                 let row = start + i;
@@ -1952,6 +2080,17 @@ where
         });
     }
 
+    // Pipeline barrier (manual group commit): drain pipelined INSERTs
+    // before the serial section, exactly like the disk DELETE below.
+    // A mem DELETE physically shrinks the columns on apply, so without
+    // the barrier it could apply ahead of an earlier pipelined INSERT
+    // (leader/follower divergence) and stale that INSERT's reserved
+    // `start_row` — the barrier also clears the positional counters,
+    // so the next submission reseeds from the shrunk physical count.
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     verify()?;
     if gen != mem.rewrite_generation() {
@@ -2136,6 +2275,10 @@ fn commit_delete_replicated(
     // between is healed by WAL replay (§18). No rollback is possible
     // past the marker — a local apply failure poisons the node until
     // restart, which replays the committed record.
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     recheck()?;
     check_token(cancel)?;
@@ -2266,6 +2409,7 @@ fn execute_alter(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
         check_token(cancel)?;
@@ -2344,6 +2488,7 @@ fn execute_repair(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
         let rec = engine.log_and_apply_batch_locked(vec![kind])?;
@@ -2412,6 +2557,7 @@ fn execute_rename(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         recheck(engine)?;
         check_token(cancel)?;
@@ -2503,6 +2649,7 @@ fn repl_drop(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // Collect every drop first, then log the whole statement as one
     // Batch record (atomic: all tables or none after a crash).
@@ -2620,6 +2767,10 @@ fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Re
 #[derive(Debug, Clone)]
 pub(crate) enum RawScalar<'a> {
     Null,
+    /// The SQL `DEFAULT` keyword in an INSERT cell: `push_row` replaces
+    /// it with the target column's declared default (serial `nextval`
+    /// allocated there, just like an omitted column).
+    Default,
     Bool(bool),
     Long(i64),
     Float(f64),
@@ -2646,6 +2797,7 @@ impl<'a> RawScalar<'a> {
     fn kind(&self) -> &'static str {
         match self {
             RawScalar::Null => "null",
+            RawScalar::Default => "default",
             RawScalar::Bool(_) => "boolean",
             RawScalar::Long(_) => "long",
             RawScalar::Float(_) => "double",
@@ -2667,7 +2819,7 @@ impl<'a> RawScalar<'a> {
     /// scalar lands in a symbol/text column, as the old cast path did).
     fn to_text_string(&self) -> String {
         match self {
-            RawScalar::Null => String::new(),
+            RawScalar::Null | RawScalar::Default => String::new(),
             RawScalar::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             RawScalar::Long(v) => v.to_string(),
             RawScalar::Float(f) => format_float(*f),
@@ -2748,6 +2900,9 @@ pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
 /// tier from the typmod (precision ≤ 18 → 8-byte coefficients).
 pub(crate) fn empty_column_for_def(def: &ColumnDef) -> ColumnData {
     if def.ty == ColumnType::Numeric {
+        if def.is_variable_numeric() {
+            return ColumnData::NumericVar(Vec::new());
+        }
         return match def.precision() {
             Some(p) if p >= 19 => ColumnData::Numeric16(Vec::new()),
             _ => ColumnData::Numeric8(Vec::new()),
@@ -2761,6 +2916,11 @@ pub(crate) fn empty_column_for_def(def: &ColumnDef) -> ColumnData {
 fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
     Ok(match v {
         RawScalar::Null => None,
+        RawScalar::Default => {
+            return Err(Error::TypeError(
+                "DEFAULT is not a numeric value (only valid in INSERT VALUES)".into(),
+            ))
+        }
         RawScalar::Long(n) => Some(Decimal::from_i64(*n)),
         RawScalar::Float(f) => Some(Decimal::from_f64(*f)),
         RawScalar::Numeric(d) => Some(d.clone()),
@@ -2975,12 +3135,23 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
         // tier, documented deviation).
         (ColumnType::Numeric, ColumnData::Numeric8(out)) => push_numeric8(out, def, v)?,
         (ColumnType::Numeric, ColumnData::Numeric16(out)) => push_numeric16(out, def, v)?,
-        (ColumnType::Numeric, _) => {
-            return Err(Error::Unsupported(format!(
-                "cannot insert into NUMERIC column {:?} (variable tier, task N6)",
-                def.name
-            )))
-        }
+        // Variable tier (p > 38 / unconstrained): keep the exact value.
+        // A constrained column applies its typmod (round to scale,
+        // check |coeff| < 10^p) and rejects specials like PG; an
+        // unconstrained column stores NaN/±Infinity as-is.
+        (ColumnType::Numeric, ColumnData::NumericVar(out)) => match raw_to_decimal(v)? {
+            None => out.push(None),
+            Some(d) => {
+                if let Some(p) = def.precision() {
+                    if d.is_special() {
+                        return Err(Error::Overflow("numeric field overflow".into()));
+                    }
+                    out.push(Some(d.apply_precision_scale(Some(p), def.scale())?));
+                } else {
+                    out.push(Some(d));
+                }
+            }
+        },
         _ => {
             return Err(Error::TypeError(format!(
                 "internal: column {:?} type mismatch in typed ingest",
@@ -3004,6 +3175,7 @@ fn column_len(col: &ColumnData) -> usize {
         ColumnData::Timestamp(v) => v.len(),
         ColumnData::Numeric8(v) => v.len(),
         ColumnData::Numeric16(v) => v.len(),
+        ColumnData::NumericVar(v) => v.len(),
     }
 }
 
@@ -3020,6 +3192,33 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
         ColumnData::Timestamp(v) => v.truncate(len),
         ColumnData::Numeric8(v) => v.truncate(len),
         ColumnData::Numeric16(v) => v.truncate(len),
+        ColumnData::NumericVar(v) => v.truncate(len),
+    }
+}
+
+/// Resolve a column's declared default into a concrete scalar.
+/// Serial defaults are allocated from the leader's sequence allocator
+/// here (the same place untargeted columns are filled), so an explicit
+/// `DEFAULT` cell consumes a sequence value exactly like an omission.
+/// A free function over disjoint fields keeps `push_row`'s mutable
+/// borrow of `by_date` intact.
+fn resolve_default_scalar(
+    schema: &[ColumnDef],
+    sequences: Option<&Arc<SequenceAllocator>>,
+    idx: usize,
+) -> Result<Option<RawScalar<'static>>> {
+    let def = match schema.get(idx) {
+        Some(def) => def,
+        None => return Ok(None),
+    };
+    match &def.default {
+        Some(ColumnDefault::NextVal(seq_id)) => match sequences {
+            Some(alloc) => Ok(Some(RawScalar::Long(alloc.next_value(*seq_id, def.ty)?))),
+            // Unit-test scratch builders have no allocator; production
+            // builders always carry the engine's allocator.
+            None => Ok(Some(RawScalar::Null)),
+        },
+        other => Ok(other.as_ref().map(default_raw_scalar)),
     }
 }
 
@@ -3104,20 +3303,22 @@ impl PartitionedColumns {
                     .copied()
                     .flatten()
                     .and_then(|pos| row.get(pos));
-                // An untargeted designated column falls back to its
-                // schema default for routing (design §4.1 omission
-                // fill); an explicitly targeted NULL still errors.
-                let default_owned = if targeted.is_none() {
-                    self.schema
-                        .get(didx)
-                        .and_then(|def| def.default.as_ref())
-                        .map(default_raw_scalar)
+                let explicit_default = matches!(targeted, Some(RawScalar::Default));
+                // An untargeted designated column (or an explicit
+                // `DEFAULT` cell) falls back to its schema default for
+                // routing; an explicitly targeted NULL still errors.
+                let default_owned = if targeted.is_none() || explicit_default {
+                    resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)?
                 } else {
                     None
                 };
-                let scalar: &RawScalar<'_> = targeted
-                    .or(default_owned.as_ref())
-                    .unwrap_or(&RawScalar::Null);
+                let scalar: &RawScalar<'_> = if explicit_default {
+                    default_owned.as_ref().unwrap_or(&RawScalar::Null)
+                } else {
+                    targeted
+                        .or(default_owned.as_ref())
+                        .unwrap_or(&RawScalar::Null)
+                };
                 match scalar {
                     RawScalar::Null => Err(Error::TypeError(
                         "cannot insert NULL into the designated timestamp column".into(),
@@ -3200,27 +3401,26 @@ impl PartitionedColumns {
             // (design §10.3). An explicit NULL into a serial column is
             // rejected at ingest (decision D9, SQLSTATE 23502).
             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
-            let (default_owned, use_row) = match self.target_map[idx] {
-                Some(_) => (None, true),
-                None => match &def.default {
-                    Some(ColumnDefault::NextVal(seq_id)) => match &self.sequences {
-                        Some(alloc) => match alloc.next_value(*seq_id, def.ty) {
-                            Ok(v) => (Some(RawScalar::Long(v)), false),
-                            Err(e) => {
-                                push_result = Err(e);
-                                break;
-                            }
-                        },
-                        // A builder without an allocator (unit-test
-                        // scratch) fills NULL; production builders always
-                        // carry the engine's allocator.
-                        None => (Some(RawScalar::Null), false),
-                    },
-                    other => (other.as_ref().map(default_raw_scalar), false),
-                },
+            let target_pos = self.target_map[idx];
+            let explicit_default = target_pos
+                .and_then(|pos| row.get(pos))
+                .is_some_and(|v| matches!(v, RawScalar::Default));
+            let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
+                (None, true)
+            } else {
+                // Untargeted column or explicit `DEFAULT`: one shared
+                // resolver so a serial default allocates a fresh id in
+                // both cases (design §10.3).
+                match resolve_default_scalar(&self.schema, self.sequences.as_ref(), idx) {
+                    Ok(d) => (d, false),
+                    Err(e) => {
+                        push_result = Err(e);
+                        break;
+                    }
+                }
             };
             let scalar: &RawScalar<'_> = if use_row {
-                let pos = self.target_map[idx].expect("use_row");
+                let pos = target_pos.expect("use_row");
                 if is_serial && matches!(row[pos], RawScalar::Null) {
                     push_result = Err(Error::NotNull(format!(
                         "null value in column {:?} violates not-null constraint",
@@ -3433,18 +3633,43 @@ pub(crate) fn append_partitioned(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Leader auto-seal (design §8.4.3 rule 2), Raft parity: the
+        // cheap lock-free trigger check runs BEFORE the pipeline
+        // submit lock is taken, so the fast path (no date roll) takes
+        // no barrier at all. On a date roll the preflight takes the
+        // pipeline barrier + repl write lock itself: the barrier
+        // drains every in-flight pipelined INSERT (so a seal record
+        // can never fall between a statement's reservation and its
+        // apply, where its vacuum would shrink the partition under
+        // the reserved `start_row`), clears the positional counters,
+        // and only then are the SealPartition records logged —
+        // before this statement reserves anything. After the barrier
+        // the next reservation reseeds from the post-vacuum physical
+        // count on the leader, and followers apply the same records
+        // in the same WAL order.
+        let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
+        if handle.cluster_by().is_some() {
+            repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
+        }
+        // Pipelined group commit (docs/GROUP-COMMIT-DESIGN.md §3.2):
+        // reserve + append to the WAL under the short submit lock,
+        // then fsync (shared wave) and apply (WAL order) off-lock.
         // A streaming COPY lands only segment files, never live
-        // files, so INSERTs never wait for it. The repl write lock
-        // serializes reservation against COPY commit merges (which
-        // apply under the same lock).
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        // files, so INSERTs never wait for it; COPY commit takes the
+        // pipeline barrier before its serial section.
+        // Canonical coordinates: a pending VACUUMING seal of a touched
+        // partition must publish before the reservation seeds from
+        // the post-vacuum physical count (the seal preflight above
+        // just logged+applied such seals and cleared the counters).
+        wait_vacuum_before_reserve(engine, handle.name(), &touched, cancel)?;
+        let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         check_token(cancel)?;
-        // Fresh-handle schema recheck (design §5.2): under the repl
-        // write lock no ALTER/Rename apply can interleave, so a
-        // handle superseded since statement start (schema/cluster/
-        // version moved) fails SchemaChanged here instead of
-        // logging a poison Append the apply layer would have to
-        // discard. Reserve against the fresh handle.
+        // Fresh-handle schema recheck (design §5.2): under the
+        // submit lock no ALTER/Rename (barrier writers) can
+        // interleave, so a handle superseded since statement start
+        // (schema/cluster/version moved) fails SchemaChanged here
+        // instead of logging a poison Append the apply layer would
+        // have to discard. Reserve against the fresh handle.
         let fresh = engine.lookup_table(handle.name())?;
         if fresh.schema() != handle.schema()
             || fresh.cluster_by() != handle.cluster_by()
@@ -3455,48 +3680,28 @@ pub(crate) fn append_partitioned(
                 handle.name()
             )));
         }
-        let handle = fresh.as_ref();
-        // Leader auto-seal (design §8.4.3 rule 2): log the seals this
-        // date roll triggers before the Append batch, so followers and
-        // replay apply the same layout events at the same log positions.
-        let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
-        if handle.cluster_by().is_some() {
-            repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
-        }
-        let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
-        for (date, columns) in &partitions {
-            // Positional reservation reads the PHYSICAL count: under
-            // the repl write lock held here it equals the visible
-            // count, but physical stays correct even if a prior
-            // failed apply left an unpublished tail behind.
-            let start_row = handle.physical_row_count_for_date(*date)? as u64;
-            entries.push(crate::repl::RecordKind::Append {
-                table: handle.name().to_string(),
-                date: *date,
-                start_row,
-                columns: columns.clone(),
-            });
-        }
-        if !entries.is_empty() {
-            let rec = engine.log_and_apply_batch_locked(entries)?;
-            let seq = rec.seq;
-            engine.wait_ack_mode(seq)?;
-            // Post-append seal round (still under the repl write
-            // lock): a multi-date batch may have created its own
-            // older partition(s) that the preflight could not seal.
-            // The rows are logged+acked now, so a seal failure is
-            // outcome-unknown, never a silent success.
-            if handle.cluster_by().is_some() {
-                let table_name = handle.name().to_string();
-                manual_post_append_auto_seal(engine, &table_name, &touched, cancel).map_err(
-                    |e| {
-                        Error::OutcomeUnknown(format!(
-                            "append batch at seq {seq} committed but the multi-date \
-                             auto-seal of older partitions failed: {e}"
-                        ))
-                    },
-                )?;
-            }
+        let table_name = fresh.name().to_string();
+        let record = engine.pipeline_submit_insert(&table_name, partitions)?;
+        // Point of no return passed (record indexed): cancellation
+        // is no longer honoured; the apply runs to completion.
+        drop(_submit);
+        let seq = engine.pipeline_finish_insert(record)?;
+        engine.wait_ack_mode(seq)?;
+        // Post-append seal round: a batch spanning several dates may
+        // have created its own older partition(s), which the
+        // preflight (computed before the append) cannot have sealed.
+        // The rows are committed now, so a seal failure is
+        // outcome-unknown, never a silent success. The seal round
+        // takes the pipeline barrier itself (see
+        // `manual_post_append_auto_seal`), draining any statement
+        // that reserved rows in those partitions meanwhile.
+        if fresh.cluster_by().is_some() {
+            manual_post_append_auto_seal(engine, &table_name, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "append of {total_rows} rows committed but the multi-date \
+                     auto-seal of older partitions failed: {e}"
+                ))
+            })?;
         }
         return Ok(total_rows);
     }
@@ -3637,6 +3842,14 @@ fn raft_append_partitioned(
     let rx = {
         rt.ensure_leader_for_write()?;
         check_token(cancel)?;
+        // Canonical coordinates (manual-branch parity): wait out a
+        // pending VACUUMING seal of any touched partition BEFORE
+        // reserving, so the seed below reads the post-vacuum physical
+        // count and no publish can fall between reservation and apply.
+        {
+            let touched_dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
+            wait_vacuum_before_reserve(engine, &table_name, &touched_dates, cancel)?;
+        }
         let _submit = rt.lock_pipeline_submit();
         // Fresh-handle schema recheck BEFORE reserving (design
         // §5.2): a handle superseded by an ALTER since statement
@@ -3656,9 +3869,20 @@ fn raft_append_partitioned(
                 )));
             }
         }
-        let starts = rt.pipeline_reserve(state, &keys_spec, &|_t, d| {
-            // Positional reservation is physical (see the manual
-            // branch in `append_partitioned`).
+        let reserve_root = engine.root().map(|r| r.to_path_buf());
+        let starts = rt.pipeline_reserve(state, &keys_spec, &|t, d| {
+            // Canonical-coordinate seed (see the manual branch in
+            // `append_partitioned`): positional reservation is
+            // physical, and a pending VACUUMING seal of this
+            // partition must publish before the seed is read — a seal
+            // record may have applied between the pre-reserve wait
+            // above and this seed. Waiting here (under the submit
+            // lock, inner pipeline lock dropped by the reserver) is
+            // the rare raced case; the publish never takes either
+            // pipeline lock.
+            if let Some(root) = &reserve_root {
+                crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
+            }
             handle.physical_row_count_for_date(d).map(|n| n as u64)
         })?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
@@ -3832,6 +4056,14 @@ fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
             | ColumnData::Timestamp(_)
             | ColumnData::Numeric8(_) => 8,
             ColumnData::Numeric16(_) => 16,
+            // WAL tag (1) + blob length (4) + var-blob bytes; 0 means
+            // NULL (a real record is at least one byte).
+            ColumnData::NumericVar(v) => {
+                5 + v
+                    .get(row)
+                    .and_then(|d| d.as_ref())
+                    .map_or(0, |d| d.to_var_blob().len())
+            }
             ColumnData::Int(_) | ColumnData::Real(_) | ColumnData::Symbol(_) => 4,
             ColumnData::SymbolStr(v) => match v.get(row) {
                 Some(Some(s)) => 5 + s.len(),
@@ -3864,6 +4096,9 @@ fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<
             }
             ColumnData::Numeric16(v) => {
                 ColumnData::Numeric16(v.get(start..end).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::NumericVar(v) => {
+                ColumnData::NumericVar(v.get(start..end).unwrap_or(&[]).to_vec())
             }
         })
         .collect()
@@ -3938,6 +4173,7 @@ impl CopyTxState {
                 let state = engine
                     .replication()
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
                 let _lock = lock_repl_write_cancellable(engine, cancel)?;
                 check_token(cancel)?;
                 if !state.is_write_allowed() {
@@ -4006,7 +4242,6 @@ impl CopyTxState {
         match self.mode {
             CopyTxMode::Standalone => Ok(()),
             CopyTxMode::Manual => {
-                let _lock = lock_repl_write_cancellable(engine, cancel)?;
                 repl_auto_seal_preflight(engine, handle, &batch_dates, &exclude, cancel)
             }
             CopyTxMode::Raft => {
@@ -4250,6 +4485,7 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
         if !state.is_write_allowed() {
@@ -4706,6 +4942,10 @@ impl CopyTxState {
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let t_lock_wait = std::time::Instant::now();
+        // Barrier first: no INSERT record may sit
+        // appended-but-unapplied ahead of the commit marker (its
+        // Segment starts allocate against the visible counts here).
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         if timing {
             eprintln!(
@@ -4741,20 +4981,22 @@ impl CopyTxState {
         self.resolved = true;
         ack?;
         Self::map_outcome(outcome)?;
-        // Post-commit seal round (still under the repl write lock):
+        // Post-commit seal round (still under the barrier + repl write lock that serialised the commit):
         // a multi-date COPY created its own older partition(s) only
         // segments ago — seal them now that their rows are live, so
         // every node's layout changes through the log at a known
         // position. The transaction already committed, so a seal
         // failure is outcome-unknown.
         let touched: Vec<Date> = self.tracks.keys().copied().collect();
-        manual_post_append_auto_seal(engine, &self.table, &touched, cancel).map_err(|e| {
-            Error::OutcomeUnknown(format!(
-                "COPY tx {} committed but the multi-date auto-seal of older \
+        manual_post_append_auto_seal_locked(engine, &self.table, &touched, cancel).map_err(
+            |e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of older \
                  partitions failed: {e}",
-                self.txid
-            ))
-        })?;
+                    self.txid
+                ))
+            },
+        )?;
         Ok(())
     }
 
@@ -4961,13 +5203,27 @@ fn execute_insert<'a>(
                 if ri & (CHUNK_ROWS - 1) == 0 {
                     stats.check_cancel()?;
                 }
+                // Keep `values` alive until `push_row` returns: text
+                // scalars borrow their String. DEFAULT cells skip
+                // evaluation entirely and carry the marker that makes
+                // `push_row` resolve the column's declared default.
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
-                    let vector = eval_expr(expr, &chunk)?;
-                    values.push(vector.get_value(0, dict));
+                    if matches!(expr, Expr::Default) {
+                        values.push(Value::Null); // placeholder, never read
+                    } else {
+                        let vector = eval_expr(expr, &chunk)?;
+                        values.push(vector.get_value(0, dict));
+                    }
                 }
-                let scalars: Vec<RawScalar<'_>> =
-                    values.iter().map(RawScalar::from_value).collect();
+                let mut scalars = Vec::with_capacity(row.len());
+                for (expr, value) in row.iter().zip(&values) {
+                    if matches!(expr, Expr::Default) {
+                        scalars.push(RawScalar::Default);
+                    } else {
+                        scalars.push(RawScalar::from_value(value));
+                    }
+                }
                 builder.push_row(&scalars)?;
             }
         }
@@ -5065,6 +5321,7 @@ fn insert_returning_result(
                 coeff: v,
                 scale: i32::from(def.scale()),
             }),
+            ColumnData::NumericVar(v) => ChunkCol::Numeric(v),
         }));
     }
     let chunk = ChunkView {
@@ -5102,8 +5359,8 @@ fn insert_returning_result(
 //
 // A hand-written cursor parser for the ingest shape
 // `INSERT INTO t [(cols)] VALUES (...), (...)` with literal values
-// (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, typed strings)
-// and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
+// (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, DEFAULT, typed
+// strings) and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
 // else (expressions, RETURNING, ON CONFLICT, INSERT ... SELECT,
 // subqueries) returns `None` and the caller falls back to the AST
 // path, preserving its exact semantics and errors.
@@ -5131,9 +5388,22 @@ pub(crate) enum FastText {
 #[derive(Debug, Clone)]
 pub(crate) enum FastValue {
     Null,
+    /// The bare SQL `DEFAULT` keyword in a VALUES cell.
+    Default,
     Bool(bool),
     Long(i64),
+    /// IEEE-754 target value. `Decimal` canonicalises zero to unsigned,
+    /// so `-0.0` is kept here (parsed straight from the literal) to store
+    /// the correct sign bits.
     Float(f64),
+    /// N5 (D4): a decimal/exponent literal is `numeric`, not float8.
+    Numeric(Decimal),
+    /// A decimal/exponent literal whose target type is not yet known.
+    /// `try_fast_insert` resolves it once `fast_builder` has the schema:
+    /// straight to `Float` for DOUBLE/REAL (skipping `Decimal::parse`),
+    /// to `Numeric` everywhere else so numeric columns stay exact and
+    /// integer targets keep PG's half-away rounding.
+    Number(String),
     Text(FastText),
     Param(usize),
     Cast(Box<FastValue>, FastCast),
@@ -5396,6 +5666,89 @@ impl<'a> FastCursor<'a> {
         }
     }
 
+    /// Cheap, allocation-free mirror of `Decimal::parse`'s lexical and
+    /// overflow guards. `raw` has already had PG16 `_` separators removed
+    /// by [`Self::number`] and contains no whitespace or specials. A
+    /// literal rejected here would also be rejected by the N5 numeric
+    /// path, so the float fast path must reject it too (and fall back to
+    /// `Decimal::parse` for the very same error).
+    fn numeric_literal_is_valid(raw: &str) -> bool {
+        let b = raw.as_bytes();
+        let mut i = usize::from(matches!(b.first(), Some(b'+') | Some(b'-')));
+        let mut digits = 0usize;
+        let mut mag = 0usize;
+        let mut leading = true;
+        let mut dot = false;
+        let mut frac = 0i64;
+        while i < b.len() {
+            match b[i] {
+                c @ b'0'..=b'9' => {
+                    digits += 1;
+                    if c != b'0' {
+                        leading = false;
+                    }
+                    if !leading {
+                        mag += 1;
+                    }
+                    if dot {
+                        frac += 1;
+                    }
+                    i += 1;
+                }
+                b'.' if !dot => {
+                    dot = true;
+                    i += 1;
+                }
+                b'e' | b'E' => break,
+                _ => return false,
+            }
+        }
+        if digits == 0 || digits > MAX_COEFF_DIGITS {
+            return false;
+        }
+        let mut exp = 0i64;
+        if i < b.len() {
+            i += 1; // e / E
+            let eneg = i < b.len() && b[i] == b'-';
+            if i < b.len() && matches!(b[i], b'+' | b'-') {
+                i += 1;
+            }
+            let start = i;
+            let mut v = 0i64;
+            while i < b.len() && b[i].is_ascii_digit() {
+                match v
+                    .checked_mul(10)
+                    .and_then(|x| x.checked_add(i64::from(b[i] - b'0')))
+                {
+                    Some(x) => v = x,
+                    None => return false,
+                }
+                i += 1;
+            }
+            if i == start || i != b.len() {
+                return false;
+            }
+            exp = if eneg { -v } else { v };
+        }
+        let scale = frac - exp;
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&scale) || scale.max(0) > i16::MAX as i64 {
+            return false;
+        }
+        mag as i64 - scale <= MAX_DIGITS_BEFORE_POINT
+    }
+
+    /// Parse a literal straight to f64 when the target column is
+    /// DOUBLE/REAL. `Decimal::to_f64` is bit-identical to `str::parse`
+    /// for every literal that passes [`Self::numeric_literal_is_valid`]
+    /// (asserted by `decimal::tests::to_f64_is_bit_identical_to_str_parse`),
+    /// so this skips the `Decimal` allocation without changing a bit.
+    fn float_number(raw: &str) -> Option<f64> {
+        if !Self::numeric_literal_is_valid(raw) {
+            return None;
+        }
+        raw.parse::<f64>().ok()
+    }
+
     fn number(&mut self) -> Option<FastValue> {
         let start = self.pos;
         if matches!(self.peek(), Some(b'+') | Some(b'-')) {
@@ -5432,14 +5785,23 @@ impl<'a> FastCursor<'a> {
             .chars()
             .filter(|c| *c != '_')
             .collect();
-        if is_float {
-            raw.parse::<f64>().ok().map(FastValue::Float)
-        } else {
-            match raw.parse::<i64>() {
-                Ok(n) => Some(FastValue::Long(n)),
-                Err(_) => raw.parse::<f64>().ok().map(FastValue::Float),
+        // N5 / D4: in-range integers stay `Long`; a bare decimal or
+        // exponent literal is numeric. Its final type is decided once the
+        // target column is known (`resolve_fast_numbers`): a DOUBLE/REAL
+        // column parses straight to f64, which skips building a `Decimal`
+        // per literal in multi-row INSERTs while producing exactly the
+        // same bits as the numeric-to-float conversion. Rejecting here
+        // (rather than in the resolver) keeps malformed literals on the
+        // AST path, which owns their error messages.
+        if !is_float {
+            if let Ok(n) = raw.parse::<i64>() {
+                return Some(FastValue::Long(n));
             }
         }
+        if !Self::numeric_literal_is_valid(&raw) {
+            return None;
+        }
+        Some(FastValue::Number(raw))
     }
 
     /// Skip a balanced `(...)` (no strings expected inside type params).
@@ -5622,6 +5984,7 @@ impl<'a> FastCursor<'a> {
                 let lw = w.to_ascii_lowercase();
                 match lw.as_str() {
                     "null" => FastValue::Null,
+                    "default" => FastValue::Default,
                     // Only TRUE/FALSE are bare-word boolean literals,
                     // matching the AST parser (and PostgreSQL, where
                     // yes/on/y/t/... are column references). The
@@ -5751,7 +6114,7 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
                 _ => return None,
             }
         }
-        // `VALUES (DEFAULT, ...)` and empty rows fall back.
+        // Empty rows fall back to the AST path for its error message.
         if row.is_empty() {
             return None;
         }
@@ -5798,8 +6161,8 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
 }
 
 fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<'a>> {
-    if matches!(raw, RawScalar::Null) {
-        return Ok(RawScalar::Null);
+    if matches!(raw, RawScalar::Null | RawScalar::Default) {
+        return Ok(raw);
     }
     match kind {
         FastCast::Bool => match &raw {
@@ -5944,9 +6307,15 @@ fn eval_fast_value<'a>(
 ) -> Result<RawScalar<'a>> {
     Ok(match template {
         FastValue::Null => RawScalar::Null,
+        FastValue::Default => RawScalar::Default,
         FastValue::Bool(b) => RawScalar::Bool(*b),
         FastValue::Long(n) => RawScalar::Long(*n),
         FastValue::Float(f) => RawScalar::Float(*f),
+        FastValue::Numeric(d) => RawScalar::Numeric(d.clone()),
+        // Safety net: execution paths resolve these before pushing rows.
+        // Defaulting to exact numeric keeps integer/numeric semantics if
+        // a future caller forgets to resolve.
+        FastValue::Number(raw) => RawScalar::Numeric(Decimal::parse(raw)?),
         // Borrow the statement's literal bytes (or the rare unescaped
         // copy) instead of cloning a String per text field per row.
         FastValue::Text(FastText::Borrowed(a, b)) => RawScalar::Text(&sql[*a..*b]),
@@ -5969,14 +6338,70 @@ fn eval_fast_value<'a>(
     })
 }
 
+/// Resolve one deferred numeric literal now that its target type is
+/// known. Cast operands are always resolved to `Decimal` so an explicit
+/// `::numeric` / `::float` keeps exact N5 semantics.
+fn resolve_fast_value(value: &mut FastValue, ty: Option<ColumnType>) -> Result<()> {
+    match value {
+        FastValue::Number(raw) => {
+            // N5 canonicalises -0 to +0 in `Decimal`; the literal path
+            // carries the sign explicitly so a DOUBLE stores IEEE -0.0
+            // and a NUMERIC column renders exactly as before. A negative
+            // literal whose digits are all zero is -0 regardless of the
+            // exponent; `number()` already validated the whole literal.
+            let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
+            let negative_zero = raw.starts_with('-')
+                && mantissa
+                    .bytes()
+                    .skip(1)
+                    .filter(u8::is_ascii_digit)
+                    .all(|c| c == b'0');
+            let resolved = if negative_zero {
+                FastValue::Float(-0.0)
+            } else {
+                match ty {
+                    Some(ColumnType::Float) | Some(ColumnType::Real) => {
+                        match FastCursor::float_number(raw) {
+                            Some(f) => FastValue::Float(f),
+                            // Exotic literal the numeric path would
+                            // reject: let `Decimal::parse` give the same
+                            // error.
+                            None => FastValue::Numeric(Decimal::parse(raw)?),
+                        }
+                    }
+                    _ => FastValue::Numeric(Decimal::parse(raw)?),
+                }
+            };
+            *value = resolved;
+        }
+        FastValue::Cast(inner, _) => resolve_fast_value(inner, None)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Replace every deferred numeric literal in a parsed fast INSERT with a
+/// typed value: direct `Float` for DOUBLE/REAL (the N5 regression fix —
+/// no `Decimal` is built for those cells), exact `Numeric` elsewhere.
+/// Called once per statement, not per row.
+fn resolve_fast_numbers(parsed: &mut FastInsert, target_types: &[ColumnType]) -> Result<()> {
+    for row in &mut parsed.rows {
+        for (j, cell) in row.iter_mut().enumerate() {
+            resolve_fast_value(cell, target_types.get(j).copied())?;
+        }
+    }
+    Ok(())
+}
+
 fn fast_builder(
     engine: &crate::Engine,
     parsed: &FastInsert,
-) -> Result<(Arc<TableHandle>, PartitionedColumns)> {
+) -> Result<(Arc<TableHandle>, PartitionedColumns, Vec<ColumnType>)> {
     let handle = engine.lookup_table(&parsed.table)?;
     let schema = handle.schema().to_vec();
     reject_serial_in_raft(engine, &schema)?;
     let target_indexes = resolve_target_indexes(&schema, parsed.target_columns.as_deref())?;
+    let target_types: Vec<ColumnType> = target_indexes.iter().map(|&i| schema[i].ty).collect();
     let designated = handle.designated_ts_index();
     Ok((
         handle,
@@ -5986,6 +6411,7 @@ fn fast_builder(
             designated,
             Some(engine.sequences()),
         ),
+        target_types,
     ))
 }
 
@@ -6033,7 +6459,7 @@ pub(crate) fn try_fast_insert(
     hints: &[Option<u32>],
     cancel: Option<&CancelToken>,
 ) -> Option<Result<u64>> {
-    let parsed = parse_fast_insert(sql)?;
+    let mut parsed = parse_fast_insert(sql)?;
     if params.len() != parsed.param_count {
         return None;
     }
@@ -6042,7 +6468,8 @@ pub(crate) fn try_fast_insert(
     }
     Some((|| {
         check_token(cancel)?;
-        let (handle, mut builder) = fast_builder(engine, &parsed)?;
+        let (handle, mut builder, target_types) = fast_builder(engine, &parsed)?;
+        resolve_fast_numbers(&mut parsed, &target_types)?;
         let mut scalars: Vec<RawScalar<'_>> =
             Vec::with_capacity(parsed.rows.first().map_or(0, Vec::len));
         for (ri, row) in parsed.rows.iter().enumerate() {
@@ -6078,7 +6505,7 @@ pub(crate) fn try_execute_insert_many(
     hints: &[Option<u32>],
     cancel: Option<&CancelToken>,
 ) -> Option<std::result::Result<InsertManyOutcome, InsertManyFailure>> {
-    let parsed = parse_fast_insert(sql)?;
+    let mut parsed = parse_fast_insert(sql)?;
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
         return None;
     }
@@ -6091,7 +6518,7 @@ pub(crate) fn try_execute_insert_many(
     }
     let rows_per_execute = parsed.rows.len() as u64;
     Some((|| {
-        let (handle, mut accumulator) = match fast_builder(engine, &parsed) {
+        let (handle, mut accumulator, target_types) = match fast_builder(engine, &parsed) {
             Ok(v) => v,
             Err(e) => {
                 return Err(InsertManyFailure {
@@ -6101,6 +6528,13 @@ pub(crate) fn try_execute_insert_many(
                 })
             }
         };
+        if let Err(e) = resolve_fast_numbers(&mut parsed, &target_types) {
+            return Err(InsertManyFailure {
+                error: e,
+                committed_executes: 0,
+                per_execute_rows: Vec::new(),
+            });
+        }
         let mut per_execute_rows: Vec<u64> = Vec::with_capacity(param_sets.len());
         let mut scalars: Vec<RawScalar<'_>> =
             Vec::with_capacity(parsed.rows.first().map_or(0, Vec::len));
@@ -8653,6 +9087,9 @@ fn kern_count_star(
             MaskPred::All => len as u64,
             MaskPred::Tri(m) => m.iter().filter(|&&t| t == 1).count() as u64,
             MaskPred::Pred(_) => count_star_pred(mask, len),
+            MaskPred::Deleted(state, base) => {
+                (len - (state.deleted_below(*base + len) - state.deleted_below(*base))) as u64
+            }
         };
         match acc_at(accs, di)? {
             Acc::Count(n) => *n += add,
@@ -8849,6 +9286,46 @@ fn kern_sum_float_slice(
             _ => return Err(internal_err("float sum accumulator mismatch")),
         }
         return Ok(());
+    }
+    if gids.is_none() {
+        if let MaskPred::Deleted(state, base) = mask {
+            // Tombstone-only full scan: keep the four-lane unrolled
+            // reduction so adding one cache-resident bitmap test per row
+            // stays within the §3.5 ≤1.2× budget at 50% deleted. The
+            // select is branchless (tombstone outcomes are data-random).
+            let s = &slice[..len.min(slice.len())];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+            let (chunks, remainder) = s.as_chunks::<4>();
+            for (ci, &[a, b, c, d]) in chunks.iter().enumerate() {
+                let r = *base + ci * 4;
+                let va = !state.is_deleted(r) && !a.is_nan();
+                let vb = !state.is_deleted(r + 1) && !b.is_nan();
+                let vc = !state.is_deleted(r + 2) && !c.is_nan();
+                let vd = !state.is_deleted(r + 3) && !d.is_nan();
+                s0 += if va { a } else { 0.0 };
+                s1 += if vb { b } else { 0.0 };
+                s2 += if vc { c } else { 0.0 };
+                s3 += if vd { d } else { 0.0 };
+                n0 += u64::from(va);
+                n1 += u64::from(vb);
+                n2 += u64::from(vc);
+                n3 += u64::from(vd);
+            }
+            for (j, &v) in remainder.iter().enumerate() {
+                let ok = !state.is_deleted(*base + chunks.len() * 4 + j) && !v.is_nan();
+                s0 += if ok { v } else { 0.0 };
+                n0 += u64::from(ok);
+            }
+            match acc_at(accs, di)? {
+                Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                    *s += (s0 + s1) + (s2 + s3);
+                    *n += n0 + n1 + n2 + n3;
+                }
+                _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
     }
     if gids.is_none() && !mask.is_all() {
         // Filtered ungrouped sum: local accumulator, one store, and a
@@ -11624,6 +12101,14 @@ fn vector_to_result_column(
         ),
         Vector::NumericVec(s) => ResultColumn::Numeric(s.clone()),
         Vector::NumericOptSlice(s) => ResultColumn::Numeric(s.to_vec()),
+        Vector::NumericVar { .. } => ResultColumn::Numeric(
+            (0..len)
+                .map(|i| match v.get_scalar(i, dict) {
+                    ScalarRef::Decimal(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect(),
+        ),
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
@@ -13843,6 +14328,10 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Long(x) => *x,
                     Value::Float(f) => *f as i64,
+                    // N5: a numeric literal used as e.g. a LEAD/LAG
+                    // default against a float/int window must still
+                    // convert, not silently become NULL.
+                    Value::Numeric(d) => decimal_to_i64_round(d).unwrap_or(LONG_NULL),
                     _ => LONG_NULL,
                 })
                 .collect(),
@@ -13852,6 +14341,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Float(f) => f64::from(*f as f32),
                     Value::Long(x) => f64::from(*x as f32),
+                    Value::Numeric(d) => f64::from(d.to_f64() as f32),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -13861,6 +14351,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Float(f) => *f,
                     Value::Long(x) => *x as f64,
+                    Value::Numeric(d) => d.to_f64(),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -16262,7 +16753,9 @@ fn parted_direct_agg(
         Some(ColumnSlice::Short(v)) => RunView::S(sub(v, range)),
         Some(ColumnSlice::Int(v)) => RunView::I32(sub(v, range)),
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
-        Some(ColumnSlice::Numeric8 { .. }) | Some(ColumnSlice::Numeric16 { .. }) => RunView::None,
+        Some(ColumnSlice::Numeric8 { .. })
+        | Some(ColumnSlice::Numeric16 { .. })
+        | Some(ColumnSlice::NumericVar { .. }) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -17923,6 +18416,8 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
             coeff.as_ptr().cast::<u8>(),
             std::mem::size_of::<i128>(),
         ),
+        // No zero-copy stride: prefetch is a no-op for the var tier.
+        ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
     };
     if pos < len {
         // SAFETY: `pos` is in bounds for the borrowed slice, so
@@ -18603,9 +19098,11 @@ fn rewrite_expr(
         }
     }
     Ok(match expr {
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Window { .. } => {
-            expr.clone()
-        }
+        Expr::Literal(_)
+        | Expr::Default
+        | Expr::Column { .. }
+        | Expr::Aggregate { .. }
+        | Expr::Window { .. } => expr.clone(),
         Expr::ScalarSubquery { plan, ty } => {
             let rs = execute_query(engine, plan, dict, now_ns, stats)?;
             let rows = rs.rows();
@@ -19160,6 +19657,16 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
     Ok(())
 }
 
+/// Decode one row of a variable numeric offset-pair slice (design §5.4).
+fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
+    let lo = *offsets.get(i)?;
+    let hi = *offsets.get(i + 1)?;
+    if lo == hi {
+        return None;
+    }
+    Decimal::from_var_blob(blob.get(lo as usize..hi as usize)?).ok()
+}
+
 /// Append the kept rows of one storage slice to a relation column.
 fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[bool]>) {
     let n = match slice {
@@ -19173,6 +19680,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
         ColumnSlice::Timestamp(v) => v.len(),
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
+        ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
     match (&mut *col, slice) {
@@ -19252,6 +19760,14 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
             for (i, &x) in coeff.iter().enumerate() {
                 if keep_all || m.get(i).copied().unwrap_or(false) {
                     out.push((x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale)));
+                }
+            }
+        }
+        (RelCol::Numeric(out), ColumnSlice::NumericVar { offsets, blob }) => {
+            let m = mask.unwrap_or(&[]);
+            for i in 0..offsets.len().saturating_sub(1) {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(var_decimal_at(offsets, blob, i));
                 }
             }
         }
@@ -19550,6 +20066,9 @@ fn materialize_table(
                                 coeff,
                                 scale: *scale,
                             })
+                        }
+                        ColumnSlice::NumericVar { offsets, blob } => {
+                            ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
                     });
                 }
@@ -20950,6 +21469,12 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 })
                 .collect(),
         ),
+        ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
+            positions
+                .iter()
+                .map(|&i| var_decimal_at(offsets, blob, i as usize))
+                .collect(),
+        ),
     }
 }
 
@@ -21031,6 +21556,11 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
             coeff[..n.min(coeff.len())]
                 .iter()
                 .map(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale)))
+                .collect(),
+        ),
+        ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
+            (0..n.min(offsets.len().saturating_sub(1)))
+                .map(|i| var_decimal_at(offsets, blob, i))
                 .collect(),
         ),
     }
@@ -24858,6 +25388,51 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// The N5 regression fix: decimal literals aimed at DOUBLE/REAL are
+    /// resolved straight to `Float` (no `Decimal` built); every other
+    /// target keeps the exact `Numeric` template. `-0.0` keeps its sign.
+    #[test]
+    fn fast_insert_decimal_resolves_to_float_only_for_float_targets() {
+        let mut parsed =
+            parse_fast_insert("INSERT INTO f VALUES ('2026-01-01', 1.5, -0.0, 0.1, 2.5)")
+                .expect("fast insert");
+        let types = vec![
+            ColumnType::Timestamp,
+            ColumnType::Float,
+            ColumnType::Real,
+            ColumnType::Numeric,
+            ColumnType::Long,
+        ];
+        resolve_fast_numbers(&mut parsed, &types).expect("resolve");
+        let row = &parsed.rows[0];
+        assert!(
+            matches!(row[1], FastValue::Float(f) if f == 1.5),
+            "{:?}",
+            row[1]
+        );
+        assert!(
+            matches!(row[2], FastValue::Float(f) if f.to_bits() == (-0.0f64).to_bits()),
+            "{:?}",
+            row[2]
+        );
+        assert!(matches!(row[3], FastValue::Numeric(_)), "{:?}", row[3]);
+        assert!(matches!(row[4], FastValue::Numeric(_)), "{:?}", row[4]);
+    }
+
+    /// Malformed and overflowing literals are left to the AST path, which
+    /// owns their error messages (including numeric field overflow).
+    #[test]
+    fn fast_insert_leaves_malformed_and_overflowing_decimals_to_ast() {
+        assert!(parse_fast_insert("INSERT INTO t VALUES ('2026-01-01', 1.2.3)").is_none());
+        let huge_exp = format!("INSERT INTO t VALUES ('2026-01-01', 1e{})", "9".repeat(32));
+        assert!(parse_fast_insert(&huge_exp).is_none());
+        let huge_coeff = format!(
+            "INSERT INTO t VALUES ('2026-01-01', {})",
+            "1".repeat(MAX_COEFF_DIGITS + 1)
+        );
+        assert!(parse_fast_insert(&huge_coeff).is_none());
+    }
+
     /// Plan a simple SELECT exactly as the pg SELECT streaming path does.
     fn stream_select_plan(
         engine: &Arc<crate::Engine>,
@@ -25658,6 +26233,65 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_only_full_scan_uses_bitmap_and_keeps_appended_tail() {
+        // The no-WHERE full scan (count(*), sum(px)) must consult the
+        // tombstone bitmap directly through `MaskPred::Deleted`, hide
+        // only rows below `snapshot_end`, and keep rows appended after
+        // the DELETE snapshot (physical rows >= snapshot_end) visible.
+        const N: usize = 40;
+        const SNAPSHOT_END: usize = 30; // 30 snapshotted + 10 appended rows
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            let mut values = String::new();
+            for i in 0..N {
+                values.push_str(&format!(
+                    "('2026-12-11 10:{:02}:{:02}', {}.0),",
+                    i / 60,
+                    i % 60,
+                    i + 1
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            scan = tomb_scan_nums(&engine, "SELECT px FROM t");
+        }
+        assert_eq!(scan.len(), N);
+        // Delete three physical rows inside the snapshot universe.
+        let deleted_rows = [2usize, 7, 19];
+        tomb_write(&root, "2026.12.11", "t", 950, SNAPSHOT_END, &deleted_rows);
+        let engine = crate::Engine::open(&root).expect("reopen");
+
+        // Live rows: all 40 minus the 3 tombstones. The 10 rows appended
+        // beyond snapshot_end (physical 30..40, px 31..40) are visible:
+        // is_deleted(row >= snapshot_end) is false and deleted_below caps
+        // at snapshot_end, so neither the sum nor the count hides them.
+        let expected_count = N - deleted_rows.len();
+        let expected_sum: i64 = (1..=N as i64)
+            .filter(|id| !deleted_rows.contains(&((*id - 1) as usize)))
+            .sum();
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(&expected_count.to_string())]],
+            "count(*) must use the bitmap-backed full scan"
+        );
+        assert_eq!(
+            tomb_text(&engine, "SELECT sum(px) FROM t"),
+            vec![vec![tomb_some(&expected_sum.to_string())]],
+            "sum(px) full scan must skip tombstones, keep appended tail"
+        );
+        // A fused predicate with tombstones present still materialises
+        // the tri mask and returns the correct live subset.
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*), sum(px) FROM t WHERE px >= 30.0"),
+            vec![vec![tomb_some("11"), tomb_some("385")]]
+        );
+    }
+
+    #[test]
     fn whole_mode_tombstone_hides_entire_partition() {
         use crate::partition::{current_layout_desc, live_generation_name, DeletedPointer};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -25781,6 +26415,44 @@ mod tests {
             scan,
             "deleted rows stay deleted across restart"
         );
+    }
+
+    #[test]
+    fn delete_fused_predicate_matches_tri_semantics_including_nulls() {
+        // A single comparison takes the fused `FusedPred` path in both
+        // the DELETE scan (`where_mask_pred`) and the SELECT aggregate
+        // kernel (§19 scan budget). Verify the reused path keeps exactly
+        // the rows `eval_tri == 1` would: NULL/NaN rows never match, a
+        // symbol predicate matches, successor bitmaps subtract already
+        // deleted rows, and a repeat DELETE is a no-op (§2.2).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', NULL), \
+                 ('2026-12-11 10:00:01', 'A', 10.0), \
+                 ('2026-12-11 10:00:02', 'B', 20.0), \
+                 ('2026-12-11 10:00:03', 'B', 30.0), \
+                 ('2026-12-11 10:00:04', 'C', 40.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE sym = 'C'"), 1);
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 2);
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 0);
+            assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t WHERE px < 20.0"),
+                vec![10]
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
     }
 
     #[test]
@@ -26481,6 +27153,66 @@ mod tests {
             vec![1, 3, 4],
             "restored backup keeps the deletion (§14.1)"
         );
+    }
+
+    /// N6: unconstrained `numeric` columns accept wide finite values
+    /// and specials through DDL → INSERT → SELECT, aggregate over the
+    /// finite rows, and survive a reopen. A constrained p>38 column
+    /// keeps its value but rejects specials (SQLSTATE 22003).
+    #[test]
+    fn numeric_var_unconstrained_ddl_insert_select_aggregate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let engine = crate::Engine::open(dir.path()).expect("engine");
+            engine
+                .execute("CREATE TABLE nums (ts TIMESTAMP, n NUMERIC)")
+                .expect("create unconstrained numeric");
+            engine
+                .execute(
+                    "INSERT INTO nums VALUES \
+                     ('2026-12-11 10:00:00', 1.25), \
+                     ('2026-12-11 10:00:01', NULL), \
+                     ('2026-12-11 10:00:02', 2.75), \
+                     ('2026-12-11 10:00:03', 'NaN'), \
+                     ('2026-12-11 10:00:04', 'Infinity')",
+                )
+                .expect("insert var numeric values");
+            let rows = tomb_text(&engine, "SELECT n FROM nums ORDER BY ts");
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[0][0].as_deref(), Some("1.25"));
+            assert_eq!(rows[1][0], None, "SQL NULL stays NULL");
+            assert_eq!(rows[2][0].as_deref(), Some("2.75"));
+            assert_eq!(rows[3][0].as_deref(), Some("NaN"));
+            assert_eq!(rows[4][0].as_deref(), Some("Infinity"));
+            let sum = tomb_text(&engine, "SELECT SUM(n) FROM nums WHERE n < 10");
+            assert!(
+                sum[0][0].as_deref().is_some_and(|s| s.starts_with("4")),
+                "finite sum must be 4.00, got {sum:?}"
+            );
+
+            engine
+                .execute("CREATE TABLE wide (ts TIMESTAMP, n NUMERIC(60,3))")
+                .expect("create p>38 numeric");
+            let wide_text = format!("{}.125", "9".repeat(50));
+            engine
+                .execute(&format!(
+                    "INSERT INTO wide VALUES ('2026-12-11 10:00:00', '{wide_text}')"
+                ))
+                .expect("insert wide value");
+            let got = tomb_text(&engine, "SELECT n FROM wide");
+            assert_eq!(got[0][0].as_deref(), Some(wide_text.as_str()));
+            assert!(
+                engine
+                    .execute("INSERT INTO wide VALUES ('2026-12-11 10:00:01', 'NaN')")
+                    .is_err(),
+                "constrained numeric must reject specials"
+            );
+        }
+        // Reopen: variable columns decode from the offset-pair files.
+        let engine = crate::Engine::open(dir.path()).expect("reopen");
+        let rows = tomb_text(&engine, "SELECT n FROM nums ORDER BY ts");
+        assert_eq!(rows[3][0].as_deref(), Some("NaN"));
+        assert_eq!(rows[4][0].as_deref(), Some("Infinity"));
     }
 
     /// Manual read-speed benchmark (review item 1). Seeds a sealed,

@@ -39,10 +39,16 @@ fn sealed(root: &Path, date: &str) -> bool {
 }
 
 /// Auto-seal builds in the background; join the worker before asserting.
+/// Asserts the join actually happened: a lost/duplicated trigger that
+/// never scheduled a job must fail here, not slip past as a direct
+/// `sealed()` false negative in a later check.
 fn wait_seal(root: &Path, date: &str) {
     let d = esuyo_tsdb::Date::parse(date).expect("date");
     let part = root.join(date).join("t");
-    esuyo_tsdb::bg_seal::wait_for_seal(&part, d, std::time::Duration::from_secs(10));
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(&part, d, std::time::Duration::from_secs(10)),
+        "background seal for {date} never settled (trigger lost?)"
+    );
 }
 
 #[test]

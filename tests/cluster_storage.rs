@@ -168,11 +168,15 @@ fn auto_seal_when_newer_partition_starts() {
         "not sealed before newer data arrives"
     );
     append_rows(&mut table, d2, &[(100, "AAA", 1.0, 1)]);
-    // Auto-seal builds in the background; join before asserting.
-    esuyo_tsdb::bg_seal::wait_for_seal(
-        &dir.path().join(d1.to_string()).join(table.name()),
-        d1,
-        std::time::Duration::from_secs(10),
+    // Auto-seal builds in the background; join before asserting, and
+    // assert the join happened (a lost trigger must fail here).
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(
+            &dir.path().join(d1.to_string()).join(table.name()),
+            d1,
+            std::time::Duration::from_secs(10),
+        ),
+        "background auto-seal never settled"
     );
     assert!(
         table

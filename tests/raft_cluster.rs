@@ -12,6 +12,7 @@
 #![cfg(feature = "server")]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -700,9 +701,12 @@ fn drop_one_sided_attrs(map: &mut BTreeMap<String, Vec<u8>>, other: &BTreeMap<St
 
 async fn assert_byte_identical(cluster: &Cluster) {
     // Let any background seal publish settle before comparing files; a
-    // mid-build temp generation is transient and node-local.
+    // mid-build temp generation is transient and node-local. Settled
+    // waits (no timeout escape): a seal still building here would
+    // otherwise race the digest — and a FAILED seal still settles, so
+    // the byte comparison below remains the divergence check.
     for node in &cluster.nodes {
-        esuyo_tsdb::bg_seal::wait_all(&node.root, Duration::from_secs(25));
+        esuyo_tsdb::bg_seal::wait_all_settled(&node.root);
     }
     // Give page-cache writes a moment to settle, then compare.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -818,6 +822,79 @@ async fn raft_alter_after_delete_carries_tombstones() {
         vec![0, 2, 4],
         "restart changed the row set"
     );
+    cluster.stop_all().await;
+}
+
+/// Task N7: the variable-numeric retype is proposed once by the Raft
+/// leader and applied identically on every node. All nodes must read
+/// the same exact decimals and materialise byte-identical offset/blob
+/// pairs (the same determinism contract the manual follower test
+/// checks).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_variable_numeric_retype_all_nodes_agree() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[leader].eng();
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+        .expect("create");
+    for (h, v) in [(10, 1), (11, 2), (12, 3)] {
+        engine
+            .execute(&format!(
+                "INSERT INTO t VALUES ('2026-12-11 {h:02}:00:00', {v})"
+            ))
+            .expect("insert");
+    }
+    engine
+        .execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(39,2)")
+        .expect("variable retype");
+    let seq = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, seq, Duration::from_secs(20)).await;
+        }
+    }
+
+    let want: Vec<Vec<Value>> = [1, 2, 3]
+        .iter()
+        .map(|n| {
+            vec![Value::Numeric(
+                esuyo_tsdb::Decimal::parse(&format!("{n}.00")).expect("decimal"),
+            )]
+        })
+        .collect();
+    for node in &cluster.nodes {
+        match node.eng().execute("SELECT n FROM t ORDER BY ts") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.rows(), want, "node {} read different decimals", node.id)
+            }
+            other => panic!("node {}: variable column unreadable: {other:?}", node.id),
+        }
+    }
+
+    let pair_bytes = |root: &Path| {
+        let part = root.join("2026.12.11").join("t");
+        let current = fs::read_to_string(part.join("CURRENT")).unwrap_or_default();
+        let name = current.trim();
+        let live = if name.starts_with("gen-") {
+            part.join(name)
+        } else {
+            part
+        };
+        (
+            fs::read(live.join("n")).expect("offsets"),
+            fs::read(live.join("n~var")).expect("blob"),
+        )
+    };
+    let baseline = pair_bytes(&cluster.nodes[0].root);
+    for node in &cluster.nodes[1..] {
+        assert_eq!(
+            pair_bytes(&node.root),
+            baseline,
+            "node {} variable pair bytes diverged",
+            node.id
+        );
+    }
     cluster.stop_all().await;
 }
 
@@ -4571,8 +4648,10 @@ async fn wait_all_applied(cluster: &Cluster) {
     }
     // SealPartition records schedule a background build when applied;
     // wait for the short publish before assertions inspect generations.
+    // Settled (no timeout escape): a build slower than an arbitrary
+    // deadline must not leak an unsettled generation into assertions.
     for node in &cluster.nodes {
-        esuyo_tsdb::bg_seal::wait_all(&node.root, Duration::from_secs(25));
+        esuyo_tsdb::bg_seal::wait_all_settled(&node.root);
     }
 }
 
@@ -5840,4 +5919,165 @@ async fn raft_refuses_serial_ddl_before_and_after_leader_change() {
         matches!(err, Error::Unsupported(_)),
         "expected 0A000 after leader change, got {err:?}"
     );
+}
+
+/// Concurrent pipelined INSERTs racing a date roll over a tombstoned,
+/// unsealed clustered partition (group commit × logged sealing in
+/// Raft mode): the first newer-date insert logs the older partition's
+/// seal under the pipeline barrier while older-date inserts reserve
+/// positions on both sides of the vacuum. Every statement succeeds
+/// exactly once, every node converges byte-identical (sealed layout
+/// included), and a leader restart keeps the exact count.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_concurrent_date_rollover_tombstone_byte_identical() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 3).await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n = 1").await,
+        1,
+        "tombstone in the still-unsealed older partition"
+    );
+
+    let leader = cluster.leader_idx().expect("a leader");
+    let engine = cluster.nodes[leader].eng();
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let older_n = 1000 + id * 100 + i;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:{:02}:{:02}', 'S{}', {older_n})",
+                        (older_n / 60) % 60,
+                        older_n % 60,
+                        older_n % 3
+                    ))
+                    .expect("older-date racing insert must succeed");
+                let newer_n = 2000 + id * 100 + i;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-12 10:{:02}:{:02}', 'S{}', {newer_n})",
+                        (newer_n / 60) % 60,
+                        newer_n % 60,
+                        newer_n % 3
+                    ))
+                    .expect("newer-date racing insert (date roll) must succeed");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    wait_all_applied(&cluster).await;
+
+    let mut want: Vec<i64> = vec![0, 2];
+    for id in 0..4 {
+        for i in 0..10 {
+            want.push(1000 + id * 100 + i);
+            want.push(2000 + id * 100 + i);
+        }
+    }
+    want.sort_unstable();
+    for node in &cluster.nodes {
+        assert_eq!(count(&node.eng()), 82, "node {} count", node.id);
+        assert_eq!(values(&node.eng()), want, "node {} row set", node.id);
+    }
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-12");
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+
+    // Leader restart: replay must not resurrect the vacuumed tombstone
+    // or re-apply pre-seal appends into the compacted tree.
+    cluster.nodes[leader]
+        .st()
+        .persist_state()
+        .expect("persist state");
+    cluster.restart_cold(leader).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        count(&cluster.nodes[leader].eng()),
+        82,
+        "restart keeps exact count"
+    );
+    assert_eq!(values(&cluster.nodes[leader].eng()), want);
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
+/// Variable numeric through Raft: the `(offsets, ~var blob)` pair must
+/// replicate to every follower with byte-identical files and decode to
+/// the exact values (wide digits, NULL), including after a cold leader
+/// restart that replays the WAL.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_var_pair_byte_identical() {
+    const WIDE: &str = "1234567890123456789012345678901234567890.01";
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let eng = cluster.nodes[leader].eng();
+    eng.execute("CREATE TABLE v (ts TIMESTAMP, v NUMERIC, note LONG)")
+        .expect("create var table");
+    for (i, val) in [
+        "1.5",
+        "NULL",
+        WIDE,
+        "-0.125",
+        "9999999999999999999999999999999999999999.99",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lit = if val == "NULL" {
+            "NULL".to_string()
+        } else {
+            format!("'{val}'")
+        };
+        eng.execute(&format!(
+            "INSERT INTO v VALUES ('2026-12-11 10:{i:02}:00', {lit}, {i})"
+        ))
+        .expect("insert var");
+    }
+    let applied = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied, Duration::from_secs(20)).await;
+        }
+    }
+
+    let expected = vec![
+        vec![Some("1.5".into())],
+        vec![None],
+        vec![Some(WIDE.into())],
+        vec![Some("-0.125".into())],
+        vec![Some("9999999999999999999999999999999999999999.99".into())],
+    ];
+    for node in &cluster.nodes {
+        let e = node.eng();
+        let rows = match e.execute("SELECT v FROM v ORDER BY note").expect("select") {
+            QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(rows, expected, "node {} var values differ", node.id);
+    }
+    assert_byte_identical(&cluster).await;
+
+    cluster.restart_cold(leader).await;
+    let new_leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let e = cluster.nodes[new_leader].eng();
+    let rows = match e
+        .execute("SELECT v FROM v ORDER BY note")
+        .expect("select after restart")
+    {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows, expected, "cold restart changed var values");
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
 }

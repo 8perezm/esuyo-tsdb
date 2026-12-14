@@ -93,12 +93,14 @@ sanitised to `[a-z0-9_-]` before rendering.
   `execute_params_typed` paths) plus, for session statements
   (`SET`/`SHOW`/`BEGIN`/… answered by the pg frontend), at the
   frontend layer. `COPY FROM` is recorded at `CopyDone` with the
-  committed row count and the time since `COPY` started; `COPY TO`
-  executes an engine `SELECT` and is counted as one. Pipelined
-  `executemany` batches coalesced by the frontend's deferred-insert
-  fast path bypass the per-statement recorder and are under-counted.
-  Replication follower-apply work is not counted as client
-  statements.
+  committed row count and the time since `COPY` started. Simple
+  single-table `SELECT`s over disk tables and streamable `COPY TO`
+  bypass the engine `execute` path and are **not** currently added to
+  `esuyo_statements_total`; non-streamable `COPY TO` still runs an
+  engine `SELECT` and is counted as one. Pipelined `executemany`
+  batches coalesced by the frontend's deferred-insert fast path also
+  bypass the per-statement recorder and are under-counted. Replication
+  follower-apply work is not counted as client statements.
 - With `--statement-timeout-ms`, a timed-out statement keeps running
   on its engine thread (existing semantics); its eventual completion
   is recorded when the engine thread finishes, which can lag the
@@ -255,6 +257,41 @@ Limits, pinned by those tests:
 - A restored copy of a node that is still live in its cluster shares
   identity/state lineage with the original; see the cautions below.
 
+### DELETE lifecycle: space is reclaimed only by vacuum
+
+`DELETE FROM t WHERE …` **does not free disk space** (decision D3 in the
+DELETE design). It marks rows with a tombstones bitmap: a `.deleted`
+pointer file plus a `.del-<txid>.bm` bitmap in each affected partition
+root. Readers ignore marked rows immediately, but the column files keep
+every physical byte until a *vacuum* rewrites the generation with only
+the survivors:
+
+- **Seal / close:** the next `SEAL TABLE t` (or an automatic seal, or a
+  clustered `CLOSE`) rewrites sealed partitions without tombstones and
+  garbage-collects their pointer/bitmap. On a replicated leader the seal
+  is logged (`SealPartition`) and applied by every node, so reclamation
+  happens at the same log position everywhere. An `ALTER TABLE` that
+  rewrites the generation also drops the tombstones it carries forward.
+  This is the only reclamation path in v1 — operators already run seals
+  routinely, so deletes are followed by the rewrite the storage engine
+  has always done.
+- **No `VACUUM TABLE` statement** exists in v1, and there is no
+  background sweep: reclamation is driven by seal/close and ALTER
+  rewrites, not by a SQL command or a timer. Open partitions are never
+  vacuumed.
+
+A partition can therefore be logically empty while its files stay large.
+That is expected; check logical size with `SELECT COUNT(*)`, not `du`.
+
+**Never hand-remove `.deleted` pointer files, `.del-*.bm` bitmaps, or
+`.layout` descriptors.** They are the committed delete state and the
+physical-layout identity of a generation, written under fsync + atomic
+rename discipline (design §4.6, §6.2, §18). Deleting them out of band
+resurrects rows, breaks the descriptor fence on replicas, and makes a
+cluster diverge silently until a full snapshot resync. Stop the server
+and use backup/restore if you need to move or replace a data directory;
+do not edit it in place.
+
 ### Raft / replication cautions
 
 The backup contains everything in the data dir except the `.lock`
@@ -287,11 +324,13 @@ file I/O.
 ## 4. Upgrades: data written by an earlier build
 
 The on-disk and log formats have changed several times: `.schema`
-v2 headers and `numeric(p,s)` typmods, `.repl_state` fields such as
-`synced_seq` and `needs_snapshot`, `.seq` sequence high-water files,
-`.deleted` pointers / bitmaps and `.layout` descriptors, new WAL
-record kinds (DELETE commit 17, sequence allocation 18) and numeric
-data tags, cluster generations, and Raft state. A data directory is
+v2 headers and `numeric(p,s)` typmods (including the variable-length
+representation for `p > 38` and unconstrained columns), `.repl_state`
+fields such as `synced_seq` and `needs_snapshot`, `.seq` sequence
+high-water files, `.deleted` pointers / bitmaps and `.layout`
+descriptors, new WAL record kinds (DELETE commit 17, sequence
+allocation 18, explicit `setval` 19) and numeric data tags (8–10),
+cluster generations, and Raft state. A data directory is
 **not** version-stamped as a whole; the rules below come from each
 reader accepting the older spellings of every file it opens.
 
@@ -321,6 +360,18 @@ reader accepting the older spellings of every file it opens.
 4. Verify with `SELECT`/`COUNT` that every table's rows match the
    pre-upgrade snapshot before resuming writes.
 
+5. In a **replicated** cluster, all layout changes after the upgrade —
+   seals (including auto-seal on a date roll), close-seals and
+   vacuum-on-seal rewrites — must be issued as SQL (`SEAL TABLE`,
+   `CLOSE`, or a logged auto-seal) on the leader, never by editing
+   generation directories or `.layout` files on a node by hand. The
+   layout regime is leader-logged and descriptor-verified (design
+   §8.4.3 rule 5): a follower that seals locally and diverges from the
+   log is fenced and must be healed by a leader snapshot. Upgrade every
+   voter to the new binary and bootstrap the layout base before any
+   `DELETE` is accepted; mixed-version peers are refused at the
+   handshake.
+
 ### What is safe to keep from an older build
 
 - Column files, symbol dictionaries, `CURRENT`/generation directories,
@@ -333,8 +384,9 @@ reader accepting the older spellings of every file it opens.
 - `.seq`: absent means an empty sequence state — correct for tables
   without serial columns. Serial columns added only in a new build
   allocate from the persisted high-water written thereafter.
-- WAL: old frames (kinds 1–16, data tags 1–7, frame format v1 or v2)
-  decode unchanged. A new build that receives a record it genuinely
+- WAL: old frames (kinds 1–16, data tags 0–7, frame format v1 or v2)
+  decode unchanged. The later kinds 17–19 and data tags 8–10 need the
+  new build. A new build that receives a record it genuinely
   cannot decode (corruption, or a future kind) **refuses the follower
   session and poisons the node** rather than silently skipping it;
   the error names the upgrade requirement. A poisoned node must be

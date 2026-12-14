@@ -288,6 +288,22 @@ fn auto_seal_enospc_never_blocks_ingest_or_hides_rows() {
             )
             .expect("auto-seal failure must not fail the newer-day INSERT");
 
+        // The injected one-shot failure must be consumed by exactly
+        // one failed attempt and the worker's retry must then seal the
+        // day (the async equivalent of the pre-bg assertion that the
+        // synchronous fault auto-disarmed): join the worker and prove
+        // the generation actually flipped.
+        let part = root.join("2026.12.10").join("t");
+        let d0 = esuyo_tsdb::Date::parse("2026.12.10").expect("date");
+        assert!(
+            esuyo_tsdb::bg_seal::wait_for_seal(&part, d0, std::time::Duration::from_secs(15)),
+            "retried background auto-seal never settled"
+        );
+        assert!(
+            part.join("CURRENT").exists(),
+            "retry after the injected build failure must seal the older day"
+        );
+
         let rows = text_rows(&engine, "SELECT sym FROM t ORDER BY ts");
         assert_eq!(
             rows,

@@ -118,7 +118,7 @@ fn late_rows_during_build_are_merged_as_tail() {
 }
 
 #[test]
-fn delete_during_build_triggers_redo_not_row_loss() {
+fn delete_during_build_waits_for_publish_then_deletes() {
     let _g = hook_lock();
     let dir = tempfile::tempdir().expect("dir");
     let engine = Arc::new(seeded(dir.path()));
@@ -132,16 +132,34 @@ fn delete_during_build_triggers_redo_not_row_loss() {
         })
     };
     assert!(bg_seal::wait_pause(2, Duration::from_secs(5)));
-    engine
-        .execute("DELETE FROM t WHERE sym = 'BBB'")
-        .expect("delete during build");
+    // DELETE is layout-sensitive: it must wait for the seal to publish
+    // (settled layout), not compute tombstone bits against the
+    // pre-seal generation and race the flip. The worker is parked, so
+    // the DELETE cannot complete yet.
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let del = {
+        let engine = Arc::clone(&engine);
+        let deleted = Arc::clone(&deleted);
+        std::thread::spawn(move || {
+            engine
+                .execute("DELETE FROM t WHERE sym = 'BBB'")
+                .expect("delete during build");
+            deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !deleted.load(std::sync::atomic::Ordering::SeqCst),
+        "DELETE must wait for the background seal to publish"
+    );
     bg_seal::release_pause();
     roll.join().expect("rollover thread");
-    wait(dir.path(), "2026.12.10");
+    del.join().expect("delete thread");
+    assert!(wait(dir.path(), "2026.12.10"), "seal must have published");
     assert_eq!(
         rows(&engine),
         vec!["AAA", "CCC"],
-        "vacuumed row must stay gone"
+        "row deleted after the publish must stay gone (no resurrection)"
     );
 }
 
@@ -164,4 +182,205 @@ fn failed_build_leaves_day_unsealed_and_is_retried() {
         "failed build must be retried"
     );
     assert_eq!(rows(&engine), vec!["AAA", "BBB", "CCC"]);
+}
+
+/// Seed helper for the tombstone test: day-10 rows AAA/BBB/CCC.
+fn seeded_extra(root: &Path) -> Engine {
+    let engine = open(root);
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-10 10:00:00', 'AAA'), \
+             ('2026-12-10 10:00:01', 'BBB'), \
+             ('2026-12-10 10:00:02', 'CCC')",
+        )
+        .expect("seed day 10");
+    engine
+}
+
+/// Tombstone fence + late append landing DURING the build: the publish
+/// must tail-merge the late row after the vacuumed survivor body —
+/// the exact bytes the synchronous seal (SEAL TABLE, then the same
+/// late append) produces — and the visible watermark must keep the
+/// late row visible. Regression coverage for two bugs: rebuilding
+/// over fence+tail sorted the tail into the body (timing-dependent
+/// bytes vs. a peer that published first), and the watermark was
+/// rewound by the schedule-time count minus tombstones, hiding the
+/// late row.
+#[test]
+fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
+    let _g = hook_lock();
+    // Twin A: background seal with a late row appended mid-build.
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let engine_a = Arc::new(seeded_extra(dir_a.path()));
+    engine_a
+        .execute("DELETE FROM t WHERE sym = 'BBB'")
+        .expect("delete BBB (live tombstone)");
+    bg_seal::set_pause(2);
+    let roll = {
+        let engine = Arc::clone(&engine_a);
+        std::thread::spawn(move || {
+            engine
+                .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'DDD')")
+                .expect("rollover")
+        })
+    };
+    assert!(bg_seal::wait_pause(2, Duration::from_secs(5)));
+    engine_a
+        .execute("INSERT INTO t VALUES ('2026-12-10 12:00:00', 'ZZZ')")
+        .expect("late row during build");
+    bg_seal::release_pause();
+    roll.join().expect("rollover thread");
+    assert!(wait(dir_a.path(), "2026.12.10"), "seal must publish");
+
+    // Twin B: synchronous semantics — seal first (SEAL TABLE waits for
+    // its build), then the same late append as tail. Statement order
+    // (hence dictionary interning order AAA,BBB,CCC,DDD,ZZZ) matches
+    // twin A exactly; only the seal timing differs.
+    let dir_b = tempfile::tempdir().expect("dir b");
+    let engine_b = seeded_extra(dir_b.path());
+    engine_b
+        .execute("DELETE FROM t WHERE sym = 'BBB'")
+        .expect("delete BBB (live tombstone)");
+    engine_b
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'DDD')")
+        .expect("rollover (dict order parity with twin A)");
+    engine_b
+        .execute("SEAL TABLE t FOR DATE '2026-12-10'")
+        .expect("sync seal");
+    engine_b
+        .execute("INSERT INTO t VALUES ('2026-12-10 12:00:00', 'ZZZ')")
+        .expect("late row after seal");
+
+    let expected = vec!["AAA", "CCC", "ZZZ", "DDD"];
+    assert_eq!(
+        rows(&engine_a),
+        expected,
+        "bg seal: tombstone vacuumed, late row visible as tail"
+    );
+    assert_eq!(rows(&engine_b), expected, "sync twin rows");
+
+    // Byte-identical sealed generation CONTENTS whatever the build
+    // timing was. (Generation NUMBERS may differ: twin B seals twice
+    // — auto-seal on the rollover insert, then the explicit SEAL —
+    // so only the file contents are compared, not the gen name.)
+    let gen_files = |root: &Path| -> Vec<(String, Vec<u8>)> {
+        let part = root.join("2026.12.10").join("t");
+        let current = std::fs::read_to_string(part.join("CURRENT"))
+            .expect("CURRENT")
+            .trim()
+            .to_string();
+        let gen = part.join(&current);
+        let mut names: Vec<String> = std::fs::read_dir(&gen)
+            .expect("gen dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|n| {
+                let bytes = std::fs::read(gen.join(&n)).expect("read gen file");
+                (n, bytes)
+            })
+            .collect()
+    };
+    assert_eq!(
+        gen_files(dir_a.path()),
+        gen_files(dir_b.path()),
+        "bg publish must produce the synchronous seal's bytes"
+    );
+    // The tombstone pointer is gone on both (vacuumed by the seal).
+    for root in [dir_a.path(), dir_b.path()] {
+        let part = root.join("2026.12.10").join("t");
+        assert!(
+            !part.join(".deleted").exists(),
+            "deleted pointer must be GC'd after vacuum seal in {}",
+            root.display()
+        );
+    }
+}
+
+/// Variable-numeric (offset/blob pair) columns through a background
+/// build with a late row appended mid-build: the build must dispatch
+/// the pair-aware permuted writer and the publish must tail-merge
+/// the late pair rebased. Regression: the bg build/tail paths called
+/// `require_fixed_width` unconditionally, so any table carrying a
+/// variable numeric column failed every background seal.
+#[test]
+fn varnum_column_background_build_and_late_tail() {
+    let _g = hook_lock();
+    const WIDE: &str = "123456789012345678901234567890123456789.25";
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = Arc::new(open(dir.path()));
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v NUMERIC) CLUSTER BY (sym)")
+        .expect("create varnum clustered");
+    engine
+        .execute(&format!(
+            "INSERT INTO t VALUES ('2026-12-10 10:00:00', 'BBB', 1.5), \
+             ('2026-12-10 10:00:01', 'AAA', '{WIDE}'), \
+             ('2026-12-10 10:00:02', 'CCC', NULL)"
+        ))
+        .expect("seed day 10");
+    bg_seal::set_pause(2);
+    let roll = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            engine
+                .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'DDD', 4.5)")
+                .expect("rollover")
+        })
+    };
+    assert!(bg_seal::wait_pause(2, Duration::from_secs(5)));
+    // Late row with a wide variable value lands during the build and
+    // must survive as a correctly rebased tail pair.
+    engine
+        .execute(&format!(
+            "INSERT INTO t VALUES ('2026-12-10 12:00:00', 'ZZZ', '{WIDE}')"
+        ))
+        .expect("late varnum row");
+    bg_seal::release_pause();
+    roll.join().expect("rollover thread");
+    assert!(
+        wait(dir.path(), "2026.12.10"),
+        "varnum background seal must publish"
+    );
+    assert!(
+        dir.path()
+            .join("2026.12.10")
+            .join("t")
+            .join("CURRENT")
+            .exists(),
+        "partition must be sealed (generation flipped)"
+    );
+
+    let got: Vec<Vec<Option<String>>> = match engine
+        .execute("SELECT v FROM t ORDER BY ts")
+        .expect("select v")
+    {
+        esuyo_tsdb::QueryResult::Rows(rs) => rs
+            .to_text_rows()
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(
+        got,
+        vec![
+            vec![Some("1.5".to_string())],
+            vec![Some(WIDE.to_string())],
+            vec![None],
+            vec![Some(WIDE.to_string())],
+            vec![Some("4.5".to_string())],
+        ],
+        "varnum values (incl. late tail pair) must round-trip exactly"
+    );
+    assert_eq!(
+        rows(&engine),
+        vec!["BBB", "AAA", "CCC", "ZZZ", "DDD"],
+        "late varnum row must be visible as tail"
+    );
 }

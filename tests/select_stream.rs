@@ -469,7 +469,10 @@ async fn stalled_select_reader_does_not_block_writer_or_change_snapshot() {
             &cstr("SELECT ts, pad FROM s_stall WHERE qty >= 0"),
         )])
         .await;
-    // Do not read: the bounded queue fills and the producer waits.
+    // The row description proves the statement holds its snapshot before
+    // the insert below. Then stop reading: the bounded queue fills and
+    // the producer waits.
+    assert_eq!(reader.read_msg().await.0, b'T');
 
     let mut writer = RawConn::connect(server.local_addr()).await;
     let msgs = tokio::time::timeout(

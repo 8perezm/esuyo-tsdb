@@ -27,9 +27,14 @@ SEAL TABLE trades FOR DATE '2026-01-02';        -- one partition
   `Table::seal_partition(date)`, `Table::close_partition(date)`,
   `Engine`-level sealing used by SQL/`SEAL TABLE`.
 - Automatic triggers (no explicit action needed):
-  - the first append to a *newer* date auto-seals older unsealed,
-    unclosed partitions of the table (best-effort: seal errors never
-    block the append);
+  - the first append to a *newer* date seals older unsealed, unclosed
+    partitions of the table (best-effort: seal errors never block the
+    append). On a standalone engine this is a local seal; on a
+    replicated leader (manual or Raft) the seal is logged as a
+    `SealPartition` record before or after the append batch and applied
+    by every node, so layouts cannot diverge and `DELETE` on a
+    `CLUSTER BY` table works in Raft mode too. Followers never seal
+    locally;
   - closing a partition via the Rust API (`Table::close_partition`)
     seals it first when the table is clustered, then writes
     `.closed`. (There is no `CLOSE TABLE` SQL statement; `SEAL TABLE`
@@ -199,6 +204,11 @@ Sealing is a replicated state-machine command:
   field (flag byte + name). Old logs without the trailing bytes
   decode as `None`, so pre-Phase-7a logs remain readable; the column
   is validated to exist and be `SYMBOL` at encode and decode.
+- Because every layout flip is a log entry, `DELETE` works on
+  `CLUSTER BY` tables in manual mode and Raft mode: the leader's
+  row positions name the same rows on each applier. A node whose
+  layout still differs (pre-upgrade data or an offline tool) is
+  fenced at apply and heals by installing a leader snapshot.
 - Snapshots copy the whole data tree (`CURRENT`, generation dirs,
   `.parted`, `<table>.cluster` included), so a snapshot-installed
   replica comes up clustered exactly as the source. Sealing holds

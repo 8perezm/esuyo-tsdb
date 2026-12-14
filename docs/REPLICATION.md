@@ -76,7 +76,12 @@ Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
 Openraft membership log entry — `[u32 len][serde_json(Membership)
 bytes]`, applying it to the column store is a no-op), and
 `SealPartition{table,date}` (9, Phase 7a; payload shape mirrors
-`ClosePartition`). Two Phase 7a payload notes:
+`ClosePartition`). Later kinds: `TxBegin`/`TxChunk`/`TxCommit`/
+`TxAbort` (10–13, invisible COPY transaction framing), `AlterTable`
+(14), `RenameTable` (15), `RepairPartitions` (16), `DeleteCommit`
+(17, one record per committed DELETE), `SeqAlloc` (18, sequence
+high-water advance) and `SeqSetVal` (19, explicit `setval`). Two Phase
+7a payload notes:
 - `CreateTable` gains a **trailing** optional `cluster_by` field
   (flag byte + name) naming the table's `CLUSTER BY` symbol column.
   Decoders tolerate absent trailing bytes and yield `None`, so
@@ -104,9 +109,14 @@ single-entry batch collapses to the plain kind). One frame = one CRC =
 all-or-nothing under a torn tail. Payloads are hand-rolled little-endian: strings are
 `[u32 len][bytes]`, counts are `u32`, and an `Append` is table name,
 date as a `YYYY.MM.DD` string, `start_row u64`, row count `u32`,
-column count `u32`, then one typed vector per schema column (tag byte `0=bool,1=long,
-2=float,3=symbol-str,4=timestamp`; symbol columns travel as **strings**,
-never dictionary indexes, so each node interns in its own order). Decoders
+column count `u32`, then one typed vector per schema column. Data tags
+are `0=bool, 1=long, 2=float, 3=symbol-str, 4=timestamp, 5=smallint,
+6=integer, 7=real, 8=numeric-f8, 9=numeric-f16` (fixed numeric tiers)
+and `10=numeric-var` (`[blob_len u32][blob bytes]`, zero length is
+NULL; used for `p > 38` and unconstrained columns); tag 11 is the
+schema-only `numeric` type marker, not column data. Symbol columns
+travel as **strings**, never dictionary indexes, so each node interns
+in its own order. Decoders
 validate everything (column lengths equal, bool ≤ 1, symbol strings
 without newlines, valid names/dates, exact buffer consumption) — corrupt
 or garbage bytes become `Error::CorruptLog`, never a panic.
@@ -185,7 +195,7 @@ and increase by exactly one per frame. `PROTO_VERSION = 3`. All multi-byte integ
 are LE. **Protocol v3 is a stop-all upgrade from v2** (which was
 itself a stop-all upgrade from v1, where only the client was
 authenticated and frames relied on the WAL CRC). v2 followers
-silently skipped WAL record kinds 17/18 and numeric data tags 8/9
+silently skipped WAL record kinds 17–19 and numeric data tags 8–10
 they could not decode, leaving them diverged while they kept ACKing;
 v3 refuses those peers at the handshake instead. There is no
 rolling compatibility and no downgrade — a node refuses any peer
@@ -250,7 +260,7 @@ impersonation, admin-response tamper) are covered end-to-end by
 `tests/repl_auth_mitm.rs` (plus framing unit tests in
 `src/repl/net.rs`); each was accepted on the v1 protocol and is
 rejected — connection closed, genuine stream resumed after
-reconnect — on v2.
+reconnect — on the current v3 protocol.
 
 Performance (measured on the shared dev server, release builds,
 old/new bench binaries alternated run-by-run; medians over runs,
@@ -466,3 +476,64 @@ status rows report wal-seq space. Full architecture, safety notes
 (including the openraft 0.9.26 no-check-quorum-step-down limitation),
 failure table, exact 3-node + gateway commands and known gaps:
 [`docs/RAFT.md`](RAFT.md).
+
+## DELETE replication (WAL bitmap shipping + layout fence)
+
+`DELETE FROM t WHERE …` is a multi-record replicated transaction
+(DELETE design §8). The leader scans its own snapshot and ships the
+result, so a follower never re-evaluates the predicate:
+
+1. `DeleteBegin` carries the table, schema version and, per partition,
+   the `snapshot_end` and the descriptor the row positions were
+   computed under.
+2. `DeleteChunk` records carry bitmap words in COPY journal framing
+   (`rows_scanned / 8` bytes plus one short summary per partition;
+   missing chunks are a `LogGap`, never a silent zero-fill). INSERT
+   `Batch` records interleave by seq, so concurrent rows land after the
+   snapshot and survive on every node.
+3. `DeleteCommit` is the single durable point of no return. Apply
+   fsyncs the bitmap and `.deleted` pointer **before** advancing the
+   applied seq, which is what makes an online snapshot consistent
+   (below). `DeleteAbort` removes nothing.
+
+The reader's live set is `visible − deleted`; the bitmap is never used
+as a row-position map without its descriptor. Each partition's
+`LayoutDesc` (`epoch`, `body_rows`, `.parted` CRC, symbol-dictionary
+CRC) is the identity of its physical order. A replica that receives a
+DELETE whose descriptor differs from its local layout **fences** at
+Begin/Commit: it deletes nothing, halts apply at that seq and asks the
+leader for a snapshot (design §8.4.5). This is the mechanism that makes
+wrong-row deletes impossible after an upgrade-time divergence — a
+descriptor tuple alone is a heuristic, so a fenced node heals by
+installing the leader's exact tree, not by comparing hashes.
+
+Layout events (seal, close-seal, vacuum, ALTER rewrite) are therefore
+leader-logged and descriptor-verified on every applier in replicated
+mode (design §8.4.3). This includes auto-seal: a replicated leader
+disables the local `Table::append` seal and instead logs the
+`SealPartition` records a date roll would have produced — preflight
+seals before the append batch, and post-append seals for partitions a
+multi-date batch just created — so every node flips the generation at
+the same log position. Followers never seal locally and never sweep; an
+explicit seal on a follower is an operator error that will fence it.
+Because layout changes are log-ordered, `DELETE` works on `CLUSTER BY`
+tables in both manual and Raft mode; a node whose layout nonetheless
+diverged fences as above. Auto-seal defers partitions with an in-flight
+DELETE, and an explicit
+`SEAL` during a DELETE aborts the DELETE with `40001` (retryable) —
+seal wins because its generation flip would orphan the in-flight
+bitmap's binding. Use SQL on the leader for all such operations.
+
+Snapshot/backup integration (design §14): a committed DELETE's
+`.deleted` pointer + `.del-<txid>.bm` bitmap and `.layout` file are
+ordinary files, copied by both `repl::snapshot::create_snapshot` and
+offline backup/restore. Staging (`.del-<txid>.bm.tmp` and bitmaps no
+live pointer references) is excluded, so a snapshot never publishes a
+half-written tombstone. A snapshot at `seq < DeleteCommit` installs the
+pre-delete tree and the commit replays from the log; a snapshot at
+`seq ≥ DeleteCommit` carries the pointer/bitmap and opens validated.
+Installing a snapshot at or past a fence's seq clears the fence and
+certifies the descriptors as the leader's — replay resumes against the
+identical layout, and the next DELETE applies cleanly. See
+[`docs/OPERATIONS.md`](OPERATIONS.md) for the runbook.
+

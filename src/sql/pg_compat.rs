@@ -790,7 +790,16 @@ fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
     }
     let (lo, hi) = (nums[0], nums[1]);
     let step: i64 = if nums.len() == 3 { nums[2] } else { 1 };
-    if step == 0 || (hi - lo).abs() / step.abs() > 10_000 {
+    if step == 0 {
+        return None;
+    }
+    // Widen before subtracting: `hi - lo` overflows i64 for extreme
+    // bounds (e.g. generate_series(i64::MIN, i64::MAX)) and used to
+    // panic in debug builds. The i128 span also avoids `abs()` on
+    // i64::MIN. Oversized calls are left to fail in the planner.
+    let span = (i128::from(hi) - i128::from(lo)).unsigned_abs();
+    let step_abs = i128::from(step).unsigned_abs();
+    if span / step_abs > 10_000 {
         return None;
     }
     let mut rows: Vec<String> = Vec::new();
@@ -2757,10 +2766,18 @@ where
 /// Effective expression-depth limit (Finding 8): nesting depth of
 /// the expression tree, where the left spine of an AND/OR chain does
 /// not add depth (flat chains are planned/evaluated iteratively).
-pub(crate) const MAX_EXPR_DEPTH: usize = 256;
+/// A chain such as `1+1+...` is not flattened: the planner and evaluator
+/// recurse once per link. Debug builds have much larger frames (96 links
+/// overflowed a 2 MiB thread stack); release builds were measured to
+/// handle 255 links and 1000 set-operation legs on the same stack.
+pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
 /// the recursive mut-walker / clone / drop recursions over the AST.
 pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
+/// Maximum number of set-operation legs (`UNION`/`EXCEPT`/`INTERSECT`)
+/// in one chain: sqlparser builds them left-deep and the planner recurses
+/// once per leg, so a longer chain is refused before the AST exists.
+pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
 
 fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
@@ -3128,8 +3145,11 @@ fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
     let combined = match f.set_result {
         Some(prev) => {
             let c = prev.max(core) + 1;
-            if c > MAX_EXPR_RAW_DEPTH {
-                return Err(shape_depth_err());
+            if c > MAX_SET_LEGS {
+                return Err(Error::Parse(format!(
+                    "expression nesting exceeds the maximum raw depth \
+                     ({MAX_SET_LEGS} UNION/EXCEPT/INTERSECT legs)"
+                )));
             }
             c
         }

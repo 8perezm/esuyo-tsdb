@@ -258,15 +258,16 @@ fn leader_snapshot_under_mixed_load_matches_wal_prefix() {
     } = run_under_snapshots(&base);
 
     let boundaries: BTreeSet<u64> = history.iter().map(|(s, _)| *s).collect();
-    // Several snapshots share a statement-boundary seq; checking each
-    // duplicate rebuilds the same oracle prefix and (with many
-    // snapshots) exhausts file descriptors. One oracle per distinct
-    // boundary seq tests the same property.
-    let mut seen_seq = BTreeSet::new();
+    // Every on-boundary snapshot is checked against the oracle, even
+    // when several share a seq: two snapshots at the same seq taken at
+    // different times can diverge from each other (a racing file walk
+    // copying a half-published generation) while either one alone
+    // matches the oracle — deduping by seq would hide exactly that.
+    // File descriptors stay bounded because each iteration's engines
+    // are dropped before the next opens (explicit drops below).
     let on_boundary: Vec<(SnapshotManifest, PathBuf)> = snaps
         .into_iter()
         .filter(|(m, _)| boundaries.contains(&m.seq))
-        .filter(|(m, _)| seen_seq.insert(m.seq))
         .collect();
     assert!(
         on_boundary.len() >= 3,
@@ -294,6 +295,10 @@ fn leader_snapshot_under_mixed_load_matches_wal_prefix() {
             prefix_len >= 1 && prefix_len <= history.len(),
             "prefix {prefix_len} outside history"
         );
+        // Bound open files/mmaps per iteration (see the dedup note
+        // above): close this snapshot + oracle before opening the next.
+        drop(snap);
+        drop(oracle);
     }
 }
 
@@ -386,6 +391,99 @@ fn follower_bootstrapped_under_load_converges_and_keeps_sequence() {
             .any(|r| r[4].as_deref() == Some("9999")),
         "new row (qty 9999) missing after promotion"
     );
+}
+
+/// A snapshot cut *before* a DELETE commit installs the pre-delete
+/// state; replaying the WAL tail (which contains that DeleteCommit)
+/// lands the tombstones and converges to the leader's post-delete
+/// state. This is the "seq < DeleteCommit" half of design §14.1/§14.4
+/// and task 10's first proving test. The complement (snapshot ≥ commit
+/// carries pointer+bitmap) is covered by
+/// `follower_bootstrapped_under_load_converges_and_keeps_sequence`
+/// and by `delete_snapshot_carries_tombstones_excludes_staging`.
+#[test]
+fn snapshot_before_delete_commit_replays_to_post_delete() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path().to_path_buf();
+    let LoadResult {
+        history,
+        snaps,
+        final_seq,
+        _leader,
+        state,
+    } = run_under_snapshots(&base);
+
+    let delete_seq = history
+        .iter()
+        .find(|(_, sql)| sql.starts_with("DELETE"))
+        .map(|(s, _)| *s)
+        .expect("DELETE in history");
+    let first_insert_seq = history
+        .iter()
+        .find(|(_, sql)| sql.starts_with("INSERT"))
+        .map(|(s, _)| *s)
+        .expect("INSERT in history");
+    // Pre-delete but after the table has rows, so both the pre- and
+    // post-delete states are observable.
+    let chosen = snaps
+        .iter()
+        .find(|(m, _)| m.seq >= first_insert_seq && m.seq < delete_seq)
+        .expect("a snapshot between the first INSERT and the DELETE");
+    let (manifest, snap_dir) = chosen;
+
+    let final_oracle = wal_prefix_engine(&state, final_seq, &base.join("final-oracle"));
+    let (follower, fstate) = repl_engine(
+        &base.join("pre-delete-follower"),
+        ReplMode::Manual,
+        Role::Replica,
+        "pre-delete-follower",
+    );
+    install_snapshot(&follower, &fstate, snap_dir, manifest, false).expect("install pre-delete");
+    assert_eq!(
+        fstate.applied_seq(),
+        manifest.seq,
+        "install must rest the WAL at the snapshot base"
+    );
+
+    // Pre-delete state: the two px < 2.0 rows are still live, and the
+    // follower's prefix matches an oracle at exactly the snapshot seq.
+    assert!(
+        scalar_count(&follower, "SELECT COUNT(*) FROM t WHERE px < 2.0") > 0,
+        "pre-delete snapshot already carries the tombstones"
+    );
+    let prefix_oracle = wal_prefix_engine(&state, manifest.seq, &base.join("prefix-oracle"));
+    assert_same(&follower, &prefix_oracle, "pre-delete snapshot");
+    assert_ne!(
+        snapshot_rows(&follower),
+        snapshot_rows(&final_oracle),
+        "pre-delete snapshot must differ from the post-delete state"
+    );
+
+    // Replay the tail, including the DeleteCommit, and converge.
+    let wal = state.wal().expect("leader wal");
+    for seq in manifest.seq + 1..=final_seq {
+        if let Some(rec) = wal.read_at(seq).expect("read tail") {
+            follower
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("tail seq {seq}: {e}"));
+        }
+    }
+    assert_same(&follower, &final_oracle, "after replaying the DeleteCommit");
+    assert_eq!(
+        scalar_count(&follower, "SELECT COUNT(*) FROM t WHERE px < 2.0"),
+        0,
+        "replayed DeleteCommit must remove the px<2 rows"
+    );
+}
+
+fn scalar_count(engine: &Engine, sql: &str) -> i64 {
+    match engine.execute(sql).expect("count") {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => *n,
+            other => panic!("unexpected count {other:?}"),
+        },
+        other => panic!("expected rows for {sql}, got {other:?}"),
+    }
 }
 
 /// Interrupted bootstrap: inject a parent-directory sync failure at

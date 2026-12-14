@@ -170,7 +170,10 @@ fn expressions_and_scalar_functions() {
         ("SELECT 1 + 2 * 3", vec![vec![some("7")]]),
         ("SELECT (1 + 2) * 3", vec![vec![some("9")]]),
         ("SELECT 7 / 2", vec![vec![some("3")]]),
-        ("SELECT 7.0 / 2", vec![vec![some("3.5")]]),
+        // N5 (D4): `7.0` is numeric, so PG's select_div_scale gives the
+        // quotient 16 fractional digits (PG docs: 5.0 / 2 =
+        // 2.5000000000000000).
+        ("SELECT 7.0 / 2", vec![vec![some("3.5000000000000000")]]),
         ("SELECT 7 % 3", vec![vec![some("1")]]),
         ("SELECT -5 + 3", vec![vec![some("-2")]]),
         ("SELECT 1 < 2", vec![vec![some("t")]]),
@@ -228,9 +231,16 @@ fn expressions_and_scalar_functions() {
         assert_eq!(&text_rows(&engine, sql), expected, "SQL: {sql}");
     }
 
-    // Float division by zero is IEEE infinity, not an error.
-    let rows = value_rows(&engine, "SELECT 1.0 / 0.0");
+    // Float8 division by zero is IEEE infinity, not an error. N5 makes
+    // bare `1.0` numeric (where division by zero is an error), so cast
+    // explicitly to keep testing the float path.
+    let rows = value_rows(&engine, "SELECT 1.0::double / 0.0::double");
     assert!(matches!(rows[0][0], Value::Float(f) if f.is_infinite() && f > 0.0));
+    // Numeric division by zero errors, as in PostgreSQL.
+    assert!(matches!(
+        engine.execute("SELECT 1.0 / 0.0"),
+        Err(Error::DivisionByZero)
+    ));
 
     // Integer division by zero is an error.
     assert!(matches!(

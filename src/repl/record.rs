@@ -223,7 +223,9 @@ const TAG_REAL: u8 = 7;
 /// F16 `i128` LE coeffs (scale rides the schema typmod).
 const TAG_NUMERIC_F8: u8 = 8;
 const TAG_NUMERIC_F16: u8 = 9;
-// Tag 10 (variable tier) arrives with task N6.
+/// Variable-tier numeric column data (task N6): tag 10, then per row
+/// `[blob_len u32 LE][var-blob bytes…]`; `blob_len = 0` is NULL.
+const TAG_NUMERIC_VAR: u8 = 10;
 /// Schema-only type tag for `Numeric` columns in CREATE_TABLE /
 /// ALTER_TABLE payloads (the tier is derived from the typmod);
 /// distinct from the numeric *data* tags above.
@@ -573,6 +575,19 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
                 w_u8(out, TAG_NUMERIC_F16);
                 for &x in v {
                     w_i128(out, x);
+                }
+            }
+            ColumnData::NumericVar(v) => {
+                w_u8(out, TAG_NUMERIC_VAR);
+                for item in v {
+                    match item {
+                        Some(d) => {
+                            let blob = d.to_var_blob();
+                            w_u32(out, blob.len() as u32);
+                            out.extend_from_slice(&blob);
+                        }
+                        None => w_u32(out, 0),
+                    }
                 }
             }
             ColumnData::Float(v) => {
@@ -1245,7 +1260,7 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
         let min_per_row = match tag {
             TAG_NUMERIC_F16 => 16,
             TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP | TAG_NUMERIC_F8 => 8,
-            TAG_INTEGER | TAG_REAL => 4,
+            TAG_INTEGER | TAG_REAL | TAG_NUMERIC_VAR => 4,
             TAG_SMALLINT => 2,
             _ => 1,
         };
@@ -1318,6 +1333,23 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                     v.push(r.i128()?);
                 }
                 ColumnData::Numeric16(v)
+            }
+            TAG_NUMERIC_VAR => {
+                let mut v = Vec::new();
+                v.try_reserve(rows)
+                    .map_err(|_| corrupt("column block numeric-var allocation too large"))?;
+                for _ in 0..rows {
+                    let len = r.u32()? as usize;
+                    if len == 0 {
+                        v.push(None);
+                    } else {
+                        let blob = r.take(len)?;
+                        v.push(Some(crate::decimal::Decimal::from_var_blob(blob).map_err(
+                            |e| corrupt(format!("bad numeric-var record: {e}")),
+                        )?));
+                    }
+                }
+                ColumnData::NumericVar(v)
             }
             TAG_TIMESTAMP => {
                 let mut v = Vec::with_capacity(rows);
@@ -1797,6 +1829,9 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
             ColumnData::Numeric8(v) => ColumnData::Numeric8(v.get(skip..).unwrap_or(&[]).to_vec()),
             ColumnData::Numeric16(v) => {
                 ColumnData::Numeric16(v.get(skip..).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::NumericVar(v) => {
+                ColumnData::NumericVar(v.get(skip..).unwrap_or(&[]).to_vec())
             }
         })
         .collect()

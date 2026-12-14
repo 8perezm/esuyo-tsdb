@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::log::{Wal, WalConfig, WalSync};
 use crate::error::{Error, Result};
+use crate::types::Date;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -225,6 +226,20 @@ struct Inner {
     /// the offending record and fails startup (design §1.7/§8.4.5).
     needs_snapshot_seq: u64,
     needs_snapshot_reason: Option<String>,
+    // --- Manual-write pipeline (group commit, docs/GROUP-COMMIT-DESIGN.md §3) ---
+    /// Next positional `start_row` per `(table, date)` handed out by
+    /// pipelined INSERT submissions. Seeded lazily from the physical
+    /// row count whenever the pipeline is idle (see
+    /// [`ReplState::pipeline_reserve`]); cleared by the barrier.
+    pipeline_entries: BTreeMap<(String, Date), u64>,
+    /// Statements submitted to the pipeline whose fsync/apply has not
+    /// finished yet. The barrier drains to zero before any serial
+    /// (non-pipelined) write may log.
+    pipeline_in_flight: u64,
+    /// Highest seq handed out by a pipelined submission (diagnostic /
+    /// barrier cross-check; distinct from the durable `synced_seq`
+    /// watermark above, which this machinery never touches).
+    pipeline_last_submitted_seq: u64,
 }
 
 impl std::fmt::Debug for ReplState {
@@ -246,10 +261,36 @@ pub struct ReplState {
     inner: Mutex<Inner>,
     raft_info: RwLock<RaftStatusInfo>,
     changed: Condvar,
+    /// Manual-pipeline submit lock: held over positional reservation +
+    /// WAL frame append only (never over the fsync wait or apply), so
+    /// WAL seq order equals reservation order while group commit
+    /// coalesces the fsyncs. Barrier writers hold it for their whole
+    /// serial section. Lock order:
+    /// `pipeline_submit_lock` → engine `repl_write_lock` →
+    /// `snapshot_gate_read`.
+    pipeline_submit_lock: parking_lot::Mutex<()>,
     /// Apply (read) vs snapshot metadata (write) gate.
     snapshot_gate: RwLock<()>,
     /// Set once this node listens for replicas.
     serves_replicas: std::sync::atomic::AtomicBool,
+    /// Last wall-clock ms a retention sweep ran (throttle for
+    /// `maybe_apply_retention` on the leader write path).
+    last_retention_ms: std::sync::atomic::AtomicU64,
+}
+
+/// RAII guard for a manual-pipeline barrier (see
+/// [`ReplState::pipeline_barrier_begin`]): holds the submit lock for
+/// the serial writer's whole log+apply section and clears the
+/// barrier flag on drop.
+pub struct PipelineBarrierGuard<'a> {
+    state: &'a ReplState,
+    _submit: parking_lot::MutexGuard<'a, ()>,
+}
+
+impl Drop for PipelineBarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.state.changed.notify_all();
+    }
 }
 
 fn now_ms() -> u128 {
@@ -279,6 +320,9 @@ impl ReplState {
             apply_poison_reason: None,
             needs_snapshot_seq: 0,
             needs_snapshot_reason: None,
+            pipeline_entries: BTreeMap::new(),
+            pipeline_in_flight: 0,
+            pipeline_last_submitted_seq: 0,
         };
         if !config.node_id.trim().is_empty() {
             inner.node_id = config.node_id.clone();
@@ -289,8 +333,10 @@ impl ReplState {
             inner: Mutex::new(inner),
             raft_info: RwLock::new(RaftStatusInfo::default()),
             changed: Condvar::new(),
+            pipeline_submit_lock: parking_lot::Mutex::new(()),
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
+            last_retention_ms: std::sync::atomic::AtomicU64::new(0),
         });
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
@@ -547,9 +593,16 @@ impl ReplState {
     /// Mark the node apply-poisoned (see the `Inner` field docs):
     /// subsequent leader writes are refused until restart.
     pub fn poison_apply(&self, reason: String) {
-        let mut g = self.lock_inner();
-        g.apply_poisoned = true;
-        g.apply_poison_reason = Some(reason);
+        {
+            let mut g = self.lock_inner();
+            g.apply_poisoned = true;
+            g.apply_poison_reason = Some(reason);
+        }
+        // Pipelined writers turn-wait on `changed` for their apply
+        // turn; a poison must release them promptly (they report
+        // OutcomeUnknown instead of waiting for an apply that will
+        // never come).
+        self.changed.notify_all();
     }
 
     /// Current apply-poison reason, if poisoned.
@@ -723,6 +776,10 @@ impl ReplState {
             g.settled_txs.clear();
             g.needs_snapshot_seq = 0;
             g.needs_snapshot_reason = None;
+            // Wholesale discard: positional pipeline counters and the
+            // submitted-seq high-water named the discarded log.
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -759,6 +816,12 @@ impl ReplState {
         g.synced_seq = 0;
         g.replay_floor = 0;
         g.settled_txs.clear();
+        // The log/tree behind the positional pipeline counters was
+        // replaced: their `start_row`s and the submitted-seq
+        // high-water name the old epoch and must never seed or gate
+        // a barrier in the new one.
+        g.pipeline_entries.clear();
+        g.pipeline_last_submitted_seq = 0;
     }
 
     /// Up to which record the data was already on disk at startup.
@@ -948,6 +1011,202 @@ impl ReplState {
             .count()
     }
 
+    // --- Manual-write pipeline (group commit) -------------------------
+    //
+    // Lock order: `pipeline_submit_lock` → engine `repl_write_lock` →
+    // `snapshot_gate_read`. Pipelined INSERTs take the submit lock only
+    // over reserve+append, then wait for their fsync and their apply
+    // turn (on `changed`) holding NO lock; the apply itself runs under
+    // `repl_write_lock` in WAL seq order. Serial writers take a
+    // barrier ([`Self::pipeline_barrier_begin`]) before
+    // `repl_write_lock`, draining every in-flight pipelined statement.
+
+    /// Take the pipeline submit lock (blocking).
+    pub fn pipeline_submit_lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.pipeline_submit_lock.lock()
+    }
+
+    /// Try the pipeline submit lock for at most `timeout`.
+    pub fn try_pipeline_submit_lock(
+        &self,
+        timeout: Duration,
+    ) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.pipeline_submit_lock.try_lock_for(timeout)
+    }
+
+    /// Reserve positional `start_row`s for one pipelined statement.
+    /// `specs` are `(table, date, rows, physical_seed)`; the seed is
+    /// the partition's physical row count, used only the FIRST time
+    /// a key is seen. Entries persist across statements (cleared by
+    /// the barrier and by [`Self::pipeline_clear_if_idle`] — always
+    /// under the submit lock with nothing in flight): reseeding
+    /// mid-flight would race
+    /// a concurrent apply completing between the seed read (under
+    /// the submit lock) and this call — the seed could lag the true
+    /// count and hand out a duplicate `start_row`. A missing entry proves no
+    /// in-flight statement touches the key (any toucher created the
+    /// entry at its reserve), so the seed read under the submit
+    /// lock is stable. Caller must hold the submit lock. Bumps the
+    /// in-flight count by one (per statement).
+    pub(crate) fn pipeline_reserve(&self, specs: &[(String, Date, u64, u64)]) -> Vec<u64> {
+        let mut g = self.lock_inner();
+        let mut starts = Vec::with_capacity(specs.len());
+        for (table, date, rows, seed) in specs {
+            let entry = g
+                .pipeline_entries
+                .entry((table.clone(), *date))
+                .or_insert(*seed);
+            starts.push(*entry);
+            *entry += rows;
+        }
+        g.pipeline_in_flight += 1;
+        starts
+    }
+
+    /// Undo a reservation whose statement never reached the WAL
+    /// (preflight failure, or a WAL append that indexed nothing):
+    /// subtract the rows again and drop the in-flight count. Caller
+    /// must hold the submit lock.
+    pub(crate) fn pipeline_rewind(&self, specs: &[(String, Date, u64)]) {
+        {
+            let mut g = self.lock_inner();
+            for (table, date, rows) in specs {
+                if let Some(entry) = g.pipeline_entries.get_mut(&(table.clone(), *date)) {
+                    *entry = entry.saturating_sub(*rows);
+                }
+            }
+            g.pipeline_in_flight = g.pipeline_in_flight.saturating_sub(1);
+        }
+        self.changed.notify_all();
+    }
+
+    /// One pipelined statement finished (applied, or failed after
+    /// being logged and poisoned the node): drop the in-flight count
+    /// and wake any barrier waiter.
+    pub(crate) fn pipeline_complete(&self) {
+        {
+            let mut g = self.lock_inner();
+            g.pipeline_in_flight = g.pipeline_in_flight.saturating_sub(1);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Clear the positional counters iff the pipeline is fully
+    /// drained. The caller must hold the submit lock (a finisher
+    /// re-acquires it after completing, holding no other lock), so
+    /// no reserve is in flight and the next submission reseeds from
+    /// the then-current physical counts — including any shrink a
+    /// logged seal's vacuum caused. Idle clearing is what keeps a
+    /// persisted entry from
+    /// going stale across a vacuum-seal with no barrier in between.
+    pub(crate) fn pipeline_clear_if_idle(&self) {
+        let mut g = self.lock_inner();
+        if g.pipeline_in_flight == 0 {
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
+        }
+    }
+
+    /// Record the seq a pipelined submission was assigned.
+    pub(crate) fn pipeline_note_submitted(&self, seq: u64) {
+        let mut g = self.lock_inner();
+        if seq > g.pipeline_last_submitted_seq {
+            g.pipeline_last_submitted_seq = seq;
+        }
+    }
+
+    /// Wait (holding no lock) until every earlier record has been
+    /// applied (`applied_seq >= seq - 1`), i.e. it is this
+    /// statement's apply turn. Errors with
+    /// [`Error::OutcomeUnknown`] when the node was apply-poisoned by
+    /// an earlier statement: the turn will never come.
+    pub(crate) fn wait_pipeline_turn(&self, seq: u64) -> Result<()> {
+        let need = seq.saturating_sub(1);
+        let mut g = self.lock_inner();
+        loop {
+            if g.applied_seq >= need {
+                return Ok(());
+            }
+            if g.apply_poisoned {
+                return Err(Error::OutcomeUnknown(format!(
+                    "apply turn for seq {seq} never came: leader apply state \
+                     poisoned ({}); outcome unknown, restart required",
+                    g.apply_poison_reason.as_deref().unwrap_or("unknown reason")
+                )));
+            }
+            let (g2, _) = match self.changed.wait_timeout(g, Duration::from_millis(200)) {
+                Ok(x) => x,
+                Err(p) => p.into_inner(),
+            };
+            g = g2;
+        }
+    }
+
+    /// Begin a pipeline barrier: take the submit lock, then wait
+    /// until every in-flight pipelined statement has finished its
+    /// fsync+apply (or poisoned the node). While the returned guard
+    /// lives, new pipelined submissions block on the submit lock, so
+    /// no appended-but-unapplied record can precede the serial
+    /// writer's own record. In-flight finishers never need the submit
+    /// lock, so draining cannot deadlock.
+    pub fn pipeline_barrier_begin(&self) -> Result<PipelineBarrierGuard<'_>> {
+        self.pipeline_barrier_begin_cancellable(&|| Ok(()))
+    }
+
+    /// [`Self::pipeline_barrier_begin`] with a cancellation check
+    /// between waits (the token is honoured only before anything is
+    /// logged, exactly like the serial `repl_write_lock` waits).
+    pub fn pipeline_barrier_begin_cancellable(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PipelineBarrierGuard<'_>> {
+        let submit = loop {
+            if let Some(g) = self
+                .pipeline_submit_lock
+                .try_lock_for(Duration::from_millis(1))
+            {
+                break g;
+            }
+            check()?;
+        };
+        // Drain phase. On a cancel error the submit guard drops with
+        // the `?` below (the closure's guards drop with it).
+        let drain = (|| -> Result<()> {
+            check()?;
+            let mut g = self.lock_inner();
+            loop {
+                let drained = g.pipeline_in_flight == 0
+                    && (g.pipeline_last_submitted_seq == 0
+                        || g.applied_seq >= g.pipeline_last_submitted_seq
+                        || g.apply_poisoned);
+                if drained {
+                    break;
+                }
+                let (g2, timed_out) = match self.changed.wait_timeout(g, Duration::from_millis(1)) {
+                    Ok(x) => x,
+                    Err(p) => p.into_inner(),
+                };
+                g = g2;
+                if timed_out.timed_out() {
+                    check()?;
+                }
+            }
+            // Counters reseed lazily on the next reserve. The
+            // submitted-seq high-water resets with them: it named seqs
+            // of the pre-barrier log epoch, and a later log replacement
+            // (snapshot install) can rewind `applied_seq` below it —
+            // keeping it would hang every future barrier drain.
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
+            Ok(())
+        })();
+        drain?;
+        Ok(PipelineBarrierGuard {
+            state: self,
+            _submit: submit,
+        })
+    }
+
     // --- Snapshot gate -------------------------------------------------
     pub fn snapshot_gate_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         match self.snapshot_gate.read() {
@@ -963,6 +1222,37 @@ impl ReplState {
     }
 
     // --- Retention -----------------------------------------------------
+    /// Throttled retention sweep for the leader write path. Startup replay
+    /// calls [`Self::apply_retention`] directly; during normal operation a
+    /// dead or slow follower must not let the WAL grow without bound, so
+    /// every leader write nudges retention. The throttle keeps the
+    /// directory scan off the hot path (at most one sweep per second).
+    pub fn maybe_apply_retention(&self) {
+        if self.config.wal_retain_bytes == 0 && self.config.wal_retain_segments == 0 {
+            return;
+        }
+        let now = now_ms() as u64;
+        let last = self
+            .last_retention_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) < 1000 {
+            return;
+        }
+        if self
+            .last_retention_ms
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.apply_retention();
+    }
+
     pub fn apply_retention(&self) -> Result<()> {
         let wal = match self.wal() {
             Some(w) => w,
@@ -1054,6 +1344,10 @@ impl ReplState {
             (
                 "needs_snapshot".to_string(),
                 (g.needs_snapshot_seq > 0).to_string(),
+            ),
+            (
+                "pipeline_in_flight".to_string(),
+                g.pipeline_in_flight.to_string(),
             ),
         ];
         for r in g.replicas.values() {
@@ -1163,5 +1457,33 @@ mod tests {
             !again.needs_snapshot(),
             "cleared fence came back after restart"
         );
+    }
+
+    /// A log replacement (snapshot install) rewinds `applied_seq`
+    /// below the pipeline's submitted-seq high-water. The stale
+    /// high-water named the old log epoch: keeping it would hang
+    /// every later barrier drain waiting for an `applied_seq` the
+    /// new epoch can never reach at that value.
+    #[test]
+    fn barrier_does_not_hang_after_log_replacement_rewinds_applied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        state.pipeline_note_submitted(10);
+        state.set_applied_persisted(10).expect("applied 10");
+        // Snapshot install: log replaced, seq rewound to the snapshot base.
+        state.forget_synced();
+        state
+            .force_set_applied_persisted(3)
+            .expect("applied rewound");
+        let state2 = std::sync::Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(state2.pipeline_barrier_begin().map(|_| ()));
+        });
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("barrier after rewind must succeed, got {e:?}"),
+            Err(e) => panic!("barrier after rewind hung: {e}"),
+        }
     }
 }

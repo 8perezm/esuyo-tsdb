@@ -26,7 +26,15 @@ pub const MAX_DIGITS_BEFORE_POINT: i64 = 131_072;
 #[allow(dead_code)]
 pub const MAX_DIGITS_AFTER_POINT: i64 = 16_383;
 /// Total coefficient digits we will materialise in one operation.
-const MAX_COEFF_DIGITS: usize = 200_000;
+pub const MAX_COEFF_DIGITS: usize = 200_000;
+
+/// `10^scale` for `0..=22`, each exactly representable as `f64`
+/// (5^22 < 2^53 and 2^22 is an exact power of two). Used by the
+/// allocation-free `Decimal::to_f64` fast path.
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
 
 /// An exact decimal value (design §6.3).
 #[derive(Debug, Clone)]
@@ -612,6 +620,21 @@ impl Decimal {
             Decimal::Nan => f64::NAN,
             Decimal::PosInf => f64::INFINITY,
             Decimal::NegInf => f64::NEG_INFINITY,
+            // Allocation-free exact path. For a Small coefficient with
+            // magnitude <= 2^53 the integer converts to f64 exactly; for
+            // scale 0..=22 the power of ten is also exactly representable
+            // (5^22 < 2^53, and the factor 2^scale is exact). One division
+            // is therefore the correctly rounded value, bit-identical to
+            // parsing the decimal text. This is the hot path for SQL
+            // float literals in INSERT/COPY and planning-time folds.
+            Decimal::Small { coeff, scale, .. }
+                if coeff.unsigned_abs() <= (1u64 << 53) && (0..=22).contains(scale) =>
+            {
+                if *coeff == 0 {
+                    return 0.0;
+                }
+                (*coeff as f64) / POW10_F64[*scale as usize]
+            }
             _ => {
                 if self.is_zero() {
                     return 0.0;
@@ -619,15 +642,16 @@ impl Decimal {
                 let p = self.parts();
                 let digits = mag_digit_bytes(&p.mag);
                 let exp = digits.len() as i64 - i64::from(p.scale) - 1;
-                let take = digits.len().min(25);
-                let mut s = String::with_capacity(32);
+                // Use every significant digit: truncating to 25 digits
+                // could move a value across an f64 rounding boundary.
+                let mut s = String::with_capacity(digits.len() + 32);
                 if p.neg {
                     s.push('-');
                 }
                 s.push((digits[0]) as char);
-                if take > 1 {
+                if digits.len() > 1 {
                     s.push('.');
-                    s.push_str(std::str::from_utf8(&digits[1..take]).unwrap_or(""));
+                    s.push_str(std::str::from_utf8(&digits[1..]).unwrap_or(""));
                 }
                 s.push('e');
                 s.push_str(&exp.to_string());
@@ -914,6 +938,103 @@ impl Decimal {
         out.push('@');
         out.push_str(&scale.to_string());
         out
+    }
+
+    // ------------------------------------------------------------------
+    // Variable-tier storage record (design §6.3, task N6)
+    // ------------------------------------------------------------------
+
+    /// Encode this value as an on-disk record for the variable numeric
+    /// tier's blob file (design §6.3):
+    ///
+    /// ```text
+    /// [kind u8][scale i32 LE][dscale i16 LE][neg u8]
+    /// [limb_count u32 LE][limbs base-1e9 LE u32 ...]
+    /// ```
+    ///
+    /// `kind` is 1 (finite), 2 (NaN), 3 (+Inf) or 4 (-Inf); kind 0
+    /// (NULL) is reserved and never written (the offsets file carries
+    /// NULL as a zero-length span). Specials carry no payload. Finite
+    /// values keep their exact scale/display-scale and base-1e9
+    /// magnitude so a round-trip preserves value *and* dscale.
+    pub fn to_var_blob(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Decimal::Nan => {
+                out.push(2);
+                return out;
+            }
+            Decimal::PosInf => {
+                out.push(3);
+                return out;
+            }
+            Decimal::NegInf => {
+                out.push(4);
+                return out;
+            }
+            _ => {}
+        }
+        let p = self.parts();
+        out.push(1);
+        out.extend_from_slice(&p.scale.to_le_bytes());
+        out.extend_from_slice(&p.dscale.to_le_bytes());
+        out.push(u8::from(p.neg));
+        out.extend_from_slice(&(p.mag.len() as u32).to_le_bytes());
+        for limb in &p.mag {
+            out.extend_from_slice(&limb.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode a variable-tier blob record written by
+    /// [`Decimal::to_var_blob`]. Rejects malformed/truncated records
+    /// (including an unknown kind) with a `22P02`-class type error.
+    pub fn from_var_blob(bytes: &[u8]) -> Result<Decimal> {
+        let bad = || Error::TypeError("invalid variable numeric record".to_string());
+        let kind = *bytes.first().ok_or_else(bad)?;
+        match kind {
+            2 => Ok(Decimal::Nan),
+            3 => Ok(Decimal::PosInf),
+            4 => Ok(Decimal::NegInf),
+            1 => {
+                if bytes.len() < 12 {
+                    return Err(bad());
+                }
+                let scale = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                let dscale = i16::from_le_bytes(bytes[5..7].try_into().unwrap());
+                let neg = bytes[7] != 0;
+                let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                if count > (bytes.len() - 12) / 4 {
+                    return Err(bad());
+                }
+                let mut mag = Vec::with_capacity(count);
+                for i in 0..count {
+                    let at = 12 + i * 4;
+                    mag.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                }
+                Ok(from_parts(neg, mag, scale, dscale))
+            }
+            _ => Err(bad()),
+        }
+    }
+
+    /// Exact byte length of the canonical record starting at `bytes[0]`,
+    /// or `None` for an unknown/truncated header. A variable-tier span
+    /// whose length differs from this value is a torn/corrupt record,
+    /// not NULL (NULL is a zero-length span, design §5.4). Used by the
+    /// storage reader to reject damage before any row is decoded.
+    pub(crate) fn var_blob_record_len(bytes: &[u8]) -> Option<usize> {
+        let kind = *bytes.first()?;
+        match kind {
+            2..=4 => Some(1),
+            1 => {
+                let header: [u8; 12] = bytes.get(..12)?.try_into().ok()?;
+                let limbs = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+                let len = 12usize.checked_add(limbs.checked_mul(4)?)?;
+                (bytes.len() >= len).then_some(len)
+            }
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2035,6 +2156,121 @@ mod tests {
         );
     }
 
+    /// The implementation encodes NULL as a zero-length offset span
+    /// instead of the design's `u64::MAX` sentinel (§5.4). That is only
+    /// sound if NO representable value can encode to zero bytes: a
+    /// finite record always has a 12-byte header, every special has a
+    /// 1-byte kind. This test pins that invariant across the whole
+    /// value space we can construct (including zero, specials and a
+    /// 200-digit coefficient), so an empty span is unambiguously NULL.
+    #[test]
+    fn var_blob_no_value_encodes_to_zero_bytes() {
+        let mut cases: Vec<Decimal> = [
+            "0",
+            "0.00",
+            "1",
+            "-1",
+            "1.5",
+            "-0.25",
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890.00123",
+        ]
+        .iter()
+        .map(|s| d(s))
+        .collect();
+        cases.extend([Decimal::Nan, Decimal::PosInf, Decimal::NegInf]);
+        cases.push(d(&format!("{}.0001", "9".repeat(200))));
+        for value in cases {
+            let bytes = value.to_var_blob();
+            assert!(
+                !bytes.is_empty(),
+                "{:?} encoded to a zero-byte span (would be read as NULL)",
+                value.to_display_string()
+            );
+        }
+    }
+
+    #[test]
+    fn var_blob_round_trip_small_wide_big_and_specials() {
+        // Variable-tier storage records (§6.3 / task N6) must preserve
+        // the value, its display scale and its sign, across all three
+        // finite tiers and all specials.
+        let cases = [
+            "0",
+            "0.00",
+            "1",
+            "-1",
+            "1.5",
+            "-0.25",
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890.00123",
+        ];
+        for text in cases {
+            let d = d(text);
+            let bytes = d.to_var_blob();
+            let back = Decimal::from_var_blob(&bytes).unwrap();
+            assert_eq!(back, d, "value for {text}");
+            assert_eq!(
+                back.to_display_string(),
+                d.to_display_string(),
+                "dscale for {text}"
+            );
+        }
+        for special in [Decimal::Nan, Decimal::PosInf, Decimal::NegInf] {
+            let bytes = special.to_var_blob();
+            assert_eq!(Decimal::from_var_blob(&bytes).unwrap(), special);
+        }
+        // 200-digit coefficient (PG allows up to 131072 before the point).
+        let big = d(&format!("{}{}", "9".repeat(200), ".0001"));
+        let back = Decimal::from_var_blob(&big.to_var_blob()).unwrap();
+        assert_eq!(back, big);
+        assert_eq!(back.to_display_string(), big.to_display_string());
+    }
+
+    #[test]
+    fn var_blob_rejects_malformed_records() {
+        assert!(Decimal::from_var_blob(&[]).is_err());
+        assert!(Decimal::from_var_blob(&[9]).is_err()); // unknown kind
+        assert!(Decimal::from_var_blob(&[1, 0, 0]).is_err()); // truncated header
+        let mut finite = d("1").to_var_blob();
+        // Claim 2 limbs but provide none.
+        finite[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(Decimal::from_var_blob(&finite).is_err());
+        assert!(Decimal::from_var_blob(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    /// Unconstrained `numeric` round-trips specials through both text
+    /// and the PG binary wire format (task N6 proving test), and wide
+    /// coefficients survive arithmetic exactly.
+    #[test]
+    fn numeric_var_specials_text_binary_and_wide_arithmetic() {
+        for (text, expected) in [
+            ("NaN", Decimal::Nan),
+            ("Infinity", Decimal::PosInf),
+            ("-Infinity", Decimal::NegInf),
+            ("inf", Decimal::PosInf),
+        ] {
+            let parsed = Decimal::parse(text).expect("parse special");
+            assert_eq!(parsed, expected, "text {text}");
+            assert_eq!(parsed.to_display_string(), expected.to_display_string());
+            assert_eq!(
+                Decimal::from_pg_binary(&parsed.to_pg_binary()).expect("PG binary"),
+                expected
+            );
+            assert_eq!(
+                Decimal::from_var_blob(&parsed.to_var_blob()).expect("var blob"),
+                expected
+            );
+        }
+        let big = d(&format!("{}.12345", "9".repeat(200)));
+        assert_eq!(Decimal::from_var_blob(&big.to_var_blob()).unwrap(), big);
+        assert_eq!(Decimal::from_pg_binary(&big.to_pg_binary()).unwrap(), big);
+        // 200-digit arithmetic: 10^200 + 1 is exact.
+        let power = d(&format!("1{}", "0".repeat(200)));
+        let sum = power.add(&d("1")).expect("wide add");
+        assert_eq!(sum.to_display_string(), format!("1{}1", "0".repeat(199)));
+    }
+
     #[test]
     fn float_conversions_pg_shortest() {
         assert_eq!(Decimal::from_f64(0.1).to_display_string(), "0.1");
@@ -2051,6 +2287,79 @@ mod tests {
         assert!(Decimal::nan().to_f64().is_nan());
         assert_eq!(Decimal::PosInf.to_f64(), f64::INFINITY);
         assert_eq!(d("-0.25").to_f64(), -0.25);
+    }
+
+    #[test]
+    fn to_f64_is_bit_identical_to_str_parse() {
+        // N5: every decimal literal that becomes a DOUBLE must round to
+        // exactly the same f64 bits as Rust's correctly-rounded
+        // `str::parse::<f64>`. Exercise both the allocation-free `Small`
+        // fast path and the big/slow path with long, random literals.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let check = |s: &str| {
+            let expected: f64 = s.parse().unwrap_or_else(|_| panic!("bad literal {s:?}"));
+            let got = d(s).to_f64();
+            if expected == 0.0 {
+                // Decimal canonicalises the sign of zero; the fast INSERT
+                // path preserves -0.0 separately (see exec.rs).
+                assert_eq!(got, 0.0, "bits for {s:?}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "bits for {s:?}: got {got:?} expected {expected:?}"
+                );
+            }
+        };
+
+        // Hand-picked rounding-boundary / long / extreme literals.
+        for s in [
+            "0.1",
+            "0.2",
+            "0.3",
+            "1.5",
+            "2.5",
+            "9007199254740993", // 2^53 + 1 (rounds to 2^53)
+            "9007199254740992", // 2^53 exactly
+            "0.1000000000000000055511151231257827021181583404541015625",
+            "1.7976931348623157e308",  // near f64::MAX
+            "2.2250738585072014e-308", // smallest normal
+            "5e-324",                  // smallest subnormal
+            "1e-400",                  // underflows to zero
+            "1e400",                   // overflows to infinity
+            "123456789012345678901234567890.123456789",
+            "-123456789012345678901234567890.123456789",
+            "3.141592653589793238462643383279502884197169399375105820974944592307816406286",
+        ] {
+            check(s);
+        }
+
+        // Deterministic random literals: varying digit counts, decimal
+        // point positions and signed exponents, both signs.
+        for _ in 0..5000 {
+            let ndigits = 1 + (rand() % 40) as usize;
+            let mut digits = String::with_capacity(ndigits);
+            digits.push(char::from(b'1' + (rand() % 9) as u8));
+            for _ in 1..ndigits {
+                digits.push(char::from(b'0' + (rand() % 10) as u8));
+            }
+            let point = 1 + (rand() % ndigits as u64) as usize;
+            let exp = (rand() % 80) as i64 - 40;
+            let sign = if rand() % 2 == 0 { "" } else { "-" };
+            let mantissa = if point == ndigits {
+                digits.clone()
+            } else {
+                format!("{}.{}", &digits[..point], &digits[point..])
+            };
+            let s = format!("{sign}{mantissa}e{exp:+}");
+            check(&s);
+        }
     }
 
     #[test]

@@ -19,16 +19,26 @@ An INSERT that rolls the day now does only two cheap things:
 1. **Capture a fence** (no lock held): current generation name, physical row
    count, `LayoutDesc`, tombstone state, schema version.
 2. **Enqueue a job** on a single background worker (`std::sync::mpsc`, bounded
-   by one worker; no blocking send).
+   by one worker; no blocking send). Duplicate auto-seal triggers for the same
+   `(root, date)` while a job is still queued **coalesce** into that job — at
+   most one queued (hence one in-flight) temp generation per partition, so a
+   late-row burst after rollover cannot queue unbounded duplicate builds.
+   Explicit `SEAL TABLE` (`fail_fast`) jobs never coalesce.
 
 The worker:
 
 3. **Builds** a new generation in a `.seal-tmp-*` directory by streaming the
    source columns into `(sym, ts, old_pos)` order and writing a fresh `.parted`.
-   This holds **no** lock that INSERT, COPY, or SELECT need.
-4. **Publishes** under a short guard: `Table::with_writers_for_seal` takes the
-   `writers` mutex only to drop/flush this date's cached writer, flip `CURRENT`,
-   and drop the old generation. Measured publish time is **~1 ms** at all sizes.
+   This holds **no** lock that INSERT, COPY, or SELECT need. Worker panics are
+   caught (`catch_unwind`): the job settles with an error instead of stranding
+   every later barrier waiter forever.
+4. **Publishes** in two phases. The bulk of any late-row tail is merged into
+   the built generation *before* any guard is taken; only rows appended during
+   that copy merge under the guard, so the guarded section stays short even
+   with a large tail. For a handle-targeted publish the guard order is
+   `commit_guard` → `seal_publish` → `writers` (the same order snapshot
+   creation uses). Measured worst publish time is 69 ms at 50 M rows
+   (standalone; 0 ms in the manual/Raft benches) — see §4.
 
 `cluster::build_sealed_generation` and `cluster::publish_built_generation` are
 shared by the background path and explicit `SEAL TABLE`, so they produce
@@ -39,16 +49,30 @@ paths.
 
 - **Fence / late rows.** At publish the worker re-reads the partition. If only
   the physical row count grew (plain late appends), the new rows are merged as
-  a sorted tail into the built generation. Any other change (generation flip,
-  layout/schema/tombstone change) forces a **rebuild** from the current state.
-  Late rows are never dropped (`late_rows_during_build_are_merged_as_tail`,
-  `delete_during_build_triggers_redo_not_row_loss`).
+  a tail after the built body — **including when the fence carries tombstones**:
+  the body already filters them (their bits address only pre-fence rows; no
+  DELETE can apply before the publish), and tail rows carry no tombstone bits.
+  Rebuilding over fence+tail instead would sort the tail into the body on a
+  node that published late while a peer that published first keeps it as tail —
+  timing-dependent bytes. Any other change (new tombstones, generation flip,
+  layout/schema change, truncation) forces a **rebuild** from the current
+  state. Late rows are never dropped
+  (`late_rows_during_build_are_merged_as_tail`,
+  `tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal` compares
+  the published generation byte-for-byte against the synchronous seal + tail).
+  The bulk of a large tail is merged before any guard is taken; only rows
+  appended during that copy merge under the writers guard, keeping the
+  publish itself short. Variable-numeric columns tail-merge as rebased
+  offset/blob pairs (`varnum_column_background_build_and_late_tail`).
 - **DELETE / layout barriers.** A DELETE computes successor-bitmap positions
   against a settled layout. Standalone `execute_delete` and replicated
-  `apply_log_record_inner` call `bg_seal::wait_all` before a layout-sensitive
-  DELETE so the post-seal generation is settled first. DELETE holds a
-  refcounted auto-seal hold on its date, so a background decision never
-  discards an in-flight DELETE.
+  `apply_log_record_inner` call `bg_seal::wait_all_settled` before a
+  layout-sensitive DELETE so the post-seal generation is settled first.
+  *Settled* waits have **no timeout escape**: an earlier 30 s timeout that
+  proceeded against the pre-seal layout on expiry was a correctness hole
+  (wrong bitmap positions, divergence) — waiting longer is slow but correct,
+  proceeding is neither. DELETE holds a refcounted auto-seal hold on its date,
+  so a background decision never discards an in-flight DELETE.
 - **ALTER / DROP / RENAME / COPY.** Auto-seal defers a partition whose
   in-place transaction tail is open, and COPY preflight excludes the dates it
   is landing; seals for those dates happen at commit once rows are live.
@@ -58,9 +82,42 @@ paths.
 - **Snapshots.** `SEAL_PUBLISH` (`cluster::seal_publish_guard`) serialises the
   generation flip with snapshot file walks. Order is fixed everywhere:
   `seal_publish` **before** `writers` (create_snapshot and the background
-  publish both follow it) so the two cannot deadlock. A snapshot never copies
-  a half-published generation (`backup_snapshot` 6/6, `raft_chaos` byte-identity
+  publish both follow it) so the two cannot deadlock. Two further rules make
+  the manifest seq honest under asynchronous seals: `create_snapshot` first
+  **settles all in-flight seals** (after draining the pipeline and taking the
+  repl write lock, before taking `seal_publish`) — `applied_seq` advances when
+  a `SealPartition` record is *applied* (scheduled), so capturing seq with a
+  publish pending would copy pre-publish files under a seq that already
+  includes the record and replay would miss that publish forever (generation
+  numbers and layout epochs permanently one publish behind). And the publish
+  itself holds the handle's **publish gate** (write) across flip + cache
+  invalidation + watermark adjustment
+  (`commit → seal_publish → publish_gate → writers`), so a snapshot
+  acquisition (gate read) either pins the whole pre-flip state — old
+  generation, live tombstone pointer, pre-vacuum watermark — or starts only
+  after the adjustment. A straddle would leak tombstones (old generation,
+  pointer already removed) or read as `visible > physical` corruption (new
+  generation, stale watermark); both were observed before this rule
+  (`delete_equivalence` clustered shape). A snapshot never copies a
+  half-published generation (`backup_snapshot` 7/7, `raft_chaos` byte-identity
   across all nodes).
+- **Deterministic publish counts.** Generation numbers and layout epochs are
+  derived from the publish count, so the count must be a function of the log,
+  not of timing: record-driven seals **never coalesce and never skip**
+  (`already_sealed` de-dup and queued-job coalescing apply only to standalone
+  `Target::Table` triggers, which have no log record). Re-delivery of the
+  same `SealPartition` record (restart replay with a lagging persisted
+  `applied_seq`, Raft re-delivery) is deduped by log seq per partition
+  (`Slot::last_record_seq`) — scheduling it twice would bump epoch/generation
+  past every peer and fence later DeleteCommits.
+- **Post-vacuum checkpoint.** The integration apply path checkpoints
+  `applied_seq` after a filtering seal so restart replay never replays
+  pre-seal appends into the compacted tree. With asynchronous seals the
+  checkpoint moves to the publish: after a vacuum flip is durable, the worker
+  fsyncs and marks the applied seq synced (via the engine's registered
+  `ReplState`) *before* waking barrier waiters. Without it, restart replay
+  false-diverges on the first pre-seal overlapping Append
+  (`group_commit` vacuum/restart tests).
 - **Explicit `SEAL TABLE`.** Always rewrites (no `already_sealed` shortcut) so it
   remains the synchronisation point that invalidates pinned DELETE/SELECT
   snapshots. It schedules a `fail_fast` job and waits for its result; a build
@@ -68,9 +125,13 @@ paths.
   user command, not the INSERT path.
 - **Shutdown / crash.** The build writes only to a temp generation; a crash
   before publish leaves the old `CURRENT` intact and the temp dir is cleaned on
-  next open. A `SealPartition` record is durable in the WAL before ACK, so a
-  replay after crash re-schedules the seal. One worker, one temp generation per
-  `(root, date)`, `already_sealed` de-dup for auto-seals.
+  next open (`cleanup_partition_generations` removes `.seal-tmp-*` dirs). A
+  `SealPartition` record is durable in the WAL before ACK, so a replay after
+  crash re-schedules the seal. One worker, one temp generation per
+  `(root, date)` (queued duplicates coalesce), `already_sealed` de-dup for
+  auto-seals (re-checked in the worker before building). Coordinator slots are
+  retained per distinct sealed partition — bounded by the number of distinct
+  partitions ever sealed in the process, not by row volume or trigger rate.
 - **Disk full / failure.** A failed build leaves the day **unsealed**; auto-seal
   retries up to 5 with bounded backoff (`failed_build_leaves_day_unsealed_and_is_retried`,
   `diskfull_paths` 7/7). A failed explicit seal returns the error; the caller
@@ -82,67 +143,107 @@ paths.
 only validates and enqueues a background build — applying the record is short
 on every node. Followers therefore **do not stall applying seal records**.
 
-Determinism needs one invariant: a record whose row positions address a
-partition P must be applied after a prior `SealPartition(P)` has published, so
-the leader and every follower see the same physical layout at the same log
-position. The barrier is deliberately scoped:
+Determinism needs one invariant, stated in **canonical WAL coordinates**:
+`Append.start_row` means *the post-seal physical count of the partition at
+that record's log position* (synchronous-seal semantics). A publish that
+**vacuums tombstones** shrinks the physical count, so it must never fall
+between a same-partition INSERT's `start_row` reservation and its apply —
+on either side. A non-vacuum publish only permutes the body (count
+unchanged), so appends never need to wait for the build. The barrier is
+exactly that split:
 
-- **INSERT path** (`Append` or a `Batch` of only `Append`s):
-  `bg_seal::wait_partitions(root, targets, 30s)` waits **only** for seals of the
-  exact `(table, date)` partitions the record touches. An Append into day 11
-  does **not** wait on a seal of day 10 (different physical rows).
-- **All other layout-sensitive records** (DELETE, transactions, schema
-  changes, mixed batches): `bg_seal::wait_all(root, 30s)`.
+- **INSERT path** (`Append`, or a `Batch` of only `Append`s — `SeqAlloc` /
+  `Noop` marks group-commit prepends are layout-neutral pass-throughs):
+  wait **only** for pending **VACUUMING** seals of the exact
+  `(table, date)` partitions the record touches
+  (`bg_seal::wait_pending_vacuum`). An Append into day 11 does not wait on
+  a seal of day 10 at all, and a late Append into a day whose seal is
+  building *without* tombstones does not wait either — it lands as tail
+  and the publish tail-merges it.
+- **Group-commit reservation (leader).** The manual-INSERT reserve sites
+  and the pipeline submit path likewise wait out pending vacuum seals of
+  the touched partitions *before* seeding `start_row`s (a seal scheduled
+  between the early pre-wait and the reservation would otherwise seed
+  pre-vacuum positions that the post-vacuum partition LogGaps on apply).
+  `bg_vacuum_publish_never_splits_reservation_and_apply`
+  (`tests/group_commit.rs`) pins this interleaving deterministically.
+- **All other layout-sensitive records** (DELETE, ALTER, DROP, RENAME,
+  COPY, transactions, mixed batches): `bg_seal::wait_all_settled` — no
+  timeout escape (see §2). `collect_insert_targets` returning `None`
+  (anything beyond Append/SeqAlloc/Noop) takes this path.
+- **Explicit `SEAL TABLE`** waits its own job settled
+  (`wait_seal_result_settled`) rather than an arbitrary deadline.
 
 An early implementation used `wait_all` for *every* record; the first burst
 INSERT into day 11 then waited for the whole day-10 build
-(manual 50M: 12 153 ms, Raft 50M: 6 183 ms). The partition-scoped barrier is
-what keeps INSERTs flowing; it is validated by `backup_snapshot` (oracle WAL
-replay) and `raft_cluster` (58/58).
+(manual 50M: 12 153 ms, Raft 50M: 6 183 ms, author's bench). The
+vacuum-scoped barrier is what keeps INSERTs flowing.
 
 **Follower apply stall estimate.** Steady-state rollover apply adds no wait
-beyond the ~1 ms publish. The only case that waits for a build is a *late*
-Append to a partition whose seal is still in flight — then that one apply
-blocks for the remainder of that partition's build (up to the ~5 s a 50 M-row
-seal takes). This is a rare late-arrival path, not the rollover burst, and is
-reported here rather than hidden.
+beyond the publish itself (measured ≤69 ms worst case at 50 M rows, §4). The cases that wait for a build are: a late
+Append to a partition whose **vacuum** seal is still in flight (blocks at
+apply until the publish — up to the ~5 s a 50 M-row seal takes — then
+applies with the canonical post-vacuum `start_row`), and any non-INSERT
+layout-sensitive record while *any* seal is building. These are
+rare/cold paths, not the rollover burst, and are reported here rather
+than hidden. A failed vacuum seal on one node still diverges that node's
+layout until the layout-fence resync — the same failure mode as a failed
+synchronous seal, now asynchronous (see §6).
 
 ## 4. Measurements — longest INSERT latency at day rollover
 
 `examples/rollover_bench.rs` fills one day with `rows` rows, then issues a
 burst of 20 × 1 000-row INSERTs into the next day and reports the maximum
-statement latency. Built with `cargo build --release --features server
---example rollover_bench` on the Linux bench host (shared target dir). Baseline
-is the pre-change server; "after" is this worktree, with the partition-scoped
-barrier. Latencies are wall-clock milliseconds (release build).
+statement latency. Both builds were produced on the Linux bench host
+(release, exclusive `flock`): "before" is the pre-change integration tip
+(synchronous inline seal), rebuilt for this measurement with the same bench
+harness minus its `bg_seal` stats tail; "after" is this worktree. Latencies
+are wall-clock milliseconds.
 
 | rows/day | standalone before → after | manual before → after | Raft before → after |
 |---|---|---|---|
-| 1 M  | 65 → **0** ms  | 62 → **1** ms  | 78 → **1** ms  |
-| 10 M | 1 410 → **0** ms | 586 → **1** ms | 723 → **2** ms  |
-| 50 M | 5 538 → **0** ms | 4 013 → **1** ms | 5 101 → **2** ms  |
+| 1 M  | 52 → **0** ms | 66 → **0** ms | 61 → **1** ms |
+| 10 M | 648 → **0** ms | 664 → **0** ms | 692 → **2** ms |
+| 50 M | 4 347 → **1** ms | 4 705 → **1** ms | 3 648 → **2** ms |
 
-The longest INSERT latency is now independent of partition size (0–2 ms).
-Each run also confirms the build really ran after the latencies were captured:
-`bg_seal::stats()` shows `builds = publishes ≥ 1`, `rebuilds = 0`,
-`retries = 0`, `max_publish_ms = 1` — a 0 ms result is not a skipped seal.
+The longest INSERT latency is now independent of partition size (0–2 ms),
+whereas before it was the inline seal duration and grew linearly with the
+day's row count. Each after-run also confirms the build really ran after the
+latencies were captured: `bg_seal::stats()` shows `builds ≥ publishes ≥ 2`
+(replicated modes: `builds = publishes = 2`, `rebuilds = 0`), `retries = 0`
+everywhere, and worst `max_publish_ms` of 69 ms (standalone, 50 M) — a 0 ms
+result is not a skipped seal.
+
+**Steady-state fill throughput (same runs, 50 M rows).** Removing the seal
+from the INSERT path does not tax the fills that pay for it: standalone
+35.62 s → 32.26 s (1.40 → 1.55 M rows/s), manual 50.67 s → 49.75 s
+(0.99 → 1.00 M rows/s), Raft 66.41 s → 65.58 s (0.75 → 0.76 M rows/s; the
+first after-run measured a 103.29 s outlier that a same-conditions rerun —
+after 65.58 s vs baseline 68.02 s back-to-back — did not reproduce). The 1 M
+and 10 M fills are likewise within noise before/after in all three modes.
 
 ## 5. Verification
 
+All commands run on the Linux bench host (shared target dir, `flock` on the
+bench lock for every build/test run).
+
 - Gates: `cargo fmt --check` ✅, `cargo clippy --all-features --all-targets --
   -D warnings` ✅, full `cargo test --all-features --no-fail-fast` ✅
-  (**1046 passed, 0 failed**). Focused suites: `bg_seal` 4/4, `bg_debug` 1/1,
-  `auto_seal` 1/1, `backup_snapshot` 6/6, `replica_consistency` 11/11,
-  `raft_cluster` 58/58, `cluster_storage` 7/7, `diskfull_paths` 7/7.
+  (**1154 passed, 0 failed, 18 ignored**). Focused suites: `bg_seal` 6/6,
+  `bg_debug` 1/1, `auto_seal` 1/1, `group_commit` 18/18, `backup_snapshot`
+  7/7, `replica_consistency` 11/11, `raft_cluster` 61 passed / 3 ignored,
+  `cluster_storage` 7/7, `diskfull_paths` 7/7, `delete_equivalence` 18/18
+  (three consecutive runs after the publish-gate fix in §2).
 - `scripts/raft_chaos.py --seed 1|2|3`: all **PASSED** — leader kill, network
   partition, rolling kill, and full-cluster cold restart; final data dirs
-  byte-identical across all three nodes at 4 400 / 5 150 / 4 500 rows.
-- `scripts/crash_torture.py --mode standalone --seed 7`: cannot be used as a
-  pass/fail gate because its `.schema` audit only accepts `name:type` lines,
-  while the codebase writes design-§4.1 `#table`/`#version` header lines. The
-  **baseline** binary fails identically (21 856 "bad .schema line" reports),
-  and both builds fail only in that one category — no new invariant is broken
-  by this work. This is a stale harness, not a regression.
+  byte-identical across all three nodes at 4 350 / 5 050 / 4 500 rows.
+- `scripts/crash_torture.py --mode standalone --seed 7` completed all five
+  kill/restart cycles and all three `SEAL TABLE` + kill phases with acked
+  counts intact (trades 4 550, single 4 550, ct 215 000). Its 25 284 reported
+  failures are **all** in the `.schema` audit, which only accepts `name:type`
+  lines while the codebase writes design-§4.1 `#table`/`#version` header
+  lines — zero non-schema failures. This is a stale harness, not a regression
+  (see §6).
 
 ## 6. Limitations / follow-ups
 
@@ -150,11 +251,37 @@ Each run also confirms the build really ran after the latencies were captured:
   Linux they were driven via symlinks and a `taskkill`→`kill -9` PATH shim. The
   repo scripts were not modified.
 - `select_stream` timing tests (statement_timeout / cancel) are flaky under
-  full-suite parallel load: different members failed in two runs, all passed
-  repeatedly in isolation, and a later full run was clean (1046/0). They do
-  not touch the seal paths.
+  load: in this session different members of the pair failed in isolated
+  runs (`cancel_request_aborts_stalled_stream`,
+  `stalled_stream_statement_timeout_frees_blocking_thread` — stall-timing
+  races), while the final full-suite run was clean (1154/0). They do not
+  touch the seal paths.
 - `scripts/crash_torture.py`'s `.schema` audit should be updated for the
   `#table`/`#version` header format before it can gate future changes.
 - A single global worker serialises all background seals. That bounds memory
   and disk (one temp generation at a time) but means many simultaneous day
   rolls queue; this was not a bottleneck at the measured loads.
+- **Failed vacuum seal divergence.** If a background build that would vacuum
+  tombstones fails (disk full) on one node but succeeds on peers, that node's
+  layout diverges until a layout-fence resync — the asynchronous form of the
+  old synchronous-seal failure mode, retained knowingly. Auto-seal retries
+  (5×, bounded backoff) cover the transient case; a persistently failing node
+  needs operator attention exactly as a persistently failing sync seal did.
+- Coordinator slots are retained per distinct partition for the process
+  lifetime (bounded by distinct partitions sealed, not by triggers or rows).
+- A crash in the narrow window between the `CURRENT` flip and the
+  `.layout` write can epoch-mismatch on reopen and take the pre-existing
+  fence/resync path — the same window the inline seal always had; this
+  change neither widens nor narrows it.
+- Non-vacuum late appends never wait, so under a sustained late-row stream
+  to a sealing partition the publish tail-merge (bulk pre-merged outside
+  guards, remainder under the writers guard) is the only added cost; a
+  DELETE/ALTER arriving mid-build invalidates the fence and forces one
+  rebuild from live state (bounded by the 5-attempt retry loop).
+- An explicit `SEAL TABLE` racing an ALTER/RENAME swap settles as a no-op
+  (retired-handle check in the worker): the swap's own rewrite produces the
+  sealed generations, so the partition is sealed when the command returns,
+  but the seal job did not run. Holding the commit lock across the explicit
+  wait instead would deadlock against the worker's publish (waiter holds
+  commit, publish wants commit) — the guard is now held only while
+  scheduling, and the publish re-takes it.
