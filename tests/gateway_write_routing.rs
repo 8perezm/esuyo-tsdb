@@ -85,6 +85,7 @@ impl Node {
             log_queries: false,
             replication: Some(Arc::clone(&self.state)),
             copy_chunk_rows: 100_000,
+            ..Default::default()
         };
         let server = pg_start(Arc::clone(&self.engine), cfg)
             .await

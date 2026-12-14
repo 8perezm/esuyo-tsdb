@@ -994,6 +994,7 @@ async fn pg_insert_storm_during_alter(
         replication,
         copy_chunk_rows: 100_000,
         result_memory_limit_bytes: 0,
+        ..Default::default()
     };
     let server = esuyo_tsdb::pg::start(Arc::clone(&engine), cfg)
         .await

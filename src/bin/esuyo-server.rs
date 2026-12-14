@@ -1298,6 +1298,9 @@ async fn main() -> ExitCode {
         result_memory_limit_bytes: args.result_memory_limit_bytes,
         log_queries: args.log_queries,
         replication: repl_state.clone(),
+        // PUBSUB design §7 defaults (100k seq / 30 s / 16 producers);
+        // exposed as PgConfig knobs for embedded/test use.
+        ..PgConfig::default()
     };
 
     eprintln!(

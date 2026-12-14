@@ -1875,6 +1875,12 @@ impl Session {
         for m in msgs {
             raw.extend_from_slice(&m.raw);
         }
+        // A live SUBSCRIBE COPY must not be buffered until CopyDone:
+        // flush each CopyData frame so the feed reaches the client with
+        // live latency (PUBSUB design §10). Detection is on the client's
+        // statement bytes; a false positive only costs extra flushes.
+        let lower_raw = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        let live_copy = lower_raw.contains("subscribe");
         let mut forwarded = false;
         let mut saw_not_leader = false;
         let mut outcome = AttemptOutcome::Success;
@@ -2005,6 +2011,7 @@ impl Session {
                         if tag == b's'
                             || tag == b'G'
                             || (copy_phase && tag == b'C')
+                            || (live_copy && tag == b'd')
                             || out.len() >= 64 * 1024
                         {
                             if proto::write_raw(write, &out).await.is_err() {

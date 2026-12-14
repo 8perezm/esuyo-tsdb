@@ -559,6 +559,7 @@ async fn pgwire_currval_is_per_connection() {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 2,
+            ..Default::default()
         },
     )
     .await

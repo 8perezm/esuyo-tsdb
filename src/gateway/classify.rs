@@ -562,6 +562,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn classify_subscribe_is_leader_bound() {
+        // PUBSUB design D5: v1 routes subscriptions to the leader. COPY is
+        // already Class::Write, so a SUBSCRIBE COPY is leader-bound without
+        // a new routing class (design correction, task 8).
+        assert_eq!(
+            classify_query(
+                "COPY (SELECT * FROM trades WHERE sym IN ('A')) TO STDOUT \
+                 WITH (FORMAT binary, SUBSCRIBE)"
+            ),
+            Class::Write
+        );
+    }
+
+    #[test]
     fn classify_basics() {
         assert_eq!(classify_one("SELECT * FROM t"), Class::Read);
         assert_eq!(

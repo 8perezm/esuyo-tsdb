@@ -187,6 +187,7 @@ async fn copy_during_scan_survives_and_restarts() {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 2,
+            ..Default::default()
         },
     )
     .await

@@ -3677,6 +3677,22 @@ pub(crate) fn append_partitioned(
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, true);
     }
+    // Standalone (no-WAL) in-memory writes have no apply path to feed the
+    // subscription hub, so decode the committed rows here and publish them
+    // as a live-only tick after the single visibility publish below.
+    #[cfg(feature = "server")]
+    let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = if handle.is_in_memory() {
+        let mut rows = Vec::new();
+        for (_date, columns) in &partitions {
+            for values in crate::sql::subscription::columns_to_rows(columns) {
+                let ordinal = rows.len() as u64;
+                rows.push(crate::sql::subscription::TickRow { ordinal, values });
+            }
+        }
+        Some(rows)
+    } else {
+        None
+    };
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
     for (date, columns) in partitions {
@@ -3716,6 +3732,10 @@ pub(crate) fn append_partitioned(
     // ONE publish-write hold for the whole statement (see
     // `TableHandle::publish_visible_batch`).
     handle.publish_visible_batch(&publish_targets);
+    #[cfg(feature = "server")]
+    if let Some(rows) = live_rows {
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Rows, rows);
+    }
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, false);
     }
