@@ -1877,10 +1877,13 @@ impl Session {
         }
         // A live SUBSCRIBE COPY must not be buffered until CopyDone:
         // flush each CopyData frame so the feed reaches the client with
-        // live latency (PUBSUB design §10). Detection is on the client's
-        // statement bytes; a false positive only costs extra flushes.
-        let lower_raw = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-        let live_copy = lower_raw.contains("subscribe");
+        // live latency (PUBSUB design §10). The Execute batch is
+        // Bind+Execute (no SQL text), so resolve the bound statement's
+        // recorded SQL — a false positive only costs extra flushes.
+        let live_copy = batch_sql_text(msgs, &self.statements)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("subscribe");
         let mut forwarded = false;
         let mut saw_not_leader = false;
         let mut outcome = AttemptOutcome::Success;
@@ -1901,6 +1904,11 @@ impl Session {
             // ('G'); from then on the client pump forwards CopyData/
             // CopyDone/Sync concurrently (see BackendConn).
             let mut copy_phase = false;
+            // A live `COPY … SUBSCRIBE TO STDOUT` answers Execute with
+            // CopyOutResponse ('H') but no CommandComplete until the feed
+            // ends (possibly never). Parse/Bind/Describe terminals must
+            // not make the relay stop forwarding live CopyData frames.
+            let mut copy_out_live = false;
             let extended = !msgs.iter().any(|m| m.tag == b'Q');
             let mut pump = CopyPump::new(extended);
             // Flush-terminated batches (no Sync, not a simple Query)
@@ -1994,6 +2002,16 @@ impl Session {
                                     }
                                 }
                             }
+                            b'H' if live_copy => {
+                                // CopyOutResponse for a live SUBSCRIBE feed:
+                                // the backend follows with an unbounded
+                                // stream of CopyData frames and no
+                                // CommandComplete/ReadyForQuery until the
+                                // feed ends. Keep relaying instead of
+                                // stopping at the Parse/Bind terminals
+                                // (PUBSUB design §10).
+                                copy_out_live = true;
+                            }
                             _ => {}
                         }
                         proto::append_frame(&mut out, tag, &payload);
@@ -2010,6 +2028,13 @@ impl Session {
                         // before sending Sync (no ReadyForQuery yet).
                         if tag == b's'
                             || tag == b'G'
+                            // `H` is CopyOutResponse (G is CopyInResponse).
+                            // Flush it like the copy-in response: a live
+                            // `COPY … SUBSCRIBE TO STDOUT` never sends
+                            // ReadyForQuery, so buffering H would hang the
+                            // client in `copy_out` until 64 KiB accumulated
+                            // (PUBSUB design §10 live relay).
+                            || tag == b'H'
                             || (copy_phase && tag == b'C')
                             || (live_copy && tag == b'd')
                             || out.len() >= 64 * 1024
@@ -2029,7 +2054,7 @@ impl Session {
                         // COPY pump already forwarded the client's
                         // Sync to the backend.
                         let z_expected = sync_terminated || (copy_phase && pump.client_done());
-                        if !z_expected && expected > 0 && terminals >= expected {
+                        if !copy_out_live && !z_expected && expected > 0 && terminals >= expected {
                             if proto::write_raw(write, &out).await.is_err() {
                                 outcome = AttemptOutcome::ClientGone;
                             }

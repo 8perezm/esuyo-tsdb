@@ -41,6 +41,37 @@ const WAL_SCAN_RECORDS: usize = 128;
 const WAKE_TICK: Duration = Duration::from_millis(50);
 /// Stitch-buffer cap (PUBSUB design §8: TX_CHUNK_MAX_PAYLOAD × clients).
 const STITCH_MAX_ROWS: usize = 1_000_000;
+/// Max rows packed into one live CopyData frame. A small commit still
+/// leaves in its own frame (no latency penalty); a large one amortises
+/// socket sends. Restores the batching the first cut left disabled.
+const SUB_BATCH_ROWS: usize = 256;
+/// Byte ceiling for one live CopyData frame.
+const SUB_BATCH_BYTES: usize = 64 * 1024;
+
+/// Pack encoded PGCOPY row chunks into fewer CopyData payloads by
+/// concatenating them. `encode_copy_out_stream_chunk` folds the header
+/// into the first chunk; every remaining chunk is a complete row
+/// record, so concatenation is a valid PGCOPY byte stream.
+fn pack_copy_data(chunks: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if chunks.len() <= 1 {
+        return chunks;
+    }
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut rows = 0;
+    for chunk in chunks {
+        if rows > 0 && (rows >= SUB_BATCH_ROWS || cur.len() + chunk.len() > SUB_BATCH_BYTES) {
+            out.push(std::mem::take(&mut cur));
+            rows = 0;
+        }
+        cur.extend_from_slice(&chunk);
+        rows += 1;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
 
 /// Cut-off defaults (PUBSUB design §7, owner decision D3). Overridden by
 /// `PgConfig` in the server; kept here as the library default.
@@ -58,6 +89,32 @@ impl Default for SubLimits {
             lag_secs: 30,
         }
     }
+}
+
+/// True when a `(seq, ordinal)` cursor points before the retained WAL
+/// prefix and the commits it still needs have been compacted away.
+///
+/// A cursor of `(first_seq - 1, 0)` is safe: the producer simply resumes
+/// at `first_seq`. A cursor of `(first_seq - 1, n>0)` is not: it still
+/// owes rows from a record that no longer exists. Refusing here (rather
+/// than jumping to the current publish seq) is what keeps exactly-once
+/// honest — a snapshot shortcut would silently skip every row between
+/// the cursor and the retained prefix (PUBSUB design §6.3).
+fn cursor_compacted(cursor: (u64, u64), first_seq: u64) -> bool {
+    if first_seq <= 1 {
+        return false;
+    }
+    let next_seq = cursor.0.saturating_add(1);
+    next_seq < first_seq || (next_seq == first_seq && cursor.1 > 0)
+}
+
+fn cursor_compacted_error(cursor: (u64, u64), first_seq: u64) -> Error {
+    Error::Unsupported(format!(
+        "SUBSCRIBE resume cursor (seq {}, ordinal {}) is older than WAL retention (first retained seq {first_seq}); \
+         rebaseline with a fresh COPY (SELECT ...) TO STDOUT and resubscribe from its current seq; \
+         refusing to skip rows silently",
+        cursor.0, cursor.1
+    ))
 }
 
 fn producer_permits(max: usize) -> Arc<Semaphore> {
@@ -522,10 +579,15 @@ pub(crate) fn start_subscription(
     };
     let mut plan = build_plan(&engine, spec)?;
 
-    // Rebaseline when the resume cursor pre-dates WAL retention.
-    if let (Some(wal), first) = (engine.replication().and_then(|s| s.wal()), plan.cursor.0) {
-        if first > 1 && first < wal.first_seq() {
-            rebaseline(&mut plan)?;
+    // A resume cursor that pre-dates WAL retention cannot be honoured:
+    // the commits it still owes are gone. Do NOT substitute the current
+    // snapshot here — that silently skips rows and breaks exactly-once.
+    // Fail with a clear, non-success error so the client must re-scan and
+    // resubscribe from a valid position (PUBSUB design §6.3).
+    if let Some(wal) = engine.replication().and_then(|s| s.wal()) {
+        let first_seq = wal.first_seq();
+        if cursor_compacted(plan.cursor, first_seq) {
+            return Err(cursor_compacted_error(plan.cursor, first_seq));
         }
     }
 
@@ -562,6 +624,21 @@ pub(crate) fn start_subscription(
         while !end {
             if token.is_cancelled() {
                 break;
+            }
+            // WAL compaction can overtake a live cursor between wakeups.
+            // Never park forever or skip its missing commits: surface the
+            // same clear failure as a stale cursor at connect time.
+            if !plan.in_memory {
+                if let Some(wal) = wal.as_ref() {
+                    let first_seq = wal.first_seq();
+                    if cursor_compacted(plan.cursor, first_seq) {
+                        let e = cursor_compacted_error(plan.cursor, first_seq);
+                        let _ = tx
+                            .send(Err(PgWireError::UserError(Box::new(map_engine_error(&e)))))
+                            .await;
+                        break;
+                    }
+                }
             }
             if !plan.in_memory {
                 if let (Some(wal), Some(state)) = (wal.as_ref(), state.as_ref()) {
@@ -617,7 +694,7 @@ pub(crate) fn start_subscription(
                                     &token,
                                 ) {
                                     Ok(chunks) => {
-                                        for chunk in chunks {
+                                        for chunk in pack_copy_data(chunks) {
                                             match send_chunk(
                                                 &tx,
                                                 Ok(vec![chunk]),
@@ -710,7 +787,7 @@ pub(crate) fn start_subscription(
                                 &emitted,
                                 &token,
                             ) {
-                                for chunk in chunks {
+                                for chunk in pack_copy_data(chunks) {
                                     match send_chunk(
                                         &tx,
                                         Ok(vec![chunk]),
@@ -874,15 +951,6 @@ async fn emit_cutoff(
     }
 }
 
-fn rebaseline(plan: &mut Plan) -> Result<()> {
-    let dates = plan.handle.list_dates()?;
-    // Coherent `(publish_seq, snapshots)` under ONE gate read: the
-    // contract that makes baseline rows + resume seq exactly-once.
-    let (seq, _snaps) = plan.handle.baseline_snapshot(&dates)?;
-    plan.cursor = (seq, 0);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,5 +982,42 @@ mod tests {
                 .expect("filter");
         assert_eq!(idx, 0);
         assert!(vals.contains("A") && vals.contains("C") && !vals.contains("B"));
+    }
+
+    #[test]
+    fn cursor_compacted_detects_retention_gaps() {
+        // No compaction: every cursor is safe.
+        assert!(!cursor_compacted((0, 0), 1));
+        assert!(!cursor_compacted((50, 7), 1));
+        // (first_seq - 1, 0) means "resume at first_seq": safe.
+        assert!(!cursor_compacted((99, 0), 100));
+        // A partial ordinal on the last retained-minus-one record still
+        // owes rows from a compacted record: unsafe.
+        assert!(cursor_compacted((99, 3), 100));
+        // Anything older than first_seq - 1 is a real gap.
+        assert!(cursor_compacted((98, 0), 100));
+        assert!(cursor_compacted((1, 0), 100));
+        // A cursor on the first retained seq is safe.
+        assert!(!cursor_compacted((100, 0), 100));
+    }
+
+    #[test]
+    fn pack_copy_data_preserves_rows_and_bounds_frames() {
+        let chunks: Vec<Vec<u8>> = (0..SUB_BATCH_ROWS * 2 + 5)
+            .map(|i| vec![i as u8; 4])
+            .collect();
+        let flat: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let packed = pack_copy_data(chunks);
+        // Row boundaries are irrelevant on the wire, but no byte may be
+        // lost or reordered, and each frame is bounded.
+        let rebuilt: Vec<u8> = packed.iter().flatten().copied().collect();
+        assert_eq!(rebuilt, flat);
+        assert_eq!(packed.len(), 3);
+        assert!(packed.iter().all(|p| p.len() <= SUB_BATCH_BYTES));
+        assert_eq!(packed[0].len(), SUB_BATCH_ROWS * 4);
+        // Small feeds are not delayed: one frame per commit.
+        assert_eq!(pack_copy_data(vec![vec![1], vec![2]]).len(), 1);
+        assert_eq!(pack_copy_data(vec![vec![9]]), vec![vec![9]]);
+        assert!(pack_copy_data(Vec::new()).is_empty());
     }
 }

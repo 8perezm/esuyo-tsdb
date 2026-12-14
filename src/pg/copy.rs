@@ -2076,10 +2076,13 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
 }
 
 /// Encode all rows; the first returned chunk carries the binary
-/// header / CSV header so pgwire's row counting stays correct
-/// (see `Response::CopyOut` handling notes in `docs/INGEST.md`).
-/// Retained as the reference implementation: production COPY TO
-/// uses [`encode_copy_out_rs`], and tests assert byte-equality.
+/// header / CSV header, folded into the first data row. For a zero-row
+/// COPY the header is emitted as its own chunk so the stream still
+/// carries the framing bytes PostgreSQL sends (see the empty-COPY
+/// handling in `pg/mod.rs`, which bypasses pgwire's CopyData row
+/// counting to keep the tag at `COPY 0`). Retained as the reference
+/// implementation: production COPY TO uses [`encode_copy_out_rs`],
+/// and tests assert byte-equality.
 #[allow(dead_code)]
 pub(crate) fn encode_copy_out(
     spec: &CopySpec,
@@ -2150,6 +2153,8 @@ pub(crate) fn encode_copy_out(
         chunks.push(chunk);
     }
     if !prefix.is_empty() {
+        // Zero-row COPY: the header is the whole stream. Keep it so
+        // CSV HEADER / binary clients receive PostgreSQL's framing.
         chunks.push(prefix);
     }
     Ok(chunks)
@@ -2347,6 +2352,9 @@ pub(crate) fn encode_copy_out_rs(
         chunks.push(chunk);
     }
     if !prefix.is_empty() {
+        // Zero-row COPY: emit the header on its own so the stream has
+        // PostgreSQL's framing bytes. The empty-COPY path in pg/mod.rs
+        // writes the response itself so pgwire cannot count it as a row.
         chunks.push(prefix);
     }
     Ok(chunks)

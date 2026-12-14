@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use esuyo_tsdb::pg::{start, AuthMode, PgConfig, ServerHandle};
-use esuyo_tsdb::{Engine, EngineOptions, ReplConfig, ReplState, Role};
-use futures::StreamExt;
+use esuyo_tsdb::{Engine, EngineOptions, ReplConfig, ReplState, Role, WalSync};
+use futures::{SinkExt, StreamExt};
 use tokio::time::timeout;
 use tokio_postgres::{Client, NoTls};
 
@@ -113,6 +113,17 @@ fn text_field(row: &Row, i: usize) -> String {
     String::from_utf8(row[i].clone().unwrap_or_default()).expect("utf8")
 }
 
+async fn copy_in(client: &Client, sql: &str, payload: &[u8]) -> u64 {
+    let stmt = client.prepare(sql).await.expect("prepare copy in");
+    let sink = client.copy_in(&stmt).await.expect("copy_in");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::copy_from_slice(payload))
+        .await
+        .expect("send copy rows");
+    sink.as_mut().finish().await.expect("copy finish")
+}
+
 async fn read_rows(
     stream: &mut std::pin::Pin<Box<tokio_postgres::CopyOutStream>>,
     want: usize,
@@ -138,6 +149,76 @@ async fn read_rows(
 fn next_pos(rows: &[Row]) -> (u64, u64) {
     let last = rows.last().expect("at least one row");
     (i64_field(last, 0) as u64, i64_field(last, 1) as u64 + 1)
+}
+
+#[tokio::test]
+async fn stale_cursor_fails_clearly_instead_of_skipping_rows() {
+    // Design §6.3: a cursor older than WAL retention must never silently
+    // skip rows. The client must get a clear, non-success error telling it
+    // to rebaseline, not a clean COPY with a hole in it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rcfg = ReplConfig {
+        node_id: "pubsub-stale-cursor".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_sync: WalSync::Always,
+        wal_segment_bytes: 512,
+        ..Default::default()
+    };
+    let state = ReplState::new(dir.path().to_path_buf(), rcfg).expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    for i in 0..20 {
+        engine
+            .execute(&format!(
+                "INSERT INTO trades VALUES ('2026-12-11 10:00:{i:02}', 'A')"
+            ))
+            .expect("insert");
+    }
+    let wal = state.wal().expect("wal");
+    let stale_seq = wal.first_seq();
+    let last = wal.last_seq();
+    wal.compact_before(last.saturating_sub(1)).expect("compact");
+    let first_seq = wal.first_seq();
+    drop(wal);
+    assert!(
+        first_seq > stale_seq + 1,
+        "compaction must overtake the stale cursor: {stale_seq} -> {first_seq}"
+    );
+
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare(&format!(
+            "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, FROM_SEQ {stale_seq}, FROM_ORDINAL 0)"
+        ))
+        .await
+        .expect("prepare");
+    match sub.copy_out(&stmt).await {
+        Err(e) => {
+            let db = e.as_db_error();
+            let msg = db
+                .map(|d| d.message().to_string())
+                .unwrap_or_else(|| format!("{e:?}"));
+            assert!(
+                msg.contains("WAL retention") || msg.contains("rebaseline"),
+                "error must tell the client to rebaseline: {msg}"
+            );
+        }
+        Ok(_) => panic!("stale cursor accepted silently — rows would be skipped"),
+    }
+    drop(server);
 }
 
 #[tokio::test]
@@ -323,6 +404,318 @@ async fn in_memory_live_only() {
         assert!(seq > prev, "process-local seqs strictly increase");
         prev = seq;
     }
+    drop(stream);
+    drop(server);
+}
+
+/// Helper: assert a feed delivered exactly these positions, once each,
+/// in strictly increasing `(seq, ordinal)` order.
+fn assert_exactly_once(rows: &[Row], want: usize) -> Vec<(u64, u64)> {
+    assert_eq!(rows.len(), want, "row count");
+    let mut positions = Vec::with_capacity(rows.len());
+    for row in rows {
+        assert_eq!(text_field(row, 2), "I", "only data rows in a clean feed");
+        positions.push((i64_field(row, 0) as u64, i64_field(row, 1) as u64));
+    }
+    for pair in positions.windows(2) {
+        assert!(pair[0] < pair[1], "feed must be strictly ordered: {pair:?}");
+    }
+    let mut sorted = positions.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), want, "every row exactly once");
+    positions
+}
+
+/// Try to break exactly-once with many concurrent writers racing group
+/// commit: publish (under the gate) and WAL apply must agree, so the
+/// feed sees every row once in commit order, never a straddled seq.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_commit_many_writers_no_dupes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    const WRITERS: usize = 8;
+    const PER: usize = 40;
+    let mut tasks = Vec::new();
+    for w in 0..WRITERS {
+        let client = connect(addr).await;
+        tasks.push(tokio::spawn(async move {
+            for i in 0..PER {
+                client
+                    .execute(
+                        &format!(
+                            "INSERT INTO trades VALUES ('2026-12-11 10:{:02}:{:02}', 'W{w}')",
+                            i / 60,
+                            i % 60
+                        ),
+                        &[],
+                    )
+                    .await
+                    .expect("concurrent insert");
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("writer task");
+    }
+    let rows = read_rows(&mut stream, WRITERS * PER, 30).await;
+    assert_exactly_once(&rows, WRITERS * PER);
+    drop(stream);
+    drop(server);
+}
+
+/// A commit that spans several date partitions must be emitted as one
+/// seq-ordered unit, with one ordinal per surviving row and no dupes.
+#[tokio::test]
+async fn multipartition_batch_no_dupes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create clustered");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    let mut payload = Vec::new();
+    let want = 4 * 3 * 3;
+    for day in 11..=14 {
+        for s in 0..3 {
+            for i in 0..3 {
+                payload.extend_from_slice(
+                    format!("2026-12-{day:02} 10:00:{i:02}\tS{s}\t{}\n", i as f64).as_bytes(),
+                );
+            }
+        }
+    }
+    copy_in(&connect(addr).await, "COPY trades FROM STDIN", &payload).await;
+    let rows = read_rows(&mut stream, want, 30).await;
+    assert_exactly_once(&rows, want);
+    drop(stream);
+    drop(server);
+}
+
+/// TxCommit (atomic COPY) rows that straddle the replay/live boundary:
+/// connect, stream live COPY commits, disconnect, reconnect with the
+/// durable cursor and stream more COPY commits. No loss, no dupes.
+#[tokio::test]
+async fn txcommit_across_replay_live_boundary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let writer = connect(addr).await;
+
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    let data = b"2026-12-11 10:00:00\tA\n2026-12-11 10:00:01\tB\n2026-12-11 10:00:02\tC\n";
+    copy_in(&writer, "COPY trades FROM STDIN", data).await;
+    let first = read_rows(&mut stream, 3, 15).await;
+    assert_exactly_once(&first, 3);
+    let (seq, ordinal) = next_pos(&first);
+    drop(stream);
+    drop(sub);
+
+    let sub2 = connect(addr).await;
+    let stmt2 = sub2
+        .prepare(&format!(
+            "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, FROM_SEQ {seq}, FROM_ORDINAL {ordinal})"
+        ))
+        .await
+        .expect("prepare replay");
+    let mut stream2 = Box::pin(sub2.copy_out(&stmt2).await.expect("copy_out 2"));
+    let data2 = b"2026-12-11 10:00:03\tD\n2026-12-11 10:00:04\tE\n";
+    copy_in(&writer, "COPY trades FROM STDIN", data2).await;
+    let second = read_rows(&mut stream2, 2, 15).await;
+    let mut all = first.clone();
+    all.extend(second);
+    assert_exactly_once(&all, 5);
+    drop(stream2);
+    drop(server);
+}
+
+/// Reconnect mid-commit with `FROM_SEQ/FROM_ORDINAL` across a server
+/// restart: the already delivered prefix must not be re-emitted and the
+/// remainder must arrive exactly once.
+#[tokio::test]
+async fn restart_mid_commit_from_ordinal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    // One multi-row INSERT = one commit seq with four ordered rows. (An
+    // atomic COPY splits rows into TxChunk records at earlier seqs; a
+    // subscriber resuming inside its TxCommit rebaselines instead, per
+    // design §5.5 — so use a single Append record to test ordinal resume.)
+    connect(addr)
+        .await
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A'), \
+             ('2026-12-11 10:00:01', 'B'), ('2026-12-11 10:00:02', 'C'), \
+             ('2026-12-11 10:00:03', 'D')",
+            &[],
+        )
+        .await
+        .expect("multi-row insert");
+    let first = read_rows(&mut stream, 1, 15).await;
+    assert_eq!(first.len(), 1);
+    let (seq, ordinal) = next_pos(&first);
+    assert_eq!(ordinal, 1, "resume after the first row of the commit");
+    assert_eq!(text_field(&first[0], 5), "A");
+    drop(stream);
+    drop(sub);
+    drop(server);
+
+    let (addr, server) = server_with(engine).await;
+    let sub2 = connect(addr).await;
+    let stmt2 = sub2
+        .prepare(&format!(
+            "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, FROM_SEQ {seq}, FROM_ORDINAL {ordinal})"
+        ))
+        .await
+        .expect("prepare replay");
+    let mut stream2 = Box::pin(sub2.copy_out(&stmt2).await.expect("copy_out 2"));
+    let rest = read_rows(&mut stream2, 3, 15).await;
+    assert_eq!(rest.len(), 3, "remainder of the commit replays");
+    let mut all = first.clone();
+    all.extend(rest);
+    assert_exactly_once(&all, 4);
+    assert_eq!(text_field(&all[1], 5), "B", "no re-delivery of row A");
+    drop(stream2);
+    drop(server);
+}
+
+/// Schema changes invalidate the feed with an in-band control row and a
+/// clean end (design §6.5), never a silent layout-dependent stream.
+#[tokio::test]
+async fn alter_and_drop_mid_stream_end_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A')")
+        .expect("insert");
+    engine
+        .execute("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7")
+        .expect("alter");
+    // One read window keeps the PGCOPY header: a fresh decoder per read
+    // would drop the invalidation control row that follows the data row.
+    let feed = read_rows(&mut stream, 2, 15).await;
+    assert_eq!(feed.len(), 2, "INSERT row + ALTER invalidation row");
+    assert_eq!(text_field(&feed[0], 2), "I");
+    assert_eq!(
+        text_field(&feed[1], 2),
+        "X",
+        "ALTER emits an invalidation control row"
+    );
+    assert!(
+        text_field(&feed[1], 3).starts_with("invalidated:schema-change:"),
+        "control payload names the invalidation: {}",
+        text_field(&feed[1], 3)
+    );
+    drop(stream);
+    drop(sub);
+
+    let sub2 = connect(addr).await;
+    let stmt2 = sub2
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare after alter");
+    let mut stream2 = Box::pin(sub2.copy_out(&stmt2).await.expect("copy_out 2"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'B', 9)")
+        .expect("insert after alter");
+    engine.execute("DROP TABLE trades").expect("drop");
+    let feed2 = read_rows(&mut stream2, 2, 15).await;
+    assert_eq!(feed2.len(), 2, "INSERT row + DROP invalidation row");
+    assert_eq!(text_field(&feed2[0], 2), "I");
+    assert_eq!(
+        text_field(&feed2[1], 2),
+        "X",
+        "DROP emits an invalidation control row"
+    );
+    drop(stream2);
+    drop(server);
+}
+
+/// More commits than the in-memory hub ring can hold still reach a
+/// disk subscription: its authoritative path is the WAL, so overflow of
+/// the latency ring never loses or duplicates a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_fallback_under_many_commits_no_dupes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    const N: usize = 600;
+    let writer = connect(addr).await;
+    let produce = tokio::spawn(async move {
+        for i in 0..N {
+            writer
+                .execute(
+                    &format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:{:02}:{:02}', 'A')",
+                        i / 60,
+                        i % 60
+                    ),
+                    &[],
+                )
+                .await
+                .expect("insert");
+        }
+    });
+    let rows = read_rows(&mut stream, N, 60).await;
+    produce.await.expect("producer");
+    assert_exactly_once(&rows, N);
     drop(stream);
     drop(server);
 }

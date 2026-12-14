@@ -8,10 +8,12 @@
 #![cfg(feature = "server")]
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use esuyo_tsdb::pg::{start, AuthMode, PgConfig};
 use esuyo_tsdb::{Engine, EngineOptions, ReplConfig, ReplState, Role, WalSync};
+use futures::{SinkExt, StreamExt};
+use tokio::time::timeout;
 use tokio_postgres::{Client, NoTls};
 
 fn engine(root: &std::path::Path) -> Arc<Engine> {
@@ -110,6 +112,193 @@ async fn stalled_subscriber_does_not_stall_writers() {
     assert!(
         with_sub.as_secs_f64() <= base.as_secs_f64() * 2.5 + 0.5,
         "subscriber stalled writers: base={base:?} with_sub={with_sub:?}"
+    );
+    drop(server);
+}
+
+/// Count complete PGCOPY rows in accumulated binary CopyData bytes.
+fn decode_rows(buf: &[u8]) -> usize {
+    if buf.len() < 19 {
+        return 0;
+    }
+    let mut pos = 19;
+    let mut rows = 0;
+    while pos + 2 <= buf.len() {
+        let nf = i16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        pos += 2;
+        if nf <= 0 {
+            break;
+        }
+        for _ in 0..nf {
+            if pos + 4 > buf.len() {
+                return rows;
+            }
+            let len = i32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            pos += 4;
+            if len < 0 {
+                continue;
+            }
+            pos += len as usize;
+            if pos > buf.len() {
+                return rows;
+            }
+        }
+        rows += 1;
+    }
+    rows
+}
+
+/// Measure live delivery latency (commit → first CopyData) and bulk
+/// delivery throughput with rows-per-CopyData batching enabled.
+#[tokio::test]
+async fn delivery_latency_and_throughput() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let eng = engine(dir.path());
+    eng.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create");
+    let (port, server) = server(Arc::clone(&eng)).await;
+    let writer = connect(port).await;
+    let sub = connect(port).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    // Latency: a single committed row must reach the client promptly,
+    // not sit buffered until a batch fills or the COPY ends.
+    let t0 = Instant::now();
+    writer
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1)",
+            &[],
+        )
+        .await
+        .expect("insert");
+    let mut buf = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        while decode_rows(&buf) < 1 {
+            match stream.as_mut().next().await {
+                Some(Ok(c)) => buf.extend_from_slice(&c),
+                Some(Err(e)) => panic!("copy stream error: {e}"),
+                None => break,
+            }
+        }
+    })
+    .await
+    .expect("single row never delivered (latency)");
+    let latency = t0.elapsed();
+    eprintln!("live delivery latency (one row): {latency:?}");
+
+    // Throughput: many rows in one commit arrive in bounded CopyData frames.
+    const N: usize = 600;
+    let mut payload = String::new();
+    for i in 0..N {
+        payload.push_str(&format!(
+            "2026-12-11 10:00:{:02}\tA\t{}\t{}\n",
+            i % 60,
+            i as f64,
+            i
+        ));
+    }
+    let t1 = Instant::now();
+    let stmt_in = writer
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = writer.copy_in(&stmt_in).await.expect("copy_in");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from(payload))
+        .await
+        .expect("send rows");
+    sink.as_mut().finish().await.expect("finish copy");
+    timeout(Duration::from_secs(60), async {
+        while decode_rows(&buf) < N + 1 {
+            match stream.as_mut().next().await {
+                Some(Ok(c)) => buf.extend_from_slice(&c),
+                Some(Err(e)) => panic!("copy stream error: {e}"),
+                None => break,
+            }
+        }
+    })
+    .await
+    .expect("bulk rows never delivered");
+    let delivery = t1.elapsed();
+    let rps = N as f64 / delivery.as_secs_f64();
+    eprintln!("live delivery throughput: {rps:.0} rows/s ({N} rows in {delivery:?})");
+    assert_eq!(decode_rows(&buf), N + 1, "every row delivered");
+    assert!(
+        rps > 50.0,
+        "delivery throughput unexpectedly low: {rps:.0}/s"
+    );
+    drop(stream);
+    drop(server);
+}
+
+/// A subscriber that never reads must not change INSERT throughput,
+/// whether there are zero, one or ten of them (writer path is off-feed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn insert_throughput_with_0_1_10_subscribers() {
+    struct Stalled {
+        _client: Client,
+        _stream: tokio_postgres::CopyOutStream,
+    }
+    async fn stalled(port: u16) -> Stalled {
+        let client = connect(port).await;
+        let stmt = client
+            .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+            .await
+            .expect("prepare");
+        let stream = client.copy_out(&stmt).await.expect("copy_out");
+        Stalled {
+            _client: client,
+            _stream: stream,
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let eng = engine(dir.path());
+    eng.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create");
+    let (port, server) = server(Arc::clone(&eng)).await;
+    let writer = connect(port).await;
+
+    let timed = |tag: &'static str| {
+        let writer = &writer;
+        async move {
+            let t = Instant::now();
+            insert_batch(writer, tag, 0).await;
+            t.elapsed()
+        }
+    };
+
+    let base = timed("base").await;
+    let one_sub = stalled(port).await;
+    let with_one = timed("one").await;
+    drop(one_sub);
+
+    let mut many = Vec::new();
+    for _ in 0..10 {
+        many.push(stalled(port).await);
+    }
+    let with_ten = timed("ten").await;
+    drop(many);
+
+    let rps = |d: std::time::Duration| ROWS as f64 / d.as_secs_f64();
+    eprintln!(
+        "INSERT throughput: 0 subs {:.0}/s, 1 stalled {:.0}/s, 10 stalled {:.0}/s",
+        rps(base),
+        rps(with_one),
+        rps(with_ten)
+    );
+    assert!(
+        with_one <= base * 3 + Duration::from_millis(500),
+        "one stalled subscriber slowed writers: base={base:?} with={with_one:?}"
+    );
+    assert!(
+        with_ten <= base * 4 + Duration::from_secs(1),
+        "ten stalled subscribers slowed writers: base={base:?} with={with_ten:?}"
     );
     drop(server);
 }

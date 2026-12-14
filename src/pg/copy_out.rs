@@ -20,7 +20,7 @@ use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
 use tokio::sync::mpsc;
 
-use super::{map_engine_error, CopySpec, QueryCancel};
+use super::{map_engine_error, CopySpec, QueryCancel, StreamStatementRecorder};
 use crate::sql::exec::CopyOutScanner;
 use crate::types::ColumnDef;
 use crate::CancelToken;
@@ -38,6 +38,8 @@ pub(crate) struct CopyOutBody {
     rx: Option<mpsc::Receiver<PgWireResult<Vec<Vec<u8>>>>>,
     batch: std::vec::IntoIter<Vec<u8>>,
     arming: Option<QueryCancel>,
+    /// Records exactly one COPY TO statement when the stream drops.
+    metrics: StreamStatementRecorder,
 }
 
 impl Stream for CopyOutBody {
@@ -58,6 +60,7 @@ impl Stream for CopyOutBody {
                 Poll::Ready(Some(Err(e))) => {
                     // Surface the error once, then end the stream.
                     self.rx = None;
+                    self.metrics.fail();
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(None) => {
@@ -89,6 +92,7 @@ pub(crate) fn start_copy_out_stream(
     defs: Vec<ColumnDef>,
     token: Arc<CancelToken>,
     arming: QueryCancel,
+    metrics: StreamStatementRecorder,
 ) -> CopyOutBody {
     let (tx, rx) = mpsc::channel(STREAM_QUEUE);
     tokio::task::spawn_blocking(move || {
@@ -133,7 +137,9 @@ pub(crate) fn start_copy_out_stream(
             let _ = tx.blocking_send(Ok(pending));
         }
         // A zero-row COPY still emits the binary/CSV header chunk,
-        // matching `encode_copy_out_rs` byte for byte.
+        // matching `encode_copy_out_rs` byte for byte. The empty-COPY
+        // path in `pg/mod.rs` sends these bytes itself so pgwire's
+        // CopyData row counter cannot turn the tag into `COPY 1`.
         if !prefix.is_empty() {
             let _ = tx.blocking_send(Ok(vec![prefix]));
         }
@@ -142,5 +148,6 @@ pub(crate) fn start_copy_out_stream(
         rx: Some(rx),
         batch: Vec::new().into_iter(),
         arming: Some(arming),
+        metrics,
     }
 }

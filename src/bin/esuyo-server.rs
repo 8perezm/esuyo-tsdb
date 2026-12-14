@@ -872,8 +872,24 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
     })
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // glibc arena limits (MALLOC_ARENA_MAX / mallopt) are deliberately not
+    // set here: measured caps cost too much throughput under parallel scans
+    // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need
+    // to trade throughput for lower RSS can still set MALLOC_ARENA_MAX.
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(e) => {
+            eprintln!("cannot start the async runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> ExitCode {
     esuyo_tsdb::raise_open_files_limit();
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(|s| s.as_str()) == Some("admin")

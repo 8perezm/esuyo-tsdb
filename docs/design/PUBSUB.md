@@ -863,22 +863,27 @@ tests; a client must implement against these, not the prose in §3/§6.
    feed until CopyDone. `SUBSCRIBE` on `COPY … FROM STDIN` is rejected by the
    parser.
 
-4. **Rebaseline is cursor-only in v1.** §6.3 wants baseline rows emitted before
-   WAL replay when a resume cursor pre-dates retention. `rebaseline()` captures
-   `(publish_seq, grouped snapshots)` under one gate hold and sets the cursor,
-   but does not yet emit the snapshot rows as COPY data. A client that resumes
-   from a seq older than WAL retention should re-scan the table itself (e.g.
-   a fresh `COPY (SELECT …) TO STDOUT`) before subscribing from the returned
-   seq. Full in-band baseline emission is a follow-up.
+4. **Stale cursor fails explicitly (no silent skip).** §6.3's in-band baseline
+   row emission is not implemented. A resume cursor older than WAL retention
+   is rejected with a clear SQLSTATE `0A000` error naming WAL retention and
+   instructing the client to rebaseline with a fresh `COPY (SELECT …) TO
+   STDOUT` before resubscribing. A producer overtaken by compaction mid-stream
+   surfaces the same error on the COPY stream. A snapshot is never silently
+   substituted for the missing rows; exactly-once is the contract.
+   The coherent `(publish_seq, grouped snapshots)` primitive
+   (`TableHandle::baseline_snapshot`) is retained for the in-band baseline
+   emission follow-up.
 
-### Known v1 gaps (not claimed tested)
+### Remaining v1 gaps
 
-- `tests/pubsub_cluster.rs` (raft failover / manual replica / gateway relay /
-  seal-and-copy) and the `crash_mid_publish` fault-inject test are not yet
-  implemented; leader-bound failover is exercised only by the cursor-based
-  reconnect/restart tests in `tests/pubsub_replay.rs`.
-- `compaction_forces_rebaseline` is not tested because baseline row emission
-  (item 4 above) is not implemented.
-- Batching (`ENCODE_BATCH_ROWS`) is disabled: rows are encoded one chunk at a
-  time. The feed stays correct and bounded; bulk batching is a follow-up.
+- In-band baseline row emission (§6.3) is still a follow-up: clients must
+  re-scan the table themselves when their cursor falls out of retention. The
+  old silent snapshot shortcut is gone, so this is a visible error, never an
+  incomplete but "successful" feed.
+- Live rows-per-CopyData batching is bounded by `SUB_BATCH_ROWS` /
+  `SUB_BATCH_BYTES` in `src/pg/subscription.rs`; `ENCODE_BATCH_ROWS` in
+  `src/pg/copy_out.rs` bounds channel sends for finite COPY TO.
+- `crash_mid_publish` reopens the engine over its WAL rather than using a
+  `fault-inject` hook around hub feed; it verifies replay exactly-once but
+  does not exercise that specific hook.
 

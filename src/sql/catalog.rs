@@ -2198,6 +2198,12 @@ impl TableHandle {
     /// publish gate read hold (PUBSUB design §6.3). Callers must use
     /// this helper rather than taking two separate holds, which would
     /// reopen the baseline/replay straddle window.
+    ///
+    /// Retained for in-band baseline emission (PUBSUB §6.3 follow-up);
+    /// v1 subscriptions with a stale cursor fail explicitly instead of
+    /// silently skipping rows, so this coherent-scan primitive is not
+    /// yet on the live path.
+    #[allow(dead_code)]
     pub(crate) fn baseline_snapshot(&self, dates: &[Date]) -> Result<(u64, Vec<DiskSnapshot>)> {
         self.check_not_retired()?;
         match &self.kind {
