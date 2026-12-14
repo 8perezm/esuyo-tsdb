@@ -58,6 +58,11 @@ use super::value::{
 /// Rows per parallel chunk task.
 const CHUNK_ROWS: usize = 262_144;
 
+/// Streaming typed arithmetic over aggregate arguments (`SUM(a*b)` and
+/// friends). Kept in a child module so its kernels can reuse the private
+/// accumulator helpers here without growing this file.
+mod agg_expr;
+
 /// `ESUYO_EXEC_PROFILE=1` phase timers for the window/materialise
 /// paths (Phase 7d item 5). Checked once per query phase, never
 /// per row, so the fields cost nothing on the hot path when off.
@@ -153,7 +158,6 @@ fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
 /// kernel loop, so filtered aggregates stream both columns in one
 /// pass without materializing (and re-reading) a tri-state mask.
 /// NULL operands never keep the row (three-valued semantics).
-#[derive(Clone, Copy)]
 enum FusedPred<'a> {
     CmpF64(&'a [f64], Option<f64>, BinaryOp),
     CmpI64(&'a [i64], Option<i64>, BinaryOp),
@@ -167,6 +171,9 @@ enum FusedPred<'a> {
     CmpNum8(&'a [i64], Option<i64>, BinaryOp),
     CmpBool(&'a [u8], Option<bool>, BinaryOp),
     SymCmp(&'a [u32], SymConst, bool),
+    /// A compiled float-domain arithmetic expression compared to a
+    /// constant, e.g. `WHERE px * qty > 100`.
+    Arith(agg_expr::ArithPred<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +278,7 @@ impl FusedPred<'_> {
                 },
                 _ => false,
             },
+            FusedPred::Arith(p) => p.test(i),
         }
     }
 }
@@ -343,6 +351,22 @@ fn fused_cmp_pred<'a>(
             | BinaryOp::GtEq
     ) {
         return Ok(None);
+    }
+    // Arithmetic expression vs a constant: evaluate the compiled typed
+    // expression inline instead of materialising its full-length vector.
+    let arith = match (left, right) {
+        (_, Expr::Literal(cv)) => match super::expr::const_f64_of(cv) {
+            Some(c) => agg_expr::pred_compile(left, chunk, op, c)?,
+            None => None,
+        },
+        (Expr::Literal(cv), _) => match super::expr::const_f64_of(cv) {
+            Some(c) => agg_expr::pred_compile(right, chunk, rev_cmp_local(op), c)?,
+            None => None,
+        },
+        _ => None,
+    };
+    if let Some(p) = arith {
+        return Ok(Some(FusedPred::Arith(p)));
     }
     let lv = eval_expr(left, chunk)?;
     let rv = eval_expr(right, chunk)?;
@@ -8833,6 +8857,27 @@ fn numeric_typed_ok(def: &AggregateDef) -> bool {
     }
 }
 
+/// `agg_mode` eligibility that also admits supported arithmetic expression
+/// arguments (the streaming kernels in `agg_expr`). Numeric expression
+/// arguments are the only shape `numeric_typed_ok` rejects here; float /
+/// real / integer expressions were already eligible.
+fn numeric_typed_ok_or_expr(def: &AggregateDef) -> bool {
+    if numeric_typed_ok(def) {
+        return true;
+    }
+    !def.distinct
+        && matches!(
+            def.func,
+            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+        )
+        && def.arg.as_ref().is_some_and(agg_expr::shape_ok)
+        // Unconstrained numeric expressions have no packed accumulator
+        // scale; they stay on the exact generic path.
+        && (def.func == AggFunc::Count
+            || !matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            || numeric_agg_scale(def).is_some())
+}
+
 /// Whether a weighted aggregate (`wavg`/`vwap`/`weighted_sum`) can run
 /// on the typed columnar kernels. Both operands must be plain columns
 /// of the kind implied by the aggregate's result type: non-NUMERIC
@@ -12437,7 +12482,7 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     // expressions, and stddev-family numeric arguments stay on the
     // generic exact-Decimal path. sum(bigint)/avg(int) keep their
     // i128 typed kernels and finalize to numeric via the def type.
-    if plan.aggregates.iter().any(|d| !numeric_typed_ok(d)) {
+    if plan.aggregates.iter().any(|d| !numeric_typed_ok_or_expr(d)) {
         return AggMode::Generic;
     }
     // Numeric group keys have no packed-word representation (F16
@@ -13458,6 +13503,11 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     // vector (the first/last materialisation only reads arg vectors
     // for First/Last defs, never Sum/Avg).
     let mut mul_arg_vecs: Vec<Option<(Vector<'_>, Vector<'_>)>> = Vec::with_capacity(stride);
+    // Generalised arithmetic arguments: compiled into typed column views and
+    // folded straight into the accumulator (no full-length temporary vector).
+    // The float x float multiply fusion above stays in place for its tighter
+    // 4-wide kernel; everything else supported goes through `agg_expr`.
+    let mut arith_exprs: Vec<Option<agg_expr::Compiled<'_>>> = Vec::with_capacity(stride);
     for def in &plan.aggregates {
         let fused: Option<(Vector<'_>, Vector<'_>)> = match (&def.func, &def.arg) {
             (
@@ -13482,12 +13532,36 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             }
             _ => None,
         };
-        if fused.is_some() {
-            arg_vecs.push(None);
+        let can_arith = !def.distinct
+            && matches!(
+                def.func,
+                AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+            )
+            && def.arg.as_ref().is_some_and(|e| {
+                // Plain columns / literals already have tighter dedicated
+                // slice kernels; only compound expressions use `agg_expr`.
+                matches!(e, Expr::Binary { .. } | Expr::Unary { .. }) && agg_expr::shape_ok(e)
+            });
+        let compiled = if fused.is_none() && can_arith {
+            agg_expr::compile(def.arg.as_ref().expect("arith arg"), chunk)?
         } else {
-            match &def.arg {
-                Some(arg) => arg_vecs.push(Some(eval_expr(arg, chunk)?)),
-                None => arg_vecs.push(None),
+            None
+        };
+        match compiled {
+            Some(c) => {
+                arith_exprs.push(Some(c));
+                arg_vecs.push(None);
+            }
+            None => {
+                arith_exprs.push(None);
+                if fused.is_some() {
+                    arg_vecs.push(None);
+                } else {
+                    match &def.arg {
+                        Some(arg) => arg_vecs.push(Some(eval_expr(arg, chunk)?)),
+                        None => arg_vecs.push(None),
+                    }
+                }
             }
         }
         mul_arg_vecs.push(fused);
@@ -13607,6 +13681,10 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                 mul_arg_vecs.get(di).and_then(|o| o.as_ref())
             {
                 kern_sum_float_mul_slice(x, y, &mut accs, di, stride, None, mask_ref, len)?;
+                continue;
+            }
+            if let Some(c) = arith_exprs.get(di).and_then(|o| o.as_ref()) {
+                agg_expr::apply(c, def, &mut accs, di, stride, None, mask_ref, len)?;
                 continue;
             }
             apply_kernel(
@@ -13776,6 +13854,10 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             mul_arg_vecs.get(di).and_then(|o| o.as_ref())
         {
             kern_sum_float_mul_slice(x, y, &mut accs, di, stride, Some(&gids), mask_ref, len)?;
+            continue;
+        }
+        if let Some(c) = arith_exprs.get(di).and_then(|o| o.as_ref()) {
+            agg_expr::apply(c, def, &mut accs, di, stride, Some(&gids), mask_ref, len)?;
             continue;
         }
         if let Some(runs) = &runs {
@@ -20772,6 +20854,17 @@ fn try_sample_by_streaming(
     // fused nor the per-slot streaming kernel performs; let the
     // materialised generic path handle it.
     if plan.aggregates.iter().any(|d| d.distinct) {
+        return None;
+    }
+    // Compound arithmetic arguments are folded by the streaming typed
+    // kernels on the materialised route (the per-slot loop here only
+    // handles plain operand columns). Plain columns/literals keep this
+    // faster path unchanged.
+    if plan.aggregates.iter().any(|d| {
+        d.arg.as_ref().is_some_and(|e| {
+            agg_expr::shape_ok(e) && !matches!(e, Expr::Column { .. } | Expr::Literal(_))
+        })
+    }) {
         return None;
     }
     // Numeric Sum/Avg/Min/Max stream through generic `AggState`
