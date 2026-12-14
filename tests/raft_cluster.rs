@@ -754,6 +754,102 @@ async fn single_node_raft_and_restart() {
     cluster.stop_all().await;
 }
 
+/// Idle Raft nodes must not busy-loop. The watcher used to ask the
+/// Raft core for its committed index through `with_raft_state()` on
+/// every metrics-watch wakeup; the core's `flush_metrics()` then sent
+/// on that same watch channel, re-waking the watcher before it could
+/// ever park. In a 3-node cluster the leader's heartbeats kept this
+/// ping-pong alive indefinitely (~24k eventfd wakeups/s, ~1.4 cores
+/// per node, no network/disk bytes). Count watcher iterations over a
+/// quiet second: bounded by the heartbeat cadence, not a spin.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_raft_watcher_does_not_spin() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let before: Vec<u64> = cluster
+        .nodes
+        .iter()
+        .map(|n| n.runtime.as_ref().expect("runtime").watcher_iterations())
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after: Vec<u64> = cluster
+        .nodes
+        .iter()
+        .map(|n| n.runtime.as_ref().expect("runtime").watcher_iterations())
+        .collect();
+    for (i, (b, a)) in before.iter().zip(after.iter()).enumerate() {
+        let delta = a.saturating_sub(*b);
+        assert!(
+            delta < 200,
+            "node {} watcher ran {delta} iterations in 1 s idle \
+             (self-sustaining metrics-watch ping-pong regression)",
+            i + 1
+        );
+    }
+    cluster.stop_all().await;
+}
+
+/// Edge case: a loaded-then-idle cluster, including after a leader
+/// kill/failover, must also settle down. WAL append/apply wake many
+/// tasks; none may leave a self-retriggering metrics loop behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn loaded_then_idle_and_failover_watcher_does_not_spin() {
+    let mut cluster = Cluster::start(3, RaftReadMode::Lease, default_secret()).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    let leader = cluster.leader_idx().expect("leader");
+    let engine = cluster.nodes[leader].eng();
+    create_table(&engine);
+    insert_batch(&engine, 0, 100).expect("insert");
+    let applied = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied, Duration::from_secs(20)).await;
+        }
+    }
+    // Fail over: kill the leader and wait for a new one, then idle.
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(20))
+        .await;
+    assert_ne!(new_leader, leader);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let live: Vec<usize> = (0..cluster.nodes.len()).filter(|i| *i != leader).collect();
+    let before: Vec<u64> = live
+        .iter()
+        .map(|i| {
+            cluster.nodes[*i]
+                .runtime
+                .as_ref()
+                .expect("runtime")
+                .watcher_iterations()
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after: Vec<u64> = live
+        .iter()
+        .map(|i| {
+            cluster.nodes[*i]
+                .runtime
+                .as_ref()
+                .expect("runtime")
+                .watcher_iterations()
+        })
+        .collect();
+    for (idx, (b, a)) in before.iter().zip(after.iter()).enumerate() {
+        let delta = a.saturating_sub(*b);
+        assert!(
+            delta < 200,
+            "node {} watcher ran {delta} iterations in 1 s after failover \
+             (self-sustaining metrics-watch ping-pong regression)",
+            live[idx] + 1
+        );
+    }
+    cluster.stop_all().await;
+}
+
 /// ALTER after DELETE on an unclustered table (DELETE §22.2). The
 /// tombstones must ride through the ALTER generation flip on the
 /// leader AND on every follower: no deleted row may reappear and no

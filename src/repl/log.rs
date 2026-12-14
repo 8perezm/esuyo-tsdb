@@ -954,6 +954,54 @@ impl Wal {
         decode_frame(&buf)
     }
 
+    /// Visit every record with seq in `[from, to]` by reading each WAL
+    /// segment once and decoding the indexed frames in place.
+    ///
+    /// `read_at` deliberately reopens the segment file per record so it
+    /// never holds a stale handle across a concurrent truncate; that is
+    /// correct for point reads but disastrous for a startup scan: a node
+    /// whose WAL was never compacted can have tens of thousands of
+    /// records in one segment (measured on a killed node: ~12.7k), and
+    /// 12.7k `open`+`seek`+`read` calls took ~129 s on a loaded host —
+    /// far past the harness' 40 s "did not listen" timeout. Here the WAL
+    /// lock is held for the whole visit, so no truncate can race and a
+    /// single `fs::read` per segment is equally safe and ~1000x fewer
+    /// syscalls.
+    pub fn for_each_in_range<F>(&self, from: u64, to: u64, mut visit: F) -> Result<()>
+    where
+        F: FnMut(LogRecord),
+    {
+        let g = self.lock();
+        let mut seq = from.max(g.first_seq);
+        while seq <= to && seq <= g.last_seq {
+            let seg_first = match g.index.get(&seq) {
+                Some(e) => e.segment_first,
+                None => break,
+            };
+            let path = g.dir.join(segment_name(seg_first));
+            let bytes = fs::read(&path)?;
+            while seq <= to {
+                let entry = match g.index.get(&seq) {
+                    Some(e) if e.segment_first == seg_first => e,
+                    _ => break,
+                };
+                let start = entry.offset as usize;
+                let end = start.saturating_add(entry.total_len as usize);
+                if end > bytes.len() {
+                    return Err(corrupt(format!(
+                        "wal segment {} truncated at seq {seq}",
+                        path.display()
+                    )));
+                }
+                if let Some(rec) = decode_frame(&bytes[start..end])? {
+                    visit(rec);
+                }
+                seq += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Records with seq in `(after, ..]` up to `max`, stopping at the first
     /// missing seq. `after = 0` reads from the first retained seq if the
     /// caller asks with `from_first` semantics handled by caller choice:
@@ -1347,6 +1395,45 @@ mod tests {
         // CRC32C("123456789") = 0xE3069283
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
+    }
+
+    #[test]
+    fn for_each_in_range_visits_exact_range_and_handles_empty() {
+        // Startup membership scan walks every retained record of a
+        // never-compacted WAL. The batched range visitor must yield
+        // exactly [from, to] (no more, no less), including a single
+        // segment with many records and an out-of-range request.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::None,
+            },
+        )
+        .expect("open wal");
+        // 40 records in one segment (> MAX_BATCH_ENTRIES of a Raft
+        // replication fetch) so a naive per-record reopen is visible.
+        for _ in 1..=40 {
+            wal.append(RecordKind::Noop, 1).expect("append");
+        }
+        let mut seen = Vec::new();
+        wal.for_each_in_range(5, 12, |rec| seen.push(rec.seq))
+            .expect("scan");
+        assert_eq!(seen, (5..=12).collect::<Vec<_>>());
+        seen.clear();
+        wal.for_each_in_range(0, 3, |rec| seen.push(rec.seq))
+            .expect("scan from before floor");
+        assert_eq!(seen, vec![1, 2, 3], "must clamp to the WAL floor");
+        seen.clear();
+        wal.for_each_in_range(38, 100, |rec| seen.push(rec.seq))
+            .expect("scan past tail");
+        assert_eq!(seen, vec![38, 39, 40], "must stop at the WAL tail");
+        seen.clear();
+        wal.for_each_in_range(100, 200, |rec| seen.push(rec.seq))
+            .expect("empty scan");
+        assert!(seen.is_empty(), "out-of-range scan yields nothing");
+        wal.close().expect("close");
     }
 
     #[test]
