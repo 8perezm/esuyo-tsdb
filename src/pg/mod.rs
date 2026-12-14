@@ -4167,6 +4167,14 @@ where
     Ok(())
 }
 
+/// Upper bound for a single Execute's row limit. pgwire pre-allocates a
+/// `Vec` with `max_rows as usize` capacity when fetching a portal, so a
+/// hostile negative value (cast to `usize::MAX`) panics with "capacity
+/// overflow" and a huge positive value reserves gigabytes. PostgreSQL
+/// treats `max_rows <= 0` as "unlimited"; normalize anything past this
+/// cap to 0 (unlimited) before delegating to pgwire.
+const MAX_EXECUTE_ROWS: i32 = 1_000_000;
+
 #[async_trait]
 impl ExtendedQueryHandler for Backend {
     type Statement = PgStatement;
@@ -4497,6 +4505,19 @@ impl ExtendedQueryHandler for Backend {
                 clear_aborted_for_rollback_to(client, &sql);
             }
         }
+        // pgwire casts `max_rows` to `usize` and passes it to
+        // `Vec::with_capacity`; a hostile negative or enormous value
+        // would otherwise panic the connection task or reserve GBs.
+        let normalized = if message.max_rows < 0 || message.max_rows > MAX_EXECUTE_ROWS {
+            0
+        } else {
+            message.max_rows
+        };
+        let message = if normalized == message.max_rows {
+            message
+        } else {
+            Execute::new(message.name.clone(), normalized)
+        };
         self._on_execute(client, message).await
     }
 
@@ -5009,6 +5030,20 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
                     .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
                         tx_status,
                     )))
+                    .await;
+                break;
+            }
+            Some(Err(_)) => {
+                // Malformed length field / truncated or undecodable
+                // body (e.g. a negative Query length, or an element
+                // count larger than the frame): report a protocol
+                // violation instead of closing silently. pgwire has
+                // consumed the whole frame on a decode error, but we
+                // still close afterwards: a client that got framing
+                // wrong cannot be trusted to resynchronize.
+                let info = err_info("08P01", "invalid frontend message".to_string());
+                let _ = socket
+                    .send(PgWireBackendMessage::ErrorResponse(info.into()))
                     .await;
                 break;
             }
