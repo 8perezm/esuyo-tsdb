@@ -772,6 +772,77 @@ struct CachedPartition {
     last_used: u64,
 }
 
+// ---------------------------------------------------------------------------
+// Test/fault-inject pause hook for reader-vs-SEAL races (design §11).
+// When armed, a grouped snapshot acquisition pauses deterministically
+// right after it has captured AND pinned every snapshot, so a test can
+// SEAL in that window and prove the in-flight statement still reads its
+// own generation instead of failing on a removed file. One-shot and
+// table-scoped so parallel tests cannot consume each other's arm; a
+// 60 s safety timeout keeps a wedged test from hanging the suite.
+// ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn arm_snapshot_pause_for(table: &str) {
+    SNAPSHOT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    SNAPSHOT_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&SNAPSHOT_PAUSE_TABLE) = Some(table.to_string());
+    SNAPSHOT_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn snapshot_pause_reached() -> bool {
+    SNAPSHOT_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn release_snapshot_pause() {
+    SNAPSHOT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn snapshot_pause_after_acquire(table: &str) {
+    if !SNAPSHOT_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&SNAPSHOT_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return; // armed for another statement; leave the arm in place
+        }
+    }
+    if !SNAPSHOT_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    SNAPSHOT_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !SNAPSHOT_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    SNAPSHOT_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn snapshot_pause_after_acquire(_table: &str) {}
+
 /// A consistent on-disk partition snapshot for one query.
 pub(crate) struct DiskSnapshot {
     pub partition: Arc<Partition>,
@@ -968,6 +1039,11 @@ impl DiskTable {
         let table = self.lock();
         let p = table.partition(date)?;
         let rc = p.live_row_count()?;
+        // Pin the generation's files/metadata while the table lock is
+        // held: a concurrent SEAL removes the superseded files under
+        // this same lock, so a later lazy column open in the scan would
+        // otherwise fail with CorruptColumnFile.
+        p.pin_snapshot_state();
         drop(table);
         p.set_row_count_hint(rc);
         Ok(DiskSnapshot {
@@ -1031,6 +1107,7 @@ impl DiskTable {
             let table = self.lock();
             let mut p = table.partition(date)?;
             let rc_physical = p.live_row_count()?;
+            p.pin_snapshot_state();
             drop(table);
             let rc = watermark(rc_physical)?;
             let deleted = if physical_only {
@@ -1100,6 +1177,10 @@ impl DiskTable {
             let table = self.lock();
             let fresh = table.partition(date)?;
             let rc = fresh.row_count()?;
+            // Pin under the table lock so a SEAL cannot remove a column
+            // file before the scan opens it, and cannot change `.attrs`
+            // out from under this generation's row order.
+            fresh.pin_snapshot_state();
             (fresh, rc)
         };
         let closed = fresh.is_closed();
@@ -1857,7 +1938,7 @@ impl TableHandle {
     /// `dates` order; per-date errors are returned in-band so callers
     /// keep their existing fallback semantics.
     pub(crate) fn disk_snapshots_grouped(&self, dates: &[Date]) -> Vec<Result<DiskSnapshot>> {
-        match &self.kind {
+        let out = match &self.kind {
             TableKind::Disk(disk) => {
                 let _gate = self.publish_gate.read();
                 if self.is_retired() {
@@ -1865,15 +1946,16 @@ impl TableHandle {
                         "table {:?} schema changed (stale handle); retry the statement",
                         self.name
                     );
-                    return dates
+                    dates
                         .iter()
                         .map(|_| Err(Error::SchemaChanged(msg.clone())))
-                        .collect();
+                        .collect()
+                } else {
+                    dates
+                        .iter()
+                        .map(|date| disk.snapshot_inner(*date, false))
+                        .collect()
                 }
-                dates
-                    .iter()
-                    .map(|date| disk.snapshot_inner(*date, false))
-                    .collect()
             }
             TableKind::Mem(_) => dates
                 .iter()
@@ -1883,7 +1965,11 @@ impl TableHandle {
                     ))
                 })
                 .collect(),
-        }
+        };
+        // Publish-read hold is released here; a test may now SEAL the
+        // table while the caller still works from these pinned snapshots.
+        snapshot_pause_after_acquire(&self.name);
+        out
     }
 
     /// Physical (watermark-bypassing) snapshot for `date`: live

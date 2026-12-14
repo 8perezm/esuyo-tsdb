@@ -88,8 +88,9 @@ pub use schema_alter::{
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::{
-    arm_delete_pause_for, delete_fault_checkpoint_disarm, delete_pause_reached,
-    release_delete_pause, set_delete_fault, set_tx_fault,
+    arm_delete_pause_for, arm_snapshot_pause_for, delete_fault_checkpoint_disarm,
+    delete_pause_reached, release_delete_pause, release_snapshot_pause, set_delete_fault,
+    set_tx_fault, snapshot_pause_reached,
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,

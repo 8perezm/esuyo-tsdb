@@ -37,6 +37,8 @@ pub(crate) mod tx;
 pub mod value;
 
 pub use cancel::CancelToken;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause_reached};
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
