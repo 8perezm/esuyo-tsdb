@@ -151,6 +151,19 @@ and also exists as `INSERT ... SELECT`. The SQL summary (joins,
 subqueries, CTEs, set operations, expressions, scalar functions,
 aggregates) is in [`README.md`](../README.md#sql).
 
+**Decimal literals are `numeric`, not `double precision`.** A literal
+with a decimal point or exponent (`1.5`, `2e3`) has PostgreSQL's
+`numeric` type (OID 1700), so `SELECT 1.5` is reported as `numeric`
+and arithmetic such as `0.1 + 0.2` is exact. Integers that fit in
+`bigint` stay `bigint`; larger ones promote to `numeric`. Casts to an
+integer round half away from zero (`2.5::bigint` is `3`), as in
+PostgreSQL. When a decimal literal is used against a `DOUBLE`/`REAL`
+column, it is folded to a float during planning, so float predicates
+and arithmetic keep their usual behaviour and performance; untyped
+(OID 0) text parameters containing a decimal point follow the same
+numeric inference, while explicitly typed float/numeric parameters
+are unchanged.
+
 ```sql
 SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 ```
@@ -1091,6 +1104,14 @@ each verified against the code/tests on this branch:
   finishes first; a write already past its log/propose point always
   applies in full. Defaults `--max-connections 100` (excess gets
   `53300`), `--max-message-bytes 16777216`.
+- **`esuyo_result_memory_limit` / `--result-memory-limit-bytes` rejects,
+  does not bound memory.** Default `0` (off). When enabled, a query
+  that *must* materialise its result (e.g. `ORDER BY`, `GROUP BY`,
+  a derived table) is rejected with SQLSTATE `53200` if the finished
+  result exceeds the limit. The check happens **after** the result is
+  built, so it saves no memory and only turns some queries that would
+  otherwise work into errors; simple `SELECT`s stream in bounded memory
+  regardless. Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
   `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some

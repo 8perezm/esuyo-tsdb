@@ -1101,4 +1101,136 @@ mod tests {
             "no open txs: segment skipped"
         );
     }
+
+    /// Task 10 / §14.1: a fenced follower (layout diverged from the log)
+    /// heals by installing a leader snapshot. The install certifies the
+    /// descriptor base by copying the leader's exact tree, clears the
+    /// fence at the snapshot seq, and replay resumes — including the
+    /// next DELETE, which applies cleanly against the certified layout.
+    #[test]
+    fn fenced_follower_installs_snapshot_certifies_layout_and_replays_delete() {
+        use std::sync::Arc;
+
+        fn repl_engine(
+            root: &std::path::Path,
+            role: super::super::state::Role,
+        ) -> (Arc<crate::Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                crate::ReplConfig {
+                    node_id: format!("{role:?}").to_lowercase(),
+                    initial_role: Some(role),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(role);
+            let engine = crate::Engine::open_with_options(
+                root,
+                crate::EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine");
+            (Arc::new(engine), state)
+        }
+
+        fn live(engine: &crate::Engine) -> i64 {
+            match engine.execute("SELECT COUNT(*) FROM t").expect("count") {
+                crate::QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+                    Some(crate::Value::Long(n)) => *n,
+                    other => panic!("unexpected count {other:?}"),
+                },
+                other => panic!("expected rows, got {other:?}"),
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lroot = tmp.path().join("leader");
+        let froot = tmp.path().join("follower");
+        let (leader, lstate) = repl_engine(&lroot, super::super::state::Role::Leader);
+        leader
+            .execute("CREATE TABLE t (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        let mut vals = String::new();
+        for i in 1..=10 {
+            if i > 1 {
+                vals.push_str(", ");
+            }
+            vals.push_str(&format!("('2026-12-11 10:{i:02}:00', {i}.0)"));
+        }
+        leader
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("insert");
+        leader
+            .execute("DELETE FROM t WHERE px < 5.0")
+            .expect("first delete");
+        let commit_seq = lstate.applied_seq();
+        assert!(commit_seq > 0, "DELETE must advance the WAL");
+        let snap_dir = tmp.path().join("snapshot");
+        let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("snapshot");
+
+        let (follower, fstate) = repl_engine(&froot, super::super::state::Role::Replica);
+        fstate
+            .note_layout_fence(commit_seq, "test: leader/follower layout diverged".into())
+            .expect("note fence");
+        assert!(fstate.needs_snapshot(), "fence must be set before install");
+        install_snapshot(&follower, &fstate, &snap_dir, &manifest, false).expect("install");
+
+        // Fence cleared at/after the offending record; a snapshot below
+        // it would leave the fence in place (state.rs unit test covers
+        // that boundary).
+        assert!(
+            !fstate.needs_snapshot(),
+            "install at commit seq must clear the layout fence"
+        );
+        assert_eq!(fstate.applied_seq(), manifest.seq);
+
+        // Descriptor certification: the installed tree carries the
+        // leader's exact physical layout (byte-identical .layout files
+        // where present, otherwise the same derived descriptor).
+        let lpart = lroot.join("2026.12.11").join("t");
+        let fpart = froot.join("2026.12.11").join("t");
+        assert_eq!(
+            crate::partition::current_layout_desc(&lpart).expect("leader desc"),
+            crate::partition::current_layout_desc(&fpart).expect("follower desc"),
+            "installed descriptors must equal the leader's"
+        );
+        let llayout = std::fs::read(lpart.join(".layout")).ok();
+        let flayout = std::fs::read(fpart.join(".layout")).ok();
+        assert_eq!(llayout, flayout, ".layout bytes must be certified equal");
+        assert_eq!(live(&leader), live(&follower), "state after install");
+
+        // Replay resumes: a second DELETE on the leader ships a new
+        // DeleteCommit; the follower applies it against the certified
+        // layout and converges.
+        let before = lstate.applied_seq();
+        // The first DELETE removed px 1..4; px < 8.0 now removes px
+        // 5..7, so the replayed DeleteCommit must hide three more rows
+        // (a no-op delete would not prove replay applied at all).
+        match leader
+            .execute("DELETE FROM t WHERE px < 8.0")
+            .expect("second delete")
+        {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 3, "second delete must be non-trivial");
+            }
+            other => panic!("expected DELETE command, got {other:?}"),
+        }
+        let wal = lstate.wal().expect("leader wal");
+        for seq in before + 1..=lstate.applied_seq() {
+            if let Some(rec) = wal.read_at(seq).expect("read record") {
+                follower
+                    .apply_log_record(&rec)
+                    .unwrap_or_else(|e| panic!("replay seq {seq}: {e}"));
+            }
+        }
+        assert_eq!(
+            live(&leader),
+            live(&follower),
+            "next DELETE must apply cleanly after certified install"
+        );
+        assert_eq!(live(&follower), 3, "second delete did not land on follower");
+    }
 }

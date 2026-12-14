@@ -142,6 +142,31 @@ pooled backend connection's pid/secret and forwarded, so a cancelled
 statement aborts on the backend with `57014`. (Note the cancel packet
 carries its 4-byte length prefix — omitting it silently loses cancels.)
 
+#### DELETE outcome semantics (task 13)
+
+A `DELETE` is write-class and leader-bound like other writes. Its
+command tag is `DELETE n` (always a count, including `DELETE 0`), so a
+client can tell a no-match delete from a failed one. Cancellation is
+meaningful at two points separated by the WAL commit marker (DELETE
+design §6.3/§15):
+
+- **Cancel / disconnect during the scan, before the marker:** the
+  statement aborts with `57014`, no bitmap is published, and zero rows
+  are deleted. The client may safely retry.
+- **Cancel / disconnect after the marker but before the reply:** the
+  delete **commits in full**; the marker is the point of no return. The
+  client may see a connection error or an unspecified outcome — treat
+  it as `OutcomeUnknown`, re-query `COUNT(*)`, and only retry if the
+  target rows are still live. The gateway never auto-retries a batch
+  whose bytes may have reached a backend, for DELETE as for any write.
+- Concurrent `INSERT`s keep flowing throughout; their rows are beyond
+  the DELETE's captured snapshot and survive (design §11).
+
+A schema change (`40001`) or an explicit seal racing an open DELETE
+makes the DELETE retryable with zero rows removed; replicated mode
+fences a follower whose layout diverged until it installs a leader
+snapshot (see [`docs/REPLICATION.md`](REPLICATION.md)).
+
 ### COPY pass-through (Phase 7b)
 
 `COPY … FROM STDIN` / `TO STDOUT` are write-class and therefore

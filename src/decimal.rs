@@ -28,6 +28,14 @@ pub const MAX_DIGITS_AFTER_POINT: i64 = 16_383;
 /// Total coefficient digits we will materialise in one operation.
 const MAX_COEFF_DIGITS: usize = 200_000;
 
+/// `10^scale` for `0..=22`, each exactly representable as `f64`
+/// (5^22 < 2^53 and 2^22 is an exact power of two). Used by the
+/// allocation-free `Decimal::to_f64` fast path.
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
 /// An exact decimal value (design §6.3).
 #[derive(Debug, Clone)]
 pub enum Decimal {
@@ -612,6 +620,21 @@ impl Decimal {
             Decimal::Nan => f64::NAN,
             Decimal::PosInf => f64::INFINITY,
             Decimal::NegInf => f64::NEG_INFINITY,
+            // Allocation-free exact path. For a Small coefficient with
+            // magnitude <= 2^53 the integer converts to f64 exactly; for
+            // scale 0..=22 the power of ten is also exactly representable
+            // (5^22 < 2^53, and the factor 2^scale is exact). One division
+            // is therefore the correctly rounded value, bit-identical to
+            // parsing the decimal text. This is the hot path for SQL
+            // float literals in INSERT/COPY and planning-time folds.
+            Decimal::Small { coeff, scale, .. }
+                if coeff.unsigned_abs() <= (1u64 << 53) && (0..=22).contains(scale) =>
+            {
+                if *coeff == 0 {
+                    return 0.0;
+                }
+                (*coeff as f64) / POW10_F64[*scale as usize]
+            }
             _ => {
                 if self.is_zero() {
                     return 0.0;
@@ -619,15 +642,16 @@ impl Decimal {
                 let p = self.parts();
                 let digits = mag_digit_bytes(&p.mag);
                 let exp = digits.len() as i64 - i64::from(p.scale) - 1;
-                let take = digits.len().min(25);
-                let mut s = String::with_capacity(32);
+                // Use every significant digit: truncating to 25 digits
+                // could move a value across an f64 rounding boundary.
+                let mut s = String::with_capacity(digits.len() + 32);
                 if p.neg {
                     s.push('-');
                 }
                 s.push((digits[0]) as char);
-                if take > 1 {
+                if digits.len() > 1 {
                     s.push('.');
-                    s.push_str(std::str::from_utf8(&digits[1..take]).unwrap_or(""));
+                    s.push_str(std::str::from_utf8(&digits[1..]).unwrap_or(""));
                 }
                 s.push('e');
                 s.push_str(&exp.to_string());
@@ -2051,6 +2075,79 @@ mod tests {
         assert!(Decimal::nan().to_f64().is_nan());
         assert_eq!(Decimal::PosInf.to_f64(), f64::INFINITY);
         assert_eq!(d("-0.25").to_f64(), -0.25);
+    }
+
+    #[test]
+    fn to_f64_is_bit_identical_to_str_parse() {
+        // N5: every decimal literal that becomes a DOUBLE must round to
+        // exactly the same f64 bits as Rust's correctly-rounded
+        // `str::parse::<f64>`. Exercise both the allocation-free `Small`
+        // fast path and the big/slow path with long, random literals.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let check = |s: &str| {
+            let expected: f64 = s.parse().unwrap_or_else(|_| panic!("bad literal {s:?}"));
+            let got = d(s).to_f64();
+            if expected == 0.0 {
+                // Decimal canonicalises the sign of zero; the fast INSERT
+                // path preserves -0.0 separately (see exec.rs).
+                assert_eq!(got, 0.0, "bits for {s:?}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "bits for {s:?}: got {got:?} expected {expected:?}"
+                );
+            }
+        };
+
+        // Hand-picked rounding-boundary / long / extreme literals.
+        for s in [
+            "0.1",
+            "0.2",
+            "0.3",
+            "1.5",
+            "2.5",
+            "9007199254740993", // 2^53 + 1 (rounds to 2^53)
+            "9007199254740992", // 2^53 exactly
+            "0.1000000000000000055511151231257827021181583404541015625",
+            "1.7976931348623157e308",  // near f64::MAX
+            "2.2250738585072014e-308", // smallest normal
+            "5e-324",                  // smallest subnormal
+            "1e-400",                  // underflows to zero
+            "1e400",                   // overflows to infinity
+            "123456789012345678901234567890.123456789",
+            "-123456789012345678901234567890.123456789",
+            "3.141592653589793238462643383279502884197169399375105820974944592307816406286",
+        ] {
+            check(s);
+        }
+
+        // Deterministic random literals: varying digit counts, decimal
+        // point positions and signed exponents, both signs.
+        for _ in 0..5000 {
+            let ndigits = 1 + (rand() % 40) as usize;
+            let mut digits = String::with_capacity(ndigits);
+            digits.push(char::from(b'1' + (rand() % 9) as u8));
+            for _ in 1..ndigits {
+                digits.push(char::from(b'0' + (rand() % 10) as u8));
+            }
+            let point = 1 + (rand() % ndigits as u64) as usize;
+            let exp = (rand() % 80) as i64 - 40;
+            let sign = if rand() % 2 == 0 { "" } else { "-" };
+            let mantissa = if point == ndigits {
+                digits.clone()
+            } else {
+                format!("{}.{}", &digits[..point], &digits[point..])
+            };
+            let s = format!("{sign}{mantissa}e{exp:+}");
+            check(&s);
+        }
     }
 
     #[test]

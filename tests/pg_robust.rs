@@ -34,6 +34,7 @@ use esuyo_tsdb::Engine;
 
 fn base_config(addr: SocketAddr, auth: AuthMode, password: Option<&str>) -> PgConfig {
     PgConfig {
+        result_memory_limit_bytes: 0,
         listen: addr,
         user: "esuyo".to_string(),
         password: password.map(|p| p.to_string()),

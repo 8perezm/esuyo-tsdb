@@ -29,122 +29,16 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 /// Publish targets grouped by table handle for one batched publish.
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
 
-/// Auto-seal holds of one statement spanning several dates of a table
-/// (a single date cannot seal itself). Released on drop.
-struct SealHolds {
-    tables: Vec<(Arc<TableHandle>, Vec<Date>)>,
-}
-
-impl SealHolds {
-    fn take(engine: &crate::Engine, appends: &[(String, Date, u64)]) -> Result<Self> {
-        let mut dates: std::collections::BTreeMap<&str, Vec<Date>> = Default::default();
-        for (table, date, _) in appends {
-            dates.entry(table).or_default().push(*date);
-        }
-        let mut tables = Vec::new();
-        for (table, mut dates) in dates {
-            if dates.len() < 2 {
-                continue;
-            }
-            let handle = engine.lookup_table(table)?;
-            dates.sort();
-            let newest = dates[dates.len() - 1];
-            // Only a partition whose seal would VACUUM live tombstones
-            // can invalidate positional reservations made against its
-            // pre-seal row count. A plain re-clustering permutes rows
-            // but keeps every position/count, so it is safe mid-apply
-            // and must still happen immediately (tests/auto_seal.rs).
-            // Use the snapshot-based detector (not the `.deleted` file):
-            // an in-memory DELETE leaves tombstones in the snapshot
-            // before any pointer file is written, and those are exactly
-            // the rows a seal filters. Keep only what this statement
-            // took: an open COPY may already hold some.
-            dates.retain(|date| {
-                auto_seal_vacuum_risk(&handle, *date) && handle.set_auto_seal_hold(*date, true)
-            });
-            dates.push(newest);
-            tables.push((handle, dates));
-        }
-        Ok(Self { tables })
-    }
-
-    /// Run the seal the holds postponed. Only once nothing can be
-    /// rolled back. Returns whether a tombstoned partition was
-    /// actually vacuumed (its rows are gone, so the caller must
-    /// checkpoint `applied_seq` past this statement before restart
-    /// replay can see the compacted tree).
-    fn seal_postponed(mut self) -> bool {
-        let mut risky: Vec<(Arc<TableHandle>, Date)> = Vec::new();
-        for (handle, mut dates) in std::mem::take(&mut self.tables) {
-            let Some(newest) = dates.pop() else { continue };
-            for date in dates {
-                handle.set_auto_seal_hold(date, false);
-                if auto_seal_vacuum_risk(&handle, date) {
-                    risky.push((Arc::clone(&handle), date));
-                }
-            }
-            handle.auto_seal_older(newest);
-        }
-        // A partition that was at risk and now carries a sealed body
-        // was vacuumed; its pre-seal appends must not be replayed.
-        risky
-            .iter()
-            .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date))
-    }
-}
-
-impl Drop for SealHolds {
-    fn drop(&mut self) {
-        for (handle, mut dates) in self.tables.drain(..) {
-            dates.pop();
-            for date in dates {
-                handle.set_auto_seal_hold(date, false);
-            }
-        }
-    }
-}
-
-/// The `(table, date, start_row)` of every `Append` entry in a record
-/// (batch-flattened), for [`SealHolds::take`] and rollback accounting.
-fn record_appends(kind: &RecordKind) -> Vec<(String, Date, u64)> {
-    let single = match kind {
-        RecordKind::Append {
-            table,
-            date,
-            start_row,
-            ..
-        } => Some((table.clone(), *date, *start_row)),
-        _ => None,
-    };
-    if let Some(one) = single {
-        return vec![one];
-    }
-    match kind {
-        RecordKind::Batch { entries } => entries
-            .iter()
-            .filter_map(|entry| match entry {
-                RecordKind::Append {
-                    table,
-                    date,
-                    start_row,
-                    ..
-                } => Some((table.clone(), *date, *start_row)),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Whether an append-apply to `date` could AUTO-SEAL-VACUUM this
-/// partition out from under a positional reservation: a clustered
-/// disk partition, not already carrying a sealed body (the auto-seal
-/// trigger skips those), with live tombstones the seal would filter
-/// (shrinking the physical count). Pipelined reservations against
-/// such a partition must drain first (see
-/// `pipeline_submit_insert`); every apply path seals deterministically
-/// at the same record position, so a reservation made after the
-/// vacuum seeds the post-vacuum count on leader and followers alike.
+/// Whether sealing `date` could VACUUM live tombstones out of it
+/// (shrinking its physical row count): a clustered disk partition,
+/// not already carrying a sealed body (a seal round skips those),
+/// with live tombstones the seal would filter. On replicated nodes
+/// sealing happens ONLY through logged `SealPartition` records, and
+/// every seal-logging path drains the pipeline (barrier) before
+/// logging, so no pipelined reservation can span a vacuum; this
+/// detector backs the post-seal checkpoint in
+/// `apply_log_record_inner` (replaying pre-seal appends into the
+/// vacuumed tree would be positional nonsense).
 pub(crate) fn auto_seal_vacuum_risk(handle: &TableHandle, date: Date) -> bool {
     if handle.is_in_memory() {
         return false;
@@ -160,68 +54,6 @@ pub(crate) fn auto_seal_vacuum_risk(handle: &TableHandle, date: Date) -> bool {
         return false;
     }
     !matches!(snap.partition.cluster_parted_index(), Ok(Some(_)))
-}
-
-/// Auto-seal holds taken by a pipelined submission from RESERVATION
-/// until APPLY completes. `Table::append` auto-seals older partitions
-/// at apply time, so a newer-date apply can vacuum a tombstoned older
-/// partition AFTER another statement has reserved a positional
-/// `start_row` in it (reservation is outside `repl_write_lock`, apply
-/// is inside). Holding those partitions from reserve through apply
-/// makes the vacuum impossible while any in-flight statement could
-/// hold a stale position; the next statement reseeds from the intact
-/// physical count. Set-based holds: only dates newly held are
-/// released on drop, so concurrent statements compose correctly.
-pub(crate) struct PipelineSealHolds {
-    held: Vec<(Arc<TableHandle>, Date)>,
-}
-
-impl PipelineSealHolds {
-    pub(crate) fn take(
-        engine: &crate::Engine,
-        table: &str,
-        partitions: &[(Date, Vec<ColumnData>)],
-    ) -> Result<Self> {
-        let mut held = Vec::new();
-        let Ok(handle) = engine.lookup_table(table) else {
-            return Ok(Self { held });
-        };
-        if handle.is_in_memory() {
-            return Ok(Self { held });
-        }
-        let touched: std::collections::BTreeSet<Date> =
-            partitions.iter().map(|(date, _)| *date).collect();
-        let mut candidates = touched.clone();
-        if let Some(newest) = touched.iter().next_back() {
-            if let Ok(dates) = handle.list_dates() {
-                candidates.extend(dates.into_iter().filter(|date| date < newest));
-            }
-        }
-        // Hold only partitions whose seal would VACUUM live tombstones:
-        // a plain clustering seal permutes rows without changing their
-        // positions/counts, so it is safe mid-apply and must still run
-        // immediately (tests/auto_seal.rs). Use the cached delete-state
-        // check, not `auto_seal_vacuum_risk`: this runs at reservation
-        // time and building a `DiskSnapshot` there would pin a partition
-        // handle at the current generation, which a later auto-seal
-        // flips out from under a concurrent DELETE's layout recheck.
-        // The cache includes mem-DELETE tombstones before any `.deleted`
-        // pointer file is written (the file check misses those).
-        for date in candidates {
-            if handle.has_live_deletes(date) && handle.set_auto_seal_hold(date, true) {
-                held.push((Arc::clone(&handle), date));
-            }
-        }
-        Ok(Self { held })
-    }
-}
-
-impl Drop for PipelineSealHolds {
-    fn drop(&mut self) {
-        for (handle, date) in self.held.drain(..) {
-            handle.set_auto_seal_hold(date, false);
-        }
-    }
 }
 
 /// RAII completion ticket for one pipelined submission: completes the
@@ -258,11 +90,12 @@ impl crate::Engine {
                 }
             }
         };
-        // Only logged seal records need this: pipelined appends hold
-        // their older partitions from reserve to apply (so they never
-        // vacuum under a reservation), and the serial leader path
-        // checkpoints after `SealHolds::seal_postponed` itself. Probing
-        // on every append would stat column files on the hot path.
+        // Only logged seal records need this: pipelined appends
+        // apply in WAL order and never seal by themselves (logged
+        // sealing), and every seal-logging path drains the pipeline
+        // (barrier) before logging, so no reservation spans a
+        // vacuum. Probing on every append would stat column files
+        // on the hot path.
         match kind {
             RecordKind::SealPartition { table, date }
             | RecordKind::ClosePartition { table, date } => watch(table, *date),
@@ -308,19 +141,11 @@ impl crate::Engine {
         // removes rows, so replay of earlier appends into the sealed
         // tree would false-diverge. Checkpoint after apply if one did.
         let vacuum_watch = self.vacuum_watch(&record.kind);
-        // A multi-date record must not auto-seal (permute/vacuum) its
-        // own older partitions mid-apply: `Table::append` of the newer
-        // date would shrink the older one under this record's
-        // already-collected publish target (visible > physical). The
-        // serial leader path already holds these dates around its
-        // append; nested takes here retain nothing extra (holds are
-        // set-based and only newly taken dates are released), and
-        // dropping without `seal_postponed` defers the seal to the
-        // next append trigger — safe for pipelined/follower applies,
-        // whose reservations were made without a barrier. Lookup
-        // failures (replay of a since-dropped table) simply take no
-        // holds and fall through to apply's own error paths.
-        let _holds = SealHolds::take(self, &record_appends(&record.kind)).ok();
+        // Append apply never seals by itself on a replicated node:
+        // sealing happens only by applying logged SealPartition /
+        // ClosePartition records, and every seal-logging path drains
+        // the pipeline (barrier) before logging, so no reservation
+        // spans a vacuum (see `vacuum_watch`).
         // One statement, one log record: entries apply in order
         // under the caller's write lock, collecting publish targets
         // WITHOUT publishing (§3.6): physical rows land per entry,
@@ -1923,10 +1748,6 @@ impl crate::Engine {
         } else {
             self.preflight_appends(&kind)?
         };
-        // A failed apply truncates the statement's partitions by
-        // position, so its own appends to newer dates must not seal
-        // (permute) its older ones until it is over.
-        let holds = SealHolds::take(self, &pre_rows)?;
         let prev_last = wal.last_seq();
         let record = match wal.append(kind, term) {
             Ok(record) => record,
@@ -1971,12 +1792,6 @@ impl crate::Engine {
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
                 self.sequences.mark_logged(&ops);
-                if holds.seal_postponed() {
-                    // A tombstoned partition was vacuumed below the
-                    // catalog: replay of this statement's earlier
-                    // appends into the compacted tree would diverge.
-                    self.checkpoint_applied()?;
-                }
                 Ok(record)
             }
             Err(e) => {
@@ -2311,7 +2126,7 @@ impl crate::Engine {
         &self,
         table: &str,
         partitions: Vec<(Date, Vec<ColumnData>)>,
-    ) -> Result<(LogRecord, PipelineSealHolds)> {
+    ) -> Result<LogRecord> {
         let state = self
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -2322,13 +2137,6 @@ impl crate::Engine {
             return Err(state.read_only_error());
         }
         let handle = self.lookup_table(table)?;
-        // Keep every touched date (and every older partition a
-        // newer-date apply would auto-seal-vacuum) held from THIS point
-        // until the apply finishes. The guard is returned with the
-        // submission and dropped by `pipeline_finish_insert` after
-        // apply, so no in-flight statement can hand out (or apply) a
-        // position in a partition that another wave vacuums meanwhile.
-        let holds = PipelineSealHolds::take(self, table, &partitions)?;
         let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             let rows = columns.first().map_or(0, ColumnData::len) as u64;
@@ -2374,7 +2182,7 @@ impl crate::Engine {
             Ok(record) => {
                 self.sequences.mark_logged(&marks);
                 state.pipeline_note_submitted(record.seq);
-                Ok((record, holds))
+                Ok(record)
             }
             Err(e) => {
                 if wal.last_seq() == prev_last {
@@ -2415,22 +2223,19 @@ impl crate::Engine {
     /// OutcomeUnknown — no success is ever reported for a record
     /// that was not applied. Returns the record's seq on success
     /// (the caller then runs the ack-mode wait off-lock).
-    pub(crate) fn pipeline_finish_insert(
-        &self,
-        record: LogRecord,
-        _holds: PipelineSealHolds,
-    ) -> Result<u64> {
-        // `_holds` drops at function exit, after the apply below has
-        // finished: no auto-seal vacuum can shrink a partition under a
-        // reservation while this statement is in flight.
+    pub(crate) fn pipeline_finish_insert(&self, record: LogRecord) -> Result<u64> {
+        // No seal can land between this statement's reservation and
+        // its apply: every seal-logging path takes the pipeline
+        // barrier (draining this statement) before logging its seal
+        // record, and append apply itself never seals.
         let seq = self.pipeline_finish_insert_inner(record)?;
         // Idle drain: with nothing in flight, drop the positional
         // counters (under the submit lock, holding no other lock —
         // the documented order is submit → repl_write, and the
         // finisher's ticket already completed inside the inner call).
         // The next submission then reseeds from current physical
-        // counts, including any shrink an apply-time auto-seal
-        // vacuum caused while this pipeline was busy; a barrier in
+        // counts, including any shrink a logged seal's vacuum
+        // caused while this pipeline was busy; a barrier in
         // between would have cleared them anyway, this just does not
         // wait for one. Busy pipelines skip the clear untouched.
         if let Some(state) = self.replication() {

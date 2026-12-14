@@ -891,10 +891,11 @@ fn seal_after_delete_then_restart_no_divergence() {
     assert_eq!(count(&engine2, "t"), 4, "restart replay must not diverge");
 }
 
-/// A single multi-date pipelined statement must not auto-seal its own
-/// older partition mid-apply (the serial path's `SealHolds`): the
-/// vacuum would shrink the older partition under the statement's
-/// already-collected publish target, leaving visible > physical.
+/// A single multi-date pipelined statement over a tombstoned older
+/// partition: the date-roll preflight logs the older partition's seal
+/// (under the pipeline barrier, before this statement reserves
+/// anything), so the vacuum can never shrink the partition under the
+/// statement's reserved positions or publish target.
 #[test]
 fn auto_seal_multi_date_statement_with_tombstone_no_gap() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -989,4 +990,150 @@ fn concurrent_older_newer_inserts_over_tombstone_exact_count() {
     drop(state);
     let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-autoseal3");
     assert_eq!(count(&engine2, "t"), 82);
+}
+
+/// Partition files that define the physical layout (live generation
+/// columns, CURRENT, `.layout`/`.parted`): everything under the date
+/// dir except node-local `.attrs` caches and tombstone bookkeeping.
+fn partition_files(
+    root: &std::path::Path,
+    date: &str,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        dir: &std::path::Path,
+        base: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read partition dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                walk(&path, base, out);
+            } else if name != ".attrs" && !name.starts_with(".del") {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("rel")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, std::fs::read(&path).expect("read partition file"));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(
+        &root.join(date).join("t"),
+        &root.join(date).join("t"),
+        &mut out,
+    );
+    out
+}
+
+/// Group commit × logged sealing, manual mode: concurrent older- and
+/// newer-date pipelined INSERTs race a date roll that vacuums a
+/// tombstoned older partition. The seal is logged under the pipeline
+/// barrier (never between a reservation and its apply), every
+/// statement succeeds exactly once, a follower applying the same WAL
+/// records ends byte-identical (sealed layout included), and a
+/// leader restart keeps the exact count.
+#[test]
+fn concurrent_date_rollover_tombstone_matches_follower_bytes_and_restart() {
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-rollover");
+    leader
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, sym2 SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        )
+        .expect("create");
+    leader
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00', 'A', 'X', 1.0), ('2026-12-11 10:00:01', 'A', 'Y', 2.0), \
+             ('2026-12-11 10:00:02', 'B', 'X', 3.0)",
+        )
+        .expect("seed");
+    leader
+        .execute("DELETE FROM t WHERE px = 2.0")
+        .expect("tombstone in the older partition");
+
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let leader = Arc::clone(&leader);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let older = 100.0 + (id * 100 + i) as f64;
+                leader
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'B{id}', 'C{i}', {older})"
+                    ))
+                    .expect("older-date racing insert");
+                let newer = 1000.0 + (id * 100 + i) as f64;
+                leader
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-12 11:00:00', 'D{id}', 'E{i}', {newer})"
+                    ))
+                    .expect("newer-date racing insert (triggers the logged seal)");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert_eq!(
+        count(&leader, "t"),
+        82,
+        "seed survivors + 80 racing inserts"
+    );
+    assert!(
+        lstate.apply_poison().is_none(),
+        "date-roll seal race must not poison"
+    );
+    assert!(
+        ldir.path()
+            .join("2026.12.11")
+            .join("t")
+            .join("CURRENT")
+            .is_file(),
+        "the date roll must have sealed the older partition via the log"
+    );
+    let last = lstate.wal().expect("wal").last_seq();
+
+    // Follower applies the identical record stream in WAL order.
+    let (follower, _fstate) = repl_engine(rdir.path(), Role::Replica, "replica-rollover");
+    let wal = lstate.wal().expect("wal");
+    for seq in 1..=last {
+        let rec = wal
+            .read_at(seq)
+            .expect("read record")
+            .expect("record present");
+        follower.apply_log_record(&rec).expect("follower apply");
+    }
+    assert_eq!(count(&follower, "t"), 82);
+    let rows = |e: &Engine| match e.execute("SELECT sym, sym2, px FROM t ORDER BY px") {
+        Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows(&leader), rows(&follower), "identical query results");
+    for date in ["2026.12.11", "2026.12.12"] {
+        let mine = partition_files(ldir.path(), date);
+        assert!(!mine.is_empty(), "no layout files for {date}");
+        assert_eq!(
+            mine,
+            partition_files(rdir.path(), date),
+            "partition {date} must be byte-identical leader/follower"
+        );
+    }
+    drop(follower);
+    drop(leader);
+    drop(lstate);
+
+    let (leader2, state2) = repl_engine(ldir.path(), Role::Leader, "leader-rollover");
+    assert_eq!(count(&leader2, "t"), 82, "restart keeps the exact count");
+    assert!(state2.apply_poison().is_none());
+    assert_eq!(
+        state2.applied_seq(),
+        state2.wal().expect("wal").last_seq(),
+        "restart replay is a no-op over the fully applied log"
+    );
 }

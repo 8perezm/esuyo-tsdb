@@ -1091,9 +1091,9 @@ impl ReplState {
     /// drained. The caller must hold the submit lock (a finisher
     /// re-acquires it after completing, holding no other lock), so
     /// no reserve is in flight and the next submission reseeds from
-    /// the then-current physical counts — including any shrink an
-    /// apply-time auto-seal vacuum caused while no statement was in
-    /// flight. Idle clearing is what keeps a persisted entry from
+    /// the then-current physical counts — including any shrink a
+    /// logged seal's vacuum caused. Idle clearing is what keeps a
+    /// persisted entry from
     /// going stale across a vacuum-seal with no barrier in between.
     pub(crate) fn pipeline_clear_if_idle(&self) {
         let mut g = self.lock_inner();

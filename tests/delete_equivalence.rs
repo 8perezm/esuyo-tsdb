@@ -630,6 +630,7 @@ async fn mem_copy_during_scan_survives() {
     let server = pg_start(
         Arc::clone(&engine),
         PgConfig {
+            result_memory_limit_bytes: 0,
             listen: "127.0.0.1:0".parse().expect("listen"),
             user: "esuyo".into(),
             password: None,

@@ -221,6 +221,7 @@ impl Node {
             log_queries: false,
             replication: Some(Arc::clone(&self.state)),
             copy_chunk_rows: 100_000,
+            result_memory_limit_bytes: 0,
         };
         let server = pg_start(Arc::clone(&self.engine), cfg)
             .await
@@ -1884,6 +1885,7 @@ async fn gateway_copy_leader_kill_midstream_no_retry() {
             log_queries: false,
             replication: Some(Arc::clone(&cluster.leader.state)),
             copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
         };
         let server = pg_start(Arc::clone(&cluster.leader.engine), cfg)
             .await

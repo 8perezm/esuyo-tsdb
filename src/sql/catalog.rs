@@ -87,7 +87,19 @@ impl Default for MemSymbols {
 /// lock, and always see a consistent prefix of the dictionary.
 pub struct SymSnapshot {
     shared: Arc<crate::symbol::SharedSymbols>,
+    /// Database dictionary watermark: ids `< len` are database ids.
     len: usize,
+    /// Detached overlay arena holding virtual-catalog strings that
+    /// must never enter the database dictionary (query-driven
+    /// interning would diverge node dictionaries — see
+    /// `pg_compat::refresh`). Overlay index `i` surfaces in this
+    /// snapshot's merged id space as `len + i`; database strings
+    /// always resolve to their database id first. `None` on every
+    /// ordinary (non-catalog) query.
+    overlay: Option<Arc<crate::symbol::SharedSymbols>>,
+    /// Frozen overlay length (the overlay arena is never mutated
+    /// after the merged snapshot is built).
+    overlay_len: usize,
 }
 
 impl SymSnapshot {
@@ -97,17 +109,63 @@ impl SymSnapshot {
         SymSnapshot {
             shared: Arc::new(crate::symbol::SharedSymbols::from_list(&list)),
             len,
+            overlay: None,
+            overlay_len: 0,
         }
     }
 
     /// O(1) snapshot over a shared arena with an explicit watermark.
     pub fn from_shared(shared: Arc<crate::symbol::SharedSymbols>, len: usize) -> Self {
-        SymSnapshot { shared, len }
+        SymSnapshot {
+            shared,
+            len,
+            overlay: None,
+            overlay_len: 0,
+        }
     }
 
-    /// Resolve a symbol string to its dictionary index.
+    /// Merged snapshot: database ids `0..base_len` from `base_shared`
+    /// (watermarked at `base_len`), then overlay-only strings at
+    /// `base_len + overlay_index`. The overlay arena must be fully
+    /// built before this call and never mutated afterwards.
+    pub fn merged(
+        base_shared: Arc<crate::symbol::SharedSymbols>,
+        base_len: usize,
+        overlay: Arc<crate::symbol::SharedSymbols>,
+    ) -> Self {
+        let overlay_len = overlay.len();
+        SymSnapshot {
+            shared: base_shared,
+            len: base_len,
+            overlay: Some(overlay),
+            overlay_len,
+        }
+    }
+
+    /// Whether this snapshot carries a virtual-catalog overlay.
+    /// Overlay ids are meaningless in the database arena, so
+    /// dictionary-encoded result columns must not carry them
+    /// ([`super::value::ResultColumn::from_symbol_ids`] materialises
+    /// to text instead).
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// The database watermark alone (overlay ids start here).
+    pub fn base_len(&self) -> usize {
+        self.len
+    }
+
+    /// Resolve a symbol string to its dictionary index. Database
+    /// strings win their database id; overlay-only strings resolve
+    /// into the merged space above the database watermark.
     pub fn resolve(&self, symbol: &str) -> Option<u32> {
-        self.shared.resolve_within(symbol, self.len)
+        if let Some(idx) = self.shared.resolve_within(symbol, self.len) {
+            return Some(idx);
+        }
+        let overlay = self.overlay.as_ref()?;
+        let rel = overlay.resolve_within(symbol, self.overlay_len)?;
+        u32::try_from(self.len).ok()?.checked_add(rel)
     }
 
     /// Resolve a dictionary index to its string (borrowed).
@@ -115,7 +173,13 @@ impl SymSnapshot {
         if index == SYMBOL_NULL {
             return None;
         }
-        self.shared.get_str_within(index, self.len)
+        let idx = index as usize;
+        if idx < self.len {
+            return self.shared.get_str_within(index, self.len);
+        }
+        let overlay = self.overlay.as_ref()?;
+        let rel = u32::try_from(idx.checked_sub(self.len)?).ok()?;
+        overlay.get_str_within(rel, self.overlay_len)
     }
 
     /// Resolve a dictionary index to an owned string.
@@ -125,24 +189,30 @@ impl SymSnapshot {
 
     /// All symbols in index order (owned; only used off hot paths).
     pub fn list(&self) -> Vec<String> {
-        self.shared.collect_within(self.len)
+        let mut out = self.shared.collect_within(self.len);
+        if let Some(overlay) = &self.overlay {
+            out.extend(overlay.collect_within(self.overlay_len));
+        }
+        out
     }
 
-    /// Number of symbols in the snapshot.
+    /// Number of symbols in the snapshot, overlay included.
     pub fn len(&self) -> usize {
-        self.len
+        self.len + self.overlay_len
     }
 
-    /// The shared append-only arena behind this snapshot (for carrying
-    /// dictionary-encoded result columns: arena + [`len`](Self::len)
-    /// watermark reproduce this snapshot's view exactly).
+    /// The shared append-only DATABASE arena behind this snapshot
+    /// (for carrying dictionary-encoded result columns: arena +
+    /// watermark reproduce the database part of this snapshot's view
+    /// exactly). Only meaningful when [`has_overlay`](Self::has_overlay)
+    /// is false — overlay ids do not exist in this arena.
     pub fn shared_arena(&self) -> Arc<crate::symbol::SharedSymbols> {
         Arc::clone(&self.shared)
     }
 
     /// Whether the dictionary snapshot is empty.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len == 0 && self.overlay_len == 0
     }
 }
 
@@ -1703,10 +1773,9 @@ impl TableHandle {
     /// Hold (or release) the `append`-triggered auto-seal of `date`
     /// on disk tables (in-memory tables never auto-seal: no-op).
     /// See `Table::set_auto_seal_hold`.
-    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) -> bool {
-        match &self.kind {
-            TableKind::Disk(disk) => disk.lock().set_auto_seal_hold(date, held),
-            _ => false,
+    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().set_auto_seal_hold(date, held);
         }
     }
 
@@ -1731,6 +1800,26 @@ impl TableHandle {
         // vacuum-filtering seal shrinks physical rows under the
         // watermark — reconcile (see append_rows).
         self.reconcile_auto_sealed_visible(before);
+    }
+
+    /// Leader-only auto-seal preflight (design §8.4.3 rule 2): the
+    /// newest touched date that should trigger one logged seal round.
+    pub(crate) fn leader_auto_seal_trigger(&self, dates: &[Date], term: u64) -> Option<Date> {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().leader_auto_seal_trigger(dates, term)
+        } else {
+            None
+        }
+    }
+
+    /// Dates an auto-seal round triggered by `before` would rewrite
+    /// (unsealed, unclosed, unheld, strictly older than `before`).
+    pub(crate) fn auto_seal_targets(&self, before: Date) -> Vec<Date> {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().auto_seal_targets(before)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Check that `col` names an existing `SYMBOL` column: the same
@@ -2046,26 +2135,6 @@ impl TableHandle {
                 crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
             }
         }
-    }
-
-    /// Cheap, side-effect-free check for live tombstones on `date`.
-    ///
-    /// Reads only the catalog's published/loaded delete-state cache, so
-    /// callers can use it at INSERT reservation time without building a
-    /// `DiskSnapshot` (which pins a partition handle at the current
-    /// generation — a later auto-seal would leave that handle stale and
-    /// fail a concurrent DELETE's layout recheck). `Some(None)` or a
-    /// missing entry means no live tombstones; both a committed mem-
-    /// DELETE (`publish_deleted_batch`) and tombstones seeded at open
-    /// are present here.
-    pub(crate) fn has_live_deletes(&self, date: Date) -> bool {
-        if let TableKind::Disk(disk) = &self.kind {
-            return crate::lock(&disk.deleted)
-                .get(&date)
-                .and_then(|state| state.as_ref())
-                .is_some_and(|state| state.deleted_count > 0);
-        }
-        false
     }
 
     /// Whether any partition of this (disk) table carries a live
@@ -3535,6 +3604,43 @@ mod tests {
     use super::*;
     use crate::Engine;
     use std::io::Write as _;
+
+    /// Merged (database + overlay) snapshot semantics: database
+    /// strings keep database ids, overlay-only strings resolve above
+    /// the watermark, and both directions round-trip.
+    #[test]
+    fn merged_snapshot_id_spaces() {
+        let base = SymSnapshot::from_list(vec!["a".to_string(), "b".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "x".to_string(),
+            "a".to_string(),
+        ]));
+        let merged = SymSnapshot::merged(base.shared_arena(), base.len(), overlay);
+        assert!(merged.has_overlay());
+        assert!(!base.has_overlay());
+        assert_eq!(merged.base_len(), 2);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged.resolve("a"), Some(0), "database string keeps its id");
+        assert_eq!(merged.resolve("b"), Some(1));
+        assert_eq!(
+            merged.resolve("x"),
+            Some(2),
+            "overlay-only string above watermark"
+        );
+        assert_eq!(merged.resolve("missing"), None);
+        assert_eq!(merged.get_str(0), Some("a"));
+        assert_eq!(merged.get_str(1), Some("b"));
+        assert_eq!(merged.get_str(2), Some("x"));
+        assert_eq!(
+            merged.get_str(3),
+            Some("a"),
+            "overlay slot 1 (shadowed by db id 0)"
+        );
+        assert_eq!(merged.get_str(4), None);
+        assert_eq!(merged.list(), vec!["a", "b", "x", "a"]);
+        assert!(!merged.is_empty());
+        assert!(SymSnapshot::from_list(vec![]).is_empty());
+    }
 
     /// `list_dates_with_rows` leaves out the empty epoch partition
     /// while `list_dates` keeps it (zero-row durability), on both

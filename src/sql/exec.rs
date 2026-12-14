@@ -229,6 +229,14 @@ enum MaskPred<'a> {
     All,
     Tri(Vec<i8>),
     Pred(FusedPred<'a>),
+    /// Tombstone-only filter (no `WHERE`): consult the chunk's bitmap
+    /// directly instead of materialising a per-row tri mask. The typed
+    /// slice kernels then pay one cache-resident bit test per row (§3.5)
+    /// and keep their unfiltered column shape, so a full scan over a
+    /// tombstoned partition stays near baseline. Holds an owned `Arc`
+    /// (one refcount bump per 64Ki-row chunk) so the mask never borrows
+    /// past the chunk view's anonymous lifetime.
+    Deleted(std::sync::Arc<crate::partition::DeletedState>, usize),
 }
 
 impl MaskPred<'_> {
@@ -238,6 +246,7 @@ impl MaskPred<'_> {
             MaskPred::All => true,
             MaskPred::Tri(m) => m.get(i).copied().unwrap_or(0) == 1,
             MaskPred::Pred(p) => p.test(i),
+            MaskPred::Deleted(state, base) => !state.is_deleted(base + i),
         }
     }
 
@@ -329,6 +338,18 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
     // then decline their slice shortcuts automatically, and
     // `kern_count_star` loops the mask instead of taking `len`.
     if chunk.any_deleted() {
+        // No predicate: the bitmap alone decides the mask. Keeping it
+        // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
+        // `sum(px)` and friends stay on their per-column slice kernels
+        // with a single bit test per row, the §3.5 full-scan budget.
+        if expr.is_none() {
+            if let Some(state) = &chunk.deleted {
+                return Ok(MaskPred::Deleted(
+                    std::sync::Arc::clone(state),
+                    chunk.base_row,
+                ));
+            }
+        }
         let mut tri = match expr {
             None => vec![1i8; chunk.len],
             Some(expr) => eval_tri(expr, chunk)?,
@@ -773,6 +794,242 @@ fn repl_seal(
     })
 }
 
+/// Leader-side auto-seal preflight (DELETE design §8.4.3 rule 2).
+///
+/// On a replicated node `Table::append` does NOT auto-seal — layouts may
+/// change only through the log, otherwise a bitmap computed on the leader
+/// would name different physical rows on a follower (§1.7). The leader
+/// therefore detects the same date roll `append` used to detect, and
+/// returns the older partitions a seal round would rewrite. These are
+/// logged as `SealPartition` records before the Append batch, so every
+/// node applies the same layout event at the same log position.
+///
+/// `term` is the Raft term (0 in manual mode); a term change clears the
+/// leader's seen-date set so a newly elected leader seals older
+/// partitions again instead of leaving them unsorted for ever.
+fn auto_seal_preflight_targets(
+    handle: &TableHandle,
+    dates: &[crate::types::Date],
+    term: u64,
+) -> Result<Option<(crate::types::Date, Vec<crate::types::Date>)>> {
+    let Some(before) = handle.leader_auto_seal_trigger(dates, term) else {
+        return Ok(None);
+    };
+    let targets = handle.auto_seal_targets(before);
+    for d in &targets {
+        handle.validate_sealable(*d)?;
+    }
+    Ok(Some((before, targets)))
+}
+
+/// Manual-WAL leader auto-seal: log+apply the `SealPartition` records a
+/// date roll triggers, before the triggering statement reserves or logs
+/// anything. Raft parity (`raft_auto_seal_preflight`): the trigger check
+/// above is lock-free (the fast path takes NO barrier); only a date roll
+/// takes the pipeline barrier + repl write lock. The barrier drains
+/// every in-flight pipelined INSERT, so a seal record can never fall
+/// between a statement's reservation and its apply — its vacuum would
+/// shrink the partition under the reserved `start_row` (LogGap) — and
+/// the serial seal apply can never jump ahead of an earlier pipelined
+/// record in WAL order. Targets are recomputed from the post-barrier
+/// catalog (drained applies have landed), `exclude` drops dates the
+/// in-flight COPY itself is landing (those seal at commit, once their
+/// rows are live, not over segment-only dirs mid-stream), and
+/// `wait_ack_mode` keeps the seal durable before any row lands so even
+/// a leader crash between a write and its seal cannot lose the layout
+/// event. The caller must hold NO pipeline/repl lock.
+fn repl_auto_seal_preflight(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    dates: &[crate::types::Date],
+    exclude: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let Some((before, _)) = auto_seal_preflight_targets(handle, dates, 0)? else {
+        return Ok(());
+    };
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    let fresh = engine.lookup_table(handle.name())?;
+    let targets: Vec<Date> = fresh
+        .auto_seal_targets(before)
+        .into_iter()
+        .filter(|d| !exclude.contains(d))
+        .collect();
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    check_token(cancel)?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(())
+}
+
+/// Whether `dates` spans more than one distinct day.
+fn spans_multiple_dates(dates: &[Date]) -> bool {
+    let mut sorted = dates.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    sorted.len() > 1
+}
+
+/// Manual-WAL post-append auto-seal: a batch that itself created the
+/// older partition(s) it spans (single multi-date INSERT, fast
+/// INSERT, coalesced executemany batch) could not seal them in the
+/// preflight — they did not exist yet. Recompute targets AFTER the
+/// append (the rows are already logged+applied+acked) and log the
+/// seals. A failure here is outcome-unknown (the rows landed);
+/// callers map the error.
+///
+/// This wrapper takes the pipeline barrier + repl write lock itself
+/// (Raft parity: `raft_post_append_auto_seal` takes gate + barrier):
+/// the barrier drains any statement that reserved rows in those
+/// partitions meanwhile, so the logged seal can never fall between
+/// its reservation and its apply, nor apply out of WAL order. The
+/// caller must hold NO pipeline/repl lock; callers that already hold
+/// the barrier + write lock (COPY commit) use
+/// `manual_post_append_auto_seal_locked` directly instead.
+fn manual_post_append_auto_seal(
+    engine: &crate::Engine,
+    table_name: &str,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    manual_post_append_auto_seal_locked(engine, table_name, touched, cancel)
+}
+
+/// `manual_post_append_auto_seal` core for callers that already hold
+/// the pipeline barrier + repl write lock (COPY commit, whose barrier
+/// drained the pipeline before the commit marker).
+fn manual_post_append_auto_seal_locked(
+    engine: &crate::Engine,
+    table_name: &str,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let newest = *touched.iter().max().expect("non-empty touched");
+    let fresh = engine.lookup_table(table_name)?;
+    let targets = fresh.auto_seal_targets(newest);
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    check_token(cancel)?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(())
+}
+
+/// Raft seal round with the write gate + pipeline barrier already
+/// held by the caller: re-derive targets from the post-barrier
+/// catalog (excluding `exclude`), validate, and propose the
+/// `SealPartition` records blocking until applied.
+#[cfg(feature = "server")]
+fn raft_seal_targets_now(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    before: Date,
+    exclude: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let rt = engine
+        .raft_runtime()
+        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+    let fresh = engine.lookup_table(handle.name())?;
+    let targets: Vec<Date> = fresh
+        .auto_seal_targets(before)
+        .into_iter()
+        .filter(|d| !exclude.contains(d))
+        .collect();
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
+    if !targets.is_empty() {
+        check_token(cancel)?;
+        rt.propose_blocking(seal_entries(fresh.name(), &targets))?;
+    }
+    Ok(())
+}
+
+/// Raft leader auto-seal preflight (the `append_partitioned` INSERT
+/// path and the COPY `land` path share it): if `touched` contains a
+/// first-for-date roll, take the write gate + pipeline barrier, wait
+/// for apply, and log the seals for pre-existing older partitions
+/// BEFORE any of this statement's rows land. `exclude` drops dates
+/// the in-flight COPY itself is landing (see
+/// `repl_auto_seal_preflight`).
+#[cfg(feature = "server")]
+fn raft_auto_seal_preflight(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    touched: &[Date],
+    exclude: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let rt = engine
+        .raft_runtime()
+        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+    rt.ensure_leader_for_write()?;
+    check_token(cancel)?;
+    let Some((before, _)) = auto_seal_preflight_targets(handle, touched, state.term())? else {
+        return Ok(());
+    };
+    let _gate = rt.lock_write_gate();
+    let _barrier = rt.pipeline_barrier_begin(&state)?;
+    rt.wait_applied_through_log(&state)?;
+    raft_seal_targets_now(engine, handle, before, exclude, cancel)
+}
+
+/// Raft post-append auto-seal: the multi-date counterpart of
+/// `manual_post_append_auto_seal`. Runs after the append returned
+/// (rows committed + applied on the leader); seals the older
+/// partitions the same batch created, through the log.
+#[cfg(feature = "server")]
+fn raft_post_append_auto_seal(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let newest = *touched.iter().max().expect("non-empty touched");
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let rt = engine
+        .raft_runtime()
+        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+    rt.ensure_leader_for_write()?;
+    let _gate = rt.lock_write_gate();
+    let _barrier = rt.pipeline_barrier_begin(&state)?;
+    rt.wait_applied_through_log(&state)?;
+    raft_seal_targets_now(engine, handle, newest, &[], cancel)
+}
+
 /// Standalone (no WAL) `SEAL TABLE`: seal directly, synchronously.
 fn execute_seal(
     engine: &crate::Engine,
@@ -1123,18 +1380,14 @@ fn execute_delete(
     // the write gate + pipeline barrier path (task 7), exactly like the
     // other DDL writes; the applier owns the layout fence.
     let handle = engine.lookup_table(table)?;
-    // Nodes seal CLUSTER BY partitions on their own schedules, so row
-    // positions can differ between them, and a Raft node cannot yet
-    // resync when they do.
-    if engine.is_raft_mode() && handle.cluster_by().is_some() {
-        return Err(Error::Unsupported(
-            "DELETE on a CLUSTER BY table is not available in cluster mode yet".into(),
-        ));
-    }
-    // CLUSTER BY tables are supported while serving replicas: row
-    // positions are node-local, so a replica whose layout diverged is
-    // fenced to a snapshot instead of applying bits to the wrong rows
-    // (design §1.7/§8.4). The apply path owns that check.
+    // CLUSTER BY tables are supported in cluster mode (design §8.4.3,
+    // option O1): layout changes only through the log — the leader
+    // proposes `SealPartition` records that every node applies at the
+    // same log position — so two nodes applying the same log end with
+    // identical layouts and the DELETE's physical positions name the
+    // same rows everywhere. A node whose layout nonetheless diverged
+    // (pre-upgrade data, offline tool) is fenced at apply instead of
+    // having bits applied to the wrong rows (§8.4.5).
     if handle.is_in_memory() {
         // In-memory tables have no bitmap files: the statement snapshot
         // is a clone of the partition vectors, and publish filters them
@@ -1307,12 +1560,15 @@ fn execute_delete(
                 dict,
                 now_ns,
             };
-            let tri: Vec<i8> = match where_expr {
-                None => vec![1; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
-            };
-            for (i, t) in tri.iter().enumerate() {
-                if *t != 1 {
+            // Use the same fused single-comparison predicate the SELECT
+            // kernel uses (§19 scan budget): `eval_tri` would materialise
+            // a Vec<i8> per chunk and evaluate through the generic tri
+            // path, while `where_mask_pred` keeps a simple comparison
+            // inline. `FusedPred::test` returns false for NULL/NaN, the
+            // same keep set as `eval_tri == 1` (§10.2).
+            let mask = where_mask_pred(where_expr, &chunk)?;
+            for i in 0..chunk.len {
+                if !mask.test(i) {
                     continue;
                 }
                 let row = start + i;
@@ -1939,15 +2195,6 @@ fn commit_delete_replicated(
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
         recheck()?;
-        for s in staged {
-            // The same holds for a partition clustered by hand.
-            if s.pointer.layout != crate::partition::LayoutDesc::default() {
-                return Err(Error::Unsupported(format!(
-                    "DELETE on the clustered partition {} is not available in cluster mode yet",
-                    s.date
-                )));
-            }
-        }
         check_token(cancel)?;
         rt.propose_blocking(vec![kind])?;
         gc_superseded_delete_bitmaps(staged, txid);
@@ -2453,6 +2700,10 @@ fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Re
 #[derive(Debug, Clone)]
 pub(crate) enum RawScalar<'a> {
     Null,
+    /// The SQL `DEFAULT` keyword in an INSERT cell: `push_row` replaces
+    /// it with the target column's declared default (serial `nextval`
+    /// allocated there, just like an omitted column).
+    Default,
     Bool(bool),
     Long(i64),
     Float(f64),
@@ -2479,6 +2730,7 @@ impl<'a> RawScalar<'a> {
     fn kind(&self) -> &'static str {
         match self {
             RawScalar::Null => "null",
+            RawScalar::Default => "default",
             RawScalar::Bool(_) => "boolean",
             RawScalar::Long(_) => "long",
             RawScalar::Float(_) => "double",
@@ -2500,7 +2752,7 @@ impl<'a> RawScalar<'a> {
     /// scalar lands in a symbol/text column, as the old cast path did).
     fn to_text_string(&self) -> String {
         match self {
-            RawScalar::Null => String::new(),
+            RawScalar::Null | RawScalar::Default => String::new(),
             RawScalar::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             RawScalar::Long(v) => v.to_string(),
             RawScalar::Float(f) => format_float(*f),
@@ -2594,6 +2846,11 @@ pub(crate) fn empty_column_for_def(def: &ColumnDef) -> ColumnData {
 fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
     Ok(match v {
         RawScalar::Null => None,
+        RawScalar::Default => {
+            return Err(Error::TypeError(
+                "DEFAULT is not a numeric value (only valid in INSERT VALUES)".into(),
+            ))
+        }
         RawScalar::Long(n) => Some(Decimal::from_i64(*n)),
         RawScalar::Float(f) => Some(Decimal::from_f64(*f)),
         RawScalar::Numeric(d) => Some(d.clone()),
@@ -2856,6 +3113,32 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
     }
 }
 
+/// Resolve a column's declared default into a concrete scalar.
+/// Serial defaults are allocated from the leader's sequence allocator
+/// here (the same place untargeted columns are filled), so an explicit
+/// `DEFAULT` cell consumes a sequence value exactly like an omission.
+/// A free function over disjoint fields keeps `push_row`'s mutable
+/// borrow of `by_date` intact.
+fn resolve_default_scalar(
+    schema: &[ColumnDef],
+    sequences: Option<&Arc<SequenceAllocator>>,
+    idx: usize,
+) -> Result<Option<RawScalar<'static>>> {
+    let def = match schema.get(idx) {
+        Some(def) => def,
+        None => return Ok(None),
+    };
+    match &def.default {
+        Some(ColumnDefault::NextVal(seq_id)) => match sequences {
+            Some(alloc) => Ok(Some(RawScalar::Long(alloc.next_value(*seq_id, def.ty)?))),
+            // Unit-test scratch builders have no allocator; production
+            // builders always carry the engine's allocator.
+            None => Ok(Some(RawScalar::Null)),
+        },
+        other => Ok(other.as_ref().map(default_raw_scalar)),
+    }
+}
+
 /// Accumulates rows into per-date typed columns for one table.
 /// Rows are supplied in target-column order; untargeted schema
 /// columns receive NULL sentinels. All validation happens here,
@@ -2937,20 +3220,22 @@ impl PartitionedColumns {
                     .copied()
                     .flatten()
                     .and_then(|pos| row.get(pos));
-                // An untargeted designated column falls back to its
-                // schema default for routing (design §4.1 omission
-                // fill); an explicitly targeted NULL still errors.
-                let default_owned = if targeted.is_none() {
-                    self.schema
-                        .get(didx)
-                        .and_then(|def| def.default.as_ref())
-                        .map(default_raw_scalar)
+                let explicit_default = matches!(targeted, Some(RawScalar::Default));
+                // An untargeted designated column (or an explicit
+                // `DEFAULT` cell) falls back to its schema default for
+                // routing; an explicitly targeted NULL still errors.
+                let default_owned = if targeted.is_none() || explicit_default {
+                    resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)?
                 } else {
                     None
                 };
-                let scalar: &RawScalar<'_> = targeted
-                    .or(default_owned.as_ref())
-                    .unwrap_or(&RawScalar::Null);
+                let scalar: &RawScalar<'_> = if explicit_default {
+                    default_owned.as_ref().unwrap_or(&RawScalar::Null)
+                } else {
+                    targeted
+                        .or(default_owned.as_ref())
+                        .unwrap_or(&RawScalar::Null)
+                };
                 match scalar {
                     RawScalar::Null => Err(Error::TypeError(
                         "cannot insert NULL into the designated timestamp column".into(),
@@ -3033,27 +3318,26 @@ impl PartitionedColumns {
             // (design §10.3). An explicit NULL into a serial column is
             // rejected at ingest (decision D9, SQLSTATE 23502).
             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
-            let (default_owned, use_row) = match self.target_map[idx] {
-                Some(_) => (None, true),
-                None => match &def.default {
-                    Some(ColumnDefault::NextVal(seq_id)) => match &self.sequences {
-                        Some(alloc) => match alloc.next_value(*seq_id, def.ty) {
-                            Ok(v) => (Some(RawScalar::Long(v)), false),
-                            Err(e) => {
-                                push_result = Err(e);
-                                break;
-                            }
-                        },
-                        // A builder without an allocator (unit-test
-                        // scratch) fills NULL; production builders always
-                        // carry the engine's allocator.
-                        None => (Some(RawScalar::Null), false),
-                    },
-                    other => (other.as_ref().map(default_raw_scalar), false),
-                },
+            let target_pos = self.target_map[idx];
+            let explicit_default = target_pos
+                .and_then(|pos| row.get(pos))
+                .is_some_and(|v| matches!(v, RawScalar::Default));
+            let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
+                (None, true)
+            } else {
+                // Untargeted column or explicit `DEFAULT`: one shared
+                // resolver so a serial default allocates a fresh id in
+                // both cases (design §10.3).
+                match resolve_default_scalar(&self.schema, self.sequences.as_ref(), idx) {
+                    Ok(d) => (d, false),
+                    Err(e) => {
+                        push_result = Err(e);
+                        break;
+                    }
+                }
             };
             let scalar: &RawScalar<'_> = if use_row {
-                let pos = self.target_map[idx].expect("use_row");
+                let pos = target_pos.expect("use_row");
                 if is_serial && matches!(row[pos], RawScalar::Null) {
                     push_result = Err(Error::NotNull(format!(
                         "null value in column {:?} violates not-null constraint",
@@ -3235,15 +3519,54 @@ pub(crate) fn append_partitioned(
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
+            // Leader auto-seal (design §8.4.3 rule 2): a date roll logs
+            // SealPartition records that every node applies in order.
+            // The cheap, lock-free trigger check means ordinary inserts
+            // into an already-seen date take no extra gate and their
+            // throughput is unchanged. The leadership check comes
+            // FIRST: a follower must be refused here, never take the
+            // write gate / pipeline barrier for a seal it cannot propose.
+            rt.ensure_leader_for_write()?;
+            check_token(cancel)?;
+            let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
+            raft_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
             // Pre-proposal gate (again inside `raft_append_partitioned`):
             // after `pipeline_submit` the write is committed to the
             // Raft log and no longer cancellable.
-            check_token(cancel)?;
-            return raft_append_partitioned(engine, &rt, &state, handle, partitions, cancel)
-                .map(|_| total_rows);
+            raft_append_partitioned(engine, &rt, &state, handle, partitions, cancel)?;
+            // Post-append seal round: a batch spanning several dates
+            // may have created its own older partition(s), which the
+            // preflight (computed before the append) cannot have
+            // sealed. The rows are committed now, so a seal failure
+            // is outcome-unknown, never a silent success.
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "append of {total_rows} rows committed but the multi-date \
+                     auto-seal of older partitions failed: {e}"
+                ))
+            })?;
+            return Ok(total_rows);
         }
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
+        }
+        // Leader auto-seal (design §8.4.3 rule 2), Raft parity: the
+        // cheap lock-free trigger check runs BEFORE the pipeline
+        // submit lock is taken, so the fast path (no date roll) takes
+        // no barrier at all. On a date roll the preflight takes the
+        // pipeline barrier + repl write lock itself: the barrier
+        // drains every in-flight pipelined INSERT (so a seal record
+        // can never fall between a statement's reservation and its
+        // apply, where its vacuum would shrink the partition under
+        // the reserved `start_row`), clears the positional counters,
+        // and only then are the SealPartition records logged —
+        // before this statement reserves anything. After the barrier
+        // the next reservation reseeds from the post-vacuum physical
+        // count on the leader, and followers apply the same records
+        // in the same WAL order.
+        let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
+        if handle.cluster_by().is_some() {
+            repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
         }
         // Pipelined group commit (docs/GROUP-COMMIT-DESIGN.md §3.2):
         // reserve + append to the WAL under the short submit lock,
@@ -3270,12 +3593,28 @@ pub(crate) fn append_partitioned(
             )));
         }
         let table_name = fresh.name().to_string();
-        let (record, holds) = engine.pipeline_submit_insert(&table_name, partitions)?;
+        let record = engine.pipeline_submit_insert(&table_name, partitions)?;
         // Point of no return passed (record indexed): cancellation
         // is no longer honoured; the apply runs to completion.
         drop(_submit);
-        let seq = engine.pipeline_finish_insert(record, holds)?;
+        let seq = engine.pipeline_finish_insert(record)?;
         engine.wait_ack_mode(seq)?;
+        // Post-append seal round: a batch spanning several dates may
+        // have created its own older partition(s), which the
+        // preflight (computed before the append) cannot have sealed.
+        // The rows are committed now, so a seal failure is
+        // outcome-unknown, never a silent success. The seal round
+        // takes the pipeline barrier itself (see
+        // `manual_post_append_auto_seal`), draining any statement
+        // that reserved rows in those partitions meanwhile.
+        if fresh.cluster_by().is_some() {
+            manual_post_append_auto_seal(engine, &table_name, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "append of {total_rows} rows committed but the multi-date \
+                     auto-seal of older partitions failed: {e}"
+                ))
+            })?;
+        }
         return Ok(total_rows);
     }
 
@@ -3402,11 +3741,6 @@ fn raft_append_partitioned(
         keys_spec.push((table_name.clone(), *date, rows));
     }
     let keys: Vec<(String, Date)> = keys_spec.iter().map(|(t, d, _)| (t.clone(), *d)).collect();
-    // Manual-pipeline parity: hold touched/older partitions
-    // from reservation until this entry is applied, so a newer-date
-    // apply in the same wave cannot auto-seal-vacuum a position another
-    // reserver is waiting on.
-    let _holds = crate::repl::apply::PipelineSealHolds::take(engine, &table_name, &partitions)?;
     // No token waits: a streaming COPY never touches live files.
     // The submit lock serializes reservation against COPY chunk
     // submits and the commit barrier.
@@ -3759,6 +4093,47 @@ impl CopyTxState {
         }
     }
 
+    /// Logged auto-seal preflight for one landed flush (design
+    /// §8.4.3 rule 2): a COPY rolling the date seals PRE-EXISTING
+    /// older partitions before `TxBegin`, exactly like
+    /// `append_partitioned`. Dates this transaction is itself
+    /// landing (this flush plus everything tracked so far) are
+    /// excluded — their partition dirs may hold only segment files
+    /// at this point; they seal in the post-commit round once their
+    /// rows are live. Standalone COPYs keep the local Table-level
+    /// auto-seal at merge time.
+    fn copy_auto_seal_preflight(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        partitions: &[(Date, Vec<ColumnData>)],
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        if handle.cluster_by().is_none() {
+            return Ok(());
+        }
+        let batch_dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
+        let mut exclude = batch_dates.clone();
+        exclude.extend(self.tracks.keys().copied());
+        match self.mode {
+            CopyTxMode::Standalone => Ok(()),
+            CopyTxMode::Manual => {
+                repl_auto_seal_preflight(engine, handle, &batch_dates, &exclude, cancel)
+            }
+            CopyTxMode::Raft => {
+                #[cfg(feature = "server")]
+                {
+                    raft_auto_seal_preflight(engine, handle, &batch_dates, &exclude, cancel)
+                }
+                #[cfg(not(feature = "server"))]
+                {
+                    let _ = (engine, handle, &batch_dates, &exclude, cancel);
+                    Err(Error::Repl("raft mode unavailable".into()))
+                }
+            }
+        }
+    }
+
     /// Land one builder flush invisibly, splitting into `TX_CHUNK`
     /// payloads within `TX_CHUNK_MAX_PAYLOAD`. Returns rows landed.
     pub(crate) fn land(
@@ -3795,6 +4170,10 @@ impl CopyTxState {
                 }
             }
         }
+        // Seal pre-existing older partitions this flush's date roll
+        // triggers, before the transaction begins (same order as an
+        // INSERT's preflight-before-Append).
+        self.copy_auto_seal_preflight(engine, handle, &partitions, cancel)?;
         self.ensure_begun(engine, handle, cancel)?;
         let mut queue: std::collections::VecDeque<CopyLandWork> = partitions
             .into_iter()
@@ -4401,6 +4780,16 @@ impl CopyTxState {
         if let Some(journal) = self.journal.take() {
             let _ = journal.discard();
         }
+        // Standalone multi-date COPY: seal the older partition(s)
+        // this transaction created (best-effort local seal, exactly
+        // like the standalone append tail in `append_partitioned`).
+        // The merge-time Table-level trigger usually beat us to it;
+        // `auto_seal_older` then finds only sealed partitions.
+        if self.tracks.len() > 1 {
+            if let Some(newest) = self.tracks.keys().max() {
+                handle.auto_seal_older(*newest);
+            }
+        }
         self.resolved = true;
         Ok(())
     }
@@ -4464,7 +4853,24 @@ impl CopyTxState {
         let outcome = engine.take_tx_outcome(self.txid);
         self.resolved = true;
         ack?;
-        Self::map_outcome(outcome)
+        Self::map_outcome(outcome)?;
+        // Post-commit seal round (still under the barrier + repl write lock that serialised the commit):
+        // a multi-date COPY created its own older partition(s) only
+        // segments ago — seal them now that their rows are live, so
+        // every node's layout changes through the log at a known
+        // position. The transaction already committed, so a seal
+        // failure is outcome-unknown.
+        let touched: Vec<Date> = self.tracks.keys().copied().collect();
+        manual_post_append_auto_seal_locked(engine, &self.table, &touched, cancel).map_err(
+            |e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of older \
+                 partitions failed: {e}",
+                    self.txid
+                ))
+            },
+        )?;
+        Ok(())
     }
 
     fn commit_raft(
@@ -4475,7 +4881,6 @@ impl CopyTxState {
     ) -> Result<()> {
         #[cfg(feature = "server")]
         {
-            let _ = handle;
             check_token(cancel)?;
             let state = engine
                 .replication()
@@ -4525,7 +4930,26 @@ impl CopyTxState {
             }
             let outcome = engine.take_tx_outcome(self.txid);
             self.resolved = true;
-            Self::map_outcome(outcome)
+            Self::map_outcome(outcome)?;
+            // Post-commit seal round, still under the write gate +
+            // pipeline barrier that serialised the commit: a
+            // multi-date COPY created its own older partition(s) —
+            // seal them now that their rows are live, through the
+            // log, before the gate releases. The transaction
+            // already committed, so a seal failure is
+            // outcome-unknown.
+            let touched: Vec<Date> = self.tracks.keys().copied().collect();
+            if spans_multiple_dates(&touched) {
+                let newest = *touched.iter().max().expect("non-empty touched");
+                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
+                    Error::OutcomeUnknown(format!(
+                        "COPY tx {} committed but the multi-date auto-seal of \
+                         older partitions failed: {e}",
+                        self.txid
+                    ))
+                })?;
+            }
+            Ok(())
         }
         #[cfg(not(feature = "server"))]
         {
@@ -4652,13 +5076,27 @@ fn execute_insert<'a>(
                 if ri & (CHUNK_ROWS - 1) == 0 {
                     stats.check_cancel()?;
                 }
+                // Keep `values` alive until `push_row` returns: text
+                // scalars borrow their String. DEFAULT cells skip
+                // evaluation entirely and carry the marker that makes
+                // `push_row` resolve the column's declared default.
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
-                    let vector = eval_expr(expr, &chunk)?;
-                    values.push(vector.get_value(0, dict));
+                    if matches!(expr, Expr::Default) {
+                        values.push(Value::Null); // placeholder, never read
+                    } else {
+                        let vector = eval_expr(expr, &chunk)?;
+                        values.push(vector.get_value(0, dict));
+                    }
                 }
-                let scalars: Vec<RawScalar<'_>> =
-                    values.iter().map(RawScalar::from_value).collect();
+                let mut scalars = Vec::with_capacity(row.len());
+                for (expr, value) in row.iter().zip(&values) {
+                    if matches!(expr, Expr::Default) {
+                        scalars.push(RawScalar::Default);
+                    } else {
+                        scalars.push(RawScalar::from_value(value));
+                    }
+                }
                 builder.push_row(&scalars)?;
             }
         }
@@ -4793,8 +5231,8 @@ fn insert_returning_result(
 //
 // A hand-written cursor parser for the ingest shape
 // `INSERT INTO t [(cols)] VALUES (...), (...)` with literal values
-// (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, typed strings)
-// and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
+// (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, DEFAULT, typed
+// strings) and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
 // else (expressions, RETURNING, ON CONFLICT, INSERT ... SELECT,
 // subqueries) returns `None` and the caller falls back to the AST
 // path, preserving its exact semantics and errors.
@@ -4822,9 +5260,15 @@ pub(crate) enum FastText {
 #[derive(Debug, Clone)]
 pub(crate) enum FastValue {
     Null,
+    /// The bare SQL `DEFAULT` keyword in a VALUES cell.
+    Default,
     Bool(bool),
     Long(i64),
+    /// N5: `Decimal` canonicalises zero to unsigned, so a literal such as
+    /// `-0.0` needs its sign carried explicitly to store IEEE -0.0 bits.
     Float(f64),
+    /// N5 (D4): a decimal/exponent literal is `numeric`, not float8.
+    Numeric(Decimal),
     Text(FastText),
     Param(usize),
     Cast(Box<FastValue>, FastCast),
@@ -5123,13 +5567,22 @@ impl<'a> FastCursor<'a> {
             .chars()
             .filter(|c| *c != '_')
             .collect();
-        if is_float {
-            raw.parse::<f64>().ok().map(FastValue::Float)
-        } else {
-            match raw.parse::<i64>() {
-                Ok(n) => Some(FastValue::Long(n)),
-                Err(_) => raw.parse::<f64>().ok().map(FastValue::Float),
+        // N5 / D4: mirror `plan::number_literal` so a bare decimal or
+        // exponent literal reaching the fast INSERT template is numeric
+        // (with PG's half-away rounding on integer targets) rather than
+        // float8 (ties-to-even). In-range integers stay `Long`.
+        if !is_float {
+            if let Ok(n) = raw.parse::<i64>() {
+                return Some(FastValue::Long(n));
             }
+        }
+        let d = Decimal::parse(&raw).ok()?;
+        if raw.starts_with('-') && d.is_zero() {
+            // Decimal normalises -0 to +0; preserve the literal's sign so
+            // the stored DOUBLE matches str::parse::<f64> bit-for-bit.
+            Some(FastValue::Float(-0.0))
+        } else {
+            Some(FastValue::Numeric(d))
         }
     }
 
@@ -5313,6 +5766,7 @@ impl<'a> FastCursor<'a> {
                 let lw = w.to_ascii_lowercase();
                 match lw.as_str() {
                     "null" => FastValue::Null,
+                    "default" => FastValue::Default,
                     // Only TRUE/FALSE are bare-word boolean literals,
                     // matching the AST parser (and PostgreSQL, where
                     // yes/on/y/t/... are column references). The
@@ -5442,7 +5896,7 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
                 _ => return None,
             }
         }
-        // `VALUES (DEFAULT, ...)` and empty rows fall back.
+        // Empty rows fall back to the AST path for its error message.
         if row.is_empty() {
             return None;
         }
@@ -5489,8 +5943,8 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
 }
 
 fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<'a>> {
-    if matches!(raw, RawScalar::Null) {
-        return Ok(RawScalar::Null);
+    if matches!(raw, RawScalar::Null | RawScalar::Default) {
+        return Ok(raw);
     }
     match kind {
         FastCast::Bool => match &raw {
@@ -5635,9 +6089,11 @@ fn eval_fast_value<'a>(
 ) -> Result<RawScalar<'a>> {
     Ok(match template {
         FastValue::Null => RawScalar::Null,
+        FastValue::Default => RawScalar::Default,
         FastValue::Bool(b) => RawScalar::Bool(*b),
         FastValue::Long(n) => RawScalar::Long(*n),
         FastValue::Float(f) => RawScalar::Float(*f),
+        FastValue::Numeric(d) => RawScalar::Numeric(d.clone()),
         // Borrow the statement's literal bytes (or the rare unescaped
         // copy) instead of cloning a String per text field per row.
         FastValue::Text(FastText::Borrowed(a, b)) => RawScalar::Text(&sql[*a..*b]),
@@ -8344,6 +8800,9 @@ fn kern_count_star(
             MaskPred::All => len as u64,
             MaskPred::Tri(m) => m.iter().filter(|&&t| t == 1).count() as u64,
             MaskPred::Pred(_) => count_star_pred(mask, len),
+            MaskPred::Deleted(state, base) => {
+                (len - (state.deleted_below(*base + len) - state.deleted_below(*base))) as u64
+            }
         };
         match acc_at(accs, di)? {
             Acc::Count(n) => *n += add,
@@ -8540,6 +8999,46 @@ fn kern_sum_float_slice(
             _ => return Err(internal_err("float sum accumulator mismatch")),
         }
         return Ok(());
+    }
+    if gids.is_none() {
+        if let MaskPred::Deleted(state, base) = mask {
+            // Tombstone-only full scan: keep the four-lane unrolled
+            // reduction so adding one cache-resident bitmap test per row
+            // stays within the §3.5 ≤1.2× budget at 50% deleted. The
+            // select is branchless (tombstone outcomes are data-random).
+            let s = &slice[..len.min(slice.len())];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+            let (chunks, remainder) = s.as_chunks::<4>();
+            for (ci, &[a, b, c, d]) in chunks.iter().enumerate() {
+                let r = *base + ci * 4;
+                let va = !state.is_deleted(r) && !a.is_nan();
+                let vb = !state.is_deleted(r + 1) && !b.is_nan();
+                let vc = !state.is_deleted(r + 2) && !c.is_nan();
+                let vd = !state.is_deleted(r + 3) && !d.is_nan();
+                s0 += if va { a } else { 0.0 };
+                s1 += if vb { b } else { 0.0 };
+                s2 += if vc { c } else { 0.0 };
+                s3 += if vd { d } else { 0.0 };
+                n0 += u64::from(va);
+                n1 += u64::from(vb);
+                n2 += u64::from(vc);
+                n3 += u64::from(vd);
+            }
+            for (j, &v) in remainder.iter().enumerate() {
+                let ok = !state.is_deleted(*base + chunks.len() * 4 + j) && !v.is_nan();
+                s0 += if ok { v } else { 0.0 };
+                n0 += u64::from(ok);
+            }
+            match acc_at(accs, di)? {
+                Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                    *s += (s0 + s1) + (s2 + s3);
+                    *n += n0 + n1 + n2 + n3;
+                }
+                _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
     }
     if gids.is_none() && !mask.is_all() {
         // Filtered ungrouped sum: local accumulator, one store, and a
@@ -11668,6 +12167,40 @@ fn gather_result_columns(
     Ok(out)
 }
 
+/// Copy rows `[start, start+n)` of `rs` into a standalone `ResultSet`.
+/// The pending batch is index-addressed (never drained from the front):
+/// `Vec::drain(..n)` would shift the whole remaining batch on every
+/// emitted chunk and dominated large scans.
+fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
+    use crate::ResultColumn as RC;
+    let end = start.saturating_add(n).min(rs.row_count());
+    let columns = rs
+        .columns
+        .iter()
+        .map(|col| match col {
+            RC::Bool(v) => RC::Bool(v[start..end].to_vec()),
+            RC::Short(v) => RC::Short(v[start..end].to_vec()),
+            RC::Int(v) => RC::Int(v[start..end].to_vec()),
+            RC::Long(v) => RC::Long(v[start..end].to_vec()),
+            RC::Real(v) => RC::Real(v[start..end].to_vec()),
+            RC::Float(v) => RC::Float(v[start..end].to_vec()),
+            RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
+            RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
+            RC::Text(v) => RC::Text(v[start..end].to_vec()),
+            RC::Symbol { ids, symbols, len } => RC::Symbol {
+                ids: ids[start..end].to_vec(),
+                symbols: symbols.clone(),
+                len: *len,
+            },
+        })
+        .collect();
+    ResultSet {
+        column_names: rs.column_names.clone(),
+        columns,
+        column_types: rs.column_types.clone(),
+    }
+}
+
 /// Drop `offset` rows from every column and cap at `limit`.
 fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<usize>) {
     for col in cols.iter_mut() {
@@ -13500,6 +14033,10 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Long(x) => *x,
                     Value::Float(f) => *f as i64,
+                    // N5: a numeric literal used as e.g. a LEAD/LAG
+                    // default against a float/int window must still
+                    // convert, not silently become NULL.
+                    Value::Numeric(d) => decimal_to_i64_round(d).unwrap_or(LONG_NULL),
                     _ => LONG_NULL,
                 })
                 .collect(),
@@ -13509,6 +14046,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Float(f) => f64::from(*f as f32),
                     Value::Long(x) => f64::from(*x as f32),
+                    Value::Numeric(d) => f64::from(d.to_f64() as f32),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -13518,6 +14056,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Float(f) => *f,
                     Value::Long(x) => *x as f64,
+                    Value::Numeric(d) => d.to_f64(),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -18260,9 +18799,11 @@ fn rewrite_expr(
         }
     }
     Ok(match expr {
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Window { .. } => {
-            expr.clone()
-        }
+        Expr::Literal(_)
+        | Expr::Default
+        | Expr::Column { .. }
+        | Expr::Aggregate { .. }
+        | Expr::Window { .. } => expr.clone(),
         Expr::ScalarSubquery { plan, ty } => {
             let rs = execute_query(engine, plan, dict, now_ns, stats)?;
             let rows = rs.rows();
@@ -24178,11 +24719,507 @@ impl CopyOutScanner {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SELECT streaming scan (bounded memory, both protocols)
+// ---------------------------------------------------------------------------
+
+/// Bounded-memory, partition-by-partition scanner for the simple
+/// single-table SELECT shape (projection + WHERE + LIMIT/OFFSET) used by
+/// the pgwire SELECT path.
+///
+/// This is the same consistent-snapshot design as [`CopyOutScanner`]:
+/// the constructor acquires one snapshot of every scanned partition
+/// under a single publish-read hold and maps every referenced column
+/// up front, so a concurrent SEAL/ALTER/DROP cannot invalidate the scan
+/// and a slow consumer never holds a publish lock. `next_chunk` runs
+/// the ordinary projection/filter kernels over one bounded row range
+/// and applies the statement's global OFFSET/LIMIT across chunks,
+/// returning an owned `ResultSet` for just that range.
+/// Bounded portion of one partition's index-pruned selection. Ranges
+/// come from ts/parted pruning; positions come from a grouped-symbol
+/// gather. Each becomes exactly one `run_select` task.
+#[derive(Clone)]
+enum StreamUnit {
+    Range(std::ops::Range<usize>),
+    Positions(Vec<u32>),
+}
+
+/// Consecutive scan units handed to one `run_select` call. Keeping
+/// more than one in flight gives rayon the same parallel task pool the
+/// materialised path uses, while the emitted `ResultSet` stays bounded
+/// by `BATCH_UNITS * chunk_rows` rows.
+const STREAM_SCAN_BATCH_UNITS: usize = 16;
+
+pub struct SelectStreamScanner {
+    /// Effective plan: a WHERE fully enforced by the index selections
+    /// is stripped (exactly as in the materialised executor), and
+    /// LIMIT/OFFSET are applied globally by this scanner, not per unit.
+    plan: SelectPlan,
+    dict: Arc<SymSnapshot>,
+    now_ns: i64,
+    token: Option<Arc<CancelToken>>,
+    snapshots: Vec<super::catalog::DiskSnapshot>,
+    /// Ordered `(source, unit)` scan units in row order (partition
+    /// order, then selection order) — the order `run_select` finalises.
+    units: Vec<(usize, StreamUnit)>,
+    unit_idx: usize,
+    /// Max rows emitted per `next_chunk` call (the bounded chunk).
+    chunk_rows: usize,
+    offset: usize,
+    limit: Option<usize>,
+    rows_skipped: usize,
+    rows_taken: usize,
+    /// Remainder of the most recent parallel batch, emitted a bounded
+    /// chunk at a time; `pending_row` indexes into it without draining.
+    pending: Option<ResultSet>,
+    pending_row: usize,
+    done: bool,
+}
+
+impl SelectStreamScanner {
+    /// The simple projection + WHERE (+ optional LIMIT/OFFSET) shape
+    /// over a single on-disk table can be streamed. Everything that
+    /// needs the whole relation (ORDER BY, GROUP BY, DISTINCT,
+    /// aggregates, joins, windows, SAMPLE BY, LATEST ON) must
+    /// materialise and goes through the existing SELECT path.
+    pub fn supports(plan: &SelectPlan) -> bool {
+        plan.source.is_none()
+            && plan.table.is_some()
+            && !plan.is_aggregate
+            && plan.group_by.is_empty()
+            && plan.having.is_none()
+            && plan.aggregates.is_empty()
+            && !plan.distinct
+            && plan.order_by.is_empty()
+            && plan.windows.is_empty()
+            && plan.sample_by.is_none()
+            && plan.latest_on.is_none()
+    }
+
+    pub fn new(
+        engine: Arc<crate::Engine>,
+        plan: SelectPlan,
+        dict: Arc<SymSnapshot>,
+        now_ns: i64,
+        token: Option<Arc<CancelToken>>,
+        chunk_rows: usize,
+    ) -> Result<Self> {
+        if !Self::supports(&plan) {
+            return Err(Error::Unsupported(
+                "SELECT cannot stream this query shape".to_string(),
+            ));
+        }
+        if plan.limit == Some(0) {
+            // Still build the snapshots below so a zero-limit query
+            // observes the same table-existence/DDL errors as the
+            // materialised path; the scan itself emits no chunks.
+        }
+        let handle = engine.lookup_table(plan.table.as_deref().unwrap_or(""))?;
+        let all_dates = handle.list_dates()?;
+        let pruning = prune_partitions(&plan, handle.designated_ts_index(), dict.as_ref(), now_ns);
+        let scanned_dates: Vec<Date> = if pruning.unknown_symbol {
+            Vec::new()
+        } else {
+            all_dates
+                .iter()
+                .copied()
+                .filter(|date| date_in_pruning(*date, &pruning))
+                .collect()
+        };
+        if handle.is_in_memory() {
+            return Err(Error::Unsupported(
+                "SELECT cannot stream an in-memory table".to_string(),
+            ));
+        }
+        let mut snapshots = Vec::with_capacity(scanned_dates.len());
+        for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+            let snap = snap?;
+            // Map the columns now: ALTER, SEAL or DROP may remove a
+            // partition's files before the scan reaches it.
+            for &idx in &plan.referenced_columns {
+                if let Some(column) = plan.schema.get(idx) {
+                    snap.partition.column(&column.name)?;
+                }
+            }
+            snapshots.push(snap);
+        }
+
+        // Build the very same index-pruned selections the materialised
+        // executor uses. Previously the scanner walked full row ranges
+        // one 4096-row chunk at a time, so a grouped-symbol or ts-ranged
+        // filter scanned every row and ran a single rayon task per call:
+        // measurably slower than the materialised path. Now the pruned
+        // positions/ranges become bounded units that `next_chunk`
+        // executes in parallel batches.
+        let sources: Vec<PartitionSource<'_>> = snapshots
+            .iter()
+            .map(|snap| PartitionSource::Disk {
+                partition: snap.partition.as_ref(),
+                row_count: snap.row_count,
+                deleted: snap.deleted.clone(),
+            })
+            .collect();
+        let conjuncts = where_conjuncts(&plan);
+        let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
+            .iter()
+            .zip(scanned_dates.iter())
+            .map(|(source, date)| {
+                attr_selection(
+                    &handle,
+                    *date,
+                    &plan.schema,
+                    source,
+                    handle.designated_ts_index(),
+                    &pruning,
+                    &conjuncts,
+                    dict.as_ref(),
+                    now_ns,
+                    engine.use_attributes(),
+                )
+            })
+            .unzip();
+        // Tombstones inside a selection widen it to the full partition
+        // range and clear the enforced mask, exactly as in execute_select.
+        for ((sel, mask), source) in sels
+            .iter_mut()
+            .zip(sel_masks.iter_mut())
+            .zip(sources.iter())
+        {
+            if selection_intersects_deleted(source, sel) {
+                *sel = SourceSelection::Range(0..source.row_count());
+                for m in mask.iter_mut() {
+                    *m = false;
+                }
+            }
+        }
+        let mut plan = plan;
+        if all_conjuncts_enforced(&plan, &conjuncts, &sel_masks, false) {
+            plan.where_expr = None;
+        }
+        let offset = plan.offset;
+        let limit = plan.limit;
+        plan.offset = 0;
+        plan.limit = None;
+
+        let unit_rows = chunk_rows.max(1);
+        let mut units = Vec::new();
+        for (source_idx, sel) in sels.iter().enumerate() {
+            match sel {
+                SourceSelection::Range(range) => {
+                    let mut start = range.start;
+                    while start < range.end {
+                        let end = (start + unit_rows).min(range.end);
+                        units.push((source_idx, StreamUnit::Range(start..end)));
+                        start = end;
+                    }
+                }
+                SourceSelection::Ranges(ranges) => {
+                    for range in ranges {
+                        let mut start = range.start;
+                        while start < range.end {
+                            let end = (start + unit_rows).min(range.end);
+                            units.push((source_idx, StreamUnit::Range(start..end)));
+                            start = end;
+                        }
+                    }
+                }
+                SourceSelection::Positions(positions) => {
+                    for chunk in positions.chunks(unit_rows) {
+                        units.push((source_idx, StreamUnit::Positions(chunk.to_vec())));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            plan,
+            dict,
+            now_ns,
+            token,
+            snapshots,
+            units,
+            unit_idx: 0,
+            chunk_rows: unit_rows,
+            offset,
+            limit,
+            rows_skipped: 0,
+            rows_taken: 0,
+            pending: None,
+            pending_row: 0,
+            done: false,
+        })
+    }
+
+    /// Next bounded result chunk, or `None` when the scan is complete.
+    /// Statement timeout / CancelRequest is checked between chunks.
+    pub fn next_chunk(&mut self) -> Result<Option<ResultSet>> {
+        check_token(self.token.as_deref())?;
+        if self.limit == Some(0) {
+            self.done = true;
+            self.pending = None;
+            return Ok(None);
+        }
+        loop {
+            // Emit the current parallel batch in bounded pieces before
+            // starting the next one (index copy, no front-drain).
+            if let Some(pending) = self.pending.as_ref() {
+                if self.pending_row < pending.row_count() {
+                    let out = clone_result_slice(pending, self.pending_row, self.chunk_rows);
+                    self.pending_row += out.row_count();
+                    return Ok(Some(out));
+                }
+            }
+            self.pending = None;
+            self.pending_row = 0;
+            if self.done || self.unit_idx >= self.units.len() {
+                self.done = true;
+                return Ok(None);
+            }
+            // One run_select call runs all units of this batch in
+            // parallel and finalises them in source/unit order, so the
+            // streamed row order is identical to the materialised one.
+            let batch = STREAM_SCAN_BATCH_UNITS.min(self.units.len() - self.unit_idx);
+            let sources: Vec<PartitionSource<'_>> = self
+                .snapshots
+                .iter()
+                .map(|snap| PartitionSource::Disk {
+                    partition: snap.partition.as_ref(),
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                })
+                .collect();
+            let mut ranges: Vec<Vec<std::ops::Range<usize>>> =
+                (0..sources.len()).map(|_| Vec::new()).collect();
+            let mut positions: Vec<Vec<u32>> = (0..sources.len()).map(|_| Vec::new()).collect();
+            for (source_idx, unit) in &self.units[self.unit_idx..self.unit_idx + batch] {
+                match unit {
+                    StreamUnit::Range(r) => ranges[*source_idx].push(r.clone()),
+                    StreamUnit::Positions(p) => positions[*source_idx].extend_from_slice(p),
+                }
+            }
+            let sels: Vec<SourceSelection> = (0..sources.len())
+                .map(|i| {
+                    if !positions[i].is_empty() {
+                        SourceSelection::Positions(std::mem::take(&mut positions[i]))
+                    } else if !ranges[i].is_empty() {
+                        SourceSelection::Ranges(std::mem::take(&mut ranges[i]))
+                    } else {
+                        SourceSelection::Range(0..0)
+                    }
+                })
+                .collect();
+            let mut stats = ExecStats {
+                cancel_token: self.token.clone(),
+                ..ExecStats::default()
+            };
+            stats.check_cancel()?;
+            let mut rs = run_select(
+                &self.plan,
+                &sources,
+                Some(&sels),
+                &self.dict,
+                self.now_ns,
+                &mut stats,
+            )?;
+            self.unit_idx += batch;
+
+            // Global OFFSET/LIMIT across batches. The streamed shape has
+            // no ORDER BY, so row order is partition order then selection
+            // order — identical to the materialised executor's finalisation.
+            let available = rs.row_count();
+            let skip = self.offset.saturating_sub(self.rows_skipped).min(available);
+            self.rows_skipped += skip;
+            let kept = available - skip;
+            let take = match self.limit {
+                Some(l) => l.saturating_sub(self.rows_taken).min(kept),
+                None => kept,
+            };
+            slice_result_columns(&mut rs.columns, skip, Some(take));
+            self.rows_taken += take;
+            if self.limit.is_some_and(|l| self.rows_taken >= l) {
+                self.done = true;
+            }
+            if take == 0 {
+                // WHERE filtered everything, or OFFSET is still eating
+                // rows: try the next batch.
+                continue;
+            }
+            self.pending = Some(rs);
+            self.pending_row = 0;
+            // Loop back to emit this batch in bounded chunks.
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Plan a simple SELECT exactly as the pg SELECT streaming path does.
+    fn stream_select_plan(
+        engine: &Arc<crate::Engine>,
+        sql: &str,
+    ) -> (SelectPlan, Arc<SymSnapshot>, i64) {
+        let (stmt, extras) = engine.parse_one(sql).expect("parse");
+        let cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+            extras,
+        )));
+        let plan = crate::sql::plan::plan_statement(engine, &stmt, cursor.clone()).expect("plan");
+        crate::sql::ts_syntax::lock_cursor(&cursor)
+            .finish()
+            .expect("cursor finish");
+        match plan {
+            crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+                crate::sql::plan::QueryPlan::Select(sel) => (
+                    sel.as_ref().clone(),
+                    engine.symbol_snapshot(),
+                    crate::sql::value::now_ns(),
+                ),
+                other => panic!("not a single select: {other:?}"),
+            },
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    fn seed_stream_table(engine: &Arc<crate::Engine>) {
+        engine
+            .execute(
+                "CREATE TABLE ss (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        for day in 11..=12 {
+            let vals = (0..12usize)
+                .map(|i| {
+                    format!(
+                        "('2026-12-{day:02} 10:{:02}:00', 'S{}', {}.0, {})",
+                        i / 5,
+                        i % 3,
+                        i % 3,
+                        i
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .execute(&format!("INSERT INTO ss VALUES {vals}"))
+                .expect("seed");
+        }
+        // A tombstone so WHERE-over-deleted rows is exercised too.
+        engine
+            .execute("DELETE FROM ss WHERE qty = 4")
+            .expect("delete");
+    }
+
+    /// Chunked streaming with global OFFSET/LIMIT yields exactly the
+    /// rows of the fully materialised executor, for every chunk size.
+    #[test]
+    fn select_stream_matches_materialized_with_offset_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        seed_stream_table(&engine);
+
+        for sql in [
+            "SELECT ts, sym, px, qty FROM ss",
+            "SELECT ts, px FROM ss WHERE px >= 1.5",
+            "SELECT qty FROM ss WHERE sym = 'S1' LIMIT 5",
+            "SELECT qty FROM ss OFFSET 7",
+            "SELECT px, qty FROM ss WHERE qty >= 2 LIMIT 6 OFFSET 3",
+            "SELECT qty FROM ss LIMIT 0",
+            "SELECT qty FROM ss OFFSET 1000",
+        ] {
+            let expected = match engine.execute(sql).expect("materialized") {
+                crate::QueryResult::Rows(rs) => rs.rows(),
+                other => panic!("{other:?}"),
+            };
+            let (sel, dict, now) = stream_select_plan(&engine, sql);
+            for chunk_rows in [1usize, 3, 7, 1000] {
+                let mut scanner = SelectStreamScanner::new(
+                    engine.clone(),
+                    sel.clone(),
+                    dict.clone(),
+                    now,
+                    None,
+                    chunk_rows,
+                )
+                .expect("scanner");
+                let mut actual = Vec::new();
+                let mut chunks = 0usize;
+                while let Some(rs) = scanner.next_chunk().expect("chunk") {
+                    assert!(rs.row_count() <= chunk_rows, "bounded chunk");
+                    actual.extend(rs.rows());
+                    chunks += 1;
+                }
+                assert_eq!(
+                    actual, expected,
+                    "{sql} / chunk_rows={chunk_rows} ({chunks} chunks)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_stream_rejects_full_result_shapes_and_honours_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        seed_stream_table(&engine);
+        for sql in [
+            "SELECT px FROM ss ORDER BY px",
+            "SELECT sym, SUM(px) FROM ss GROUP BY sym",
+            "SELECT DISTINCT sym FROM ss",
+            "SELECT COUNT(*) FROM ss",
+        ] {
+            let (sel, _, _) = stream_select_plan(&engine, sql);
+            assert!(!SelectStreamScanner::supports(&sel), "{sql}");
+        }
+        let (sel, dict, now) = stream_select_plan(&engine, "SELECT qty FROM ss");
+        assert!(SelectStreamScanner::supports(&sel));
+        let token = Arc::new(crate::CancelToken::new());
+        token.cancel();
+        let mut scanner = SelectStreamScanner::new(engine.clone(), sel, dict, now, Some(token), 1)
+            .expect("scanner");
+        assert!(scanner.next_chunk().is_err(), "cancelled SELECT must stop");
+    }
+
+    /// A statement's columns are mapped at scanner construction, so a
+    /// concurrent SEAL/ALTER/DROP (including on partitions not yet
+    /// reached) cannot break the in-flight scan.
+    #[test]
+    fn select_stream_survives_concurrent_ddl() {
+        for ddl in [
+            "ALTER TABLE ss DROP COLUMN px",
+            "ALTER TABLE ss ALTER COLUMN qty TYPE DOUBLE",
+            "SEAL TABLE ss",
+            "DROP TABLE ss",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+            seed_stream_table(&engine);
+            let (sel, dict, now) =
+                stream_select_plan(&engine, "SELECT ts, sym, qty FROM ss WHERE qty >= 0");
+            let mut scanner =
+                SelectStreamScanner::new(engine.clone(), sel, dict, now, None, 1).expect("scanner");
+            let mut rows = scanner
+                .next_chunk()
+                .expect("first")
+                .expect("row")
+                .row_count();
+            // Vacuum tombstones first: ALTER/DROP refuse them until the
+            // partition is sealed. SEAL is itself one of the DDLs under
+            // test and remains safe as a no-op here.
+            engine.execute("SEAL TABLE ss").expect("seal before ddl");
+            engine.execute(ddl).expect(ddl);
+            loop {
+                match scanner.next_chunk() {
+                    Ok(Some(rs)) => rows += rs.row_count(),
+                    Ok(None) => break,
+                    Err(e) => panic!("after {ddl}: {e}"),
+                }
+            }
+            // 2 days x 12 rows, minus the two tombstoned qty=4 rows.
+            assert_eq!(rows, 22, "after {ddl}");
+        }
+    }
 
     /// Design §5.1 on the single SQL/COPY ingest point: writing a
     /// type's minimum (or anything out of range) errors `22003`
@@ -24819,6 +25856,65 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_only_full_scan_uses_bitmap_and_keeps_appended_tail() {
+        // The no-WHERE full scan (count(*), sum(px)) must consult the
+        // tombstone bitmap directly through `MaskPred::Deleted`, hide
+        // only rows below `snapshot_end`, and keep rows appended after
+        // the DELETE snapshot (physical rows >= snapshot_end) visible.
+        const N: usize = 40;
+        const SNAPSHOT_END: usize = 30; // 30 snapshotted + 10 appended rows
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            let mut values = String::new();
+            for i in 0..N {
+                values.push_str(&format!(
+                    "('2026-12-11 10:{:02}:{:02}', {}.0),",
+                    i / 60,
+                    i % 60,
+                    i + 1
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            scan = tomb_scan_nums(&engine, "SELECT px FROM t");
+        }
+        assert_eq!(scan.len(), N);
+        // Delete three physical rows inside the snapshot universe.
+        let deleted_rows = [2usize, 7, 19];
+        tomb_write(&root, "2026.12.11", "t", 950, SNAPSHOT_END, &deleted_rows);
+        let engine = crate::Engine::open(&root).expect("reopen");
+
+        // Live rows: all 40 minus the 3 tombstones. The 10 rows appended
+        // beyond snapshot_end (physical 30..40, px 31..40) are visible:
+        // is_deleted(row >= snapshot_end) is false and deleted_below caps
+        // at snapshot_end, so neither the sum nor the count hides them.
+        let expected_count = N - deleted_rows.len();
+        let expected_sum: i64 = (1..=N as i64)
+            .filter(|id| !deleted_rows.contains(&((*id - 1) as usize)))
+            .sum();
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(&expected_count.to_string())]],
+            "count(*) must use the bitmap-backed full scan"
+        );
+        assert_eq!(
+            tomb_text(&engine, "SELECT sum(px) FROM t"),
+            vec![vec![tomb_some(&expected_sum.to_string())]],
+            "sum(px) full scan must skip tombstones, keep appended tail"
+        );
+        // A fused predicate with tombstones present still materialises
+        // the tri mask and returns the correct live subset.
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*), sum(px) FROM t WHERE px >= 30.0"),
+            vec![vec![tomb_some("11"), tomb_some("385")]]
+        );
+    }
+
+    #[test]
     fn whole_mode_tombstone_hides_entire_partition() {
         use crate::partition::{current_layout_desc, live_generation_name, DeletedPointer};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -24942,6 +26038,44 @@ mod tests {
             scan,
             "deleted rows stay deleted across restart"
         );
+    }
+
+    #[test]
+    fn delete_fused_predicate_matches_tri_semantics_including_nulls() {
+        // A single comparison takes the fused `FusedPred` path in both
+        // the DELETE scan (`where_mask_pred`) and the SELECT aggregate
+        // kernel (§19 scan budget). Verify the reused path keeps exactly
+        // the rows `eval_tri == 1` would: NULL/NaN rows never match, a
+        // symbol predicate matches, successor bitmaps subtract already
+        // deleted rows, and a repeat DELETE is a no-op (§2.2).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', NULL), \
+                 ('2026-12-11 10:00:01', 'A', 10.0), \
+                 ('2026-12-11 10:00:02', 'B', 20.0), \
+                 ('2026-12-11 10:00:03', 'B', 30.0), \
+                 ('2026-12-11 10:00:04', 'C', 40.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE sym = 'C'"), 1);
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 2);
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 0);
+            assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t WHERE px < 20.0"),
+                vec![10]
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
     }
 
     #[test]
@@ -25639,5 +26773,98 @@ mod tests {
             vec![1, 3, 4],
             "restored backup keeps the deletion (§14.1)"
         );
+    }
+
+    /// Manual read-speed benchmark (review item 1). Seeds a sealed,
+    /// CLUSTER BY, 50M-row table over five days and times the original
+    /// materialised executor (`Engine::execute`) against the streaming
+    /// scanner on each review shape. "Before" is the materialised
+    /// column — the engine path is unchanged by the streaming patch —
+    /// and "after" is the scanner column.
+    ///
+    /// Run (release, exclusive lock):
+    ///   flock -x ~/bench/bench.lock cargo test --release --all-features \
+    ///     --lib select_stream_read_speed_50m -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual 50M-row read-speed benchmark"]
+    fn select_stream_read_speed_50m() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE big (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, pad TEXT) CLUSTER BY (sym)")
+            .expect("create");
+        // Five days x 10M rows, sealed so CLUSTER BY / parted indexes
+        // are fully materialised on disk.
+        for day in 11..=15u32 {
+            for base in (0usize..10_000_000).step_by(100_000) {
+                let vals = (base..base + 100_000)
+                    .map(|i| {
+                        format!(
+                            "('2026-12-{day:02} {:02}:{:02}:{:02}', 'S{}', {}.0, {}, 'pad')",
+                            (i / 3600) % 24,
+                            (i / 60) % 60,
+                            i % 60,
+                            i % 20,
+                            i % 4,
+                            i
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                engine
+                    .execute(&format!("INSERT INTO big VALUES {vals}"))
+                    .unwrap_or_else(|e| panic!("seed day {day} base {base}: {e}"));
+            }
+            eprintln!("seeded day {day}");
+        }
+        engine.execute("SEAL TABLE big").expect("seal");
+
+        let shapes = [
+            (
+                "WHERE sym = 'S0'",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE sym = 'S0'",
+            ),
+            (
+                "WHERE sym IN (...) + ts range",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE sym IN ('S0','S1','S2') AND ts >= '2026-12-13' AND ts < '2026-12-14'",
+            ),
+            (
+                "filter matches almost nothing",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE qty = 999999999",
+            ),
+            (
+                "filter matches almost everything",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE qty >= 0",
+            ),
+            ("plain SELECT *", "SELECT * FROM big"),
+            ("SELECT * LIMIT 10", "SELECT * FROM big LIMIT 10"),
+        ];
+        eprintln!(
+            "shape | materialized_ms | streamed_ms | stream/materialized | mat_rows | stream_rows"
+        );
+        for (name, sql) in shapes {
+            let t0 = Instant::now();
+            let mat_rows = match engine.execute(sql).expect("materialised query") {
+                crate::QueryResult::Rows(rs) => rs.row_count(),
+                _ => 0,
+            };
+            let mat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let (plan, dict, now) = stream_select_plan(&engine, sql);
+            let mut scanner = SelectStreamScanner::new(engine.clone(), plan, dict, now, None, 4096)
+                .expect("scanner");
+            let t0 = Instant::now();
+            let mut stream_rows = 0usize;
+            while let Some(rs) = scanner.next_chunk().expect("chunk") {
+                stream_rows += rs.row_count();
+            }
+            let stream_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "{name} | {mat_ms:.1} | {stream_ms:.1} | {:.2}x | {mat_rows} | {stream_rows}",
+                stream_ms / mat_ms
+            );
+            assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
+        }
     }
 }
