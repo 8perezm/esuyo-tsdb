@@ -37,10 +37,15 @@ fn disk_engine(root: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
     (Arc::new(engine), state)
 }
 
+/// The cap on live subscriptions is shared by the whole process, and
+/// these tests run in parallel: the default of 16 is not enough.
+const TEST_SUBSCRIBERS: usize = 256;
+
 async fn server_with(engine: Arc<Engine>) -> (SocketAddr, ServerHandle) {
     let cfg = PgConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
         auth: AuthMode::Trust,
+        subscription_max_producers: TEST_SUBSCRIBERS,
         ..Default::default()
     };
     let server = start(engine, cfg).await.expect("start server");
@@ -54,6 +59,7 @@ async fn server_with_chunk(engine: Arc<Engine>, chunk_rows: usize) -> (SocketAdd
         listen: "127.0.0.1:0".parse().expect("listen"),
         auth: AuthMode::Trust,
         copy_chunk_rows: chunk_rows,
+        subscription_max_producers: TEST_SUBSCRIBERS,
         ..Default::default()
     };
     let server = start(engine, cfg).await.expect("start server");
