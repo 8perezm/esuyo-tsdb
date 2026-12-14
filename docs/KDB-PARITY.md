@@ -75,7 +75,7 @@ syntax itself is called out as missing.
 |---|---|---|
 | Splayed / partitioned tables | **present** | One directory per UTC day per table, one flat little-endian file per column, mmap per column (`src/lib.rs:1-13`, `README.md` §On-disk layout, `src/partition.rs`). This is the HDB shape. |
 | Attributes (`s`, `g`, `p`, `u`) | **partial** | Persisted `sorted` flag (`.attrs`), `grouped` symbol index (`.gidx`), and `parted` slice index (`.parted`) in `src/attributes.rs:1-14`; SQL `ALTER TABLE SET/DROP SORTED|GROUPED` in `src/sql/plan.rs:206-227`, `CLUSTER BY` in `plan.rs`; exercised by `tests/schema_alter.rs:357` and `tests/cluster_sql.rs`. Attribute-aware scans in `src/sql/catalog.rs`. No user-visible `u`nique attribute; attributes are engine-maintained, not q-style `x` syntax. |
-| Compression (on-disk block compression) | **missing** | No codec anywhere in `src/` — the only `attcompression` hits are a catalog column stub (`src/sql/pg_catalog_schema.rs:17`, `src/sql/pg_compat.rs:5385`). Column files are raw fixed-width. |
+| Compression (on-disk block compression) | **present (library-closed partitions)** | `src/compress/` (bit-pack, delta, dictionary, LZ4 blocks) and `src/compression.rs` encode closed partitions into an immutable `.compression` generation; `COMPRESS TABLE [t] [FOR DATE '…']` is a SQL statement (`src/sql/ts_syntax.rs`, `src/sql/exec.rs`), covered by `tests/compression_sql.rs` and `docs/design/COMPRESSION.md`. Eligibility requires a `.closed` marker, which only the Rust library API `Table::close_partition` writes — there is no SQL `CLOSE` statement, so a SQL-only client cannot currently reach it (see `examples/combo_seed.rs`). |
 | Tiering (hot/warm/cold across devices) | **missing** | No storage-tier policy; "tier" hits in `src/` are numeric precision tiers and snapshot state. Only daily partitions plus `SEAL`/`CLOSE` (library API) exist — `docs/USER-GUIDE.md` §CLUSTER BY. |
 
 ## 4. Ingest and real-time subscription
@@ -122,9 +122,9 @@ syntax itself is called out as missing.
 
 1. **`docs/design/DELETE.md` said "DESIGN ONLY" / "There is no DELETE today".** False in this tree: `plan_delete` and both executors exist and are heavily tested (see above). Now corrected — the doc opens as IMPLEMENTED and covers `DELETE ... RETURNING`.
 2. **Docs said `ts + interval '1 day'` is unsupported.** Literal-interval folding to ns and `Timestamp ± integer` arithmetic are implemented. Now corrected: timestamp ± interval is documented as supported (verified on a non-empty column with psycopg); the real limits are literal intervals only, no interval column type, fixed-length day (86400 s), and bare `INTERVAL` expressions unsupported. Classified above as **partial**.
-3. **Compression appears only as a PostgreSQL catalog column name** (`attcompression`), not a storage feature — confirmed by searching all of `src/`.
+3. **Compression is implemented**, contrary to earlier notes that it was only the `attcompression` catalog stub. `src/compress/`, `src/compression.rs`, `COMPRESS TABLE` and `tests/compression_sql.rs` are all present. The real limitation is the missing SQL path to the required `.closed` marker.
 4. **`gen_random_uuid`/`uuid` are now fully implemented** (task #5 below): first-class type, evaluator, wire OID, sentinel and tests. Treat the old "name list only" observation as historical.
-5. **No window-join implementation exists**; `twj` identifiers in `pg_compat.rs` are unrelated (`TableWithJoins` walkers).
+5. **Window joins (`WINDOW JOIN` / `WJ1`) are implemented**, contrary to earlier notes that only unrelated `twj` walkers existed; see `tests/window_join.rs`, `tests/q11_window.rs` and `docs/USER-GUIDE.md`.
 
 ---
 
@@ -137,33 +137,34 @@ Cluster throughput tuning is explicitly **not** in this list (owner: best effort
 
 | # | Item | Why it matters (value) | Size | Risk | Dependencies | Primary files / lane |
 |---|---|---|---|---|---|---|
-| 1 | **Window join (`wj`/`wj1`)** — per-key time-interval joins over quotes/trades | Owner explicitly requires window joins; core to bars, VWAP-from-quotes, spread/impact studies | M–L | M — tie/interval semantics, NULL keys, layout equivalence | Reuse ASOF scan/partition machinery; no new storage | `src/sql/plan.rs`, `src/sql/exec.rs`, `tests/sql/timeseries.test`, `tests/ts_reference.rs` — **Lane A** (do not parallelise with #2) |
-| 2 | **Named financial aggregates**: `wavg`/VWAP, `percentile_cont`/`percentile_disc` | Canonical q vector aggregates; currently manual SQL / median-only | S–M | L–M — exact decimal accumulators, type/wire OIDs | Extend `AggFunc`; reuse Welford/generic paths | `src/sql/expr.rs`, `src/sql/plan.rs`, `src/sql/exec.rs`, `tests/sql/aggregates.test` — **Lane A** (conflicts with #1) |
+| 1 | **Window join (`wj`/`wj1`)** — per-key time-interval joins over quotes/trades — **DONE** | Owner requirement met: `WINDOW JOIN … RANGE BETWEEN …` with `WJ1`, prevailing rows, `TIME(...)`, `HAVING`; see `docs/USER-GUIDE.md` and `tests/window_join.rs` | M–L | M | — | Delivered in `src/sql/plan.rs`, `src/sql/exec.rs`, `tests/window_join.rs`, `tests/q11_window.rs` |
+| 2 | **Named financial aggregates**: `wavg`/VWAP, `percentile_cont`/`percentile_disc` — **DONE** | `vwap`, `wavg`, `weighted_sum`/`wsum`, `percentile_cont`/`percentile_disc` with exact decimal accumulators; see `docs/USER-GUIDE.md` and `tests/financial_aggregates.rs` | S–M | L–M | — | Delivered in `src/sql/expr.rs`, `src/sql/plan.rs`, `src/sql/exec.rs` |
 | 3 | **Live feed / pub-sub**: `COPY … WITH (SUBSCRIBE)` over WAL seq cursors | Owner explicitly requires real-time feeds; closes the tickerplant/RDB gap | L | **H** — concurrency, backpressure, replay semantics, wire protocol | WAL/repl stream, bounded channel used by streaming SELECT | **v1 delivered**: `src/sql/subscription.rs`, `src/pg/subscription.rs`, `src/pg/copy.rs`, `src/pg/mod.rs`, `src/sql/catalog.rs`, `src/repl/apply.rs`, `src/gateway/session.rs`, `tests/pubsub_*.rs`. Follow-ups: replica fan-out, in-band baseline rows, continuous queries. Wire `LISTEN`/`NOTIFY` deliberately remain unsupported — the feed is in-band COPY. |
 | 4 | **RDB-like rolling in-memory view** tied to the subscription feed | Makes "recent ticks" a first-class query target rather than a whole-DB in-memory mode | M | M | Depends on #3 | `src/sql/catalog.rs`, `src/sql/exec.rs`, `tests/` — **Lane C** |
 | 5 | **GUID/UUID column type** (+ wire OID, sentinel) — **DONE** | Order/trade IDs are GUIDs in many venues; small but blocks realistic schemas | S–M | M — sentinel/wire/client parity | None | Delivered: `src/uuid.rs`, `src/types.rs`, `src/sql/{plan,expr,exec,value,catalog,pg_compat}.rs`, `src/pg/{mod,copy}.rs`, `src/repl/{record,net}.rs`, `tests/uuid_types.rs`, `docs/design/UUID.md` — **Lane B** |
 | 6 | **DELETE parity polish**: `DELETE ... RETURNING`, docs correction for `docs/design/DELETE.md` — **DONE** | Owner hard requirement is met; remaining rough edge and stale-doc trap removed | S | L | None | Delivered: `src/sql/{plan,exec,pg_compat}.rs`, `src/pg/mod.rs`, `src/error.rs`, `tests/delete_returning*.rs`, `docs/{design/DELETE,USER-GUIDE,PROTOCOL}.md`, `README.md` — **Lane A** |
-| 7 | **Moving and fill functions**: `mavg`/`msum`-style moving aggregates, `deltas`, `ratios`, `fills` (forward fill) | Everyday tick-data cleaning and signal work | S–M | L | With #2 | `src/sql/expr.rs`, `src/sql/plan.rs`, `src/sql/exec.rs` — **Lane A** |
+| 7 | **Moving and fill functions**: `mavg`/`msum`-style moving aggregates, `deltas`, `ratios`, `fills` (forward fill) — **DONE** | Documented in `docs/USER-GUIDE.md` ("Moving and row-to-row window functions"); typed slice kernels in `src/sql/exec.rs` | S–M | L | — | Delivered |
 | 8 | **Reclaim deleted space** (DELETE design tasks 8/9, vacuum) | Deleted rows otherwise occupy disk and slow reads for good | M | M — crash safety, replication determinism | Background day sealing | `src/partition.rs`, `src/repl/apply.rs` — **Lane D** |
-| 9 | **Column compression** for closed partitions | kdb+ offers it and tick history is large | L | **H** — on-disk format, mmap read path | #8 (same rewrite path) | `src/table.rs`, `src/partition.rs`, `src/cluster.rs` — **Lane D** |
+| 9 | **Column compression** for closed partitions — **DONE** (see caveat in §2) | `src/compress/`, `src/compression.rs`, `COMPRESS TABLE` SQL, `tests/compression_sql.rs`. Caveat: only library-closed partitions are eligible; there is no SQL `CLOSE`, so a SQL-only client cannot compress yet. | L | **H** — on-disk format, mmap read path | — | Delivered |
 
-Notes on "needed for v1": #1 and #3 are the two explicit owner requirements not
-met today. #2 and #5 are small capability gaps that make financial schemas and
-queries natural. #4 is included because "intraday plus historical" implies a
-live recent-data tier; if the owner considers the existing open partition +
-in-memory mode sufficient, drop #4 (see owner questions). #6 is optional
-polish but the stale design doc should be corrected regardless.
+Notes on "needed for v1" (historical): items 1, 2, 3, 5, 6, 7 and 9 are all
+delivered in this tree — the table above is kept as a record of what was
+prioritised, not a to-do list. The remaining open item from this plan is #4
+(RDB-like rolling in-memory view); #8 (reclaiming deleted space) is handled by
+`SEAL`/`ALTER` rather than a `VACUUM` statement.
 
-DELETE statements are present and broadly tested. What remains is the
-`RETURNING` variant, documentation, read speed with tombstones, and reclaiming
-space (#8).
+DELETE (including `RETURNING`) is present and broadly tested; tombstone reads
+and space reclamation on seal/ALTER are covered by `tests/delete_*.rs`.
 
-### Parallel lanes (v1)
+### Parallel lanes (v1, historical)
 
-- **Lane A — query semantics:** items 1, 2, 6 (`plan.rs`/`exec.rs`/`expr.rs`). One owner or strict sequencing; all three edit the planner/executor.
-- **Lane B — type & wire surface:** item 5 (`types.rs`, `pg/`, catalog stubs). Disjoint from Lane A except `plan.rs` (coordinate the one-line type registration).
-- **Lane C — real-time feed:** items 3, 4 (`sql/mod.rs`, `pg/mod.rs`, `repl/net.rs`, `catalog.rs`). Disjoint from Lane A/B storage code; split the in-process subscription and wire-protocol halves to run in parallel.
-- **Lane D — storage:** items 8, 9, in that order.
+The lanes below describe how the delivered work was partitioned; they are no
+longer active scheduling constraints.
+
+- **Lane A — query semantics:** items 1, 2, 6 (`plan.rs`/`exec.rs`/`expr.rs`).
+- **Lane B — type & wire surface:** item 5 (`types.rs`, `pg/`, catalog stubs).
+- **Lane C — real-time feed:** items 3, 4 (`sql/mod.rs`, `pg/mod.rs`, `repl/net.rs`, `catalog.rs`).
+- **Lane D — storage:** items 8, 9.
 
 ---
 

@@ -531,8 +531,12 @@ decode as the named follow-up. This keeps the owner's priority intact.
 
 ### 6.1 Eligibility (all must hold)
 
-1. Partition is **sealed or closed** (`.parted` present or `.closed` marker),
-   i.e. no append tail can grow (DELETE §13.3).
+1. Partition is **closed** (`.closed` marker). As implemented, sealing alone
+   is *not* sufficient: a sealed clustered partition can still accept late
+   rows into an append tail, and a compressed generation cannot be appended
+   to (I7). `check_compressible` therefore requires the `.closed` marker,
+   which only `Table::close_partition` writes; there is no SQL `CLOSE`. This
+   is stricter than the original "sealed or closed" wording above.
 2. Not the newest/open date; `CURRENT` names a generation built by this
    process or one whose descriptor is already certified (§8.4).
 3. No live tombstone pointer bound to the generation — **or** compression is
@@ -856,7 +860,7 @@ or selective gate blocks enabling compression by default (D1).
 | D6 | Triggers | Piggyback seal/close/vacuum + background sweep of old raw generations; no ad-hoc compression of open dates. |
 | D7 | Late rows | Keep `PartitionClosed`; no append into compressed generations; reopen is a future rewrite. |
 | D8 | DELETE composition | Sweep requires **no live tombstone**; piggyback path filters corpses; otherwise discard+retry. |
-| D9 | Ops surface | Background-only in v1; no `COMPRESS TABLE` SQL. Metrics via `/metrics`. |
+| D9 | Ops surface | Implemented as the `COMPRESS TABLE [t] [FOR DATE '…']` SQL statement plus `/metrics`. The statement requires a `.closed` partition; only the library API `Table::close_partition` writes that marker (no SQL `CLOSE` yet), so a SQL-only client cannot reach it. |
 | D10 | Minimum size | Skip columns <1,048,576 raw bytes (tunable); RAW if best payload ≥95% of raw. |
 | D11 | Kind number / format | Kind **20**; `.layout` v2 adds `codec_crc`; v1 lines unchanged for raw generations. |
 | D12 | Decoded cache | `decoded_cache_bytes` default 512 MB, LRU between statements (tune with data). |
@@ -994,10 +998,14 @@ mmap-counter proof that raw reads did not slow down.
   (D13); lax versioning would fence clusters spuriously after an upgrade.
 - **`lz4_flex` dependency** is new to this tree; if CI rejects it, the LZ4 id
   becomes `RAW` until a vetted alternative lands — no correctness change.
+- **Delivered since this design was written:** `COMPRESS TABLE` SQL
+  (`src/sql/ts_syntax.rs`, `src/sql/exec.rs`, `tests/compression_sql.rs`);
+  it is gated on a `.closed` partition as in §6.1/§7.
 - **Deferred work:** range-scoped decode (§5.4), Gorilla/zstd tiers (§3.2),
-  reopen-for-late-rows (§6.5), user-facing `COMPRESS TABLE`, compressing the
-  variable numeric tier and the shared symbol dictionary. Each needs its own
-  design update before implementation.
+  reopen-for-late-rows (§6.5), a SQL `CLOSE`/automatic seal-then-compress
+  sweep (so SQL-only clients can compress), compressing the variable numeric
+  tier (currently copied raw) and the shared symbol dictionary. Each needs
+  its own design update before implementation.
 
 ---
 
