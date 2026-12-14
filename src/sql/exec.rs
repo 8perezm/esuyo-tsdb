@@ -229,6 +229,14 @@ enum MaskPred<'a> {
     All,
     Tri(Vec<i8>),
     Pred(FusedPred<'a>),
+    /// Tombstone-only filter (no `WHERE`): consult the chunk's bitmap
+    /// directly instead of materialising a per-row tri mask. The typed
+    /// slice kernels then pay one cache-resident bit test per row (§3.5)
+    /// and keep their unfiltered column shape, so a full scan over a
+    /// tombstoned partition stays near baseline. Holds an owned `Arc`
+    /// (one refcount bump per 64Ki-row chunk) so the mask never borrows
+    /// past the chunk view's anonymous lifetime.
+    Deleted(std::sync::Arc<crate::partition::DeletedState>, usize),
 }
 
 impl MaskPred<'_> {
@@ -238,6 +246,7 @@ impl MaskPred<'_> {
             MaskPred::All => true,
             MaskPred::Tri(m) => m.get(i).copied().unwrap_or(0) == 1,
             MaskPred::Pred(p) => p.test(i),
+            MaskPred::Deleted(state, base) => !state.is_deleted(base + i),
         }
     }
 
@@ -329,6 +338,18 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
     // then decline their slice shortcuts automatically, and
     // `kern_count_star` loops the mask instead of taking `len`.
     if chunk.any_deleted() {
+        // No predicate: the bitmap alone decides the mask. Keeping it
+        // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
+        // `sum(px)` and friends stay on their per-column slice kernels
+        // with a single bit test per row, the §3.5 full-scan budget.
+        if expr.is_none() {
+            if let Some(state) = &chunk.deleted {
+                return Ok(MaskPred::Deleted(
+                    std::sync::Arc::clone(state),
+                    chunk.base_row,
+                ));
+            }
+        }
         let mut tri = match expr {
             None => vec![1i8; chunk.len],
             Some(expr) => eval_tri(expr, chunk)?,
@@ -1471,12 +1492,15 @@ fn execute_delete(
                 dict,
                 now_ns,
             };
-            let tri: Vec<i8> = match where_expr {
-                None => vec![1; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
-            };
-            for (i, t) in tri.iter().enumerate() {
-                if *t != 1 {
+            // Use the same fused single-comparison predicate the SELECT
+            // kernel uses (§19 scan budget): `eval_tri` would materialise
+            // a Vec<i8> per chunk and evaluate through the generic tri
+            // path, while `where_mask_pred` keeps a simple comparison
+            // inline. `FusedPred::test` returns false for NULL/NaN, the
+            // same keep set as `eval_tri == 1` (§10.2).
+            let mask = where_mask_pred(where_expr, &chunk)?;
+            for i in 0..chunk.len {
+                if !mask.test(i) {
                     continue;
                 }
                 let row = start + i;
@@ -8613,6 +8637,9 @@ fn kern_count_star(
             MaskPred::All => len as u64,
             MaskPred::Tri(m) => m.iter().filter(|&&t| t == 1).count() as u64,
             MaskPred::Pred(_) => count_star_pred(mask, len),
+            MaskPred::Deleted(state, base) => {
+                (len - (state.deleted_below(*base + len) - state.deleted_below(*base))) as u64
+            }
         };
         match acc_at(accs, di)? {
             Acc::Count(n) => *n += add,
@@ -8809,6 +8836,46 @@ fn kern_sum_float_slice(
             _ => return Err(internal_err("float sum accumulator mismatch")),
         }
         return Ok(());
+    }
+    if gids.is_none() {
+        if let MaskPred::Deleted(state, base) = mask {
+            // Tombstone-only full scan: keep the four-lane unrolled
+            // reduction so adding one cache-resident bitmap test per row
+            // stays within the §3.5 ≤1.2× budget at 50% deleted. The
+            // select is branchless (tombstone outcomes are data-random).
+            let s = &slice[..len.min(slice.len())];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+            let (chunks, remainder) = s.as_chunks::<4>();
+            for (ci, &[a, b, c, d]) in chunks.iter().enumerate() {
+                let r = *base + ci * 4;
+                let va = !state.is_deleted(r) && !a.is_nan();
+                let vb = !state.is_deleted(r + 1) && !b.is_nan();
+                let vc = !state.is_deleted(r + 2) && !c.is_nan();
+                let vd = !state.is_deleted(r + 3) && !d.is_nan();
+                s0 += if va { a } else { 0.0 };
+                s1 += if vb { b } else { 0.0 };
+                s2 += if vc { c } else { 0.0 };
+                s3 += if vd { d } else { 0.0 };
+                n0 += u64::from(va);
+                n1 += u64::from(vb);
+                n2 += u64::from(vc);
+                n3 += u64::from(vd);
+            }
+            for (j, &v) in remainder.iter().enumerate() {
+                let ok = !state.is_deleted(*base + chunks.len() * 4 + j) && !v.is_nan();
+                s0 += if ok { v } else { 0.0 };
+                n0 += u64::from(ok);
+            }
+            match acc_at(accs, di)? {
+                Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                    *s += (s0 + s1) + (s2 + s3);
+                    *n += n0 + n1 + n2 + n3;
+                }
+                _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
     }
     if gids.is_none() && !mask.is_all() {
         // Filtered ungrouped sum: local accumulator, one store, and a
@@ -25618,6 +25685,65 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_only_full_scan_uses_bitmap_and_keeps_appended_tail() {
+        // The no-WHERE full scan (count(*), sum(px)) must consult the
+        // tombstone bitmap directly through `MaskPred::Deleted`, hide
+        // only rows below `snapshot_end`, and keep rows appended after
+        // the DELETE snapshot (physical rows >= snapshot_end) visible.
+        const N: usize = 40;
+        const SNAPSHOT_END: usize = 30; // 30 snapshotted + 10 appended rows
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let scan: Vec<i64>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+            let mut values = String::new();
+            for i in 0..N {
+                values.push_str(&format!(
+                    "('2026-12-11 10:{:02}:{:02}', {}.0),",
+                    i / 60,
+                    i % 60,
+                    i + 1
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            scan = tomb_scan_nums(&engine, "SELECT px FROM t");
+        }
+        assert_eq!(scan.len(), N);
+        // Delete three physical rows inside the snapshot universe.
+        let deleted_rows = [2usize, 7, 19];
+        tomb_write(&root, "2026.12.11", "t", 950, SNAPSHOT_END, &deleted_rows);
+        let engine = crate::Engine::open(&root).expect("reopen");
+
+        // Live rows: all 40 minus the 3 tombstones. The 10 rows appended
+        // beyond snapshot_end (physical 30..40, px 31..40) are visible:
+        // is_deleted(row >= snapshot_end) is false and deleted_below caps
+        // at snapshot_end, so neither the sum nor the count hides them.
+        let expected_count = N - deleted_rows.len();
+        let expected_sum: i64 = (1..=N as i64)
+            .filter(|id| !deleted_rows.contains(&((*id - 1) as usize)))
+            .sum();
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(&expected_count.to_string())]],
+            "count(*) must use the bitmap-backed full scan"
+        );
+        assert_eq!(
+            tomb_text(&engine, "SELECT sum(px) FROM t"),
+            vec![vec![tomb_some(&expected_sum.to_string())]],
+            "sum(px) full scan must skip tombstones, keep appended tail"
+        );
+        // A fused predicate with tombstones present still materialises
+        // the tri mask and returns the correct live subset.
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*), sum(px) FROM t WHERE px >= 30.0"),
+            vec![vec![tomb_some("11"), tomb_some("385")]]
+        );
+    }
+
+    #[test]
     fn whole_mode_tombstone_hides_entire_partition() {
         use crate::partition::{current_layout_desc, live_generation_name, DeletedPointer};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -25741,6 +25867,44 @@ mod tests {
             scan,
             "deleted rows stay deleted across restart"
         );
+    }
+
+    #[test]
+    fn delete_fused_predicate_matches_tri_semantics_including_nulls() {
+        // A single comparison takes the fused `FusedPred` path in both
+        // the DELETE scan (`where_mask_pred`) and the SELECT aggregate
+        // kernel (§19 scan budget). Verify the reused path keeps exactly
+        // the rows `eval_tri == 1` would: NULL/NaN rows never match, a
+        // symbol predicate matches, successor bitmaps subtract already
+        // deleted rows, and a repeat DELETE is a no-op (§2.2).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', NULL), \
+                 ('2026-12-11 10:00:01', 'A', 10.0), \
+                 ('2026-12-11 10:00:02', 'B', 20.0), \
+                 ('2026-12-11 10:00:03', 'B', 30.0), \
+                 ('2026-12-11 10:00:04', 'C', 40.0)",
+            );
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE sym = 'C'"), 1);
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 2);
+            assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 0);
+            assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t WHERE px < 20.0"),
+                vec![10]
+            );
+        }
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
     }
 
     #[test]
