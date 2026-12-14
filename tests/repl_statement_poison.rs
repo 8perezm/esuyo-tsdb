@@ -6,8 +6,12 @@
 //!
 //! For every statement error path: run the failing statement on a
 //! WAL-backed (replicated leader, disk) engine, then restart on the
-//! same directory and require the store to open with its pre-error
-//! state intact. Also: hand-log an already-poisoned `SealPartition`
+//! same directory and require the store to open cleanly. Pre-log
+//! (preflight) failures leave the pre-error state intact; failures
+//! after logging on the pipelined INSERT path poison the node and
+//! retain the record for replay, reported as `OutcomeUnknown`
+//! (design §3.2 step 4 / §3.4). Also: hand-log an already-poisoned
+//! `SealPartition`
 //! (simulating a directory bricked by an older build) and require
 //! replay to skip it as a warned no-op instead of wedging.
 
@@ -15,8 +19,8 @@ use std::sync::Arc;
 
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
-    set_column_write_fault, set_partition_truncate_fault, ColumnData, Date, Engine, EngineOptions,
-    Error, LogRecord, QueryResult, RecordKind, ReplConfig, ReplState, ResultColumn, Value,
+    set_column_write_fault, ColumnData, Date, Engine, EngineOptions, Error, LogRecord, QueryResult,
+    RecordKind, ReplConfig, ReplState, ResultColumn, Value,
 };
 
 fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
@@ -511,25 +515,33 @@ fn wait_for_seq_returns_bool_and_rejects_mixed_selects() {
 }
 
 /// Mid-apply I/O failure (simulated ENOSPC via the column-write fault
-/// hook) halfway through a multi-partition INSERT: the whole
-/// statement must roll back — no partial partition rows locally, no
-/// WAL record (so restart replay cannot resurrect it, the original
-/// chaos-cluster divergence where the leader showed fewer rows than
-/// its replicas/gateway and a restart produced yet another count) —
-/// and the same statement must succeed once the fault clears.
+/// hook) halfway through a multi-partition INSERT, on the pipelined
+/// group-commit path (docs/GROUP-COMMIT-DESIGN.md §3.2 step 4,
+/// decided PostgreSQL-style): the record is already logged and later
+/// frames may follow it, so positional rollback/truncation is
+/// unsafe. The statement returns `OutcomeUnknown`, the node is
+/// apply-poisoned until restart, no partial rows become visible,
+/// the record is retained unapplied (`applied_seq < wal_last` and
+/// the streamer gate keeps it off replicas), and after a restart
+/// replay applies it whole — exactly the outcome-unknown contract
+/// (the client reconciles by re-reading). Deterministic failures
+/// are still caught by preflight before logging (see the preflight
+/// test below) and stay ordinary retryable errors.
 #[test]
-fn failed_mid_batch_apply_rolls_back_and_never_replays() {
+fn failed_mid_batch_apply_poisons_and_retains_record_outcome_unknown() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let two_rows = "INSERT INTO plain VALUES \
         ('2026-12-11 12:00:00', 'MSFT', 2.0), \
         ('2026-12-12 12:00:00', 'NVDA', 3.0)";
     let wal_last;
+    let failed_seq;
     {
         let (engine, state) = repl_engine(&root, Role::Leader, "leader-midbatch");
         engine.execute(PLAIN_DDL).expect("create");
         engine.execute(PLAIN_ROW).expect("insert setup row");
         wal_last = state.wal().expect("wal").last_seq();
+        failed_seq = wal_last + 1;
         // Column writes per INSERT entry = 3 (ts/sym/px). Allow the
         // 2026-12-11 entry (3 writes) plus one write of the
         // 2026-12-12 entry, then fail: apply dies mid-second-partition
@@ -539,74 +551,118 @@ fn failed_mid_batch_apply_rolls_back_and_never_replays() {
             .execute(two_rows)
             .expect_err("mid-batch ENOSPC must fail the statement");
         assert!(
-            err.to_string().contains("injected column write failure"),
-            "expected injected ENOSPC, got {err:?}"
+            matches!(&err, Error::OutcomeUnknown(m)
+                if m.contains("apply failed") && m.contains("outcome unknown")),
+            "expected OutcomeUnknown reporting the apply failure, got {err:?}"
         );
-        // Fully rolled back locally...
-        assert_eq!(count(&engine, "plain"), 1, "partial batch must not survive");
-        // ...and in the log: the failed statement left no record, so
-        // no restart (or replica) can ever apply it.
-        assert_eq!(state.wal().expect("wal").last_seq(), wal_last);
+        // No partial visibility: the failed record's publishes were
+        // deferred to whole-record success, so the visible count is
+        // still the setup row only.
+        assert_eq!(
+            count(&engine, "plain"),
+            1,
+            "partial batch must not be visible"
+        );
+        // The record is retained in the WAL, unapplied, and the node
+        // is poisoned (further leader writes refused until restart).
+        assert_eq!(state.wal().expect("wal").last_seq(), failed_seq);
         assert_eq!(state.applied_seq(), wal_last);
+        let reason = state
+            .apply_poison()
+            .expect("pipelined apply failure must poison the node");
         assert!(
-            state.apply_poison().is_none(),
-            "clean rollback must not poison"
+            reason.contains("pipelined apply failed"),
+            "poison reason should name the apply failure: {reason}"
         );
-        // The hook auto-disarmed after firing: the identical statement
-        // now succeeds whole.
-        engine.execute(two_rows).expect("retry after fault clears");
-        assert_eq!(count(&engine, "plain"), 3);
+        let err2 = engine
+            .execute(two_rows)
+            .expect_err("poisoned node must refuse writes");
+        assert!(
+            matches!(&err2, Error::OutcomeUnknown(m) | Error::ReadOnlyReplica(m) if m.contains("poisoned")),
+            "expected poisoned refusal, got {err2:?}"
+        );
+        assert_eq!(state.wal().expect("wal").last_seq(), failed_seq);
     }
-    // Restart: exactly the retried statement's rows — the failed
-    // attempt does not resurrect (previously the leader went
-    // 1085 -> 1100 across restart).
+    // Restart: the fault hook auto-disarmed after firing, so replay
+    // applies the retained record whole (positional/idempotent) —
+    // the statement may now be present, which is precisely what
+    // OutcomeUnknown told the client to reconcile against.
     let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-midbatch");
-    assert_eq!(count(&engine2, "plain"), 3);
+    assert_eq!(state2.applied_seq(), failed_seq);
+    assert_eq!(count(&engine2, "plain"), 3, "retained record replays whole");
     assert_eq!(state2.applied_seq(), state2.wal().expect("wal").last_seq());
+    // And the restarted node writes normally again.
+    engine2
+        .execute("INSERT INTO plain VALUES ('2026-12-13 12:00:00', 'TSLA', 4.0)")
+        .expect("insert after restart");
+    assert_eq!(count(&engine2, "plain"), 4);
 }
 
-/// WAL fsync failure on the leader append path (`Batch` group
-/// commit): the statement errors (it must not hang, as it did when
-/// the flusher skipped faulted syncs forever), is not applied, and
-/// leaves no record to replay after restart.
+/// WAL fsync failure on the pipelined leader path (`Batch` group
+/// commit): the frame is indexed without waiting, the shared fsync
+/// fails, and the waiter must error promptly (not hang, as it did
+/// when the flusher skipped faulted syncs forever) with
+/// `OutcomeUnknown`. Per the decided §3.4 semantics the record is
+/// retained unapplied and the node is poisoned — later frames may
+/// already follow it in the wave, so truncation is unsafe. After a
+/// restart (fault cleared) replay applies the retained record:
+/// the client was told the outcome was unknown and reconciles by
+/// re-reading. A statement that reported success is always present;
+/// a statement that reported OutcomeUnknown may be.
 #[test]
-fn failed_fsync_append_neither_applies_nor_replays() {
+fn failed_fsync_append_poisons_and_retains_record_outcome_unknown() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let wal_last;
+    let failed_seq;
     {
         let (engine, state) = repl_engine(&root, Role::Leader, "leader-fsync");
         engine.execute(PLAIN_DDL).expect("create");
         engine.execute(PLAIN_ROW).expect("insert setup row");
         let wal = state.wal().expect("wal");
         wal_last = wal.last_seq();
+        failed_seq = wal_last + 1;
         wal.set_fault_fsync(true);
         let err = engine
             .execute("INSERT INTO plain VALUES ('2026-12-11 13:00:00', 'MSFT', 9.0)")
             .expect_err("fsync failure must fail the statement, not hang");
         assert!(
-            err.to_string().contains("fsync"),
-            "expected fsync error, got {err:?}"
+            matches!(&err, Error::OutcomeUnknown(m)
+                if m.contains("fsync failed") && m.contains("outcome unknown")),
+            "expected OutcomeUnknown reporting the fsync failure, got {err:?}"
         );
         assert_eq!(
             count(&engine, "plain"),
             1,
-            "failed statement must not apply"
+            "failed statement must not apply or become visible"
         );
-        assert_eq!(wal.last_seq(), wal_last, "failed record must be truncated");
+        // Record retained unapplied; node poisoned.
+        assert_eq!(wal.last_seq(), failed_seq, "failed record is retained");
         assert_eq!(state.applied_seq(), wal_last);
         assert!(
-            state.apply_poison().is_none(),
-            "clean truncation must not poison"
+            state.apply_poison().is_some(),
+            "fsync failure in a pipelined wave must poison the node"
         );
         wal.set_fault_fsync(false);
-        engine
+        // Still poisoned in-process: writes are refused, not logged.
+        let err2 = engine
             .execute("INSERT INTO plain VALUES ('2026-12-11 13:00:00', 'MSFT', 9.0)")
-            .expect("insert after fsync fault clears");
-        assert_eq!(count(&engine, "plain"), 2);
+            .expect_err("poisoned node must refuse writes");
+        assert!(
+            matches!(&err2, Error::OutcomeUnknown(m) | Error::ReadOnlyReplica(m) if m.contains("poisoned")),
+            "expected poisoned refusal, got {err2:?}"
+        );
+        assert_eq!(wal.last_seq(), failed_seq);
     }
-    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-fsync");
-    assert_eq!(count(&engine2, "plain"), 2, "no resurrection after restart");
+    // Restart with the fault cleared: replay applies the retained
+    // record (outcome-unknown reconciliation), and the node writes.
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-fsync");
+    assert_eq!(state2.applied_seq(), failed_seq);
+    assert_eq!(count(&engine2, "plain"), 2, "retained record replays whole");
+    engine2
+        .execute("INSERT INTO plain VALUES ('2026-12-11 14:00:00', 'NVDA', 1.0)")
+        .expect("insert after restart");
+    assert_eq!(count(&engine2, "plain"), 3);
 }
 
 /// Preflight: opening a *new* partition's writers fails (read-only
@@ -663,17 +719,20 @@ fn preflight_unopenable_partition_neither_logs_nor_partially_applies() {
     assert_eq!(count(&engine2, "plain"), 2);
 }
 
-/// Rollback itself fails (mid-apply ENOSPC, then the partition
-/// truncate that would undo it also fails — both injected
-/// deterministically): the outcome is unknown by contract. The
-/// statement returns `OutcomeUnknown`, the node is apply-poisoned
-/// (further leader writes refused, not attempted), and the WAL
-/// record is retained unapplied (`applied_seq < wal_last`) rather
-/// than silently dropped or shipped. After a restart replay may
-/// apply the retained record — exactly the outcome-unknown
-/// semantics the client must reconcile against.
+/// Mid-apply ENOSPC on the pipelined path: no rollback is attempted
+/// at all (later frames may already follow this record in the WAL,
+/// so positional rollback/truncation is unsafe — design §3.2
+/// step 4). The outcome is unknown by contract: the statement
+/// returns `OutcomeUnknown`, the node is apply-poisoned (further
+/// leader writes refused, not attempted), and the WAL record is
+/// retained unapplied (`applied_seq < wal_last`) rather than
+/// silently dropped or shipped. After a restart replay applies the
+/// retained record whole — exactly the outcome-unknown semantics
+/// the client must reconcile against. (The serial barrier path
+/// keeps its rollback semantics; see
+/// `append_with_start_row_ahead_fails_atomically_without_poison`.)
 #[test]
-fn failed_rollback_poisons_node_and_retains_record_unapplied() {
+fn failed_pipelined_apply_poisons_node_and_retains_record_unapplied() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let failed_seq;
@@ -683,30 +742,28 @@ fn failed_rollback_poisons_node_and_retains_record_unapplied() {
         engine.execute(PLAIN_ROW).expect("insert setup row");
         let wal_last = state.wal().expect("wal").last_seq();
         failed_seq = wal_last + 1;
-        // Mid-apply failure like the rollback test above (3 writes
-        // for the first partition entry + 1 into the second), and
-        // the first rollback truncate fails too.
+        // Mid-apply failure like the mid-batch test above (3 writes
+        // for the first partition entry + 1 into the second).
         set_column_write_fault(4);
-        set_partition_truncate_fault();
         let err = engine
             .execute(
                 "INSERT INTO plain VALUES \
                  ('2026-12-11 12:00:00', 'MSFT', 2.0), \
                  ('2026-12-12 12:00:00', 'NVDA', 3.0)",
             )
-            .expect_err("failed apply + failed rollback must surface");
+            .expect_err("failed pipelined apply must surface");
         assert!(
-            matches!(err, Error::OutcomeUnknown(ref m) if m.contains("partition rollback failed")),
-            "expected OutcomeUnknown reporting the rollback failure, got {err:?}"
+            matches!(err, Error::OutcomeUnknown(ref m) if m.contains("apply failed")),
+            "expected OutcomeUnknown reporting the apply failure, got {err:?}"
         );
         // Poisoned: reason recorded, record retained in the WAL
         // above applied_seq (never truncated, never applied).
         let reason = state
             .apply_poison()
-            .expect("node must be apply-poisoned after failed rollback");
+            .expect("node must be apply-poisoned after failed pipelined apply");
         assert!(
-            reason.contains("partition rollback failed"),
-            "poison reason should name the rollback failure: {reason}"
+            reason.contains("pipelined apply failed"),
+            "poison reason should name the apply failure: {reason}"
         );
         assert_eq!(state.wal().expect("wal").last_seq(), failed_seq);
         assert_eq!(state.applied_seq(), wal_last);

@@ -208,6 +208,11 @@ pub fn create_snapshot(
         .root()
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
         .to_path_buf();
+    // Drain pipelined INSERTs first: the snapshot copies at
+    // `applied_seq`, and an appended-but-unapplied record must not
+    // sit ahead of that point (its rows would be neither in the
+    // files at their visible counts nor skipped by replay).
+    let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
     let _gate = state.snapshot_gate_write();
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
@@ -711,6 +716,7 @@ pub fn install_snapshot(
     // swap (F-03 secondary): receiver files are fsynced
     // individually, but their sub-directories were not.
     sync_incoming_dirs(incoming_dir)?;
+    let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
     // Failure handling: everything after the engine is closed must
     // leave it usable. Every failure path below rolls back to the

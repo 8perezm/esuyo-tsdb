@@ -661,6 +661,28 @@ impl Wal {
         Ok(record)
     }
 
+    /// Append a record WITHOUT waiting for the group fsync: write the
+    /// frame, index it and notify the flusher, then return. The
+    /// caller waits afterwards via [`Self::wait_synced_through`],
+    /// which is what lets several committers share one fsync wave
+    /// (manual group commit, `docs/GROUP-COMMIT-DESIGN.md` §3.2).
+    ///
+    /// Failure semantics mirror [`Self::append`]'s append step: an
+    /// error from `append_locked` may still have indexed the record
+    /// (the `WalSync::Always` + `fault_fsync` path returns after
+    /// indexing); callers distinguish "indexed but failed" from
+    /// "nothing logged" by comparing [`Self::last_seq`] against the
+    /// value before the call, exactly like `log_and_apply_locked`.
+    pub fn append_no_wait(&self, kind: RecordKind, term: u64) -> Result<LogRecord> {
+        let mut g = self.lock();
+        if g.closed {
+            return Err(Error::Repl("wal is closed".into()));
+        }
+        let record = LogRecord::new(g.next_seq, term, kind);
+        self.append_locked(&mut g, &record, false)?;
+        Ok(record)
+    }
+
     /// Block until `synced_seq >= seq`. Errors (rather than hanging or
     /// falsely succeeding) when the background fsync failed, the
     /// segment write path is broken, or the WAL is closed first. The

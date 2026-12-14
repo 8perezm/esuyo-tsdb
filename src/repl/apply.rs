@@ -1946,8 +1946,194 @@ impl crate::Engine {
 
     /// Log and apply with the write lock taken (admin/promote paths).
     pub fn log_and_apply(&self, kind: RecordKind) -> Result<LogRecord> {
+        // Serial writer: barrier first so no pipelined INSERT record
+        // can sit appended-but-unapplied ahead of this record (the
+        // follower would apply them in WAL order, the leader would
+        // not — divergence).
+        let state = self.replication();
+        let _barrier = match &state {
+            Some(s) => Some(s.pipeline_barrier_begin()?),
+            None => None,
+        };
         let _lock = self.repl_write_lock().lock();
         self.log_and_apply_locked(kind)
+    }
+
+    /// Submit one pipelined INSERT statement to the WAL
+    /// (`docs/GROUP-COMMIT-DESIGN.md` §3.2 steps 1–2): reserve
+    /// positional `start_row`s, preflight, prepend pending `SeqAlloc`
+    /// marks and append the frame WITHOUT waiting for the fsync.
+    /// The caller MUST hold the pipeline submit lock (so WAL seq
+    /// order equals reservation order) and MUST drop it before
+    /// [`Self::pipeline_finish_insert`].
+    ///
+    /// Failure rule (design §3.2 step 4, PostgreSQL-style): a
+    /// preflight failure, or a WAL append failure that indexed
+    /// nothing (`wal.last_seq()` unchanged), rewinds the reservation
+    /// and returns the clean error — nothing was logged, the
+    /// statement is retryable, and the next submit reseeds/reuses
+    /// the counters. A failure after the record was indexed poisons
+    /// the pipeline and the node and returns
+    /// [`Error::OutcomeUnknown`]; the record is retained (later
+    /// frames may already follow it, so truncation is unsafe).
+    pub(crate) fn pipeline_submit_insert(
+        &self,
+        table: &str,
+        partitions: Vec<(Date, Vec<ColumnData>)>,
+    ) -> Result<LogRecord> {
+        let state = self
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let wal = state
+            .wal()
+            .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let handle = self.lookup_table(table)?;
+        let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
+        for (date, columns) in &partitions {
+            let rows = columns.first().map_or(0, ColumnData::len) as u64;
+            let seed = handle.physical_row_count_for_date(*date)? as u64;
+            specs.push((table.to_string(), *date, rows, seed));
+        }
+        let starts = state.pipeline_reserve(&specs);
+        let reservations: Vec<(String, Date, u64)> = specs
+            .iter()
+            .map(|(t, d, rows, _)| (t.clone(), *d, *rows))
+            .collect();
+        // Build the Append entries with the reserved starts.
+        let mut appends: Vec<RecordKind> = Vec::with_capacity(partitions.len());
+        for ((date, columns), start_row) in partitions.into_iter().zip(starts) {
+            appends.push(RecordKind::Append {
+                table: table.to_string(),
+                date,
+                start_row,
+                columns,
+            });
+        }
+        // SeqAlloc marks: snapshot under the submit lock, prepend to
+        // the batch, and only mark logged once the frame is indexed.
+        // A duplicate mark (two in-flight statements from the same
+        // block) is safe: apply is idempotent max-set.
+        let marks = self.sequences.pending();
+        let kind = if marks.is_empty() && appends.len() == 1 {
+            appends.into_iter().next().unwrap_or(RecordKind::Noop)
+        } else {
+            let mut entries: Vec<RecordKind> = marks
+                .iter()
+                .map(|&(seq_id, high_water)| RecordKind::SeqAlloc { seq_id, high_water })
+                .collect();
+            entries.extend(appends);
+            RecordKind::Batch { entries }
+        };
+        // Preflight exactly as the serial path (deterministic
+        // failures surface before anything is logged).
+        if let Err(e) = self.preflight_appends(&kind) {
+            state.pipeline_rewind(&reservations);
+            return Err(e);
+        }
+        let prev_last = wal.last_seq();
+        match wal.append_no_wait(kind, state.term()) {
+            Ok(record) => {
+                self.sequences.mark_logged(&marks);
+                state.pipeline_note_submitted(record.seq);
+                Ok(record)
+            }
+            Err(e) => {
+                if wal.last_seq() == prev_last {
+                    // Nothing indexed: clean failure, rewind.
+                    state.pipeline_rewind(&reservations);
+                    Err(e)
+                } else {
+                    // Indexed but failed (e.g. Always + fsync fault):
+                    // the record stays in the WAL; poison the node
+                    // and report outcome-unknown. In-flight count is
+                    // completed here (no ticket is handed out).
+                    state.poison_apply(format!(
+                        "pipelined wal append failed ({e}) after indexing seq {}; \
+                         record retained unapplied",
+                        prev_last + 1
+                    ));
+                    state.pipeline_complete();
+                    Err(Error::OutcomeUnknown(format!(
+                        "wal append failed ({e}); outcome unknown: record seq {} was \
+                         indexed but not synced; record retained unapplied; node \
+                         poisoned until restart",
+                        prev_last + 1
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Finish one pipelined INSERT submitted by
+    /// [`Self::pipeline_submit_insert`] (`docs/GROUP-COMMIT-DESIGN.md`
+    /// §3.2 steps 2–4): wait for the shared group fsync, wait for the
+    /// apply turn, then apply under `repl_write_lock` in WAL order.
+    /// Holds NO submit lock, so concurrent submitters keep feeding
+    /// the fsync wave. Any failure after logging poisons the node
+    /// and returns [`Error::OutcomeUnknown`] for this statement;
+    /// every other in-flight statement of the wave observes the
+    /// poison at its fsync/turn wait and also returns
+    /// OutcomeUnknown — no success is ever reported for a record
+    /// that was not applied. Returns the record's seq on success
+    /// (the caller then runs the ack-mode wait off-lock).
+    pub(crate) fn pipeline_finish_insert(&self, record: LogRecord) -> Result<u64> {
+        let state = self
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let wal = state
+            .wal()
+            .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        // Shared group fsync (off-lock).
+        if let Err(e) = wal.wait_synced_through(record.seq) {
+            state.poison_apply(format!(
+                "pipelined wal fsync failed ({e}) for seq {}; records retained \
+                 unapplied",
+                record.seq
+            ));
+            state.pipeline_complete();
+            return Err(Error::OutcomeUnknown(format!(
+                "wal fsync failed ({e}); outcome unknown: seq {} may or may not \
+                 be durable; node poisoned until restart",
+                record.seq
+            )));
+        }
+        // Apply turn (off-lock): all earlier records applied first,
+        // so dictionary assignment and visibility stay in WAL order.
+        if let Err(e) = state.wait_pipeline_turn(record.seq) {
+            state.pipeline_complete();
+            return Err(e);
+        }
+        let _lock = self.repl_write_lock().lock();
+        if let Some(reason) = state.apply_poison() {
+            state.pipeline_complete();
+            return Err(Error::OutcomeUnknown(format!(
+                "apply not attempted for seq {}: leader apply state poisoned \
+                 ({reason}); outcome unknown, restart required",
+                record.seq
+            )));
+        }
+        match self.apply_log_record_inner(&record, true) {
+            Ok(()) => {
+                state.pipeline_complete();
+                Ok(record.seq)
+            }
+            Err(e) => {
+                state.poison_apply(format!(
+                    "pipelined apply failed for seq {}: {e}",
+                    record.seq
+                ));
+                state.pipeline_complete();
+                Err(Error::OutcomeUnknown(format!(
+                    "apply failed ({e}); outcome unknown: record seq {} retained \
+                     unapplied in WAL order; node poisoned until restart; \
+                     re-read and reconcile after restart",
+                    record.seq
+                )))
+            }
+        }
     }
 
     /// Wait for the configured ack mode for `seq` (leader write path).
@@ -1990,6 +2176,7 @@ impl crate::Engine {
                 "cannot promote while a layout fence requires a snapshot resync".into(),
             ));
         }
+        let _barrier = state.pipeline_barrier_begin()?;
         let _lock = self.repl_write_lock().lock();
         let term = state.bump_term()?;
         state.set_role(crate::repl::Role::Leader)?;
@@ -2015,6 +2202,7 @@ impl crate::Engine {
                 "manual demote is disabled in raft mode; leader election is automatic".into(),
             ));
         }
+        let _barrier = state.pipeline_barrier_begin()?;
         let _lock = self.repl_write_lock().lock();
         if let Some(a) = leader_addr {
             state.set_leader_addr(Some(a))?;
@@ -2052,6 +2240,7 @@ impl crate::Engine {
         }
         if let Some(state) = self.replication() {
             if state.wal().is_some() {
+                let _barrier = state.pipeline_barrier_begin()?;
                 let _lock = self.repl_write_lock().lock();
                 if !state.is_write_allowed() {
                     return Err(state.read_only_error());

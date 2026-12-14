@@ -549,6 +549,25 @@ fn lock_repl_write_cancellable<'a>(
     }
 }
 
+/// Acquire the manual-pipeline submit lock cancellably (same 1 ms
+/// slice pattern as [`lock_repl_write_cancellable`]). The lock is
+/// only ever held over reserve+append or by a barrier's serial
+/// section, so the wait is short; the token is honoured while
+/// queued, before anything is logged.
+fn lock_pipeline_submit_cancellable<'a>(
+    state: &'a crate::repl::state::ReplState,
+    cancel: Option<&CancelToken>,
+) -> Result<parking_lot::MutexGuard<'a, ()>> {
+    loop {
+        let slice = std::time::Duration::from_millis(1);
+        if let Some(guard) = state.try_pipeline_submit_lock(slice) {
+            check_token(cancel)?;
+            return Ok(guard);
+        }
+        check_token(cancel)?;
+    }
+}
+
 fn repl_create(
     engine: &crate::Engine,
     name: &str,
@@ -602,6 +621,7 @@ fn repl_create(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // One statement = one log record: OR REPLACE is Drop+Create in a
     // single Batch frame so a crash cannot leave the table dropped
@@ -730,6 +750,7 @@ fn repl_seal(
             rows_affected: sealed,
         });
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     if dates.is_empty() {
         return Ok(QueryResult::Command {
@@ -1579,6 +1600,10 @@ fn commit_delete_replicated(
     // between is healed by WAL replay (§18). No rollback is possible
     // past the marker — a local apply failure poisons the node until
     // restart, which replays the committed record.
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     recheck()?;
     check_token(cancel)?;
@@ -1717,6 +1742,7 @@ fn execute_alter(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
         check_token(cancel)?;
@@ -1800,6 +1826,7 @@ fn execute_repair(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
         let rec = engine.log_and_apply_batch_locked(vec![kind])?;
@@ -1868,6 +1895,7 @@ fn execute_rename(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         recheck(engine)?;
         check_token(cancel)?;
@@ -1959,6 +1987,7 @@ fn repl_drop(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // Collect every drop first, then log the whole statement as one
     // Batch record (atomic: all tables or none after a crash).
@@ -2817,18 +2846,20 @@ pub(crate) fn append_partitioned(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Pipelined group commit (docs/GROUP-COMMIT-DESIGN.md §3.2):
+        // reserve + append to the WAL under the short submit lock,
+        // then fsync (shared wave) and apply (WAL order) off-lock.
         // A streaming COPY lands only segment files, never live
-        // files, so INSERTs never wait for it. The repl write lock
-        // serializes reservation against COPY commit merges (which
-        // apply under the same lock).
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        // files, so INSERTs never wait for it; COPY commit takes the
+        // pipeline barrier before its serial section.
+        let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         check_token(cancel)?;
-        // Fresh-handle schema recheck (design §5.2): under the repl
-        // write lock no ALTER/Rename apply can interleave, so a
-        // handle superseded since statement start (schema/cluster/
-        // version moved) fails SchemaChanged here instead of
-        // logging a poison Append the apply layer would have to
-        // discard. Reserve against the fresh handle.
+        // Fresh-handle schema recheck (design §5.2): under the
+        // submit lock no ALTER/Rename (barrier writers) can
+        // interleave, so a handle superseded since statement start
+        // (schema/cluster/version moved) fails SchemaChanged here
+        // instead of logging a poison Append the apply layer would
+        // have to discard. Reserve against the fresh handle.
         let fresh = engine.lookup_table(handle.name())?;
         if fresh.schema() != handle.schema()
             || fresh.cluster_by() != handle.cluster_by()
@@ -2839,25 +2870,13 @@ pub(crate) fn append_partitioned(
                 handle.name()
             )));
         }
-        let handle = fresh.as_ref();
-        let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
-        for (date, columns) in &partitions {
-            // Positional reservation reads the PHYSICAL count: under
-            // the repl write lock held here it equals the visible
-            // count, but physical stays correct even if a prior
-            // failed apply left an unpublished tail behind.
-            let start_row = handle.physical_row_count_for_date(*date)? as u64;
-            entries.push(crate::repl::RecordKind::Append {
-                table: handle.name().to_string(),
-                date: *date,
-                start_row,
-                columns: columns.clone(),
-            });
-        }
-        if !entries.is_empty() {
-            let rec = engine.log_and_apply_batch_locked(entries)?;
-            engine.wait_ack_mode(rec.seq)?;
-        }
+        let table_name = fresh.name().to_string();
+        let record = engine.pipeline_submit_insert(&table_name, partitions)?;
+        // Point of no return passed (record indexed): cancellation
+        // is no longer honoured; the apply runs to completion.
+        drop(_submit);
+        let seq = engine.pipeline_finish_insert(record)?;
+        engine.wait_ack_mode(seq)?;
         return Ok(total_rows);
     }
 
@@ -3292,6 +3311,7 @@ impl CopyTxState {
                 let state = engine
                     .replication()
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
                 let _lock = lock_repl_write_cancellable(engine, cancel)?;
                 check_token(cancel)?;
                 if !state.is_write_allowed() {
@@ -3558,6 +3578,7 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
         if !state.is_write_allowed() {
@@ -4001,6 +4022,10 @@ impl CopyTxState {
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let t_lock_wait = std::time::Instant::now();
+        // Barrier first: no INSERT record may sit
+        // appended-but-unapplied ahead of the commit marker (its
+        // Segment starts allocate against the visible counts here).
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         if timing {
             eprintln!(

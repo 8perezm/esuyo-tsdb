@@ -1,0 +1,620 @@
+//! Group-commit (pipelined manual/standalone INSERT) tests —
+//! `docs/GROUP-COMMIT-DESIGN.md` §3.
+//!
+//! Concurrent small INSERTs share fsync waves instead of
+//! serialising on `repl_write_lock`: reservation order equals WAL
+//! order (submit lock), apply is WAL-ordered (turn wait), and every
+//! non-INSERT writer takes the pipeline barrier before its serial
+//! section. Failure semantics are the decided PostgreSQL-style
+//! ones: preflight/clean-append failures rewind and stay retryable;
+//! any failure after logging poisons the node and reports
+//! `OutcomeUnknown` for the whole wave, with the records retained
+//! for restart replay.
+
+use std::sync::Arc;
+
+use esuyo_tsdb::repl::state::Role;
+use esuyo_tsdb::{Engine, EngineOptions, Error, QueryResult, ReplConfig, ReplState, Value};
+
+fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+    let rcfg = ReplConfig {
+        node_id: node.to_string(),
+        initial_role: Some(role),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+    if role == Role::Leader {
+        let _ = state.set_role(Role::Leader);
+    }
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..Default::default()
+    };
+    let engine = Engine::open_with_options(root, opts).expect("open engine");
+    (Arc::new(engine), state)
+}
+
+fn count(engine: &Engine, table: &str) -> i64 {
+    match engine
+        .execute(&format!("SELECT COUNT(*) FROM {table}"))
+        .expect("count")
+    {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => *n,
+            other => panic!("unexpected count row {other:?}"),
+        },
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+fn is_outcome_unknown(e: &Error) -> bool {
+    matches!(e, Error::OutcomeUnknown(_))
+}
+
+fn is_poisoned_refusal(e: &Error) -> bool {
+    match e {
+        Error::OutcomeUnknown(m) | Error::ReadOnlyReplica(m) => m.contains("poisoned"),
+        _ => false,
+    }
+}
+
+/// Many concurrent 1-row INSERTs: every statement succeeds, the
+/// final count is exact, `applied_seq` reaches the WAL tail, and a
+/// restart sees exactly the same rows (nothing lost, nothing
+/// duplicated by replay).
+#[test]
+fn concurrent_inserts_exact_count_and_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let threads = 8;
+    let per_thread = 25;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-conc");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        let mut handles = Vec::new();
+        for id in 0..threads {
+            let engine = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..per_thread {
+                    let px = (id * 1000 + i) as f64;
+                    engine
+                        .execute(&format!(
+                            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S{id}', {px})"
+                        ))
+                        .expect("concurrent insert must succeed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        assert_eq!(
+            count(&engine, "t"),
+            (threads * per_thread) as i64,
+            "every concurrent insert must land exactly once"
+        );
+        assert_eq!(
+            state.applied_seq(),
+            state.wal().expect("wal").last_seq(),
+            "all pipelined records applied"
+        );
+        assert!(state.apply_poison().is_none(), "happy path must not poison");
+    }
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-conc");
+    assert_eq!(count(&engine2, "t"), (threads * per_thread) as i64);
+    assert_eq!(
+        state2.applied_seq(),
+        state2.wal().expect("wal").last_seq(),
+        "replay is a no-op over fully applied pipelined records"
+    );
+}
+
+/// Leader/follower byte identity with two symbol columns: records
+/// carry symbol strings, dictionary ids are assigned by apply, so
+/// WAL-ordered pipelined apply must produce identical symbol
+/// column bytes on a follower that applies the same records.
+#[test]
+fn concurrent_inserts_match_follower_apply_order_two_symbol_columns() {
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-fol");
+    leader
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, sym2 SYMBOL, px DOUBLE)")
+        .expect("create");
+    let mut handles = Vec::new();
+    for id in 0..6 {
+        let leader = Arc::clone(&leader);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..15 {
+                let px = (id * 100 + i) as f64;
+                // New symbols in BOTH symbol columns, raced across threads.
+                let sym2 = format!("B{}", i % 5);
+                leader
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A{id}_{i}', '{sym2}', {px})"
+                    ))
+                    .expect("concurrent insert");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    let last = lstate.wal().expect("wal").last_seq();
+    assert_eq!(count(&leader, "t"), 90);
+
+    let (follower, _fstate) = repl_engine(rdir.path(), Role::Replica, "replica-fol");
+    let wal = lstate.wal().expect("wal");
+    for seq in 1..=last {
+        let rec = wal
+            .read_at(seq)
+            .expect("read record")
+            .expect("record present");
+        follower.apply_log_record(&rec).expect("follower apply");
+    }
+    assert_eq!(count(&follower, "t"), 90);
+
+    // Identical query results ordered by the unique px.
+    let rows = |e: &Engine| match e.execute("SELECT sym, sym2 FROM t ORDER BY px") {
+        Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows(&leader), rows(&follower));
+
+    // Byte-identical column files (the symbol columns store the
+    // dictionary ids, so byte equality pins first-seen order).
+    let col = |root: &std::path::Path, name: &str| {
+        let path = root.join("2026.12.11").join("t").join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    };
+    for name in ["ts", "sym", "sym2", "px"] {
+        assert_eq!(
+            col(ldir.path(), name),
+            col(rdir.path(), name),
+            "column file {name} must be byte-identical leader/follower"
+        );
+    }
+}
+
+/// Concurrent fsync fault: the whole wave reports OutcomeUnknown
+/// (statements that had not submitted yet are cleanly refused as
+/// poisoned — they were never logged), nothing succeeds, the node
+/// is poisoned, and after a restart exactly the retained records
+/// (one per logged statement) appear — the reconciliation the
+/// OutcomeUnknown contract promises.
+#[test]
+fn concurrent_fsync_fault_group_outcome_unknown_and_restart_reconciles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let wal_before;
+    let wal_after;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-fsync-wave");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'SEED', 0.0)")
+            .expect("seed");
+        let wal = state.wal().expect("wal");
+        wal_before = wal.last_seq();
+        wal.set_fault_fsync(true);
+        let mut handles = Vec::new();
+        for id in 0..8 {
+            let engine = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                let mut unknown = 0;
+                let mut refused = 0;
+                for i in 0..3 {
+                    let px = (id * 10 + i) as f64;
+                    let res = engine.execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'X{id}', {px})"
+                    ));
+                    match res {
+                        Ok(_) => panic!("no insert may succeed under a dead fsync"),
+                        Err(ref e) if is_outcome_unknown(e) => unknown += 1,
+                        Err(ref e) if is_poisoned_refusal(e) => refused += 1,
+                        Err(e) => panic!("unexpected error class: {e:?}"),
+                    }
+                }
+                (unknown, refused)
+            }));
+        }
+        let mut unknowns = 0;
+        for h in handles {
+            let (u, _) = h.join().expect("worker panicked");
+            unknowns += u;
+        }
+        assert!(
+            unknowns >= 1,
+            "at least one statement must report OutcomeUnknown"
+        );
+        assert!(
+            state.apply_poison().is_some(),
+            "fsync wave failure must poison"
+        );
+        wal_after = wal.last_seq();
+        assert!(wal_after > wal_before, "failed wave records are retained");
+        assert_eq!(count(&engine, "t"), 1, "nothing from the wave is visible");
+        wal.set_fault_fsync(false);
+    }
+    // Restart: replay applies exactly the retained records.
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-fsync-wave");
+    assert_eq!(state2.applied_seq(), wal_after);
+    assert_eq!(
+        count(&engine2, "t"),
+        1 + (wal_after - wal_before) as i64,
+        "seed + one row per retained (logged but unacked) record"
+    );
+}
+
+/// Concurrent mid-apply fault (thread-local hook armed per worker):
+/// the earliest applier fails, poisons the node, and every other
+/// in-flight statement reports OutcomeUnknown at its turn wait.
+/// Restart reconciles exactly the retained records.
+#[test]
+fn concurrent_apply_fault_group_outcome_unknown_and_restart_reconciles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let wal_before;
+    let wal_after;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-apply-wave");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'SEED', 0.0)")
+            .expect("seed");
+        wal_before = state.wal().expect("wal").last_seq();
+        let mut handles = Vec::new();
+        for id in 0..6 {
+            let engine = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                let mut unknown = 0;
+                for i in 0..2 {
+                    // Fail this thread's first column write (its apply).
+                    esuyo_tsdb::set_column_write_fault(0);
+                    let px = (id * 10 + i) as f64;
+                    let res = engine.execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'Y{id}', {px})"
+                    ));
+                    esuyo_tsdb::set_column_write_fault(-1);
+                    match res {
+                        Ok(_) => panic!("no insert may succeed while its apply fails"),
+                        Err(ref e) if is_outcome_unknown(e) => unknown += 1,
+                        Err(ref e) if is_poisoned_refusal(e) => {}
+                        Err(e) => panic!("unexpected error class: {e:?}"),
+                    }
+                }
+                unknown
+            }));
+        }
+        let mut unknowns = 0;
+        for h in handles {
+            unknowns += h.join().expect("worker panicked");
+        }
+        assert!(
+            unknowns >= 1,
+            "at least one statement must report OutcomeUnknown"
+        );
+        assert!(
+            state.apply_poison().is_some(),
+            "apply wave failure must poison"
+        );
+        wal_after = state.wal().expect("wal").last_seq();
+        assert!(wal_after > wal_before, "failed wave records are retained");
+        assert_eq!(count(&engine, "t"), 1, "nothing from the wave is visible");
+    }
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-apply-wave");
+    assert_eq!(state2.applied_seq(), wal_after);
+    assert_eq!(
+        count(&engine2, "t"),
+        1 + (wal_after - wal_before) as i64,
+        "seed + one row per retained record after replay"
+    );
+}
+
+/// Preflight failure (unopenable new partition) is deterministic and
+/// caught before logging: the reservation rewinds, the WAL does not
+/// advance, the node is NOT poisoned, and both a retry on the
+/// original partition and the fixed two-partition statement land
+/// whole (a missing rewind would leave a positional gap -> LogGap).
+#[cfg(unix)]
+#[test]
+fn preflight_failure_rewinds_reservation_then_retry_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-rewind");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'SEED', 0.0)")
+            .expect("seed");
+        let wal_last = state.wal().expect("wal").last_seq();
+
+        let part = root.join("2026.12.12").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir partition");
+        std::fs::write(part.join(".schema"), "ts:timestamp\nsym:symbol\npx:float\n")
+            .expect("write schema");
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod read-only");
+        let res = engine.execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 12:00:00', 'MSFT', 2.0), \
+             ('2026-12-12 12:00:00', 'NVDA', 3.0)",
+        );
+        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
+        let err = res.expect_err("statement touching an unopenable partition must fail");
+        assert!(
+            !is_outcome_unknown(&err),
+            "preflight failures stay clean/retryable, got {err:?}"
+        );
+        assert_eq!(
+            state.wal().expect("wal").last_seq(),
+            wal_last,
+            "must not log"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "preflight failure must not poison"
+        );
+        assert_eq!(count(&engine, "t"), 1);
+
+        // Reservation rewound: inserting on the original partition
+        // reuses start_row 1 instead of leaving a gap at 1.
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 13:00:00', 'MSFT', 2.0)")
+            .expect("insert after rewind must succeed");
+        assert_eq!(count(&engine, "t"), 2);
+
+        // And the original two-partition statement now lands whole.
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 12:00:00', 'MSFT', 2.0), \
+                 ('2026-12-12 12:00:00', 'NVDA', 3.0)",
+            )
+            .expect("retry after partition fixed");
+        assert_eq!(count(&engine, "t"), 4);
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-rewind");
+    assert_eq!(count(&engine2, "t"), 4);
+}
+
+/// Barrier vs SEAL: inserts (to another date) racing a SEAL all
+/// succeed exactly once; the seal applies after the drained
+/// in-flight appends, never in between their reserve and apply.
+#[test]
+fn insert_vs_seal_barrier_completes_exactly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(&root, Role::Leader, "leader-sealbar");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'SEED', 0.0)")
+        .expect("seed");
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let px = (id * 100 + i) as f64;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-12 10:00:00', 'S{id}', {px})"
+                    ))
+                    .expect("insert racing seal must succeed");
+            }
+        }));
+    }
+    let sealed = engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal racing inserts");
+    match sealed {
+        QueryResult::Command { rows_affected, .. } => assert_eq!(rows_affected, 1),
+        other => panic!("unexpected seal result {other:?}"),
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert_eq!(count(&engine, "t"), 41, "seed + 40 inserts, seal lost none");
+    assert!(state.apply_poison().is_none());
+}
+
+/// Barrier vs ALTER: statements built against the old schema either
+/// land before the ALTER (drained by the barrier) or fail the
+/// fresh-handle recheck with SchemaChanged and retry cleanly. No
+/// poison, no deadlock, and successes == rows present.
+#[test]
+fn insert_vs_alter_barrier_no_poison_exact_success_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(&root, Role::Leader, "leader-alterbar");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            let mut ok = 0u64;
+            for i in 0..20 {
+                let px = (id * 100 + i) as f64;
+                let sql = format!(
+                    "INSERT INTO t (ts, sym, px) VALUES ('2026-12-11 10:00:00', 'S{id}', {px})"
+                );
+                match engine.execute(&sql) {
+                    Ok(_) => ok += 1,
+                    Err(Error::SchemaChanged(_)) => {
+                        // Built against the pre-ALTER handle: retry
+                        // the statement against the fresh schema.
+                        engine.execute(&sql).expect("retry after SchemaChanged");
+                        ok += 1;
+                    }
+                    Err(e) => panic!("unexpected error racing ALTER: {e:?}"),
+                }
+            }
+            ok
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    engine
+        .execute("ALTER TABLE t ADD COLUMN score DOUBLE DEFAULT 1.5")
+        .expect("alter racing inserts");
+    let mut total_ok = 0u64;
+    for h in handles {
+        total_ok += h.join().expect("worker panicked");
+    }
+    assert_eq!(total_ok, 80);
+    assert_eq!(
+        count(&engine, "t"),
+        total_ok as i64,
+        "rows present == statements that reported success"
+    );
+    assert!(state.apply_poison().is_none(), "ALTER race must not poison");
+}
+
+/// Barrier vs DELETE: inserts with px >= 0 racing a DELETE of the
+/// px < 0 seeds land exactly once; the delete commits after the
+/// drained appends with positions computed against the applied
+/// catalog.
+#[test]
+fn insert_vs_delete_barrier_exact_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(&root, Role::Leader, "leader-delbar");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    let seeds: Vec<String> = (1..=10)
+        .map(|i| format!("('2026-12-11 10:00:00', 'SEED', -{i}.0)"))
+        .collect();
+    engine
+        .execute(&format!("INSERT INTO t VALUES {}", seeds.join(",")))
+        .expect("seed negatives");
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..15 {
+                let px = 1000.0 + (id * 100 + i) as f64;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'S{id}', {px})"
+                    ))
+                    .expect("insert racing delete must succeed");
+            }
+        }));
+    }
+    engine
+        .execute("DELETE FROM t WHERE px < 0")
+        .expect("delete racing inserts");
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert_eq!(
+        count(&engine, "t"),
+        60,
+        "all positive inserts survive; all negative seeds deleted"
+    );
+    assert!(state.apply_poison().is_none());
+}
+
+/// Barrier vs COPY commit (`docs/GROUP-COMMIT-DESIGN.md` §3.3):
+/// inserts racing a streaming COPY on the same date/partition all
+/// land exactly once alongside the COPY rows — streaming touches
+/// only segment files, and the commit takes the barrier before
+/// allocating segment starts.
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_commit_barrier_vs_concurrent_inserts() {
+    use futures::SinkExt;
+    use tokio_postgres::{Client, Config, NoTls};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(&root, Role::Leader, "leader-copybar");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 09:00:00', 'SEED', 0.0)")
+        .expect("seed");
+
+    let cfg = esuyo_tsdb::pg::PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: esuyo_tsdb::pg::AuthMode::Trust,
+        copy_chunk_rows: 4,
+        ..Default::default()
+    };
+    let server = esuyo_tsdb::pg::start(Arc::clone(&engine), cfg)
+        .await
+        .expect("start pg");
+    let addr = server.local_addr();
+    let mut pcfg = Config::new();
+    pcfg.host("127.0.0.1")
+        .port(addr.port())
+        .user("esuyo")
+        .dbname("esuyo");
+    let (client, connection) = pcfg.connect(NoTls).await.expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    // Concurrent engine-level INSERTs on the same date.
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let px = 500.0 + (id * 100 + i) as f64;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 12:00:00', 'I{id}', {px})"
+                    ))
+                    .expect("insert racing COPY must succeed");
+            }
+        }));
+    }
+
+    // Streaming COPY (40 rows, same date) via the wire protocol.
+    let client: Client = client;
+    let stmt = client
+        .prepare("COPY t FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in");
+    tokio::pin!(sink);
+    let mut payload = String::new();
+    for i in 0..40 {
+        payload.push_str(&format!(
+            "2026-12-11 13:00:{:02}\tCPY\t{}\n",
+            i % 60,
+            900.0 + i as f64
+        ));
+    }
+    sink.as_mut()
+        .send(bytes::Bytes::from(payload))
+        .await
+        .expect("copy send");
+    sink.as_mut().finish().await.expect("copy finish");
+
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert_eq!(
+        count(&engine, "t"),
+        1 + 40 + 40,
+        "seed + COPY rows + racing inserts, exactly once each"
+    );
+    assert!(state.apply_poison().is_none(), "COPY race must not poison");
+    drop(server);
+}
