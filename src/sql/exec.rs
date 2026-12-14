@@ -156,6 +156,14 @@ fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
 enum FusedPred<'a> {
     CmpF64(&'a [f64], Option<f64>, BinaryOp),
     CmpI64(&'a [i64], Option<i64>, BinaryOp),
+    /// Narrow integer slice vs a constant that fits the type; the
+    /// value is widened to i64 in-register so the sentinel check and
+    /// comparison stay tight (§9.3: same kernel shape as `CmpI64`).
+    CmpI16(&'a [i16], Option<i16>, BinaryOp),
+    CmpI32(&'a [i32], Option<i32>, BinaryOp),
+    /// Fixed-tier numeric column vs a constant already converted to a
+    /// coefficient at the column scale (same-scale kernel, §9.3).
+    CmpNum8(&'a [i64], Option<i64>, BinaryOp),
     CmpBool(&'a [u8], Option<bool>, BinaryOp),
     SymCmp(&'a [u32], SymConst, bool),
 }
@@ -185,6 +193,50 @@ impl FusedPred<'_> {
             },
             FusedPred::CmpI64(s, c, op) => match (s.get(i), c) {
                 (Some(&v), Some(c)) if v != LONG_NULL => match op {
+                    BinaryOp::Eq => v == *c,
+                    BinaryOp::NotEq => v != *c,
+                    BinaryOp::Lt => v < *c,
+                    BinaryOp::LtEq => v <= *c,
+                    BinaryOp::Gt => v > *c,
+                    BinaryOp::GtEq => v >= *c,
+                    _ => false,
+                },
+                _ => false,
+            },
+            FusedPred::CmpI16(s, c, op) => match (s.get(i), c) {
+                (Some(&v), Some(c)) if v != SHORT_NULL => {
+                    let v = i64::from(v);
+                    let c = i64::from(*c);
+                    match op {
+                        BinaryOp::Eq => v == c,
+                        BinaryOp::NotEq => v != c,
+                        BinaryOp::Lt => v < c,
+                        BinaryOp::LtEq => v <= c,
+                        BinaryOp::Gt => v > c,
+                        BinaryOp::GtEq => v >= c,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            FusedPred::CmpI32(s, c, op) => match (s.get(i), c) {
+                (Some(&v), Some(c)) if v != INT_NULL => {
+                    let v = i64::from(v);
+                    let c = i64::from(*c);
+                    match op {
+                        BinaryOp::Eq => v == c,
+                        BinaryOp::NotEq => v != c,
+                        BinaryOp::Lt => v < c,
+                        BinaryOp::LtEq => v <= c,
+                        BinaryOp::Gt => v > c,
+                        BinaryOp::GtEq => v >= c,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            FusedPred::CmpNum8(s, c, op) => match (s.get(i), c) {
+                (Some(&v), Some(c)) if v != NUMERIC8_NULL => match op {
                     BinaryOp::Eq => v == *c,
                     BinaryOp::NotEq => v != *c,
                     BinaryOp::Lt => v < *c,
@@ -304,6 +356,28 @@ fn fused_cmp_pred<'a>(
         }
         Vector::LongSlice(s) | Vector::TimestampSlice(s) => {
             super::expr::const_i64_of(const_val).map(|c| FusedPred::CmpI64(s, c, eff_op))
+        }
+        Vector::ShortSlice(s) => super::expr::const_i64_of(const_val)
+            .and_then(|c| match c {
+                None => Some(None),                         // NULL constant
+                Some(v) => i16::try_from(v).ok().map(Some), // out-of-range: decline
+            })
+            .map(|c| FusedPred::CmpI16(s, c, eff_op)),
+        Vector::IntSlice(s) => super::expr::const_i64_of(const_val)
+            .and_then(|c| match c {
+                None => Some(None),
+                Some(v) => i32::try_from(v).ok().map(Some),
+            })
+            .map(|c| FusedPred::CmpI32(s, c, eff_op)),
+        Vector::Numeric8Slice { coeff, scale } => {
+            use super::expr::{const_coeff_at_scale, ConstCoeff};
+            match const_coeff_at_scale(const_val, *scale) {
+                ConstCoeff::Null => Some(FusedPred::CmpNum8(coeff, None, eff_op)),
+                ConstCoeff::Exact(c) => i64::try_from(c)
+                    .ok()
+                    .map(|c| FusedPred::CmpNum8(coeff, Some(c), eff_op)),
+                ConstCoeff::Fallback => None,
+            }
         }
         Vector::BoolSlice(s) => {
             let c = match const_val {
@@ -8948,6 +9022,53 @@ fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
             BinaryOp::GtEq => count_filtered(keys, |v| v != LONG_NULL && v >= *c),
             _ => 0,
         },
+        MaskPred::Pred(FusedPred::CmpI16(keys, Some(c), op)) => match op {
+            BinaryOp::Eq => {
+                count_filtered(keys, |v| v != SHORT_NULL && i64::from(v) == i64::from(*c))
+            }
+            BinaryOp::NotEq => {
+                count_filtered(keys, |v| v != SHORT_NULL && i64::from(v) != i64::from(*c))
+            }
+            BinaryOp::Lt => {
+                count_filtered(keys, |v| v != SHORT_NULL && i64::from(v) < i64::from(*c))
+            }
+            BinaryOp::LtEq => {
+                count_filtered(keys, |v| v != SHORT_NULL && i64::from(v) <= i64::from(*c))
+            }
+            BinaryOp::Gt => {
+                count_filtered(keys, |v| v != SHORT_NULL && i64::from(v) > i64::from(*c))
+            }
+            BinaryOp::GtEq => {
+                count_filtered(keys, |v| v != SHORT_NULL && i64::from(v) >= i64::from(*c))
+            }
+            _ => 0,
+        },
+        MaskPred::Pred(FusedPred::CmpI32(keys, Some(c), op)) => match op {
+            BinaryOp::Eq => {
+                count_filtered(keys, |v| v != INT_NULL && i64::from(v) == i64::from(*c))
+            }
+            BinaryOp::NotEq => {
+                count_filtered(keys, |v| v != INT_NULL && i64::from(v) != i64::from(*c))
+            }
+            BinaryOp::Lt => count_filtered(keys, |v| v != INT_NULL && i64::from(v) < i64::from(*c)),
+            BinaryOp::LtEq => {
+                count_filtered(keys, |v| v != INT_NULL && i64::from(v) <= i64::from(*c))
+            }
+            BinaryOp::Gt => count_filtered(keys, |v| v != INT_NULL && i64::from(v) > i64::from(*c)),
+            BinaryOp::GtEq => {
+                count_filtered(keys, |v| v != INT_NULL && i64::from(v) >= i64::from(*c))
+            }
+            _ => 0,
+        },
+        MaskPred::Pred(FusedPred::CmpNum8(keys, Some(c), op)) => match op {
+            BinaryOp::Eq => count_filtered(keys, |v| v != NUMERIC8_NULL && v == *c),
+            BinaryOp::NotEq => count_filtered(keys, |v| v != NUMERIC8_NULL && v != *c),
+            BinaryOp::Lt => count_filtered(keys, |v| v != NUMERIC8_NULL && v < *c),
+            BinaryOp::LtEq => count_filtered(keys, |v| v != NUMERIC8_NULL && v <= *c),
+            BinaryOp::Gt => count_filtered(keys, |v| v != NUMERIC8_NULL && v > *c),
+            BinaryOp::GtEq => count_filtered(keys, |v| v != NUMERIC8_NULL && v >= *c),
+            _ => 0,
+        },
         MaskPred::Pred(FusedPred::CmpBool(keys, Some(c), op)) => match op {
             BinaryOp::Eq => count_filtered(keys, |v| (v != 0) == *c),
             BinaryOp::NotEq => count_filtered(keys, |v| (v != 0) != *c),
@@ -9628,6 +9749,78 @@ fn kern_sum_long_slice(
     Ok(())
 }
 
+/// Narrow (smallint/integer) slice sum: the ungrouped/unfiltered case
+/// uses the same four widened i128 partials as `kern_sum_long_slice`;
+/// grouped/masked shapes reuse the generic checked loop (§9.3).
+#[allow(clippy::too_many_arguments)]
+fn kern_sum_narrow_slice<T: Copy + PartialEq + Into<i128>>(
+    slice: &[T],
+    null: T,
+    is_avg: bool,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() && mask.is_all() {
+        let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+        let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+        let (chunks, remainder) = slice.as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            if a != null {
+                s0 += a.into();
+                n0 += 1;
+            }
+            if b != null {
+                s1 += b.into();
+                n1 += 1;
+            }
+            if c != null {
+                s2 += c.into();
+                n2 += 1;
+            }
+            if d != null {
+                s3 += d.into();
+                n3 += 1;
+            }
+        }
+        for &v in remainder {
+            if v != null {
+                s0 += v.into();
+                n0 += 1;
+            }
+        }
+        match acc_at(accs, di)? {
+            Acc::SumLong(s, n) | Acc::AvgLong(s, n) => {
+                *s = s
+                    .checked_add((s0 + s1) + (s2 + s3))
+                    .ok_or_else(|| overflow_msg(is_avg))?;
+                *n += n0 + n1 + n2 + n3;
+            }
+            _ => return Err(internal_err("integer sum accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    kern_sum_long(
+        |i| {
+            slice
+                .get(i)
+                .copied()
+                .filter(|&v| v != null)
+                .map(|v| Ok(v.into()))
+        },
+        is_avg,
+        accs,
+        di,
+        stride,
+        gids,
+        mask,
+        len,
+    )
+}
+
 fn kern_minmax_i<F: Fn(usize) -> Option<i64>>(
     get: F,
     accs: &mut [Acc],
@@ -10119,6 +10312,16 @@ fn apply_kernel(
             } else {
                 if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
                     return kern_sum_long_slice(s, is_avg, accs, di, stride, gids, mask, len);
+                }
+                if let Some(ArgCol::I(I64Col::Short(s))) = arg {
+                    return kern_sum_narrow_slice(
+                        s, SHORT_NULL, is_avg, accs, di, stride, gids, mask, len,
+                    );
+                }
+                if let Some(ArgCol::I(I64Col::Int(s))) = arg {
+                    return kern_sum_narrow_slice(
+                        s, INT_NULL, is_avg, accs, di, stride, gids, mask, len,
+                    );
                 }
                 match arg {
                     Some(ArgCol::I(c)) => kern_sum_long(

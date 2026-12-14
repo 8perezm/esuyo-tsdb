@@ -402,6 +402,40 @@ Backups taken by a new build restore only into a new build. When
 replicating, upgrade the whole cluster at once; a single old peer
 will be refused until it is upgraded.
 
+### Serial sequences: gaps are normal (no gapless mode)
+
+A `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` column is backed by an owned
+sequence whose durable high-water lives in `<data-root>/.seq` (design
+`NUMERIC-TYPES.md` §10, decision D7). The leader allocates in blocks of
+**1024**: reserving a block advances the persisted high-water and fsyncs
+`.seq` (temp file + fsync + rename + parent-dir sync) **before** any value
+from that block is handed to a client. WAL `SeqAlloc` records then apply
+with absolute max-set semantics. Consequences for operators:
+
+- **Gaps are expected, not corruption.** An aborted statement, a crash, a
+  restart, a promoted follower, or simply reaching the end of a 1024-value
+  block discards that block's unused tail. PostgreSQL also permits gaps;
+  because our block size is fixed, a small insert wastes up to 1023 ids on
+  the first write, which is a larger gap than PG's default per-session
+  sequence cache. There is no gapless mode.
+- **Ids are never reused.** On restart the leader resumes from the
+  persisted high-water and discards its live in-memory block; no table scan
+  reconstructs `MAX(id)+1`. The high-water is authoritative, so do not
+  expect contiguous ids or derive the next id from stored rows.
+- `setval` is the only way to move the high-water backwards. It is an
+  explicit operator action replayed in WAL log order (absolute set, not
+  max-set); issue it on the leader in a replicated cluster so every node
+  observes the same value.
+- **Exhaustion errors**: `SMALLSERIAL` stops at 32767, `SERIAL` at
+  2147483647, `BIGSERIAL` at `i64::MAX`, each with `22003`
+  ("nextval: reached maximum value…"). There is no `CYCLE` in v1.
+- `.seq` is carried by both backup mechanisms and by snapshots (§2). A
+  restored or snapshot-bootstrapped node continues the sequence from the
+  captured high-water; replaying WAL after the snapshot can only advance it.
+  A backup taken by a newer build restores **only** into a newer build
+  (§4): an older binary cannot decode the numeric typmods, the newer WAL
+  record kinds, or the `.seq` state.
+
 ### Verification performed
 
 The matrix above was exercised on the Linux test node against
