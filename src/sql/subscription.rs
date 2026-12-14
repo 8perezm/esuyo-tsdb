@@ -33,6 +33,14 @@ use crate::{Decimal, Value};
 pub(crate) const RING_MAX_BATCHES: usize = 256;
 pub(crate) const RING_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Retention caps for one standalone (no-WAL) COPY transaction's live
+/// rows (a producer has no WAL to re-read them from, so they must be
+/// held in memory until commit). Over either cap retention stops and
+/// the commit publishes an [`TickKind::Overflow`] marker instead: the
+/// COPY itself succeeds unchanged, the subscriber gets a clear error.
+pub(crate) const LIVE_COPY_MAX_ROWS: u64 = 65_536;
+pub(crate) const LIVE_COPY_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// What a committed batch represents for the subscription stream.
 #[allow(dead_code)] // Delete/Invalidated feeds are reserved for control events
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +51,11 @@ pub(crate) enum TickKind {
     Delete,
     /// A schema/table change invalidated the virtual relation.
     Invalidated,
+    /// A standalone COPY exceeded the live-row retention caps: its rows
+    /// committed but were not retained for the no-WAL feed. The
+    /// subscriber must rebaseline; the COPY is unaffected.
+    #[allow(dead_code)] // constructed in exec.rs (server feature)
+    Overflow,
 }
 
 /// One decoded, owned row. `ordinal` is its 0-based index within the
@@ -73,7 +86,27 @@ pub(crate) struct SubscriptionHub {
     /// still owes must fail loudly instead of silently skipping it:
     /// unlike WAL mode there is no durable log to re-read.
     last_evicted_seq: std::sync::atomic::AtomicU64,
+    /// Attached subscription producers on this hub. Standalone (no-WAL)
+    /// writers consult it under the table commit lock: at zero they skip
+    /// row decoding/retention entirely (rows are in the next baseline),
+    /// at ≥1 they decode and tick. Registration takes the same commit
+    /// lock (see `start_subscription`), so check-and-commit vs
+    /// register-and-capture-cursor are mutually exclusive.
+    subscribers: AtomicUsize,
     notify: Arc<Notify>,
+}
+
+/// Live subscription registration on a hub. Dropping unregisters.
+pub(crate) struct SubscriberGuard {
+    hub: Arc<SubscriptionHub>,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        // Balanced against the +1 in register_subscriber (one drop per
+        // guard), so the count cannot underflow.
+        self.hub.subscribers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Default for SubscriptionHub {
@@ -88,6 +121,7 @@ impl SubscriptionHub {
             ring: Mutex::new(VecDeque::with_capacity(64)),
             ring_bytes: AtomicUsize::new(0),
             last_evicted_seq: std::sync::atomic::AtomicU64::new(0),
+            subscribers: AtomicUsize::new(0),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -97,6 +131,20 @@ impl SubscriptionHub {
     /// fallback tick, so a coalesced/missed wakeup costs at most one tick.
     pub(crate) fn notify(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
+    }
+
+    /// Current attached subscription producers on this hub.
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.subscribers.load(Ordering::SeqCst)
+    }
+
+    /// Register one attached subscription producer. The guard must live
+    /// as long as the producer; dropping it unregisters.
+    pub(crate) fn register_subscriber(self: &Arc<Self>) -> SubscriberGuard {
+        self.subscribers.fetch_add(1, Ordering::SeqCst);
+        SubscriberGuard {
+            hub: Arc::clone(self),
+        }
     }
 
     /// Feed a WAL-mode commit (seq only). O(1), best-effort: a full ring
@@ -404,6 +452,20 @@ mod tests {
         assert_eq!(vals[0], Value::Numeric(Decimal::from_coeff16(-1500, 3)));
         assert_eq!(vals[1], Value::Null);
         assert_eq!(vals[0].to_text().as_deref(), Some("-1.500"));
+    }
+
+    #[test]
+    fn hub_subscriber_guard_counts_registrations() {
+        let hub = Arc::new(SubscriptionHub::new());
+        assert_eq!(hub.subscriber_count(), 0);
+        let g1 = hub.register_subscriber();
+        assert_eq!(hub.subscriber_count(), 1);
+        let g2 = hub.register_subscriber();
+        assert_eq!(hub.subscriber_count(), 2);
+        drop(g1);
+        assert_eq!(hub.subscriber_count(), 1);
+        drop(g2);
+        assert_eq!(hub.subscriber_count(), 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use esuyo_tsdb::pg::{start, AuthMode, PgConfig, ServerHandle};
 use esuyo_tsdb::{Engine, EngineOptions, ReplConfig, ReplState, Role, WalSync};
@@ -149,7 +149,24 @@ fn next_pos(rows: &[Vec<String>]) -> (u64, u64) {
 
 async fn subscribe_from(client: &Client, sql: &str) -> CopyStream {
     let stmt = client.prepare(sql).await.expect("prepare subscribe");
-    Box::pin(client.copy_out(&stmt).await.expect("copy_out"))
+    // Producer permits are process-global; dropped producers linger
+    // until their next flush, so a parallel test may transiently see
+    // "too many concurrent subscriptions". Retry briefly.
+    let mut waited = Duration::ZERO;
+    loop {
+        match client.copy_out(&stmt).await {
+            Ok(s) => return Box::pin(s),
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|d| d.message().contains("too many concurrent"))
+                    && waited < Duration::from_secs(60) =>
+            {
+                waited += Duration::from_millis(100);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("copy_out: {e:?}"),
+        }
+    }
 }
 
 async fn copy_in(client: &Client, sql: &str, payload: &[u8]) {
@@ -561,6 +578,316 @@ async fn disconnect_stress_received_matches_expected_table() {
     assert_eq!(
         got, want,
         "subscriber output multiset must equal committed table contents"
+    );
+    drop(server);
+}
+
+/// Collect stream rows until one carries `sym` in field 5, the stream
+/// errors/ends, or the deadline passes. Returns (rows, error_text);
+/// error_text is "" when the marker was seen.
+async fn collect_until_sym(
+    stream: &mut CopyStream,
+    acc: &mut Lines,
+    sym: &str,
+    secs: u64,
+) -> (Vec<Vec<String>>, String) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut err = String::new();
+    loop {
+        if acc
+            .ready
+            .iter()
+            .any(|r| r.get(5).map(|s| s == sym).unwrap_or(false))
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            err = "TIMEOUT".to_string();
+            break;
+        }
+        match timeout(Duration::from_millis(200), stream.as_mut().next()).await {
+            Ok(Some(Ok(c))) => acc.push(&c),
+            Ok(Some(Err(e))) => {
+                err = e
+                    .as_db_error()
+                    .map(|d| d.message().to_string())
+                    .unwrap_or_else(|| format!("{e:?}"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    (acc.take(usize::MAX), err)
+}
+
+/// Fresh attach racing standalone writes, looped: the subscriber must
+/// receive a suffix of the racing commits (the prefix is its baseline:
+/// registration and cursor capture are atomic under the commit lock),
+/// never a partial commit, a gap, or a spurious error. A sentinel
+/// inserted strictly after attach must always arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_attach_race_loop_suffix() {
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+
+    // Bounded below the global producer-permit pool (16): dropped
+    // producers linger until their next flush, and 12 iterations of
+    // zombies plus a parallel test's streams stay within the pool.
+    for iter in 0..12i64 {
+        let base = iter * 1000;
+        let writer_engine = Arc::clone(&engine);
+        let writer = tokio::spawn(async move {
+            for i in 0..3 {
+                writer_engine
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'V{}', {i})",
+                        base + i
+                    ))
+                    .expect("racing insert");
+            }
+        });
+        // The sentinel is inserted from the main task once attach
+        // has returned (registration complete), so it must arrive.
+        let sub = connect(addr).await;
+        // Producer permits are process-global and dropped producers
+        // linger briefly; retry the attach instead of failing on a
+        // transient slot shortage.
+        let stmt = sub
+            .prepare("COPY t TO STDOUT WITH (SUBSCRIBE)")
+            .await
+            .expect("prepare subscribe");
+        let mut stream = loop {
+            match sub.copy_out(&stmt).await {
+                Ok(s) => break Box::pin(s),
+                Err(e)
+                    if e.as_db_error()
+                        .is_some_and(|d| d.message().contains("too many concurrent")) =>
+                {
+                    // Dropped producers linger until their next flush
+                    // attempt; a same-table write wakes them so their
+                    // permits recycle. (Committed before the successful
+                    // attach, so it lands in this attach's baseline.)
+                    engine
+                        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'WAKE', -1)")
+                        .expect("wake insert");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("copy_out: {e:?}"),
+            }
+        };
+        writer.await.expect("racing writer join");
+        engine
+            .execute(&format!(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'V{}', 99)",
+                base + 99
+            ))
+            .expect("sentinel insert");
+
+        let mut acc = Lines::default();
+        let (rows, err) =
+            collect_until_sym(&mut stream, &mut acc, &format!("V{}", base + 99), 15).await;
+        assert_eq!(
+            err, "",
+            "fresh racing attach must not error (iter {iter}); received {rows:?}"
+        );
+        let ids: Vec<i64> = rows
+            .iter()
+            .filter_map(|r| {
+                assert_eq!(r[2], "I", "data row: {r:?}");
+                // WAKE rows only exist to recycle permits during the
+                // attach retry; they commit before the successful
+                // attach and belong to the baseline, never the feed.
+                r[5].strip_prefix('V')?.parse::<i64>().ok()
+            })
+            .collect();
+        assert!(
+            ids.last() == Some(&(base + 99)),
+            "sentinel delivered last: iter {iter}, ids {ids:?}"
+        );
+        for pair in ids.windows(2) {
+            assert!(pair[1] > pair[0], "strictly increasing, no dupes: {ids:?}");
+            if pair[1] < base + 10 {
+                assert_eq!(
+                    pair[1],
+                    pair[0] + 1,
+                    "racing prefix is a contiguous suffix (no silent hole): {ids:?}"
+                );
+            }
+        }
+        drop(stream);
+        drop(sub);
+    }
+    drop(server);
+}
+
+/// Attach while a standalone COPY is streaming: the subscriber gets
+/// ALL of the COPY's rows (attached before its first chunk landed) or
+/// a clear error (attached after) — never part of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_copy_attach_midstream_all_or_error() {
+    let engine = Arc::new(Engine::in_memory());
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let writer = connect(addr).await;
+
+    for iter in 0..3 {
+        let table = format!("t{iter}");
+        engine
+            .execute(&format!(
+                "CREATE TABLE {table} (ts TIMESTAMP, sym SYMBOL, qty LONG)"
+            ))
+            .expect("create");
+        let all: Vec<String> = (0..6).map(|i| format!("V{i}")).collect();
+        let first_half = (0..3)
+            .map(|i| format!("2026-12-11 10:00:00\tV{i}\t{i}\n"))
+            .collect::<String>();
+        let second_half = (3..6)
+            .map(|i| format!("2026-12-11 10:00:00\tV{i}\t{i}\n"))
+            .collect::<String>();
+
+        let stmt = writer
+            .prepare(&format!("COPY {table} FROM STDIN"))
+            .await
+            .expect("prepare copy");
+        let sink = writer.copy_in(&stmt).await.expect("copy_in");
+        tokio::pin!(sink);
+        sink.as_mut()
+            .send(bytes::Bytes::from(first_half))
+            .await
+            .expect("send first chunk");
+        // Let the server land the first chunk, then attach mid-COPY.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sub = connect(addr).await;
+        let mut stream =
+            subscribe_from(&sub, &format!("COPY {table} TO STDOUT WITH (SUBSCRIBE)")).await;
+        sink.as_mut()
+            .send(bytes::Bytes::from(second_half))
+            .await
+            .expect("send second chunk");
+        sink.as_mut().finish().await.expect("copy finish");
+
+        let mut acc = Lines::default();
+        let (rows, err) = collect_until_sym(&mut stream, &mut acc, "V5", 15).await;
+        let syms: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.get(5))
+            .map(String::as_str)
+            .collect();
+        if err.is_empty() {
+            assert_eq!(
+                syms,
+                all.iter().map(String::as_str).collect::<Vec<_>>(),
+                "attached before first chunk: all COPY rows delivered"
+            );
+        } else {
+            assert!(
+                syms.is_empty(),
+                "mid-COPY attach must be all-or-error, never partial: got {syms:?} then {err:?}"
+            );
+            assert!(
+                err.contains("not retained") || err.contains("rebaseline"),
+                "clear error expected, got: {err:?}"
+            );
+        }
+        drop(stream);
+        drop(sub);
+    }
+    drop(server);
+}
+
+/// Over the retention cap: the subscriber gets a clear error, the COPY
+/// itself succeeds unchanged (every row in the table).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_copy_over_cap_errors_subscriber_copy_succeeds() {
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let mut stream = subscribe_from(&sub, "COPY t TO STDOUT WITH (SUBSCRIBE)").await;
+
+    const ROWS: usize = 70_000; // LIVE_COPY_MAX_ROWS is 65_536
+    let mut payload = String::with_capacity(ROWS * 32);
+    for i in 0..ROWS {
+        payload.push_str(&format!("2026-12-11 10:00:00\tA\t{i}\n"));
+    }
+    let writer = connect(addr).await;
+    copy_in(&writer, "COPY t FROM STDIN", payload.as_bytes()).await;
+
+    let mut acc = Lines::default();
+    let err = read_error_or_end(&mut stream, &mut acc, 30).await;
+    assert!(
+        err.contains("retention cap"),
+        "over-cap subscriber must get a clear error, got: {err:?}"
+    );
+    assert_eq!(
+        acc.len(),
+        0,
+        "no partial COPY rows delivered before the error"
+    );
+    let row = writer
+        .query_one("SELECT count(*) FROM t", &[])
+        .await
+        .expect("count query");
+    let n: i64 = row.get(0);
+    assert_eq!(
+        n, ROWS as i64,
+        "COPY committed unchanged despite the marker"
+    );
+    drop(server);
+}
+
+/// Zero subscribers: standalone INSERT/COPY commit normally; a fresh
+/// attach afterwards sees only later rows, and an explicit FROM_SEQ 0
+/// resume across the unretained commits errors clearly (never a
+/// silent hole).
+#[tokio::test]
+async fn standalone_zero_subscriber_writes_then_attach() {
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let writer = connect(addr).await;
+
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'V0', 0)")
+        .expect("pre-attach insert");
+    copy_in(
+        &writer,
+        "COPY t FROM STDIN",
+        b"2026-12-11 10:00:01\tV1\t1\n2026-12-11 10:00:02\tV2\t2\n",
+    )
+    .await;
+
+    let sub = connect(addr).await;
+    let mut stream = subscribe_from(&sub, "COPY t TO STDOUT WITH (SUBSCRIBE)").await;
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 'V3', 3)")
+        .expect("post-attach insert");
+    let mut acc = Lines::default();
+    let (rows, err) = collect_until_sym(&mut stream, &mut acc, "V3", 15).await;
+    assert_eq!(err, "");
+    assert_eq!(rows.len(), 1, "only post-attach row delivered: {rows:?}");
+    assert_eq!(rows[0][5], "V3");
+    drop(stream);
+    drop(sub);
+
+    let sub2 = connect(addr).await;
+    let mut stream2 = subscribe_from(
+        &sub2,
+        "COPY t TO STDOUT WITH (SUBSCRIBE, FROM_SEQ 0, FROM_ORDINAL 0)",
+    )
+    .await;
+    let mut acc2 = Lines::default();
+    let err = read_error_or_end(&mut stream2, &mut acc2, 15).await;
+    assert!(
+        err.contains("not retained"),
+        "resume across unretained zero-subscriber commits must error, got: {err:?}"
     );
     drop(server);
 }

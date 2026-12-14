@@ -4163,18 +4163,32 @@ pub(crate) fn append_partitioned(
     // here and publish them as a live-only tick after the single
     // visibility publish below. (This branch is only reached when no
     // WAL is ready; replicated writes feed the hub from apply.)
+    //
+    // The subscriber check runs under the commit lock held since
+    // above, and subscription attach registers + captures its cursor
+    // under the same lock: a writer that sees zero subscribers is
+    // therefore serialized entirely before or after the attach. Before
+    // (zero): no decode at all, but the live seq still advances inside
+    // the visibility publish and a seq-only marker tick is left, so a
+    // later explicit resume errors instead of silently skipping these
+    // rows, while a fresh attach captures a cursor past them (they
+    // are in its baseline). After (≥1): rows are decoded and ticked.
     #[cfg(feature = "server")]
     let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = {
-        let mut rows = Vec::new();
-        for (_date, columns) in &partitions {
-            for values in
-                crate::sql::subscription::columns_to_rows_defs(columns, Some(handle.schema()))
-            {
-                let ordinal = rows.len() as u64;
-                rows.push(crate::sql::subscription::TickRow { ordinal, values });
+        if handle.has_live_subscribers() {
+            let mut rows = Vec::new();
+            for (_date, columns) in &partitions {
+                for values in
+                    crate::sql::subscription::columns_to_rows_defs(columns, Some(handle.schema()))
+                {
+                    let ordinal = rows.len() as u64;
+                    rows.push(crate::sql::subscription::TickRow { ordinal, values });
+                }
             }
+            Some(rows)
+        } else {
+            None
         }
-        Some(rows)
     };
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
@@ -4213,12 +4227,23 @@ pub(crate) fn append_partitioned(
         }
     }
     // ONE publish-write hold for the whole statement (see
-    // `TableHandle::publish_visible_batch`).
-    handle.publish_visible_batch(&publish_targets);
+    // `TableHandle::publish_visible_batch`). Standalone live writes
+    // advance `publish_seq` inside that same hold and feed the hub
+    // here, still under the commit lock (see the check above).
     #[cfg(feature = "server")]
-    if let Some(rows) = live_rows {
-        handle.publish_live_kind(crate::sql::subscription::TickKind::Rows, rows);
+    {
+        let seq = handle.publish_visible_batch_live(&publish_targets);
+        match live_rows {
+            Some(rows) => handle.subscription_hub.publish_kind(
+                seq,
+                crate::sql::subscription::TickKind::Rows,
+                rows,
+            ),
+            None => handle.subscription_hub.publish(seq),
+        }
     }
+    #[cfg(not(feature = "server"))]
+    handle.publish_visible_batch(&publish_targets);
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, false);
     }
@@ -4399,6 +4424,37 @@ struct CopyTxTrack {
     rows: u64,
 }
 
+/// Standalone COPY live-row retention (server feature only). Rows are
+/// decoded and held only while a subscriber is attached from the
+/// COPY's first chunk; see `land_subchunk_standalone` for the state
+/// machine. `gap` = a subscriber attached (or re-attached) after some
+/// chunks were not retained; `overflow` = a retention cap was hit.
+/// Either publishes a marker tick at commit (never a partial feed)
+/// while the COPY itself succeeds unchanged.
+#[cfg(feature = "server")]
+#[derive(Default)]
+struct LiveCopyRetention {
+    rows: Option<Vec<crate::sql::subscription::TickRow>>,
+    bytes: usize,
+    overflow: bool,
+    gap: bool,
+}
+
+/// Rough retained-size estimate for one decoded tick row (mirrors the
+/// ring's per-row accounting, plus text payload).
+#[cfg(feature = "server")]
+fn tick_row_estimate(values: &[crate::Value]) -> usize {
+    let mut n = 64usize;
+    for v in values {
+        n += match v {
+            crate::Value::Text(s) => s.len(),
+            crate::Value::Numeric(d) => d.to_var_blob().len(),
+            _ => 0,
+        };
+    }
+    n
+}
+
 /// Frontend state for one atomic COPY transaction. Owned by
 /// `CopyInState`; every method runs on the COPY feed thread except
 /// `abort_on_drop`'s detached replicated abort.
@@ -4412,10 +4468,10 @@ pub(crate) struct CopyTxState {
     journal: Option<CopyJournal>,
     tracks: BTreeMap<Date, CopyTxTrack>,
     landed_rows: u64,
-    /// Standalone-mode decoded rows retained for the live-only tick at
-    /// commit (no WAL to re-read them from). Empty in WAL modes.
+    /// Standalone-mode live-row retention for the commit tick (no WAL
+    /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
-    live_rows: Vec<crate::sql::subscription::TickRow>,
+    live_retention: LiveCopyRetention,
 }
 
 #[cfg(feature = "server")]
@@ -4537,7 +4593,7 @@ impl CopyTxState {
             tracks: BTreeMap::new(),
             landed_rows: 0,
             #[cfg(feature = "server")]
-            live_rows: Vec::new(),
+            live_retention: LiveCopyRetention::default(),
         };
         // Live-frontend registration: the Raft orphan abort skips
         // txids with a live frontend on this node (removed on
@@ -4824,14 +4880,54 @@ impl CopyTxState {
         let slice_rows = Self::slice_rows(&slices);
         // Retain decoded rows for the live-only subscription tick at
         // commit: standalone mode has no WAL for a producer to re-read.
+        // Retention is subscriber-gated per chunk and all-or-nothing:
+        // * no subscriber now -> decode nothing, retain nothing (any
+        //   previously retained rows are dropped, costing no memory
+        //   while nobody listens);
+        // * subscriber present but earlier chunks were skipped ->
+        //   `gap` (commit publishes a marker, never a partial feed);
+        // * subscriber present from the first chunk -> retain, until
+        //   a retention cap trips (`overflow`, also a marker).
         #[cfg(feature = "server")]
-        for (_, columns) in &slices {
-            for values in
-                crate::sql::subscription::columns_to_rows_defs(columns, Some(handle.schema()))
-            {
-                let ordinal = self.live_rows.len() as u64;
-                self.live_rows
-                    .push(crate::sql::subscription::TickRow { ordinal, values });
+        {
+            use crate::sql::subscription::{LIVE_COPY_MAX_BYTES, LIVE_COPY_MAX_ROWS};
+            let st = &mut self.live_retention;
+            if !st.overflow && !st.gap {
+                if handle.has_live_subscribers() {
+                    if st.rows.is_none() && self.landed_rows > 0 {
+                        st.gap = true;
+                    } else {
+                        let base = st.rows.as_ref().map_or(0, Vec::len);
+                        let mut fresh: Vec<crate::sql::subscription::TickRow> = Vec::new();
+                        let mut fresh_bytes = 0usize;
+                        for (_, columns) in &slices {
+                            for values in crate::sql::subscription::columns_to_rows_defs(
+                                columns,
+                                Some(handle.schema()),
+                            ) {
+                                fresh_bytes += tick_row_estimate(&values);
+                                fresh.push(crate::sql::subscription::TickRow {
+                                    ordinal: (base + fresh.len()) as u64,
+                                    values,
+                                });
+                            }
+                        }
+                        if base as u64 + fresh.len() as u64 > LIVE_COPY_MAX_ROWS
+                            || st.bytes + fresh_bytes > LIVE_COPY_MAX_BYTES
+                        {
+                            st.overflow = true;
+                            st.rows = None;
+                            st.bytes = 0;
+                        } else {
+                            st.bytes += fresh_bytes;
+                            st.rows.get_or_insert_with(Vec::new).extend(fresh);
+                        }
+                    }
+                } else {
+                    // Nobody listening: retain nothing from here on.
+                    st.rows = None;
+                    st.bytes = 0;
+                }
             }
         }
         let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
@@ -5301,15 +5397,37 @@ impl CopyTxState {
             }
         }
         let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
+        #[cfg(not(feature = "server"))]
         if !batch.is_empty() {
             handle.publish_visible_batch(&batch);
         }
         // Live-only tick for standalone subscribers (discard outcomes
         // returned above, so only committed rows are ever published).
+        // The live seq advances inside the visibility publish (same
+        // gate hold, still under the commit lock); the tick is the
+        // retained rows, or a marker when retention was impossible:
+        // seq-only for a gap / zero-subscriber COPY (a crossing
+        // subscriber errors clearly), Overflow past the caps.
         #[cfg(feature = "server")]
-        if !self.live_rows.is_empty() {
-            let rows = std::mem::take(&mut self.live_rows);
-            handle.publish_live_kind(crate::sql::subscription::TickKind::Rows, rows);
+        if !batch.is_empty() {
+            let seq = handle.publish_visible_batch_live(&batch);
+            let hub = &handle.subscription_hub;
+            if self.live_retention.gap {
+                hub.publish(seq);
+            } else if self.live_retention.overflow {
+                hub.publish_kind(
+                    seq,
+                    crate::sql::subscription::TickKind::Overflow,
+                    Vec::new(),
+                );
+            } else {
+                match self.live_retention.rows.take() {
+                    Some(rows) if !rows.is_empty() => {
+                        hub.publish_kind(seq, crate::sql::subscription::TickKind::Rows, rows)
+                    }
+                    _ => hub.publish(seq),
+                }
+            }
         }
         drop(_commit);
         let _ = engine.take_tx_outcome(self.txid);

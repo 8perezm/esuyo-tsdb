@@ -208,6 +208,10 @@ struct Plan {
     /// table on a WAL engine still replays from the WAL, and a disk
     /// table without a WAL follows the live ring instead of hanging.
     live_only: bool,
+    /// True when the client gave no FROM_SEQ: the cursor is captured
+    /// from `publish_seq` at attach (atomically with subscriber
+    /// registration, under the table commit lock).
+    fresh_cursor: bool,
     /// Name intervals `(name, from_seq_inclusive, to_seq_exclusive)` of
     /// the subscribed table identity (formation: rename chain / DROP +
     /// re-CREATE generations). A WAL entry matches when its table name
@@ -587,6 +591,7 @@ fn build_plan(engine: &Arc<Engine>, spec: CopySpec) -> Result<(Plan, (u64, u64))
             types,
             full_defs: schema,
             live_only,
+            fresh_cursor: sub.from_seq.is_none(),
             intervals,
         },
         cursor,
@@ -1153,7 +1158,7 @@ pub(crate) fn start_subscription(
     let Some(permit) = try_producer_permit(limits) else {
         return Ok(None);
     };
-    let (plan, cursor) = build_plan(&engine, spec)?;
+    let (plan, mut cursor) = build_plan(&engine, spec)?;
 
     // A resume cursor that pre-dates WAL retention cannot be honoured:
     // the commits it still owes are gone. Do NOT substitute the current
@@ -1167,7 +1172,6 @@ pub(crate) fn start_subscription(
         }
     }
 
-    let start_cursor = cursor;
     let ncols = plan.defs.len();
     let format_code = plan.copy_spec.format.wire_code();
     let token = arming.token.clone();
@@ -1175,6 +1179,25 @@ pub(crate) fn start_subscription(
     let state = engine.replication();
     let wal = state.as_ref().and_then(|s| s.wal());
     let hub = Arc::clone(&plan.handle.subscription_hub);
+    // Register as an attached subscriber and (for a fresh live-only
+    // attach) capture the cursor atomically under the table commit
+    // lock — the same lock standalone writers hold across their
+    // subscriber check, visibility publish and tick feed. A writer
+    // that observed zero subscribers is thus serialized entirely
+    // before this attach (its rows are visible and its seq already
+    // advanced inside the visibility publish, so the captured cursor
+    // covers them: they are in this subscriber's baseline) or after
+    // it (the writer observes ≥1 and ticks every commit). The guard
+    // lives in the producer task below.
+    let subscriber_guard = {
+        let _commit = plan.handle.commit_guard();
+        let guard = hub.register_subscriber();
+        if plan.live_only && plan.fresh_cursor {
+            cursor = (plan.handle.publish_seq(), 0);
+        }
+        guard
+    };
+    let start_cursor = cursor;
     let hub_notify = hub.notify();
     let wal_notify = wal.as_ref().map(|w| w.append_notify());
     let limits = SubLimits {
@@ -1185,6 +1208,9 @@ pub(crate) fn start_subscription(
 
     tokio::spawn(async move {
         let _permit = permit;
+        // Held until the producer exits: standalone writers decode and
+        // retain live rows only while this registration is present.
+        let _subscriber_guard = subscriber_guard;
         // The durable cursor is a local so it can be advanced while `plan`
         // is borrowed immutably for projection/encoding.
         let mut cursor = cursor;
@@ -1414,8 +1440,11 @@ pub(crate) fn start_subscription(
                         // A seq-only tick on a no-WAL engine carries no rows
                         // to deliver: surface it instead of skipping.
                         let e = Error::Unsupported(format!(
-                            "SUBSCRIBE live tick at seq {} carries no rows and this engine \
-                             has no WAL to re-read it from; rebaseline and resubscribe",
+                            "SUBSCRIBE live tick at seq {} was not retained for this no-WAL \
+                             feed (no subscriber was attached when it committed, or it \
+                             landed before this attach completed) and this engine has no \
+                             WAL to re-read it from; rebaseline with a fresh COPY \
+                             (SELECT ...) TO STDOUT and resubscribe",
                             t.seq
                         ));
                         send_error(&tx, &e).await;
@@ -1424,6 +1453,23 @@ pub(crate) fn start_subscription(
                     };
                     let skip = if t.seq == cursor.0 { cursor.1 } else { 0 };
                     match t.kind {
+                        TickKind::Overflow => {
+                            // Standalone COPY committed intact but past
+                            // the retention caps: never a partial feed.
+                            let e = Error::Unsupported(format!(
+                                "SUBSCRIBE live tick at seq {} exceeded the standalone COPY \
+                                 retention cap ({} rows / {} bytes); the COPY committed \
+                                 unchanged but its rows were not retained for this no-WAL \
+                                 feed — rebaseline with a fresh COPY (SELECT ...) TO STDOUT \
+                                 and resubscribe",
+                                t.seq,
+                                crate::sql::subscription::LIVE_COPY_MAX_ROWS,
+                                crate::sql::subscription::LIVE_COPY_MAX_BYTES,
+                            ));
+                            send_error(&tx, &e).await;
+                            end = true;
+                            break;
+                        }
                         TickKind::Rows => {
                             let total = rows.len() as u64;
                             if skip > total {

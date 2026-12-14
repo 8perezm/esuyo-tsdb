@@ -2156,6 +2156,24 @@ impl TableHandle {
     /// watermark is left unchanged and live-only seqs are allocated by
     /// [`Self::allocate_live_seq`] at the call site instead.
     pub(crate) fn publish_visible_batch_at(&self, targets: &[(Date, usize)], seq: u64) {
+        self.publish_visible_batch_inner(targets, seq, true);
+    }
+
+    /// [`Self::publish_visible_batch_at`] for standalone live-only
+    /// writes: allocates a process-local live seq, publishes the
+    /// watermarks and advances `publish_seq` inside the same gate hold
+    /// (so a baseline captured under one gate read sees exactly the
+    /// commits with `seq <= publish_seq`), but does NOT feed the hub —
+    /// the caller pushes the rows tick (or a seq-only/overflow marker)
+    /// itself once its row payload is decided. Returns the seq.
+    #[cfg(feature = "server")]
+    pub(crate) fn publish_visible_batch_live(&self, targets: &[(Date, usize)]) -> u64 {
+        let seq = self.allocate_live_seq();
+        self.publish_visible_batch_inner(targets, seq, false);
+        seq
+    }
+
+    fn publish_visible_batch_inner(&self, targets: &[(Date, usize)], seq: u64, feed_hub: bool) {
         if let TableKind::Disk(disk) = &self.kind {
             {
                 let _gate = self.publish_gate.write();
@@ -2167,13 +2185,15 @@ impl TableHandle {
                 }
             }
             #[cfg(feature = "server")]
-            if seq != 0 {
+            if seq != 0 && feed_hub {
                 self.subscription_hub.publish(seq);
             }
         } else if seq != 0 {
             self.advance_publish_seq(seq);
             #[cfg(feature = "server")]
-            self.subscription_hub.publish(seq);
+            if feed_hub {
+                self.subscription_hub.publish(seq);
+            }
         }
     }
 
@@ -2239,6 +2259,14 @@ impl TableHandle {
     pub(crate) fn allocate_live_seq(&self) -> u64 {
         static LIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         LIVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Whether any subscription producer is attached to this handle.
+    /// Standalone writers check this under the commit lock to decide
+    /// whether to decode/retain live rows at all.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_live_subscribers(&self) -> bool {
+        self.subscription_hub.subscriber_count() > 0
     }
 
     /// Feed a live-only (no-WAL) commit: allocate a process-local seq,
@@ -2639,15 +2667,24 @@ impl TableHandle {
                 mem.append(&self.schema, date, columns);
                 #[cfg(feature = "server")]
                 {
-                    let ticks = rows
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| super::subscription::TickRow {
-                            ordinal: i as u64,
-                            values: v.clone(),
-                        })
-                        .collect();
-                    self.publish_live_kind(super::subscription::TickKind::Rows, ticks);
+                    // No subscribers: never clone rows into ticks. Still
+                    // advance the live seq and leave a seq-only marker so
+                    // a later explicit resume fails loudly instead of
+                    // silently skipping this commit.
+                    if self.has_live_subscribers() {
+                        let ticks = rows
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| super::subscription::TickRow {
+                                ordinal: i as u64,
+                                values: v.clone(),
+                            })
+                            .collect();
+                        self.publish_live_kind(super::subscription::TickKind::Rows, ticks);
+                    } else {
+                        let seq = self.publish_visible_batch_live(&[]);
+                        self.subscription_hub.publish(seq);
+                    }
                 }
                 Ok(rows.len())
             }
