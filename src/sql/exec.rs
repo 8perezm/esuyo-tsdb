@@ -41,6 +41,7 @@ use super::expr::{
     AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
     Vector,
 };
+use super::financial::{compute_window_generic, FinAggState};
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
@@ -7833,6 +7834,8 @@ enum AggKind {
     List(Vec<Value>),
     /// Collected non-NULL values + literal delimiter for `string_agg`.
     StrList(Vec<Value>, Option<String>),
+    /// Ordered-set / weighted aggregates (see `sql::financial`).
+    Financial(FinAggState),
 }
 
 /// Numerically stable Welford update of `(n, mean, m2)` with one
@@ -7935,6 +7938,11 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         AggFunc::Median => AggKind::Median(Vec::new()),
         AggFunc::ArrayAgg => AggKind::List(Vec::new()),
         AggFunc::StringAgg => AggKind::StrList(Vec::new(), def.delim.clone()),
+        AggFunc::PercentileCont
+        | AggFunc::PercentileDisc
+        | AggFunc::WAvg
+        | AggFunc::VWap
+        | AggFunc::WeightedSum => AggKind::Financial(FinAggState::new(def)),
     };
     AggState {
         kind,
@@ -7957,10 +7965,17 @@ fn float_value(f: f64) -> Value {
 fn update_agg(
     state: &mut AggState,
     def: &AggregateDef,
-    arg: Option<&Value>,
+    args: &[Option<&Value>],
     dict: &SymSnapshot,
 ) -> Result<()> {
+    let arg = args.first().copied().flatten();
     match def.func {
+        _ if def.func.is_financial() => {
+            if let AggKind::Financial(st) = &mut state.kind {
+                st.update(args)?;
+            }
+            Ok(())
+        }
         AggFunc::ArrayAgg => {
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
@@ -8217,6 +8232,9 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         (AggKind::StrList(dst, _), AggKind::StrList(mut src, _)) => {
             dst.append(&mut src);
         }
+        (AggKind::Financial(dst), AggKind::Financial(src)) => {
+            dst.merge(src)?;
+        }
         _ => {
             return Err(Error::TypeError(
                 "aggregate state kind mismatch while merging (internal)".into(),
@@ -8299,6 +8317,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             }
         }
         AggKind::Median(values) => median_value(values, dict)?,
+        AggKind::Financial(st) => st.finalize(dict)?,
         AggKind::List(values) => {
             if values.is_empty() {
                 Value::Null
@@ -8674,8 +8693,16 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
         }
-        // Median/array_agg are routed to the generic path by `agg_mode`.
-        AggFunc::Median | AggFunc::ArrayAgg | AggFunc::StringAgg => Acc::Val(None),
+        // Median/array_agg/financial aggregates are routed to the generic
+        // path by `agg_mode`.
+        AggFunc::Median
+        | AggFunc::ArrayAgg
+        | AggFunc::StringAgg
+        | AggFunc::PercentileCont
+        | AggFunc::PercentileDisc
+        | AggFunc::WAvg
+        | AggFunc::VWap
+        | AggFunc::WeightedSum => Acc::Val(None),
     }
 }
 
@@ -10316,6 +10343,11 @@ fn apply_kernel(
                 _ => Err(internal_err("min/max argument has no typed view")),
             },
         },
+        AggFunc::PercentileCont
+        | AggFunc::PercentileDisc
+        | AggFunc::WAvg
+        | AggFunc::VWap
+        | AggFunc::WeightedSum => Err(internal_err("financial aggregate reached the typed kernel")),
     }
 }
 
@@ -10784,11 +10816,14 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
         return AggMode::Generic;
     }
     // Median and array_agg collect values per group in the generic path.
+    // Financial aggregates (percentiles / weighted averages) also use the
+    // collecting generic state: their accumulators are order-independent
+    // and merge deterministically across chunk tasks.
     if plan.aggregates.iter().any(|d| {
         matches!(
             d.func,
             AggFunc::Median | AggFunc::ArrayAgg | AggFunc::StringAgg
-        )
+        ) || d.func.is_financial()
     }) {
         return AggMode::Generic;
     }
@@ -12909,13 +12944,18 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     for expr in &plan.group_by {
         group_vectors.push(eval_expr(expr, chunk)?);
     }
-    let mut arg_vectors: Vec<Option<super::expr::Vector<'_>>> =
+    let mut arg_vectors: Vec<Vec<Option<super::expr::Vector<'_>>>> =
         Vec::with_capacity(plan.aggregates.len());
     for def in &plan.aggregates {
+        let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
         match &def.arg {
-            Some(arg) => arg_vectors.push(Some(eval_expr(arg, chunk)?)),
-            None => arg_vectors.push(None),
+            Some(arg) => vectors.push(Some(eval_expr(arg, chunk)?)),
+            None => vectors.push(None),
         }
+        for extra in &def.extra_args {
+            vectors.push(Some(eval_expr(extra, chunk)?));
+        }
+        arg_vectors.push(vectors);
     }
 
     // Single-symbol-column fast path: group on raw dictionary indexes.
@@ -12956,20 +12996,19 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
             (key, values)
         };
         let group = ensure_group(plan, key, key_values, &mut result);
-        for (def, (state, arg_vector)) in plan
+        for (def, (state, vectors)) in plan
             .aggregates
             .iter()
             .zip(group.states.iter_mut().zip(arg_vectors.iter()))
         {
-            let arg_value;
-            let arg_ref = match arg_vector {
-                Some(vector) => {
-                    arg_value = vector.get_value(i, dict);
-                    Some(&arg_value)
-                }
-                None => None,
-            };
-            update_agg(state, def, arg_ref, dict)?;
+            // Fixed stack array: every planned aggregate has at most two
+            // operands, so the generic path never allocates per row.
+            let mut owned: [Option<Value>; 2] = [None, None];
+            for (k, vector) in vectors.iter().enumerate().take(2) {
+                owned[k] = vector.as_ref().map(|v| v.get_value(i, dict));
+            }
+            let args = [owned[0].as_ref(), owned[1].as_ref()];
+            update_agg(state, def, &args, dict)?;
         }
     }
     Ok(result)
@@ -15136,6 +15175,260 @@ fn identity_ordered_f64(
     Some(true)
 }
 
+fn i128_to_i64_clamped(v: i128) -> i64 {
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn wval_cmp(a: WVal, b: WVal) -> std::cmp::Ordering {
+    match (a, b) {
+        (WVal::F(x), WVal::F(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        (WVal::I(x) | WVal::T(x), WVal::I(y) | WVal::T(y)) => x.cmp(&y),
+        (WVal::S(x), WVal::S(y)) => x.cmp(&y),
+        (WVal::B(x), WVal::B(y)) => x.cmp(&y),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Typed trailing-window / row-to-row kernels over one partition segment.
+/// `sorted` holds row indexes in window order; all arithmetic is on
+/// typed scalars (`f64`, `i128`, typed sentinels) with no per-row `Value`.
+#[allow(clippy::too_many_arguments)]
+fn compute_financial_window_typed(
+    def: &WindowDef,
+    arg: &WinCol<'_>,
+    sorted: &[u32],
+    out: &mut RelCol,
+    gs: usize,
+    cancel: Option<&CancelToken>,
+) -> Option<()> {
+    let m = sorted.len();
+    if m == 0 {
+        return Some(());
+    }
+    let checked = |p: usize| p & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled());
+    let win = (def.offset as usize).min(m).max(1);
+    match &def.func {
+        WindowFunc::Moving(func) => match func {
+            AggFunc::Sum | AggFunc::Avg => {
+                let is_avg = *func == AggFunc::Avg;
+                if matches!(def.ty, SqlType::Float | SqlType::Real) {
+                    let mut pref = vec![0f64; m + 1];
+                    let mut cnt = vec![0u64; m + 1];
+                    for i in 0..m {
+                        if checked(gs + i) {
+                            return None;
+                        }
+                        let (v, c) = arg.num_f64(sorted[i] as usize);
+                        pref[i + 1] = pref[i] + v;
+                        cnt[i + 1] = cnt[i] + c;
+                    }
+                    for pos in 0..m {
+                        let l = pos.saturating_sub(win - 1);
+                        let c = cnt[pos + 1] - cnt[l];
+                        let v = if c == 0 {
+                            WVal::Null
+                        } else {
+                            let s = pref[pos + 1] - pref[l];
+                            WVal::F(if is_avg { s / c as f64 } else { s })
+                        };
+                        win_set(out, sorted[pos] as usize, v);
+                    }
+                } else {
+                    let mut pref = vec![0i128; m + 1];
+                    let mut cnt = vec![0u64; m + 1];
+                    for i in 0..m {
+                        if checked(gs + i) {
+                            return None;
+                        }
+                        let (v, c) = arg.num_i128(sorted[i] as usize);
+                        pref[i + 1] = pref[i] + v;
+                        cnt[i + 1] = cnt[i] + c;
+                    }
+                    for pos in 0..m {
+                        let l = pos.saturating_sub(win - 1);
+                        let c = cnt[pos + 1] - cnt[l];
+                        let v = if c == 0 {
+                            WVal::Null
+                        } else {
+                            WVal::I(i128_to_i64_clamped(pref[pos + 1] - pref[l]))
+                        };
+                        win_set(out, sorted[pos] as usize, v);
+                    }
+                }
+            }
+            AggFunc::Count => {
+                let mut pref = vec![0u64; m + 1];
+                for i in 0..m {
+                    if checked(gs + i) {
+                        return None;
+                    }
+                    pref[i + 1] = pref[i] + u64::from(!arg.is_null(sorted[i] as usize));
+                }
+                for pos in 0..m {
+                    let l = pos.saturating_sub(win - 1);
+                    win_set(
+                        out,
+                        sorted[pos] as usize,
+                        WVal::I((pref[pos + 1] - pref[l]) as i64),
+                    );
+                }
+            }
+            AggFunc::Min | AggFunc::Max => {
+                let want_min = *func == AggFunc::Min;
+                let mut deque: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+                let mut inserted = 0usize;
+                for pos in 0..m {
+                    if checked(gs + pos) {
+                        return None;
+                    }
+                    let r = pos.min(m - 1);
+                    while inserted <= r {
+                        let p = inserted;
+                        let row = sorted[p] as usize;
+                        if !arg.is_null(row) {
+                            let v = arg.scalar(row);
+                            while let Some(&back) = deque.back() {
+                                let bv = arg.scalar(sorted[back] as usize);
+                                let worse = if want_min {
+                                    wval_cmp(bv, v) == std::cmp::Ordering::Greater
+                                } else {
+                                    wval_cmp(bv, v) == std::cmp::Ordering::Less
+                                };
+                                if worse {
+                                    deque.pop_back();
+                                } else {
+                                    break;
+                                }
+                            }
+                            deque.push_back(p);
+                        }
+                        inserted += 1;
+                    }
+                    let l = pos.saturating_sub(win - 1);
+                    while matches!(deque.front(), Some(&f) if f < l) {
+                        deque.pop_front();
+                    }
+                    let v = match deque.front() {
+                        Some(&f) if f >= l => arg.scalar(sorted[f] as usize),
+                        _ => WVal::Null,
+                    };
+                    win_set(out, sorted[pos] as usize, v);
+                }
+            }
+            AggFunc::StddevSamp => {
+                let shift = (0..m)
+                    .map(|i| arg.num_f64(sorted[i] as usize))
+                    .find(|(_, c)| *c > 0)
+                    .map_or(0.0, |(v, _)| v);
+                let mut s1 = vec![0f64; m + 1];
+                let mut s2 = vec![0f64; m + 1];
+                let mut cnt = vec![0u64; m + 1];
+                for i in 0..m {
+                    if checked(gs + i) {
+                        return None;
+                    }
+                    let (v, c) = arg.num_f64(sorted[i] as usize);
+                    let d = if c == 0 { 0.0 } else { v - shift };
+                    s1[i + 1] = s1[i] + d;
+                    s2[i + 1] = s2[i] + d * d;
+                    cnt[i + 1] = cnt[i] + c;
+                }
+                for pos in 0..m {
+                    let l = pos.saturating_sub(win - 1);
+                    let c = cnt[pos + 1] - cnt[l];
+                    let v = if c < 2 {
+                        WVal::Null
+                    } else {
+                        let a = s1[pos + 1] - s1[l];
+                        let b = s2[pos + 1] - s2[l];
+                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        WVal::F(var.sqrt())
+                    };
+                    win_set(out, sorted[pos] as usize, v);
+                }
+            }
+            _ => return None,
+        },
+        WindowFunc::Deltas => {
+            let mut prev: Option<WVal> = None;
+            for (pos, &srow) in sorted.iter().enumerate() {
+                if checked(gs + pos) {
+                    return None;
+                }
+                let row = srow as usize;
+                let cur = arg.scalar(row);
+                let v = match prev {
+                    Some(p) if !p.is_null_like() && !cur.is_null_like() => match (p, cur) {
+                        (WVal::I(a), WVal::I(b)) => {
+                            WVal::I(i128_to_i64_clamped(i128::from(b) - i128::from(a)))
+                        }
+                        (WVal::T(a), WVal::T(b)) => {
+                            WVal::I(i128_to_i64_clamped(i128::from(b) - i128::from(a)))
+                        }
+                        (a, b) => WVal::F(as_f64_wval(b) - as_f64_wval(a)),
+                    },
+                    _ => WVal::Null,
+                };
+                win_set(out, row, v);
+                prev = Some(cur);
+            }
+        }
+        WindowFunc::Ratios => {
+            let mut prev: Option<WVal> = None;
+            for (pos, &srow) in sorted.iter().enumerate() {
+                if checked(gs + pos) {
+                    return None;
+                }
+                let row = srow as usize;
+                let cur = arg.scalar(row);
+                let v = match prev {
+                    Some(p) if !p.is_null_like() && !cur.is_null_like() => {
+                        let d = as_f64_wval(p);
+                        if d == 0.0 {
+                            WVal::Null
+                        } else {
+                            WVal::F(as_f64_wval(cur) / d)
+                        }
+                    }
+                    _ => WVal::Null,
+                };
+                win_set(out, row, v);
+                prev = Some(cur);
+            }
+        }
+        WindowFunc::Fills => {
+            let mut last: WVal = WVal::Null;
+            for &pos in sorted {
+                if checked(gs + pos as usize) {
+                    return None;
+                }
+                let cur = arg.scalar(pos as usize);
+                if !cur.is_null_like() {
+                    last = cur;
+                }
+                win_set(out, pos as usize, last);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+impl WVal {
+    fn is_null_like(&self) -> bool {
+        matches!(self, WVal::Null)
+    }
+}
+
+fn as_f64_wval(v: WVal) -> f64 {
+    match v {
+        WVal::F(x) => x,
+        WVal::I(x) | WVal::T(x) => x as f64,
+        _ => f64::NAN,
+    }
+}
+
 /// Typed fast path for one window definition. `None` = shape not
 /// covered (caller falls back to the generic implementation).
 fn compute_window_column_fast(
@@ -15213,6 +15506,23 @@ fn compute_window_column_fast(
         },
         WindowFunc::Agg(AggFunc::Count) => {}
         WindowFunc::Agg(_) => return None,
+        WindowFunc::Moving(
+            AggFunc::Avg
+            | AggFunc::Sum
+            | AggFunc::Min
+            | AggFunc::Max
+            | AggFunc::Count
+            | AggFunc::StddevSamp,
+        ) => match &arg_col {
+            Some(WinCol::F(_)) | Some(WinCol::I(_)) | Some(WinCol::T(_)) => {}
+            _ => return None,
+        },
+        WindowFunc::Deltas | WindowFunc::Ratios | WindowFunc::Fills => match &arg_col {
+            Some(WinCol::F(_)) | Some(WinCol::I(_)) | Some(WinCol::T(_)) | Some(WinCol::S(_))
+            | Some(WinCol::B(_)) => {}
+            _ => return None,
+        },
+        WindowFunc::Moving(_) => return None,
         WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {}
         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
     }
@@ -15676,6 +15986,20 @@ fn compute_window_column_fast(
         }
         let sorted = &perm[gs..ge];
 
+        // Financial window functions use typed scalar kernels over the
+        // already-partitioned/ordered permutation. Any unsupported shape
+        // declines here and is handled by the generic Value path.
+        if matches!(
+            def.func,
+            WindowFunc::Moving(_) | WindowFunc::Deltas | WindowFunc::Ratios | WindowFunc::Fills
+        ) {
+            let Some(arg) = &arg_col else {
+                return None;
+            };
+            compute_financial_window_typed(def, arg, sorted, &mut out, gs, cancel)?;
+            continue;
+        }
+
         // Peer groups over the order key (when needed).
         let need_peers = matches!(def.func, WindowFunc::Rank | WindowFunc::DenseRank)
             || match &def.frame {
@@ -16030,6 +16354,9 @@ fn compute_window_column_fast(
                 }
                 _ => return None,
             },
+            // Financial windows are handled before this match; a decline
+            // here routes them to the generic Value kernel.
+            _ => return None,
         }
     }
     Some(out)
@@ -16215,6 +16542,12 @@ fn compute_window_columns_generic(
             };
 
             match &def.func {
+                WindowFunc::Moving(_)
+                | WindowFunc::Deltas
+                | WindowFunc::Ratios
+                | WindowFunc::Fills => {
+                    compute_window_generic(def, &arg_vals, &sorted, &mut result, dict, cancel, 0)?;
+                }
                 WindowFunc::RowNumber => {
                     for (pos, &row) in sorted.iter().enumerate() {
                         if pos & (CHUNK_ROWS - 1) == 0 {
@@ -18658,12 +18991,17 @@ fn try_sample_by_streaming(
                 let end = (start + CHUNK_ROWS).min(seg.range.end);
                 let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
                 let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
-                let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(defs.len());
+                let mut arg_vecs: Vec<Vec<Option<Vector<'_>>>> = Vec::with_capacity(defs.len());
                 for def in defs.iter() {
+                    let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
                     match &def.arg {
-                        Some(a) => arg_vecs.push(Some(eval_expr(a, &chunk)?)),
-                        None => arg_vecs.push(None),
+                        Some(a) => vectors.push(Some(eval_expr(a, &chunk)?)),
+                        None => vectors.push(None),
                     }
+                    for extra in &def.extra_args {
+                        vectors.push(Some(eval_expr(extra, &chunk)?));
+                    }
+                    arg_vecs.push(vectors);
                 }
                 let ts_sub = ts_all.get(start..end).unwrap_or(&[]);
                 let key_sub: &[u32] = match key_all {
@@ -18739,16 +19077,15 @@ fn try_sample_by_streaming(
                     }
                     if let Some(slot_states) = slots[slot].as_mut() {
                         for (j, def) in defs.iter().enumerate() {
-                            let arg_value;
-                            let arg_ref = match arg_vecs.get(j).and_then(|v| v.as_ref()) {
-                                Some(vec) => {
-                                    arg_value = vec.get_value(i, dict_ref);
-                                    Some(&arg_value)
+                            let mut owned: [Option<Value>; 2] = [None, None];
+                            if let Some(vectors) = arg_vecs.get(j) {
+                                for (k, vector) in vectors.iter().enumerate().take(2) {
+                                    owned[k] = vector.as_ref().map(|v| v.get_value(i, dict_ref));
                                 }
-                                None => None,
-                            };
+                            }
+                            let args = [owned[0].as_ref(), owned[1].as_ref()];
                             if let Some(state) = slot_states.get_mut(j) {
-                                update_agg(state, def, arg_ref, dict_ref)?;
+                                update_agg(state, def, &args, dict_ref)?;
                             }
                         }
                     }
@@ -19949,6 +20286,10 @@ fn rewrite_select_plan(
     for def in &mut out.aggregates {
         if let Some(a) = def.arg.clone() {
             def.arg = Some(rewrite_expr(engine, &a, dict, now_ns, stats)?);
+        }
+        for extra in &mut def.extra_args {
+            let e = extra.clone();
+            *extra = rewrite_expr(engine, &e, dict, now_ns, stats)?;
         }
     }
     if let Some(src) = &plan.source {
@@ -24802,6 +25143,9 @@ fn try_execute_asof_streaming_agg(
         if let Some(arg) = &a.arg {
             wanted.extend(expr_column_set(arg));
         }
+        for extra in &a.extra_args {
+            wanted.extend(expr_column_set(extra));
+        }
     }
     let mut right_wanted: Vec<usize> = wanted
         .iter()
@@ -26087,6 +26431,7 @@ mod tests {
         let def = AggregateDef {
             func: AggFunc::Sum,
             arg: None,
+            extra_args: Vec::new(),
             delim: None,
             distinct: false,
             star: false,

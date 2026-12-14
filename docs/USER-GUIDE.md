@@ -770,6 +770,88 @@ FROM trades ORDER BY sym, ts;
 (8 rows)
 ```
 
+### Financial aggregates: percentiles, VWAP and weighted sums
+
+Ordered-set percentiles use PostgreSQL's `WITHIN GROUP (ORDER BY ...)`
+syntax; the fraction may be any numeric expression (a literal in nearly
+every query), and NULL order values are skipped:
+
+```sql
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY px) AS cont,
+       percentile_disc(0.3) WITHIN GROUP (ORDER BY px) AS disc
+FROM trades;
+```
+
+`percentile_cont` interpolates linearly at `p * (N-1)` in the sorted
+non-NULL values and returns `double precision` (or `numeric` for a
+`NUMERIC` input). `percentile_disc` returns the first sorted value whose
+cumulative distribution reaches `p` — an actual input value, with the
+input's type. Both return NULL when there are no non-NULL values, and a
+fraction outside `[0,1]` is a type error. `WITHIN GROUP (ORDER BY ...
+DESC)` and combining an ordered-set aggregate with `OVER` are not
+supported.
+
+`wavg(weight, value)`, `vwap(price, size)` and
+`weighted_sum(weight, value)` compute `sum(w*v)/sum(w)` and `sum(w*v)`;
+`wsum` is an alias for `weighted_sum`. Pairs where either operand is
+NULL are skipped, a zero total weight gives NULL for the averages, and
+`NUMERIC` operands use exact decimal accumulators. They can appear in
+plain selects, `GROUP BY`, `WHERE`-filtered queries, `SAMPLE BY`
+buckets, and `HAVING`, just like `sum`/`avg`:
+
+```sql
+SELECT sym, wavg(qty, px), vwap(px, qty), weighted_sum(qty, px)
+FROM trades GROUP BY sym ORDER BY sym;
+```
+
+These aggregates use the collecting generic kernel (the same one as
+`median`): each chunk keeps scalar float/decimal accumulators (or an
+ordered value list for percentiles), and partial states merge in task
+order. Results are therefore identical at any rayon thread count and
+with or without DELETE tombstones.
+
+### Moving and row-to-row window functions
+
+In addition to the standard window functions above, kdb-style moving
+and tick-cleaning functions are available. Each takes the value column
+and, for moving aggregates, a positive row count `n`; the window is the
+`n` rows ending at the current row **within the partition**, in `OVER
+(ORDER BY ...)` order. NULL values are skipped by moving aggregates
+(`mcount` counts non-NULLs, `mdev` uses the sample denominator `n-1` and
+needs at least two values), while `deltas`, `ratios` and `fills` look at
+the immediately preceding row (NULL in, NULL out; `ratios` also returns
+NULL on a zero denominator). `fills` carries the last non-NULL value
+forward and leaves leading NULLs as NULL. Without a second argument a
+moving aggregate reads the size from `ROWS BETWEEN (n-1) PRECEDING AND
+CURRENT ROW`; `mcount(*)` counts all rows in that frame.
+
+| Function | Result |
+|---|---|
+| `mavg(x, n)` | mean of non-NULL `x` over the trailing `n` rows |
+| `msum(x, n)` | sum of non-NULL `x` (`bigint` input → `numeric`) |
+| `mmin(x, n)` / `mmax(x, n)` | min / max of non-NULL `x` |
+| `mcount(x, n)` | count of non-NULL `x` |
+| `mdev(x, n)` | sample standard deviation of non-NULL `x` |
+| `deltas(x)` | `x - lag(x)` within the partition |
+| `ratios(x)` | `x / lag(x)` within the partition |
+| `fills(x)` | forward-filled `x` within the partition |
+
+```sql
+SELECT sym, ts, px,
+       mavg(px, 2) OVER (PARTITION BY sym ORDER BY ts) AS ma2,
+       msum(qty, 2) OVER (PARTITION BY sym ORDER BY ts) AS qty2,
+       deltas(px) OVER (PARTITION BY sym ORDER BY ts) AS dpx,
+       ratios(px) OVER (PARTITION BY sym ORDER BY ts) AS rpx,
+       fills(px) OVER (PARTITION BY sym ORDER BY ts) AS fpx
+FROM trades ORDER BY sym, ts;
+```
+
+These windows use typed slice kernels over the partition permutation
+(no per-row `Value` for numeric arguments); expressions that are not
+plain columns fall back to the generic path. Like all window functions,
+they cannot be combined with `GROUP BY`/aggregates in the same SELECT
+— put the aggregate in a derived table and window over that.
+
 ## CLUSTER BY, sealing and closing partitions
 
 By default a partition's rows sit in timestamp order. A table declared
