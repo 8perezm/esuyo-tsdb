@@ -233,6 +233,39 @@ pub struct SymbolDictionary {
     dirty: bool,
 }
 
+// Test-only fault injection for the dictionary fsync: one-shot,
+// thread-local like the column-write hook, so a test can simulate
+// ENOSPC at the symbol-dictionary commit point.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static SYMBOL_FLUSH_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm/disarm the symbol-dictionary flush fault on the calling thread:
+/// the next `SymbolDictionary::flush` with pending symbols fails with a
+/// simulated disk-full (`ENOSPC`) error and then auto-disarms. Pass
+/// `false` to disarm explicitly. Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_symbol_flush_fault(on: bool) {
+    SYMBOL_FLUSH_FAULT.with(|c| c.set(on));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn symbol_flush_fault_check() -> Result<()> {
+    if SYMBOL_FLUSH_FAULT.with(|c| c.replace(false)) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected symbol dictionary flush failure (simulated ENOSPC)",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn symbol_flush_fault_check() -> Result<()> {
+    Ok(())
+}
+
 /// Report from [`recover_dictionary_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymRecoveryReport {
@@ -407,6 +440,10 @@ impl SymbolDictionary {
         if !self.dirty {
             return Ok(());
         }
+        // Disk-full at the dictionary commit point must fail the
+        // append that introduced the symbol; `dirty` stays set so the
+        // buffered append is retried by the next flush.
+        symbol_flush_fault_check()?;
         if let Some(writer) = self.writer.as_mut() {
             writer.flush()?;
             writer.get_mut().sync_all()?;

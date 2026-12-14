@@ -63,6 +63,11 @@ pub const KIND_DELETE_COMMIT: u8 = 17;
 /// value twice. Written by the leader at block reservation, before the
 /// `Append`/`TX_CHUNK` that carries the block's first values.
 pub const KIND_SEQ_ALLOC: u8 = 18;
+/// Explicit `setval` (design `NUMERIC-TYPES.md` §10.6, decision D8, task
+/// N4b). Payload `[seq_id u64][value i64][is_called u8]`; unlike `SeqAlloc`
+/// apply is an absolute set (it may lower the high-water) replayed in log
+/// order — `setval` is an operator action, not a block reservation.
+pub const KIND_SEQ_SETVAL: u8 = 19;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
 /// bound). The COPY frontend (task A3) splits builder flushes to
@@ -348,6 +353,13 @@ pub enum RecordKind {
         seq_id: u64,
         high_water: i64,
     },
+    /// An explicit `setval(seq_id, value, is_called)`. Apply sets the
+    /// high-water to `value + is_called` (absolute, may lower it).
+    SeqSetVal {
+        seq_id: u64,
+        value: i64,
+        is_called: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -386,6 +398,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::RepairPartitions { .. } => KIND_REPAIR_PARTITIONS,
         RecordKind::DeleteCommit { .. } => KIND_DELETE_COMMIT,
         RecordKind::SeqAlloc { .. } => KIND_SEQ_ALLOC,
+        RecordKind::SeqSetVal { .. } => KIND_SEQ_SETVAL,
     }
 }
 
@@ -1142,7 +1155,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                 w_u64(&mut out, part.layout.epoch);
                 w_u64(&mut out, part.layout.body_rows);
                 w_u32(&mut out, part.layout.parted_crc);
-                w_u32(&mut out, part.layout.dict_crc);
+                w_u32(&mut out, part.layout.body_crc);
                 w_u64(&mut out, part.snapshot_end);
                 w_u64(&mut out, part.deleted_count);
                 w_u32(&mut out, part.bitmap.len() as u32);
@@ -1152,6 +1165,15 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
+        }
+        RecordKind::SeqSetVal {
+            seq_id,
+            value,
+            is_called,
+        } => {
+            w_u64(&mut out, *seq_id);
+            w_i64(&mut out, *value);
+            w_u8(&mut out, u8::from(*is_called));
         }
     }
     // TX chunk payload cap (see TX_CHUNK_MAX_PAYLOAD): enforced at
@@ -1709,7 +1731,7 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                     epoch: r.u64()?,
                     body_rows: r.u64()?,
                     parted_crc: r.u32()?,
-                    dict_crc: r.u32()?,
+                    body_crc: r.u32()?,
                 };
                 let snapshot_end = r.u64()?;
                 let deleted_count = r.u64()?;
@@ -1735,6 +1757,19 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             seq_id: r.u64()?,
             high_water: r.i64()?,
         },
+        KIND_SEQ_SETVAL => {
+            let seq_id = r.u64()?;
+            let value = r.i64()?;
+            let called = r.u8()?;
+            if called > 1 {
+                return Err(corrupt(format!("SeqSetVal is_called byte {called} > 1")));
+            }
+            RecordKind::SeqSetVal {
+                seq_id,
+                value,
+                is_called: called == 1,
+            }
+        }
         other => return Err(corrupt(format!("unknown record kind {other}"))),
     };
     r.finish()?;
@@ -1860,6 +1895,50 @@ mod tests {
             let back = decode_payload(byte, &payload).expect("decode");
             assert_eq!(format!("{back:?}"), format!("{kind:?}"), "kind {byte}");
         }
+    }
+
+    #[test]
+    fn seq_records_roundtrip_n4b() {
+        let cases = vec![
+            (
+                KIND_SEQ_ALLOC,
+                RecordKind::SeqAlloc {
+                    seq_id: 7,
+                    high_water: 1025,
+                },
+            ),
+            (
+                KIND_SEQ_SETVAL,
+                RecordKind::SeqSetVal {
+                    seq_id: 9,
+                    value: 50,
+                    is_called: true,
+                },
+            ),
+            (
+                KIND_SEQ_SETVAL,
+                RecordKind::SeqSetVal {
+                    seq_id: 9,
+                    value: 200,
+                    is_called: false,
+                },
+            ),
+        ];
+        for (byte, kind) in cases {
+            assert_eq!(kind_byte_of(&kind), byte);
+            let payload = encode_payload(&kind).expect("encode");
+            let back = decode_payload(byte, &payload).expect("decode");
+            assert_eq!(format!("{back:?}"), format!("{kind:?}"), "kind {byte}");
+        }
+        // A forged is_called byte > 1 is log corruption, never truthy.
+        let mut bad = encode_payload(&RecordKind::SeqSetVal {
+            seq_id: 1,
+            value: 2,
+            is_called: true,
+        })
+        .expect("encode");
+        *bad.last_mut().expect("payload") = 2;
+        assert!(decode_payload(KIND_SEQ_SETVAL, &bad).is_err());
     }
 
     #[test]

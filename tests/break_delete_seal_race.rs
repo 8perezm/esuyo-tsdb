@@ -12,6 +12,10 @@ use esuyo_tsdb::{
     EngineOptions, Error, QueryResult, ReplConfig, ReplState, Value,
 };
 
+// Both tests arm the process-global DELETE pause for table "t"; running
+// them in parallel lets one steal the other's one-shot arm.
+static DELETE_PAUSE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn open(root: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
     let _ = Database::lock_data_dir(root);
     let state = ReplState::new(
@@ -47,6 +51,7 @@ fn count(engine: &Engine) -> i64 {
 
 #[test]
 fn seal_during_delete_scan_reports_corruption_instead_of_retryable_abort() {
+    let _serial = DELETE_PAUSE_SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, _state) = open(dir.path());
     engine
@@ -97,6 +102,7 @@ fn seal_during_delete_scan_reports_corruption_instead_of_retryable_abort() {
 /// applied to the sorted generation.
 #[test]
 fn seal_during_delete_never_deletes_other_rows() {
+    let _serial = DELETE_PAUSE_SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, _state) = open(dir.path());
     engine

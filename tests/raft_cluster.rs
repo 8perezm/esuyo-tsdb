@@ -479,6 +479,7 @@ impl Cluster {
             log_queries: false,
             replication: Some(node.st()),
             copy_chunk_rows: 100_000,
+            result_memory_limit_bytes: 0,
         };
         let server = pg_start(node.eng(), cfg).await.expect("pg start");
         let node = &mut self.nodes[idx];
@@ -749,6 +750,69 @@ async fn single_node_raft_and_restart() {
     insert_batch(&engine, 10, 5).expect("insert after restart");
     assert_eq!(count(&engine), 15);
     assert_prefix(&values(&engine), 15);
+    cluster.stop_all().await;
+}
+
+/// ALTER after DELETE on an unclustered table (DELETE §22.2). The
+/// tombstones must ride through the ALTER generation flip on the
+/// leader AND on every follower: no deleted row may reappear and no
+/// live row may vanish, including after a cold leader restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_alter_after_delete_carries_tombstones() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[leader].eng();
+    create_table(&engine); // trades(ts, n): no CLUSTER BY
+    insert_batch(&engine, 0, 6).expect("insert");
+    assert_eq!(count(&engine), 6);
+
+    // Delete every odd n. This leaves 0, 2, 4 visible.
+    engine
+        .execute("DELETE FROM trades WHERE n = 1 OR n = 3 OR n = 5")
+        .expect("delete");
+    assert_eq!(count(&engine), 3);
+    let applied_delete = cluster.nodes[leader].applied();
+
+    engine
+        .execute("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7")
+        .expect("alter after delete");
+    let applied_alter = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied_alter, Duration::from_secs(20)).await;
+        }
+    }
+    assert!(applied_alter > applied_delete, "ALTER was not proposed");
+
+    // Every node must agree on the exact surviving set.
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        assert_eq!(count(&eng), 3, "node {} resurrected a deleted row", node.id);
+        assert_eq!(
+            values(&eng),
+            vec![0, 2, 4],
+            "node {} row set changed across ALTER",
+            node.id
+        );
+        // The new column is readable with its default.
+        match eng.execute("SELECT qty FROM trades ORDER BY n") {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.rows().len(), 3, "altered column lost rows"),
+            other => panic!("node {}: altered column unreadable: {other:?}", node.id),
+        }
+    }
+
+    // Cold-restart the leader: replay of DeleteCommit + AlterTable must
+    // re-establish the carried bitmap, never resurrect the odd rows.
+    cluster.restart_cold(leader).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    let leader = cluster.leader_idx().expect("a leader after restart");
+    let engine = cluster.nodes[leader].eng();
+    assert_eq!(count(&engine), 3, "restart resurrected a deleted row");
+    assert_eq!(
+        values(&engine),
+        vec![0, 2, 4],
+        "restart changed the row set"
+    );
     cluster.stop_all().await;
 }
 
@@ -3021,6 +3085,7 @@ async fn raft_copy_orphan_aborted_by_new_leader() {
             log_queries: false,
             replication: Some(node.st()),
             copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
         };
         let server = pg_start(node.eng(), cfg).await.expect("pg start");
         let addr = server.local_addr();
@@ -3111,6 +3176,7 @@ async fn start_pg_chunk2(cluster: &mut Cluster, idx: usize) -> std::net::SocketA
         log_queries: false,
         replication: Some(cluster.nodes[idx].st()),
         copy_chunk_rows: 2,
+        result_memory_limit_bytes: 0,
     };
     let server = pg_start(cluster.nodes[idx].eng(), cfg)
         .await
@@ -3843,6 +3909,7 @@ async fn start_pg_chunkn(
         log_queries: false,
         replication: Some(cluster.nodes[idx].st()),
         copy_chunk_rows,
+        result_memory_limit_bytes: 0,
     };
     let server = pg_start(cluster.nodes[idx].eng(), cfg)
         .await
@@ -4406,6 +4473,99 @@ async fn insert_clustered_on_leader(cluster: &Cluster, date: &str, start: i64, c
     }
 }
 
+/// On-disk bytes that define a clustered partition's physical layout:
+/// live-generation column files (row ORDER), the `.parted` offsets and
+/// the `.layout` descriptor. Tombstone files (`.deleted`/`.del-*`) are
+/// excluded — they are node-local bookkeeping whose GC is best-effort
+/// and whose effect is checked via the surviving row values. Two nodes
+/// applying the same log must produce identical bytes here (design
+/// §8.4.3, option O1).
+fn clustered_layout_bytes(node_root: &Path, table: &str, date: &str) -> BTreeMap<String, Vec<u8>> {
+    // On-disk partition dirs use the dot form (`2026.12.11`), while
+    // the SQL dates in these tests use dashes.
+    let prefix = format!("{}/{table}/", date.replace('-', "."));
+    state_digest(node_root)
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .filter(|(k, _)| {
+            let name = k.rsplit('/').next().unwrap_or("");
+            !name.ends_with(".attrs") && !name.starts_with(".del")
+        })
+        .collect()
+}
+
+/// Assert every node's clustered partition for `date` has an identical
+/// layout descriptor AND identical physical row order.
+fn assert_clustered_layout_equal(cluster: &Cluster, table: &str, date: &str) {
+    let first = clustered_layout_bytes(&cluster.nodes[0].root, table, date);
+    assert!(
+        !first.is_empty(),
+        "no clustered layout files for {date}/{table}; root={:?} all_keys={:?}",
+        cluster.nodes[0].root,
+        state_digest(&cluster.nodes[0].root)
+            .keys()
+            .collect::<Vec<_>>()
+    );
+    for node in &cluster.nodes[1..] {
+        let other = clustered_layout_bytes(&node.root, table, date);
+        assert_eq!(
+            first, other,
+            "node {} layout differs for {date}/{table}",
+            node.id
+        );
+    }
+}
+
+/// Run a DDL/INSERT statement on whoever is leader, retrying the usual
+/// not-leader / outcome-unknown races. Unlike `delete_on_leader` this
+/// does not interpret the command tag.
+async fn sql_on_leader(cluster: &Cluster, sql: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(idx) = cluster.leader_idx() {
+            match cluster.nodes[idx].eng().execute(sql) {
+                Ok(_) => return,
+                Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                Err(e) => panic!("{sql:?} on leader: {e:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{sql:?} never acked: {}",
+            cluster_diag(cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// INSERT arbitrary `(symbol, n)` rows into one clustered date, so a
+/// test can vary the symbol dictionary across dates and late rows.
+fn insert_clustered_syms_sql(date: &str, rows: &[(&str, i64)]) -> String {
+    let values: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (sym, n))| {
+            format!(
+                "('{date} 10:{:02}:{:02}', '{}', {})",
+                (i / 60) % 60,
+                i % 60,
+                sym,
+                n
+            )
+        })
+        .collect();
+    format!("INSERT INTO trades VALUES {}", values.join(", "))
+}
+
+/// Wait for every node to apply at least `leader`'s current watermark.
+async fn wait_all_applied(cluster: &Cluster) {
+    let leader = cluster.leader_idx().expect("a leader");
+    let applied = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, applied, Duration::from_secs(25)).await;
+    }
+}
+
 /// Wait until every node has applied at least the leader's watermark,
 /// then assert the same count AND the same exact row set on all of
 /// them. A DELETE may remove a non-prefix set (e.g. `n % 2 = 0`), so
@@ -4561,26 +4721,891 @@ async fn raft_delete_with_node_offline_during_commit() {
     cluster.stop_all().await;
 }
 
-/// Row positions in CLUSTER BY tables can differ between nodes, so
-/// cluster mode refuses the DELETE and every node keeps its rows.
+/// Assert every node has sealed (CURRENT flip + `.layout` descriptor)
+/// the partition for `date`.
+fn assert_partition_sealed_everywhere(cluster: &Cluster, table: &str, date: &str) {
+    let dotted = date.replace('-', ".");
+    for node in &cluster.nodes {
+        let root = node.root.join(&dotted).join(table);
+        assert!(
+            root.join("CURRENT").is_file(),
+            "node {} partition {date}/{table} has no CURRENT (not sealed); root={root:?}",
+            node.id
+        );
+        assert!(
+            root.join(".layout").is_file(),
+            "node {} partition {date}/{table} has no .layout descriptor; root={root:?}",
+            node.id
+        );
+    }
+}
+
+fn text_column_values(engine: &Engine, sql: &str) -> Vec<String> {
+    match engine
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("query {sql:?}: {e}"))
+    {
+        QueryResult::Rows(rs) => rs
+            .rows()
+            .iter()
+            .filter_map(|r| match r.first() {
+                Some(Value::Text(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        other => panic!("expected rows for {sql:?}, got {other:?}"),
+    }
+}
+
+/// Catalogue queries must NEVER intern into the node's real symbol
+/// dictionary (logged-seal review, problem 1): a follower whose
+/// `pg_catalog` reads interned `name`/`relname` early would assign
+/// later data symbols different ids than the leader, sealing rows in
+/// a different physical order and fencing the DELETE. The dictionaries
+/// (and therefore the sealed layouts) must stay identical, and the
+/// DELETE must converge.
 #[tokio::test(flavor = "multi_thread")]
-async fn raft_delete_on_clustered_table_is_refused() {
+async fn raft_catalog_query_on_follower_does_not_diverge_layout_or_delete() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    wait_all_applied(&cluster).await;
+
+    // Query the catalogs on ONE follower only. `name` (a pg_type
+    // typname) and `relname` (a pg_attribute attname) are exactly the
+    // strings later inserted as DATA below.
+    let leader = cluster.leader_idx().expect("a leader");
+    let follower = (0..cluster.nodes.len())
+        .find(|&i| i != leader)
+        .expect("a follower");
+    let follower_eng = cluster.nodes[follower].eng();
+    assert_eq!(
+        text_column_values(
+            &follower_eng,
+            "SELECT typname FROM pg_type WHERE typname = 'name'"
+        ),
+        vec!["name".to_string()]
+    );
+    let attnames = text_column_values(
+        &follower_eng,
+        "SELECT attname FROM pg_attribute WHERE attname = 'relname'",
+    );
+    assert!(
+        !attnames.is_empty() && attnames.iter().all(|v| v == "relname"),
+        "unexpected pg_attribute attnames: {attnames:?}"
+    );
+    assert_eq!(
+        text_column_values(
+            &follower_eng,
+            "SELECT relname FROM pg_class WHERE relname = 'trades'"
+        ),
+        vec!["trades".to_string()]
+    );
+
+    // Data rows whose symbols collide with catalog strings, inserted
+    // AFTER the pollution attempt, on the leader. Interning order on
+    // the leader is ZZZ, name, AAA, relname; a polluted follower would
+    // place `name`/`relname` BEFORE ZZZ/AAA and seal in a different
+    // physical order.
+    sql_on_leader(
+        &cluster,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 11:00:00', 'ZZZ', 100), \
+         ('2026-12-11 11:00:01', 'name', 101), \
+         ('2026-12-11 11:00:02', 'AAA', 102), \
+         ('2026-12-11 11:00:03', 'relname', 103), \
+         ('2026-12-11 11:00:04', 'ZZZ', 104), \
+         ('2026-12-11 11:00:05', 'name', 105)",
+    )
+    .await;
+    // Date roll: seals 2026-12-11 (by symbol id) on every node.
+    sql_on_leader(
+        &cluster,
+        "INSERT INTO trades VALUES \
+         ('2026-12-12 10:00:00', 'name', 200), \
+         ('2026-12-12 10:00:01', 'AAA', 201), \
+         ('2026-12-12 10:00:02', 'relname', 202)",
+    )
+    .await;
+    wait_all_applied(&cluster).await;
+
+    // The symbol dictionaries themselves must be byte-identical: the
+    // catalog reads left no trace in the follower's dictionary.
+    let syms: Vec<Vec<u8>> = cluster
+        .nodes
+        .iter()
+        .map(|n| std::fs::read(n.root.join("sym")).expect("sym file"))
+        .collect();
+    assert!(
+        syms.windows(2).all(|w| w[0] == w[1]),
+        "node symbol dictionaries diverged after a follower-only catalog query: {syms:?}"
+    );
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    // 'name' rows: 2 on day 1 + 1 on day 2.
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'name'").await,
+        3
+    );
+    assert_delete_converged(&cluster, 6).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// A single INSERT statement spanning two dates creates the older
+/// partition AND rolls the date in the same batch: the older day must
+/// still be sealed (via the log) before DELETE runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_multidate_single_insert_seals_older_day_then_delete() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    sql_on_leader(
+        &cluster,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:00', 'S1', 1), ('2026-12-11 10:00:01', 'S2', 2), \
+         ('2026-12-12 10:00:00', 'S1', 3), ('2026-12-12 10:00:01', 'S3', 4)",
+    )
+    .await;
+    wait_all_applied(&cluster).await;
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        2
+    );
+    assert_delete_converged(&cluster, 2).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil_raft(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn epoch_ns_at_10am(y: i64, mo: i64, d: i64) -> i64 {
+    (days_from_civil_raft(y, mo, d) * 86_400 + 10 * 3_600) * 1_000_000_000
+}
+
+/// The server fast-INSERT path (prepared template via
+/// `try_fast_insert`) spanning two dates in one execute must seal the
+/// older day like every other append path.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_multidate_fast_insert_seals_older_day_then_delete() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    let params = vec![
+        Value::Timestamp(epoch_ns_at_10am(2026, 12, 11)),
+        Value::Text("S1".to_string()),
+        Value::Long(1),
+        Value::Timestamp(epoch_ns_at_10am(2026, 12, 12)),
+        Value::Text("S2".to_string()),
+        Value::Long(2),
+    ];
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(idx) = cluster.leader_idx() {
+            match cluster.nodes[idx].eng().execute_params(
+                "INSERT INTO trades VALUES ($1, $2, $3), ($4, $5, $6)",
+                &params,
+            ) {
+                Ok(_) => break,
+                Err(Error::NotLeader(_)) | Err(Error::OutcomeUnknown(_)) => {}
+                Err(e) => panic!("fast insert: {e:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fast insert never acked: {}",
+            cluster_diag(&cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_all_applied(&cluster).await;
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        1
+    );
+    assert_delete_converged(&cluster, 1).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+// --- Minimal raw pgwire helpers (extended protocol) for the pipelined
+// executemany test below; mirrors tests/pg_protocol.rs.
+fn rawpg_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.push(kind);
+    out.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn rawpg_cstr(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+async fn rawpg_read_msg(stream: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 5];
+    match tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut header)).await {
+        Ok(Ok(_)) => {}
+        _ => return None,
+    }
+    let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if !(4..=64 * 1024 * 1024).contains(&len) {
+        return None;
+    }
+    let mut payload = vec![0u8; (len - 4) as usize];
+    match tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut payload)).await {
+        Ok(Ok(_)) => Some((header[0], payload)),
+        _ => None,
+    }
+}
+
+async fn rawpg_read_until_ready(stream: &mut tokio::net::TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut msgs = Vec::new();
+    loop {
+        match rawpg_read_msg(stream).await {
+            Some((kind, payload)) => {
+                let done = kind == b'Z';
+                msgs.push((kind, payload));
+                if done {
+                    return msgs;
+                }
+            }
+            None => panic!("connection closed before ReadyForQuery; got {msgs:?}"),
+        }
+    }
+}
+
+/// The extended-protocol pipelined executemany batch
+/// (`try_execute_insert_many` coalescing) spanning two dates must seal
+/// the older day created by the same batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_multidate_executemany_batch_seals_older_day_then_delete() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    cluster.start_pg(leader).await;
+    let pg_addr = cluster.nodes[leader].pg_addr.expect("pg addr");
+
+    let mut stream = tokio::net::TcpStream::connect(pg_addr)
+        .await
+        .expect("raw connect leader pg");
+    let mut startup = Vec::new();
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608i32.to_be_bytes());
+    body.extend_from_slice(&rawpg_cstr("user"));
+    body.extend_from_slice(&rawpg_cstr("esuyo"));
+    body.extend_from_slice(&rawpg_cstr("database"));
+    body.extend_from_slice(&rawpg_cstr("esuyo"));
+    body.push(0);
+    startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    startup.extend_from_slice(&body);
+    stream.write_all(&startup).await.expect("write startup");
+    let _ = rawpg_read_until_ready(&mut stream).await;
+
+    // Parse INSERT INTO trades VALUES ($1,$2,$3) with text params.
+    let sql = "INSERT INTO trades VALUES ($1, $2, $3)";
+    let mut payload = rawpg_cstr("insx");
+    payload.extend_from_slice(&rawpg_cstr(sql));
+    payload.extend_from_slice(&3i16.to_be_bytes());
+    for oid in [1114u32, 1043, 20] {
+        payload.extend_from_slice(&oid.to_be_bytes());
+    }
+    let mut wire = rawpg_frame(b'P', &payload);
+    wire.extend_from_slice(&rawpg_frame(b'S', &[]));
+    stream.write_all(&wire).await.expect("parse");
+    let _ = rawpg_read_until_ready(&mut stream).await;
+
+    let bind_execute = |ts: &str, sym: &str, n: &str| -> Vec<u8> {
+        let params: Vec<Option<Vec<u8>>> = vec![
+            Some(ts.as_bytes().to_vec()),
+            Some(sym.as_bytes().to_vec()),
+            Some(n.as_bytes().to_vec()),
+        ];
+        let mut p = rawpg_cstr("");
+        p.extend_from_slice(&rawpg_cstr("insx"));
+        p.extend_from_slice(&1i16.to_be_bytes());
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for param in &params {
+            match param {
+                None => p.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    p.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    p.extend_from_slice(bytes);
+                }
+            }
+        }
+        p.extend_from_slice(&0i16.to_be_bytes());
+        let mut w = rawpg_frame(b'B', &p);
+        let mut e = rawpg_cstr("");
+        e.extend_from_slice(&0i32.to_be_bytes());
+        w.extend_from_slice(&rawpg_frame(b'E', &e));
+        w
+    };
+
+    // One pipelined batch (single Sync) spanning both dates: the
+    // server coalesces it into ONE append_partitioned call.
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&bind_execute("2026-12-11 10:00:00", "S1", "1"));
+    wire.extend_from_slice(&bind_execute("2026-12-11 10:00:01", "S2", "2"));
+    wire.extend_from_slice(&bind_execute("2026-12-12 10:00:00", "S1", "3"));
+    wire.extend_from_slice(&bind_execute("2026-12-12 10:00:01", "S2", "4"));
+    wire.extend_from_slice(&rawpg_frame(b'S', &[]));
+    stream.write_all(&wire).await.expect("pipeline");
+    let msgs = rawpg_read_until_ready(&mut stream).await;
+    let errors = msgs.iter().filter(|(k, _)| *k == b'E').count();
+    let completes = msgs.iter().filter(|(k, _)| *k == b'C').count();
+    assert_eq!(errors, 0, "executemany errors: {msgs:?}");
+    assert_eq!(completes, 4, "expected 4 CommandCompletes: {msgs:?}");
+    drop(stream);
+
+    wait_all_applied(&cluster).await;
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        2
+    );
+    assert_delete_converged(&cluster, 2).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// A replicated COPY whose rows span two NEW dates must seal the older
+/// day once the transaction commits (the COPY itself created it).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_multidate_copy_seals_older_day_then_delete() {
+    use futures::SinkExt;
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    let payload = "2026-12-11 10:00:00\tS1\t1\n\
+                   2026-12-11 10:00:01\tS2\t2\n\
+                   2026-12-12 10:00:00\tS1\t3\n\
+                   2026-12-12 10:00:01\tS2\t4\n";
+    sink.as_mut()
+        .send(bytes::Bytes::from(payload))
+        .await
+        .expect("send copy rows");
+    assert_eq!(sink.as_mut().finish().await.expect("copy finish"), 4);
+    drop(client);
+
+    wait_all_applied(&cluster).await;
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S2'").await,
+        2
+    );
+    assert_delete_converged(&cluster, 2).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// A replicated COPY that rolls the date against a pre-existing older
+/// partition seals the older day (land-time preflight, before the
+/// transaction begins) exactly like an INSERT would.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_copy_date_roll_seals_older_day_then_delete() {
+    use futures::SinkExt;
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    // Day 1 exists via INSERT (unsealed: no roll yet).
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 4).await;
+    wait_all_applied(&cluster).await;
+
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    let payload = "2026-12-12 10:00:00\tS1\t100\n2026-12-12 10:00:01\tS2\t101\n";
+    sink.as_mut()
+        .send(bytes::Bytes::from(payload))
+        .await
+        .expect("send copy rows");
+    assert_eq!(sink.as_mut().finish().await.expect("copy finish"), 2);
+    drop(client);
+
+    wait_all_applied(&cluster).await;
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    // 'S1' rows: two from the day-1 INSERT (`insert_clustered_sql`
+    // cycles symbols S0/S1), one from the day-2 COPY.
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        3
+    );
+    assert_delete_converged(&cluster, 3).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// Core O1 proof (design §8.4.3): the leader logs the date-roll seal,
+/// every node applies it at the same log position, so the two nodes'
+/// layout descriptors AND physical row order are identical. DELETE on
+/// that clustered table then converges, as do SEAL and DELETE again.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_layouts_identical_then_seal_then_delete() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    // D1 body is sealed by the first append to D2 (a logged event).
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    insert_clustered_on_leader(&cluster, "2026-12-12", 100, 8).await;
+    wait_all_applied(&cluster).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-12");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        8
+    );
+    assert_delete_converged(&cluster, 8).await;
+    assert_byte_identical(&cluster).await;
+
+    sql_on_leader(&cluster, "SEAL TABLE trades").await;
+    wait_all_applied(&cluster).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-12");
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n >= 0").await,
+        8
+    );
+    assert_delete_converged(&cluster, 0).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// Restart of every node at the points around a date-roll seal: after
+/// the older write (before the seal is triggered) and immediately
+/// after the newer write (which triggers + logs the seal). The seal is
+/// a log record, so a restart between a write and the seal it triggers
+/// cannot lose it; layouts stay identical and the DELETE converges.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_survives_restart_around_seal() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    wait_all_applied(&cluster).await;
+
+    // Before the trigger: cold-restart each node in turn.
+    for idx in 0..3 {
+        cluster.nodes[idx].st().persist_state().expect("persist");
+        cluster.restart_cold(idx).await;
+        cluster.wait_leader(Duration::from_secs(25)).await;
+        wait_all_applied(&cluster).await;
+        assert_delete_converged(&cluster, 8).await;
+    }
+    // This append triggers and logs the seal of D1.
+    insert_clustered_on_leader(&cluster, "2026-12-12", 100, 8).await;
+    // Immediately after the trigger: kill a follower that may not have
+    // applied the seal yet; replay from its WAL must re-derive it.
+    cluster.nodes[1].st().persist_state().expect("persist");
+    cluster.restart_cold(1).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    wait_all_applied(&cluster).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        8
+    );
+    assert_delete_converged(&cluster, 8).await;
+    assert_byte_identical(&cluster).await;
+    // Restart every node after the DELETE: tombstones are durable.
+    for idx in 0..3 {
+        cluster.nodes[idx].st().persist_state().expect("persist");
+        cluster.restart_cold(idx).await;
+        cluster.wait_leader(Duration::from_secs(25)).await;
+        wait_all_applied(&cluster).await;
+        assert_delete_converged(&cluster, 8).await;
+    }
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// A follower that was offline while the seal was logged and the
+/// DELETE committed catches up and ends with the exact same layout and
+/// row set (no resync needed).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_offline_node_catches_up() {
     let _lock = raft_delete_lock().await;
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
     let leader = create_clustered_trades_on_leader(&cluster).await;
     insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
-    let engine = cluster.nodes[leader].eng();
-    let err =
-        tokio::task::spawn_blocking(move || engine.execute("DELETE FROM trades WHERE sym = 'S1'"))
-            .await
-            .expect("join")
-            .expect_err("refused");
-    assert!(err.to_string().contains("CLUSTER BY"), "{err}");
-    let applied = cluster.nodes[leader].applied();
-    for node in &cluster.nodes {
-        wait_applied(node, applied, Duration::from_secs(25)).await;
-        assert_eq!(count(&node.eng()), 8);
+    insert_clustered_on_leader(&cluster, "2026-12-12", 100, 8).await;
+    let offline = (0..3).find(|&i| i != leader).expect("a follower");
+    cluster.kill(offline).await;
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        8
+    );
+    cluster.restart_cold(offline).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    wait_all_applied(&cluster).await;
+    assert_delete_converged(&cluster, 8).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// After a leader change the new leader must resume sealing (an older
+/// partition must not stay unsorted for ever): the term change resets
+/// its date-roll view, so the next insert logs a seal. The committed
+/// DELETE is visible on the deposed leader when it rejoins.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_survives_leader_change_and_reseals() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    insert_clustered_on_leader(&cluster, "2026-12-12", 100, 8).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        8
+    );
+    assert_delete_converged(&cluster, 8).await;
+
+    cluster.kill(leader).await;
+    cluster
+        .wait_leader_excluding(leader, Duration::from_secs(25))
+        .await;
+    cluster.restart_warm(leader).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    wait_all_applied(&cluster).await;
+    // New leader, new term: D2 was never sealed, the next date roll
+    // must seal it and every node must land on the same layout.
+    insert_clustered_on_leader(&cluster, "2026-12-13", 200, 4).await;
+    wait_all_applied(&cluster).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-12");
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        2
+    );
+    assert_delete_converged(&cluster, 10).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// Late rows arriving in an older day (after that day was sealed) carry
+/// new symbol-dictionary entries. They append to the live tail and all
+/// nodes apply them in log order, so symbol ids, row order and the
+/// layout descriptor stay identical; DELETE by symbol converges.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_late_rows_and_symbol_dictionary() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    sql_on_leader(
+        &cluster,
+        &insert_clustered_syms_sql("2026-12-11", &[("A", 0), ("B", 1), ("A", 2), ("B", 3)]),
+    )
+    .await;
+    sql_on_leader(
+        &cluster,
+        &insert_clustered_syms_sql(
+            "2026-12-12",
+            &[("A", 100), ("B", 101), ("A", 102), ("B", 103)],
+        ),
+    )
+    .await; // seals D1
+            // Late rows into the sealed older day, with NEW symbols C and D.
+    sql_on_leader(
+        &cluster,
+        &insert_clustered_syms_sql("2026-12-11", &[("C", 50), ("D", 51)]),
+    )
+    .await;
+    wait_all_applied(&cluster).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'B'").await,
+        4
+    );
+    assert_delete_converged(&cluster, 6).await;
+    sql_on_leader(&cluster, "SEAL TABLE trades").await;
+    wait_all_applied(&cluster).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'C'").await,
+        1
+    );
+    assert_delete_converged(&cluster, 5).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// An in-flight DELETE holds its partitions (§12): a concurrent date
+/// roll must not seal that partition under the scan. The layout stays
+/// unchanged, the DELETE commits the snapshot rows on every node, and
+/// a following SEAL + DELETE still converge.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_in_flight_delete_holds_partition() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    insert_clustered_on_leader(&cluster, "2026-12-12", 100, 8).await;
+    let leader = cluster.leader_idx().expect("a leader");
+    let leader_engine = Arc::clone(&cluster.nodes[leader].eng());
+
+    arm_delete_pause_for("trades");
+    let eng = Arc::clone(&leader_engine);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = eng
+            .execute("DELETE FROM trades WHERE sym = 'S1'")
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached pause"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // Date roll while the DELETE holds D2: the seal is skipped, not
+    // forced under the scan.
+    insert_clustered_on_leader(&cluster, "2026-12-13", 200, 4).await;
+    release_delete_pause();
+    match rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("delete thread result")
+        .expect("DELETE after concurrent insert")
+    {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 8, "only snapshot rows counted");
+        }
+        other => panic!("unexpected DELETE result {other:?}"),
+    }
+    wait_all_applied(&cluster).await;
+    assert_delete_converged(&cluster, 12).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-12");
+    assert_byte_identical(&cluster).await;
+    sql_on_leader(&cluster, "SEAL TABLE trades").await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        2
+    );
+    assert_delete_converged(&cluster, 10).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// Purged Raft log index (0 when no snapshot has purged yet), read
+/// from the leader's persisted raft metadata. Mirrors the proven
+/// `snapshot_catch_up_after_purge` helper.
+fn raft_purged_index(root: &Path) -> u64 {
+    let meta = root.parent().expect("parent").join(format!(
+        "{}.raft_meta.json",
+        root.file_name().expect("name").to_string_lossy()
+    ));
+    let Ok(text) = std::fs::read_to_string(meta) else {
+        return 0;
+    };
+    let Some(at) = text.find("\"purged\":{") else {
+        return 0;
+    };
+    let tail = &text[at..];
+    let Some(iat) = tail.find("\"index\":") else {
+        return 0;
+    };
+    tail[iat + 8..]
+        .chars()
+        .skip_while(|c| *c == ' ')
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0)
+}
+
+/// A follower bootstrapped from a leader snapshot (its log was purged
+/// while it was down) still converges: the installed tree carries the
+/// leader's exact sealed layout and published tombstones.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_snapshot_bootstrapped_follower() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    insert_clustered_on_leader(&cluster, "2026-12-12", 100, 8).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'S1'").await,
+        8
+    );
+    assert_delete_converged(&cluster, 8).await;
+
+    let follower = (0..3).find(|&i| i != leader).expect("a follower");
+    cluster.kill(follower).await;
+    let leader_root = cluster.nodes[leader].root.clone();
+    let leader_engine = cluster.nodes[leader].eng();
+    let mut next: i64 = 1000;
+    for round in 0..12 {
+        for _ in 0..40 {
+            let sql = format!(
+                "INSERT INTO trades VALUES ('2026-12-12 11:{:02}:{:02}', 'Z', {})",
+                (next / 60) % 60,
+                next % 60,
+                next
+            );
+            leader_engine.execute(&sql).expect("advance log");
+            next += 1;
+        }
+        if let Some(rt) = &cluster.nodes[leader].runtime {
+            let _ = rt.trigger_snapshot().await;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if raft_purged_index(&leader_root) > 40 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if raft_purged_index(&leader_root) > 40 {
+            break;
+        }
+        assert!(round < 11, "leader never purged the log");
+    }
+    assert!(
+        raft_purged_index(&leader_root) > 40,
+        "expected a purged snapshot on the leader"
+    );
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'Z'").await,
+        (next - 1000) as u64
+    );
+    cluster.restart_warm(follower).await;
+    wait_count(&cluster.nodes[follower], 8, Duration::from_secs(30)).await;
+    wait_all_applied(&cluster).await;
+    assert_delete_converged(&cluster, 8).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    // SEAL + DELETE again on a snapshot-bootstrapped layout.
+    sql_on_leader(&cluster, "SEAL TABLE trades").await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n >= 0").await,
+        8
+    );
+    assert_delete_converged(&cluster, 0).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// A clustered-table COPY committed while a DELETE scan is paused lands
+/// beyond the snapshot and survives on every node; the DELETE commits
+/// the pre-COPY rows against an identical layout everywhere.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_copy_racing_scan_survives() {
+    use futures::SinkExt;
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 8).await;
+    let leader_eng = Arc::clone(&cluster.nodes[leader].eng());
+    let pg_addr = start_pg_chunk2(&mut cluster, leader).await;
+    let client = gw_connect(pg_addr.port()).await.expect("connect leader pg");
+
+    arm_delete_pause_for("trades");
+    let eng = Arc::clone(&leader_eng);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = eng
+            .execute("DELETE FROM trades WHERE n >= 5")
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached pause"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    let payload = "2026-12-11 10:01:40\tS0\t100\n2026-12-11 10:01:41\tS1\t101\n";
+    sink.as_mut()
+        .send(bytes::Bytes::from(payload))
+        .await
+        .expect("send copy rows");
+    assert_eq!(sink.as_mut().finish().await.expect("copy finish"), 2);
+    release_delete_pause();
+    match rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("delete thread result")
+        .expect("DELETE after concurrent COPY")
+    {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            // n = 5, 6, 7 of the eight pre-COPY rows.
+            assert_eq!(rows_affected, 3);
+        }
+        other => panic!("unexpected DELETE result {other:?}"),
+    }
+    wait_all_applied(&cluster).await;
+    // 8 - 3 = 5 pre-COPY survivors + 2 COPY rows = 7 rows, same on all.
+    assert_delete_converged(&cluster, 7).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_byte_identical(&cluster).await;
     assert_no_failed_nodes(&cluster);
     cluster.stop_all().await;
 }

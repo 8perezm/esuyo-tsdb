@@ -568,6 +568,7 @@ mod wire {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 100_000,
+            result_memory_limit_bytes: 0,
         };
         let handle = start(engine, config).await.expect("server starts");
         (handle.local_addr(), handle)

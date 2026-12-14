@@ -31,19 +31,26 @@ pub(crate) mod expr;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
+pub(crate) mod seq_functions;
 pub(crate) mod sequences;
 pub(crate) mod ts_syntax;
 pub(crate) mod tx;
 pub mod value;
 
 pub use cancel::CancelToken;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause_reached};
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
     arm_delete_pause_for, delete_fault_checkpoint_disarm, delete_pause_reached,
     release_delete_pause, set_delete_fault,
 };
-pub use exec::{DELETE_FAULT_AFTER_LOG, DELETE_FAULT_BEFORE_LOG};
+pub use exec::{
+    DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG,
+    DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
+    DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG, DELETE_FAULT_BETWEEN_FLIPS,
+};
 pub use pg_compat::{Prepared, ResultColumnDesc};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use tx::set_tx_fault;
@@ -183,6 +190,13 @@ impl Engine {
     pub fn open_with_options(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
         let db = Database::open(&root_buf)?;
+        // DELETE design §8.4.3 rule 1: in replicated mode a node never
+        // changes its layout on its own. The leader logs SealPartition
+        // records that every node applies at the same log position;
+        // standalone databases keep today's best-effort local auto-seal.
+        if options.replication.is_some() {
+            db.set_auto_seal_allowed(false);
+        }
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),
@@ -376,6 +390,15 @@ impl Engine {
             // state only (apply-driven tests use the follower path).
             return Ok(());
         }
+        if !is_disk {
+            // A mem engine has no table files to discover on open: ALL
+            // state (including CREATE TABLE) lives in the WAL. A disk
+            // engine resumes from its persisted applied watermark after
+            // discovering its tables; a mem engine must rebuild from
+            // seq 1 or every table is missing after a restart.
+            state.force_set_applied_persisted(0)?;
+            state.set_replay_scope(0, Default::default());
+        }
         if state.wal().is_none() {
             let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
             state.attach_wal(wal);
@@ -512,6 +535,28 @@ impl Engine {
         Ok(self.execute_with_stats(sql)?.0)
     }
 
+    /// Like [`Engine::execute`], but with an explicit session id for the
+    /// session-local `currval` of design §10.6. pgwire gives each
+    /// connection its own id; embedded callers without a session concept
+    /// use [`sequences::DEFAULT_SESSION_ID`] via `execute` (all such calls
+    /// then share one currval namespace, which is documented in the user
+    /// guide). The guard is restored even when the statement fails.
+    pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        let _session = sequences::enter_session(session_id);
+        self.execute(sql)
+    }
+
+    /// Like [`Engine::execute_with_cancel`], with a session id for `currval`.
+    pub fn execute_with_cancel_in_session(
+        &self,
+        sql: &str,
+        token: Arc<CancelToken>,
+        session_id: u64,
+    ) -> Result<QueryResult> {
+        let _session = sequences::enter_session(session_id);
+        self.execute_with_cancel(sql, token)
+    }
+
     /// Like [`Engine::execute`], also returning per-query execution
     /// statistics (partitions scanned after pruning, rows scanned,
     /// columns opened). Every call is recorded in the metrics
@@ -591,9 +636,20 @@ impl Engine {
             ));
         }
         let (mut stmt, extras) = self.parse_one(sql)?;
-        pg_compat::maybe_refresh(self, sql)?;
+        let overlay = pg_compat::maybe_refresh(self, sql)?;
         pg_compat::rewrite_statement(self, &mut stmt)?;
-        self.execute_parsed(&stmt, extras, token)
+        // N4b: evaluate sequence functions against the leader allocator and
+        // the session's currval, replacing them with integer literals before
+        // the planner sees them. This must happen after the read-only fast
+        // paths above so a `SELECT nextval(...)` on a follower is refused.
+        let touched = seq_functions::rewrite(self, &mut stmt, sequences::current_session_id())?;
+        let (result, stats) = self.execute_parsed(&stmt, extras, token, overlay)?;
+        if touched {
+            // A SELECT has no INSERT commit path to drain pending sequence
+            // operations into the WAL; do it here, under the write lock.
+            seq_functions::flush_pending(self)?;
+        }
+        Ok((result, stats))
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
@@ -909,6 +965,7 @@ impl Engine {
         stmt: &sqlparser::ast::Statement,
         extras: ts_syntax::TsExtras,
         token: Option<Arc<CancelToken>>,
+        dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
         // Parameter-substituted path (PG extended protocol) reaches here
         // directly; intercept esuyo_wait_for_seq. Detect it by scanning
@@ -922,7 +979,11 @@ impl Engine {
                 return Ok((r, ExecStats::default()));
             }
         }
-        let dict = self.symbol_snapshot();
+        // A catalog-refreshing caller passes its merged snapshot
+        // (database + virtual-catalog overlay) so literals and
+        // virtual-table ids resolve in one id space; everyone else
+        // takes a fresh database snapshot.
+        let dict = dict_override.unwrap_or_else(|| self.symbol_snapshot());
         let now_ns = value::now_ns();
         let mut stats = ExecStats {
             cancel_token: token,
