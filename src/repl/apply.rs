@@ -795,6 +795,9 @@ impl crate::Engine {
                 }
             }
         }
+        crate::sql::exec::delete_fault_checkpoint(
+            crate::sql::exec::DELETE_FAULT_BEFORE_APPLY_PUBLISH,
+        )?;
         if !targets.is_empty() {
             handle.publish_deleted_batch(&targets);
             for (part_root, prev_txid) in superseded {

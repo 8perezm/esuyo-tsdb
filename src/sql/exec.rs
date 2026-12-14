@@ -880,6 +880,20 @@ pub const DELETE_FAULT_AFTER_LOG: u32 = 1;
 /// Arm point: before the replicated DELETE logs anything. A crash here
 /// leaves no record and no files: nothing was deleted (§18).
 pub const DELETE_FAULT_BEFORE_LOG: u32 = 2;
+/// Standalone (§6.2 step 2): staging bitmaps durable, marker not written.
+pub const DELETE_FAULT_AFTER_STAGING: u32 = 3;
+/// Standalone (§6.2 step 3): journal record written, not yet fsynced.
+pub const DELETE_FAULT_BEFORE_JOURNAL_FSYNC: u32 = 4;
+/// Standalone (§6.2 step 3): marker fsynced, before any pointer flip.
+pub const DELETE_FAULT_AFTER_JOURNAL: u32 = 5;
+/// Standalone (§6.2 step 4): the first pointer flipped, others pending.
+pub const DELETE_FAULT_BETWEEN_FLIPS: u32 = 6;
+/// Standalone (§6.2 step 5): all pointers flipped, in-memory map not swapped.
+pub const DELETE_FAULT_AFTER_FLIPS: u32 = 7;
+/// Standalone (§6.2 step 6): map swapped, journal not yet deleted.
+pub const DELETE_FAULT_AFTER_PUBLISH: u32 = 8;
+/// Applied `DeleteCommit` (§8.3): bitmaps/pointers written, publish pending.
+pub const DELETE_FAULT_BEFORE_APPLY_PUBLISH: u32 = 9;
 
 #[cfg(any(test, feature = "fault-inject"))]
 static DELETE_FAULT_POINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -911,6 +925,17 @@ pub(crate) fn delete_fault_checkpoint(point: u32) -> Result<()> {
     #[cfg(not(any(test, feature = "fault-inject")))]
     let _ = point;
     Ok(())
+}
+
+/// Post-marker faults must surface as outcome-unknown (§6.3): the marker
+/// is durable, so an I/O failure here cannot un-delete the statement.
+pub(crate) fn delete_fault_after_marker(point: u32, txid: u64) -> Result<()> {
+    delete_fault_checkpoint(point).map_err(|e| {
+        Error::OutcomeUnknown(format!(
+            "DELETE tx {txid} committed but was interrupted at checkpoint {point} ({e}); \
+             recovery will complete the delete on next open"
+        ))
+    })
 }
 
 /// Whether the predicate is provably true for every row of
@@ -1305,6 +1330,7 @@ fn execute_delete(
             }
         }
     }
+    delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("DELETE requires a disk-backed engine".to_string()))?;
@@ -1371,6 +1397,7 @@ fn execute_delete(
                     &journal_parts,
                 ),
             )?;
+            delete_fault_checkpoint(DELETE_FAULT_BEFORE_JOURNAL_FSYNC)?;
             f.sync_all()?;
         }
         // Point of no return (§6.2 step 3): from here, errors
@@ -1383,9 +1410,10 @@ fn execute_delete(
                  failed ({e}); recovery will complete the delete on next open"
             ))
         })?;
+        delete_fault_after_marker(DELETE_FAULT_AFTER_JOURNAL, txid)?;
 
         // Step 4: flip pointers (temp + fsync + rename + dir sync).
-        for s in &staged {
+        for (i, s) in staged.iter().enumerate() {
             s.pointer.write_atomic(&s.part_root).map_err(|e| {
                 Error::OutcomeUnknown(format!(
                     "DELETE tx {txid} committed but publishing tombstones for \
@@ -1394,7 +1422,11 @@ fn execute_delete(
                     s.date
                 ))
             })?;
+            if i + 1 < staged.len() {
+                delete_fault_after_marker(DELETE_FAULT_BETWEEN_FLIPS, txid)?;
+            }
         }
+        delete_fault_after_marker(DELETE_FAULT_AFTER_FLIPS, txid)?;
 
         // Step 5: publish all partitions under one gate hold.
         let targets: Vec<(Date, Arc<DeletedState>)> = staged
@@ -1402,6 +1434,7 @@ fn execute_delete(
             .map(|s| (s.date, Arc::new(s.state.clone())))
             .collect();
         handle.publish_deleted_batch(&targets);
+        delete_fault_after_marker(DELETE_FAULT_AFTER_PUBLISH, txid)?;
 
         // Step 6 (journal half): the delete is published; a
         // failure here only leaves roll-forward work for the
