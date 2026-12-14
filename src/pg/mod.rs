@@ -54,6 +54,7 @@ use pgwire::api::{
 use pgwire::error::{
     ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL, SEVERITY_WARNING,
 };
+use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{
     GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
@@ -2662,6 +2663,7 @@ async fn try_stream_select_response<C>(
     sql: &str,
     params: Option<&(Vec<Value>, Vec<Option<u32>>)>,
     result_format: Option<&Format>,
+    started: std::time::Instant,
 ) -> Option<Response>
 where
     C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -2762,7 +2764,14 @@ where
         }
     };
     let schema = Arc::new(fields.clone());
-    let stream = select_out::start_select_stream(scanner, fields, arming, permit);
+    // Owned by the stream: one SELECT statement is recorded when the
+    // stream finishes (success), or when it surfaces an error/cancel.
+    let metrics = StreamStatementRecorder::new(
+        inner.engine.metrics_registry(),
+        crate::ops::StatementKind::Select,
+        started,
+    );
+    let stream = select_out::start_select_stream(scanner, fields, arming, permit, metrics);
     let mut resp = QueryResponse::new(schema, stream);
     resp.set_command_tag("SELECT");
     Some(Response::Query(resp))
@@ -3205,7 +3214,10 @@ where
 /// never reach the engine, so they are recorded here; engine
 /// statements (`SessionCmd::Other`) are recorded by
 /// `Engine::execute*` instead. COPY FROM is recorded at CopyDone
-/// (rows committed + latency); COPY TO runs an engine SELECT.
+/// (rows committed + latency). Streamed SELECT and streamed COPY TO
+/// are recorded by [`StreamStatementRecorder`], which the response
+/// stream owns and completes on drop; non-streamable COPY TO still
+/// goes through an engine SELECT and is recorded there.
 #[allow(clippy::too_many_arguments)]
 async fn handle_sql<C>(
     inner: &Arc<ServerInner>,
@@ -3240,7 +3252,7 @@ where
         }
         SessionCmd::CopyIn(_) | SessionCmd::CopyOut(_) | SessionCmd::Other => None,
     };
-    let resp = handle_sql_inner(inner, client, sql, params, result_format).await;
+    let resp = handle_sql_inner(inner, client, sql, params, result_format, started).await;
     if let Some(kind) = session_kind {
         let is_error = matches!(resp, Response::Error(_));
         inner
@@ -3251,6 +3263,62 @@ where
     resp
 }
 
+/// One streamed statement's metrics, owned by the response stream and
+/// completed when that stream is dropped. Streamed SELECT and COPY TO
+/// never reach `Engine::execute*`, so without this their statement
+/// count, error counter and latency histogram entries are lost.
+///
+/// `fail()` marks the stream as having surfaced an error (including a
+/// cancel/timeout reported as SQLSTATE 57014); otherwise the statement
+/// is recorded as a success. Dropping records exactly one statement
+/// over the full stream lifetime, matching the engine paths that time
+/// a statement from entry to completion. `dismiss()` is used by COPY
+/// TO shapes that fall back to the engine SELECT, which already
+/// records the statement itself.
+pub(crate) struct StreamStatementRecorder {
+    registry: Arc<crate::ops::MetricsRegistry>,
+    kind: crate::ops::StatementKind,
+    started: std::time::Instant,
+    failed: std::cell::Cell<bool>,
+    dismissed: std::cell::Cell<bool>,
+}
+
+impl StreamStatementRecorder {
+    pub(crate) fn new(
+        registry: Arc<crate::ops::MetricsRegistry>,
+        kind: crate::ops::StatementKind,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            registry,
+            kind,
+            started,
+            failed: std::cell::Cell::new(false),
+            dismissed: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Mark this statement as failed (an error was surfaced to the
+    /// client, including a cancel or statement timeout).
+    pub(crate) fn fail(&self) {
+        self.failed.set(true);
+    }
+
+    /// Do not record on drop: the engine path records this statement.
+    pub(crate) fn dismiss(&self) {
+        self.dismissed.set(true);
+    }
+}
+
+impl Drop for StreamStatementRecorder {
+    fn drop(&mut self) {
+        if !self.dismissed.get() {
+            self.registry
+                .record_statement(self.kind, self.failed.get(), self.started.elapsed(), 0);
+        }
+    }
+}
+
 /// Execute one statement (simple or extended) and produce a single
 /// `Response`. Session statements are answered here.
 async fn handle_sql_inner<C>(
@@ -3259,6 +3327,7 @@ async fn handle_sql_inner<C>(
     sql: &str,
     params: Option<(Vec<Value>, Vec<Option<u32>>)>,
     result_format: Option<&Format>,
+    started: std::time::Instant,
 ) -> Response
 where
     C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -3503,7 +3572,7 @@ where
             return resp;
         }
         SessionCmd::CopyOut(spec) => {
-            return copy_out_response(inner, client, spec).await;
+            return copy_out_response(inner, client, spec, started).await;
         }
         SessionCmd::Other => {}
     }
@@ -3514,9 +3583,16 @@ where
     // materialise, parse/plan errors, and in-memory tables fall through
     // to the unchanged engine path below, so results and errors stay
     // byte-identical and small-query latency keeps its existing route.
-    if let Some(resp) =
-        try_stream_select_response(inner, client, &session, sql, params.as_ref(), result_format)
-            .await
+    if let Some(resp) = try_stream_select_response(
+        inner,
+        client,
+        &session,
+        sql,
+        params.as_ref(),
+        result_format,
+        started,
+    )
+    .await
     {
         return resp;
     }
@@ -3729,6 +3805,56 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
         .collect()
 }
 
+/// Write a zero-row COPY TO response directly to the client sink.
+///
+/// pgwire's `send_copy_out_response` counts every non-empty `CopyData`
+/// (except the 2-byte binary trailer) as one row, so the standalone
+/// CSV/binary header a zero-row COPY must send would turn the command
+/// tag into `COPY 1`. We write the exact PostgreSQL framing ourselves —
+/// `CopyOutResponse`, the header `CopyData`, the binary trailer when
+/// applicable, then `CopyDone` — and let the caller return
+/// `Response::Execution(Tag::new("COPY").with_rows(0))` so pgwire emits
+/// the `CommandComplete` and `ReadyForQuery` for both the simple and
+/// extended query protocols.
+async fn send_empty_copy_out<C>(
+    client: &mut C,
+    format_code: i8,
+    ncols: usize,
+    header: Vec<u8>,
+) -> PgWireResult<()>
+where
+    C: Sink<PgWireBackendMessage> + Unpin,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let column_formats = vec![format_code as i16; ncols];
+    client
+        .send(PgWireBackendMessage::CopyOutResponse(CopyOutResponse::new(
+            format_code,
+            ncols as i16,
+            column_formats,
+        )))
+        .await?;
+    client
+        .feed(PgWireBackendMessage::CopyData(CopyData::new(Bytes::from(
+            header,
+        ))))
+        .await?;
+    if format_code == 1 {
+        // A binary COPY stream always ends with the -1 (0xFFFF) trailer.
+        // pgwire appends it in `CopyResponse::new`; do the same here.
+        client
+            .feed(PgWireBackendMessage::CopyData(CopyData::new(
+                Bytes::from_static(&[0xFF, 0xFF]),
+            )))
+            .await?;
+    }
+    client
+        .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
+        .await?;
+    Ok(())
+}
+
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
 /// encode the result rows in the requested wire format.
 ///
@@ -3737,15 +3863,31 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
 /// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
 /// original materialise-then-encode path. Both paths check the statement
 /// cancellation token.
-async fn copy_out_response<C>(inner: &Arc<ServerInner>, client: &C, spec: CopySpec) -> Response
+async fn copy_out_response<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    spec: CopySpec,
+    started: std::time::Instant,
+) -> Response
 where
-    C: ClientInfo,
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let engine = inner.engine.clone();
     let session = session_state(client, &inner.config.user);
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
     let tok = arming.token.clone();
+    // One COPY TO statement. The streamed path hands this to the
+    // CopyData stream (which records success/error on drop); the
+    // materialised fallback dismisses it because the engine SELECT
+    // records the statement itself.
+    let metrics = StreamStatementRecorder::new(
+        inner.engine.metrics_registry(),
+        crate::ops::StatementKind::Select,
+        started,
+    );
 
     // Build the SELECT text: the explicit COPY (query), or the canonical
     // projection over the named table.
@@ -3754,13 +3896,19 @@ where
     } else {
         let handle = match engine.lookup_table(&spec.table) {
             Ok(h) => h,
-            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+            Err(e) => {
+                metrics.fail();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
         };
         let schema = handle.schema().to_vec();
         let target_indexes =
             match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
                 Ok(v) => v,
-                Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+                Err(e) => {
+                    metrics.fail();
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
             };
         let defs: Vec<crate::types::ColumnDef> =
             target_indexes.iter().map(|&i| schema[i].clone()).collect();
@@ -3780,16 +3928,23 @@ where
     // by the streaming scanner.
     let (stmt, extras) = match engine.parse_one(&sql) {
         Ok(v) => v,
-        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        Err(e) => {
+            metrics.fail();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
     };
     let ts_cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
         extras,
     )));
     let plan = match crate::sql::plan::plan_statement(&engine, &stmt, ts_cursor.clone()) {
         Ok(p) => p,
-        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        Err(e) => {
+            metrics.fail();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
     };
     if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
+        metrics.fail();
         return Response::Error(Box::new(map_engine_error(&e)));
     }
     let dict = engine.symbol_snapshot();
@@ -3813,6 +3968,10 @@ where
         let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
         let ncols = defs.len();
         let format_code = spec.format.wire_code();
+        // Header bytes the encoder emits on their own when the result is
+        // empty. Peeking the first CopyData and comparing it to these
+        // bytes tells us the COPY is empty without buffering the stream.
+        let prefix = copy::copy_out_initial_prefix(&spec, &defs);
         let scanner = match crate::sql::exec::CopyOutScanner::new(
             engine,
             sel,
@@ -3822,14 +3981,47 @@ where
             inner.config.copy_chunk_rows,
         ) {
             Ok(s) => s,
-            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+            Err(e) => {
+                metrics.fail();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
         };
-        let stream =
-            copy_out::start_copy_out_stream(scanner, spec, defs, arming.token.clone(), arming);
-        return Response::CopyOut(CopyResponse::new(format_code, ncols, stream));
+        let mut stream = copy_out::start_copy_out_stream(
+            scanner,
+            spec,
+            defs,
+            arming.token.clone(),
+            arming,
+            metrics,
+        );
+        let first = stream.next().await;
+        let empty_header = first.as_ref().and_then(|item| match item {
+            Ok(d) if !prefix.is_empty() && d.data.as_ref() == prefix.as_slice() => {
+                Some(d.data.as_ref().to_vec())
+            }
+            _ => None,
+        });
+        if let Some(header) = empty_header {
+            // Zero rows: write the framing and tag ourselves so pgwire
+            // cannot mistake the header CopyData for a data row.
+            if let Err(e) = send_empty_copy_out(client, format_code, ncols, header).await {
+                return Response::Error(Box::new(err_info(
+                    "XX000",
+                    format!("COPY TO STDOUT write failed: {e}"),
+                )));
+            }
+            return Response::Execution(Tag::new("COPY").with_rows(0));
+        }
+        // Non-empty (or a first-chunk error): replay the peeked item and
+        // let pgwire stream the rest. Its row counter sees the header
+        // folded into the first data row, so the tag is correct.
+        let replayed = futures::stream::iter(first).chain(stream);
+        return Response::CopyOut(CopyResponse::new(format_code, ncols, replayed));
     }
 
-    // Non-streamable shapes: original full-materialisation path.
+    // Non-streamable shapes: original full-materialisation path. The
+    // engine SELECT below records this statement; do not record twice.
+    metrics.dismiss();
     let defs = table_defs.unwrap_or_else(|| match &plan {
         crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
             crate::sql::plan::QueryPlan::Select(sel) => copy_out_column_defs(sel),
@@ -3847,13 +4039,36 @@ where
     let response = match result {
         Ok(QueryResult::Rows(rs)) => {
             match copy::encode_copy_out_rs(&spec, &defs, &rs, Some(&arming.token)) {
-                Ok(chunks) => {
-                    let stream = futures::stream::iter(
-                        chunks
-                            .into_iter()
-                            .map(|c| Ok(pgwire::messages::copy::CopyData::new(Bytes::from(c)))),
-                    );
-                    Response::CopyOut(CopyResponse::new(format_code, ncols, stream))
+                Ok(mut chunks) => {
+                    // The encoder emits the header on its own only for a
+                    // zero-row COPY. Detect that case and write the whole
+                    // response ourselves so the tag is `COPY 0` while the
+                    // header/trailer bytes still reach the client.
+                    let prefix = copy::copy_out_initial_prefix(&spec, &defs);
+                    let empty_header =
+                        if !prefix.is_empty() && chunks.len() == 1 && chunks[0] == prefix {
+                            Some(chunks.remove(0))
+                        } else {
+                            None
+                        };
+                    if let Some(header) = empty_header {
+                        if let Err(e) =
+                            send_empty_copy_out(client, format_code, ncols, header).await
+                        {
+                            return Response::Error(Box::new(err_info(
+                                "XX000",
+                                format!("COPY TO STDOUT write failed: {e}"),
+                            )));
+                        }
+                        Response::Execution(Tag::new("COPY").with_rows(0))
+                    } else {
+                        let stream = futures::stream::iter(
+                            chunks
+                                .into_iter()
+                                .map(|c| Ok(CopyData::new(Bytes::from(c)))),
+                        );
+                        Response::CopyOut(CopyResponse::new(format_code, ncols, stream))
+                    }
                 }
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             }

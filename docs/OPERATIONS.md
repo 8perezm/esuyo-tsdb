@@ -95,9 +95,12 @@ sanitised to `[a-z0-9_-]` before rendering.
   frontend layer. `COPY FROM` is recorded at `CopyDone` with the
   committed row count and the time since `COPY` started. Simple
   single-table `SELECT`s over disk tables and streamable `COPY TO`
-  bypass the engine `execute` path and are **not** currently added to
-  `esuyo_statements_total`; non-streamable `COPY TO` still runs an
-  engine `SELECT` and is counted as one. Pipelined `executemany`
+  do bypass the engine `execute` path, but their response stream
+  records one statement when it finishes — as a success, or as an
+  error when it surfaces a cancel/timeout — so they are counted in
+  `esuyo_statements_total` and the latency histogram exactly like
+  the materialised routes. Non-streamable `COPY TO` still runs an
+  engine `SELECT` and is counted as one there. Pipelined `executemany`
   batches coalesced by the frontend's deferred-insert fast path also
   bypass the per-statement recorder and are under-counted. Replication
   follower-apply work is not counted as client statements.
