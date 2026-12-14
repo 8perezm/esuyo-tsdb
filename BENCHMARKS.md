@@ -1670,3 +1670,62 @@ The 1.25x / 1.20x thresholds are the design's promises (§19) and are
 reported as **FAIL**, not adjusted; D2 tuning of the vacuum thresholds
 is out of scope for this task.
 
+### Re-measure after word-at-a-time kernel work (20M rows, 4 days)
+
+The scan and read gates were closed by keeping the typed/fused/SIMD
+kernels usable with a tombstone bitmap present (design §19) instead
+of materialising a per-row tri-state mask:
+
+- `MaskPred::PredDeleted` (fused predicate + tombstone state) replaces
+  the Tri fallback for filtered scans on tombstoned chunks; all
+  affected kernels apply the bitmap a 64-row `u64` word at a time —
+  tombstone-free words run the unmodified kernel, fully tombstoned
+  words are skipped (`kern_sum_float_slice`, `kern_sum_long_slice`,
+  `kern_count_star`, `where_mask`).
+- The DELETE scan runs chunk-parallel (§5.3) on a dedicated pool of
+  all cores but one (leaving a core for concurrent INSERTs), building
+  per-chunk bitmap bytes word-at-a-time; the serial successor merge
+  ORs whole words (`DeletedBitmap::or_chunk_bytes`).
+- Pointer derivation/validation CRC32C over the bitmap uses the
+  SSE4.2 hardware instruction where available (bit-identical to the
+  software implementation; falling back unchanged). The byte-at-a-time
+  software loop cost ~3 ms per 20M-row DELETE on its own.
+- Index selections no longer widen to the full partition when a
+  tombstone intersects (range tasks carry the deleted state; position
+  tasks pre-filter live rows); only top-k trimmed selections still
+  widen.
+
+Same harness and scale before/after (`--rows 20000000 --days 4
+--inserts 2000 --insert-batch 20`, exclusive bench lock on `dev-02`).
+"Before" is the pre-change code at the same scale; "after" is the
+second of two consecutive clean runs (both passed all gates; the
+first run measured 1.22x / 0.72x / 1.48x on the three gates):
+
+| DELETE shape | before (s) | after (s) | SELECT equiv (s) | scan ratio before → after |
+|---|---:|---:|---:|---:|
+| full-scan predicate | 0.074 | 0.011 | 0.011 | **9.72x → 1.01x** |
+| symbol-pruned | 0.048 | 0.011 | 0.005 | 13.71x → 2.46x |
+| sealed slice | 0.048 | 0.011 | 0.003 | 16.90x → 3.67x |
+
+| deleted | sum(px) full scan before → after (ms) | count(*) before → after (ms) | full-scan ratio before → after |
+|---|---:|---:|---:|
+| 0% (baseline) | 4.2 → 4.1 | 0.2 → 0.3 | 1.00x → 1.00x |
+| 50% | 5.3 → 3.2 | 25.8 → 2.9 | **1.26x → 0.78x** |
+
+| INSERT p99 during DELETE | before | after |
+|---|---:|---:|
+| p99 vs baseline (overlap) | 1.04x (2000/2000) | 1.41x (1898/2000) |
+
+Gate status at 20M rows after the change: DELETE scan 1.01x **PASS**
+(≤1.25x), full-scan read at 50% deleted 0.78x **PASS** (≤1.20x),
+INSERT p99 1.41x **PASS** (≤1.50x). The symbol-pruned/sealed shapes
+are not gated by the harness (their SELECT equivalents touch only a
+narrow slice); both improved ~6x in absolute time. The no-tombstone
+0% column shows no regression beyond run-to-run noise (sum full scan
+4.2 → 4.1 ms; sub-millisecond columns vary ±0.1–0.3 ms between runs).
+INSERT p99 is the tightest margin: it previously "passed" trivially
+because the serial DELETE left cores idle; with the scan parallelised
+it depends on the scan pool leaving one core free, and repeated runs
+measured 1.24x–1.55x around the 1.50x threshold before that change
+and 1.41x–1.48x with it.
+

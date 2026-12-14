@@ -1994,6 +1994,28 @@ Budgets (validate/adjust in task 13; these are the design's promises):
   274k rows); scan staging bounded by one partition's bitmap plus
   chunk workspace. Vacuum streaming bounded like seal (§1.5).
 
+**Measured** (`examples/bench_delete.rs`, 20M rows / 4 days on the
+Linux bench node; full tables in `BENCHMARKS.md`):
+
+| gate | budget | before | after |
+|---|---|---:|---:|
+| DELETE scan vs SELECT-equivalent | ≤1.25x | 9.72x | **1.01x** |
+| Full-scan read at 50% deleted | ≤1.20x | 1.26x | **0.78x** |
+| INSERT p99 during DELETE | ≤1.50x | 1.04x | **1.41x** |
+
+How the budgets are met: filtered scans keep the fused predicate and
+apply the tombstone bitmap a 64-row word at a time (`MaskPred::
+PredDeleted`; tombstone-free words run the unmodified kernel, fully
+tombstoned words are skipped) instead of materialising a per-row
+tri-state mask; the DELETE scan is chunk-parallel on all cores but
+one (the spare core protects INSERT p99) with a word-at-a-time
+successor merge; pointer CRC32C over the bitmap is hardware-
+accelerated where available (bit-identical to the software loop).
+Reads with no tombstones are unchanged (the 0% column moved within
+run-to-run noise). Differential tests over filtered/grouped/
+SAMPLE BY/ASOF/LATEST ON/window/COPY TO shapes with random
+tombstones assert identical results to the pre-change semantics.
+
 ---
 
 ## 20. kdb+ comparison (what the target system actually does)
