@@ -43,8 +43,10 @@ use crate::error::{Error, Result};
 /// silently skipped such records and diverged while ACKing progress;
 /// refusing the handshake is the only safe answer. Peers advertising
 /// any other version are refused outright — no rolling compatibility,
-/// no downgrade path.
-pub const PROTO_VERSION: u32 = 3;
+/// no downgrade path. v4 adds the UUID column data tag 12 and default
+/// schema tag 11; a v3 follower cannot decode UUID WAL records and
+/// would silently skip them, so the handshake must refuse it.
+pub const PROTO_VERSION: u32 = 4;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript

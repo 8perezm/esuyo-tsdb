@@ -692,6 +692,36 @@ fn alter_kinds_apply_after_b4() {
     }
 }
 
+/// Regression (Raft soak, node3): a committed `RenameTable` record replayed
+/// after the renamed table was already dropped must be an idempotent no-op,
+/// not a fatal `Error::LogGap`. A fatal apply fail-stops the Raft core and
+/// leaves the follower in `ServerState::Shutdown` with its SQL port still
+/// listening, permanently removing it from quorum.
+#[test]
+fn rename_replay_after_drop_is_idempotent_not_fatal() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (n LONG)");
+    let rec = LogRecord::new(
+        1,
+        1,
+        RecordKind::RenameTable {
+            txid: 8,
+            table_id: 0,
+            old_name: "t".to_string(),
+            new_name: "t2".to_string(),
+        },
+    );
+    // First apply performs the rename.
+    engine.apply_log_record(&rec).expect("rename apply");
+    ok(&engine, "SELECT * FROM t2");
+    // The renamed table is dropped, so neither old nor new name exists.
+    ok(&engine, "DROP TABLE t2");
+    // Replaying the old rename must be harmless, not a fatal log gap.
+    engine
+        .apply_log_record(&rec)
+        .expect("rename replay after drop must not fail-stop raft");
+}
+
 /// B5: the remaining §4.2 ALTER kinds also apply on the in-memory
 /// backend (REORDER, DROP DEFAULT, SET/DROP GROUPED, SET/DROP SORTED,
 /// SET/DROP CLUSTERED, REPAIR, RENAME TABLE). They must not disturb the
@@ -994,6 +1024,7 @@ async fn pg_insert_storm_during_alter(
         replication,
         copy_chunk_rows: 100_000,
         result_memory_limit_bytes: 0,
+        ..Default::default()
     };
     let server = esuyo_tsdb::pg::start(Arc::clone(&engine), cfg)
         .await

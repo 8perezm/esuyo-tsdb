@@ -1,10 +1,14 @@
 # Column compression for closed partitions (KDB-PARITY item 9)
 
-Status: **DESIGN ONLY.** This document specifies a feature to implement later.
-It changes no behaviour, adds no code, and reports no measured compression
-numbers of its own. All performance figures below are either existing
-measurements from `BENCHMARKS.md` (cited) or **targets to validate** (labelled
-as such).
+Status: **foundation implemented, integration still DESIGN ONLY.** §15 task 1
+(the self-contained codecs, block framing, `.cz` container and manifest) is
+implemented in `src/compress/` and changes no existing read/write path. Tasks
+2–10 (manifest wiring into `Partition`, row-count migration, generation builders,
+publish, replication, policy, docs rollout and the 1B-row gates) remain
+unimplemented; this document reports no compression numbers of its own except
+the small-scale micro-benchmark described in Appendix C. All other performance
+figures below are either existing measurements from `BENCHMARKS.md` (cited) or
+**targets to validate** (labelled as such).
 
 It builds on `docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md` (cited as
 **ATOMIC**), `docs/design/DELETE.md` (cited as **DELETE**), and the landed
@@ -162,8 +166,10 @@ regress, so it gets its own gate and fallback policy.
 
 - No codec code anywhere in `src/`; the only `attcompression` hits are
   catalog stubs (`docs/KDB-PARITY.md` verification note 3).
-- No compression crate in `Cargo.toml`/`Cargo.lock` (no lz4/zstd/bitpacking).
-  Adding one is a new dependency decision (§3.3, D2).
+- No compression crate in `Cargo.toml`/`Cargo.lock` (no lz4/zstd/bitpacking)
+  *before task 1 landed*. Task 1 adds `lz4_flex` (MIT, Apache-2.0 compatible,
+  no C toolchain) for the byte-oriented block codec and pins it in
+  `Cargo.lock` (§3.3, D2/D13); there is still no zstd dependency.
 - `docs/design/DELETE.md` still opens "DESIGN ONLY" although DELETE is landed;
   treat the *code* as the substrate and the design doc as the specification of
   the invariants this design reuses.
@@ -269,11 +275,12 @@ measurements.
 | `Real`/`Float` (4/8 B) | Gorilla XOR; dictionary; bitwise LZ4/zstd | XOR bitstream has bit-level branches; dictionary lookup; LZ4 is memcpy-like | **LZ4_BLOCK on raw bytes** (bitwise, so NaN payloads and exact comparisons are preserved). Gorilla evaluated as a measured follow-up only. |
 | `Numeric` fixed tiers (8/16 B coefficient) | FOR + bit-pack on the coefficient (two `u64` words for i128); LZ4 | Unpack/add; scale stays in `.schema` | **BITPACK_FOR / DELTA_BITPACK** on coefficients; `NUMERIC*_NULL` exceptions. |
 | `Numeric` variable tier | delta+bit-pack offsets; LZ4 blob | Two decodes | Deferred: the tier itself is still landing (NUMERIC-TYPES task N6); design applies unchanged to its offsets/blob pair. |
+| `Uuid` (16 B) | raw LZ4; CONST for all-equal | memcpy-like LZ4 | **LZ4_BLOCK**; the all-zero GUID is `UUID_NULL`. This type landed after the original table (see `src/types.rs`) — bitwise transport preserves all 16 bytes, so no exception list is needed. |
 
 ### 3.3 Codec suite and dependency choice
 
 - Keep the **bit-pack/FOR/delta/dictionary codecs in-tree** in a new
-  `src/codec/` module: they are small, fully testable, little-endian by
+  `src/compress/` module: they are small, fully testable, little-endian by
   construction, and have no dependency or toolchain risk. Fixed layouts and
   explicit exception lists make output deterministic across machines.
 - For byte-oriented blocks use **`lz4_flex`** (pure Rust): fastest decode of
@@ -355,8 +362,14 @@ C <col_id> <codec_id> <flags> <decoded_len> <payload_len> <payload_crc32c_hex>
 
 - `C1`: version tag; unknown tag ⇒ hard error. `suite` = codec suite version
   (§3.3), `block_rows` = rows per block (power of two, default 65,536),
-  `rows` = declared physical row count (R1), `ncols` = column count,
-  `header_crc32c` = CRC-32C of all `C` lines joined with `\n`.
+  `rows` = declared physical row count (R1), `ncols` = column count.
+  **Correction:** `header_crc32c` = CRC-32C of the `C1` *fields* (`suite`,
+  `block_rows`, `rows`, `ncols`) followed by all `C` lines, joined with `\n`.
+  The original text covered only the `C` lines, which left the declared suite,
+  block size, row count and column count unprotected inside the manifest — a
+  single flipped digit could change the interpretation without any CRC
+  detecting it (a violation of I8). The canonical text also fixes lowercase
+  eight-digit hex and LF endings; parsers reject any non-canonical spelling.
 - `C` line: stable column **id** from `.schema` v2 (or positional id for v1,
   ATOMIC §7), codec id (§4.4), flags (bit 0 = null-exceptions present,
   bit 1 = RLE all-equal, rest 0), `decoded_len = rows × width`,
@@ -392,14 +405,19 @@ offset  size  field
   (magic through last block) and is what backup/snapshot manifests already
   verify with their own CRC layer — two independent checks, no shared state.
 - Offsets are explicit so a range decoder can mmap once and seek; whole-column
-  decode still walks blocks in order.
+  decode still walks blocks in order. **Correction:** alignment padding between
+  blocks is zero and must be validated as zero, otherwise a flipped padding
+  byte would leave a damaged container looking valid. Offsets are also checked
+  to lie after the directory, on a 4-byte boundary, inside the file and not to
+  overlap, and each block's declared row count is checked against
+  `ceil(row_count / block_rows)` before any buffer is sized.
 
 ### 4.4 Codec ids
 
 | id | Name | Applies to | Self-contained block header |
 |---|---|---|---|
 | 0 | `RAW` | any | none (no container; raw `<col>` file) |
-| 1 | `CONST` | any, all values equal / all NULL | one raw 8/16-byte value + NULL flag |
+| 1 | `CONST` | any, all values equal / all NULL | one raw value of the column width (1/2/4/8/16 bytes) + NULL flag — the original table wrongly limited it to 8/16 bytes |
 | 2 | `BITPACK_FOR` | Bool, Short, Int, Long, Numeric tiers | bias (raw width) + bit width (u16) + exception count/list |
 | 3 | `DELTA_BITPACK` | Timestamp, monotone Long/Numeric | base (raw width) + bit width + delta count + exception list |
 | 4 | `DICT_BITPACK` | Symbol | sorted distinct global ids (u32 list) + bit width + exception list |
@@ -502,7 +520,7 @@ decode as the named follow-up. This keeps the owner's priority intact.
 ### 5.5 Honesty checks (tests)
 
 - A counter/hook asserts that a raw fixture calls `Mmap::map` and never enters
-  `src/codec/`; a compressed fixture does the opposite for encoded columns.
+  `src/compress/`; a compressed fixture does the opposite for encoded columns.
 - A compressed fixture with one `RAW` column asserts that column takes the
   mmap path (mixed-generation case, §3.4).
 
@@ -811,6 +829,7 @@ Targets (validate in task 10; each is a pass/fail gate, not a promise):
 | Selective query with attributes on | ≤2× the measured 0.5 ms baseline (≤1 ms) **or** policy disabled for that table (D4) | The shape a whole-column decoder hurts. |
 | Symbol decode (4 B/row, dictionary) | decoded slices byte-identical; decode ≤0.5 s @1B parallel | `.gidx`/`.parted` correctness + speed. |
 | Insert/open partition | p99 unchanged from no-compression baseline | I1: codec never on the ingest path. |
+| Insert while compressing | INSERT p99 ≤1.1× baseline while the background job runs (low-priority threads) | Background CPU work must not hold up inserts. |
 | Space | ≥2× reduction on at least 3 of 5 representative columns; **zero** expansion (RAW fallback) | Value parity with kdb+ block compression. |
 | Replication | WAL bytes per compression = O(1) per partition; converged nodes byte-identical | §8.1/§8.3. |
 | Memory | decoded cache ≤ `decoded_cache_bytes`; no unbounded growth over many partitions | §5.3. |
@@ -825,7 +844,7 @@ or selective gate blocks enabling compression by default (D1).
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | Default policy | **Off by default until §12 gates pass**, then on for sealed/closed CLUSTER BY tables; opt-in per table via `EngineOptions` until then. |
+| D1 | Default policy | **Opt-in only** (per table, or for partitions older than a chosen age), as in kdb+. Never on by default: query speed comes first. |
 | D2 | Byte codec | **`lz4_flex`** for v1; zstd reserved (id 6) as a measured cold-tier follow-up. |
 | D3 | Block rows | **65,536** (4 per executor chunk; matches `src/schema_alter.rs:65`). |
 | D4 | Selective-query regression | Whole-column decode in v1; if the ≤2× gate fails, **restrict policy** and defer §5.4's range decoder rather than slow reads. |
@@ -874,8 +893,8 @@ tests. No task exposes a half-correct compressed generation to users — tasks
 1–4 are pure plumbing and fixtures, task 5 wires recovery, task 6 wires the
 rewrite, task 9 turns on policy last.
 
-**Task 1 — `src/codec/` primitives (no integration).**
-Scope: new `src/codec/{mod.rs,bitpack.rs,delta.rs,dict.rs,lz4.rs,manifest.rs}`,
+**Task 1 — `src/compress/` primitives (no integration).**
+Scope: new `src/compress/{mod.rs,bits.rs,bitpack.rs,delta.rs,dict.rs,lz4.rs,container.rs,manifest.rs,tests.rs}`,
 `Cargo.toml` (+`lz4_flex`), export from `src/lib.rs`. Pure encode/decode
 functions, 65,536-row blocks, explicit exception lists, zeroed padding.
 Tests: round-trip for every type incl. all sentinels and NaN bit patterns;
@@ -1014,3 +1033,62 @@ Raw generation: no `.compression`, no `.cz`, `.layout` stays `v1 …` with
   replicated mode, descriptor-verified (§8).
 - **Fence** — on descriptor/codec mismatch: apply nothing, halt seq, snapshot
   resync; never skip-and-continue (DELETE §8.4.5).
+
+## Appendix C — Task 1 micro-benchmark (small-scale, debug profile)
+
+`src/compress/tests.rs::bench_tick_data_decode_vs_copy` is a durable, honest
+small-scale measurement, **not** a §12 gate. It builds `ROWS = 4 × 65_536 =
+262_144` synthetic tick rows with a fixed PRNG seed: monotone nanosecond-like
+timestamps (~100–500 ns apart), symbol ids from a set of 8, f64 prices in a
+narrow 190.00–194.99 band (transported as raw bit patterns), sizes 1–100, and
+1-bit side flags. For each column type it encodes several candidate codecs,
+decodes with `decode_column_parallel` (rayon over 65,536-row blocks), verifies
+**byte-identical** round-trip against the raw column, and times 8 repetitions
+against a `copy_from_slice` baseline. Reproduce with `cargo test --all-features
+--lib compress::tests::bench_tick_data_decode_vs_copy -- --nocapture`.
+
+Representative output (Linux, `cargo test` **debug** profile; `ratio` =
+container bytes / raw bytes):
+
+```
+type       codec             raw KiB     ratio    decode ms      copy ms   x copy
+Timestamp  DELTA_BITPACK        2048     0.141       13.236        0.331    39.96
+Timestamp  LZ4_BLOCK            2048     0.611       26.300        0.331    79.40
+Timestamp  BITPACK_FOR          2048     0.391       19.253        0.331    58.13
+Symbol     DICT_BITPACK         1024     0.094       11.880        0.085   139.10
+Symbol     LZ4_BLOCK            1024     0.004        5.159        0.085    60.41
+Symbol     BITPACK_FOR          1024     0.094        9.765        0.085   114.35
+Float      LZ4_BLOCK            2048     0.426       24.072        0.254    94.75
+Int        BITPACK_FOR          1024     0.219       11.884        0.121    97.98
+Int        LZ4_BLOCK            1024     0.434       13.012        0.121   107.27
+Bool       BITPACK_FOR           256     0.126        5.197        0.011   485.34
+```
+
+Honest reading:
+
+- **The `ratio` column is meaningful** (profile-independent). The bit-packed
+  codecs win where the design predicted: `DELTA_BITPACK` on monotone timestamps
+  (0.141), `BITPACK_FOR` on narrow-range ints (0.219) and booleans (0.126), and
+  `DICT_BITPACK` on a small symbol set (0.094). These clear the §12 "≥2× on at
+  least 3 of 5 columns" space bar.
+- **LZ4 is highly data-dependent.** On the 8-symbol column it is remarkable
+  (0.004 — the repeated 4-byte ids compress almost entirely); on f64 prices it
+  is the *weakest* candidate (0.426) because the low mantissa bits still carry
+  entropy (≈2.3× only). This is why §3.2 says to try LZ4 per column and let the
+  smallest payload win (§3.4), rather than assume one byte codec fits all
+  types — and why LZ4 on Float is a codec "not worth using" for this data.
+- **`decode ms` / `x copy` are NOT production numbers.** This ran the
+  *unoptimized debug test profile*, so the bit loops are not auto-vectorised
+  and decode measures 40–485× a memcpy; the absolute values vary run to run.
+  The only honest conclusions are (a) decode is a real CPU pass, not free —
+  hence the §12 gates demand parallel, block-based decode plus a raw fallback
+  (§3.4, D1/D4), and (b) the relative codec ordering is informative. The 1B-row
+  **release** harness (task 10, §12) is the only place to validate the ≤1.25×
+  full-scan gate; these numbers neither prove nor disprove it.
+- `CONST` is deliberately skipped where values vary (`encode_with_codec`
+  returns an error); it only wins on all-equal/all-NULL blocks, which the
+  synthetic tick data does not contain.
+
+This micro-benchmark is the only compression measurement in this document.
+Every other figure above is either cited from `BENCHMARKS.md` or a labelled
+target to validate.

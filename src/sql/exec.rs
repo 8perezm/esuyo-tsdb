@@ -20,7 +20,7 @@
 //! accumulator path, which shares the same merge/finalize pipeline.
 
 use std::collections::hash_map::Entry as MapEntry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, numeric_precision, numeric_scale, ColumnData,
     ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL,
-    NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -45,7 +45,7 @@ use super::financial::{compute_window_generic, FinAggState};
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
-    UnionPlan, WindowDef, WindowFunc,
+    UnionPlan, WindowDef, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -143,10 +143,28 @@ fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
     // Tombstones AND into every mask (§10.2 generic path): a deleted
     // row is invisible even when the WHERE clause keeps it. No state
     // (`deleted == None`) or no bits in this chunk ⇒ unchanged.
+    // Word-at-a-time (design section 19): one bitmap word covers
+    // 64 mask entries — fully tombstoned blocks fill false, mixed
+    // blocks clear by register bit, tombstone-free blocks (the
+    // common case when deletes cluster elsewhere in the partition)
+    // keep the evaluated mask untouched.
     if chunk.any_deleted() {
-        for (i, keep) in mask.iter_mut().enumerate() {
-            if *keep && chunk.deleted_at(i) {
-                *keep = false;
+        if let Some(state) = &chunk.deleted {
+            let mut i = 0usize;
+            while i < chunk.len {
+                let blen = (chunk.len - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(chunk.base_row + i) & bmask;
+                if word == bmask {
+                    mask[i..i + blen].fill(false);
+                } else if word != 0 {
+                    for j in 0..blen {
+                        if ((word >> j) & 1) == 1 {
+                            mask[i + j] = false;
+                        }
+                    }
+                }
+                i += blen;
             }
         }
     }
@@ -298,6 +316,19 @@ enum MaskPred<'a> {
     /// (one refcount bump per 64Ki-row chunk) so the mask never borrows
     /// past the chunk view's anonymous lifetime.
     Deleted(std::sync::Arc<crate::partition::DeletedState>, usize),
+    /// Fused single-comparison predicate ANDed with the chunk's
+    /// tombstone bitmap (design §19): a filtered scan over a
+    /// tombstoned chunk keeps the fused kernel shape — no per-row
+    /// tri-state materialisation — and the slice kernels apply the
+    /// bitmap a 64-row word at a time (whole words with no
+    /// tombstones run the unmodified fused loop, whole words of
+    /// tombstones are skipped). `base` is the chunk's physical
+    /// `base_row`.
+    PredDeleted(
+        FusedPred<'a>,
+        std::sync::Arc<crate::partition::DeletedState>,
+        usize,
+    ),
 }
 
 impl MaskPred<'_> {
@@ -308,12 +339,44 @@ impl MaskPred<'_> {
             MaskPred::Tri(m) => m.get(i).copied().unwrap_or(0) == 1,
             MaskPred::Pred(p) => p.test(i),
             MaskPred::Deleted(state, base) => !state.is_deleted(base + i),
+            MaskPred::PredDeleted(p, state, base) => p.test(i) && !state.is_deleted(base + i),
         }
     }
 
     #[inline]
     fn is_all(&self) -> bool {
         matches!(self, MaskPred::All)
+    }
+
+    /// The tombstone state + chunk base when this mask carries a
+    /// bitmap (`Deleted` / `PredDeleted`), else `None`.
+    fn deleted_state_base(&self) -> Option<(&crate::partition::DeletedState, usize)> {
+        match self {
+            MaskPred::Deleted(state, base) => Some((state, *base)),
+            MaskPred::PredDeleted(_, state, base) => Some((state, *base)),
+            _ => None,
+        }
+    }
+
+    /// Tombstone bits for the 64-row block starting at local row
+    /// `i` (`i` a multiple of 64 in the word-at-a-time kernels),
+    /// masked to `block_len` rows. Zero for masks without a bitmap.
+    #[inline]
+    fn deleted_word_at(&self, i: usize, block_len: usize) -> u64 {
+        match self.deleted_state_base() {
+            Some((state, base)) => state.deleted_word(base + i) & deleted_block_mask(block_len),
+            None => 0,
+        }
+    }
+}
+
+/// Bits valid in a partial final 64-row block.
+#[inline]
+fn deleted_block_mask(block_len: usize) -> u64 {
+    if block_len >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << block_len) - 1
     }
 }
 
@@ -430,23 +493,37 @@ fn fused_cmp_pred<'a>(
 /// Row filter for one chunk's `WHERE` clause: fused predicate for a
 /// single comparison, materialized tri-state mask otherwise.
 fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<MaskPred<'a>> {
-    // Tombstones in this chunk force a materialized tri mask with
-    // deleted rows zeroed (§10.2): never `All` (the unfiltered slice
-    // kernels would count deleted rows) and never a fused `Pred`
-    // (it cannot see the bitmap). Kernels gated on `mask.is_all()`
-    // then decline their slice shortcuts automatically, and
-    // `kern_count_star` loops the mask instead of taking `len`.
+    // Tombstones in this chunk must never reach the `All` kernels
+    // (they would count deleted rows), but they no longer force a
+    // materialised tri mask either (§19): no-`WHERE` scans keep the
+    // bitmap-backed `Deleted` variant and single-comparison
+    // predicates keep their fused form ANDed with the bitmap
+    // (`PredDeleted`), so the typed kernels stay usable word-at-a-
+    // time. Only predicates with no fused form fall back to a tri
+    // mask with deleted rows zeroed (§10.2).
     if chunk.any_deleted() {
-        // No predicate: the bitmap alone decides the mask. Keeping it
-        // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
-        // `sum(px)` and friends stay on their per-column slice kernels
-        // with a single bit test per row, the §3.5 full-scan budget.
-        if expr.is_none() {
-            if let Some(state) = &chunk.deleted {
+        if let Some(state) = &chunk.deleted {
+            // No predicate: the bitmap alone decides the mask. Keeping it
+            // as a bitmap-backed variant (instead of a `Vec<i8>`) lets
+            // `sum(px)` and friends stay on their per-column slice kernels
+            // with a single bit test per row, the §3.5 full-scan budget.
+            let Some(expr) = expr else {
                 return Ok(MaskPred::Deleted(
                     std::sync::Arc::clone(state),
                     chunk.base_row,
                 ));
+            };
+            if let Expr::Binary {
+                op, left, right, ..
+            } = expr
+            {
+                if let Some(pred) = fused_cmp_pred(*op, left, right, chunk)? {
+                    return Ok(MaskPred::PredDeleted(
+                        pred,
+                        std::sync::Arc::clone(state),
+                        chunk.base_row,
+                    ));
+                }
             }
         }
         let mut tri = match expr {
@@ -472,6 +549,208 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
         }
     }
     Ok(MaskPred::Tri(eval_tri(expr, chunk)?))
+}
+
+/// Predicate hits for one DELETE chunk as raw bitmap bytes (row
+/// `i` of the chunk = byte `i / 8`, bit `1 << (i % 8)`), built a
+/// 64-row word at a time: per-row work is one predicate test plus
+/// a register bit-or, and the word is stored once per 64 rows —
+/// the scan-side half of the section 19 budget (the SELECT kernel
+/// shape, plus bit-setting). `mask` here never carries tombstones
+/// (the DELETE chunk view has `deleted: None`), so `Deleted`/
+/// `PredDeleted` cannot occur; they map to zero bytes defensively.
+fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len.div_ceil(8)];
+    match mask {
+        MaskPred::All => {
+            bytes.fill(0xFF);
+            let rem = len % 8;
+            if rem != 0 {
+                if let Some(last) = bytes.last_mut() {
+                    *last = (1u8 << rem) - 1;
+                }
+            }
+        }
+        MaskPred::Tri(m) => {
+            // Byte-at-a-time packing (8 independent compares per
+            // store; rows past the slice or past `len` are 0).
+            let mut it = m.iter().take(len);
+            for out in bytes.iter_mut() {
+                let mut byte = 0u8;
+                for j in 0..8 {
+                    if it.next().copied().unwrap_or(0) == 1 {
+                        byte |= 1 << j;
+                    }
+                }
+                *out = byte;
+            }
+        }
+        MaskPred::Pred(pred) => {
+            // Variant-hoisted scan (section 19): dispatch on the
+            // predicate shape once, then stream the column slice
+            // through the comparison without per-row `.get()` bounds
+            // checks or op re-dispatch. Semantics identical to
+            // `FusedPred::test`: NULL/NaN/out-of-slice rows are 0.
+            fn pack<I: Iterator<Item = bool>>(bytes: &mut [u8], mut it: I) {
+                // Byte-at-a-time: 8 independent predicate results
+                // pack into one store (no serial 64-bit accumulator
+                // chain); the fixed trip count also lets LLVM turn
+                // the compare run into a movemask sequence. `bytes`
+                // covers `ceil(len / 8)` rows and the iterator
+                // yields `take(len)` items, so trailing bits past
+                // the slice stay 0.
+                for out in bytes.iter_mut() {
+                    let mut byte = 0u8;
+                    for j in 0..8 {
+                        if it.next().unwrap_or(false) {
+                            byte |= 1 << j;
+                        }
+                    }
+                    *out = byte;
+                }
+            }
+            match pred {
+                FusedPred::CmpF64(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            !v.is_nan()
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpI64(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != LONG_NULL
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
+                // Narrow/numeric variants added by the typed-kernel
+                // integration must pack the same keep set as
+                // `FusedPred::test` (NULL sentinels never keep, values
+                // widened to i64 for the narrow tiers). Missing these
+                // arms made the DELETE scan fail to compile after the
+                // merge; they also keep `DELETE … WHERE s < …` on the
+                // fused word-at-a-time path instead of silently
+                // dropping every match.
+                FusedPred::CmpI16(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != SHORT_NULL
+                                && c.is_some_and(|c| {
+                                    let (v, c) = (i64::from(v), i64::from(c));
+                                    match op {
+                                        BinaryOp::Eq => v == c,
+                                        BinaryOp::NotEq => v != c,
+                                        BinaryOp::Lt => v < c,
+                                        BinaryOp::LtEq => v <= c,
+                                        BinaryOp::Gt => v > c,
+                                        BinaryOp::GtEq => v >= c,
+                                        _ => false,
+                                    }
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpI32(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != INT_NULL
+                                && c.is_some_and(|c| {
+                                    let (v, c) = (i64::from(v), i64::from(c));
+                                    match op {
+                                        BinaryOp::Eq => v == c,
+                                        BinaryOp::NotEq => v != c,
+                                        BinaryOp::Lt => v < c,
+                                        BinaryOp::LtEq => v <= c,
+                                        BinaryOp::Gt => v > c,
+                                        BinaryOp::GtEq => v >= c,
+                                        _ => false,
+                                    }
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpNum8(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != NUMERIC8_NULL
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpBool(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            let v = v != 0;
+                            c.is_some_and(|c| match op {
+                                BinaryOp::Eq => v == c,
+                                BinaryOp::NotEq => v != c,
+                                BinaryOp::Lt => !v && c,
+                                BinaryOp::LtEq => v <= c,
+                                BinaryOp::Gt => v && !c,
+                                BinaryOp::GtEq => v >= c,
+                                _ => false,
+                            })
+                        }),
+                    );
+                }
+                FusedPred::SymCmp(s, kind, negated) => {
+                    let (kind, negated) = (*kind, *negated);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&idx| {
+                            idx != SYMBOL_NULL
+                                && match kind {
+                                    SymConst::NullConst => false,
+                                    SymConst::Known(r) => (idx == r) != negated,
+                                    SymConst::Unknown => negated,
+                                }
+                        }),
+                    );
+                }
+            }
+        }
+        MaskPred::Deleted(..) | MaskPred::PredDeleted(..) => {}
+    }
+    bytes
 }
 
 /// Build a [`ChunkView`] for `range` of `source`, opening only the
@@ -1460,6 +1739,75 @@ impl Drop for DeleteHolds<'_> {
 /// schema and aborts the statement with `SchemaChanged` (§12).
 /// Replicated engines and in-memory tables return `Unsupported`
 /// (tasks 6-7 / 11) — never a silent no-op.
+/// Scan pool for DELETE chunk tasks: every core but one, so a
+/// concurrent INSERT keeps a free core during the scan burst
+/// (design section 19 INSERT-interference gate). The global pool
+/// (sized to all cores) starves insert threads for the whole scan
+/// — p99 latency spikes even though the scan itself is short.
+/// Built once per process; `None` on 1–2 core hosts (no spare core
+/// to protect) or if pool creation fails (global pool fallback).
+///
+/// The spare core alone was not enough: on a busy shared host the
+/// `cores-1` scan threads still competed with INSERTs for scheduling
+/// and pushed the during-DELETE INSERT p99 from 1.04x to ~1.41x of
+/// baseline. Scan workers therefore run at a lower OS priority
+/// (Unix `nice`; raising nice needs no privileges). CFS gives the
+/// nice-0 INSERT thread a large weight advantage, so inserts keep
+/// flowing, while an uncontended scan still gets full CPU (nice is
+/// only a scheduling tie-break, not a speed cap) — the §19 scan gate
+/// is unchanged.
+/// Default nice for DELETE scan workers (Unix only). A positive value
+/// lowers OS priority without privileges; `0` disables the adjustment
+/// (useful for A/B measurement). Overridable with `ESUYO_DELETE_NICE`.
+#[cfg(unix)]
+const DELETE_SCAN_NICE: i32 = 10;
+
+#[cfg(unix)]
+fn delete_scan_nice() -> i32 {
+    std::env::var("ESUYO_DELETE_NICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DELETE_SCAN_NICE)
+}
+
+fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            return None;
+        }
+        // Tuning hooks (documented in BENCHMARKS.md): allow A/B of the
+        // INSERT-interference mitigation without a rebuild. Defaults
+        // are the shipped choice; invalid values fall back to defaults.
+        let threads = std::env::var("ESUYO_DELETE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(cores - 1);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: `PRIO_PROCESS`/`0` means the calling thread,
+                // and a positive nice (lower priority) never needs
+                // elevated privileges. The result is advisory: on a
+                // platform that ignores it the old behaviour remains.
+                unsafe {
+                    let nice = delete_scan_nice();
+                    if nice != 0 {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                    }
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 fn execute_delete(
     engine: &crate::Engine,
     table: &str,
@@ -1608,9 +1956,7 @@ fn execute_delete(
         if let Some(prev_state) = &prev {
             if prev_state.bitmap.is_empty() {
                 let upto = prev_state.snapshot_end.min(snapshot_end);
-                for row in 0..upto {
-                    bm.set(row);
-                }
+                bm.fill_below(upto);
             } else {
                 let mut bytes = vec![0u8; bm.len()];
                 let n = bytes.len().min(prev_state.bitmap.len());
@@ -1629,57 +1975,84 @@ fn execute_delete(
             row_count: snapshot_end,
             deleted: None,
         };
-        let mut newly: u64 = 0;
-        let mut start = 0usize;
-        while start < snapshot_end {
-            check_token(cancel)?;
-            let end = (start + CHUNK_ROWS).min(snapshot_end);
-            let range = start..end;
-            let mut slices: Vec<Option<ChunkCol<'_>>> =
-                (0..handle.schema().len()).map(|_| None).collect();
-            for &idx in referenced_cols {
-                // A seal also removes the files of the generation it
-                // replaced, if this column was not mapped yet.
-                let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
-                    if live_generation_name(&part_root) == snap.partition.generation_name() {
-                        return e;
+        // Parallel chunk scan (design section 5.3/19): chunk tasks
+        // run on the DELETE scan pool (all cores but one — see
+        // `delete_scan_pool`) and each returns its predicate hits
+        // as raw bitmap bytes (built a 64-row word at a time),
+        // collected in chunk order. The serial merge ORs each
+        // chunk's bytes into the successor bitmap —
+        // already-tombstoned rows are already set there, so
+        // `or_chunk_bytes`' newly count excludes them exactly
+        // like the old hand-ANDed per-row loop (§2.4). Results are
+        // positionally deterministic regardless of scheduling.
+        let ranges: Vec<std::ops::Range<usize>> = {
+            let mut v = Vec::new();
+            let mut s = 0usize;
+            while s < snapshot_end {
+                let e = (s + CHUNK_ROWS).min(snapshot_end);
+                v.push(s..e);
+                s = e;
+            }
+            v
+        };
+        let schema_len = handle.schema().len();
+        // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
+        // yield the OS thread between chunk tasks so a concurrent
+        // INSERT can run. Default off; the shipped mitigation is the
+        // lower-priority scan pool above.
+        let yield_between_chunks = std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
+        let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
+            ranges
+                .par_iter()
+                .map(|range| -> Result<(usize, Vec<u8>)> {
+                    check_token(cancel)?;
+                    let mut slices: Vec<Option<ChunkCol<'_>>> =
+                        (0..schema_len).map(|_| None).collect();
+                    for &idx in referenced_cols {
+                        // A seal also removes the files of the generation it
+                        // replaced, if this column was not mapped yet.
+                        let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
+                            if live_generation_name(&part_root) == snap.partition.generation_name()
+                            {
+                                return e;
+                            }
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {date} changed layout during DELETE \
+                             (a seal raced the scan); retry the statement"
+                            ))
+                        })?;
+                        slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
                     }
-                    Error::SchemaChanged(format!(
-                        "table {table:?} partition {date} changed layout during DELETE \
-                         (a seal raced the scan); retry the statement"
-                    ))
-                })?;
-                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
-            }
-            let chunk = ChunkView {
-                slices,
-                len: end - start,
-                deleted: None,
-                base_row: start,
-                dict,
-                now_ns,
-            };
-            // Use the same fused single-comparison predicate the SELECT
-            // kernel uses (§19 scan budget): `eval_tri` would materialise
-            // a Vec<i8> per chunk and evaluate through the generic tri
-            // path, while `where_mask_pred` keeps a simple comparison
-            // inline. `FusedPred::test` returns false for NULL/NaN, the
-            // same keep set as `eval_tri == 1` (§10.2).
-            let mask = where_mask_pred(where_expr, &chunk)?;
-            for i in 0..chunk.len {
-                if !mask.test(i) {
-                    continue;
-                }
-                let row = start + i;
-                if prev.as_ref().is_some_and(|s| s.is_deleted(row)) {
-                    continue;
-                }
-                if !bm.is_set(row) {
-                    bm.set(row);
-                    newly += 1;
-                }
-            }
-            start = end;
+                    let chunk = ChunkView {
+                        slices,
+                        len: range.end - range.start,
+                        deleted: None,
+                        base_row: range.start,
+                        dict,
+                        now_ns,
+                    };
+                    // Use the same fused single-comparison predicate the SELECT
+                    // kernel uses (section 19 scan budget): `eval_tri` would
+                    // materialise a Vec<i8> per chunk and evaluate through the
+                    // generic tri path, while `where_mask_pred` keeps a simple
+                    // comparison inline. `FusedPred::test` returns false for
+                    // NULL/NaN, the same keep set as `eval_tri == 1` (§10.2).
+                    let mask = where_mask_pred(where_expr, &chunk)?;
+                    let bytes = delete_chunk_pred_bytes(&mask, chunk.len);
+                    if yield_between_chunks {
+                        std::thread::yield_now();
+                    }
+                    Ok((range.start, bytes))
+                })
+                .collect::<Result<Vec<(usize, Vec<u8>)>>>()
+        };
+        let chunk_bytes = match delete_scan_pool() {
+            Some(pool) => pool.install(scan_chunks)?,
+            None => scan_chunks()?,
+        };
+        let mut newly: u64 = 0;
+        for (start, bytes) in &chunk_bytes {
+            newly += bm.or_chunk_bytes(*start, bytes) as u64;
         }
         if newly == 0 {
             continue;
@@ -2811,6 +3184,8 @@ pub(crate) enum RawScalar<'a> {
     OwnedText(String),
     /// Exact decimal (owned; expression/COPY-decoded values).
     Numeric(Decimal),
+    /// UUID/GUID (owned copy; 16 bytes).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl<'a> RawScalar<'a> {
@@ -2823,6 +3198,7 @@ impl<'a> RawScalar<'a> {
             Value::Text(s) => RawScalar::Text(s.as_str()),
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
+            Value::Uuid(u) => RawScalar::Uuid(*u),
         }
     }
 
@@ -2836,6 +3212,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Text(_) | RawScalar::OwnedText(_) => "text",
             RawScalar::Timestamp(_) => "timestamp",
             RawScalar::Numeric(_) => "numeric",
+            RawScalar::Uuid(_) => "uuid",
         }
     }
 
@@ -2859,6 +3236,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Text(s) => (*s).to_string(),
             RawScalar::OwnedText(s) => s.clone(),
             RawScalar::Numeric(d) => d.to_display_string(),
+            RawScalar::Uuid(u) => u.to_string(),
         }
     }
 }
@@ -2876,6 +3254,7 @@ fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
         ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
         ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
         ColumnDefault::Numeric(d) => RawScalar::Numeric(d.clone()),
+        ColumnDefault::Uuid(u) => RawScalar::Uuid(*u),
         // Serial defaults are allocated by `PartitionedColumns::push_row`
         // with the leader's sequence allocator; this fallback is never
         // used for a serial column (it could become a timestamp only if a
@@ -2925,6 +3304,7 @@ pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
         // definition use `empty_column_for_def`. This placeholder is
         // only reached for non-schema scratch columns.
         ColumnType::Numeric => ColumnData::Numeric8(Vec::new()),
+        ColumnType::Uuid => ColumnData::Uuid(Vec::new()),
     }
 }
 
@@ -2967,6 +3347,11 @@ fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
         RawScalar::Timestamp(_) => {
             return Err(Error::TypeError(
                 "cannot insert timestamp into NUMERIC column".into(),
+            ))
+        }
+        RawScalar::Uuid(_) => {
+            return Err(Error::TypeError(
+                "cannot insert uuid into NUMERIC column".into(),
             ))
         }
     })
@@ -3184,6 +3569,21 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
                 }
             }
         },
+        (ColumnType::Uuid, ColumnData::Uuid(out)) => match v {
+            RawScalar::Null => out.push(UUID_NULL),
+            RawScalar::Uuid(u) => out.push(u.checked()?),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+                let t = v.as_str().unwrap_or_default().trim();
+                out.push(crate::uuid::Uuid::parse(t)?.checked()?);
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot insert {} into UUID column {:?}",
+                    other.kind(),
+                    def.name
+                )))
+            }
+        },
         _ => {
             return Err(Error::TypeError(format!(
                 "internal: column {:?} type mismatch in typed ingest",
@@ -3208,6 +3608,7 @@ fn column_len(col: &ColumnData) -> usize {
         ColumnData::Numeric8(v) => v.len(),
         ColumnData::Numeric16(v) => v.len(),
         ColumnData::NumericVar(v) => v.len(),
+        ColumnData::Uuid(v) => v.len(),
     }
 }
 
@@ -3225,6 +3626,7 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
         ColumnData::Numeric8(v) => v.truncate(len),
         ColumnData::Numeric16(v) => v.truncate(len),
         ColumnData::NumericVar(v) => v.truncate(len),
+        ColumnData::Uuid(v) => v.truncate(len),
     }
 }
 
@@ -3776,6 +4178,22 @@ pub(crate) fn append_partitioned(
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, true);
     }
+    // Standalone (no-WAL) in-memory writes have no apply path to feed the
+    // subscription hub, so decode the committed rows here and publish them
+    // as a live-only tick after the single visibility publish below.
+    #[cfg(feature = "server")]
+    let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = if handle.is_in_memory() {
+        let mut rows = Vec::new();
+        for (_date, columns) in &partitions {
+            for values in crate::sql::subscription::columns_to_rows(columns) {
+                let ordinal = rows.len() as u64;
+                rows.push(crate::sql::subscription::TickRow { ordinal, values });
+            }
+        }
+        Some(rows)
+    } else {
+        None
+    };
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
     for (date, columns) in partitions {
@@ -3815,6 +4233,10 @@ pub(crate) fn append_partitioned(
     // ONE publish-write hold for the whole statement (see
     // `TableHandle::publish_visible_batch`).
     handle.publish_visible_batch(&publish_targets);
+    #[cfg(feature = "server")]
+    if let Some(rows) = live_rows {
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Rows, rows);
+    }
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, false);
     }
@@ -4071,6 +4493,7 @@ fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
                 Some(Some(s)) => 5 + s.len(),
                 _ => 1,
             },
+            ColumnData::Uuid(_) => 16,
         };
     }
     total
@@ -4102,6 +4525,7 @@ fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<
             ColumnData::NumericVar(v) => {
                 ColumnData::NumericVar(v.get(start..end).unwrap_or(&[]).to_vec())
             }
+            ColumnData::Uuid(v) => ColumnData::Uuid(v.get(start..end).unwrap_or(&[]).to_vec()),
         })
         .collect()
 }
@@ -5321,6 +5745,7 @@ fn insert_returning_result(
                 scale: i32::from(def.scale()),
             }),
             ColumnData::NumericVar(v) => ChunkCol::Numeric(v),
+            ColumnData::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
         }));
     }
     let chunk = ChunkView {
@@ -6279,6 +6704,8 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
                 })?)
             } else if hint == Some(1700) {
                 RawScalar::Numeric(Decimal::parse(s.trim())?)
+            } else if hint == Some(2950) {
+                RawScalar::Uuid(crate::uuid::Uuid::parse(s.trim())?.checked()?)
             } else if hint == Some(OID_BOOL) {
                 match parse_bool_text(s) {
                     Some(b) => RawScalar::Bool(b),
@@ -6295,6 +6722,7 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
+        Value::Uuid(u) => RawScalar::Uuid(*u),
     })
 }
 
@@ -7862,6 +8290,8 @@ enum KeyVal {
     /// Canonical decimal key (`Decimal::canonical_key`): equal iff
     /// the values are equal (`1.0` and `1.00` share a key).
     Numeric(String),
+    /// 16-byte UUID key (GROUP BY / DISTINCT / joins).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl KeyVal {
@@ -7878,6 +8308,7 @@ impl KeyVal {
             Value::Text(s) => KeyVal::Text(s.clone()),
             Value::Timestamp(ns) => KeyVal::Timestamp(*ns),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
+            Value::Uuid(u) => KeyVal::Uuid(*u),
         }
     }
 }
@@ -8846,6 +9277,13 @@ fn numeric_agg_scale(def: &AggregateDef) -> Option<i32> {
 /// generic path, as do unconstrained/expression arguments.
 fn numeric_typed_ok(def: &AggregateDef) -> bool {
     match def.arg.as_ref().map(|a| a.ty()) {
+        // The typed/fused kernels read fixed-width views into `RunView`.
+        // A UUID column has no `RunView` variant: the direct SAMPLE BY
+        // kernel would map it to `RunView::None`, which counts all rows
+        // (including all-zero NULLs) and reports MIN/MAX as NULL. Route
+        // UUID aggregates to the generic Value path, which sees the real
+        // values through `ScalarRef::Uuid` / `KeyVal::Uuid`.
+        Some(SqlType::Uuid) => false,
         Some(SqlType::Numeric(_)) => match def.func {
             AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
                 matches!(def.arg, Some(Expr::Column { .. })) && numeric_agg_scale(def).is_some()
@@ -9667,6 +10105,28 @@ fn count_filtered<K: Copy, F: Fn(K) -> bool>(keys: &[K], keep: F) -> u64 {
     keys.iter().filter(|&k| keep(*k)).count() as u64
 }
 
+/// A fused predicate re-based on the `[start, start + len)` window
+/// of its column slice (for the word-at-a-time `PredDeleted`
+/// kernels, which count/sum one 64-row block at a time).
+fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> FusedPred<'a> {
+    fn window<T>(s: &[T], start: usize, len: usize) -> &[T] {
+        let lo = start.min(s.len());
+        let hi = lo.saturating_add(len).min(s.len());
+        &s[lo..hi]
+    }
+    match *pred {
+        FusedPred::CmpF64(s, c, op) => FusedPred::CmpF64(window(s, start, len), c, op),
+        FusedPred::CmpI64(s, c, op) => FusedPred::CmpI64(window(s, start, len), c, op),
+        FusedPred::CmpI16(s, c, op) => FusedPred::CmpI16(window(s, start, len), c, op),
+        FusedPred::CmpI32(s, c, op) => FusedPred::CmpI32(window(s, start, len), c, op),
+        FusedPred::CmpNum8(s, c, op) => FusedPred::CmpNum8(window(s, start, len), c, op),
+        FusedPred::CmpBool(s, c, op) => FusedPred::CmpBool(window(s, start, len), c, op),
+        FusedPred::SymCmp(s, kind, negated) => {
+            FusedPred::SymCmp(window(s, start, len), kind, negated)
+        }
+    }
+}
+
 /// Ungrouped `count(*)` under a fused single-comparison filter.
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
@@ -9812,6 +10272,33 @@ fn kern_count_star(
             MaskPred::Pred(_) => count_star_pred(mask, len),
             MaskPred::Deleted(state, base) => {
                 (len - (state.deleted_below(*base + len) - state.deleted_below(*base))) as u64
+            }
+            MaskPred::PredDeleted(pred, _, _) => {
+                // Word-at-a-time (§19): tombstone-free blocks take
+                // the fused count over the sub-slice, fully
+                // tombstoned blocks are skipped, mixed blocks test
+                // predicate + word bit per row.
+                let mut add: u64 = 0;
+                let mut i = 0usize;
+                while i < len {
+                    let blen = (len - i).min(64);
+                    let bmask = deleted_block_mask(blen);
+                    let word = mask.deleted_word_at(i, blen);
+                    if word == bmask {
+                        // every row in the block is tombstoned
+                    } else if word == 0 {
+                        let sub = fused_pred_subslice(pred, i, blen);
+                        add += count_star_pred(&MaskPred::Pred(sub), blen);
+                    } else {
+                        for j in 0..blen {
+                            if ((word >> j) & 1) == 0 && pred.test(i + j) {
+                                add += 1;
+                            }
+                        }
+                    }
+                    i += blen;
+                }
+                add
             }
         };
         match acc_at(accs, di)? {
@@ -10222,31 +10709,129 @@ fn kern_sum_float_slice(
             let s = &slice[..len.min(slice.len())];
             let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
-            let (chunks, remainder) = s.as_chunks::<4>();
-            for (ci, &[a, b, c, d]) in chunks.iter().enumerate() {
-                let r = *base + ci * 4;
-                let va = !state.is_deleted(r) && !a.is_nan();
-                let vb = !state.is_deleted(r + 1) && !b.is_nan();
-                let vc = !state.is_deleted(r + 2) && !c.is_nan();
-                let vd = !state.is_deleted(r + 3) && !d.is_nan();
-                s0 += if va { a } else { 0.0 };
-                s1 += if vb { b } else { 0.0 };
-                s2 += if vc { c } else { 0.0 };
-                s3 += if vd { d } else { 0.0 };
-                n0 += u64::from(va);
-                n1 += u64::from(vb);
-                n2 += u64::from(vc);
-                n3 += u64::from(vd);
-            }
-            for (j, &v) in remainder.iter().enumerate() {
-                let ok = !state.is_deleted(*base + chunks.len() * 4 + j) && !v.is_nan();
-                s0 += if ok { v } else { 0.0 };
-                n0 += u64::from(ok);
+            // Word-at-a-time (design section 19 full-scan budget):
+            // one bitmap word covers 64 rows. Tombstone-free words
+            // run the unmodified 4-lane reduction over the block,
+            // fully tombstoned words are skipped without touching
+            // the column, and mixed words take branchless selects
+            // from bits held in a register. Block starts are
+            // multiples of 64 locally, so the four lanes keep the
+            // exact global-position assignment of the unfiltered
+            // kernel.
+            let mut i = 0usize;
+            while i < s.len() {
+                let blen = (s.len() - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == 0 {
+                    let (chunks, remainder) = s[i..i + blen].as_chunks::<4>();
+                    for &[a, b, c, d] in chunks {
+                        if !a.is_nan() {
+                            s0 += a;
+                            n0 += 1;
+                        }
+                        if !b.is_nan() {
+                            s1 += b;
+                            n1 += 1;
+                        }
+                        if !c.is_nan() {
+                            s2 += c;
+                            n2 += 1;
+                        }
+                        if !d.is_nan() {
+                            s3 += d;
+                            n3 += 1;
+                        }
+                    }
+                    for &v in remainder {
+                        if !v.is_nan() {
+                            s0 += v;
+                            n0 += 1;
+                        }
+                    }
+                } else if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else {
+                    let mut w = word;
+                    let mut j = i;
+                    let end = i + blen;
+                    while j + 4 <= end {
+                        let va = (w & 1) == 0 && !s[j].is_nan();
+                        let vb = ((w >> 1) & 1) == 0 && !s[j + 1].is_nan();
+                        let vc = ((w >> 2) & 1) == 0 && !s[j + 2].is_nan();
+                        let vd = ((w >> 3) & 1) == 0 && !s[j + 3].is_nan();
+                        s0 += if va { s[j] } else { 0.0 };
+                        s1 += if vb { s[j + 1] } else { 0.0 };
+                        s2 += if vc { s[j + 2] } else { 0.0 };
+                        s3 += if vd { s[j + 3] } else { 0.0 };
+                        n0 += u64::from(va);
+                        n1 += u64::from(vb);
+                        n2 += u64::from(vc);
+                        n3 += u64::from(vd);
+                        w >>= 4;
+                        j += 4;
+                    }
+                    while j < end {
+                        let ok = (w & 1) == 0 && !s[j].is_nan();
+                        s0 += if ok { s[j] } else { 0.0 };
+                        n0 += u64::from(ok);
+                        w >>= 1;
+                        j += 1;
+                    }
+                }
+                i += blen;
             }
             match acc_at(accs, di)? {
                 Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
                     *s += (s0 + s1) + (s2 + s3);
                     *n += n0 + n1 + n2 + n3;
+                }
+                _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
+    }
+    if gids.is_none() {
+        if let MaskPred::PredDeleted(pred, state, base) = mask {
+            // Fused-filtered sum under tombstones, word-at-a-time:
+            // tombstone-free blocks run the plain filtered loop
+            // over the block, fully tombstoned blocks are skipped,
+            // mixed blocks AND the predicate with the word's bits.
+            // Sequential accumulation order matches the generic
+            // filtered loop below (skipped rows contribute no add).
+            let s_limit = len.min(slice.len());
+            let mut sum: f64 = 0.0;
+            let mut count: u64 = 0;
+            let mut i = 0usize;
+            while i < s_limit {
+                let blen = (s_limit - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else if word == 0 {
+                    for (off, &v) in slice[i..i + blen].iter().enumerate() {
+                        let valid = pred.test(i + off) && !v.is_nan();
+                        sum += if valid { v } else { 0.0 };
+                        count += u64::from(valid);
+                    }
+                } else {
+                    for j in 0..blen {
+                        let idx = i + j;
+                        let v = slice[idx];
+                        let valid = ((word >> j) & 1) == 0 && pred.test(idx) && !v.is_nan();
+                        sum += if valid { v } else { 0.0 };
+                        count += u64::from(valid);
+                    }
+                }
+                i += blen;
+            }
+            // Rows beyond the slice can never contribute a non-NULL
+            // term, matching the generic loop's NaN fallback.
+            match acc_at(accs, di)? {
+                Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                    *s += sum;
+                    *n += count;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
             }
@@ -10499,6 +11084,46 @@ fn sum_long_i64_filtered<F: Fn(i64) -> bool>(vals: &[i64], keys: &[i64], keep: F
     (sum, count)
 }
 
+/// Specialised fused-filter sum over one 64-row window of `vals`
+/// (the `PredDeleted` word-at-a-time path): `vals` starts at chunk
+/// row `start`, and the predicate's key slice is windowed from the
+/// same offset (the helpers zip, so they stop at `vals.len()`).
+/// `None` for shapes with no specialised helper (the caller then
+/// runs the generic per-row loop).
+fn sum_long_fused_window(pred: &FusedPred<'_>, vals: &[i64], start: usize) -> Option<(i128, u64)> {
+    match pred {
+        FusedPred::CmpF64(px, Some(c), op) => {
+            let keys = &px[start.min(px.len())..];
+            Some(match op {
+                BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v == *c),
+                BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v != *c),
+                BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v < *c),
+                BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v <= *c),
+                BinaryOp::Gt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v > *c),
+                BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v >= *c),
+                _ => return None,
+            })
+        }
+        FusedPred::CmpI64(px, Some(c), op) => {
+            let keys = &px[start.min(px.len())..];
+            Some(match op {
+                BinaryOp::Eq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v == *c),
+                BinaryOp::NotEq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v != *c),
+                BinaryOp::Lt => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v < *c),
+                BinaryOp::LtEq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v <= *c),
+                BinaryOp::Gt => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v > *c),
+                BinaryOp::GtEq => sum_long_i64_filtered(vals, keys, |v| v != LONG_NULL && v >= *c),
+                _ => return None,
+            })
+        }
+        FusedPred::SymCmp(px, kind, negated) => {
+            let keys = &px[start.min(px.len())..];
+            Some(sum_long_sym_filtered(vals, keys, *kind, *negated))
+        }
+        _ => None,
+    }
+}
+
 fn sum_long_sym_filtered(vals: &[i64], keys: &[u32], kind: SymConst, negated: bool) -> (i128, u64) {
     let mut sum: i128 = 0;
     let mut count: u64 = 0;
@@ -10568,6 +11193,124 @@ fn kern_sum_long_slice(
             _ => return Err(internal_err("integer sum accumulator mismatch")),
         }
         return Ok(());
+    }
+    if gids.is_none() {
+        if let MaskPred::Deleted(state, base) = mask {
+            // Tombstone-only sum, word-at-a-time (design section
+            // 19): tombstone-free blocks run the unmodified 4-lane
+            // i64 reduction, fully tombstoned blocks are skipped,
+            // mixed blocks mask by register bits. i128 addition is
+            // associative here (a chunk is far too short to
+            // overflow), so lane regrouping cannot change the sum.
+            let lim = len.min(slice.len());
+            let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+            let mut count: u64 = 0;
+            let mut i = 0usize;
+            while i < lim {
+                let blen = (lim - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == 0 {
+                    let (chunks, remainder) = slice[i..i + blen].as_chunks::<4>();
+                    for &[a, b, c, d] in chunks {
+                        if a != LONG_NULL {
+                            s0 += i128::from(a);
+                            count += 1;
+                        }
+                        if b != LONG_NULL {
+                            s1 += i128::from(b);
+                            count += 1;
+                        }
+                        if c != LONG_NULL {
+                            s2 += i128::from(c);
+                            count += 1;
+                        }
+                        if d != LONG_NULL {
+                            s3 += i128::from(d);
+                            count += 1;
+                        }
+                    }
+                    for &v in remainder {
+                        if v != LONG_NULL {
+                            s0 += i128::from(v);
+                            count += 1;
+                        }
+                    }
+                } else if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else {
+                    let mut sum: i128 = 0;
+                    for j in 0..blen {
+                        let v = slice[i + j];
+                        let valid = ((word >> j) & 1) == 0 && v != LONG_NULL;
+                        sum += i128::from(v) & -i128::from(valid);
+                        count += u64::from(valid);
+                    }
+                    s0 += sum;
+                }
+                i += blen;
+            }
+            match acc_at(accs, di)? {
+                Acc::SumLong(s, n) | Acc::AvgLong(s, n) => {
+                    *s = s
+                        .checked_add((s0 + s1) + (s2 + s3))
+                        .ok_or_else(|| overflow_msg(is_avg))?;
+                    *n += count;
+                }
+                _ => return Err(internal_err("integer sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
+        if let MaskPred::PredDeleted(pred, state, base) = mask {
+            // Fused-filtered i64 sum under tombstones, word-at-a-
+            // time: tombstone-free blocks take the specialised
+            // zipped helpers over the block window, fully
+            // tombstoned blocks are skipped, mixed blocks AND the
+            // predicate with the word's bits.
+            let lim = len.min(slice.len());
+            let mut sum: i128 = 0;
+            let mut count: u64 = 0;
+            let mut i = 0usize;
+            while i < lim {
+                let blen = (lim - i).min(64);
+                let bmask = deleted_block_mask(blen);
+                let word = state.deleted_word(*base + i) & bmask;
+                if word == bmask {
+                    // every row in the block is tombstoned: skip
+                } else if word == 0 {
+                    match sum_long_fused_window(pred, &slice[i..i + blen], i) {
+                        Some((s, n)) => {
+                            sum += s;
+                            count += n;
+                        }
+                        None => {
+                            for (off, &v) in slice[i..i + blen].iter().enumerate() {
+                                let valid = pred.test(i + off) && v != LONG_NULL;
+                                sum += i128::from(v) & -i128::from(valid);
+                                count += u64::from(valid);
+                            }
+                        }
+                    }
+                } else {
+                    for j in 0..blen {
+                        let idx = i + j;
+                        let v = slice[idx];
+                        let valid = ((word >> j) & 1) == 0 && pred.test(idx) && v != LONG_NULL;
+                        sum += i128::from(v) & -i128::from(valid);
+                        count += u64::from(valid);
+                    }
+                }
+                i += blen;
+            }
+            match acc_at(accs, di)? {
+                Acc::SumLong(s, n) | Acc::AvgLong(s, n) => {
+                    *s = s.checked_add(sum).ok_or_else(|| overflow_msg(is_avg))?;
+                    *n += count;
+                }
+                _ => return Err(internal_err("integer sum accumulator mismatch")),
+            }
+            return Ok(());
+        }
     }
     if gids.is_none() && !mask.is_all() {
         // Fused single-comparison filters get a dedicated zipped loop
@@ -12055,8 +12798,11 @@ impl KeyCol<'_> {
                     }
                 }
                 ScalarRef::Text(_) => None,
-                // Numeric keys decline the packed-gid fast path.
-                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => None,
+                // Numeric/UUID keys decline the packed-gid fast path.
+                ScalarRef::Numeric8(..)
+                | ScalarRef::Numeric16(..)
+                | ScalarRef::Decimal(_)
+                | ScalarRef::Uuid(_) => None,
             },
         }
     }
@@ -12491,7 +13237,7 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan
         .group_by
         .iter()
-        .any(|e| matches!(e.ty(), SqlType::Numeric(_)))
+        .any(|e| matches!(e.ty(), SqlType::Numeric(_) | SqlType::Uuid))
     {
         return AggMode::Generic;
     }
@@ -14208,6 +14954,11 @@ fn vector_to_result_column(
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
+        Vector::UuidSlice(s) => {
+            ResultColumn::Uuid(s.iter().map(|&u| (!u.is_null()).then_some(u)).collect())
+        }
+        Vector::UuidVec(s) => ResultColumn::Uuid(s.clone()),
+        Vector::UuidOptSlice(s) => ResultColumn::Uuid(s.to_vec()),
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
@@ -14218,6 +14969,7 @@ fn vector_to_result_column(
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Numeric(_), SqlType::Numeric(_)) => true,
+        (ResultColumn::Uuid(_), SqlType::Uuid) => true,
         (ResultColumn::Text(_), _) => expected_text,
         (ResultColumn::Symbol { .. }, _) => expected_text,
         _ => false,
@@ -14326,6 +15078,15 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             for (i, x) in v.iter().enumerate() {
                 if mask.get(i).copied().unwrap_or(false) {
                     out.push(x.clone());
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Uuid(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, &x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x);
                 }
             }
             *v = out;
@@ -14545,6 +15306,11 @@ fn gather_result_columns(
                     .map(|&p| b.get(p as usize).cloned().flatten())
                     .collect(),
             ),
+            ResultColumn::Uuid(b) => ResultColumn::Uuid(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
             ResultColumn::Symbol { ids, symbols, len } => ResultColumn::Symbol {
                 ids: perm
                     .iter()
@@ -14577,6 +15343,7 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
             RC::Float(v) => RC::Float(v[start..end].to_vec()),
             RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
             RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
+            RC::Uuid(v) => RC::Uuid(v[start..end].to_vec()),
             RC::Text(v) => RC::Text(v[start..end].to_vec()),
             RC::Symbol { ids, symbols, len } => RC::Symbol {
                 ids: ids[start..end].to_vec(),
@@ -14669,6 +15436,14 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                 }
             }
             ResultColumn::Numeric(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Uuid(v) => {
                 if offset > 0 {
                     v.drain(0..offset.min(v.len()));
                 }
@@ -15192,18 +15967,26 @@ pub fn execute_select<'a>(
                         }
                     }
                 }
-                // Tombstones inside a selection decline it (§10.2):
-                // widen to the full partition range and clear the
-                // enforced mask so `all_conjuncts_enforced` cannot
-                // strip the WHERE clause — the generic masked path
-                // (mask ANDs `!deleted`) then decides every row.
-                // Selections missing every tombstone keep full speed.
+                // Tombstones inside a selection no longer decline
+                // it (design section 19): Range/Ranges tasks carry
+                // the partition's deleted state with the correct
+                // `base_row` (the typed kernels apply the bitmap
+                // word-at-a-time, the generic paths AND `!deleted`),
+                // and Positions tasks pre-filter tombstoned
+                // positions before gathering — so a narrow index
+                // selection stays narrow instead of widening to a
+                // full-partition scan for one tombstone. The one
+                // exception is a top-k trimmed selection: trimming
+                // kept the first/last k selection rows assuming
+                // they are live, so with tombstones inside it we
+                // still widen (and clear the enforced mask) rather
+                // than risk returning fewer than k live rows.
                 for ((sel, mask), source) in sels
                     .iter_mut()
                     .zip(sel_masks.iter_mut())
                     .zip(sources.iter())
                 {
-                    if selection_intersects_deleted(source, sel) {
+                    if topk.is_some() && selection_intersects_deleted(source, sel) {
                         *sel = SourceSelection::Range(0..source.row_count());
                         for m in mask.iter_mut() {
                             *m = false;
@@ -15914,6 +16697,17 @@ pub fn execute_query(
             if rewritten.latest_on.is_some() {
                 return execute_latest_on(engine, &rewritten, dict, now_ns, stats);
             }
+            if rewritten.source.as_ref().is_some_and(|s| {
+                matches!(
+                    s.as_ref(),
+                    SourcePlan::Join {
+                        join_type: JoinType::Window,
+                        ..
+                    }
+                )
+            }) {
+                return execute_window_join(engine, &rewritten, dict, now_ns, stats);
+            }
             if !rewritten.windows.is_empty() {
                 return execute_with_windows(engine, &rewritten, dict, now_ns, stats);
             }
@@ -15958,6 +16752,7 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
                 SqlType::Symbol | SqlType::Text | SqlType::Null
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
+            | (RelCol::Uuid(_), SqlType::Uuid)
     )
 }
 
@@ -16032,6 +16827,7 @@ fn relcol_to_result_column(
         (RelCol::Numeric(v), SqlType::Numeric(_)) => {
             ResultColumn::Numeric(v[..n.min(v.len())].to_vec())
         }
+        (RelCol::Uuid(v), SqlType::Uuid) => ResultColumn::Uuid(v[..n.min(v.len())].to_vec()),
         _ => return None,
     })
 }
@@ -16101,6 +16897,11 @@ fn relcol_key_cmp(
                 _ => Ordering::Equal,
             };
             (va.is_none(), vb.is_none(), ord)
+        }
+        RelCol::Uuid(v) => {
+            let va = v.get(a).copied().flatten();
+            let vb = v.get(b).copied().flatten();
+            (va.is_none(), vb.is_none(), va.cmp(&vb))
         }
     };
     let nulls_first = item.nulls_first.unwrap_or(item.desc);
@@ -16666,6 +17467,14 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
+        SqlType::Uuid => RelCol::Uuid(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Uuid(u) => Some(*u),
+                    _ => None,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -16786,6 +17595,11 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 };
             }
         }
+        RelCol::Uuid(o) => {
+            if let Some(slot) = o.get_mut(row) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -16819,6 +17633,7 @@ impl WinCol<'_> {
             RelCol::Bool(v) => Some(WinCol::B(v)),
             RelCol::Text(_) => None,
             RelCol::Numeric(_) => None,
+            RelCol::Uuid(_) => None,
         }
     }
 
@@ -19381,6 +20196,15 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<String>>>>()
             .map(ResultColumn::Text),
+        SqlType::Uuid => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Uuid(u)) => Some(Some(*u)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<crate::uuid::Uuid>>>>()
+            .map(ResultColumn::Uuid),
     }
 }
 
@@ -19683,7 +20507,7 @@ fn parted_direct_agg(
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
         Some(ColumnSlice::Numeric8 { coeff, scale }) => RunView::Num8(sub(coeff, range), *scale),
         Some(ColumnSlice::Numeric16 { coeff, scale }) => RunView::Num16(sub(coeff, range), *scale),
-        Some(ColumnSlice::NumericVar { .. }) => RunView::None,
+        Some(ColumnSlice::NumericVar { .. }) | Some(ColumnSlice::Uuid(_)) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -21583,6 +22407,7 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
         ),
         // No zero-copy stride: prefetch is a no-op for the var tier.
         ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
+        ColumnSlice::Uuid(v) => (v.len(), v.as_ptr().cast::<u8>(), 16),
     };
     if pos < len {
         // SAFETY: `pos` is in bounds for the borrowed slice, so
@@ -22450,6 +23275,7 @@ fn rewrite_source(
             output,
             tolerance_ns,
             strict,
+            window,
         } => SourcePlan::Join {
             left: Box::new(rewrite_source(engine, left, dict, now_ns, stats)?),
             right: Box::new(rewrite_source(engine, right, dict, now_ns, stats)?),
@@ -22462,6 +23288,17 @@ fn rewrite_source(
             output: output.clone(),
             tolerance_ns: *tolerance_ns,
             strict: *strict,
+            window: match window {
+                Some(w) => Some(WindowJoinPlan {
+                    lo_offset_ns: w.lo_offset_ns,
+                    hi_offset_ns: w.hi_offset_ns,
+                    prevailing: w.prevailing,
+                    left_time: rewrite_expr(engine, &w.left_time, dict, now_ns, stats)?,
+                    right_time: rewrite_expr(engine, &w.right_time, dict, now_ns, stats)?,
+                    left_width: w.left_width,
+                }),
+                None => None,
+            },
         },
         other => other.clone(),
     })
@@ -22525,6 +23362,7 @@ enum RelCol {
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
 impl RelCol {
@@ -22543,6 +23381,7 @@ impl RelCol {
             SqlType::Timestamp => RelCol::Timestamp(Vec::new()),
             SqlType::Text => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
+            SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
     }
 
@@ -22556,6 +23395,7 @@ impl RelCol {
             RelCol::Timestamp(v) => v.resize(v.len() + count, i64::MIN),
             RelCol::Text(v) => v.resize(v.len() + count, None),
             RelCol::Numeric(v) => v.resize(v.len() + count, None),
+            RelCol::Uuid(v) => v.resize(v.len() + count, None),
         }
     }
 
@@ -22595,6 +23435,11 @@ impl RelCol {
             RelCol::Numeric(v) => RelCol::Numeric(
                 idxs.iter()
                     .map(|o| o.and_then(|i| v.get(i).cloned().flatten()))
+                    .collect(),
+            ),
+            RelCol::Uuid(v) => RelCol::Uuid(
+                idxs.iter()
+                    .map(|o| o.and_then(|i| v.get(i).copied().flatten()))
                     .collect(),
             ),
         }
@@ -22649,6 +23494,8 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Numeric(v), Value::Long(x)) => v.push(Some(Decimal::from_i64(x))),
                 (RelCol::Numeric(v), Value::Float(f)) => v.push(Some(Decimal::from_f64(f))),
                 (RelCol::Numeric(v), _) => v.push(None),
+                (RelCol::Uuid(v), Value::Uuid(u)) => v.push(Some(u)),
+                (RelCol::Uuid(v), _) => v.push(None),
             }
         }
     }
@@ -22695,6 +23542,7 @@ fn relation_chunk<'a>(
             RelCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(clamp(v, &range))),
             RelCol::Text(v) => ChunkCol::Text(clamp(v, &range)),
             RelCol::Numeric(v) => ChunkCol::Numeric(clamp(v, &range)),
+            RelCol::Uuid(v) => ChunkCol::Uuid(clamp(v, &range)),
         }));
     }
     ChunkView {
@@ -22850,6 +23698,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
         ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+        ColumnSlice::Uuid(v) => v.len(),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
     match (&mut *col, slice) {
@@ -22961,6 +23810,14 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
                     }
+                }
+            }
+        }
+        (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &u) in v.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push((!u.is_null()).then_some(u));
                 }
             }
         }
@@ -23239,6 +24096,7 @@ fn materialize_table(
                         ColumnSlice::NumericVar { offsets, blob } => {
                             ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
+                        ColumnSlice::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
                     });
                 }
                 let chunk = ChunkView {
@@ -23571,7 +24429,16 @@ fn execute_source(
             output,
             tolerance_ns,
             strict,
+            window: _,
         } => {
+            if *join_type == JoinType::Window {
+                // Reached only when a WINDOW JOIN is not its SELECT's
+                // root (the planner rejects that); the dedicated
+                // executor in `execute_query` handles the root shape.
+                return Err(Error::Unsupported(
+                    "WINDOW JOIN must be the outermost join in its SELECT".to_string(),
+                ));
+            }
             if *join_type == JoinType::Asof {
                 return execute_asof_join(
                     engine,
@@ -23684,6 +24551,8 @@ enum JoinKey {
     S(u32),
     /// Resolved text (cross-dictionary symbol/text joins).
     T(String),
+    /// UUID/GUID (16 bytes; hashed to a word for join probing).
+    Uuid(crate::uuid::Uuid),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23693,6 +24562,7 @@ enum KeyMode {
     BoolK,
     SymRaw,
     Str,
+    Uuid,
 }
 
 fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
@@ -23700,6 +24570,7 @@ fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
         (RelCol::Symbol(_), RelCol::Symbol(_)) => KeyMode::SymRaw,
         (RelCol::Bool(_), RelCol::Bool(_)) => KeyMode::BoolK,
         (RelCol::Float(_), _) | (_, RelCol::Float(_)) => KeyMode::F64,
+        (RelCol::Uuid(_), RelCol::Uuid(_)) => KeyMode::Uuid,
         (RelCol::Long(_), RelCol::Long(_))
         | (RelCol::Timestamp(_), RelCol::Timestamp(_))
         | (RelCol::Long(_), RelCol::Timestamp(_))
@@ -23714,6 +24585,8 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::F64
     } else if l == SqlType::Bool && r == SqlType::Bool {
         KeyMode::BoolK
+    } else if l == SqlType::Uuid && r == SqlType::Uuid {
+        KeyMode::Uuid
     } else if (l == SqlType::Symbol || l == SqlType::Text)
         && (r == SqlType::Symbol || r == SqlType::Text)
     {
@@ -23823,6 +24696,11 @@ fn extract_col_keys(
                         .map(|o| o.as_ref().map(|s| JoinKey::T(s.clone())))
                         .collect(),
                 ),
+                (RelCol::Uuid(v), KeyMode::Uuid) => Some(
+                    v.iter()
+                        .map(|o| (*o).and_then(|u| (!u.is_null()).then_some(JoinKey::Uuid(u))))
+                        .collect(),
+                ),
                 _ => None,
             };
             if let Some(v) = fast {
@@ -23858,6 +24736,7 @@ fn extract_col_keys(
                 (KeyMode::SymRaw, super::expr::ScalarRef::Symbol(idx)) => {
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
+                (KeyMode::Uuid, super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
                 (KeyMode::Str, super::expr::ScalarRef::Text(s)) => Some(JoinKey::T(s.to_string())),
                 (KeyMode::Str, super::expr::ScalarRef::Symbol(idx)) => {
                     if idx == SYMBOL_NULL {
@@ -24267,6 +25146,7 @@ fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
         }
         (SqlType::Long | SqlType::Timestamp, RelCol::Float(_)) => KeyMode::F64,
         (SqlType::Float, RelCol::Long(_) | RelCol::Timestamp(_)) => KeyMode::F64,
+        (SqlType::Uuid, RelCol::Uuid(_)) => KeyMode::Uuid,
         _ => return None,
     })
 }
@@ -24276,6 +25156,13 @@ fn stream_hash_bytes(s: &str) -> u64 {
     let mut h = FxHasher::default();
     h.write(s.as_bytes());
     h.add(s.len() as u64);
+    h.finish()
+}
+
+fn stream_hash_raw(bytes: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(bytes);
+    h.add(bytes.len() as u64);
     h.finish()
 }
 
@@ -24325,6 +25212,10 @@ fn rel_key_word(col: &RelCol, row: usize, mode: KeyMode, dict: &SymSnapshot) -> 
             f64_key_word(x)
         }
         (RelCol::Bool(v), KeyMode::BoolK) => u64::from(v.get(row).copied().flatten()?),
+        (RelCol::Uuid(v), KeyMode::Uuid) => {
+            let u = v.get(row).copied().flatten()?;
+            stream_hash_raw(u.as_bytes())
+        }
         (RelCol::Symbol(v), KeyMode::SymRaw) => {
             let x = *v.get(row)?;
             if x == SYMBOL_NULL {
@@ -24526,6 +25417,7 @@ enum GatheredCol {
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
 impl GatheredCol {
@@ -24537,6 +25429,7 @@ impl GatheredCol {
             SqlType::Timestamp => GatheredCol::Timestamp(vec![i64::MIN; n]),
             SqlType::Text => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
+            SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
             SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => {
                 GatheredCol::Long(vec![LONG_NULL; n])
@@ -24554,6 +25447,7 @@ impl GatheredCol {
             GatheredCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
             GatheredCol::Text(v) => ChunkCol::Text(v),
             GatheredCol::Numeric(v) => ChunkCol::Numeric(v),
+            GatheredCol::Uuid(v) => ChunkCol::Uuid(v),
         }
     }
 }
@@ -24644,6 +25538,16 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| var_decimal_at(offsets, blob, i as usize))
                 .collect(),
         ),
+        ColumnSlice::Uuid(v) => GatheredCol::Uuid(
+            positions
+                .iter()
+                .map(|&i| {
+                    v.get(i as usize)
+                        .copied()
+                        .and_then(|u| (!u.is_null()).then_some(u))
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -24691,6 +25595,11 @@ fn gather_build_col(col: &RelCol, rows: &[u32]) -> GatheredCol {
                 .map(|&i| at(i).and_then(|r| v.get(r).cloned().flatten()))
                 .collect(),
         ),
+        RelCol::Uuid(v) => GatheredCol::Uuid(
+            rows.iter()
+                .map(|&i| at(i).and_then(|r| v.get(r).copied().flatten()))
+                .collect(),
+        ),
     }
 }
 
@@ -24730,6 +25639,12 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
             (0..n.min(offsets.len().saturating_sub(1)))
                 .map(|i| var_decimal_at(offsets, blob, i))
+                .collect(),
+        ),
+        ColumnSlice::Uuid(v) => GatheredCol::Uuid(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&u| (!u.is_null()).then_some(u))
                 .collect(),
         ),
     }
@@ -24830,6 +25745,8 @@ enum ProbeCol<'a> {
     ShortF(&'a [i16]),
     IntF(&'a [i32]),
     RealF(&'a [f32]),
+    /// UUID/GUID storage (hashed from the 16 raw bytes).
+    Uuid(&'a [crate::uuid::Uuid]),
     None,
 }
 
@@ -24908,6 +25825,13 @@ impl ProbeCol<'_> {
                 }
                 f64_key_word(x as f64)
             }
+            ProbeCol::Uuid(v) => {
+                let u = *v.get(pos)?;
+                if u.is_null() {
+                    return None;
+                }
+                stream_hash_raw(u.as_bytes())
+            }
             ProbeCol::None => return None,
         })
     }
@@ -24951,6 +25875,7 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
         (ColumnSlice::Short(v), KeyMode::F64) => ProbeCol::ShortF(v),
         (ColumnSlice::Int(v), KeyMode::F64) => ProbeCol::IntF(v),
         (ColumnSlice::Real(v), KeyMode::F64) => ProbeCol::RealF(v),
+        (ColumnSlice::Uuid(v), KeyMode::Uuid) => ProbeCol::Uuid(v),
         _ => ProbeCol::None,
     }
 }
@@ -25243,6 +26168,7 @@ fn source_contains_asof(source: &SourcePlan) -> bool {
             ..
         } => {
             *join_type == JoinType::Asof
+                || *join_type == JoinType::Window
                 || source_contains_asof(left)
                 || source_contains_asof(right)
         }
@@ -25331,6 +26257,12 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
             .flatten()
             .map(Value::Numeric)
             .unwrap_or(Value::Null),
+        RelCol::Uuid(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(Value::Uuid)
+            .unwrap_or(Value::Null),
     }
 }
 
@@ -25371,6 +26303,11 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
+            v.get(pos)
+                .copied()
+                .and_then(|u| (!u.is_null()).then_some(u)),
+        ),
         _ => col.extend_nulls(1),
     }
 }
@@ -25394,6 +26331,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
+        (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
         _ => {
             let n = match g {
                 GatheredCol::Bool(v) => v.len(),
@@ -25404,6 +26342,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
                 GatheredCol::Timestamp(v) => v.len(),
                 GatheredCol::Text(v) => v.len(),
                 GatheredCol::Numeric(v) => v.len(),
+                GatheredCol::Uuid(v) => v.len(),
             };
             col.extend_nulls(n);
         }
@@ -25430,6 +26369,7 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
+        (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
     }
 }
@@ -25876,6 +26816,2649 @@ fn execute_asof_join(
         cols,
     };
     filter_relation(&out, &post_preds, dict_ref, now_ns, stats.cancel_token())
+}
+
+/// Typed right-side aggregate argument column for the WINDOW JOIN
+/// executor (one value per right-relation row, evaluated once).
+enum WArg {
+    Long(Vec<Option<i64>>),
+    Float(Vec<Option<f64>>),
+    Ts(Vec<Option<i64>>),
+    Bool(Vec<Option<bool>>),
+    Text(Vec<Option<String>>),
+    Num(Vec<Option<Decimal>>),
+    /// `count(*)` (no argument).
+    None,
+}
+
+impl WArg {
+    fn is_null(&self, i: usize) -> bool {
+        match self {
+            WArg::Long(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Float(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Ts(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Bool(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Text(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Num(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::None => true,
+        }
+    }
+
+    fn value(&self, i: usize, dict: &SymSnapshot) -> Value {
+        let _ = dict;
+        match self {
+            WArg::Long(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(Value::Long)
+                .unwrap_or(Value::Null),
+            WArg::Float(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(float_value)
+                .unwrap_or(Value::Null),
+            WArg::Ts(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(Value::Timestamp)
+                .unwrap_or(Value::Null),
+            WArg::Bool(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(Value::Bool)
+                .unwrap_or(Value::Null),
+            WArg::Text(v) => v
+                .get(i)
+                .cloned()
+                .flatten()
+                .map(Value::Text)
+                .unwrap_or(Value::Null),
+            WArg::Num(v) => v
+                .get(i)
+                .cloned()
+                .flatten()
+                .map(Value::Numeric)
+                .unwrap_or(Value::Null),
+            WArg::None => Value::Null,
+        }
+    }
+
+    /// Ordering of two non-NULL arguments (for the min/max deques).
+    fn cmp_at(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match self {
+            WArg::Long(v) | WArg::Ts(v) => v
+                .get(a)
+                .copied()
+                .flatten()
+                .cmp(&v.get(b).copied().flatten()),
+            WArg::Float(v) => match (v.get(a).copied().flatten(), v.get(b).copied().flatten()) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                _ => Ordering::Equal,
+            },
+            WArg::Bool(v) => v
+                .get(a)
+                .copied()
+                .flatten()
+                .cmp(&v.get(b).copied().flatten()),
+            WArg::Text(v) => v
+                .get(a)
+                .and_then(|o| o.as_ref())
+                .cmp(&v.get(b).and_then(|o| o.as_ref())),
+            WArg::Num(v) => v
+                .get(a)
+                .cloned()
+                .flatten()
+                .cmp(&v.get(b).cloned().flatten()),
+            WArg::None => Ordering::Equal,
+        }
+    }
+}
+
+/// Evaluate `expr` over `rel` into a typed [`WArg`] column (chunked,
+/// mirroring [`eval_over_relation`] but without per-row `Value`s for
+/// the common numeric/timestamp/bool shapes).
+fn eval_warg(
+    rel: &Relation,
+    expr: &Expr,
+    ty: SqlType,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<WArg> {
+    let mut out = match ty {
+        SqlType::Float | SqlType::Real => WArg::Float(Vec::with_capacity(rel.len)),
+        SqlType::Timestamp => WArg::Ts(Vec::with_capacity(rel.len)),
+        SqlType::Bool => WArg::Bool(Vec::with_capacity(rel.len)),
+        SqlType::Symbol | SqlType::Text | SqlType::Null => WArg::Text(Vec::with_capacity(rel.len)),
+        SqlType::Numeric(_) => WArg::Num(Vec::with_capacity(rel.len)),
+        _ => WArg::Long(Vec::with_capacity(rel.len)),
+    };
+    let mut start = 0;
+    while start < rel.len {
+        check_token(cancel)?;
+        let end = (start + CHUNK_ROWS).min(rel.len);
+        let chunk = relation_chunk(rel, start..end, dict, now_ns);
+        let vec = eval_expr(expr, &chunk)?;
+        for i in 0..chunk.len {
+            let s = vec.get_scalar(i, dict);
+            match &mut out {
+                WArg::Long(v) => v.push(match s {
+                    ScalarRef::Long(x) | ScalarRef::Timestamp(x) => Some(x),
+                    ScalarRef::Float(f) if f.is_finite() => Some(f.trunc() as i64),
+                    _ => match s.to_value(dict) {
+                        Value::Long(x) | Value::Timestamp(x) => Some(x),
+                        _ => None,
+                    },
+                }),
+                WArg::Ts(v) => v.push(match s {
+                    ScalarRef::Timestamp(x) | ScalarRef::Long(x) => Some(x),
+                    _ => match s.to_value(dict) {
+                        Value::Timestamp(x) | Value::Long(x) => Some(x),
+                        _ => None,
+                    },
+                }),
+                WArg::Float(v) => v.push(match s {
+                    ScalarRef::Float(f) => Some(f),
+                    ScalarRef::Long(x) => Some(x as f64),
+                    ScalarRef::Timestamp(x) => Some(x as f64),
+                    ScalarRef::Numeric8(c, scale) => Some(Decimal::from_coeff8(c, scale).to_f64()),
+                    ScalarRef::Numeric16(c, scale) => {
+                        Some(Decimal::from_coeff16(c, scale).to_f64())
+                    }
+                    ScalarRef::Decimal(d) => Some(d.to_f64()),
+                    _ => None,
+                }),
+                WArg::Bool(v) => v.push(match s {
+                    ScalarRef::Bool(b) => Some(b),
+                    _ => match s.to_value(dict) {
+                        Value::Bool(b) => Some(b),
+                        _ => None,
+                    },
+                }),
+                WArg::Text(v) => v.push(match s {
+                    ScalarRef::Text(t) => Some(t.to_string()),
+                    ScalarRef::Symbol(idx) => dict.get(idx).map(|t| t.to_string()),
+                    _ => match s.to_value(dict) {
+                        Value::Text(t) => Some(t),
+                        _ => None,
+                    },
+                }),
+                WArg::Num(v) => v.push(match s {
+                    ScalarRef::Long(x) => Some(Decimal::from_i64(x)),
+                    ScalarRef::Float(f) => Some(Decimal::from_f64(f)),
+                    ScalarRef::Numeric8(c, scale) => Some(Decimal::from_coeff8(c, scale)),
+                    ScalarRef::Numeric16(c, scale) => Some(Decimal::from_coeff16(c, scale)),
+                    ScalarRef::Decimal(d) => Some(d.clone()),
+                    _ => None,
+                }),
+                WArg::None => {}
+            }
+        }
+        start = end;
+    }
+    Ok(out)
+}
+
+fn warg_i128(arg: &WArg, row: usize) -> Result<Option<i128>> {
+    Ok(match arg {
+        WArg::Long(v) | WArg::Ts(v) => v.get(row).copied().flatten().map(i128::from),
+        WArg::Float(v) => match v.get(row).copied().flatten() {
+            Some(f) => Some(float_value_to_i128(f)?),
+            None => None,
+        },
+        WArg::Num(v) => match v.get(row).cloned().flatten() {
+            Some(d) => Some(float_value_to_i128(d.to_f64())?),
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+fn warg_f64(arg: &WArg, row: usize) -> Option<f64> {
+    match arg {
+        WArg::Long(v) | WArg::Ts(v) => v.get(row).copied().flatten().map(|x| x as f64),
+        WArg::Float(v) => v.get(row).copied().flatten(),
+        WArg::Num(v) => v.get(row).cloned().flatten().map(|d| d.to_f64()),
+        _ => None,
+    }
+}
+
+fn warg_decimal(arg: &WArg, row: usize) -> Option<Decimal> {
+    match arg {
+        WArg::Long(v) | WArg::Ts(v) => v.get(row).copied().flatten().map(Decimal::from_i64),
+        WArg::Float(v) => v.get(row).copied().flatten().map(Decimal::from_f64),
+        WArg::Num(v) => v.get(row).cloned().flatten(),
+        _ => None,
+    }
+}
+
+/// Sliding-window state for one aggregate in a WINDOW JOIN sweep.
+enum WState {
+    Count(u64),
+    SumLong(i128, u64),
+    SumFloat(f64, u64),
+    SumDec(Decimal, u64),
+    AvgLong(i128, u64),
+    AvgFloat(f64, u64),
+    AvgDec(Decimal, u64),
+    /// Monotone deque of right-relation row indexes in segment order;
+    /// the front is the current extremum.
+    MinMax(VecDeque<usize>, bool),
+    /// Queue of the segment's non-NULL right-relation row indexes, in
+    /// segment order; front/back answer FIRST/LAST.
+    FirstLast(VecDeque<usize>),
+    /// No sliding maintenance: rescanned per left row at finalize.
+    Fallback,
+}
+
+fn wstate_new(def: &AggregateDef) -> WState {
+    if def.distinct {
+        return WState::Fallback;
+    }
+    match def.func {
+        AggFunc::Count => WState::Count(0),
+        AggFunc::Sum => {
+            if matches!(def.ty, SqlType::Float | SqlType::Real) {
+                WState::SumFloat(0.0, 0)
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                WState::SumDec(Decimal::zero(0), 0)
+            } else {
+                WState::SumLong(0, 0)
+            }
+        }
+        AggFunc::Avg => {
+            if matches!(
+                def.arg.as_ref().map(|a| a.ty()),
+                Some(SqlType::Float) | Some(SqlType::Real)
+            ) {
+                WState::AvgFloat(0.0, 0)
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                WState::AvgDec(Decimal::zero(0), 0)
+            } else {
+                WState::AvgLong(0, 0)
+            }
+        }
+        AggFunc::Min => WState::MinMax(VecDeque::new(), false),
+        AggFunc::Max => WState::MinMax(VecDeque::new(), true),
+        AggFunc::First | AggFunc::Last => WState::FirstLast(VecDeque::new()),
+        _ => WState::Fallback,
+    }
+}
+
+fn wstate_add(
+    st: &mut WState,
+    def: &AggregateDef,
+    arg: &WArg,
+    row: usize,
+    _pos: usize,
+) -> Result<()> {
+    use std::cmp::Ordering;
+    match st {
+        WState::Count(n) => {
+            if def.star || !arg.is_null(row) {
+                *n += 1;
+            }
+        }
+        WState::SumLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_add(x)
+                    .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                *n += 1;
+            }
+        }
+        WState::SumFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum += x;
+                *n += 1;
+            }
+        }
+        WState::SumDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.add(&d)?;
+                *n += 1;
+            }
+        }
+        WState::AvgLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_add(x)
+                    .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                *n += 1;
+            }
+        }
+        WState::AvgFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum += x;
+                *n += 1;
+            }
+        }
+        WState::AvgDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.add(&d)?;
+                *n += 1;
+            }
+        }
+        WState::MinMax(deque, is_max) => {
+            if !arg.is_null(row) {
+                while let Some(&back) = deque.back() {
+                    let ord = arg.cmp_at(back, row);
+                    let pop = if *is_max {
+                        ord == Ordering::Less
+                    } else {
+                        ord == Ordering::Greater
+                    };
+                    if !pop {
+                        break;
+                    }
+                    deque.pop_back();
+                }
+                deque.push_back(row);
+            }
+        }
+        WState::FirstLast(queue) => {
+            if !arg.is_null(row) {
+                queue.push_back(row);
+            }
+        }
+        WState::Fallback => {}
+    }
+    Ok(())
+}
+
+fn wstate_remove(
+    st: &mut WState,
+    def: &AggregateDef,
+    arg: &WArg,
+    row: usize,
+    _pos: usize,
+) -> Result<()> {
+    match st {
+        WState::Count(n) => {
+            if def.star || !arg.is_null(row) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::SumLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_sub(x)
+                    .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::SumFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum -= x;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::SumDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.sub(&d)?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::AvgLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_sub(x)
+                    .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::AvgFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum -= x;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::AvgDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.sub(&d)?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::MinMax(deque, _) => {
+            if deque.front() == Some(&row) {
+                deque.pop_front();
+            }
+        }
+        WState::FirstLast(queue) => {
+            if queue.front() == Some(&row) {
+                queue.pop_front();
+            }
+        }
+        WState::Fallback => {}
+    }
+    Ok(())
+}
+
+/// Finalize one sliding state over the current segment (`seg` holds
+/// right-relation row indexes in segment order; fallback aggregates
+/// rescan it).
+fn wstate_finalize(
+    st: &WState,
+    def: &AggregateDef,
+    arg: &WArg,
+    extras: &[WArg],
+    seg: &[usize],
+    dict: &SymSnapshot,
+) -> Result<Value> {
+    let state = match st {
+        WState::Count(n) => AggState {
+            kind: AggKind::Count(*n),
+            seen: None,
+        },
+        WState::SumLong(sum, n) => AggState {
+            kind: AggKind::SumLong(*sum, *n),
+            seen: None,
+        },
+        WState::SumFloat(sum, n) => AggState {
+            kind: AggKind::SumFloat(*sum, *n),
+            seen: None,
+        },
+        WState::SumDec(sum, n) => AggState {
+            kind: AggKind::SumDecimal(sum.clone(), *n),
+            seen: None,
+        },
+        WState::AvgLong(sum, n) => AggState {
+            kind: AggKind::AvgLong(*sum, *n),
+            seen: None,
+        },
+        WState::AvgFloat(sum, n) => AggState {
+            kind: AggKind::AvgFloat(*sum, *n),
+            seen: None,
+        },
+        WState::AvgDec(sum, n) => AggState {
+            kind: AggKind::AvgDecimal(sum.clone(), *n),
+            seen: None,
+        },
+        WState::MinMax(deque, is_max) => {
+            let best = deque.front().map(|&r| arg.value(r, dict));
+            AggState {
+                kind: AggKind::MinMax(best, *is_max),
+                seen: None,
+            }
+        }
+        WState::FirstLast(queue) => {
+            let picked = match def.func {
+                AggFunc::Last => queue.back().map(|&r| arg.value(r, dict)),
+                _ => queue.front().map(|&r| arg.value(r, dict)),
+            };
+            AggState {
+                kind: match def.func {
+                    AggFunc::Last => AggKind::Last(picked),
+                    _ => AggKind::First(picked),
+                },
+                seen: None,
+            }
+        }
+        WState::Fallback => {
+            let mut state = fresh_agg_state(def);
+            for &r in seg {
+                let v = arg.value(r, dict);
+                // Financial aggregates carry a second operand (the
+                // weight/value or the percentile fraction) in
+                // `extra_args`; feed every operand, exactly like the
+                // GROUP BY path (`run_agg_chunk`). Passing only the
+                // primary argument would silently skip every row
+                // (`wavg`/`vwap`/`weighted_sum`) or lose the fraction
+                // (`percentile_*` -> always NULL).
+                let extra_vals: Vec<Value> = extras.iter().map(|e| e.value(r, dict)).collect();
+                let mut args: Vec<Option<&Value>> = Vec::with_capacity(1 + extra_vals.len());
+                args.push(Some(&v));
+                args.extend(extra_vals.iter().map(Some));
+                update_agg(&mut state, def, &args, dict)?;
+            }
+            return finalize_agg(&state, def, dict);
+        }
+    };
+    finalize_agg(&state, def, dict)
+}
+
+/// One key group of the WINDOW JOIN sweep: right rows sorted by
+/// `(time, storage order)` plus the group's left rows sorted by
+/// `(time, left index)`.
+struct WGroup {
+    rows: Vec<usize>,
+    times: Vec<i64>,
+    lefts: Vec<(usize, i64)>,
+}
+
+/// Sweep one key group: left rows advance in time order, so the
+/// window segment `[seg_l, seg_r)` (including the prevailing row for
+/// `WJ`) only moves forward and each right row enters/leaves once.
+fn sweep_window_group(
+    g: &WGroup,
+    w: &WindowJoinPlan,
+    defs: &[AggregateDef],
+    wargs: &[WArg],
+    warg_extras: &[Vec<WArg>],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<(usize, Vec<Value>)>> {
+    let mut states: Vec<WState> = defs.iter().map(wstate_new).collect();
+    let mut cur_l = 0usize;
+    let mut cur_r = 0usize;
+    let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(g.lefts.len());
+    for (li, &(lidx, t)) in g.lefts.iter().enumerate() {
+        if li & 8191 == 0 {
+            check_token(cancel)?;
+        }
+        let lo_bound = match w.lo_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MIN,
+        };
+        let hi_bound = match w.hi_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MAX,
+        };
+        let first_inside = g.times.partition_point(|&x| x < lo_bound);
+        let target_r = g.times.partition_point(|&x| x <= hi_bound);
+        let target_l = if w.prevailing && w.lo_offset_ns.is_some() && first_inside > 0 {
+            first_inside - 1
+        } else {
+            first_inside
+        };
+        while cur_r < target_r {
+            for (st, (def, arg)) in states.iter_mut().zip(defs.iter().zip(wargs.iter())) {
+                wstate_add(st, def, arg, g.rows[cur_r], cur_r)?;
+            }
+            cur_r += 1;
+        }
+        while cur_l < target_l {
+            for (st, (def, arg)) in states.iter_mut().zip(defs.iter().zip(wargs.iter())) {
+                wstate_remove(st, def, arg, g.rows[cur_l], cur_l)?;
+            }
+            cur_l += 1;
+        }
+        let seg = &g.rows[cur_l..cur_r];
+        let mut vals: Vec<Value> = Vec::with_capacity(defs.len());
+        for (i, (st, (def, arg))) in states.iter().zip(defs.iter().zip(wargs.iter())).enumerate() {
+            let extras: &[WArg] = warg_extras.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            vals.push(wstate_finalize(st, def, arg, extras, seg, dict)?);
+        }
+        out.push((lidx, vals));
+    }
+    Ok(out)
+}
+
+/// Bare left-side column expressions outside aggregates in the
+/// projection / HAVING / ORDER BY (the synthetic group keys for
+/// [`eval_group_expr`]). Bare right-side columns are an error here
+/// (the planner rejects them first).
+fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Expr>> {
+    let mut out: Vec<Expr> = Vec::new();
+    let mut stack: Vec<&Expr> = Vec::new();
+    for item in &plan.projection {
+        stack.push(&item.expr);
+    }
+    if let Some(h) = &plan.having {
+        stack.push(h);
+    }
+    for item in &plan.order_by {
+        stack.push(&item.expr);
+    }
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Column { idx, name, .. } => {
+                if *idx >= lwidth {
+                    return Err(Error::Unsupported(format!(
+                        "WINDOW JOIN: right-side column {name:?} may only appear inside an aggregate"
+                    )));
+                }
+                if !out.iter().any(|c| c == e) {
+                    out.push(e.clone());
+                }
+            }
+            Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::IsNull { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for x in list {
+                    stack.push(x);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, res) in whens {
+                    stack.push(cond);
+                    stack.push(res);
+                }
+                if let Some(x) = else_result {
+                    stack.push(x);
+                }
+            }
+            Expr::Cast { expr, .. } => stack.push(expr),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+            Expr::InSubquery { expr, .. } => stack.push(expr),
+        }
+    }
+    Ok(out)
+}
+
+/// Execute a `WINDOW JOIN` select (design `WINDOW-JOIN.md`): one
+/// output row per left row, aggregates over the right rows in the
+/// time window around it (plus the prevailing row for `WJ`).
+fn execute_window_join(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let source = plan
+        .source
+        .as_ref()
+        .ok_or_else(|| Error::Unsupported("WINDOW JOIN plan missing source".into()))?;
+    let SourcePlan::Join {
+        left,
+        right,
+        join_type,
+        on,
+        using,
+        window: Some(w),
+        ..
+    } = source.as_ref()
+    else {
+        return Err(Error::Unsupported(
+            "WINDOW JOIN plan missing window spec".into(),
+        ));
+    };
+    if *join_type != JoinType::Window || !using.is_empty() {
+        return Err(Error::Unsupported(
+            "WINDOW JOIN plan shape unexpected".into(),
+        ));
+    }
+    let left_out = source_output_columns(engine, left)?;
+    let right_out = source_output_columns(engine, right)?;
+    let lwidth = w.left_width;
+    let rwidth = right_out.len();
+    if left_out.len() != lwidth {
+        return Err(Error::Unsupported(
+            "WINDOW JOIN left width mismatch (internal)".into(),
+        ));
+    }
+
+    // Equality keys from ON (...) (validated by the planner; repeated
+    // here so a hand-built plan cannot slip a residual through).
+    let side_of = |e: &Expr| -> (bool, bool) {
+        let cols = expr_column_set(e);
+        let any_left = cols.iter().any(|&c| c < lwidth);
+        let any_right = cols.iter().any(|&c| c >= lwidth);
+        (!any_right, !any_left)
+    };
+    let mut keys: Vec<(Expr, Expr)> = Vec::new();
+    if let Some(on_expr) = on {
+        let mut conjuncts: Vec<&Expr> = Vec::new();
+        collect_conjuncts(on_expr, &mut conjuncts);
+        for conj in conjuncts {
+            if matches!(conj, Expr::Literal(Value::Bool(true))) {
+                continue;
+            }
+            match conj {
+                Expr::Binary {
+                    op: BinaryOp::Eq,
+                    left: a,
+                    right: b,
+                    ..
+                } => {
+                    let (l_only_a, r_only_a) = side_of(a);
+                    let (l_only_b, r_only_b) = side_of(b);
+                    let has_a = !expr_column_set(a).is_empty();
+                    let has_b = !expr_column_set(b).is_empty();
+                    if has_a && has_b && l_only_a && r_only_b {
+                        keys.push(((**a).clone(), (**b).clone()));
+                    } else if has_a && has_b && r_only_a && l_only_b {
+                        keys.push(((**b).clone(), (**a).clone()));
+                    } else {
+                        return Err(Error::Unsupported(
+                            "WINDOW JOIN ON (...) supports only equality keys between the \
+                             left and right sides"
+                                .to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "WINDOW JOIN ON (...) supports only equality keys between the \
+                         left and right sides"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
+    // WHERE conjuncts: left-only/constant push to the left side,
+    // right-only push to the right side (before grouping/window
+    // membership/prevailing), mixed is an error.
+    let right_map: Vec<Option<usize>> = (0..lwidth + rwidth)
+        .map(|i| if i >= lwidth { Some(i - lwidth) } else { None })
+        .collect();
+    let mut left_preds: Vec<Expr> = Vec::new();
+    let mut right_preds: Vec<Expr> = Vec::new();
+    for conj in where_conjuncts(plan) {
+        let cols = expr_column_set(&conj);
+        let any_left = cols.iter().any(|&c| c < lwidth);
+        let any_right = cols.iter().any(|&c| c >= lwidth);
+        if any_left && any_right {
+            return Err(Error::Unsupported(
+                "WINDOW JOIN WHERE conjuncts must reference only one side".to_string(),
+            ));
+        }
+        if any_right {
+            right_preds.push(remap_expr_columns(&conj, &right_map));
+        } else {
+            left_preds.push(conj);
+        }
+    }
+
+    // Needed columns per side.
+    let mut left_needed: std::collections::HashSet<usize> = plan
+        .referenced_columns
+        .iter()
+        .copied()
+        .filter(|&p| p < lwidth)
+        .collect();
+    let mut right_needed: std::collections::HashSet<usize> = plan
+        .referenced_columns
+        .iter()
+        .copied()
+        .filter(|&p| p >= lwidth)
+        .map(|p| p - lwidth)
+        .collect();
+    for (le, re) in &keys {
+        left_needed.extend(expr_column_set(le).into_iter().filter(|&c| c < lwidth));
+        right_needed.extend(
+            expr_column_set(re)
+                .into_iter()
+                .filter(|&c| c >= lwidth)
+                .map(|c| c - lwidth),
+        );
+    }
+    left_needed.extend(
+        expr_column_set(&w.left_time)
+            .into_iter()
+            .filter(|&c| c < lwidth),
+    );
+    right_needed.extend(
+        expr_column_set(&w.right_time)
+            .into_iter()
+            .filter(|&c| c >= lwidth)
+            .map(|c| c - lwidth),
+    );
+    for def in &plan.aggregates {
+        if let Some(arg) = &def.arg {
+            for c in expr_column_set(arg) {
+                if c < lwidth {
+                    left_needed.insert(c);
+                } else {
+                    right_needed.insert(c - lwidth);
+                }
+            }
+        }
+    }
+
+    let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
+    stats.materialised_join_rows += left_rel.len as u64;
+
+    // Direct typed path (the materialised path below remains the
+    // fallback for every shape it does not cover): single symbol key,
+    // plain-column times/arguments, base-table right side located
+    // through its group/parted indexes — no per-row `Value`s, no
+    // key hashing, no re-sorting of already-ordered sequences.
+    if right_preds.is_empty() {
+        if let Some(result) = try_window_join_direct(
+            engine, plan, right, &keys, &left_rel, lwidth, &right_out, dict_ref, stats,
+        ) {
+            let agg_results = result?;
+            return finish_window_join(
+                plan,
+                &left_rel,
+                lwidth,
+                &agg_results,
+                dict_ref,
+                now_ns,
+                stats,
+            );
+        }
+    }
+
+    let right_rel = execute_source(
+        engine,
+        right,
+        &right_needed,
+        &right_preds,
+        dict,
+        now_ns,
+        stats,
+    )?;
+
+    // Per-row keys and times on both sides.
+    let mut left_key_vals: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
+    for (le, _) in &keys {
+        left_key_vals.push(eval_over_relation(
+            &left_rel,
+            le,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?);
+    }
+    let mut right_key_vals: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
+    for (_, re) in &keys {
+        let local = remap_expr_columns(re, &right_map);
+        right_key_vals.push(eval_over_relation(
+            &right_rel,
+            &local,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?);
+    }
+    let left_times: Vec<Option<i64>> = eval_over_relation(
+        &left_rel,
+        &w.left_time,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    )?
+    .iter()
+    .map(value_to_ts)
+    .collect();
+    let right_time_local = remap_expr_columns(&w.right_time, &right_map);
+    let right_times: Vec<Option<i64>> = eval_over_relation(
+        &right_rel,
+        &right_time_local,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    )?
+    .iter()
+    .map(value_to_ts)
+    .collect();
+
+    let transpose_keys = |key_vals: &[Vec<Value>], n: usize| -> Vec<Option<Vec<KeyVal>>> {
+        if key_vals.is_empty() {
+            return vec![Some(Vec::new()); n];
+        }
+        let mut out: Vec<Option<Vec<KeyVal>>> = Vec::with_capacity(n);
+        let mut iters: Vec<std::slice::Iter<'_, Value>> =
+            key_vals.iter().map(|c| c.iter()).collect();
+        for _ in 0..n {
+            let mut key: Vec<KeyVal> = Vec::with_capacity(key_vals.len());
+            let mut has_null = false;
+            for it in iters.iter_mut() {
+                let kv = asof_key_val(it.next().expect("key column length mismatch"));
+                if kv == KeyVal::Null {
+                    has_null = true;
+                }
+                key.push(kv);
+            }
+            out.push(if has_null { None } else { Some(key) });
+        }
+        out
+    };
+    let left_keys = transpose_keys(&left_key_vals, left_rel.len);
+    let right_keys = transpose_keys(&right_key_vals, right_rel.len);
+
+    // Typed aggregate arguments over the right relation.
+    let mut wargs: Vec<WArg> = Vec::with_capacity(plan.aggregates.len());
+    // Second operands (financial aggregates / percentile fractions),
+    // evaluated over the right relation the same way. An extra
+    // argument referencing the left side cannot be evaluated per
+    // right row (the planner rejects it for `arg` already; mirror
+    // that here so a hand-built plan cannot slip different semantics
+    // in through `extra_args`).
+    let mut warg_extras: Vec<Vec<WArg>> = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        match &def.arg {
+            None => wargs.push(WArg::None),
+            Some(arg) => {
+                let local = remap_expr_columns(arg, &right_map);
+                wargs.push(eval_warg(
+                    &right_rel,
+                    &local,
+                    arg.ty(),
+                    dict_ref,
+                    now_ns,
+                    stats.cancel_token(),
+                )?);
+            }
+        }
+        let mut extras: Vec<WArg> = Vec::with_capacity(def.extra_args.len());
+        for extra in &def.extra_args {
+            if expr_column_set(extra).iter().any(|&c| c < lwidth) {
+                return Err(Error::Unsupported(
+                    "WINDOW JOIN aggregate arguments may reference only right-side \
+                     columns (left-side values belong outside the aggregate)"
+                        .to_string(),
+                ));
+            }
+            let local = remap_expr_columns(extra, &right_map);
+            extras.push(eval_warg(
+                &right_rel,
+                &local,
+                extra.ty(),
+                dict_ref,
+                now_ns,
+                stats.cancel_token(),
+            )?);
+        }
+        warg_extras.push(extras);
+    }
+
+    // Group right rows by key (NULL time/key rows are in no set and
+    // never prevailing), then attach left rows with valid key+time.
+    let mut groups: HashMap<Vec<KeyVal>, WGroup> = HashMap::new();
+    for j in 0..right_rel.len {
+        if j & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        if right_times[j].is_none() {
+            continue;
+        }
+        let Some(key) = &right_keys[j] else {
+            continue;
+        };
+        groups
+            .entry(key.clone())
+            .or_insert_with(|| WGroup {
+                rows: Vec::new(),
+                times: Vec::new(),
+                lefts: Vec::new(),
+            })
+            .rows
+            .push(j);
+    }
+    for g in groups.values_mut() {
+        g.rows.sort_by(|&a, &b| {
+            let ta = right_times[a].unwrap_or(i64::MIN);
+            let tb = right_times[b].unwrap_or(i64::MIN);
+            ta.cmp(&tb).then_with(|| a.cmp(&b))
+        });
+        g.times = g
+            .rows
+            .iter()
+            .map(|&j| right_times[j].unwrap_or(i64::MIN))
+            .collect();
+    }
+    for i in 0..left_rel.len {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        if let (Some(t), Some(key)) = (left_times[i], &left_keys[i]) {
+            groups
+                .entry(key.clone())
+                .or_insert_with(|| WGroup {
+                    rows: Vec::new(),
+                    times: Vec::new(),
+                    lefts: Vec::new(),
+                })
+                .lefts
+                .push((i, t));
+        }
+    }
+    for g in groups.values_mut() {
+        g.lefts
+            .sort_by(|&a, &b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    // Per-left-row aggregate values; `None` = empty set (NULL
+    // keys/times, missing groups), finalized in `finish_window_join`.
+    let mut agg_results: Vec<Option<Vec<Value>>> = vec![None; left_rel.len];
+
+    // Sweep groups in parallel; results are per-left-row, so the
+    // thread count cannot change them.
+    let cancel_token = stats.cancel_token.clone();
+    let defs: &[AggregateDef] = &plan.aggregates;
+    let per_group: Vec<Vec<(usize, Vec<Value>)>> = groups
+        .into_values()
+        .collect::<Vec<WGroup>>()
+        .into_par_iter()
+        .map(|g| {
+            sweep_window_group(
+                &g,
+                w,
+                defs,
+                &wargs,
+                &warg_extras,
+                dict_ref,
+                cancel_token.as_deref(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for res in per_group {
+        for (i, vals) in res {
+            agg_results[i] = Some(vals);
+        }
+    }
+
+    finish_window_join(
+        plan,
+        &left_rel,
+        lwidth,
+        &agg_results,
+        dict_ref,
+        now_ns,
+        stats,
+    )
+}
+
+/// One classified projection item for the typed finish builder.
+enum WjProj {
+    Agg(usize),
+    Bare(usize),
+    Lit(Value),
+}
+
+/// Typed WINDOW JOIN finish for the common shape (no DISTINCT /
+/// ORDER BY; projection items are bare left columns, aggregates or
+/// literals): builds the result columns directly in parallel chunks
+/// from the per-row aggregate values, skipping the per-row
+/// `Entry`/`Vec<Value>` materialisation and the text round-trip for
+/// bare symbol columns (dictionary ids are pushed directly, so no
+/// per-row string allocation or arena lock). Returns `None` for any
+/// other shape; the caller falls back to the generic Entry path.
+#[allow(clippy::too_many_arguments)]
+fn try_build_window_join_columns(
+    plan: &SelectPlan,
+    left_rel: &Relation,
+    bare_cols: &[Expr],
+    agg_results: &[Option<Vec<Value>>],
+    empty_vals: &[Value],
+    dict_ref: &SymSnapshot,
+    now_ns: i64,
+    stats: &ExecStats,
+) -> Option<Result<ResultSet>> {
+    if plan.distinct || !plan.order_by.is_empty() {
+        return None;
+    }
+    let mut projs: Vec<WjProj> = Vec::with_capacity(plan.projection.len());
+    for item in &plan.projection {
+        match &item.expr {
+            Expr::Aggregate { id, .. } => projs.push(WjProj::Agg(*id)),
+            Expr::Literal(v) => projs.push(WjProj::Lit(v.clone())),
+            e => {
+                let pos = bare_cols.iter().position(|g| g == e)?;
+                projs.push(WjProj::Bare(pos));
+            }
+        }
+    }
+    let bare_idx = |pos: usize| -> Option<usize> {
+        match bare_cols.get(pos) {
+            Some(Expr::Column { idx, .. }) => Some(*idx),
+            _ => None,
+        }
+    };
+    let types = plan.output_types();
+    // Bare symbol columns (non-overlay snapshots) ride as dictionary
+    // ids straight into a Symbol-encoded result column.
+    let sym_fast: Vec<bool> = projs
+        .iter()
+        .enumerate()
+        .map(|(ci, p)| {
+            matches!(p, WjProj::Bare(pos) if types.get(ci) == Some(&SqlType::Symbol)
+                && !dict_ref.has_overlay()
+                && bare_idx(*pos).is_some_and(|b| matches!(left_rel.cols.get(b), Some(RelCol::Symbol(_)))))
+        })
+        .collect();
+
+    // Kept row indexes (HAVING filter), in left-relation order.
+    let cancel = stats.cancel_token();
+    let kept_opts: Vec<Option<u32>> = match agg_results
+        .par_iter()
+        .enumerate()
+        .map(|(i, agg)| -> Result<Option<u32>> {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
+            if let Some(having) = &plan.having {
+                let key_values: Vec<Value> = bare_cols
+                    .iter()
+                    .map(|c| match c {
+                        Expr::Column { idx, .. } => left_rel
+                            .cols
+                            .get(*idx)
+                            .map(|col| relcol_get_value(col, i, dict_ref))
+                            .unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    })
+                    .collect();
+                let agg_values: &[Value] = agg.as_deref().unwrap_or(empty_vals);
+                let verdict =
+                    eval_group_expr(having, bare_cols, &key_values, agg_values, dict_ref, now_ns)?;
+                if !matches!(verdict, Value::Bool(true)) {
+                    return Ok(None);
+                }
+            }
+            u32::try_from(i)
+                .map(Some)
+                .map_err(|_| Error::Overflow("window join row index overflow".into()))
+        })
+        .collect::<Result<Vec<Option<u32>>>>()
+    {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut kept: Vec<u32> = kept_opts.into_iter().flatten().collect();
+    if plan.offset >= kept.len() {
+        kept.clear();
+    } else {
+        if plan.offset > 0 {
+            kept.drain(0..plan.offset);
+        }
+        if let Some(limit) = plan.limit {
+            kept.truncate(limit);
+        }
+    }
+
+    let empty_col = |ci: usize| -> ResultColumn {
+        if sym_fast[ci] {
+            ResultColumn::Symbol {
+                ids: Vec::new(),
+                symbols: dict_ref.shared_arena(),
+                len: dict_ref.len(),
+            }
+        } else {
+            ResultColumn::empty_for_type(types[ci])
+        }
+    };
+    let chunk_rows = (kept.len() / 64).max(8192);
+    let chunk_cols: Vec<Vec<ResultColumn>> =
+        match kept
+            .par_chunks(chunk_rows)
+            .map(|chunk| -> Result<Vec<ResultColumn>> {
+                let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
+                for column in &mut columns {
+                    column.reserve(chunk.len());
+                }
+                let mut sym_side: Vec<Option<Vec<Option<u32>>>> = sym_fast
+                    .iter()
+                    .map(|&f| {
+                        if f {
+                            Some(Vec::with_capacity(chunk.len()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for &li in chunk {
+                    let i = li as usize;
+                    let agg_row = agg_results.get(i).and_then(|a| a.as_ref());
+                    for (ci, proj) in projs.iter().enumerate() {
+                        match proj {
+                            WjProj::Agg(id) => {
+                                let v = agg_row.and_then(|r| r.get(*id)).cloned().unwrap_or_else(
+                                    || empty_vals.get(*id).cloned().unwrap_or(Value::Null),
+                                );
+                                columns[ci].append_value(v)?;
+                            }
+                            WjProj::Lit(v) => {
+                                columns[ci].append_value(v.clone())?;
+                            }
+                            WjProj::Bare(pos) => {
+                                let col = bare_idx(*pos).and_then(|b| left_rel.cols.get(b));
+                                if let Some(side) = sym_side[ci].as_mut() {
+                                    let id = match col {
+                                        Some(RelCol::Symbol(v)) => match v.get(i).copied() {
+                                            Some(id)
+                                                if id != SYMBOL_NULL
+                                                    && (id as usize) < dict_ref.len() =>
+                                            {
+                                                Some(id)
+                                            }
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    };
+                                    side.push(id);
+                                } else if let Some(col) = col {
+                                    let v = relcol_get_value(col, i, dict_ref);
+                                    columns[ci].append_value(v)?;
+                                } else {
+                                    columns[ci].append_value(Value::Null)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ci, side) in sym_side.iter_mut().enumerate() {
+                    if let Some(ids) = side.take() {
+                        columns[ci] = ResultColumn::from_symbol_ids(ids, dict_ref);
+                    }
+                }
+                Ok(columns)
+            })
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+    let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
+    for column in &mut columns {
+        column.reserve(kept.len());
+    }
+    for chunk in chunk_cols {
+        for (dst, src) in columns.iter_mut().zip(chunk) {
+            if let Err(e) = merge_result_column(dst, src) {
+                return Some(Err(e));
+            }
+        }
+    }
+    Some(Ok(ResultSet {
+        column_names: plan.output_names(),
+        columns,
+        column_types: types,
+    }))
+}
+
+/// Shared WINDOW JOIN finalisation: project per left row in parallel
+/// (bare left columns are the synthetic group keys; `None` aggregate
+/// slots are the empty set), then HAVING / DISTINCT / ORDER BY /
+/// LIMIT as usual, and build the columnar result in parallel chunks.
+fn finish_window_join(
+    plan: &SelectPlan,
+    left_rel: &Relation,
+    lwidth: usize,
+    agg_results: &[Option<Vec<Value>>],
+    dict_ref: &SymSnapshot,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let empty_vals: Vec<Value> = plan
+        .aggregates
+        .iter()
+        .map(|def| wstate_finalize(&wstate_new(def), def, &WArg::None, &[], &[], dict_ref))
+        .collect::<Result<Vec<Value>>>()?;
+    let bare_cols = collect_bare_left_columns(plan, lwidth)?;
+    if let Some(result) = try_build_window_join_columns(
+        plan,
+        left_rel,
+        &bare_cols,
+        agg_results,
+        &empty_vals,
+        dict_ref,
+        now_ns,
+        stats,
+    ) {
+        return result;
+    }
+    let cancel = stats.cancel_token();
+    let mut entries: Vec<Entry> = agg_results
+        .par_iter()
+        .enumerate()
+        .map(|(i, agg)| -> Result<Option<Entry>> {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
+            let agg_values: &[Value] = agg.as_deref().unwrap_or(&empty_vals);
+            let key_values: Vec<Value> = bare_cols
+                .iter()
+                .map(|c| match c {
+                    Expr::Column { idx, .. } => left_rel
+                        .cols
+                        .get(*idx)
+                        .map(|col| relcol_get_value(col, i, dict_ref))
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })
+                .collect();
+            if let Some(having) = &plan.having {
+                let verdict = eval_group_expr(
+                    having,
+                    &bare_cols,
+                    &key_values,
+                    agg_values,
+                    dict_ref,
+                    now_ns,
+                )?;
+                if !matches!(verdict, Value::Bool(true)) {
+                    return Ok(None);
+                }
+            }
+            let mut values = Vec::with_capacity(plan.projection.len());
+            for item in &plan.projection {
+                values.push(eval_group_expr(
+                    &item.expr,
+                    &bare_cols,
+                    &key_values,
+                    agg_values,
+                    dict_ref,
+                    now_ns,
+                )?);
+            }
+            let mut keys_out = Vec::with_capacity(plan.order_by.len());
+            for item in &plan.order_by {
+                keys_out.push(eval_group_expr(
+                    &item.expr,
+                    &bare_cols,
+                    &key_values,
+                    agg_values,
+                    dict_ref,
+                    now_ns,
+                )?);
+            }
+            Ok(Some(Entry {
+                values,
+                keys: keys_out,
+            }))
+        })
+        .collect::<Result<Vec<Option<Entry>>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    if plan.distinct {
+        entries = apply_distinct(entries);
+    }
+    sort_entries(&mut entries, &plan.order_by, dict_ref, stats.cancel_token())?;
+    let entries = apply_offset_limit(entries, plan.offset, plan.limit);
+    entries_to_result_set_par(plan, entries)
+}
+
+/// [`entries_to_result_set`] with parallel chunked column building for
+/// large results (chunk columns are merged in order; identical
+/// output to the serial builder).
+fn entries_to_result_set_par(plan: &SelectPlan, mut entries: Vec<Entry>) -> Result<ResultSet> {
+    if entries.len() < 8192 {
+        return entries_to_result_set(plan, entries);
+    }
+    let types = plan.output_types();
+    let chunk = (entries.len() / 64).max(8192);
+    let chunk_cols: Vec<Vec<ResultColumn>> = entries
+        .par_chunks_mut(chunk)
+        .map(|chunk_entries| -> Result<Vec<ResultColumn>> {
+            let mut columns: Vec<ResultColumn> = types
+                .iter()
+                .map(|ty| ResultColumn::empty_for_type(*ty))
+                .collect();
+            for column in &mut columns {
+                column.reserve(chunk_entries.len());
+            }
+            for entry in chunk_entries.iter_mut() {
+                let row = std::mem::take(&mut entry.values);
+                if row.len() != columns.len() {
+                    return Err(Error::TypeError(format!(
+                        "result row has {} values but {} columns were declared",
+                        row.len(),
+                        columns.len()
+                    )));
+                }
+                for (column, value) in columns.iter_mut().zip(row) {
+                    column.append_value(value)?;
+                }
+            }
+            Ok(columns)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut columns: Vec<ResultColumn> = types
+        .iter()
+        .map(|ty| ResultColumn::empty_for_type(*ty))
+        .collect();
+    for column in &mut columns {
+        column.reserve(entries.len());
+    }
+    for chunk in chunk_cols {
+        for (dst, src) in columns.iter_mut().zip(chunk) {
+            merge_result_column(dst, src)?;
+        }
+    }
+    Ok(ResultSet {
+        column_names: plan.output_names(),
+        columns,
+        column_types: types,
+    })
+}
+
+/// Append one chunk column onto its accumulator (same-variant extend).
+fn merge_result_column(dst: &mut ResultColumn, src: ResultColumn) -> Result<()> {
+    match (dst, src) {
+        (ResultColumn::Bool(a), ResultColumn::Bool(b)) => a.extend(b),
+        (ResultColumn::Short(a), ResultColumn::Short(b)) => a.extend(b),
+        (ResultColumn::Int(a), ResultColumn::Int(b)) => a.extend(b),
+        (ResultColumn::Long(a), ResultColumn::Long(b)) => a.extend(b),
+        (ResultColumn::Real(a), ResultColumn::Real(b)) => a.extend(b),
+        (ResultColumn::Float(a), ResultColumn::Float(b)) => a.extend(b),
+        (ResultColumn::Text(a), ResultColumn::Text(b)) => a.extend(b),
+        (ResultColumn::Timestamp(a), ResultColumn::Timestamp(b)) => a.extend(b),
+        (ResultColumn::Numeric(a), ResultColumn::Numeric(b)) => a.extend(b),
+        (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => a.extend(b),
+        _ => {
+            return Err(Error::TypeError(
+                "internal: result column chunk variant mismatch".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Direct typed WINDOW JOIN path
+// ---------------------------------------------------------------------------
+//
+// Covers the common shape (single SYMBOL equality key, plain-column
+// designated timestamps on both sides, plain-column aggregate
+// arguments over integer/float storage columns, base-table right
+// side) without materialising the right side: per-key sequences are
+// located through the partitions' group/parted indexes and read from
+// the borrowed column slices, swept with two cursors per key, in
+// parallel across keys. Anything outside the shape declines (`None`)
+// to the materialised path above, which remains the correctness net
+// for derived/CTE sides, expression arguments, multi-key/global
+// joins, right-side WHERE filters and tombstoned partitions.
+
+/// Owner keeping a borrowed column slice alive (disk: the partition
+/// and its mmap; in-memory: the read guard held by the caller frame —
+/// writers block behind it, so the buffers cannot move).
+#[allow(dead_code)]
+enum WjOwner {
+    Disk(Arc<crate::Partition>),
+    Mem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WjKind {
+    Long,
+    Int,
+    Short,
+    Float,
+    Real,
+}
+
+/// A typed column slice borrowed as (address, len) plus its owner —
+/// the same pattern as the ASOF direct path's `TsData`, so the parts
+/// stay `Sync` for the parallel sweeps.
+struct WjSlice {
+    addr: usize,
+    len: usize,
+    kind: WjKind,
+    _owner: WjOwner,
+}
+
+impl WjSlice {
+    fn i64s(s: &[i64], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Long,
+            _owner: owner,
+        }
+    }
+    fn i32s(s: &[i32], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Int,
+            _owner: owner,
+        }
+    }
+    fn i16s(s: &[i16], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Short,
+            _owner: owner,
+        }
+    }
+    fn f64s(s: &[f64], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Float,
+            _owner: owner,
+        }
+    }
+    fn f32s(s: &[f32], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Real,
+            _owner: owner,
+        }
+    }
+
+    fn is_float(&self) -> bool {
+        matches!(self.kind, WjKind::Float | WjKind::Real)
+    }
+
+    fn as_i64s(&self) -> &[i64] {
+        // SAFETY: addr/len came from a live column slice held by
+        // `owner` (or by the caller's in-memory read guard); the
+        // owner travels with this slice for its whole lifetime and
+        // snapshot storage is read-only for the query's duration.
+        unsafe { std::slice::from_raw_parts(self.addr as *const i64, self.len) }
+    }
+    fn as_i32s(&self) -> &[i32] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const i32, self.len) }
+    }
+    fn as_i16s(&self) -> &[i16] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const i16, self.len) }
+    }
+    fn as_f64s(&self) -> &[f64] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const f64, self.len) }
+    }
+    fn as_f32s(&self) -> &[f32] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const f32, self.len) }
+    }
+
+    /// Integer value at `pos` (`None` on the storage NULL sentinel).
+    fn i128_at(&self, pos: usize) -> Option<i128> {
+        match self.kind {
+            WjKind::Long => {
+                let v = self.as_i64s()[pos];
+                (v != LONG_NULL).then_some(i128::from(v))
+            }
+            WjKind::Int => {
+                let v = self.as_i32s()[pos];
+                (v != i32::MIN).then_some(i128::from(v))
+            }
+            WjKind::Short => {
+                let v = self.as_i16s()[pos];
+                (v != i16::MIN).then_some(i128::from(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// Float value at `pos` (`None` on NaN, the storage NULL).
+    fn f64_at(&self, pos: usize) -> Option<f64> {
+        match self.kind {
+            WjKind::Float => {
+                let v = self.as_f64s()[pos];
+                (!v.is_nan()).then_some(v)
+            }
+            WjKind::Real => {
+                let v = self.as_f32s()[pos];
+                (!v.is_nan()).then_some(f64::from(v))
+            }
+            _ => None,
+        }
+    }
+}
+
+enum WjIndex {
+    Grouped(Arc<crate::attributes::GroupIndex>),
+    Parted(Arc<crate::attributes::PartedIndex>),
+}
+
+struct WjPart {
+    ts: WjSlice,
+    /// Deduped aggregate-argument columns, aligned with the slot list.
+    args: Vec<WjSlice>,
+    index: WjIndex,
+}
+
+/// One contiguous run of a key's right sequence inside a partition.
+enum WjSeg {
+    /// Parted slice: positions `start..start+len`.
+    Contig {
+        part: usize,
+        start: usize,
+        len: usize,
+    },
+    /// Grouped index: `len` row positions at `addr` (owned by `gi`).
+    Gather {
+        part: usize,
+        addr: usize,
+        len: usize,
+        gi: Arc<crate::attributes::GroupIndex>,
+    },
+}
+
+impl WjSeg {
+    fn len(&self) -> usize {
+        match self {
+            WjSeg::Contig { len, .. } | WjSeg::Gather { len, .. } => *len,
+        }
+    }
+    fn loc(&self, within: usize) -> (usize, usize) {
+        match self {
+            WjSeg::Contig { part, start, .. } => (*part, start + within),
+            WjSeg::Gather {
+                part,
+                addr,
+                len,
+                gi,
+            } => {
+                let _keep = gi;
+                // SAFETY: addr/len came from `GroupIndex::positions`
+                // on `gi`, which this segment owns; the index (owned
+                // vec or mmap) lives exactly as long as the segment.
+                let poss = unsafe { std::slice::from_raw_parts(*addr as *const u32, *len) };
+                (*part, poss[within] as usize)
+            }
+        }
+    }
+}
+
+/// Sequential cursor over one key's concatenated segments.
+struct WjCursor<'a> {
+    segs: &'a [WjSeg],
+    seg_i: usize,
+    within: usize,
+}
+
+impl<'a> WjCursor<'a> {
+    fn new(segs: &'a [WjSeg]) -> Self {
+        Self {
+            segs,
+            seg_i: 0,
+            within: 0,
+        }
+    }
+    fn peek_loc(&self) -> Option<(usize, usize)> {
+        self.segs.get(self.seg_i).map(|s| s.loc(self.within))
+    }
+    fn peek_ts(&self, parts: &[WjPart]) -> Option<i64> {
+        self.peek_loc()
+            .map(|(part, pos)| parts[part].ts.as_i64s()[pos])
+    }
+    fn next_loc(&mut self) -> Option<(usize, usize)> {
+        let r = self.peek_loc()?;
+        self.within += 1;
+        if let Some(seg) = self.segs.get(self.seg_i) {
+            if self.within >= seg.len() {
+                self.seg_i += 1;
+                self.within = 0;
+            }
+        }
+        Some(r)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WjVal {
+    I(i128),
+    F(f64),
+}
+
+fn wj_val_cmp(a: WjVal, b: WjVal) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (WjVal::I(x), WjVal::I(y)) => x.cmp(&y),
+        (WjVal::F(x), WjVal::F(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    }
+}
+
+fn wj_value(v: WjVal) -> Result<Value> {
+    match v {
+        // Integer slots only ever widen i16/i32/i64 storage, so this
+        // conversion cannot fail today; error rather than clamp if a
+        // future slot kind ever violates that (no silent truncation).
+        WjVal::I(x) => i64::try_from(x)
+            .map(Value::Long)
+            .map_err(|_| Error::Overflow("window join integer value overflowed i64".into())),
+        WjVal::F(x) => Ok(float_value(x)),
+    }
+}
+
+/// Which sliding kernel an aggregate compiles to (slot = index into
+/// the deduped argument-column list).
+#[derive(Clone, Copy)]
+enum WjSpec {
+    CountStar,
+    CountArg(usize),
+    SumI(usize),
+    SumF(usize),
+    AvgI(usize),
+    AvgF(usize),
+    MinI(usize),
+    MinF(usize),
+    MaxI(usize),
+    MaxF(usize),
+    FirstI(usize),
+    FirstF(usize),
+    LastI(usize),
+    LastF(usize),
+}
+
+/// Append-only deque over a plain `Vec` with a head index:
+/// `push_back`/`pop_back` are sequential writes (cache-friendly,
+/// unlike a ring buffer's wrapped slots) and `pop_front` just
+/// advances the head, compacting occasionally. Same observable
+/// semantics as the `VecDeque` the kernels used before.
+struct WjDq {
+    buf: Vec<(u32, WjVal)>,
+    head: usize,
+}
+
+impl WjDq {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            head: 0,
+        }
+    }
+    fn front(&self) -> Option<&(u32, WjVal)> {
+        self.buf.get(self.head)
+    }
+    fn back(&self) -> Option<&(u32, WjVal)> {
+        if self.head >= self.buf.len() {
+            None
+        } else {
+            self.buf.last()
+        }
+    }
+    fn push_back(&mut self, v: (u32, WjVal)) {
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        }
+        self.buf.push(v);
+    }
+    fn pop_back(&mut self) -> Option<(u32, WjVal)> {
+        if self.head >= self.buf.len() {
+            return None;
+        }
+        let v = self.buf.pop();
+        if self.buf.len() <= self.head {
+            self.buf.clear();
+            self.head = 0;
+        }
+        v
+    }
+    fn pop_front(&mut self) -> Option<(u32, WjVal)> {
+        let v = *self.buf.get(self.head)?;
+        self.head += 1;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 65_536 && self.head * 2 >= self.buf.len() {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        Some(v)
+    }
+}
+
+enum WjKernel {
+    CountStar(u64),
+    CountArg { slot: usize, n: u64 },
+    SumI { slot: usize, sum: i128, n: u64 },
+    SumF { slot: usize, sum: f64, n: u64 },
+    AvgI { slot: usize, sum: i128, n: u64 },
+    AvgF { slot: usize, sum: f64, n: u64 },
+    MinI { slot: usize, dq: WjDq },
+    MinF { slot: usize, dq: WjDq },
+    MaxI { slot: usize, dq: WjDq },
+    MaxF { slot: usize, dq: WjDq },
+    FirstI { slot: usize, q: WjDq },
+    FirstF { slot: usize, q: WjDq },
+    LastI { slot: usize, q: WjDq },
+    LastF { slot: usize, q: WjDq },
+}
+
+fn wj_fresh(spec: &WjSpec) -> WjKernel {
+    match *spec {
+        WjSpec::CountStar => WjKernel::CountStar(0),
+        WjSpec::CountArg(slot) => WjKernel::CountArg { slot, n: 0 },
+        WjSpec::SumI(slot) => WjKernel::SumI { slot, sum: 0, n: 0 },
+        WjSpec::SumF(slot) => WjKernel::SumF {
+            slot,
+            sum: 0.0,
+            n: 0,
+        },
+        WjSpec::AvgI(slot) => WjKernel::AvgI { slot, sum: 0, n: 0 },
+        WjSpec::AvgF(slot) => WjKernel::AvgF {
+            slot,
+            sum: 0.0,
+            n: 0,
+        },
+        WjSpec::MinI(slot) => WjKernel::MinI {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::MinF(slot) => WjKernel::MinF {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::MaxI(slot) => WjKernel::MaxI {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::MaxF(slot) => WjKernel::MaxF {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::FirstI(slot) => WjKernel::FirstI {
+            slot,
+            q: WjDq::new(),
+        },
+        WjSpec::FirstF(slot) => WjKernel::FirstF {
+            slot,
+            q: WjDq::new(),
+        },
+        WjSpec::LastI(slot) => WjKernel::LastI {
+            slot,
+            q: WjDq::new(),
+        },
+        WjSpec::LastF(slot) => WjKernel::LastF {
+            slot,
+            q: WjDq::new(),
+        },
+    }
+}
+
+impl WjKernel {
+    fn add(&mut self, seq: u32, vals: &[Option<WjVal>]) -> Result<()> {
+        use std::cmp::Ordering;
+        match self {
+            WjKernel::CountStar(n) => *n += 1,
+            WjKernel::CountArg { slot, n } => {
+                if vals[*slot].is_some() {
+                    *n += 1;
+                }
+            }
+            WjKernel::SumI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_add(x)
+                        .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                    *n += 1;
+                }
+            }
+            WjKernel::SumF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum += x;
+                    *n += 1;
+                }
+            }
+            WjKernel::AvgI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_add(x)
+                        .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                    *n += 1;
+                }
+            }
+            WjKernel::AvgF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum += x;
+                    *n += 1;
+                }
+            }
+            WjKernel::MinI { slot, dq } | WjKernel::MinF { slot, dq } => {
+                if let Some(v) = vals[*slot] {
+                    while let Some(&(_, back)) = dq.back() {
+                        if wj_val_cmp(back, v) == Ordering::Greater {
+                            dq.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    dq.push_back((seq, v));
+                }
+            }
+            WjKernel::MaxI { slot, dq } | WjKernel::MaxF { slot, dq } => {
+                if let Some(v) = vals[*slot] {
+                    while let Some(&(_, back)) = dq.back() {
+                        if wj_val_cmp(back, v) == Ordering::Less {
+                            dq.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    dq.push_back((seq, v));
+                }
+            }
+            WjKernel::FirstI { slot, q } | WjKernel::LastI { slot, q } => {
+                if let Some(v) = vals[*slot] {
+                    q.push_back((seq, v));
+                }
+            }
+            WjKernel::FirstF { slot, q } | WjKernel::LastF { slot, q } => {
+                if let Some(v) = vals[*slot] {
+                    q.push_back((seq, v));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, seq: u32, vals: &[Option<WjVal>]) -> Result<()> {
+        match self {
+            WjKernel::CountStar(n) => *n = n.saturating_sub(1),
+            WjKernel::CountArg { slot, n } => {
+                if vals[*slot].is_some() {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::SumI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_sub(x)
+                        .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::SumF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum -= x;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::AvgI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_sub(x)
+                        .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::AvgF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum -= x;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::MinI { dq, .. }
+            | WjKernel::MinF { dq, .. }
+            | WjKernel::MaxI { dq, .. }
+            | WjKernel::MaxF { dq, .. } => {
+                if dq.front().map(|&(s, _)| s) == Some(seq) {
+                    dq.pop_front();
+                }
+            }
+            WjKernel::FirstI { q, .. }
+            | WjKernel::FirstF { q, .. }
+            | WjKernel::LastI { q, .. }
+            | WjKernel::LastF { q, .. } => {
+                if q.front().map(|&(s, _)| s) == Some(seq) {
+                    q.pop_front();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, def: &AggregateDef, dict: &SymSnapshot) -> Result<Value> {
+        let kind = match self {
+            WjKernel::CountStar(n) | WjKernel::CountArg { n, .. } => AggKind::Count(*n),
+            WjKernel::SumI { sum, n, .. } => AggKind::SumLong(*sum, *n),
+            WjKernel::SumF { sum, n, .. } => AggKind::SumFloat(*sum, *n),
+            WjKernel::AvgI { sum, n, .. } => AggKind::AvgLong(*sum, *n),
+            WjKernel::AvgF { sum, n, .. } => AggKind::AvgFloat(*sum, *n),
+            WjKernel::MinI { dq, .. } | WjKernel::MinF { dq, .. } => {
+                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)).transpose()?, false)
+            }
+            WjKernel::MaxI { dq, .. } | WjKernel::MaxF { dq, .. } => {
+                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)).transpose()?, true)
+            }
+            WjKernel::FirstI { q, .. } | WjKernel::FirstF { q, .. } => {
+                AggKind::First(q.front().map(|&(_, v)| wj_value(v)).transpose()?)
+            }
+            WjKernel::LastI { q, .. } | WjKernel::LastF { q, .. } => {
+                AggKind::Last(q.back().map(|&(_, v)| wj_value(v)).transpose()?)
+            }
+        };
+        finalize_agg(&AggState { kind, seen: None }, def, dict)
+    }
+}
+
+/// Sweep one key's left rows (sorted by time) over its right sequence
+/// with three sequential cursors (add-by-`hi`, inside-by-`lo`,
+/// remove-to-segment-start). Mirrors `sweep_window_group` semantics.
+#[allow(clippy::too_many_arguments)]
+fn sweep_wj_key(
+    segs: &[WjSeg],
+    parts: &[WjPart],
+    specs: &[WjSpec],
+    nslots: usize,
+    defs: &[AggregateDef],
+    w: &WindowJoinPlan,
+    lefts: &[(i64, u32)],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<(u32, Vec<Value>)>> {
+    let mut kernels: Vec<WjKernel> = specs.iter().map(wj_fresh).collect();
+    let mut vals: Vec<Option<WjVal>> = vec![None; nslots];
+    let mut add_cur = WjCursor::new(segs);
+    let mut in_cur = WjCursor::new(segs);
+    let mut rem_cur = WjCursor::new(segs);
+    let (mut add_n, mut in_n, mut rem_n) = (0usize, 0usize, 0usize);
+    let mut out: Vec<(u32, Vec<Value>)> = Vec::with_capacity(lefts.len());
+    for (li, &(t, lidx)) in lefts.iter().enumerate() {
+        if li & 8191 == 0 {
+            check_token(cancel)?;
+        }
+        let lo_bound = match w.lo_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MIN,
+        };
+        let hi_bound = match w.hi_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MAX,
+        };
+        while let Some(ts) = add_cur.peek_ts(parts) {
+            if ts > hi_bound {
+                break;
+            }
+            if add_n & 8191 == 0 {
+                check_token(cancel)?;
+            }
+            let (part, pos) = add_cur.next_loc().expect("peeked element");
+            for (slot, slice) in parts[part].args.iter().enumerate() {
+                vals[slot] = if slice.is_float() {
+                    slice.f64_at(pos).map(WjVal::F)
+                } else {
+                    slice.i128_at(pos).map(WjVal::I)
+                };
+            }
+            for k in &mut kernels {
+                k.add(add_n as u32, &vals)?;
+            }
+            add_n += 1;
+        }
+        while let Some(ts) = in_cur.peek_ts(parts) {
+            if ts >= lo_bound {
+                break;
+            }
+            in_cur.next_loc();
+            in_n += 1;
+        }
+        let target_l = if w.prevailing && w.lo_offset_ns.is_some() && in_n > 0 {
+            in_n - 1
+        } else {
+            in_n
+        };
+        while rem_n < target_l {
+            let (part, pos) = rem_cur.next_loc().expect("inside element");
+            for (slot, slice) in parts[part].args.iter().enumerate() {
+                vals[slot] = if slice.is_float() {
+                    slice.f64_at(pos).map(WjVal::F)
+                } else {
+                    slice.i128_at(pos).map(WjVal::I)
+                };
+            }
+            for k in &mut kernels {
+                k.remove(rem_n as u32, &vals)?;
+            }
+            rem_n += 1;
+        }
+        let mut row: Vec<Value> = Vec::with_capacity(defs.len());
+        for (k, def) in kernels.iter().zip(defs.iter()) {
+            row.push(k.finalize(def, dict)?);
+        }
+        out.push((lidx, row));
+    }
+    Ok(out)
+}
+
+fn wj_mem_slice(col: &super::catalog::MemColumn, is_float: bool) -> Option<WjSlice> {
+    match (col, is_float) {
+        (super::catalog::MemColumn::Long(v), false) => Some(WjSlice::i64s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Int(v), false) => Some(WjSlice::i32s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Short(v), false) => Some(WjSlice::i16s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Float(v), true) => Some(WjSlice::f64s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Real(v), true) => Some(WjSlice::f32s(v, WjOwner::Mem)),
+        _ => None,
+    }
+}
+
+fn wj_disk_slice(
+    cs: ColumnSlice<'_>,
+    is_float: bool,
+    owner: Arc<crate::Partition>,
+) -> Option<WjSlice> {
+    match (cs, is_float) {
+        (ColumnSlice::Long(s), false) => Some(WjSlice::i64s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Int(s), false) => Some(WjSlice::i32s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Short(s), false) => Some(WjSlice::i16s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Float(s), true) => Some(WjSlice::f64s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Real(s), true) => Some(WjSlice::f32s(s, WjOwner::Disk(owner))),
+        _ => None,
+    }
+}
+
+/// Direct typed WINDOW JOIN over a base-table right side (see the
+/// section comment). `None` declines to the materialised path;
+/// `Some(Err)` propagates a genuine execution error.
+#[allow(clippy::too_many_arguments)]
+fn try_window_join_direct(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    right: &SourcePlan,
+    keys: &[(Expr, Expr)],
+    left_rel: &Relation,
+    lwidth: usize,
+    right_out: &[CombinedColumn],
+    dict: &SymSnapshot,
+    stats: &mut ExecStats,
+) -> Option<Result<Vec<Option<Vec<Value>>>>> {
+    let SourcePlan::Table {
+        name: right_name, ..
+    } = right
+    else {
+        return None;
+    };
+    let w = match plan.source.as_ref().map(|s| s.as_ref()) {
+        Some(SourcePlan::Join {
+            window: Some(w), ..
+        }) => w,
+        _ => return None,
+    };
+    // Inverted bounds decline (the materialised path owns that error).
+    if let (Some(lo), Some(hi)) = (w.lo_offset_ns, w.hi_offset_ns) {
+        if lo > hi {
+            return None;
+        }
+    }
+    if keys.len() != 1 {
+        return None;
+    }
+    let plain = |e: &Expr| match e {
+        Expr::Column { idx, .. } => Some(*idx),
+        _ => None,
+    };
+    let lk = plain(&keys[0].0)?;
+    let rk_combined = plain(&keys[0].1)?;
+    let lt = plain(&w.left_time)?;
+    let rt_combined = plain(&w.right_time)?;
+    if lk >= lwidth || lt >= lwidth || rk_combined < lwidth || rt_combined < lwidth {
+        return None;
+    }
+    let rk = rk_combined - lwidth;
+    let rt = rt_combined - lwidth;
+    if right_out.get(rk).map(|c| c.ty) != Some(SqlType::Symbol)
+        || right_out.get(rt).map(|c| c.ty) != Some(SqlType::Timestamp)
+    {
+        return None;
+    }
+
+    // Aggregate specs + deduped argument slots (plain columns over
+    // integer/float storage only; everything else declines).
+    let mut slots: Vec<(usize, bool)> = Vec::new();
+    let mut specs: Vec<WjSpec> = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        if def.distinct {
+            return None;
+        }
+        let arg_slot =
+            |def: &AggregateDef, slots: &mut Vec<(usize, bool)>| -> Option<(usize, bool)> {
+                let local = plain(def.arg.as_ref()?)?.checked_sub(lwidth)?;
+                let is_float = match right_out.get(local)?.ty {
+                    SqlType::Float | SqlType::Real => true,
+                    SqlType::Short | SqlType::Int | SqlType::Long => false,
+                    _ => return None,
+                };
+                let slot = match slots.iter().position(|&(l, f)| l == local && f == is_float) {
+                    Some(s) => s,
+                    None => {
+                        slots.push((local, is_float));
+                        slots.len() - 1
+                    }
+                };
+                Some((slot, is_float))
+            };
+        match def.func {
+            AggFunc::Count => {
+                if def.star {
+                    specs.push(WjSpec::CountStar);
+                } else {
+                    let (slot, _) = arg_slot(def, &mut slots)?;
+                    specs.push(WjSpec::CountArg(slot));
+                }
+            }
+            AggFunc::Sum => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                if matches!(def.ty, SqlType::Float | SqlType::Real) {
+                    if !is_float {
+                        return None;
+                    }
+                    specs.push(WjSpec::SumF(slot));
+                } else {
+                    if is_float {
+                        return None;
+                    }
+                    specs.push(WjSpec::SumI(slot));
+                }
+            }
+            AggFunc::Avg => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::AvgF(slot)
+                } else {
+                    WjSpec::AvgI(slot)
+                });
+            }
+            AggFunc::Min => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::MinF(slot)
+                } else {
+                    WjSpec::MinI(slot)
+                });
+            }
+            AggFunc::Max => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::MaxF(slot)
+                } else {
+                    WjSpec::MaxI(slot)
+                });
+            }
+            AggFunc::First => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::FirstF(slot)
+                } else {
+                    WjSpec::FirstI(slot)
+                });
+            }
+            AggFunc::Last => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::LastF(slot)
+                } else {
+                    WjSpec::LastI(slot)
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    let handle = match engine.lookup_table(right_name) {
+        Ok(h) => h,
+        Err(_) => return None,
+    };
+    if handle.designated_ts_index() != Some(rt) {
+        return None;
+    }
+    let schema = handle.schema().to_vec();
+    let time_name = schema.get(rt)?.name.clone();
+    if schema[rt].ty != ColumnType::Timestamp {
+        return None;
+    }
+    let key_name = schema.get(rk)?.name.clone();
+    if schema[rk].ty != ColumnType::Symbol {
+        return None;
+    }
+    for &(local, is_float) in &slots {
+        let ok = match schema.get(local).map(|c| c.ty) {
+            Some(ColumnType::Long | ColumnType::Int | ColumnType::Short) => !is_float,
+            Some(ColumnType::Float | ColumnType::Real) => is_float,
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    // Cancellation must win even when no left row ends up keyed (the
+    // counting/sweep loops below would otherwise never observe it and
+    // the query would return rows after its deadline).
+    if let Err(e) = stats.check_cancel() {
+        return Some(Err(e));
+    }
+    // The symbol-id scatter allocates O(dict) vectors; with a huge
+    // shared dictionary but a tiny left side that is pure waste (the
+    // materialised path groups by hash map instead). Decline rather
+    // than allocate tens of MB for a handful of rows. The absolute
+    // cap additionally bounds the scatter to ~80 MB worst case.
+    if dict.len() > (1 << 22)
+        || left_rel.len > u32::MAX as usize
+        || (dict.len() > (1 << 20) && dict.len() > left_rel.len.saturating_mul(8))
+    {
+        return None;
+    }
+
+    // Left key/time columns as raw typed vectors.
+    let key_col: &[u32] = match left_rel.cols.get(lk) {
+        Some(RelCol::Symbol(v)) if v.len() == left_rel.len => v,
+        _ => return None,
+    };
+    enum TimeCol<'a> {
+        Ts(&'a [i64]),
+        Long(&'a [i64]),
+    }
+    let time_col = match left_rel.cols.get(lt) {
+        Some(RelCol::Timestamp(v)) if v.len() == left_rel.len => TimeCol::Ts(v),
+        Some(RelCol::Long(v)) if v.len() == left_rel.len => TimeCol::Long(v),
+        _ => return None,
+    };
+    let left_time_at = |i: usize| -> Option<i64> {
+        let v = match &time_col {
+            TimeCol::Ts(v) | TimeCol::Long(v) => v[i],
+        };
+        (v != i64::MIN).then_some(v)
+    };
+
+    // Right partitions as borrowed slices + indexes.
+    let dates = match handle.list_dates() {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let mem_guard;
+    let mut parts: Vec<WjPart> = Vec::new();
+    // Total right rows across partitions: the per-key sweep sequence
+    // numbers rows with a `u32`, so decline rather than wrap them.
+    let mut total_right_rows: usize = 0;
+    if handle.is_in_memory() {
+        mem_guard = handle.mem_guard();
+        let guard = mem_guard.as_ref()?;
+        for date in &dates {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+            // A listed date missing under the guard means the
+            // snapshot moved under us; decline instead of silently
+            // dropping that partition's right rows.
+            let columns = guard.get(date)?;
+            let ts_vec = match columns.get(rt) {
+                Some(super::catalog::MemColumn::Timestamp(v)) => v,
+                _ => return None,
+            };
+            let rows = ts_vec.len();
+            total_right_rows = match total_right_rows.checked_add(rows) {
+                Some(t) if t <= u32::MAX as usize => t,
+                _ => return None,
+            };
+            if ts_vec.contains(&TIMESTAMP_NULL) {
+                return None;
+            }
+            // Group-index positions are bounded by the symbol column;
+            // it must agree with the timestamp column's row count or
+            // positions could walk off the ts/argument slices.
+            match columns.get(rk) {
+                Some(super::catalog::MemColumn::Symbol(symbols)) if symbols.len() == rows => {}
+                _ => return None,
+            }
+            let sorted_whole = handle.mem_sorted_flag(*date);
+            let pi = if !sorted_whole {
+                match (handle.cluster_col_idx(), handle.parted_index_for(*date)) {
+                    (Some(cidx), Ok(Some(pi)))
+                        if Some(cidx) == Some(rk) && pi.body_rows() == rows =>
+                    {
+                        Some(pi)
+                    }
+                    (_, Err(_)) => return None,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if !sorted_whole && pi.is_none() {
+                return None;
+            }
+            let index = if let Some(pi) = pi {
+                WjIndex::Parted(pi)
+            } else {
+                let gi = match columns.get(rk) {
+                    Some(super::catalog::MemColumn::Symbol(symbols)) => {
+                        handle.mem_group_index(*date, rk, symbols)
+                    }
+                    _ => return None,
+                }?;
+                WjIndex::Grouped(gi)
+            };
+            let mut arg_slices: Vec<WjSlice> = Vec::with_capacity(slots.len());
+            for &(local, is_float) in &slots {
+                let s = wj_mem_slice(columns.get(local)?, is_float)?;
+                if s.len < rows {
+                    return None;
+                }
+                arg_slices.push(s);
+            }
+            parts.push(WjPart {
+                ts: WjSlice::i64s(ts_vec, WjOwner::Mem),
+                args: arg_slices,
+                index,
+            });
+        }
+    } else {
+        mem_guard = None;
+        for snap in handle.disk_snapshots_grouped(&dates) {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+            let snap = match snap {
+                Ok(s) => s,
+                Err(_) => return None,
+            };
+            // Tombstoned rows are invisible to the direct path (the
+            // grouped/parted indexes address physical rows).
+            if snap
+                .deleted
+                .as_ref()
+                .is_some_and(|d| d.any_deleted_in(0..snap.row_count))
+            {
+                return None;
+            }
+            let part = &snap.partition;
+            let rows = match part.row_count() {
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            total_right_rows = match total_right_rows.checked_add(rows) {
+                Some(t) if t <= u32::MAX as usize => t,
+                _ => return None,
+            };
+            let sorted_whole = match part.sorted_attr(&time_name) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let pi = if !sorted_whole {
+                match part.parted_index(&key_name) {
+                    Ok(Some(pi)) if pi.body_rows() == rows => Some(pi),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if !sorted_whole && pi.is_none() {
+                return None;
+            }
+            let index = if let Some(pi) = pi {
+                WjIndex::Parted(pi)
+            } else {
+                match part.group_index(&key_name) {
+                    Ok(gi) => WjIndex::Grouped(gi),
+                    Err(_) => return None,
+                }
+            };
+            let ts_full = match part.timestamp_column(&time_name) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            if ts_full.len() < rows {
+                return None;
+            }
+            if ts_full[..rows].contains(&TIMESTAMP_NULL) {
+                return None;
+            }
+            let mut arg_slices: Vec<WjSlice> = Vec::with_capacity(slots.len());
+            for &(local, is_float) in &slots {
+                let cs = match part.column(&schema[local].name) {
+                    Ok(c) => c,
+                    Err(_) => return None,
+                };
+                let s = wj_disk_slice(cs, is_float, Arc::clone(part))?;
+                if s.len < rows {
+                    return None;
+                }
+                arg_slices.push(s);
+            }
+            parts.push(WjPart {
+                ts: WjSlice::i64s(&ts_full[..rows], WjOwner::Disk(Arc::clone(part))),
+                args: arg_slices,
+                index,
+            });
+        }
+    }
+    let _ = &mem_guard;
+
+    // Group valid left rows by symbol id (counting scatter; rows
+    // arrive in left-relation order within each key).
+    let dict_len = dict.len();
+    let n = left_rel.len;
+    let mut counts: Vec<u32> = vec![0; dict_len];
+    for (i, &sid) in key_col.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+        }
+        if sid == SYMBOL_NULL {
+            continue;
+        }
+        if left_time_at(i).is_none() {
+            continue;
+        }
+        let c = counts.get_mut(sid as usize)?;
+        *c += 1;
+    }
+    let mut offsets: Vec<usize> = Vec::with_capacity(dict_len + 1);
+    let mut total = 0usize;
+    for &c in &counts {
+        offsets.push(total);
+        total += c as usize;
+    }
+    offsets.push(total);
+    let mut flat: Vec<(i64, u32)> = vec![(0, 0); total];
+    let mut cursor: Vec<usize> = offsets[..dict_len].to_vec();
+    for (i, &sid) in key_col.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+        }
+        if sid == SYMBOL_NULL {
+            continue;
+        }
+        let Some(t) = left_time_at(i) else {
+            continue;
+        };
+        let at = cursor[sid as usize];
+        flat[at] = (t, i as u32);
+        cursor[sid as usize] += 1;
+    }
+    let distinct: Vec<u32> = counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(s, _)| s as u32)
+        .collect();
+
+    // Sweep each key in parallel; results are per left row, so the
+    // thread count cannot change them.
+    let cancel_token = stats.cancel_token.clone();
+    let defs: &[AggregateDef] = &plan.aggregates;
+    let nslots = slots.len();
+    let per_key: Vec<Vec<(u32, Vec<Value>)>> = match distinct
+        .par_iter()
+        .map(|&sid| -> Result<Vec<(u32, Vec<Value>)>> {
+            let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
+            let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
+            for (pi, part) in parts.iter().enumerate() {
+                match &part.index {
+                    WjIndex::Grouped(gi) => {
+                        let poss = gi.positions(sid);
+                        if !poss.is_empty() {
+                            segs.push(WjSeg::Gather {
+                                part: pi,
+                                addr: poss.as_ptr() as usize,
+                                len: poss.len(),
+                                gi: Arc::clone(gi),
+                            });
+                        }
+                    }
+                    WjIndex::Parted(pi2) => {
+                        let r = pi2.slice(sid);
+                        if !r.is_empty() {
+                            segs.push(WjSeg::Contig {
+                                part: pi,
+                                start: r.start,
+                                len: r.end - r.start,
+                            });
+                        }
+                    }
+                }
+            }
+            if seg_slice.windows(2).all(|w| w[0].0 <= w[1].0) {
+                sweep_wj_key(
+                    &segs,
+                    &parts,
+                    &specs,
+                    nslots,
+                    defs,
+                    w,
+                    seg_slice,
+                    dict,
+                    cancel_token.as_deref(),
+                )
+            } else {
+                let mut owned: Vec<(i64, u32)> = seg_slice.to_vec();
+                owned.sort_unstable();
+                sweep_wj_key(
+                    &segs,
+                    &parts,
+                    &specs,
+                    nslots,
+                    defs,
+                    w,
+                    &owned,
+                    dict,
+                    cancel_token.as_deref(),
+                )
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+    {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut agg_results: Vec<Option<Vec<Value>>> = vec![None; n];
+    for res in per_key {
+        for (li, vals) in res {
+            agg_results[li as usize] = Some(vals);
+        }
+    }
+    Some(Ok(agg_results))
 }
 
 /// Direct ASOF path over a base-table right side: per left row, binary
@@ -26553,7 +30136,7 @@ fn try_execute_join_streaming(
     else {
         return None;
     };
-    if *join_type == JoinType::Asof {
+    if *join_type == JoinType::Asof || *join_type == JoinType::Window {
         return None;
     }
     if *join_type == JoinType::Cross {
@@ -26610,7 +30193,7 @@ fn try_execute_join_streaming(
             (None, Some(rn)) => (false, rn, left.as_ref()),
             (None, None) => return None,
         },
-        JoinType::Cross | JoinType::Asof => return None,
+        JoinType::Cross | JoinType::Asof | JoinType::Window => return None,
     };
 
     let handle = engine.lookup_table(&probe_name).ok()?;
@@ -27216,6 +30799,10 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
             _ => out.push(i64::MIN),
         },
         GatheredCol::Text(out) => out.push(None),
+        GatheredCol::Uuid(out) => match slice {
+            Some(ColumnSlice::Uuid(v)) => out.push(v.get(pos).copied().filter(|u| !u.is_null())),
+            _ => out.push(None),
+        },
         GatheredCol::Numeric(out) => {
             let v = match slice {
                 Some(ColumnSlice::Numeric8 { coeff, scale }) => coeff
@@ -27268,6 +30855,7 @@ fn try_execute_asof_streaming_agg(
         output,
         tolerance_ns,
         strict,
+        window: _,
     } = source.as_ref()
     else {
         return None;
@@ -28369,7 +31957,7 @@ impl SelectStreamScanner {
             })
             .collect();
         let conjuncts = where_conjuncts(&plan);
-        let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
+        let (sels, sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
             .iter()
             .zip(scanned_dates.iter())
             .map(|(source, date)| {
@@ -28387,20 +31975,13 @@ impl SelectStreamScanner {
                 )
             })
             .unzip();
-        // Tombstones inside a selection widen it to the full partition
-        // range and clear the enforced mask, exactly as in execute_select.
-        for ((sel, mask), source) in sels
-            .iter_mut()
-            .zip(sel_masks.iter_mut())
-            .zip(sources.iter())
-        {
-            if selection_intersects_deleted(source, sel) {
-                *sel = SourceSelection::Range(0..source.row_count());
-                for m in mask.iter_mut() {
-                    *m = false;
-                }
-            }
-        }
+        // Tombstones inside a selection do not widen it (design
+        // section 19): this scanner applies no top-k trim, and
+        // `run_select`'s Range tasks carry the deleted state while
+        // Positions tasks pre-filter tombstoned positions, exactly
+        // as in the materialised executor. Narrow selections
+        // (grouped-symbol gathers, parted slices, ts ranges) stay
+        // narrow; the masked kernels decide every gathered row.
         let mut plan = plan;
         if all_conjuncts_enforced(&plan, &conjuncts, &sel_masks, false) {
             plan.where_expr = None;
@@ -29540,11 +33121,649 @@ mod tests {
             vec![vec![tomb_some(&expected_sum.to_string())]],
             "sum(px) full scan must skip tombstones, keep appended tail"
         );
-        // A fused predicate with tombstones present still materialises
-        // the tri mask and returns the correct live subset.
+        // A fused predicate with tombstones present runs through the
+        // PredDeleted word kernels and returns the correct live subset.
         assert_eq!(
             tomb_text(&engine, "SELECT count(*), sum(px) FROM t WHERE px >= 30.0"),
             vec![vec![tomb_some("11"), tomb_some("385")]]
+        );
+    }
+
+    #[test]
+    fn tombstone_differential_random_deletes_all_shapes() {
+        // Differential coverage for the word-at-a-time tombstone
+        // kernels (design section 19): random tombstones (seeded,
+        // forced 64-row word boundaries included) over a typed
+        // table with NULLs and narrow/numeric columns, asserted
+        // shape-by-shape against a logical model built from the
+        // pre-delete capture — filtered (fused + tri), unfiltered,
+        // grouped, SAMPLE BY, ASOF, LATEST ON, window, COPY TO
+        // (streaming scanner) and sealed-clustered selections.
+        #[derive(Clone)]
+        struct Row {
+            ts: String,
+            sym: String,
+            px: Option<i64>,
+            qty: Option<i64>,
+            s: Option<i64>,
+            iv: Option<i64>,
+            r: Option<f64>,
+            amt_cents: Option<i64>,
+            flag: bool,
+            raw: Vec<Option<String>>,
+        }
+        fn parse_cents(text: &str) -> i64 {
+            let (neg, t) = match text.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, text),
+            };
+            let (dollars, frac) = match t.split_once('.') {
+                Some((d, f)) => (d, f),
+                None => (t, ""),
+            };
+            let mut cents: i64 = dollars.parse().unwrap_or(0) * 100;
+            let mut f = frac.to_string();
+            while f.len() < 2 {
+                f.push('0');
+            }
+            cents += f[..2].parse::<i64>().unwrap_or(0);
+            if neg {
+                -cents
+            } else {
+                cents
+            }
+        }
+        fn fmt_num(v: f64) -> String {
+            if v == v.trunc() && v.abs() < 9.0e15 {
+                format!("{}", v as i64)
+            } else {
+                format!("{v}")
+            }
+        }
+        fn opt_i64(cell: &Option<String>) -> Option<i64> {
+            cell.as_deref().map(|t| t.parse::<f64>().unwrap() as i64)
+        }
+        fn opt_f64(cell: &Option<String>) -> Option<f64> {
+            cell.as_deref().map(|t| t.parse::<f64>().unwrap())
+        }
+
+        const N: usize = 700;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let captured: Vec<Vec<Option<String>>>;
+        let quote_capture: Vec<Vec<Option<String>>>;
+        let sealed_capture: Vec<Vec<Option<String>>>;
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+                 s SMALLINT, iv INTEGER, r REAL, amt NUMERIC(10,2), flag BOOLEAN)",
+            );
+            let syms = ["AAA", "BBB", "CCC"];
+            let mut values = String::new();
+            for i in 0..N {
+                let sec = i * 37;
+                let px = if i % 89 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}.0", (i * 37) % 500)
+                };
+                let qty = if i % 83 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", (i * 13) % 1000)
+                };
+                let s = if i % 79 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", ((i * 29) % 200) as i64 - 100)
+                };
+                let iv = if i % 71 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", ((i * 41) % 100_000) as i64 - 50_000)
+                };
+                let r = if i % 73 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("{}", (((i * 17) % 200) as i64 - 50) as f64 / 4.0)
+                };
+                let cents = ((i * 7) % 1000) as i64 - 200;
+                let amt = format!(
+                    "{}{}.{:02}",
+                    if cents < 0 { "-" } else { "" },
+                    cents.abs() / 100,
+                    cents.abs() % 100
+                );
+                values.push_str(&format!(
+                    "('2026-12-11 {:02}:{:02}:{:02}', '{}', {px}, {qty}, {s}, {iv}, {r}, {amt}, {}),",
+                    sec / 3600,
+                    (sec / 60) % 60,
+                    sec % 60,
+                    syms[i % 3],
+                    i % 5 < 2,
+                ));
+            }
+            values.pop();
+            tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+            captured = tomb_text(
+                &engine,
+                "SELECT ts, sym, px, qty, s, iv, r, amt, flag FROM t",
+            );
+            assert_eq!(captured.len(), N);
+
+            tomb_ok(
+                &engine,
+                "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE)",
+            );
+            let mut qvalues = String::new();
+            for i in 0..120 {
+                let sec = i * 120;
+                qvalues.push_str(&format!(
+                    "('2026-12-11 {:02}:{:02}:{:02}', '{}', {}.0),",
+                    sec / 3600,
+                    (sec / 60) % 60,
+                    sec % 60,
+                    syms[i % 3],
+                    i * 3,
+                ));
+            }
+            qvalues.pop();
+            tomb_ok(&engine, &format!("INSERT INTO quotes VALUES {qvalues}"));
+            quote_capture = tomb_text(&engine, "SELECT ts, sym, bid FROM quotes");
+            assert_eq!(quote_capture.len(), 120);
+
+            tomb_ok(
+                &engine,
+                "CREATE TABLE c (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) \
+                 CLUSTER BY (sym)",
+            );
+            let mut cvalues = String::new();
+            for i in 0..260 {
+                let sec = i * 61;
+                cvalues.push_str(&format!(
+                    "('2026-12-11 {:02}:{:02}:{:02}', '{}', {}.0, {}),",
+                    sec / 3600,
+                    (sec / 60) % 60,
+                    sec % 60,
+                    syms[i % 3],
+                    (i * 11) % 400,
+                    i % 500,
+                ));
+            }
+            cvalues.pop();
+            tomb_ok(&engine, &format!("INSERT INTO c VALUES {cvalues}"));
+            tomb_ok(&engine, "SEAL TABLE c FOR DATE '2026-12-11'");
+            sealed_capture = tomb_text(&engine, "SELECT ts, sym, px, qty FROM c");
+            assert_eq!(sealed_capture.len(), 260);
+        }
+
+        let rows: Vec<Row> = captured
+            .iter()
+            .map(|raw| Row {
+                ts: raw[0].clone().expect("ts"),
+                sym: raw[1].clone().expect("sym"),
+                px: opt_i64(&raw[2]),
+                qty: opt_i64(&raw[3]),
+                s: opt_i64(&raw[4]),
+                iv: opt_i64(&raw[5]),
+                r: opt_f64(&raw[6]),
+                amt_cents: raw[7].as_deref().map(parse_cents),
+                flag: matches!(raw[8].as_deref(), Some("t" | "true" | "TRUE" | "True")),
+                raw: raw.clone(),
+            })
+            .collect();
+        let mut lcg: u64 = 0xC0FF_EE12_3456;
+        let mut next_rand = move || {
+            lcg ^= lcg << 13;
+            lcg ^= lcg >> 7;
+            lcg ^= lcg << 17;
+            lcg
+        };
+        let boundary = [0usize, 1, 63, 64, 65, 127, 128, 191, 192, 255, 699];
+        let deleted: Vec<usize> = (0..N)
+            .filter(|&i| next_rand() % 5 < 2 || boundary.contains(&i))
+            .collect();
+        let live: Vec<Row> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !deleted.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+        assert!(!live.is_empty() && deleted.len() > 100);
+
+        let qdeleted: Vec<usize> = (0..120).filter(|_| next_rand() % 3 == 0).collect();
+        let qrows: Vec<(String, String, Option<String>)> = quote_capture
+            .iter()
+            .map(|raw| {
+                (
+                    raw[0].clone().expect("qts"),
+                    raw[1].clone().expect("qsym"),
+                    raw[2].clone(),
+                )
+            })
+            .collect();
+        let live_quotes: Vec<&(String, String, Option<String>)> = qrows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !qdeleted.contains(i))
+            .map(|(_, q)| q)
+            .collect();
+
+        let sealed_rows: Vec<Row> = sealed_capture
+            .iter()
+            .map(|raw| Row {
+                ts: raw[0].clone().expect("ts"),
+                sym: raw[1].clone().expect("sym"),
+                px: opt_i64(&raw[2]),
+                qty: opt_i64(&raw[3]),
+                s: None,
+                iv: None,
+                r: None,
+                amt_cents: None,
+                flag: false,
+                raw: raw.clone(),
+            })
+            .collect();
+        let cdeleted: Vec<usize> = (0..260)
+            .filter(|&i| next_rand() % 5 < 2 || [0usize, 63, 64, 127, 128, 259].contains(&i))
+            .collect();
+        let sealed_live: Vec<Row> = sealed_rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !cdeleted.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+
+        tomb_write(&root, "2026.12.11", "t", 970, N, &deleted);
+        tomb_write(&root, "2026.12.11", "quotes", 971, 120, &qdeleted);
+        tomb_write(&root, "2026.12.11", "c", 972, 260, &cdeleted);
+
+        let eng = std::sync::Arc::new(crate::Engine::open(&root).expect("reopen tombstoned"));
+
+        // Plain storage-order scan: exact text-row equality.
+        assert_eq!(
+            tomb_text(&eng, "SELECT ts, sym, px, qty, s, iv, r, amt, flag FROM t"),
+            live.iter().map(|r| r.raw.clone()).collect::<Vec<_>>(),
+            "plain scan"
+        );
+
+        // Aggregate helper over a predicate-filtered live set.
+        let agg_expected = |pred: &dyn Fn(&Row) -> bool| -> Vec<Option<String>> {
+            let sel: Vec<&Row> = live.iter().filter(|r| pred(r)).collect();
+            let sum_i = |get: &dyn Fn(&Row) -> Option<i64>| -> Option<String> {
+                if sel.iter().any(|r| get(r).is_some()) {
+                    Some(sel.iter().filter_map(|r| get(r)).sum::<i64>().to_string())
+                } else {
+                    None
+                }
+            };
+            let sum_r = if sel.iter().any(|r| r.r.is_some()) {
+                Some(fmt_num(sel.iter().filter_map(|r| r.r).sum()))
+            } else {
+                None
+            };
+            vec![
+                tomb_some(&sel.len().to_string()),
+                sum_i(&|r: &Row| r.px),
+                sum_i(&|r: &Row| r.qty),
+                sum_i(&|r: &Row| r.s),
+                sum_i(&|r: &Row| r.iv),
+                sum_r,
+            ]
+        };
+        let agg_sql = "SELECT count(*), sum(px), sum(qty), sum(s), sum(iv), sum(r) FROM t";
+        let p_true: &dyn Fn(&Row) -> bool = &|_| true;
+        let p_px_lt: &dyn Fn(&Row) -> bool = &|r: &Row| r.px.is_some_and(|v| v < 25);
+        let p_qty_ge: &dyn Fn(&Row) -> bool = &|r: &Row| r.qty.is_some_and(|v| v >= 500);
+        let p_sym: &dyn Fn(&Row) -> bool = &|r: &Row| r.sym == "BBB";
+        let p_s_lt: &dyn Fn(&Row) -> bool = &|r: &Row| r.s.is_some_and(|v| v < 0);
+        let p_r_ge: &dyn Fn(&Row) -> bool = &|r: &Row| r.r.is_some_and(|v| v >= 5.0);
+        let p_amt_gt: &dyn Fn(&Row) -> bool = &|r: &Row| r.amt_cents.is_some_and(|v| v > 500);
+        let p_flag: &dyn Fn(&Row) -> bool = &|r: &Row| r.flag;
+        let p_conj: &dyn Fn(&Row) -> bool =
+            &|r: &Row| r.px.is_some_and(|v| v >= 10) && r.qty.is_some_and(|v| v < 900);
+        for (label, sql, pred) in [
+            ("no-where full scan", agg_sql.to_string(), p_true),
+            (
+                "fused f64 lt",
+                format!("{agg_sql} WHERE px < 25.0"),
+                p_px_lt,
+            ),
+            (
+                "fused i64 gte",
+                format!("{agg_sql} WHERE qty >= 500"),
+                p_qty_ge,
+            ),
+            (
+                "fused sym eq",
+                format!("{agg_sql} WHERE sym = 'BBB'"),
+                p_sym,
+            ),
+            ("tri smallint lt", format!("{agg_sql} WHERE s < 0"), p_s_lt),
+            ("real gte", format!("{agg_sql} WHERE r >= 5.0"), p_r_ge),
+            (
+                "numeric gt",
+                format!("{agg_sql} WHERE amt > 5.00"),
+                p_amt_gt,
+            ),
+            (
+                "fused bool eq",
+                format!("{agg_sql} WHERE flag = true"),
+                p_flag,
+            ),
+            (
+                "tri conjunct",
+                format!("{agg_sql} WHERE px >= 10.0 AND qty < 900"),
+                p_conj,
+            ),
+        ] {
+            assert_eq!(
+                tomb_text(&eng, &sql),
+                vec![agg_expected(pred)],
+                "{label}: {sql}"
+            );
+        }
+        // NULL-aware counts over the tombstoned set.
+        let null_px = live.iter().filter(|r| r.px.is_none()).count();
+        assert_eq!(
+            tomb_text(&eng, "SELECT count(*) FROM t WHERE px IS NULL"),
+            vec![vec![tomb_some(&null_px.to_string())]],
+            "px IS NULL count"
+        );
+        let null_qty_filtered = live
+            .iter()
+            .filter(|r| r.qty.is_none() && r.px.is_some_and(|v| v >= 100))
+            .count();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT count(*) FROM t WHERE qty IS NULL AND px >= 100.0"
+            ),
+            vec![vec![tomb_some(&null_qty_filtered.to_string())]],
+            "qty IS NULL + fused conjunct count"
+        );
+
+        // Grouped aggregates.
+        let mut grouped: std::collections::BTreeMap<String, (usize, i64, i64)> =
+            std::collections::BTreeMap::new();
+        for r in &live {
+            let e = grouped.entry(r.sym.clone()).or_default();
+            e.0 += 1;
+            e.1 += r.px.unwrap_or(0);
+            e.2 += r.qty.unwrap_or(0);
+        }
+        let grouped_expected: Vec<Vec<Option<String>>> = grouped
+            .iter()
+            .map(|(sym, (c, spx, sq))| {
+                vec![
+                    tomb_some(sym),
+                    tomb_some(&c.to_string()),
+                    tomb_some(&spx.to_string()),
+                    tomb_some(&sq.to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT sym, count(*), sum(px), sum(qty) FROM t GROUP BY sym ORDER BY sym"
+            ),
+            grouped_expected,
+            "grouped"
+        );
+
+        // SAMPLE BY 1h bucket sums.
+        let bucket_of = |ts: &str| format!("{}:00:00.000000", &ts[..13]);
+        let mut sampled: std::collections::BTreeMap<(String, String), (usize, i64)> =
+            std::collections::BTreeMap::new();
+        for r in &live {
+            let e = sampled
+                .entry((bucket_of(&r.ts), r.sym.clone()))
+                .or_default();
+            e.0 += 1;
+            e.1 += r.px.unwrap_or(0);
+        }
+        let sampled_expected: Vec<Vec<Option<String>>> = sampled
+            .iter()
+            .map(|((b, sym), (c, spx))| {
+                vec![
+                    tomb_some(b),
+                    tomb_some(sym),
+                    tomb_some(&c.to_string()),
+                    tomb_some(&spx.to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT ts, sym, COUNT(*), SUM(px) FROM t SAMPLE BY 1h ORDER BY ts, sym"
+            ),
+            sampled_expected,
+            "sample by"
+        );
+
+        // LATEST ON: newest live row per symbol (ts text sorts).
+        let mut latest: std::collections::BTreeMap<String, &Row> =
+            std::collections::BTreeMap::new();
+        for r in &live {
+            let upd = latest
+                .get(&r.sym)
+                .is_none_or(|cur| r.ts.as_str() > cur.ts.as_str());
+            if upd {
+                latest.insert(r.sym.clone(), r);
+            }
+        }
+        let latest_expected: Vec<Vec<Option<String>>> = latest
+            .iter()
+            .map(|(sym, r)| vec![tomb_some(sym), r.raw[2].clone(), r.raw[3].clone()])
+            .collect();
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT sym, px, qty FROM t LATEST ON ts PARTITION BY sym ORDER BY sym"
+            ),
+            latest_expected,
+            "latest on"
+        );
+
+        // Window lag walks live rows only.
+        let mut win_rows: Vec<&Row> = live.iter().collect();
+        win_rows.sort_by(|a, b| a.sym.cmp(&b.sym).then_with(|| a.ts.cmp(&b.ts)));
+        let mut window_expected: Vec<Vec<Option<String>>> = Vec::new();
+        let mut prev: Option<(String, Option<String>)> = None;
+        for r in &win_rows {
+            let lag = match &prev {
+                Some((psym, ppx)) if *psym == r.sym => ppx.clone(),
+                _ => None,
+            };
+            window_expected.push(vec![tomb_some(&r.sym), r.raw[2].clone(), lag]);
+            prev = Some((r.sym.clone(), r.raw[2].clone()));
+        }
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT sym, px, lag(px) OVER (PARTITION BY sym ORDER BY ts) AS l \
+                 FROM t ORDER BY sym, ts"
+            ),
+            window_expected,
+            "window lag"
+        );
+
+        // ASOF: each live trade takes the newest live quote at or
+        // before its ts (same symbol), NULL when none exists.
+        let mut asof_expected: Vec<Vec<Option<String>>> = Vec::new();
+        let mut trades_sorted: Vec<&Row> = live.iter().collect();
+        trades_sorted.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.sym.cmp(&b.sym)));
+        for t in &trades_sorted {
+            let best = live_quotes
+                .iter()
+                .filter(|q| q.1 == t.sym && q.0.as_str() <= t.ts.as_str())
+                .max_by(|a, b| a.0.cmp(&b.0));
+            asof_expected.push(vec![tomb_some(&t.sym), best.and_then(|q| q.2.clone())]);
+        }
+        assert_eq!(
+            tomb_text(
+                &eng,
+                "SELECT t.sym, q.bid FROM t ASOF JOIN quotes q ON (t.sym = q.sym) \
+                 ORDER BY t.ts, t.sym"
+            ),
+            asof_expected,
+            "asof"
+        );
+
+        // COPY TO shape: the streaming CopyOutScanner (tiny chunks
+        // force range boundaries) over a symbol-filtered scan must
+        // emit exactly the live matching rows in storage order.
+        {
+            let (plan, dict, now_ns) =
+                stream_select_plan(&eng, "SELECT ts, sym, px, qty FROM t WHERE sym = 'BBB'");
+            let mut scanner = CopyOutScanner::new(eng.clone(), plan, dict, now_ns, None, 7)
+                .expect("copy scanner");
+            let mut streamed: Vec<Vec<Option<String>>> = Vec::new();
+            while let Some(rs) = scanner.next_chunk().expect("copy chunk") {
+                streamed.extend(rs.to_text_rows());
+            }
+            let copy_expected: Vec<Vec<Option<String>>> = live
+                .iter()
+                .filter(|r| r.sym == "BBB")
+                .map(|r| r.raw[..4].to_vec())
+                .collect();
+            assert_eq!(streamed, copy_expected, "copy-to streaming scan");
+        }
+
+        // Sealed clustered table: parted selections must stay
+        // correct (and narrow) under tombstones.
+        let sealed_bbb: Vec<&Row> = sealed_live.iter().filter(|r| r.sym == "BBB").collect();
+        assert_eq!(
+            tomb_text(&eng, "SELECT count(*), sum(px) FROM c WHERE sym = 'BBB'"),
+            vec![vec![
+                tomb_some(&sealed_bbb.len().to_string()),
+                tomb_some(
+                    &sealed_bbb
+                        .iter()
+                        .filter_map(|r| r.px)
+                        .sum::<i64>()
+                        .to_string()
+                ),
+            ]],
+            "sealed sym-filtered aggregate"
+        );
+        let mut aaa_px: Vec<Option<String>> = sealed_live
+            .iter()
+            .filter(|r| r.sym == "AAA")
+            .map(|r| r.raw[2].clone())
+            .collect();
+        aaa_px.sort_by_key(|c| opt_i64(c).unwrap_or(0));
+        let aaa_expected: Vec<Vec<Option<String>>> = aaa_px.into_iter().map(|c| vec![c]).collect();
+        assert_eq!(
+            tomb_text(&eng, "SELECT px FROM c WHERE sym = 'AAA' ORDER BY px"),
+            aaa_expected,
+            "sealed sym-filtered rows"
+        );
+        assert_eq!(
+            tomb_text(&eng, "SELECT ts, sym, px, qty FROM c"),
+            sealed_live
+                .iter()
+                .map(|r| r.raw.clone())
+                .collect::<Vec<_>>(),
+            "sealed plain scan"
+        );
+    }
+
+    #[test]
+    fn delete_scan_parallel_chunks_matches_expected_counts() {
+        // The parallel DELETE scan (section 19) spans more than one
+        // CHUNK_ROWS chunk: newly counts must exclude rows already
+        // tombstoned by a successor merge, and the multi-chunk
+        // bitmap must land on exactly the modelled live set.
+        const N: usize = 300_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            tomb_ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            );
+        }
+        {
+            let db = crate::Database::open(&root).expect("bulk db");
+            let ids: Vec<u32> = (0..100)
+                .map(|s| db.intern_symbol(&format!("S{s:04}")).expect("intern"))
+                .collect();
+            let date = crate::Date::parse("2026.12.11").expect("date");
+            let mut handle = db.table("t").expect("table");
+            let mut done = 0usize;
+            while done < N {
+                let take = 50_000usize.min(N - done);
+                let ts: Vec<i64> = (0..take)
+                    .map(|j| 1_767_000_000_000_000_000i64 + (done + j) as i64 * 1_000_000)
+                    .collect();
+                let sy: Vec<u32> = (0..take).map(|j| ids[(done + j) % 100]).collect();
+                let px: Vec<f64> = (0..take).map(|j| ((done + j) % 1000) as f64).collect();
+                handle
+                    .append(
+                        date,
+                        crate::Batch::new(vec![
+                            crate::ColumnData::Timestamp(ts),
+                            crate::ColumnData::Symbol(sy),
+                            crate::ColumnData::Float(px),
+                        ]),
+                    )
+                    .expect("append");
+                done += take;
+            }
+            handle.flush().expect("flush");
+        }
+        let engine = crate::Engine::open(&root).expect("open delete");
+        let expect_lt = |limit: usize| (0..N).filter(|i| i % 1000 < limit).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px < 250.0"),
+            expect_lt(250),
+            "first delete newly count"
+        );
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px < 500.0"),
+            expect_lt(500) - expect_lt(250),
+            "successor excludes already-tombstoned rows"
+        );
+        let live_count = (0..N).filter(|i| i % 1000 >= 500).count();
+        let live_sum: i64 = (0..N)
+            .filter(|i| i % 1000 >= 500)
+            .map(|i| (i % 1000) as i64)
+            .sum();
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*), sum(px) FROM t"),
+            vec![vec![
+                tomb_some(&live_count.to_string()),
+                tomb_some(&live_sum.to_string())
+            ]],
+            "live set after two chunk-spanning deletes"
+        );
+        let expect_sym = (0..N).filter(|i| i % 1000 >= 500 && i % 100 == 7).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px >= 500.0 AND sym = 'S0007'"),
+            expect_sym,
+            "multi-conjunct delete newly count"
+        );
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(
+                &(live_count - expect_sym as usize).to_string()
+            )]],
+            "live count after symbol delete"
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            tomb_text(&engine, "SELECT count(*) FROM t"),
+            vec![vec![tomb_some(
+                &(live_count - expect_sym as usize).to_string()
+            )]],
+            "parallel-scan bitmap persists across restart"
         );
     }
 
@@ -29710,6 +33929,318 @@ mod tests {
         }
         let engine = crate::Engine::open(&root).expect("reopen");
         assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+    }
+
+    #[test]
+    fn delete_chunk_pred_bytes_matches_row_model_all_variants() {
+        // The DELETE scan packs a fused predicate's keep set into raw
+        // bitmap bytes one row at a time. The typed-kernel integration
+        // added the narrow/numeric `FusedPred` variants; pin every
+        // variant (and NULL sentinels) against `FusedPred::test` at
+        // word and partial-word boundaries. A missing arm used to drop
+        // matching rows silently (and made the crate fail to compile).
+        fn check(mask: &MaskPred<'_>, len: usize, what: &str) {
+            let bytes = delete_chunk_pred_bytes(mask, len);
+            assert_eq!(bytes.len(), len.div_ceil(8), "{what} len {len}");
+            for i in 0..len {
+                let got = (bytes[i / 8] >> (i % 8)) & 1 == 1;
+                assert_eq!(got, mask.test(i), "{what} len {len} row {i}");
+            }
+            if !len.is_multiple_of(8) {
+                assert_eq!(
+                    bytes.last().copied().unwrap_or(0) >> (len % 8),
+                    0,
+                    "{what} len {len} trailing bits must be zero"
+                );
+            }
+        }
+        const CAP: usize = 300;
+        let f64s: Vec<f64> = (0..CAP)
+            .map(|i| {
+                if i % 11 == 0 {
+                    f64::NAN
+                } else {
+                    (i % 50) as f64
+                }
+            })
+            .collect();
+        let i64s: Vec<i64> = (0..CAP)
+            .map(|i| {
+                if i % 13 == 0 {
+                    LONG_NULL
+                } else {
+                    (i as i64 % 100) - 20
+                }
+            })
+            .collect();
+        let i16s: Vec<i16> = (0..CAP)
+            .map(|i| {
+                if i % 17 == 0 {
+                    SHORT_NULL
+                } else {
+                    (i % 60) as i16 - 30
+                }
+            })
+            .collect();
+        let i32s: Vec<i32> = (0..CAP)
+            .map(|i| {
+                if i % 19 == 0 {
+                    INT_NULL
+                } else {
+                    (i as i32 * 7 % 1000) - 500
+                }
+            })
+            .collect();
+        let num8: Vec<i64> = (0..CAP)
+            .map(|i| {
+                if i % 23 == 0 {
+                    NUMERIC8_NULL
+                } else {
+                    (i as i64 * 13 % 3000) - 1000
+                }
+            })
+            .collect();
+        let bools: Vec<u8> = (0..CAP).map(|i| (i % 2) as u8).collect();
+        let syms: Vec<u32> = (0..CAP)
+            .map(|i| {
+                if i % 29 == 0 {
+                    SYMBOL_NULL
+                } else {
+                    (i % 3) as u32
+                }
+            })
+            .collect();
+        let preds: Vec<(&str, MaskPred<'_>)> = vec![
+            (
+                "f64 lt",
+                MaskPred::Pred(FusedPred::CmpF64(&f64s, Some(20.0), BinaryOp::Lt)),
+            ),
+            (
+                "f64 null const",
+                MaskPred::Pred(FusedPred::CmpF64(&f64s, None, BinaryOp::Eq)),
+            ),
+            (
+                "i64 gte",
+                MaskPred::Pred(FusedPred::CmpI64(&i64s, Some(10), BinaryOp::GtEq)),
+            ),
+            (
+                "i16 lt",
+                MaskPred::Pred(FusedPred::CmpI16(&i16s, Some(-5), BinaryOp::Lt)),
+            ),
+            (
+                "i16 null const",
+                MaskPred::Pred(FusedPred::CmpI16(&i16s, None, BinaryOp::GtEq)),
+            ),
+            (
+                "i32 gt",
+                MaskPred::Pred(FusedPred::CmpI32(&i32s, Some(100), BinaryOp::Gt)),
+            ),
+            (
+                "num8 lt",
+                MaskPred::Pred(FusedPred::CmpNum8(&num8, Some(0), BinaryOp::Lt)),
+            ),
+            (
+                "num8 null const",
+                MaskPred::Pred(FusedPred::CmpNum8(&num8, None, BinaryOp::Eq)),
+            ),
+            (
+                "bool eq",
+                MaskPred::Pred(FusedPred::CmpBool(&bools, Some(true), BinaryOp::Eq)),
+            ),
+            (
+                "sym eq",
+                MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), false)),
+            ),
+            (
+                "sym not eq",
+                MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), true)),
+            ),
+        ];
+        for len in [
+            0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 130, 255, 256, 257, 299,
+        ] {
+            for (name, mask) in &preds {
+                check(mask, len, name);
+            }
+        }
+        // Compound predicates (OR / NOT / IS NULL) materialise a Tri
+        // mask; the no-predicate case is `All`. Both must pack exactly
+        // to their per-row model at the same boundaries.
+        let tri: Vec<i8> = (0..CAP)
+            .map(|i| {
+                if i % 5 == 0 {
+                    1
+                } else if i % 5 == 1 {
+                    -1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        for len in [0usize, 1, 8, 64, 65, 129, 257] {
+            check(&MaskPred::Tri(tri[..len].to_vec()), len, "tri");
+            check(&MaskPred::All, len, "all");
+        }
+    }
+
+    #[test]
+    fn delete_scan_narrow_numeric_and_compound_predicates_match_model() {
+        // End-to-end: DELETE predicates over narrow/numeric columns
+        // take the newly-added fused pack arms; OR / NOT / IS NULL
+        // take the Tri path. Compare each statement's newly-deleted
+        // count and the surviving id set against a plain Rust model.
+        // N crosses the 64/128/192/256-row word boundaries and ends
+        // on a partial word (rows 256..260).
+        #[derive(Clone)]
+        struct Row {
+            id: i64,
+            s: Option<i32>,
+            iv: Option<i32>,
+            amt_cents: Option<i64>,
+        }
+        type Case<'a> = (&'a str, fn(&Row) -> bool);
+        const N: usize = 260;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE m (ts TIMESTAMP, id INTEGER, s SMALLINT, iv INTEGER, \
+             amt NUMERIC(10,2))",
+        );
+        let mut values = String::new();
+        for i in 0..N {
+            let sec = i * 13;
+            let s = if i % 17 == 0 {
+                "NULL".to_string()
+            } else {
+                ((i % 60) as i64 - 30).to_string()
+            };
+            let iv = if i % 19 == 0 {
+                "NULL".to_string()
+            } else {
+                (i as i64 * 7 % 1000 - 500).to_string()
+            };
+            let cents = (i as i64 * 13 % 3000) - 1000;
+            let amt = format!(
+                "{}{}.{:02}",
+                if cents < 0 { "-" } else { "" },
+                cents.abs() / 100,
+                cents.abs() % 100
+            );
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', {}, {}, {}, {}),",
+                sec / 3600,
+                (sec / 60) % 60,
+                sec % 60,
+                i,
+                s,
+                iv,
+                amt
+            ));
+        }
+        values.pop();
+        tomb_ok(&engine, &format!("INSERT INTO m VALUES {values}"));
+
+        let mut live: Vec<Row> = (0..N)
+            .map(|i| Row {
+                id: i as i64,
+                s: if i % 17 == 0 {
+                    None
+                } else {
+                    Some((i % 60) as i32 - 30)
+                },
+                iv: if i % 19 == 0 {
+                    None
+                } else {
+                    Some((i as i32 * 7 % 1000) - 500)
+                },
+                amt_cents: Some((i as i64 * 13 % 3000) - 1000),
+            })
+            .collect();
+
+        let cases: Vec<Case<'_>> = vec![
+            ("DELETE FROM m WHERE s < -5", |r| {
+                r.s.is_some_and(|v| v < -5)
+            }),
+            ("DELETE FROM m WHERE iv >= 100", |r| {
+                r.iv.is_some_and(|v| v >= 100)
+            }),
+            ("DELETE FROM m WHERE amt > 10.00", |r| {
+                r.amt_cents.is_some_and(|v| v > 1000)
+            }),
+            ("DELETE FROM m WHERE s < 0 OR iv >= 200", |r| {
+                r.s.is_some_and(|v| v < 0) || r.iv.is_some_and(|v| v >= 200)
+            }),
+            ("DELETE FROM m WHERE NOT (iv = 0)", |r| {
+                r.iv.is_some_and(|v| v != 0)
+            }),
+            ("DELETE FROM m WHERE iv IS NULL", |r| r.iv.is_none()),
+        ];
+        for (sql, pred) in cases {
+            let expected = live.iter().filter(|r| pred(r)).count() as u64;
+            assert_eq!(del_tag(&engine, sql), expected, "DELETE count for {sql}");
+            live.retain(|r| !pred(r));
+            let ids: Vec<i64> = tomb_scan_nums(&engine, "SELECT id FROM m ORDER BY id");
+            let expected_ids: Vec<i64> = live.iter().map(|r| r.id).collect();
+            assert_eq!(ids, expected_ids, "survivors after {sql}");
+        }
+    }
+
+    #[test]
+    fn delete_scan_uuid_predicate_matches_model() {
+        // UUID has no fused predicate, so a DELETE on a UUID column
+        // takes the materialised Tri path; it must still honour the
+        // NULL sentinel and word boundaries against a simple model.
+        const A: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+        const B: &str = "00000000-0000-0000-0000-000000000002";
+        const C: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        const N: usize = 130; // crosses the 64/128-row words + partial tail
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE u (ts TIMESTAMP, id INTEGER, k UUID)");
+        let mut values = String::new();
+        for i in 0..N {
+            let sec = i * 11;
+            let k = match i % 4 {
+                0 => format!("'{A}'"),
+                1 => format!("'{B}'"),
+                2 => "NULL".to_string(),
+                _ => format!("'{C}'"),
+            };
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', {}, {k}),",
+                sec / 3600,
+                (sec / 60) % 60,
+                sec % 60,
+                i
+            ));
+        }
+        values.pop();
+        tomb_ok(&engine, &format!("INSERT INTO u VALUES {values}"));
+
+        let expected = (0..N).filter(|&i| i % 4 == 0).count() as u64;
+        assert_eq!(
+            del_tag(&engine, &format!("DELETE FROM u WHERE k = '{A}'")),
+            expected
+        );
+        let mut live: Vec<i64> = (0..N).filter(|&i| i % 4 != 0).map(|i| i as i64).collect();
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+            live
+        );
+
+        let expected_null = live.iter().filter(|&&id| id as usize % 4 == 2).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM u WHERE k IS NULL"),
+            expected_null
+        );
+        live.retain(|&id| id as usize % 4 != 2);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+            live
+        );
     }
 
     #[test]

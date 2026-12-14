@@ -190,7 +190,7 @@ impl crate::Engine {
             }
         }
         for (handle, targets) in &groups {
-            handle.publish_visible_batch(targets);
+            handle.publish_visible_batch_at(targets, record.seq);
         }
         if let Some(s) = &state {
             s.set_term(record.term).ok();
@@ -939,7 +939,7 @@ impl crate::Engine {
             crate::sql::exec::DELETE_FAULT_BEFORE_APPLY_PUBLISH,
         )?;
         if !targets.is_empty() {
-            handle.publish_deleted_batch(&targets);
+            handle.publish_deleted_batch_at(&targets, record_seq);
             for (part_root, prev_txid) in superseded {
                 let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
             }
@@ -1054,7 +1054,8 @@ impl crate::Engine {
                 | ColumnData::Numeric8(_)
                 | ColumnData::Numeric16(_)
                 | ColumnData::NumericVar(_)
-                | ColumnData::Timestamp(_) => {}
+                | ColumnData::Timestamp(_)
+                | ColumnData::Uuid(_) => {}
                 ColumnData::Symbol(_) => {
                     return Err(Error::CorruptLog(
                         "Append carries raw symbol indexes; refusing".into(),
@@ -2543,6 +2544,8 @@ enum CellKey {
     /// Variable-tier numeric value, canonicalised to a value-key
     /// string (unbounded coefficients do not fit `i128`).
     NumericBig(Option<String>),
+    /// UUID raw bytes (`None` = the all-zero NULL sentinel).
+    Uuid(Option<crate::uuid::Uuid>),
 }
 
 /// Canonical bits for a float cell: all NaNs (the float NULL) collapse
@@ -2658,6 +2661,10 @@ fn record_row_keys(
                         .ok_or_else(|| missing_cell(ci, r))?;
                     sym_cell_key(*idx)
                 }
+                ColumnData::Uuid(v) => v
+                    .get(r)
+                    .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u)))
+                    .ok_or_else(|| missing_cell(ci, r))?,
             };
             row.push(key);
         }
@@ -2690,6 +2697,9 @@ fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
         MemColumn::NumericVar { values, .. } => values
             .get(row)
             .map(|d| CellKey::NumericBig(d.as_ref().map(|x| x.canonical_key()))),
+        MemColumn::Uuid(v) => v
+            .get(row)
+            .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }
@@ -2729,6 +2739,9 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
             };
             Some(CellKey::NumericBig(d.map(|x| x.canonical_key())))
         }
+        ColumnSlice::Uuid(v) => v
+            .get(row)
+            .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }

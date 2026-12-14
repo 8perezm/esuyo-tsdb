@@ -42,6 +42,7 @@ fn base_config(addr: SocketAddr, auth: AuthMode, password: Option<&str>) -> PgCo
         replication: None,
         copy_chunk_rows: 100_000,
         result_memory_limit_bytes: 0,
+        ..Default::default()
     }
 }
 

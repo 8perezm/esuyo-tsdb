@@ -251,6 +251,8 @@ pub enum MemColumn {
         values: Vec<Option<crate::decimal::Decimal>>,
         pair: std::sync::OnceLock<(Vec<u64>, Vec<u8>)>,
     },
+    /// UUID values (`UUID_NULL` is NULL).
+    Uuid(Vec<crate::uuid::Uuid>),
 }
 
 impl MemColumn {
@@ -268,6 +270,7 @@ impl MemColumn {
             MemColumn::Numeric8 { coeff, .. } => coeff.len(),
             MemColumn::Numeric16 { coeff, .. } => coeff.len(),
             MemColumn::NumericVar { values, .. } => values.len(),
+            MemColumn::Uuid(v) => v.len(),
         }
     }
 
@@ -325,6 +328,7 @@ impl MemColumn {
                 let (offsets, blob) = self.var_pair().expect("numeric-var pair");
                 ColumnSlice::NumericVar { offsets, blob }
             }
+            MemColumn::Uuid(v) => ColumnSlice::Uuid(v),
         }
     }
 
@@ -355,6 +359,7 @@ impl MemColumn {
                 values: perm.iter().map(|&i| values[i as usize].clone()).collect(),
                 pair: std::sync::OnceLock::new(),
             },
+            MemColumn::Uuid(v) => MemColumn::Uuid(perm.iter().map(|&i| v[i as usize]).collect()),
         }
     }
 
@@ -377,6 +382,7 @@ impl MemColumn {
             (MemColumn::NumericVar { values: a, .. }, MemColumn::NumericVar { values: b, .. }) => {
                 a.extend(b)
             }
+            (MemColumn::Uuid(a), MemColumn::Uuid(b)) => a.extend(b),
             _ => {}
         }
         self.invalidate_var_pair();
@@ -421,6 +427,7 @@ impl MemColumn {
                 coeff: Vec::new(),
                 scale: 0,
             },
+            ColumnType::Uuid => MemColumn::Uuid(Vec::new()),
         }
     }
 
@@ -458,6 +465,7 @@ impl MemColumn {
                     },
                 }
             }
+            ColumnType::Uuid => MemColumn::Uuid(vec![crate::types::UUID_NULL; n]),
         }
     }
 }
@@ -807,6 +815,7 @@ impl MemTable {
                     MemColumn::Numeric8 { coeff, .. } => coeff.truncate(keep_rows),
                     MemColumn::Numeric16 { coeff, .. } => coeff.truncate(keep_rows),
                     MemColumn::NumericVar { values, .. } => values.truncate(keep_rows),
+                    MemColumn::Uuid(v) => v.truncate(keep_rows),
                 }
             }
             let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
@@ -1645,6 +1654,17 @@ pub struct TableHandle {
     /// do) — too large/contested for the storage-fix pass, so
     /// this remains a known, documented window, not a silent one.
     publish_gate: PublishGate,
+    /// Subscription cursor watermark (PUBSUB design §5.1). Advanced
+    /// *inside* the publish gate write hold that makes rows visible,
+    /// so a baseline captured under one gate read sees exactly the
+    /// commits with `seq <= publish_seq`. `applied_seq` advances after
+    /// the gate is released and must not be used as this cursor.
+    pub(crate) publish_seq: std::sync::atomic::AtomicU64,
+    /// Live subscription ring for this table (PUBSUB design §5.2).
+    /// Server-only: subscriptions are a server feature; the engine
+    /// library has no feed and leaves this uninitialised.
+    #[cfg(feature = "server")]
+    pub(crate) subscription_hub: Arc<super::subscription::SubscriptionHub>,
 }
 
 /// Writer-preferring read/write gate for atomic publish (design
@@ -2126,12 +2146,113 @@ impl TableHandle {
     /// publish acquisitions would let a reader legitimately start
     /// between partitions and observe a mixed watermark set.
     pub(crate) fn publish_visible_batch(&self, targets: &[(Date, usize)]) {
+        self.publish_visible_batch_at(targets, 0);
+    }
+
+    /// As [`Self::publish_visible_batch`], but also advances the
+    /// subscription cursor `publish_seq` to `seq` inside the same
+    /// write hold and feeds the live ring (after the hold is released).
+    /// `seq == 0` means "no durable seq" (embedded/no-WAL writes): the
+    /// watermark is left unchanged and live-only seqs are allocated by
+    /// [`Self::allocate_live_seq`] at the call site instead.
+    pub(crate) fn publish_visible_batch_at(&self, targets: &[(Date, usize)], seq: u64) {
         if let TableKind::Disk(disk) = &self.kind {
-            let _gate = self.publish_gate.write();
-            for &(date, rows) in targets {
-                disk.publish_visible_inner(date, rows);
+            {
+                let _gate = self.publish_gate.write();
+                for &(date, rows) in targets {
+                    disk.publish_visible_inner(date, rows);
+                }
+                if seq != 0 {
+                    self.advance_publish_seq(seq);
+                }
+            }
+            #[cfg(feature = "server")]
+            if seq != 0 {
+                self.subscription_hub.publish(seq);
+            }
+        } else if seq != 0 {
+            self.advance_publish_seq(seq);
+            #[cfg(feature = "server")]
+            self.subscription_hub.publish(seq);
+        }
+    }
+
+    /// Advance the subscription cursor to at least `seq` (monotonic).
+    /// Must be called under the publish gate write hold to stay coherent
+    /// with a grouped baseline snapshot.
+    fn advance_publish_seq(&self, seq: u64) {
+        let p = &self.publish_seq;
+        let mut cur = p.load(std::sync::atomic::Ordering::Relaxed);
+        while cur < seq {
+            match p.compare_exchange_weak(
+                cur,
+                seq,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Current subscription cursor value (may be read without the gate;
+    /// a coherent `(rows, seq)` pair requires
+    /// [`Self::baseline_snapshot`]).
+    pub(crate) fn publish_seq(&self) -> u64 {
+        self.publish_seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Capture a coherent `(publish_seq, snapshots)` pair under ONE
+    /// publish gate read hold (PUBSUB design §6.3). Callers must use
+    /// this helper rather than taking two separate holds, which would
+    /// reopen the baseline/replay straddle window.
+    ///
+    /// Retained for in-band baseline emission (PUBSUB §6.3 follow-up);
+    /// v1 subscriptions with a stale cursor fail explicitly instead of
+    /// silently skipping rows, so this coherent-scan primitive is not
+    /// yet on the live path.
+    #[allow(dead_code)]
+    pub(crate) fn baseline_snapshot(&self, dates: &[Date]) -> Result<(u64, Vec<DiskSnapshot>)> {
+        self.check_not_retired()?;
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                let _gate = self.publish_gate.read();
+                self.check_not_retired()?;
+                let seq = self.publish_seq.load(std::sync::atomic::Ordering::Acquire);
+                let mut out = Vec::with_capacity(dates.len());
+                for date in dates {
+                    out.push(disk.snapshot_inner(*date, false)?);
+                }
+                Ok((seq, out))
+            }
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "in-memory table has no disk snapshot".into(),
+            )),
+        }
+    }
+
+    /// Process-local seq for live-only (no durable WAL) writes. Used by
+    /// `:memory:` subscriptions, which have no replay-after-restart but a
+    /// monotonic in-process counter.
+    #[cfg(feature = "server")]
+    pub(crate) fn allocate_live_seq(&self) -> u64 {
+        static LIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        LIVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Feed a live-only (no-WAL) commit: allocate a process-local seq,
+    /// advance the cursor and enqueue the decoded rows. Returns the seq.
+    #[cfg(feature = "server")]
+    pub(crate) fn publish_live_kind(
+        &self,
+        kind: super::subscription::TickKind,
+        rows: Vec<super::subscription::TickRow>,
+    ) -> u64 {
+        let seq = self.allocate_live_seq();
+        self.advance_publish_seq(seq);
+        self.subscription_hub.publish_kind(seq, kind, rows);
+        seq
     }
 
     /// Set the visible watermark of `date` absolutely (gate-held).
@@ -2194,11 +2315,31 @@ impl TableHandle {
     /// so no reader ever observes a prefix of a DELETE (§2.3).
     /// `visible` never moves — DELETE changes no physical counts.
     pub(crate) fn publish_deleted_batch(&self, targets: &[(Date, Arc<DeletedState>)]) {
+        self.publish_deleted_batch_at(targets, 0);
+    }
+
+    /// As [`Self::publish_deleted_batch`], advancing `publish_seq` and
+    /// feeding the live ring at the delete commit's durable seq (PUBSUB
+    /// design §9 DELETE consistency).
+    pub(crate) fn publish_deleted_batch_at(&self, targets: &[(Date, Arc<DeletedState>)], seq: u64) {
         if let TableKind::Disk(disk) = &self.kind {
-            let _gate = self.publish_gate.write();
-            for (date, state) in targets {
-                crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
+            {
+                let _gate = self.publish_gate.write();
+                for (date, state) in targets {
+                    crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
+                }
+                if seq != 0 {
+                    self.advance_publish_seq(seq);
+                }
             }
+            #[cfg(feature = "server")]
+            if seq != 0 {
+                self.subscription_hub.publish(seq);
+            }
+        } else if seq != 0 {
+            self.advance_publish_seq(seq);
+            #[cfg(feature = "server")]
+            self.subscription_hub.publish(seq);
         }
     }
 
@@ -2397,6 +2538,9 @@ impl TableHandle {
             delete_lock: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
+            publish_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "server")]
+            subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
         }))
     }
 
@@ -2476,6 +2620,18 @@ impl TableHandle {
                 })?;
                 let columns = build_mem_columns(&self.schema, rows, symbols)?;
                 mem.append(&self.schema, date, columns);
+                #[cfg(feature = "server")]
+                {
+                    let ticks = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| super::subscription::TickRow {
+                            ordinal: i as u64,
+                            values: v.clone(),
+                        })
+                        .collect();
+                    self.publish_live_kind(super::subscription::TickKind::Rows, ticks);
+                }
                 Ok(rows.len())
             }
         }
@@ -2858,6 +3014,7 @@ pub(crate) fn data_to_mem_columns(
                 values: v,
                 pair: std::sync::OnceLock::new(),
             },
+            (ColumnType::Uuid, ColumnData::Uuid(v)) => MemColumn::Uuid(v),
             (ColumnType::Symbol, ColumnData::SymbolStr(v)) => {
                 // Per-batch repeat cache (Phase 7b): ingest batches
                 // repeat a small symbol set heavily; a capped linear
@@ -3012,6 +3169,20 @@ pub(crate) fn build_disk_columns(
                         ))),
                     })
                     .collect::<Result<Vec<i64>>>()?,
+            ),
+            ColumnType::Uuid => ColumnData::Uuid(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(crate::types::UUID_NULL),
+                        Value::Uuid(u) => u.checked(),
+                        Value::Text(s) => crate::uuid::Uuid::parse(s)?.checked(),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into UUID column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
             ),
             ColumnType::Numeric => {
                 let decimals: Vec<Option<Decimal>> = rows
@@ -3192,6 +3363,20 @@ fn build_mem_columns_interner(
                     })
                     .collect::<Result<Vec<i64>>>()?,
             ),
+            ColumnType::Uuid => MemColumn::Uuid(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(crate::types::UUID_NULL),
+                        Value::Uuid(u) => u.checked(),
+                        Value::Text(s) => crate::uuid::Uuid::parse(s)?.checked(),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into UUID column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
             ColumnType::Numeric => {
                 let scale = i32::from(def.scale());
                 let decimals: Vec<Option<Decimal>> = rows
@@ -3247,6 +3432,7 @@ fn value_desc(v: &Value) -> &'static str {
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
         Value::Numeric(_) => "numeric",
+        Value::Uuid(_) => "uuid",
     }
 }
 
@@ -3372,6 +3558,7 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
             offsets: &offsets[..(n + 1).min(offsets.len())],
             blob,
         },
+        ColumnSlice::Uuid(v) => ColumnSlice::Uuid(&v[..n.min(v.len())]),
     }
 }
 
@@ -3499,6 +3686,9 @@ impl crate::Engine {
                     delete_lock: parking_lot::Mutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
                     publish_gate: PublishGate::new(),
+                    publish_seq: std::sync::atomic::AtomicU64::new(0),
+                    #[cfg(feature = "server")]
+                    subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
                 }))
             }
             Backend::Disk { .. } => self.make_table_handle_cluster_versioned(
@@ -3657,6 +3847,9 @@ impl crate::Engine {
             delete_lock: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
+            publish_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "server")]
+            subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
         }))
     }
 

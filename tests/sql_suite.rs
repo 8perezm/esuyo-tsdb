@@ -190,6 +190,7 @@ suite_test!(suite_aggregates, "aggregates.test");
 suite_test!(suite_ddl, "ddl.test");
 suite_test!(suite_errors, "errors.test");
 suite_test!(suite_timeseries, "timeseries.test");
+suite_test!(suite_window_join, "window_join.test");
 suite_test!(suite_windows, "windows.test");
 
 /// The brief asks for roughly 120+ statements across the suites.
@@ -207,6 +208,7 @@ fn suites_cover_at_least_120_statements() {
         "functions2.test",
         "timeseries.test",
         "windows.test",
+        "window_join.test",
     ] {
         let path = format!("{}/tests/sql/{file}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("suite file exists");
