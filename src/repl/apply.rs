@@ -692,12 +692,54 @@ impl crate::Engine {
             Ok(h) => h,
             Err(_) => return Ok(()),
         };
-        if handle.is_in_memory() {
-            return Err(Error::Unsupported(
-                "DELETE replication is not available on in-memory tables yet".into(),
-            ));
-        }
         if handle.schema_version() != schema_version {
+            return Ok(());
+        }
+        if handle.is_in_memory() {
+            // Mem tables have no bitmap files: apply the leader's bitmaps
+            // by filtering the current column vectors under one write
+            // hold (design §16). Rows appended after each `snapshot_end`
+            // are the tail and survive, exactly as on the leader. The
+            // WAL applied_seq plus the table's last-delete-txid make
+            // replay/re-apply idempotent.
+            let mem = handle.mem_table_arc().ok_or_else(|| {
+                Error::CorruptLog("DeleteCommit on a mem handle without a mem table".into())
+            })?;
+            let mut changes: Vec<(crate::types::Date, usize, Vec<u8>)> =
+                Vec::with_capacity(partitions.len());
+            for part in partitions {
+                if part.deleted_count > part.snapshot_end {
+                    return Err(Error::CorruptLog(format!(
+                        "DeleteCommit on {table:?} date {} has deleted_count {} > snapshot_end {}",
+                        part.date, part.deleted_count, part.snapshot_end
+                    )));
+                }
+                let physical = handle.row_count_for_date(part.date)?;
+                if part.snapshot_end as usize > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "DeleteCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                        part.date, part.snapshot_end, physical
+                    )));
+                }
+                changes.push((part.date, part.snapshot_end as usize, part.bitmap.clone()));
+            }
+            if changes.is_empty() {
+                return Ok(());
+            }
+            let active = Arc::clone(&handle);
+            let verify = move || {
+                if active.is_retired()
+                    || !self
+                        .lookup_table(table)
+                        .is_ok_and(|h| Arc::ptr_eq(&h, &active))
+                {
+                    return Err(Error::CorruptLog(format!(
+                        "DeleteCommit on {table:?}: table changed before apply"
+                    )));
+                }
+                Ok(())
+            };
+            mem.publish_delete(handle.schema(), None, txid, &changes, verify)?;
             return Ok(());
         }
         let root = self.root().ok_or_else(|| {
