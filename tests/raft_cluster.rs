@@ -5906,6 +5906,96 @@ async fn raft_refuses_serial_ddl_before_and_after_leader_change() {
     );
 }
 
+/// Concurrent pipelined INSERTs racing a date roll over a tombstoned,
+/// unsealed clustered partition (group commit × logged sealing in
+/// Raft mode): the first newer-date insert logs the older partition's
+/// seal under the pipeline barrier while older-date inserts reserve
+/// positions on both sides of the vacuum. Every statement succeeds
+/// exactly once, every node converges byte-identical (sealed layout
+/// included), and a leader restart keeps the exact count.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_concurrent_date_rollover_tombstone_byte_identical() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    create_clustered_trades_on_leader(&cluster).await;
+    insert_clustered_on_leader(&cluster, "2026-12-11", 0, 3).await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n = 1").await,
+        1,
+        "tombstone in the still-unsealed older partition"
+    );
+
+    let leader = cluster.leader_idx().expect("a leader");
+    let engine = cluster.nodes[leader].eng();
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let older_n = 1000 + id * 100 + i;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:{:02}:{:02}', 'S{}', {older_n})",
+                        (older_n / 60) % 60,
+                        older_n % 60,
+                        older_n % 3
+                    ))
+                    .expect("older-date racing insert must succeed");
+                let newer_n = 2000 + id * 100 + i;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-12 10:{:02}:{:02}', 'S{}', {newer_n})",
+                        (newer_n / 60) % 60,
+                        newer_n % 60,
+                        newer_n % 3
+                    ))
+                    .expect("newer-date racing insert (date roll) must succeed");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    wait_all_applied(&cluster).await;
+
+    let mut want: Vec<i64> = vec![0, 2];
+    for id in 0..4 {
+        for i in 0..10 {
+            want.push(1000 + id * 100 + i);
+            want.push(2000 + id * 100 + i);
+        }
+    }
+    want.sort_unstable();
+    for node in &cluster.nodes {
+        assert_eq!(count(&node.eng()), 82, "node {} count", node.id);
+        assert_eq!(values(&node.eng()), want, "node {} row set", node.id);
+    }
+    assert_partition_sealed_everywhere(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-12");
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+
+    // Leader restart: replay must not resurrect the vacuumed tombstone
+    // or re-apply pre-seal appends into the compacted tree.
+    cluster.nodes[leader]
+        .st()
+        .persist_state()
+        .expect("persist state");
+    cluster.restart_cold(leader).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        count(&cluster.nodes[leader].eng()),
+        82,
+        "restart keeps exact count"
+    );
+    assert_eq!(values(&cluster.nodes[leader].eng()), want);
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
+
 /// Variable numeric through Raft: the `(offsets, ~var blob)` pair must
 /// replicate to every follower with byte-identical files and decode to
 /// the exact values (wide digits, NULL), including after a cold leader

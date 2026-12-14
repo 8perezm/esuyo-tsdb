@@ -1,10 +1,15 @@
 # Group commit for INSERTs outside Raft mode — measurement and design
 
-**Status: measurement complete; implementation deliberately not attempted.**
-This document records (1) the pre-change measurement that confirms the cause,
-(2) why a contained write-path change is not safe, and (3) the design to
-implement in a follow-up, with its risks. No after-numbers exist because no
-functional change was shipped.
+**Status: implemented.** This document records (1) the pre-change
+measurement that confirms the cause, (2) why a contained write-path
+change was not safe, and (3) the design as implemented: the manual
+pipeline in `src/repl/state.rs` (submit lock, per-`(table, date)`
+reservations, barrier guard, apply-turn wait on the existing
+`changed` condvar), `Wal::append_no_wait` in `src/repl/log.rs`,
+submit/finish in `src/repl/apply.rs`, the pipelined INSERT branch
+and barrier sites in `src/sql/exec.rs`, and snapshot barriers in
+`src/repl/snapshot.rs`. The two open decisions are taken
+PostgreSQL-style (§3.2 step 4, §3.4). After-numbers are in §6.
 
 ---
 
@@ -160,15 +165,25 @@ never `submit_lock`.
 2. Off-lock: `wal.wait_synced(seq)` — this is the shared group fsync. On
    error: `pipeline_complete(poison=true)`, return the fsync error, never
    apply, never ack.
-3. Take `repl_write_lock` (apply lock). On the `applied_cv`, wait until
-   `applied_seq == seq-1` (all earlier records applied and published). Call
-   `apply_log_record_inner` **without** the leader rollback path. Release the
-   lock. `applied_seq` advance + streamer wake happen inside it as today.
+3. Wait for the apply turn on the `changed` condvar **holding no
+   lock** — `applied_seq >= seq-1` (all earlier records applied and
+   published) — then take `repl_write_lock` (apply lock) and call
+   `apply_log_record_inner` **without** the leader rollback path.
+   Release the lock. `applied_seq` advance + streamer wake happen
+   inside it as today. (Waiting for the turn *while holding*
+   `repl_write_lock` would deadlock against the earlier record's
+   applier, which needs the same lock to advance `applied_seq`.)
 4. `pipeline_complete(keys, ok)`. On apply failure: poison. Fail every
    statement still in flight with `Error::OutcomeUnknown`; no success is
    reported. Do **not** truncate the WAL or roll back partitions in pipelined
    mode (unsafe once later frames exist). This is a semantic change from
    today's retryable all-`Append` rollback and must be called out and tested.
+   **Decided (implemented):** deterministic failures are still caught by
+   preflight before anything is logged and stay ordinary retryable errors
+   (the reservation rewinds); only a failure after logging poisons the
+   node until restart and reports `OutcomeUnknown` to the whole wave.
+   The serial barrier path (`log_and_apply_locked` for DDL/COPY/SEAL/…)
+   keeps its existing rollback semantics unchanged.
 5. Off-lock: `wait_ack_mode(seq)` (replicas=1), then report success.
 
 ### 3.3 Barrier for everything else that takes the write lock
@@ -179,24 +194,33 @@ clear counters, return a guard that clears `barrier` on drop. Reservers block
 on `applied_cv` while `barrier` is set. Every non-INSERT write path takes the
 barrier **before** its existing `repl_write_lock`/`log_and_apply_locked`.
 
-### 3.4 Recovery rule to settle before coding
+### 3.4 Recovery rule — decided: accept `OutcomeUnknown`
 
 Crash windows change: today at most one unsynced record exists at a time and
 append-failure truncates it. In a pipelined wave several frames can be on disk
 but never fsynced. A plain restart replays CRC-valid frames and would apply
-records that were never acknowledged (or were explicitly failed). Two options:
+records that were never acknowledged (or were explicitly failed). Two options
+were considered:
 
-- **(preferred) durable synced watermark**: persist `synced_seq` in
+- **durable synced watermark**: persist a synced watermark in
   `.repl_state` before acknowledging any statement in the wave; WAL replay
   truncates beyond it. Costs one small state-file fsync per wave, partially
   eroding the win, but keeps today's "never acknowledge before durability,
   never replay a failed record" contract.
-- **accept `OutcomeUnknown`**: unacked frames may appear after restart;
-  clients reconcile by re-reading. Simpler, but changes the all-`Append`
-  append-failure contract from "rolled back, retryable" to "outcome unknown".
+- **accept `OutcomeUnknown`** (PostgreSQL-style): unacked frames may appear
+  after restart; clients reconcile by re-reading.
 
-This choice is the single largest risk and needs an explicit decision before
-implementation.
+**Decision taken: accept `OutcomeUnknown`.** No extra durable watermark
+fsync is written (the existing on-disk `synced_seq` field keeps its
+meaning — records whose effects are on disk — and is not reused for
+pipeline bookkeeping; the pipeline's submission high-water is
+`pipeline_last_submitted_seq`, in memory only). The contract is:
+
+- a statement that received no reply (crash, fsync error) may or may not
+  be present after restart, and is reported as `OutcomeUnknown` whenever
+  a reply is possible — never as a clean failure that later reappears;
+- every statement that reported success is present (acknowledgement
+  still happens only after the shared fsync and the in-order apply).
 
 ---
 
@@ -216,15 +240,15 @@ implementation.
 | **Ordering — shutdown** | Drain: barrier, wait `applied_seq == last_write_seq`, then close the WAL. No in-flight append is lost or half-applied. |
 | **Ordering — replication streaming** | Unchanged gate `seq <= applied_seq` (`net.rs:958-963`); `applied_seq` advances only after fsync + apply. A follower never receives a record the leader could still lose. |
 | **Ordering — sync replication ack (`replicas=1`)** | `wait_ack_mode(seq)` runs off-lock after local apply; concurrent waits on `wait_for_replica_acks(seq)` are already seq-keyed. Timeout still returns an error, never success. |
-| **Recovery** | New window (append→fsync→apply with several concurrent frames) covered by §3.4's watermark decision. Crash after fsync before apply: replay applies the durable prefix in WAL order as today. Extend `chaos_cluster.py`, `crash_torture.py`, `tests/*fault*` and WAL fault-injection tests with (a) kill during a shared fsync with 8 in-flight statements and (b) kill after fsync before apply; assert no acked record is lost and no failed record is acked. |
+| **Recovery** | §3.4 decided `OutcomeUnknown` (PostgreSQL-style): a statement that got no reply may appear after restart and is never reported as a clean failure; a statement that reported success is always present. Crash after fsync before apply: replay applies the retained frames in WAL order. Covered by fault-hook tests (`tests/group_commit.rs`, updated `tests/repl_statement_poison.rs`): concurrent fsync fault and concurrent mid-apply fault poison the wave, retain exactly the logged records, and restart reconciles to seed + retained count. |
 | **Byte-identical followers, ≥2 symbol columns** | WAL records carry symbol *strings*, never ids (`record.rs:6-7`), so ids are assigned by apply. Pipelined apply is WAL-ordered; `apply_batch_entries_locked` already pre-interns each entry's columns in order (`apply.rs:202-210`), so two-or-more-column first-seen order is identical on leader and follower. Invariant to preserve: no build-time interning of `SymbolStr`. Test: concurrent writers introducing new symbols in ≥2 symbol columns, then byte-compare leader/follower data dirs. |
 
 ---
 
 ## 5. Risks
 
-1. **Recovery semantics** (§3.4) — unresolved; may need a durable watermark (adds an fsync) or an accepted `OutcomeUnknown` change.
-2. **Apply-failure rollback semantics** — pipelined waves cannot use today's positional rollback; changing all-`Append` failures from retryable to poison/outcome-unknown needs explicit sign-off.
+1. **Recovery semantics** (§3.4) — resolved: `OutcomeUnknown` accepted (no extra watermark fsync). A no-reply statement may appear after restart; it is never reported as a clean failure.
+2. **Apply-failure rollback semantics** — resolved as decided in §3.2 step 4: preflight catches deterministic failures pre-log (retryable, reservation rewound); post-log failures poison + `OutcomeUnknown`. The serial barrier path keeps its rollback semantics.
 3. **Barrier completeness** — every `repl_write_lock` taker must be audited; a missed site breaks leader/follower divergence. COPY/tx/catalog paths are being edited on other branches, so this work collides.
 4. **Dictionary numbering** — any future build-time interning, or a merge that changes first-seen column order, silently breaks byte identity with ≥2 symbol columns.
 5. **Lock-order deadlocks** — `submit_lock` → `repl_write_lock` → snapshot gate must be enforced and tested against streamer/follower apply.
@@ -233,15 +257,65 @@ implementation.
 
 ---
 
-## 6. What was not done
+## 6. After-numbers (implementation landed)
 
-- No functional write-path change; therefore **no after-numbers** and no
-  pass/fail of the "after" matrix, no new correctness tests beyond the
-  profiler's own unit test, and no implementation risk retired.
-- Before matrix is one rep per cell (not the requested ≥3 alternating
-  old/new reps, which cannot exist without an "after" binary).
-- Gates on this worktree: see the report accompanying this document for the
-  actual `fmt` / `clippy` / `cargo test` output.
+Measured with `scripts/small_insert_bench.py` on `dev-02` (release
+builds, disk data+WAL, `--wal-sync batch` default, `flock -x` timing
+runs, synchronous psycopg clients; host noise applies, within-run
+A/B is the signal). Two reps for the 1-row cells; one rep for the
+10/100-row cells. Final row counts matched exactly in every
+quadrant (1,423,110 rows), so the exact-count invariant held at
+speed. `examples/ingest_bench` hardcodes an in-memory engine (no
+WAL), so it cannot measure this path; the real-server script above
+is the measurement tool.
+
+### 1-row INSERTs (stmts/s)
+
+| mode | clients | before | after | ratio |
+|---|---:|---:|---:|---:|
+| standalone | 1 | 1,122 | 1,181 | 1.05× |
+| standalone | 8 | 1,303 | 6,637 | **5.1×** |
+| standalone | 32 | 1,296 | 4,907 | **3.8×** |
+| manual-local | 1 | 736 | 722 | 0.98× |
+| manual-local | 8 | 1,101 | 5,535 | **5.0×** |
+| manual-local | 32 | 1,107 | 4,547 | **4.1×** |
+
+### 10-row INSERTs (rows/s)
+
+| mode | clients | before | after | ratio |
+|---|---:|---:|---:|---:|
+| standalone | 1 | 9,192 | 9,140 | 0.99× |
+| standalone | 8 | 12,930 | 68,069 | **5.3×** |
+| standalone | 32 | 12,341 | 47,320 | **3.8×** |
+| manual-local | 1 | 6,795 | 7,233 | 1.06× |
+| manual-local | 8 | 10,515 | 46,547 | **4.4×** |
+| manual-local | 32 | 7,715 | 43,150 | **5.6×** |
+
+### 100-row INSERTs (rows/s)
+
+| mode | clients | before | after | ratio |
+|---|---:|---:|---:|---:|
+| standalone | 1 | 67,671 | 74,167 | 1.10× |
+| standalone | 8 | 98,503 | 571,952 | **5.8×** |
+| standalone | 32 | 77,007 | 848,772 | **11.0×** |
+| manual-local | 1 | 35,454 | 58,074 | 1.64× |
+| manual-local | 8 | 51,279 | 346,191 | **6.8×** |
+| manual-local | 32 | 74,463 | 457,537 | **6.1×** |
+
+Single-client latency does not regress (all 1-client cells within
+noise of before, most slightly ahead — the uncontended path adds
+one submit-lock acquisition and counter updates, no extra fsync).
+The multi-client ceiling moves from the single-fsync wave
+(~1.2–1.5k stmts/s) to apply/deschedule-bound throughput
+(~4.5–6.6k stmts/s at 1 row), i.e. exactly the lock-held fsync wait
+identified in §1 removed from the critical section.
+
+### Gates on this worktree
+
+See the report accompanying this change for the actual
+`cargo fmt --check`, `cargo clippy --all-features --all-targets --
+-D warnings`, and full `cargo test --all-features --no-fail-fast`
+output (pass/fail totals).
 
 ## 7. Instrumentation kept for reproducibility
 

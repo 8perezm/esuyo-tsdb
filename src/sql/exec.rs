@@ -570,6 +570,25 @@ fn lock_repl_write_cancellable<'a>(
     }
 }
 
+/// Acquire the manual-pipeline submit lock cancellably (same 1 ms
+/// slice pattern as [`lock_repl_write_cancellable`]). The lock is
+/// only ever held over reserve+append or by a barrier's serial
+/// section, so the wait is short; the token is honoured while
+/// queued, before anything is logged.
+fn lock_pipeline_submit_cancellable<'a>(
+    state: &'a crate::repl::state::ReplState,
+    cancel: Option<&CancelToken>,
+) -> Result<parking_lot::MutexGuard<'a, ()>> {
+    loop {
+        let slice = std::time::Duration::from_millis(1);
+        if let Some(guard) = state.try_pipeline_submit_lock(slice) {
+            check_token(cancel)?;
+            return Ok(guard);
+        }
+        check_token(cancel)?;
+    }
+}
+
 fn repl_create(
     engine: &crate::Engine,
     name: &str,
@@ -623,6 +642,7 @@ fn repl_create(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // One statement = one log record: OR REPLACE is Drop+Create in a
     // single Batch frame so a crash cannot leave the table dropped
@@ -751,6 +771,7 @@ fn repl_seal(
             rows_affected: sealed,
         });
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     if dates.is_empty() {
         return Ok(QueryResult::Command {
@@ -802,13 +823,21 @@ fn auto_seal_preflight_targets(
 }
 
 /// Manual-WAL leader auto-seal: log+apply the `SealPartition` records a
-/// date roll triggers, under the repl write lock the caller already
-/// holds, before the Append batch is logged. `wait_ack_mode` keeps the
-/// seal durable before any row lands so even a leader crash between a
-/// write and its seal cannot lose the layout event. `exclude` dates
-/// are dropped from the round (COPY preflight excludes the dates the
-/// in-flight transaction itself is landing — those seal at commit,
-/// once their rows are live, not over segment-only dirs mid-stream).
+/// date roll triggers, before the triggering statement reserves or logs
+/// anything. Raft parity (`raft_auto_seal_preflight`): the trigger check
+/// above is lock-free (the fast path takes NO barrier); only a date roll
+/// takes the pipeline barrier + repl write lock. The barrier drains
+/// every in-flight pipelined INSERT, so a seal record can never fall
+/// between a statement's reservation and its apply — its vacuum would
+/// shrink the partition under the reserved `start_row` (LogGap) — and
+/// the serial seal apply can never jump ahead of an earlier pipelined
+/// record in WAL order. Targets are recomputed from the post-barrier
+/// catalog (drained applies have landed), `exclude` drops dates the
+/// in-flight COPY itself is landing (those seal at commit, once their
+/// rows are live, not over segment-only dirs mid-stream), and
+/// `wait_ack_mode` keeps the seal durable before any row lands so even
+/// a leader crash between a write and its seal cannot lose the layout
+/// event. The caller must hold NO pipeline/repl lock.
 fn repl_auto_seal_preflight(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -816,18 +845,28 @@ fn repl_auto_seal_preflight(
     exclude: &[crate::types::Date],
     cancel: Option<&CancelToken>,
 ) -> Result<()> {
-    let Some((_, targets)) = auto_seal_preflight_targets(handle, dates, 0)? else {
+    let Some((before, _)) = auto_seal_preflight_targets(handle, dates, 0)? else {
         return Ok(());
     };
-    let targets: Vec<Date> = targets
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    let fresh = engine.lookup_table(handle.name())?;
+    let targets: Vec<Date> = fresh
+        .auto_seal_targets(before)
         .into_iter()
         .filter(|d| !exclude.contains(d))
         .collect();
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
     if targets.is_empty() {
         return Ok(());
     }
     check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(handle.name(), &targets))?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -844,10 +883,39 @@ fn spans_multiple_dates(dates: &[Date]) -> bool {
 /// older partition(s) it spans (single multi-date INSERT, fast
 /// INSERT, coalesced executemany batch) could not seal them in the
 /// preflight — they did not exist yet. Recompute targets AFTER the
-/// append (the caller holds the repl write lock and the rows are
-/// already logged+applied+acked) and log the seals. A failure here
-/// is outcome-unknown (the rows landed); callers map the error.
+/// append (the rows are already logged+applied+acked) and log the
+/// seals. A failure here is outcome-unknown (the rows landed);
+/// callers map the error.
+///
+/// This wrapper takes the pipeline barrier + repl write lock itself
+/// (Raft parity: `raft_post_append_auto_seal` takes gate + barrier):
+/// the barrier drains any statement that reserved rows in those
+/// partitions meanwhile, so the logged seal can never fall between
+/// its reservation and its apply, nor apply out of WAL order. The
+/// caller must hold NO pipeline/repl lock; callers that already hold
+/// the barrier + write lock (COPY commit) use
+/// `manual_post_append_auto_seal_locked` directly instead.
 fn manual_post_append_auto_seal(
+    engine: &crate::Engine,
+    table_name: &str,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    manual_post_append_auto_seal_locked(engine, table_name, touched, cancel)
+}
+
+/// `manual_post_append_auto_seal` core for callers that already hold
+/// the pipeline barrier + repl write lock (COPY commit, whose barrier
+/// drained the pipeline before the commit marker).
+fn manual_post_append_auto_seal_locked(
     engine: &crate::Engine,
     table_name: &str,
     touched: &[Date],
@@ -1945,6 +2013,17 @@ where
         });
     }
 
+    // Pipeline barrier (manual group commit): drain pipelined INSERTs
+    // before the serial section, exactly like the disk DELETE below.
+    // A mem DELETE physically shrinks the columns on apply, so without
+    // the barrier it could apply ahead of an earlier pipelined INSERT
+    // (leader/follower divergence) and stale that INSERT's reserved
+    // `start_row` — the barrier also clears the positional counters,
+    // so the next submission reseeds from the shrunk physical count.
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     verify()?;
     if gen != mem.rewrite_generation() {
@@ -2129,6 +2208,10 @@ fn commit_delete_replicated(
     // between is healed by WAL replay (§18). No rollback is possible
     // past the marker — a local apply failure poisons the node until
     // restart, which replays the committed record.
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     recheck()?;
     check_token(cancel)?;
@@ -2259,6 +2342,7 @@ fn execute_alter(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
         check_token(cancel)?;
@@ -2337,6 +2421,7 @@ fn execute_repair(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
         let rec = engine.log_and_apply_batch_locked(vec![kind])?;
@@ -2405,6 +2490,7 @@ fn execute_rename(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         recheck(engine)?;
         check_token(cancel)?;
@@ -2496,6 +2582,7 @@ fn repl_drop(
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // Collect every drop first, then log the whole statement as one
     // Batch record (atomic: all tables or none after a crash).
@@ -3479,18 +3566,38 @@ pub(crate) fn append_partitioned(
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Leader auto-seal (design §8.4.3 rule 2), Raft parity: the
+        // cheap lock-free trigger check runs BEFORE the pipeline
+        // submit lock is taken, so the fast path (no date roll) takes
+        // no barrier at all. On a date roll the preflight takes the
+        // pipeline barrier + repl write lock itself: the barrier
+        // drains every in-flight pipelined INSERT (so a seal record
+        // can never fall between a statement's reservation and its
+        // apply, where its vacuum would shrink the partition under
+        // the reserved `start_row`), clears the positional counters,
+        // and only then are the SealPartition records logged —
+        // before this statement reserves anything. After the barrier
+        // the next reservation reseeds from the post-vacuum physical
+        // count on the leader, and followers apply the same records
+        // in the same WAL order.
+        let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
+        if handle.cluster_by().is_some() {
+            repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
+        }
+        // Pipelined group commit (docs/GROUP-COMMIT-DESIGN.md §3.2):
+        // reserve + append to the WAL under the short submit lock,
+        // then fsync (shared wave) and apply (WAL order) off-lock.
         // A streaming COPY lands only segment files, never live
-        // files, so INSERTs never wait for it. The repl write lock
-        // serializes reservation against COPY commit merges (which
-        // apply under the same lock).
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        // files, so INSERTs never wait for it; COPY commit takes the
+        // pipeline barrier before its serial section.
+        let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         check_token(cancel)?;
-        // Fresh-handle schema recheck (design §5.2): under the repl
-        // write lock no ALTER/Rename apply can interleave, so a
-        // handle superseded since statement start (schema/cluster/
-        // version moved) fails SchemaChanged here instead of
-        // logging a poison Append the apply layer would have to
-        // discard. Reserve against the fresh handle.
+        // Fresh-handle schema recheck (design §5.2): under the
+        // submit lock no ALTER/Rename (barrier writers) can
+        // interleave, so a handle superseded since statement start
+        // (schema/cluster/version moved) fails SchemaChanged here
+        // instead of logging a poison Append the apply layer would
+        // have to discard. Reserve against the fresh handle.
         let fresh = engine.lookup_table(handle.name())?;
         if fresh.schema() != handle.schema()
             || fresh.cluster_by() != handle.cluster_by()
@@ -3501,48 +3608,28 @@ pub(crate) fn append_partitioned(
                 handle.name()
             )));
         }
-        let handle = fresh.as_ref();
-        // Leader auto-seal (design §8.4.3 rule 2): log the seals this
-        // date roll triggers before the Append batch, so followers and
-        // replay apply the same layout events at the same log positions.
-        let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
-        if handle.cluster_by().is_some() {
-            repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
-        }
-        let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
-        for (date, columns) in &partitions {
-            // Positional reservation reads the PHYSICAL count: under
-            // the repl write lock held here it equals the visible
-            // count, but physical stays correct even if a prior
-            // failed apply left an unpublished tail behind.
-            let start_row = handle.physical_row_count_for_date(*date)? as u64;
-            entries.push(crate::repl::RecordKind::Append {
-                table: handle.name().to_string(),
-                date: *date,
-                start_row,
-                columns: columns.clone(),
-            });
-        }
-        if !entries.is_empty() {
-            let rec = engine.log_and_apply_batch_locked(entries)?;
-            let seq = rec.seq;
-            engine.wait_ack_mode(seq)?;
-            // Post-append seal round (still under the repl write
-            // lock): a multi-date batch may have created its own
-            // older partition(s) that the preflight could not seal.
-            // The rows are logged+acked now, so a seal failure is
-            // outcome-unknown, never a silent success.
-            if handle.cluster_by().is_some() {
-                let table_name = handle.name().to_string();
-                manual_post_append_auto_seal(engine, &table_name, &touched, cancel).map_err(
-                    |e| {
-                        Error::OutcomeUnknown(format!(
-                            "append batch at seq {seq} committed but the multi-date \
-                             auto-seal of older partitions failed: {e}"
-                        ))
-                    },
-                )?;
-            }
+        let table_name = fresh.name().to_string();
+        let record = engine.pipeline_submit_insert(&table_name, partitions)?;
+        // Point of no return passed (record indexed): cancellation
+        // is no longer honoured; the apply runs to completion.
+        drop(_submit);
+        let seq = engine.pipeline_finish_insert(record)?;
+        engine.wait_ack_mode(seq)?;
+        // Post-append seal round: a batch spanning several dates may
+        // have created its own older partition(s), which the
+        // preflight (computed before the append) cannot have sealed.
+        // The rows are committed now, so a seal failure is
+        // outcome-unknown, never a silent success. The seal round
+        // takes the pipeline barrier itself (see
+        // `manual_post_append_auto_seal`), draining any statement
+        // that reserved rows in those partitions meanwhile.
+        if fresh.cluster_by().is_some() {
+            manual_post_append_auto_seal(engine, &table_name, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "append of {total_rows} rows committed but the multi-date \
+                     auto-seal of older partitions failed: {e}"
+                ))
+            })?;
         }
         return Ok(total_rows);
     }
@@ -3989,6 +4076,7 @@ impl CopyTxState {
                 let state = engine
                     .replication()
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
                 let _lock = lock_repl_write_cancellable(engine, cancel)?;
                 check_token(cancel)?;
                 if !state.is_write_allowed() {
@@ -4057,7 +4145,6 @@ impl CopyTxState {
         match self.mode {
             CopyTxMode::Standalone => Ok(()),
             CopyTxMode::Manual => {
-                let _lock = lock_repl_write_cancellable(engine, cancel)?;
                 repl_auto_seal_preflight(engine, handle, &batch_dates, &exclude, cancel)
             }
             CopyTxMode::Raft => {
@@ -4301,6 +4388,7 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
         if !state.is_write_allowed() {
@@ -4754,6 +4842,10 @@ impl CopyTxState {
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let t_lock_wait = std::time::Instant::now();
+        // Barrier first: no INSERT record may sit
+        // appended-but-unapplied ahead of the commit marker (its
+        // Segment starts allocate against the visible counts here).
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         if timing {
             eprintln!(
@@ -4789,20 +4881,22 @@ impl CopyTxState {
         self.resolved = true;
         ack?;
         Self::map_outcome(outcome)?;
-        // Post-commit seal round (still under the repl write lock):
+        // Post-commit seal round (still under the barrier + repl write lock that serialised the commit):
         // a multi-date COPY created its own older partition(s) only
         // segments ago — seal them now that their rows are live, so
         // every node's layout changes through the log at a known
         // position. The transaction already committed, so a seal
         // failure is outcome-unknown.
         let touched: Vec<Date> = self.tracks.keys().copied().collect();
-        manual_post_append_auto_seal(engine, &self.table, &touched, cancel).map_err(|e| {
-            Error::OutcomeUnknown(format!(
-                "COPY tx {} committed but the multi-date auto-seal of older \
+        manual_post_append_auto_seal_locked(engine, &self.table, &touched, cancel).map_err(
+            |e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of older \
                  partitions failed: {e}",
-                self.txid
-            ))
-        })?;
+                    self.txid
+                ))
+            },
+        )?;
         Ok(())
     }
 
