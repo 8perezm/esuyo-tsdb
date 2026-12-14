@@ -1706,6 +1706,12 @@ impl crate::Engine {
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
                 self.sequences.mark_logged(&ops);
+                // Keep the WAL bounded even when every follower is dead:
+                // startup replay is too early to help a long-running
+                // leader. Throttled to at most one directory scan/second.
+                if !raft_mode {
+                    state.maybe_apply_retention();
+                }
                 Ok(record)
             }
             Err(e) => {
