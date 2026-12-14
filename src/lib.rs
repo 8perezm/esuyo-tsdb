@@ -161,6 +161,23 @@ pub fn raise_open_files_limit() {
     }
 }
 
+/// Bound glibc's per-thread arena count. The server runs many short-lived
+/// worker threads with high allocation churn; without a cap glibc creates an
+/// arena per concurrent thread and keeps freed pages resident in each one,
+/// so RSS grows far beyond the memory the application is actually holding.
+/// `M_ARENA_MAX` is `-8`. Call once at startup, before heavy allocation.
+#[cfg(target_os = "linux")]
+pub fn configure_malloc_arenas(max: i32) -> i32 {
+    const M_ARENA_MAX: libc::c_int = -8;
+    unsafe { libc::mallopt(M_ARENA_MAX, max) }
+}
+
+/// No-op on platforms without glibc's `mallopt`.
+#[cfg(not(target_os = "linux"))]
+pub fn configure_malloc_arenas(_max: i32) -> i32 {
+    0
+}
+
 /// Lock a mutex, recovering the guard if a previous holder panicked.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {

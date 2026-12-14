@@ -409,3 +409,30 @@ follower silently skipped new-kind records and diverged.
 `tests/upgrade_compat.rs` and the
 `undecodable_record_poisons_node_and_explains_upgrade` unit test
 guard the on-disk contract and the refusal behaviour.
+
+## 5. Allocator / RSS tuning
+
+`esuyo-server` caps the glibc arena count at **2** on Linux at
+startup (`mallopt(M_ARENA_MAX, 2)`). Without a cap, glibc creates an
+arena per concurrently allocating thread; on a high-churn workload
+(single/batched INSERT, COPY, large SELECTs) each arena retains a
+heap of freed pages, so process RSS can grow to several times the
+memory actually live in the engine. Column files are memory-mapped:
+their pages are *file-backed*, counted in RSS but reclaimable by the
+kernel, and are not part of this effect. A 95-minute soak showed
+live allocations staying at ~10-25 MB while RSS reached 2.16 GB;
+`MALLOC_ARENA_MAX=2` cut the anonymous (heap) portion by more than
+half with no throughput loss in the insert/query A/B test.
+
+**Override.** An explicit `MALLOC_ARENA_MAX` in the environment
+always wins: when it is set, the server does not call `mallopt` and
+glibc honours the operator's value directly. For example:
+
+```
+MALLOC_ARENA_MAX=8   esuyo-server ...   # more arenas (less malloc contention, more RSS)
+MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited arenas
+```
+
+The cap applies only on Linux; on other platforms the helper is a
+no-op. `malloc_trim(0)` reclaims only a small part of the retained
+heap and is not a substitute for the cap.
