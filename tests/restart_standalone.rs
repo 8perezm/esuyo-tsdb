@@ -19,14 +19,11 @@ use futures::SinkExt;
 
 enum Step {
     Sql(&'static str),
-    /// A statement that must be refused (e.g. ALTER while tombstones
-    /// are live); the refusal itself must not damage the tree.
-    SqlErr(&'static str),
     /// Table and tab-separated rows, loaded with COPY over the wire.
     Copy(&'static str, &'static str),
     Restart,
 }
-use Step::{Copy, Restart, Sql, SqlErr};
+use Step::{Copy, Restart, Sql};
 
 fn open(root: &Path) -> (Arc<Engine>, Arc<ReplState>) {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -130,12 +127,6 @@ async fn run(steps: &[Step], tables: &[&str]) {
                 engine
                     .execute(sql)
                     .unwrap_or_else(|e| panic!("step {n} {sql}: {e}"));
-            }
-            SqlErr(sql) => {
-                assert!(
-                    engine.execute(sql).is_err(),
-                    "step {n} {sql} should be refused"
-                );
             }
             Copy(table, data) => copy(&engine, &state, table, data).await,
             Restart => {
@@ -520,18 +511,20 @@ scenario!(
     ]
 );
 
-// ALTER is refused while live tombstones exist (the sanctioned v1
-// interim); the refusal is harmless and the tree still restarts.
+// ALTER carries committed tombstones into the rewritten generation
+// (DELETE §22.2): it succeeds on a deleted table and the surviving
+// rows still survive every restart.
 scenario!(
-    delete_then_alter_refused,
+    delete_then_alter,
     ["t"],
     [
         Sql(CREATE),
         Sql(INSERT_A),
         Sql(INSERT_B),
         Sql("DELETE FROM t WHERE sym = 'AAPL'"),
-        SqlErr("ALTER TABLE t ADD COLUMN qty LONG"),
-        Sql(INSERT_C),
+        Sql("ALTER TABLE t ADD COLUMN qty LONG"),
+        // The ALTER added a fourth column; target the original three.
+        Sql("INSERT INTO t (ts, sym, px) VALUES ('2026-12-12 09:30:00', 'IBM', 300.0)"),
     ]
 );
 

@@ -1650,17 +1650,9 @@ fn execute_alter(
         return Ok(alter_command());
     }
     let handle = engine.lookup_table(&plan.table)?;
-    // Tombstone guard (DELETE design §22 interim): refuse ALTER
-    // while any partition carries live tombstones — sealing
-    // vacuums them away first. publish_and_swap re-checks under
-    // commit_guard to close the pre-build race.
-    if handle.has_live_tombstones()? {
-        return Err(Error::Unsupported(format!(
-            "ALTER TABLE {:?} is refused while tombstone deletions are present; \
-             SEAL the table to vacuum them first",
-            plan.table
-        )));
-    }
+    // DELETE md §22.2: ALTER preserves row order/count, so committed
+    // tombstones are carried into the rewritten generation by the
+    // publish path (schema_alter.rs) — no refusal needed here.
     check_alter_version(engine, &plan.table, plan.expected_version)?;
     let txid = crate::schema_alter::next_alter_txid();
     let final_cluster_by = plan
@@ -1769,15 +1761,10 @@ fn execute_repair(
     if plan.if_table_exists && !engine.table_exists(&plan.table) {
         return Ok(alter_command());
     }
-    let handle = engine.lookup_table(&plan.table)?;
-    // Same tombstone guard as ALTER (DELETE design §22 interim).
-    if handle.has_live_tombstones()? {
-        return Err(Error::Unsupported(format!(
-            "ALTER TABLE {:?} REPAIR PARTITIONS is refused while tombstone \
-             deletions are present; SEAL the table to vacuum them first",
-            plan.table
-        )));
-    }
+    // REPAIR fills missing column files in place; it never flips a
+    // generation or moves rows, so tombstones stay live (§22.2).
+    // The lookup still validates that the table exists.
+    let _handle = engine.lookup_table(&plan.table)?;
     let txid = crate::schema_alter::next_alter_txid();
     let kind = crate::repl::RecordKind::RepairPartitions {
         txid,
@@ -24828,7 +24815,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_then_alter_and_repair_refused_until_sealed() {
+    fn delete_then_alter_carries_tombstones() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         {
@@ -24844,35 +24831,30 @@ mod tests {
                  ('2026-12-11 10:00:02', 'A', 3.0)",
             );
             assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+            // DELETE §22.2: ALTER/REPAIR carry the committed tombstone
+            // into the rewritten generation instead of refusing.
             for sql in [
                 "ALTER TABLE t ADD COLUMN extra LONG DEFAULT 7",
                 "ALTER TABLE t REPAIR PARTITIONS",
             ] {
-                let err = engine
-                    .execute(sql)
-                    .expect_err("must refuse with tombstones");
-                assert!(
-                    matches!(err, Error::Unsupported(_)),
-                    "{sql:?} must be Unsupported (never silently rewrite), got {err:?}"
+                tomb_ok(&engine, sql);
+                assert_eq!(
+                    tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                    vec![1, 3],
+                    "{sql:?} resurrected a deleted row"
                 );
             }
-            // Nothing was rewritten under the tombstones.
-            assert_eq!(
-                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
-                vec![1, 3]
-            );
-            // Sealing vacuums tombstones away; ALTER then proceeds.
-            tomb_ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
-            tomb_ok(&engine, "ALTER TABLE t ADD COLUMN extra LONG DEFAULT 7");
-            assert_eq!(
-                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
-                vec![1, 3]
-            );
+            // The new column is present for the surviving rows.
+            match engine.execute("SELECT extra FROM t ORDER BY ts") {
+                Ok(crate::QueryResult::Rows(rs)) => assert_eq!(rs.rows().len(), 2),
+                other => panic!("altered column unreadable: {other:?}"),
+            }
         }
         let engine = crate::Engine::open(&root).expect("reopen");
         assert_eq!(
             tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
-            vec![1, 3]
+            vec![1, 3],
+            "restart resurrected a deleted row"
         );
     }
 
