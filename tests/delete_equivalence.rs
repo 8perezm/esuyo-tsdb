@@ -642,6 +642,7 @@ async fn mem_copy_during_scan_survives() {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 2,
+            ..Default::default()
         },
     )
     .await

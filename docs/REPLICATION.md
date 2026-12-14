@@ -29,6 +29,20 @@ with `Error::ReadOnlyReplica`, surfaced over PostgreSQL as SQLSTATE
 **`25006`** (`read_only_sql_transaction`). Applying replicated records
 inside a replica is of course allowed.
 
+**Subscription cursor (`publish_seq`).** For live `COPY … WITH (SUBSCRIBE)`,
+the client's durable position is the WAL `seq` of a committed record plus an
+intra-record ordinal (the `esuyo_seq`/`esuyo_ordinal` envelope columns), not a
+physical row offset — seal/vacuum and failover permute offsets. Each
+`TableHandle` carries a `publish_seq` watermark advanced **inside** the
+publish-gate write hold, so "rows visible" and "cursor reachable" become true
+at the same instant. The replication `applied_seq` is deliberately advanced
+*after* the gate is released, so it must not be used as the subscription
+cursor (it would duplicate rows across a baseline/replay boundary). A
+subscriber that reconnects with `FROM_SEQ`/`FROM_ORDINAL` re-reads records from
+the WAL and drops the already-delivered ordinal prefix, giving exactly-once
+replay across disconnect and listener restart (`tests/pubsub_replay.rs`). See
+`docs/design/PUBSUB.md` §5.1/§17.
+
 Manual failover:
 
 - `promote` — bump the persisted term, write a `TermStart` record and
@@ -191,16 +205,18 @@ allocating the frame buffer (and, for secure frames, a
 minimum-length check first); handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
-and increase by exactly one per frame. `PROTO_VERSION = 3`. All multi-byte integers in payloads
-are LE. **Protocol v3 is a stop-all upgrade from v2** (which was
-itself a stop-all upgrade from v1, where only the client was
-authenticated and frames relied on the WAL CRC). v2 followers
-silently skipped WAL record kinds 17–19 and numeric data tags 8–10
-they could not decode, leaving them diverged while they kept ACKing;
-v3 refuses those peers at the handshake instead. There is no
-rolling compatibility and no downgrade — a node refuses any peer
-advertising another protocol version with an error naming the
-expected version, and a secret-holding client refuses a server
+and increase by exactly one per frame. `PROTO_VERSION = 4`. All multi-byte integers in payloads
+are LE. **Protocol v4 is a stop-all upgrade from v3** (which was
+itself a stop-all upgrade from v2, which was a stop-all upgrade from
+v1, where only the client was authenticated and frames relied on the
+WAL CRC). v3 followers cannot decode the UUID column data tag 12 or
+the UUID default schema tag 11; an old follower would silently skip
+UUID WAL records and diverge while ACKing, so v4 refuses those peers
+at the handshake. Likewise v2 followers silently skipped WAL record
+kinds 17–19 and numeric data tags 8–10 and were refused by v3.
+There is no rolling compatibility and no downgrade — a node refuses
+any peer advertising another protocol version with an error naming
+the expected version, and a secret-holding client refuses a server
 that cannot prove the secret. Upgrade every node, the gateway and
 admin clients together.
 
@@ -260,7 +276,7 @@ impersonation, admin-response tamper) are covered end-to-end by
 `tests/repl_auth_mitm.rs` (plus framing unit tests in
 `src/repl/net.rs`); each was accepted on the v1 protocol and is
 rejected — connection closed, genuine stream resumed after
-reconnect — on the current v3 protocol.
+reconnect — on the current v4 protocol.
 
 Performance (measured on the shared dev server, release builds,
 old/new bench binaries alternated run-by-run; medians over runs,

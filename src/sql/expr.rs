@@ -105,6 +105,19 @@ pub enum AggFunc {
     ArrayAgg,
     /// `string_agg(col, delim)` (literal delimiter only, generic path)
     StringAgg,
+    /// `percentile_cont(fraction) WITHIN GROUP (ORDER BY col)`
+    /// (continuous percentile, linear interpolation).
+    PercentileCont,
+    /// `percentile_disc(fraction) WITHIN GROUP (ORDER BY col)`
+    /// (discrete percentile: an actual input value).
+    PercentileDisc,
+    /// `wavg(weight, value)` — weighted average (`sum(w*v)/sum(w)`).
+    WAvg,
+    /// `vwap(price, size)` — volume-weighted average price
+    /// (`sum(price*size)/sum(size)`; the second operand is the weight).
+    VWap,
+    /// `weighted_sum(weight, value)` — weighted sum (`sum(w*v)`).
+    WeightedSum,
 }
 
 impl AggFunc {
@@ -125,6 +138,11 @@ impl AggFunc {
             AggFunc::Median => "median",
             AggFunc::ArrayAgg => "array_agg",
             AggFunc::StringAgg => "string_agg",
+            AggFunc::PercentileCont => "percentile_cont",
+            AggFunc::PercentileDisc => "percentile_disc",
+            AggFunc::WAvg => "wavg",
+            AggFunc::VWap => "vwap",
+            AggFunc::WeightedSum => "weighted_sum",
         }
     }
 
@@ -145,8 +163,31 @@ impl AggFunc {
             "median" => Some(AggFunc::Median),
             "array_agg" => Some(AggFunc::ArrayAgg),
             "string_agg" => Some(AggFunc::StringAgg),
+            "percentile_cont" => Some(AggFunc::PercentileCont),
+            "percentile_disc" => Some(AggFunc::PercentileDisc),
+            "wavg" => Some(AggFunc::WAvg),
+            "vwap" => Some(AggFunc::VWap),
+            "weighted_sum" | "wsum" => Some(AggFunc::WeightedSum),
             _ => None,
         }
+    }
+
+    /// Ordered-set aggregate (`percentile_* ... WITHIN GROUP`): the
+    /// primary argument is the `ORDER BY` value and `extra_args[0]`
+    /// holds the fraction.
+    pub fn is_ordered_set(self) -> bool {
+        matches!(self, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+    }
+
+    /// Two-argument weighted aggregate: `extra_args[0]` is the second
+    /// operand (value / size).
+    pub fn is_weighted(self) -> bool {
+        matches!(self, AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum)
+    }
+
+    /// Any aggregate implemented by the financial kernels (generic path).
+    pub fn is_financial(self) -> bool {
+        self.is_ordered_set() || self.is_weighted()
     }
 }
 
@@ -329,6 +370,7 @@ impl Expr {
                 Value::Text(_) => SqlType::Text,
                 Value::Timestamp(_) => SqlType::Timestamp,
                 Value::Numeric(_) => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
+                Value::Uuid(_) => SqlType::Uuid,
             },
             // DEFAULT takes the type of its target column; no standalone
             // type is known at planning time, so use the unknown type.
@@ -599,6 +641,8 @@ pub enum ScalarRef<'a> {
     Numeric16(i128, i32),
     /// Borrowed exact decimal (expression intermediates).
     Decimal(&'a Decimal),
+    /// UUID/GUID (owned copy; 16 bytes).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl<'a> ScalarRef<'a> {
@@ -642,6 +686,7 @@ impl<'a> ScalarRef<'a> {
                 }
             }
             ScalarRef::Decimal(d) => Value::Numeric(d.clone()),
+            ScalarRef::Uuid(u) => Value::Uuid(u),
         }
     }
 }
@@ -662,6 +707,7 @@ pub fn value_scalar<'a>(v: &'a Value) -> ScalarRef<'a> {
         Value::Text(s) => ScalarRef::Text(s),
         Value::Timestamp(ns) => ScalarRef::Timestamp(*ns),
         Value::Numeric(d) => ScalarRef::Decimal(d),
+        Value::Uuid(u) => ScalarRef::Uuid(*u),
     }
 }
 
@@ -760,6 +806,7 @@ fn scalar_kind(s: ScalarRef<'_>) -> &'static str {
         ScalarRef::Symbol(_) => "symbol",
         ScalarRef::Text(_) => "text",
         ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => "numeric",
+        ScalarRef::Uuid(_) => "uuid",
     }
 }
 
@@ -867,6 +914,19 @@ pub fn compare_scalars(
             }
         }
         (ScalarRef::Bool(x), ScalarRef::Bool(y)) => Ok(Some(x.cmp(&y))),
+        (ScalarRef::Uuid(x), ScalarRef::Uuid(y)) => Ok(Some(x.cmp(&y))),
+        (ScalarRef::Uuid(u), ScalarRef::Text(t)) => {
+            let v = crate::uuid::Uuid::parse(t).map_err(|_| {
+                Error::TypeError(format!("invalid input syntax for type uuid: {t:?}"))
+            })?;
+            Ok(Some(u.cmp(&v)))
+        }
+        (ScalarRef::Text(t), ScalarRef::Uuid(u)) => {
+            let v = crate::uuid::Uuid::parse(t).map_err(|_| {
+                Error::TypeError(format!("invalid input syntax for type uuid: {t:?}"))
+            })?;
+            Ok(Some(v.cmp(&u)))
+        }
         (ScalarRef::Text(x), ScalarRef::Text(y)) => Ok(Some(x.cmp(y))),
         (ScalarRef::Symbol(x), ScalarRef::Symbol(y)) => {
             if x == y {
@@ -967,6 +1027,7 @@ fn value_kind_rank(v: &Value) -> u8 {
         Value::Text(_) => 4,
         Value::Timestamp(_) => 5,
         Value::Numeric(_) => 6,
+        Value::Uuid(_) => 7,
     }
 }
 
@@ -1139,6 +1200,17 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             )?;
             Ok(Value::Numeric(applied))
         }
+        SqlType::Uuid => match s {
+            ScalarRef::Uuid(u) => Ok(Value::Uuid(u)),
+            ScalarRef::Text(t) => {
+                let u = crate::uuid::Uuid::parse(t)?.checked()?;
+                Ok(Value::Uuid(u))
+            }
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to uuid",
+                scalar_kind(s)
+            ))),
+        },
         SqlType::Text | SqlType::Symbol => match scalar_to_text_string(s, dict) {
             Some(text) => Ok(Value::Text(text)),
             None => Ok(Value::Null),
@@ -1470,6 +1542,7 @@ pub fn format_type_name(oid: i64) -> String {
         1184 => "timestamp with time zone".into(),
         19 => "name".into(),
         26 => "oid".into(),
+        2950 => "uuid".into(),
         2205 => "regclass".into(),
         0 => "unknown".into(),
         other => format!("oid {other}"),
@@ -1521,6 +1594,7 @@ pub fn apply_function_scalar(
 ) -> Result<Value> {
     match name {
         "now" => Ok(Value::Timestamp(now_ns)),
+        "gen_random_uuid" | "gen_random_guid" => crate::uuid::Uuid::gen_random().map(Value::Uuid),
         "abs" => match args.first().copied().unwrap_or(ScalarRef::Null) {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Long(v) => v
@@ -2542,6 +2616,13 @@ pub enum Vector<'a> {
         blob: &'a [u8],
         decoded: std::sync::OnceLock<Vec<Option<Decimal>>>,
     },
+    /// UUID column borrowed from storage (16 bytes each; the all-zero
+    /// GUID is NULL).
+    UuidSlice(&'a [crate::uuid::Uuid]),
+    /// UUID values from an expression / materialised relation.
+    UuidVec(Vec<Option<crate::uuid::Uuid>>),
+    /// UUID values borrowed from a materialised relation.
+    UuidOptSlice(&'a [Option<crate::uuid::Uuid>]),
 }
 
 impl<'a> Vector<'a> {
@@ -2653,6 +2734,18 @@ impl<'a> Vector<'a> {
                     _ => ScalarRef::Null,
                 }
             }
+            Vector::UuidSlice(v) => match v.get(i) {
+                Some(u) if !u.is_null() => ScalarRef::Uuid(*u),
+                _ => ScalarRef::Null,
+            },
+            Vector::UuidVec(v) => match v.get(i) {
+                Some(Some(u)) => ScalarRef::Uuid(*u),
+                _ => ScalarRef::Null,
+            },
+            Vector::UuidOptSlice(v) => match v.get(i) {
+                Some(Some(u)) => ScalarRef::Uuid(*u),
+                _ => ScalarRef::Null,
+            },
         }
     }
 
@@ -2675,6 +2768,8 @@ pub enum ChunkCol<'a> {
     Text(&'a [Option<String>]),
     /// Optional exact decimals borrowed from a materialised relation.
     Numeric(&'a [Option<Decimal>]),
+    /// Optional UUIDs borrowed from a materialised relation.
+    Uuid(&'a [Option<crate::uuid::Uuid>]),
 }
 
 /// A view of one chunk (≤64Ki rows) of one partition: the referenced
@@ -2750,9 +2845,11 @@ impl<'a> ChunkView<'a> {
                 blob,
                 decoded: std::sync::OnceLock::new(),
             },
+            ChunkCol::Storage(ColumnSlice::Uuid(v)) => Vector::UuidSlice(v),
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
             ChunkCol::Text(v) => Vector::TextSlice(v),
             ChunkCol::Numeric(v) => Vector::NumericOptSlice(v),
+            ChunkCol::Uuid(v) => Vector::UuidOptSlice(v),
         })
     }
 }
@@ -2793,6 +2890,7 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
                 blob,
             }
         }
+        ColumnSlice::Uuid(v) => ColumnSlice::Uuid(clamp(v, &range)),
     }
 }
 
@@ -2925,6 +3023,16 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 .collect(),
         ),
         SqlType::Null => Vector::TextVec(values.into_iter().map(|_| None).collect()),
+        SqlType::Uuid => Vector::UuidVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Uuid(u) => (!u.is_null()).then_some(u),
+                    Value::Text(s) => crate::uuid::Uuid::parse(&s).and_then(|u| u.checked()).ok(),
+                    _ => None,
+                })
+                .collect(),
+        ),
     })
 }
 
@@ -4178,6 +4286,9 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
             .iter()
             .map(|o| hit(o.is_none()))
             .collect(),
+        Vector::UuidSlice(s) => s.iter().map(|u| hit(u.is_null())).collect(),
+        Vector::UuidVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::UuidOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
     }
 }
 

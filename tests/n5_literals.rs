@@ -373,6 +373,7 @@ async fn copy_into_float_columns() {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 2,
+            ..Default::default()
         },
     )
     .await

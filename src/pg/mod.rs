@@ -54,7 +54,7 @@ use pgwire::api::{
 use pgwire::error::{
     ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL, SEVERITY_WARNING,
 };
-use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
+use pgwire::messages::copy::{CopyData, CopyDone, CopyFail, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{
     GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
@@ -75,6 +75,7 @@ use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, S
 mod copy;
 mod copy_out;
 mod select_out;
+mod subscription;
 use copy::{CopyDirection, CopyInState, CopySpec};
 
 /// Startup-phase per-message timeout (slow-loris protection).
@@ -161,6 +162,16 @@ pub struct PgConfig {
     /// the guard entirely. Overridable per session with
     /// `SET esuyo_result_memory_limit`.
     pub result_memory_limit_bytes: u64,
+    /// Live subscription cut-off: lag behind `publish_seq` beyond this
+    /// many commits ends the COPY cleanly so the client can reconnect from
+    /// its cursor (PUBSUB design §7, D3). Default 100_000.
+    pub subscription_lag_seq: u64,
+    /// Live subscription cut-off: a subscriber lagging for this many
+    /// seconds is ended cleanly (default 30). Set low in tests.
+    pub subscription_lag_secs: u64,
+    /// Maximum concurrent subscription producers (default 16). A stream
+    /// beyond this is rejected `0A000` rather than starving the pool.
+    pub subscription_max_producers: usize,
 }
 
 impl Debug for PgConfig {
@@ -178,6 +189,12 @@ impl Debug for PgConfig {
             .field("replication", &self.replication)
             .field("copy_chunk_rows", &self.copy_chunk_rows)
             .field("result_memory_limit_bytes", &self.result_memory_limit_bytes)
+            .field("subscription_lag_seq", &self.subscription_lag_seq)
+            .field("subscription_lag_secs", &self.subscription_lag_secs)
+            .field(
+                "subscription_max_producers",
+                &self.subscription_max_producers,
+            )
             .finish()
     }
 }
@@ -199,6 +216,9 @@ impl Default for PgConfig {
             replication: None,
             copy_chunk_rows: 100_000,
             result_memory_limit_bytes: 0,
+            subscription_lag_seq: 100_000,
+            subscription_lag_secs: 30,
+            subscription_max_producers: 16,
         }
     }
 }
@@ -1321,6 +1341,7 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Numeric(_) => Type::NUMERIC,
+        SqlType::Uuid => Type::UUID,
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -1337,6 +1358,7 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Float => 8,
         SqlType::Symbol | SqlType::Text | SqlType::Null | SqlType::Numeric(_) => -1,
         SqlType::Timestamp => 8,
+        SqlType::Uuid => 16,
     }
 }
 
@@ -1371,6 +1393,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
                 crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
                 crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
+                crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
             };
             let name = rs
                 .column_names
@@ -1604,6 +1627,10 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
                 buf.put_i64(us);
             }
             Value::Numeric(d) => buf.put_slice(&d.to_pg_binary()),
+            // A stored all-zero UUID is SQL NULL on every output path;
+            // binary format must send a -1 length, not 16 zero bytes.
+            Value::Uuid(u) if u.is_null() => is_null = true,
+            Value::Uuid(u) => buf.put_slice(u.as_bytes()),
         }
     } else {
         // Byte-identical to the old `value.to_text()` route (NaN float
@@ -1617,6 +1644,8 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns),
             Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
+            Value::Uuid(u) if u.is_null() => is_null = true,
+            Value::Uuid(u) => buf.put_slice(u.to_string().as_bytes()),
         }
     }
     if !is_null {
@@ -1796,6 +1825,10 @@ fn encode_field_from_column(
                     _ => is_null = true,
                 }
             }
+            crate::ResultColumn::Uuid(v) => match v.get(row_idx).copied().flatten() {
+                Some(u) => buf.put_slice(u.as_bytes()),
+                None => is_null = true,
+            },
         }
     } else {
         match col {
@@ -1839,6 +1872,10 @@ fn encode_field_from_column(
             crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
                 Some(Some(d)) => buf.put_slice(d.to_display_string().as_bytes()),
                 _ => is_null = true,
+            },
+            crate::ResultColumn::Uuid(v) => match v.get(row_idx).copied().flatten() {
+                Some(u) => buf.put_slice(u.to_string().as_bytes()),
+                None => is_null = true,
             },
         }
     }
@@ -1937,6 +1974,17 @@ fn command_tag(tag: &str, rows_affected: u64) -> Tag {
 
 fn param_error(message: String) -> ErrorInfo {
     err_info("22023", message)
+}
+
+/// Map a UUID parameter error. The all-zero sentinel is a value-bearing
+/// write rejection (`22003`, like every other type's NULL sentinel), not
+/// an invalid parameter value; malformed text/binary stays a parse error.
+fn uuid_param_error(e: EngineError, text: bool) -> ErrorInfo {
+    match e {
+        EngineError::Overflow(_) => map_engine_error(&e),
+        other if text => err_info("22P02", other.to_string()),
+        other => param_error(other.to_string()),
+    }
 }
 
 fn infer_text_value(text: &str) -> Value {
@@ -2049,6 +2097,11 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
         1700 => Ok(Value::Numeric(
             crate::Decimal::from_pg_binary(bytes).map_err(|e| param_error(e.to_string()))?,
         )),
+        2950 => Ok(Value::Uuid(
+            crate::uuid::Uuid::from_binary(bytes)
+                .and_then(|u| u.checked())
+                .map_err(|e| uuid_param_error(e, false))?,
+        )),
         _ => {
             let text = String::from_utf8(bytes.to_vec())
                 .map_err(|_| param_error("invalid UTF-8 in text parameter".to_string()))?;
@@ -2093,6 +2146,11 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
         ),
         Some(1700) => Value::Numeric(
             crate::Decimal::parse(text.trim()).map_err(|e| err_info("22P02", e.to_string()))?,
+        ),
+        Some(2950) => Value::Uuid(
+            crate::uuid::Uuid::parse(text.trim())
+                .and_then(|u| u.checked())
+                .map_err(|e| uuid_param_error(e, true))?,
         ),
         Some(1114) | Some(1184) | Some(1082) => Value::Timestamp(
             crate::sql::value::parse_timestamp_ns(text).map_err(|_| bad("timestamp"))?,
@@ -2512,6 +2570,7 @@ fn estimate_result_set_bytes(rs: &ResultSet) -> u64 {
                 })
                 .sum(),
             RC::Symbol { ids, .. } => ids.len() as u64 * std::mem::size_of::<Option<u32>>() as u64,
+            RC::Uuid(_) => n * std::mem::size_of::<Option<crate::uuid::Uuid>>() as u64,
         };
     }
     bytes
@@ -2538,6 +2597,7 @@ fn fields_from_select_plan(
                 SqlType::Numeric(_) => (Type::NUMERIC, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
+                SqlType::Uuid => (Type::UUID, 16),
             };
             let typmod = match ty {
                 SqlType::Numeric(tm) => tm,
@@ -3793,6 +3853,7 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
                 SqlType::Timestamp => (ColumnType::Timestamp, -1),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
+                SqlType::Uuid => (ColumnType::Uuid, -1),
             };
             ColumnDef {
                 name,
@@ -3855,6 +3916,94 @@ where
     Ok(())
 }
 
+/// Serve a long-lived `COPY … WITH (SUBSCRIBE)` as a bounded commit-
+/// following CopyOut stream. Start-of-stream notices (rebaseline, live
+/// cursor) are pushed before the response; cut-off notices travel in-band
+/// as an `X` control row because pgwire 0.43 cannot yield a
+/// `NoticeResponse` from a CopyOut stream (design correction).
+async fn subscription_response<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    spec: CopySpec,
+    arming: QueryCancel,
+) -> Response
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let limits = subscription::SubLimits {
+        max_producers: inner.config.subscription_max_producers,
+        lag_seq: inner.config.subscription_lag_seq,
+        lag_secs: inner.config.subscription_lag_secs,
+    };
+    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits) {
+        Ok(Some((body, start_seq, ncols, format_code))) => {
+            send_notice(
+                client,
+                "01000",
+                &format!("SUBSCRIBE started at seq {start_seq}"),
+            )
+            .await;
+            // pgwire 0.43's `send_copy_out_response` buffers CopyData with
+            // `SinkExt::feed` and flushes only at CopyDone. A live COPY with
+            // no end would therefore never deliver a row to a client that
+            // waits for data (all wire tests, stock libpq/psycopg/pgjdbc).
+            // Drive the bounded stream here and `send` each frame so every
+            // chunk is flushed. The wire sequence is byte-identical to a
+            // finite CopyOut: header, CopyData*, CopyDone, then the
+            // framework's CommandComplete + ReadyForQuery (we return an
+            // `Execution` response so pgwire emits only CommandComplete).
+            let column_formats = vec![format_code as i16; ncols];
+            let header = PgWireBackendMessage::CopyOutResponse(CopyOutResponse::new(
+                format_code,
+                ncols as i16,
+                column_formats,
+            ));
+            if client.send(header).await.is_err() {
+                return Response::EmptyQuery;
+            }
+            let mut body = Box::pin(body);
+            while let Some(item) = body.next().await {
+                match item {
+                    Ok(data) => {
+                        if client
+                            .send(PgWireBackendMessage::CopyData(data))
+                            .await
+                            .is_err()
+                        {
+                            return Response::EmptyQuery;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = client
+                            .send(PgWireBackendMessage::CopyFail(CopyFail::new(format!(
+                                "{e}"
+                            ))))
+                            .await;
+                        return Response::EmptyQuery;
+                    }
+                }
+            }
+            let _ = client
+                .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
+                .await;
+            Response::Execution(Tag::new("COPY"))
+        }
+        Ok(None) => Response::Error(Box::new(err_info(
+            "0A000",
+            "too many concurrent subscriptions".to_string(),
+        ))),
+        Err(e) => {
+            let info = match &e {
+                EngineError::Unsupported(msg) => err_info("0A000", msg.clone()),
+                _ => map_engine_error(&e),
+            };
+            Response::Error(Box::new(info))
+        }
+    }
+}
+
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
 /// encode the result rows in the requested wire format.
 ///
@@ -3862,7 +4011,8 @@ where
 /// stream in bounded memory over a consistent partition snapshot.
 /// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
 /// original materialise-then-encode path. Both paths check the statement
-/// cancellation token.
+/// cancellation token. Live subscriptions are handed to
+/// [`subscription_response`] before any of this runs.
 async fn copy_out_response<C>(
     inner: &Arc<ServerInner>,
     client: &mut C,
@@ -3878,6 +4028,11 @@ where
     let session = session_state(client, &inner.config.user);
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
+
+    // Live subscription: a commit-following COPY-out (PUBSUB design).
+    if spec.subscribe.is_some() {
+        return subscription_response(inner, client, spec, arming).await;
+    }
     let tok = arming.token.clone();
     // One COPY TO statement. The streamed path hands this to the
     // CopyData stream (which records success/error on drop); the
@@ -6040,6 +6195,17 @@ mod tests {
             )])
         );
         assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
+        assert!(matches!(
+            classify("COPY t TO STDOUT WITH (SUBSCRIBE)"),
+            SessionCmd::CopyOut(_)
+        ));
+        assert!(matches!(
+            classify(
+                "COPY (SELECT * FROM t WHERE sym IN ('A')) TO STDOUT \
+                 WITH (FORMAT binary, SUBSCRIBE, FROM_SEQ 5)"
+            ),
+            SessionCmd::CopyOut(_)
+        ));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
     }
 
@@ -6619,6 +6785,10 @@ mod tests {
                     Some(Some(d)) => buf.put_slice(&d.to_pg_binary()),
                     _ => is_null = true,
                 },
+                crate::ResultColumn::Uuid(v) => match v.get(row_idx) {
+                    Some(Some(u)) => buf.put_slice(u.as_bytes()),
+                    _ => is_null = true,
+                },
             }
         } else if let crate::ResultColumn::Real(v) = col {
             match v.get(row_idx).copied().flatten() {
@@ -6659,6 +6829,7 @@ mod tests {
                     let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                     buf.put_i64(us);
                 }
+                Value::Uuid(u) => buf.put_slice(u.as_bytes()),
             }
         } else {
             match value.to_text() {

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -562,6 +562,21 @@ impl RaftMetaFile {
         }
     }
 
+    /// Last committed log index known to the local storage, or 0 when
+    /// nothing has committed yet. `save_committed` updates the in-memory
+    /// value on every commit (only the disk write is tiered), so this is
+    /// current without asking the Raft core. It lets the watcher report
+    /// `commit_index` without `with_raft_state()`: that call sends an
+    /// external request to the core, whose `flush_metrics()` sends on the
+    /// same metrics watch channel the watcher waits on, creating a
+    /// self-sustaining wake ping-pong that pegged every idle node.
+    fn committed_index(&self) -> u64 {
+        match self.inner.lock() {
+            Ok(g) => g.committed.map(|l| l.index).unwrap_or(0),
+            Err(p) => p.into_inner().committed.map(|l| l.index).unwrap_or(0),
+        }
+    }
+
     fn persist_locked(&self, meta: &RaftMeta) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -844,31 +859,32 @@ fn scan_membership(
     };
     // `upto` is a WAL seq; scan wal seqs after the persisted
     // membership's wal seq (= raft index + 1).
-    let mut seq = match best.log_id() {
+    let from = match best.log_id() {
         Some(l) => l.index.saturating_add(2).max(wal.first_seq()),
         None => wal.first_seq(),
     };
-    while seq <= upto && seq <= wal.last_seq() {
-        match wal.read_at(seq) {
-            Ok(Some(rec)) => {
-                if let RecordKind::RaftMembership { bytes } = &rec.kind {
-                    if let Ok(m) = serde_json::from_slice::<Membership<u64, BasicNode>>(bytes) {
-                        best = StoredMembership::new(
-                            Some(make_log_id(
-                                rec.term,
-                                meta.leader_node(rec.term),
-                                rec.seq.saturating_sub(1),
-                            )),
-                            m,
-                        );
-                    }
-                }
+    // One file open per segment, not one per record. A restarted node
+    // with an uncompacted WAL can have tens of thousands of records
+    // above its persisted membership; `Wal::read_at` reopens the
+    // segment each time and took ~129 s for ~12.7k records on the
+    // soak host (harness timeout: 40 s). The scan only needs the
+    // membership frames, but it still has to walk every record to find
+    // them, so make that walk cheap. Any decode error is ignored here
+    // (as before) to keep startup tolerant of a torn tail.
+    let _ = wal.for_each_in_range(from, upto.min(wal.last_seq()), |rec| {
+        if let RecordKind::RaftMembership { bytes } = &rec.kind {
+            if let Ok(m) = serde_json::from_slice::<Membership<u64, BasicNode>>(bytes) {
+                best = StoredMembership::new(
+                    Some(make_log_id(
+                        rec.term,
+                        meta.leader_node(rec.term),
+                        rec.seq.saturating_sub(1),
+                    )),
+                    m,
+                );
             }
-            Ok(None) => break,
-            Err(_) => break,
         }
-        seq += 1;
-    }
+    });
     best
 }
 
@@ -2223,11 +2239,22 @@ pub struct RaftRuntime {
     failed: Arc<AtomicBool>,
     failed_reason: Arc<RwLock<Option<String>>>,
     meta: Arc<RaftMetaFile>,
+    /// Watcher-loop iteration counter, for the idle-CPU regression
+    /// test. Bounded (~10/s idle) after the ping-pong fix; it climbed
+    /// at tens of thousands per second when the watcher asked the core
+    /// for the commit index on every iteration.
+    watcher_iters: Arc<AtomicU64>,
 }
 
 impl RaftRuntime {
     pub fn raft_handle(&self) -> RaftHandle {
         self.raft.clone()
+    }
+
+    /// Number of watcher-loop iterations since this runtime started.
+    /// Exposed only for the idle-busy-loop regression test.
+    pub fn watcher_iterations(&self) -> u64 {
+        self.watcher_iters.load(Ordering::Relaxed)
     }
 
     pub fn self_id(&self) -> u64 {
@@ -3401,15 +3428,17 @@ async fn watcher_loop(
     failed_reason: Arc<RwLock<Option<String>>>,
     engine: Arc<crate::Engine>,
     runtime: Arc<RaftRuntime>,
+    meta: Arc<RaftMetaFile>,
+    iters: Arc<AtomicU64>,
 ) {
     let mut rx = raft.metrics();
     let mut elections: u64 = 0;
     let mut last_leader_term: u64 = 0;
     let mut last_role: Option<Role> = None;
     let mut last_leader_addr: Option<String> = None;
-    let mut last_commit: u64 = 0;
     let mut tick: u64 = 0;
     loop {
+        iters.fetch_add(1, Ordering::Relaxed);
         let changed = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
         tick += 1;
         let m = rx.borrow().clone();
@@ -3481,16 +3510,21 @@ async fn watcher_loop(
             last_leader_addr = leader_addr.clone();
             let _ = state.set_leader_addr(leader_addr.clone());
         }
-        // Commit index via raft state (throttled to the same loop).
-        // Reported in wal-seq space (raft index + 1) to match applied_seq.
-        if let Ok(Ok(Some(c))) = tokio::time::timeout(
-            Duration::from_millis(50),
-            raft.with_raft_state(|st| st.committed.map(|l| l.index)),
-        )
-        .await
-        {
-            last_commit = c.saturating_add(1);
-        }
+        // Commit index for status reporting, in wal-seq space (raft
+        // index + 1) to match applied_seq.
+        //
+        // Read it from the storage-side committed marker, NOT
+        // `raft.with_raft_state(...)`: that call sends an external
+        // request to the Raft core, whose `flush_metrics()` sends on
+        // the very `watch::Receiver` this loop waits on
+        // (`rx.changed()`). Every fetch therefore made the next
+        // `changed()` instantly ready, so the loop re-fetched without
+        // ever parking — a self-sustaining ping-pong (tens of
+        // thousands of eventfd wakeups/s on every idle node). The
+        // storage marker is updated on every `save_committed` (openraft
+        // calls it on each `Command::Commit`), so it is as current as
+        // the core's own committed index.
+        let commit_index = meta.committed_index().saturating_add(1);
         let peers_status: Vec<(u64, u64)> = m
             .replication
             .as_ref()
@@ -3513,7 +3547,7 @@ async fn watcher_loop(
             raft_state: raft_state.to_string(),
             leader_id: m.current_leader,
             leader_addr: leader_addr.unwrap_or_default(),
-            commit_index: last_commit,
+            commit_index,
             last_log_index: m.last_log_index.map(|i| i.saturating_add(1)).unwrap_or(0),
             peers: peers_status,
             elections,
@@ -3833,6 +3867,7 @@ pub async fn start_raft_node(
     let (bridge_tx, bridge_rx) = tokio::sync::mpsc::unbounded_channel();
     let failed = Arc::new(AtomicBool::new(false));
     let failed_reason: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let watcher_iters = Arc::new(AtomicU64::new(0));
     let runtime = Arc::new(RaftRuntime {
         raft: raft.clone(),
         self_id: cfg.raft_id,
@@ -3851,6 +3886,7 @@ pub async fn start_raft_node(
         failed: Arc::clone(&failed),
         failed_reason: Arc::clone(&failed_reason),
         meta: Arc::clone(&meta),
+        watcher_iters: Arc::clone(&watcher_iters),
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -3876,6 +3912,8 @@ pub async fn start_raft_node(
         watcher_reason,
         Arc::clone(&engine),
         Arc::clone(&runtime),
+        Arc::clone(&meta),
+        watcher_iters,
     ));
     // Bootstrap: initialize a pristine cluster with the full peer set.
     // ONLY the smallest-id peer calls initialize(): openraft's

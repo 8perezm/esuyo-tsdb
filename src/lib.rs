@@ -65,6 +65,7 @@ pub mod sql;
 mod symbol;
 mod table;
 mod types;
+pub mod uuid;
 
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::{Database, RootLockGuard};
@@ -117,6 +118,7 @@ pub use types::{
     FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, REAL_NULL_BITS, SHORT_NULL, SYMBOL_NULL,
     TIMESTAMP_NULL,
 };
+pub use uuid::{Uuid, UUID_NULL};
 
 /// Current soft `RLIMIT_NOFILE` (unix), or a conservative fallback
 /// off unix. `u64::MAX` means unlimited. The writer-file budget in

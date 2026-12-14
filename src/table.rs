@@ -402,6 +402,11 @@ fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
                 "numeric-var column reached the fixed-width writer".to_string(),
             ));
         }
+        ColumnData::Uuid(values) => {
+            for value in values {
+                buffer.extend_from_slice(value.as_bytes());
+            }
+        }
     }
     writer.write_all(&buffer)?;
     Ok(())
