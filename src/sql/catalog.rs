@@ -2255,6 +2255,23 @@ impl TableHandle {
         seq
     }
 
+    /// Wake live-only subscribers pinned to this (about-to-be-retired /
+    /// removed) handle with an `Invalidated` tick, so they emit their
+    /// control row and end instead of parking forever on a dead hub.
+    /// WAL-mode producers ignore hub rows and read the durable
+    /// Alter/Rename/Drop record instead. Uses `publish_seq + 1` without
+    /// advancing `publish_seq` (the handle is going away; a WAL seq
+    /// watermark must never be overwritten by a live seq).
+    #[cfg(feature = "server")]
+    pub(crate) fn publish_invalidated_live(&self) {
+        let seq = self.publish_seq().saturating_add(1);
+        self.subscription_hub.publish_kind(
+            seq,
+            super::subscription::TickKind::Invalidated,
+            Vec::new(),
+        );
+    }
+
     /// Set the visible watermark of `date` absolutely (gate-held).
     /// Used only where physical rows legitimately shrink under
     /// the watermark: vacuum-on-seal filtering tombstoned rows
@@ -3629,11 +3646,18 @@ impl crate::Engine {
 
     pub(crate) fn remove_table(&self, name: &str) -> Option<Arc<TableHandle>> {
         let key = name.to_ascii_lowercase();
-        let mut catalog = match self.catalog().write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let removed = {
+            let mut catalog = match self.catalog().write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            catalog.remove(&key)
         };
-        catalog.remove(&key)
+        #[cfg(feature = "server")]
+        if let Some(h) = &removed {
+            h.publish_invalidated_live();
+        }
+        removed
     }
 
     /// Atomically supersede the handle registered under `name`
@@ -3654,6 +3678,8 @@ impl crate::Engine {
         let old = catalog.insert(key, new_handle);
         if let Some(old) = &old {
             old.mark_retired();
+            #[cfg(feature = "server")]
+            old.publish_invalidated_live();
         }
         old
     }

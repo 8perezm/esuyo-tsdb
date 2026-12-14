@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 use crate::types::{
-    ColumnData, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL,
-    SYMBOL_NULL, TIMESTAMP_NULL,
+    ColumnData, ColumnDef, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL,
+    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 use crate::{Decimal, Value};
 
@@ -68,6 +68,11 @@ pub(crate) struct PublishedTick {
 pub(crate) struct SubscriptionHub {
     ring: Mutex<VecDeque<PublishedTick>>,
     ring_bytes: AtomicUsize,
+    /// Highest seq ever evicted from this hub's ring (0 = none). A
+    /// live-only consumer whose cursor is behind an evicted tick it
+    /// still owes must fail loudly instead of silently skipping it:
+    /// unlike WAL mode there is no durable log to re-read.
+    last_evicted_seq: std::sync::atomic::AtomicU64,
     notify: Arc<Notify>,
 }
 
@@ -82,6 +87,7 @@ impl SubscriptionHub {
         SubscriptionHub {
             ring: Mutex::new(VecDeque::with_capacity(64)),
             ring_bytes: AtomicUsize::new(0),
+            last_evicted_seq: std::sync::atomic::AtomicU64::new(0),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -130,6 +136,11 @@ impl SubscriptionHub {
                         .as_ref()
                         .map_or(64, |r| 64 + r.len().saturating_mul(64));
                     self.ring_bytes.fetch_sub(old_bytes, Ordering::Relaxed);
+                    let evicted = old.seq;
+                    let prev = self.last_evicted_seq.load(Ordering::Relaxed);
+                    if evicted > prev {
+                        self.last_evicted_seq.store(evicted, Ordering::Relaxed);
+                    }
                 } else {
                     break;
                 }
@@ -140,6 +151,7 @@ impl SubscriptionHub {
 
     /// Snapshot the ring for a live-only consumer. Returns every tick
     /// with `seq > after`, up to `max`.
+    #[allow(dead_code)] // retained for tests / simple consumers
     pub(crate) fn live_since(&self, after: u64, max: usize) -> Vec<PublishedTick> {
         let ring = crate::lock(&self.ring);
         ring.iter()
@@ -154,24 +166,43 @@ impl SubscriptionHub {
     pub(crate) fn front_seq(&self) -> Option<u64> {
         crate::lock(&self.ring).front().map(|t| t.seq)
     }
+
+    /// Highest seq evicted from this hub's ring (0 = none evicted).
+    pub(crate) fn last_evicted_seq(&self) -> u64 {
+        self.last_evicted_seq.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot ticks at/after a `(seq, ordinal)` cursor: the tick AT
+    /// `cursor.0` is included when `cursor.1 > 0` (a mid-tick resume
+    /// still owes its remainder), ticks after it always. Callers skip
+    /// rows with `ordinal < cursor.1` inside the cursor tick.
+    pub(crate) fn live_since_cursor(&self, cursor: (u64, u64), max: usize) -> Vec<PublishedTick> {
+        let ring = crate::lock(&self.ring);
+        ring.iter()
+            .filter(|t| t.seq > cursor.0 || (cursor.1 > 0 && t.seq == cursor.0))
+            .take(max)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Convert a WAL-decoded column vector to owned `Value`s (one per row).
 /// Symbols arrive as strings in the log (never dictionary ids), so the
 /// result is layout- and dictionary-independent and identical on every
 /// node (PUBSUB design §1.2).
+#[allow(dead_code)] // scale-0 convenience used by tests
 pub(crate) fn column_to_values(col: &ColumnData) -> Vec<Value> {
+    column_to_values_def(col, None)
+}
+
+/// [`column_to_values`] with the column definition for scale-aware
+/// numeric decoding (`def` is the schema column at this index; `None`
+/// decodes fixed numeric tiers at scale 0).
+pub(crate) fn column_to_values_def(col: &ColumnData, def: Option<&ColumnDef>) -> Vec<Value> {
+    let scale = def.map_or(0, |d| i32::from(d.scale()));
     match col {
-        ColumnData::Bool(v) => v
-            .iter()
-            .map(|&x| {
-                if x == 0 {
-                    Value::Null
-                } else {
-                    Value::Bool(true)
-                }
-            })
-            .collect(),
+        // Bool storage has no NULL sentinel: 0 is false, any nonzero true.
+        ColumnData::Bool(v) => v.iter().map(|&x| Value::Bool(x != 0)).collect(),
         ColumnData::Short(v) => v
             .iter()
             .map(|&x| {
@@ -265,7 +296,9 @@ pub(crate) fn column_to_values(col: &ColumnData) -> Vec<Value> {
                 if x == NUMERIC8_NULL {
                     Value::Null
                 } else {
-                    Value::Numeric(Decimal::from_i64(x))
+                    // Stored coeff is value x 10^scale; decode with the
+                    // column scale so 1234 at scale 2 is 12.34, not 1234.
+                    Value::Numeric(Decimal::from_coeff8(x, scale))
                 }
             })
             .collect(),
@@ -275,7 +308,7 @@ pub(crate) fn column_to_values(col: &ColumnData) -> Vec<Value> {
                 if x == NUMERIC16_NULL {
                     Value::Null
                 } else {
-                    Value::Numeric(Decimal::from_i128(x))
+                    Value::Numeric(Decimal::from_coeff16(x, scale))
                 }
             })
             .collect(),
@@ -287,8 +320,23 @@ pub(crate) fn column_to_values(col: &ColumnData) -> Vec<Value> {
 }
 
 /// Rows of `columns` as owned row-wise `Value`s, in column order.
+#[allow(dead_code)]
 pub(crate) fn columns_to_rows(columns: &[ColumnData]) -> Vec<Vec<Value>> {
-    let cols: Vec<Vec<Value>> = columns.iter().map(column_to_values).collect();
+    columns_to_rows_defs(columns, None)
+}
+
+/// [`columns_to_rows`] threading schema definitions (by index) through
+/// so fixed numeric tiers decode at their column scale. Columns beyond
+/// `defs` (pre-alter rows are shorter, never longer) fall back to 0.
+pub(crate) fn columns_to_rows_defs(
+    columns: &[ColumnData],
+    defs: Option<&[ColumnDef]>,
+) -> Vec<Vec<Value>> {
+    let cols: Vec<Vec<Value>> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| column_to_values_def(c, defs.and_then(|d| d.get(i))))
+        .collect();
     let n = cols.first().map_or(0, Vec::len);
     (0..n)
         .map(|i| cols.iter().map(|c| c[i].clone()).collect())
@@ -315,5 +363,72 @@ mod tests {
         let vals = column_to_values(&col);
         assert_eq!(vals[0], Value::Text("A".into()));
         assert_eq!(vals[1], Value::Null);
+    }
+
+    #[test]
+    fn bool_false_decodes_not_null() {
+        let vals = column_to_values(&ColumnData::Bool(vec![0, 1, 0]));
+        assert_eq!(vals[0], Value::Bool(false));
+        assert_eq!(vals[1], Value::Bool(true));
+        assert_eq!(vals[2], Value::Bool(false));
+    }
+
+    #[test]
+    fn numeric_tiers_decode_with_column_scale() {
+        let def8 = ColumnDef {
+            name: "p".into(),
+            ty: crate::types::ColumnType::Numeric,
+            id: 0,
+            default: None,
+            typmod: crate::types::encode_numeric_typmod(10, 2),
+        };
+        let vals = column_to_values_def(
+            &ColumnData::Numeric8(vec![1234, NUMERIC8_NULL]),
+            Some(&def8),
+        );
+        assert_eq!(vals[0], Value::Numeric(Decimal::from_coeff8(1234, 2)));
+        assert_eq!(vals[1], Value::Null);
+        assert_eq!(vals[0].to_text().as_deref(), Some("12.34"));
+
+        let def16 = ColumnDef {
+            name: "q".into(),
+            ty: crate::types::ColumnType::Numeric,
+            id: 1,
+            default: None,
+            typmod: crate::types::encode_numeric_typmod(30, 3),
+        };
+        let vals = column_to_values_def(
+            &ColumnData::Numeric16(vec![-1500, NUMERIC16_NULL]),
+            Some(&def16),
+        );
+        assert_eq!(vals[0], Value::Numeric(Decimal::from_coeff16(-1500, 3)));
+        assert_eq!(vals[1], Value::Null);
+        assert_eq!(vals[0].to_text().as_deref(), Some("-1.500"));
+    }
+
+    #[test]
+    fn hub_live_since_cursor_includes_mid_tick() {
+        let hub = SubscriptionHub::new();
+        hub.publish_kind(
+            5,
+            TickKind::Rows,
+            vec![TickRow {
+                ordinal: 0,
+                values: vec![Value::Long(1)],
+            }],
+        );
+        hub.publish_kind(
+            7,
+            TickKind::Rows,
+            vec![TickRow {
+                ordinal: 0,
+                values: vec![Value::Long(2)],
+            }],
+        );
+        // Fully consumed tick 5 is excluded; mid-tick resume includes it.
+        assert!(hub.live_since_cursor((5, 0), 10).iter().all(|t| t.seq > 5));
+        let mid = hub.live_since_cursor((5, 1), 10);
+        assert_eq!(mid.first().map(|t| t.seq), Some(5));
+        assert_eq!(hub.last_evicted_seq(), 0);
     }
 }

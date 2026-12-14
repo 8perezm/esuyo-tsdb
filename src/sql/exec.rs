@@ -2184,6 +2184,8 @@ fn execute_delete(
             .map(|s| (s.date, Arc::new(s.state.clone())))
             .collect();
         handle.publish_deleted_batch(&targets);
+        #[cfg(feature = "server")]
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
         delete_fault_after_marker(DELETE_FAULT_AFTER_PUBLISH, txid)?;
 
         // Step 6 (journal half): the delete is published; a
@@ -2395,6 +2397,8 @@ fn execute_delete_mem(
 
     // Standalone: one generation-checked write hold publishes all dates.
     if mem.publish_delete(schema, Some(gen), 0, &changes, verify)? {
+        #[cfg(feature = "server")]
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
         Ok(QueryResult::Command {
             tag: "DELETE".to_string(),
             rows_affected: total_newly,
@@ -4154,21 +4158,23 @@ pub(crate) fn append_partitioned(
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, true);
     }
-    // Standalone (no-WAL) in-memory writes have no apply path to feed the
-    // subscription hub, so decode the committed rows here and publish them
-    // as a live-only tick after the single visibility publish below.
+    // Standalone (no-WAL) writes — disk AND in-memory — have no apply
+    // path to feed the subscription hub, so decode the committed rows
+    // here and publish them as a live-only tick after the single
+    // visibility publish below. (This branch is only reached when no
+    // WAL is ready; replicated writes feed the hub from apply.)
     #[cfg(feature = "server")]
-    let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = if handle.is_in_memory() {
+    let live_rows: Option<Vec<crate::sql::subscription::TickRow>> = {
         let mut rows = Vec::new();
         for (_date, columns) in &partitions {
-            for values in crate::sql::subscription::columns_to_rows(columns) {
+            for values in
+                crate::sql::subscription::columns_to_rows_defs(columns, Some(handle.schema()))
+            {
                 let ordinal = rows.len() as u64;
                 rows.push(crate::sql::subscription::TickRow { ordinal, values });
             }
         }
         Some(rows)
-    } else {
-        None
     };
     let mem_symbols = engine.mem_symbols();
     let mut publish_targets: Vec<(Date, usize)> = Vec::with_capacity(partitions.len());
@@ -4406,6 +4412,10 @@ pub(crate) struct CopyTxState {
     journal: Option<CopyJournal>,
     tracks: BTreeMap<Date, CopyTxTrack>,
     landed_rows: u64,
+    /// Standalone-mode decoded rows retained for the live-only tick at
+    /// commit (no WAL to re-read them from). Empty in WAL modes.
+    #[cfg(feature = "server")]
+    live_rows: Vec<crate::sql::subscription::TickRow>,
 }
 
 #[cfg(feature = "server")]
@@ -4526,6 +4536,8 @@ impl CopyTxState {
             journal: None,
             tracks: BTreeMap::new(),
             landed_rows: 0,
+            #[cfg(feature = "server")]
+            live_rows: Vec::new(),
         };
         // Live-frontend registration: the Raft orphan abort skips
         // txids with a live frontend on this node (removed on
@@ -4810,6 +4822,18 @@ impl CopyTxState {
         cancel: Option<&CancelToken>,
     ) -> Result<u64> {
         let slice_rows = Self::slice_rows(&slices);
+        // Retain decoded rows for the live-only subscription tick at
+        // commit: standalone mode has no WAL for a producer to re-read.
+        #[cfg(feature = "server")]
+        for (_, columns) in &slices {
+            for values in
+                crate::sql::subscription::columns_to_rows_defs(columns, Some(handle.schema()))
+            {
+                let ordinal = self.live_rows.len() as u64;
+                self.live_rows
+                    .push(crate::sql::subscription::TickRow { ordinal, values });
+            }
+        }
         let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
         for (date, columns) in slices {
             // Segment-only on disk (owner decision): the chunk
@@ -5279,6 +5303,13 @@ impl CopyTxState {
         let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
         if !batch.is_empty() {
             handle.publish_visible_batch(&batch);
+        }
+        // Live-only tick for standalone subscribers (discard outcomes
+        // returned above, so only committed rows are ever published).
+        #[cfg(feature = "server")]
+        if !self.live_rows.is_empty() {
+            let rows = std::mem::take(&mut self.live_rows);
+            handle.publish_live_kind(crate::sql::subscription::TickKind::Rows, rows);
         }
         drop(_commit);
         let _ = engine.take_tx_outcome(self.txid);
