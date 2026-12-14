@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
-    delete_fault_checkpoint_disarm, set_delete_fault, Database, Engine, EngineOptions, Error,
-    QueryResult, ReplConfig, ReplMode, ReplState, DELETE_FAULT_AFTER_LOG, DELETE_FAULT_BEFORE_LOG,
+    delete_fault_checkpoint_disarm, set_delete_fault, Database, Engine, EngineOptions, QueryResult,
+    ReplConfig, ReplMode, ReplState, DELETE_FAULT_AFTER_LOG, DELETE_FAULT_BEFORE_LOG,
 };
 
 // The fault-injection hooks are a single process-global point. Two tests in
@@ -70,10 +70,11 @@ fn seed(engine: &Engine) {
 }
 
 #[test]
-fn raft_mode_still_refuses_with_the_same_message() {
-    // Task 7 (Raft pipeline flow) is out of scope: a Raft engine keeps
-    // the exact task-7 refusal instead of falling into the manual-WAL
-    // path, whatever its role.
+fn raft_mode_without_a_runtime_is_no_longer_refused() {
+    // Task 7 enables DELETE in Raft mode. A Raft-mode engine with no
+    // started Raft runtime has no propose path, so it uses the same
+    // manual WAL marker every other replicated leader uses — DELETE
+    // must neither be refused nor silently skipped.
     let dir = tempfile::tempdir().expect("tempdir");
     let state = ReplState::new(
         dir.path().to_path_buf(),
@@ -99,13 +100,14 @@ fn raft_mode_still_refuses_with_the_same_message() {
     engine
         .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)")
         .expect("insert");
-    let err = engine
-        .execute("DELETE FROM t")
-        .expect_err("raft DELETE must refuse");
-    assert!(
-        matches!(err, Error::Unsupported(ref m) if m.contains("not available in replicated mode yet")),
-        "expected the task-7 replicated-mode refusal, got {err:?}"
-    );
+    match engine.execute("DELETE FROM t").expect("raft DELETE") {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 1);
+        }
+        other => panic!("unexpected DELETE result: {other:?}"),
+    }
+    assert_eq!(count(&engine), 0);
 }
 
 #[test]

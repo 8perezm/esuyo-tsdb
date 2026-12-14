@@ -649,7 +649,9 @@ impl crate::Engine {
     /// stops at this record and nothing from it is published.
     fn layout_mismatch(&self, record_seq: u64, reason: &str) -> Error {
         if let Some(state) = self.replication() {
-            if state.role() == Role::Replica {
+            // A Raft node has no resync for this yet, so it must not be
+            // marked as waiting for one: the error stops it.
+            if state.role() == Role::Replica && !state.is_raft_mode() {
                 let _ = state.note_layout_fence(record_seq, reason.to_string());
             }
         }
