@@ -47,6 +47,31 @@ async fn server_with(engine: Arc<Engine>) -> (SocketAddr, ServerHandle) {
     (server.local_addr(), server)
 }
 
+/// Server with a small COPY chunk size so a mid-COPY subscriber sees real
+/// `TxChunk` WAL records before the commit.
+async fn server_with_chunk(engine: Arc<Engine>, chunk_rows: usize) -> (SocketAddr, ServerHandle) {
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        copy_chunk_rows: chunk_rows,
+        ..Default::default()
+    };
+    let server = start(engine, cfg).await.expect("start server");
+    (server.local_addr(), server)
+}
+
+fn copy_payload(prefix: char, n: usize) -> Vec<u8> {
+    copy_payload_range(prefix, 0, n)
+}
+
+fn copy_payload_range(prefix: char, from: usize, to: usize) -> Vec<u8> {
+    let mut payload = Vec::with_capacity((to - from) * 24);
+    for i in from..to {
+        payload.extend_from_slice(format!("2026-12-11 10:00:00\t{prefix}{i}\n").as_bytes());
+    }
+    payload
+}
+
 async fn connect(addr: SocketAddr) -> Client {
     let (client, conn) = tokio_postgres::connect(
         &format!(
@@ -149,6 +174,123 @@ async fn read_rows(
 fn next_pos(rows: &[Row]) -> (u64, u64) {
     let last = rows.last().expect("at least one row");
     (i64_field(last, 0) as u64, i64_field(last, 1) as u64 + 1)
+}
+
+/// Incremental PGCOPY binary decoder. Complete rows are emitted after each
+/// frame and consumed bytes are dropped, so a multi-million-row feed stays
+/// O(frame) per step instead of re-decoding the whole buffer (the simple
+/// `decode_binary` helper above is quadratic and only for small feeds).
+struct IncDecoder {
+    buf: Vec<u8>,
+    pos: usize,
+    header: bool,
+}
+
+impl IncDecoder {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            header: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn take_rows(&mut self) -> Vec<Row> {
+        if !self.header {
+            if self.buf.len() < 19 {
+                return Vec::new();
+            }
+            self.pos = 19;
+            self.header = true;
+        }
+        let mut out = Vec::new();
+        loop {
+            if self.pos + 2 > self.buf.len() {
+                break;
+            }
+            let nf = i16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
+            if nf <= 0 {
+                break;
+            }
+            let mut row = Vec::with_capacity(nf as usize);
+            let mut p = self.pos + 2;
+            let mut complete = true;
+            for _ in 0..nf {
+                if p + 4 > self.buf.len() {
+                    complete = false;
+                    break;
+                }
+                let len = i32::from_be_bytes([
+                    self.buf[p],
+                    self.buf[p + 1],
+                    self.buf[p + 2],
+                    self.buf[p + 3],
+                ]);
+                p += 4;
+                if len < 0 {
+                    row.push(None);
+                } else {
+                    let n = len as usize;
+                    if p + n > self.buf.len() {
+                        complete = false;
+                        break;
+                    }
+                    row.push(Some(self.buf[p..p + n].to_vec()));
+                    p += n;
+                }
+            }
+            if !complete {
+                break;
+            }
+            self.pos = p;
+            out.push(row);
+        }
+        if self.pos > (1 << 20) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        out
+    }
+}
+
+type CopyStream = std::pin::Pin<Box<tokio_postgres::CopyOutStream>>;
+
+/// Read up to `want` rows through an incremental decoder within `secs`.
+async fn pump(stream: &mut CopyStream, dec: &mut IncDecoder, want: usize, secs: u64) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(want.min(4096));
+    let fut = async {
+        while rows.len() < want {
+            match stream.as_mut().next().await {
+                Some(Ok(c)) => {
+                    dec.push(&c);
+                    rows.extend(dec.take_rows());
+                }
+                Some(Err(e)) => panic!("copy out stream error: {e}"),
+                None => break,
+            }
+        }
+    };
+    let _ = timeout(Duration::from_secs(secs), fut).await;
+    rows.truncate(want);
+    rows
+}
+
+/// Send a text COPY payload in bounded CopyData frames.
+async fn copy_in_chunked(client: &Client, sql: &str, payload: &[u8]) {
+    let stmt = client.prepare(sql).await.expect("prepare copy in");
+    let sink = client.copy_in(&stmt).await.expect("copy_in");
+    tokio::pin!(sink);
+    for chunk in payload.chunks(64 * 1024) {
+        sink.as_mut()
+            .send(bytes::Bytes::copy_from_slice(chunk))
+            .await
+            .expect("send copy rows");
+    }
+    sink.as_mut().finish().await.expect("copy finish");
 }
 
 #[tokio::test]
@@ -717,5 +859,391 @@ async fn wal_fallback_under_many_commits_no_dupes() {
     produce.await.expect("producer");
     assert_exactly_once(&rows, N);
     drop(stream);
+    drop(server);
+}
+
+/// A subscriber that attaches while a COPY is still open (its TxChunk WAL
+/// records already landed, commit not yet written) must receive every row
+/// once the commit arrives — no rows stranded in pre-attach chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribe_mid_copy_sees_all_rows_at_commit() {
+    const N: usize = 1200;
+    const CHUNK: usize = 500; // >2 chunks land before the subscriber attaches
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with_chunk(Arc::clone(&engine), CHUNK).await;
+
+    // Send the first CHUNK*2 rows of the COPY, but do not commit it.
+    let writer = connect(addr).await;
+    let stmt_in = writer
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare in");
+    let sink = writer.copy_in(&stmt_in).await.expect("copy_in");
+    tokio::pin!(sink);
+    let first_half = copy_payload('A', CHUNK * 2);
+    sink.as_mut()
+        .send(bytes::Bytes::copy_from_slice(&first_half))
+        .await
+        .expect("send first half");
+
+    // Attach mid-COPY.
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare subscribe");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    // Finish the COPY: remaining rows + commit.
+    let rest = copy_payload_range('A', CHUNK * 2, N);
+    sink.as_mut()
+        .send(bytes::Bytes::copy_from_slice(&rest))
+        .await
+        .expect("send rest");
+    sink.as_mut().finish().await.expect("finish");
+
+    let mut dec = IncDecoder::new();
+    let rows = pump(&mut stream, &mut dec, N, 60).await;
+    assert_eq!(rows.len(), N, "mid-COPY attach still receives all rows");
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(i64_field(row, 1) as usize, i, "ordinal {i}");
+        assert_eq!(text_field(row, 5), format!("A{i}"), "value {i}");
+    }
+    drop(stream);
+    drop(sub);
+    drop(server);
+}
+
+/// A committed COPY whose chunks are interleaved with ordinary INSERTs and
+/// a second concurrent COPY must be streamed whole: each TxCommit re-reads
+/// only its own txid's chunks while scanning backwards across other txs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_interleaved_with_inserts_and_concurrent_copy() {
+    const M: usize = 800; // rows per COPY
+    const INSERTS: usize = 50;
+    const CHUNK: usize = 500;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with_chunk(Arc::clone(&engine), CHUNK).await;
+
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare subscribe");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    // COPY A: send rows (one chunk lands), keep it open.
+    let writer_a = connect(addr).await;
+    let stmt_a = writer_a
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare A");
+    let sink_a = writer_a.copy_in(&stmt_a).await.expect("copy_in A");
+    tokio::pin!(sink_a);
+    let payload_a_head = copy_payload_range('A', 0, CHUNK);
+    sink_a
+        .as_mut()
+        .send(bytes::Bytes::copy_from_slice(&payload_a_head))
+        .await
+        .expect("send A chunk");
+
+    // Ordinary INSERTs interleave between the two copies.
+    let writer_i = connect(addr).await;
+    for i in 0..INSERTS {
+        writer_i
+            .execute(
+                &format!("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'I{i}')"),
+                &[],
+            )
+            .await
+            .expect("insert");
+    }
+
+    // COPY B commits while A is still open.
+    let writer_b = connect(addr).await;
+    let payload_b = copy_payload('B', M);
+    copy_in_chunked(&writer_b, "COPY trades FROM STDIN", &payload_b).await;
+
+    // Finish COPY A last (its chunks are the earliest seqs).
+    let payload_a_tail = copy_payload_range('A', CHUNK, M);
+    sink_a
+        .as_mut()
+        .send(bytes::Bytes::copy_from_slice(&payload_a_tail))
+        .await
+        .expect("send A rest");
+    sink_a.as_mut().finish().await.expect("finish A");
+
+    let want = M * 2 + INSERTS;
+    let mut dec = IncDecoder::new();
+    let rows = pump(&mut stream, &mut dec, want, 90).await;
+    assert_eq!(rows.len(), want, "interleaved rows all delivered");
+    let mut syms = std::collections::HashSet::new();
+    for row in &rows {
+        assert_eq!(text_field(row, 2), "I", "only data rows");
+        assert!(syms.insert(text_field(row, 5)), "no duplicate sym");
+    }
+    for i in 0..M {
+        assert!(syms.contains(&format!("A{i}")), "COPY A row {i}");
+        assert!(syms.contains(&format!("B{i}")), "COPY B row {i}");
+    }
+    for i in 0..INSERTS {
+        assert!(syms.contains(&format!("I{i}")), "INSERT row {i}");
+    }
+    drop(stream);
+    drop(sub);
+    drop(server);
+}
+
+/// Reconnecting inside a committed COPY across a server restart must resume
+/// at the durable ordinal with no re-delivery and no gap.
+#[tokio::test]
+async fn restart_inside_copy_commit_resumes_exactly() {
+    const N: usize = 2000;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with_chunk(Arc::clone(&engine), 500).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    let payload = copy_payload('R', N);
+    copy_in_chunked(&connect(addr).await, "COPY trades FROM STDIN", &payload).await;
+    let first = pump(&mut stream, &mut IncDecoder::new(), 100, 30).await;
+    assert_eq!(first.len(), 100);
+    let (seq, ordinal) = next_pos(&first);
+    assert_eq!(ordinal, 100, "resume inside the COPY commit");
+    drop(stream);
+    drop(sub);
+    drop(server);
+
+    // Restart the listener over the same engine/WAL.
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub2 = connect(addr).await;
+    let stmt2 = sub2
+        .prepare(&format!(
+            "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, \
+             FROM_SEQ {seq}, FROM_ORDINAL {ordinal})"
+        ))
+        .await
+        .expect("prepare resume");
+    let mut stream2 = Box::pin(sub2.copy_out(&stmt2).await.expect("copy_out resume"));
+    let rest = pump(&mut stream2, &mut IncDecoder::new(), N - 100, 60).await;
+    assert_eq!(rest.len(), N - 100, "remainder of the COPY replays");
+    for (j, row) in rest.iter().enumerate() {
+        let expect = 100 + j;
+        assert_eq!(i64_field(row, 1) as usize, expect, "no duplicate/gap");
+        assert_eq!(text_field(row, 5), format!("R{expect}"), "correct value");
+    }
+    drop(stream2);
+    drop(sub2);
+    drop(server);
+}
+
+/// A COPY whose chunk records were compacted away while the commit marker
+/// remains must fail with a clear error — never a clean, short COPY that
+/// silently drops the transaction's rows.
+#[tokio::test]
+async fn compacted_copy_chunks_fail_clearly() {
+    use esuyo_tsdb::RecordKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rcfg = ReplConfig {
+        node_id: "pubsub-compacted-chunks".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_sync: WalSync::Always,
+        wal_segment_bytes: 256,
+        ..Default::default()
+    };
+    let state = ReplState::new(dir.path().to_path_buf(), rcfg).expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with_chunk(Arc::clone(&engine), 10).await;
+    let payload = copy_payload('C', 50);
+    copy_in_chunked(&connect(addr).await, "COPY trades FROM STDIN", &payload).await;
+    drop(server);
+
+    // Find the TxCommit seq and compact away everything before it (the
+    // chunk records), leaving the commit marker in the active segment.
+    let wal = state.wal().expect("wal");
+    let (first, last) = (wal.first_seq(), wal.last_seq());
+    let mut commit_seq = None;
+    for seq in first..=last {
+        if let Some(r) = wal.read_at(seq).expect("read wal") {
+            if matches!(r.kind, RecordKind::TxCommit { .. }) {
+                commit_seq = Some(seq);
+            }
+        }
+    }
+    let commit_seq = commit_seq.expect("commit record in WAL");
+    wal.compact_before(commit_seq).expect("compact chunks");
+    assert!(wal.first_seq() >= commit_seq, "chunks are gone");
+    drop(wal);
+
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare(&format!(
+            "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, \
+             FROM_SEQ {}, FROM_ORDINAL 0)",
+            commit_seq - 1
+        ))
+        .await
+        .expect("prepare resume");
+    match sub.copy_out(&stmt).await {
+        Err(e) => {
+            let msg = e
+                .as_db_error()
+                .map(|d| d.message().to_string())
+                .unwrap_or_else(|| format!("{e:?}"));
+            assert!(
+                msg.contains("rebaseline") || msg.contains("retention") || msg.contains("chunk"),
+                "clear missing-chunk error: {msg}"
+            );
+        }
+        Ok(stream) => {
+            // The feed must error, not end cleanly with a short commit.
+            let mut stream = Box::pin(stream);
+            let outcome = timeout(Duration::from_secs(15), async {
+                loop {
+                    match stream.as_mut().next().await {
+                        Some(Err(e)) => return Err(e),
+                        Some(Ok(_)) => continue,
+                        None => return Ok(()),
+                    }
+                }
+            })
+            .await
+            .expect("compacted-chunk stream hung");
+            assert!(
+                outcome.is_err(),
+                "compacted chunks must error, not end cleanly"
+            );
+        }
+    }
+    drop(server);
+}
+
+/// A COPY larger than any internal stitch/batch cap must stream every row
+/// with contiguous ordinals, and a reconnect at ANY ordinal inside that
+/// single transaction must resume exactly — no silent truncation at 1M and
+/// no re-delivery of the already-accepted prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn big_copy_streams_all_rows_and_resumes_at_any_ordinal() {
+    const N: u64 = 1_000_100; // strictly greater than the old 1,000,000 cap
+    const RESUME_AT: [u64; 3] = [1, 500_000, 999_000];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare subscribe");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+
+    // One atomic COPY: chunked into several TxChunk WAL records (100k rows
+    // each) but a single TxCommit with N ordered rows.
+    let mut payload = Vec::with_capacity((N as usize) * 28);
+    for i in 0..N {
+        payload.extend_from_slice(format!("2026-12-11 10:00:00\tS{i}\n").as_bytes());
+    }
+    let writer = connect(addr).await;
+    copy_in_chunked(&writer, "COPY trades FROM STDIN", &payload).await;
+
+    // Verify every ordinal 0..N-1 exactly once with its original value.
+    let mut dec = IncDecoder::new();
+    let mut seen = 0u64;
+    let mut commit_seq = 0u64;
+    timeout(Duration::from_secs(300), async {
+        while seen < N {
+            match stream.as_mut().next().await {
+                Some(Ok(c)) => {
+                    dec.push(&c);
+                    for row in dec.take_rows() {
+                        assert_eq!(text_field(&row, 2), "I", "only data rows");
+                        let seq = i64_field(&row, 0) as u64;
+                        let ord = i64_field(&row, 1) as u64;
+                        if commit_seq == 0 {
+                            commit_seq = seq;
+                        }
+                        assert_eq!(seq, commit_seq, "one commit seq per COPY");
+                        assert_eq!(ord, seen, "ordinals must be contiguous, no cap");
+                        assert_eq!(text_field(&row, 5), format!("S{ord}"), "row value");
+                        seen += 1;
+                    }
+                }
+                Some(Err(e)) => panic!("copy out stream error: {e}"),
+                None => break,
+            }
+        }
+    })
+    .await
+    .expect("big COPY timed out");
+    assert_eq!(seen, N, "every row of the >1M-row COPY was delivered");
+    drop(stream);
+    drop(sub);
+
+    // Resume inside the commit at several ordinals, including a chunk
+    // boundary (500,000) and the very first row (1).
+    for &ord in &RESUME_AT {
+        let sub2 = connect(addr).await;
+        let stmt2 = sub2
+            .prepare(&format!(
+                "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, \
+                 FROM_SEQ {commit_seq}, FROM_ORDINAL {ord})"
+            ))
+            .await
+            .expect("prepare resume");
+        let mut stream2 = Box::pin(sub2.copy_out(&stmt2).await.expect("copy_out resume"));
+        let mut dec2 = IncDecoder::new();
+        let rows = pump(&mut stream2, &mut dec2, 3, 120).await;
+        assert_eq!(rows.len(), 3, "resume at ordinal {ord}");
+        for (j, row) in rows.iter().enumerate() {
+            let expect_ord = ord + j as u64;
+            assert_eq!(i64_field(row, 0) as u64, commit_seq, "same commit");
+            assert_eq!(i64_field(row, 1) as u64, expect_ord, "resume ordinal");
+            assert_eq!(
+                text_field(row, 5),
+                format!("S{expect_ord}"),
+                "no re-delivery / skip"
+            );
+        }
+        drop(stream2);
+        drop(sub2);
+    }
     drop(server);
 }
