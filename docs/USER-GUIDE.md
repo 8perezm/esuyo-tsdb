@@ -12,8 +12,9 @@ instead of repeating them.
 
 > **Not available on this branch** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-> `UPDATE`. `VACUUM` is supported (space reclamation, see
-> [Deleting rows](#deleting-rows)). `DELETE` is supported with a
+<> `UPDATE` ([Updating rows](#updating-rows)) and `VACUUM` (space
+> reclamation, see [Deleting rows](#deleting-rows)) are supported.
+> `DELETE` is supported with a
 > few limits ([Deleting rows](#deleting-rows)); the
 > `SMALLINT`/`INTEGER`/`REAL`/`NUMERIC`/`SERIAL` families are real
 > column types now ([Integer, numeric and serial types](#integer-numeric-and-serial-types));
@@ -652,6 +653,53 @@ diverged fences to a snapshot instead of applying row positions from
 another node's layout.
 ALTER carries tombstones forward on every node identically, including
 on followers and across restarts.
+
+## Updating rows
+
+`UPDATE t SET col = expr [, ...] [WHERE ...] [RETURNING ...]` rewrites
+the rows that matched when the statement began, on disk and in-memory
+tables alike — open, sealed, clustered and compressed partitions
+included. Every `SET` (and `WHERE`) expression reads the *old* row
+image, so `SET a = b, b = a` swaps the two columns. The statement is
+all-or-nothing: a type, overflow or constraint error anywhere aborts
+it before anything becomes visible, and a crash either leaves every
+row unchanged or (past the single commit marker) the whole update is
+rolled forward on recovery. `INSERT`/`COPY`/`SELECT` keep running
+during the scan; rows appended after the statement began are outside
+its snapshot, survive untouched, and never appear in `RETURNING`.
+Concurrent `UPDATE`/`DELETE` statements on one table serialise (no
+lost updates); a racing `SEAL`/`ALTER`/`DROP` aborts the statement
+with a retryable `40001` instead of applying a prefix.
+
+The tag is `UPDATE n` (always counted, so `UPDATE 0` prints too).
+`RETURNING` — column lists, `*`, expressions and aliases, over both
+the simple and extended protocols with `$n` parameters — reports the
+*post-update* row image; a result above 1,000,000 rows is refused with
+SQLSTATE `53200` before anything changes
+(`ESUYO_UPDATE_RETURNING_MAX_ROWS` overrides the cap; plain `UPDATE`
+is not limited). Assigning the designated timestamp column is rejected
+with a clear error — it keys the daily partitions — while every other
+column is updatable; `SET col = DEFAULT` resolves the column default
+(including serial `nextval`). There is no `FROM`/join/`ORDER BY`/
+`LIMIT` in the v1 syntax.
+
+On disk an update commits as a sparse per-partition patch overlay
+(positions never move), so `INSERT` never stalls behind an `UPDATE`
+scan. A later `SEAL`, `VACUUM` or `COMPRESS TABLE` bakes the patches
+into the new generation (close the partition first for `COMPRESS`
+— that is the way forward for unclustered tables and the newest
+open day, which cannot be sealed); an `ALTER` that drops, retypes,
+renames, copies over, copies **from**, or reads a patched column in
+a retype `USING` expression refuses until the partition is sealed —
+unrelated alters carry the overlay forward.
+Updates replicate as one WAL record (kind 22) in manual mode and
+Raft; older binaries reject that kind and fence cleanly rather than
+diverge. Live subscribers are not sent updated rows as new ticks —
+they receive the same `rebase:<table>:<seq>` control event as for
+`DELETE` and re-read the affected rows. `SAMPLE BY`, ASOF/WINDOW
+joins, `LATEST ON`, grouped/parted indexes and backup/restore all see
+the new values. Design and proof obligations:
+[`docs/design/UPDATE.md`](design/UPDATE.md).
 
 ## Time-series queries
 
@@ -1344,9 +1392,12 @@ curl localhost:9187/ready    # 200 ready when accepting queries
 Differences that will bite if you assume stock PostgreSQL behaviour,
 each verified against the code/tests on this branch:
 
-- **Not available:** `UPDATE` (`0A000`). `VACUUM` is available (see
-  [Deleting rows](#deleting-rows)).
-  `DELETE` is supported on disk and in-memory tables, on clustered and
+<- `UPDATE` and `VACUUM` are supported. `UPDATE` works on disk and
+  in-memory tables, on open, sealed, clustered and compressed
+  partitions, in standalone, manual replication and Raft modes
+  ([Updating rows](#updating-rows)); `VACUUM` reclaims space from
+  deleted rows (see [Deleting rows](#deleting-rows)). `DELETE` is
+  supported on disk and in-memory tables, on clustered and
   unclustered tables in Raft mode, with the limits described in
   [Deleting rows](#deleting-rows). `ALTER TABLE` carries committed
   tombstones forward, so a DELETE does not block it on any table.

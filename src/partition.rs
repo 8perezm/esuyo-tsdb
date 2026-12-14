@@ -247,6 +247,11 @@ pub(crate) fn live_generation_name(partition_root: &Path) -> String {
 /// fsync + rename + dir fsync (`atomic_write_current` discipline).
 pub const DELETED_POINTER_FILE: &str = ".deleted";
 
+/// Pointer file making an UPDATE patch file live (UPDATE design §4.1):
+/// the overlay counterpart of [`DELETED_POINTER_FILE`], published by the
+/// same temp-write + fsync + rename + dir-fsync discipline.
+pub const UPDATED_POINTER_FILE: &str = ".updated";
+
 /// Layout-descriptor file (design §4.6). Written by the single
 /// generation-flip writer (task 5b wires seal/close/vacuum flips);
 /// absent on pre-upgrade partitions. Read/validated here as pure
@@ -1698,6 +1703,712 @@ pub(crate) fn load_deleted_state_cached(
         }
     }
     load_deleted_state(partition_root, physical_rows)
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE overlay (docs/design/UPDATE.md §4): sparse per-cell patches held
+// above the physical column files, published by one `.updated` pointer
+// per partition exactly like tombstones. The types below mirror the
+// Deleted* family field-for-field; a patch file carries, per patched
+// column, sorted row positions and the replacement cells (raw fixed
+// width bytes, or length-prefixed variable-numeric blob records).
+// ---------------------------------------------------------------------------
+
+fn updated_corrupt(what: String) -> Error {
+    Error::CorruptColumnFile(format!(".updated: {what}"))
+}
+
+/// File name of a published-candidate patch file (UPDATE design §4.1).
+pub(crate) fn updated_patch_file_name(txid: u64) -> String {
+    format!(".upd-{txid}.bin")
+}
+
+/// File name of patch staging for `txid` (never visible, never
+/// referenced by a pointer).
+pub(crate) fn updated_patch_staging_name(txid: u64) -> String {
+    format!(".upd-{txid}.bin.tmp")
+}
+
+/// Write a patch file durably for the pointer flip (staging `.tmp`,
+/// fsync, rename, dir fsync — all before the commit marker).
+pub(crate) fn write_updated_patch_file(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    use std::io::Write;
+    let staging = partition_root.join(updated_patch_staging_name(txid));
+    {
+        let mut f = File::create(&staging)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    let target = partition_root.join(updated_patch_file_name(txid));
+    fs::rename(&staging, &target)?;
+    sync_dir(partition_root)?;
+    Ok(target)
+}
+
+/// Encode successor patches into the `.upd-<txid>.bin` image:
+/// `[magic "ESUP"][version u32][count u32]` then per patch
+/// `[name_len u32][name][width u32][n u32][positions u32×n]
+/// [cells_len u32][cells]` (`width == 0` marks a variable-numeric
+/// patch whose cells are `[record_len u32][record]×n`).
+pub(crate) fn encode_updated_patches(patches: &[UpdatedColumnPatch]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ESUP");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(patches.len() as u32).to_le_bytes());
+    for p in patches {
+        out.extend_from_slice(&(p.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(p.name.as_bytes());
+        out.extend_from_slice(&p.width.to_le_bytes());
+        out.extend_from_slice(&(p.positions.len() as u32).to_le_bytes());
+        for &pos in p.positions.iter() {
+            out.extend_from_slice(&pos.to_le_bytes());
+        }
+        out.extend_from_slice(&(p.cells.len() as u32).to_le_bytes());
+        out.extend_from_slice(&p.cells);
+    }
+    out
+}
+
+/// Decode a patch file image, validating structure and that positions
+/// are strictly increasing and below `snapshot_end`.
+pub(crate) fn decode_updated_patches(
+    bytes: &[u8],
+    snapshot_end: u64,
+) -> Result<Vec<UpdatedColumnPatch>> {
+    let corrupt = |what: String| updated_corrupt(format!("patch file: {what}"));
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        let end = pos
+            .checked_add(n)
+            .ok_or_else(|| corrupt("offset overflow".into()))?;
+        let slice = bytes
+            .get(*pos..end)
+            .ok_or_else(|| corrupt("truncated patch file".into()))?;
+        *pos = end;
+        Ok(slice)
+    };
+    let take_u32 = |pos: &mut usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            take(pos, 4)?.try_into().expect("4 bytes"),
+        ))
+    };
+    if take(&mut pos, 4)? != b"ESUP" {
+        return Err(corrupt("bad magic".into()));
+    }
+    let version = take_u32(&mut pos)?;
+    if version != 1 {
+        return Err(corrupt(format!(
+            "unsupported patch format version {version}"
+        )));
+    }
+    let count = take_u32(&mut pos)? as usize;
+    if count > 10_000 {
+        return Err(corrupt(format!("patch count {count} out of range")));
+    }
+    let mut patches = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name_len = take_u32(&mut pos)? as usize;
+        let name = String::from_utf8(take(&mut pos, name_len)?.to_vec())
+            .map_err(|_| corrupt("column name is not UTF-8".into()))?;
+        if name.is_empty() {
+            return Err(corrupt("empty column name".into()));
+        }
+        let width = take_u32(&mut pos)?;
+        let n = take_u32(&mut pos)? as usize;
+        let raw_positions = take(
+            &mut pos,
+            n.checked_mul(4)
+                .ok_or_else(|| corrupt("n overflow".into()))?,
+        )?;
+        let mut positions = Vec::with_capacity(n);
+        let mut prev: Option<u32> = None;
+        for chunk in raw_positions.as_chunks::<4>().0 {
+            let p = u32::from_le_bytes(*chunk);
+            if u64::from(p) >= snapshot_end {
+                return Err(corrupt(format!(
+                    "patch position {p} >= snapshot_end {snapshot_end}"
+                )));
+            }
+            if prev.is_some_and(|q| q >= p) {
+                return Err(corrupt("patch positions not strictly increasing".into()));
+            }
+            prev = Some(p);
+            positions.push(p);
+        }
+        let cells_len = take_u32(&mut pos)? as usize;
+        let cells = take(&mut pos, cells_len)?.to_vec();
+        if width == 0 {
+            // Variable tier: exactly n length-prefixed records must
+            // consume the cells image.
+            let mut at = 0usize;
+            for _ in 0..n {
+                let len_bytes: [u8; 4] = cells
+                    .get(at..at + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| corrupt("variable patch cells truncated".into()))?;
+                at += 4 + u32::from_le_bytes(len_bytes) as usize;
+                if at > cells.len() {
+                    return Err(corrupt("variable patch record overruns cells".into()));
+                }
+            }
+            if at != cells.len() {
+                return Err(corrupt("variable patch cells have trailing bytes".into()));
+            }
+        } else if cells_len != n * width as usize {
+            return Err(corrupt(format!(
+                "fixed patch cells_len {cells_len} != n {n} × width {width}"
+            )));
+        }
+        patches.push(UpdatedColumnPatch {
+            name,
+            width,
+            positions: Arc::from(positions.into_boxed_slice()),
+            cells: Arc::from(cells.into_boxed_slice()),
+        });
+    }
+    if pos != bytes.len() {
+        return Err(corrupt("trailing bytes after patches".into()));
+    }
+    Ok(patches)
+}
+
+/// One patched column of an [`UpdatedState`]: replacement cells for
+/// the rows in `positions` (sorted, strictly increasing). `width` is
+/// the fixed cell width in bytes, or `0` for a variable-numeric patch
+/// whose `cells` are `[record_len u32][record]` concatenated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedColumnPatch {
+    /// Schema column name.
+    pub name: String,
+    /// Fixed cell width in bytes; `0` = variable numeric.
+    pub width: u32,
+    /// Patched physical row positions, strictly increasing.
+    pub positions: Arc<[u32]>,
+    /// Replacement cells (see above).
+    pub cells: Arc<[u8]>,
+}
+
+impl UpdatedColumnPatch {
+    /// Build a patch (positions must already be sorted unique — the
+    /// executor builds them in scan order, decoded files are validated).
+    pub fn new(name: String, width: u32, positions: Vec<u32>, cells: Vec<u8>) -> Self {
+        UpdatedColumnPatch {
+            name,
+            width,
+            positions: Arc::from(positions.into_boxed_slice()),
+            cells: Arc::from(cells.into_boxed_slice()),
+        }
+    }
+
+    /// Number of patched cells.
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether the patch is empty.
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Replacement cell bytes for `row` (fixed-width patches only).
+    pub fn patched_cell(&self, row: u32) -> Option<&[u8]> {
+        if self.width == 0 {
+            return None;
+        }
+        let idx = self.positions.binary_search(&row).ok()?;
+        let w = self.width as usize;
+        self.cells.get(idx * w..idx * w + w)
+    }
+
+    /// `(row, record bytes)` pairs for a variable-numeric patch.
+    pub fn var_records(&self) -> Vec<(u32, &[u8])> {
+        let mut out = Vec::with_capacity(self.positions.len());
+        let mut at = 0usize;
+        for &row in self.positions.iter() {
+            let Some(len_bytes) = self.cells.get(at..at + 4) else {
+                break;
+            };
+            let len = u32::from_le_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
+            at += 4;
+            let Some(rec) = self.cells.get(at..at + len) else {
+                break;
+            };
+            out.push((row, rec));
+            at += len;
+        }
+        out
+    }
+}
+
+/// The `.updated` pointer (UPDATE design §4.1): one space-separated
+/// line naming the live patch file, its layout binding, patch count,
+/// file length and CRC-32C cross-checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedPointer {
+    /// UPDATE transaction that produced this patch file.
+    pub txid: u64,
+    /// Local generation binding (`-` = legacy gen 0).
+    pub gen_name: String,
+    /// Layout descriptor the patch positions refer to.
+    pub layout: LayoutDesc,
+    /// Scan universe bound: positions are always `< snapshot_end`.
+    pub snapshot_end: u64,
+    /// Number of patched columns in the patch file.
+    pub patch_count: u64,
+    /// Byte length of `.upd-<txid>.bin`.
+    pub file_len: u64,
+    /// CRC-32C of the patch file bytes.
+    pub crc32c: u32,
+}
+
+impl UpdatedPointer {
+    /// Pointer for a patch file image: length/count/CRC are derived
+    /// from `patches` + `bytes` so the cross-checks cannot drift.
+    pub fn from_patches(
+        txid: u64,
+        gen_name: String,
+        layout: LayoutDesc,
+        snapshot_end: u64,
+        patches: &[UpdatedColumnPatch],
+        bytes: &[u8],
+    ) -> Self {
+        UpdatedPointer {
+            txid,
+            gen_name,
+            layout,
+            snapshot_end,
+            patch_count: patches.len() as u64,
+            file_len: bytes.len() as u64,
+            crc32c: crc32c_fast(bytes),
+        }
+    }
+
+    /// Canonical pointer line (optional trailing `codec_crc` exactly
+    /// for compressed generations, as in `.deleted`).
+    pub fn to_line(&self) -> String {
+        let codec_suffix = if self.layout.codec_crc != 0 {
+            format!(" {:08x}", self.layout.codec_crc)
+        } else {
+            String::new()
+        };
+        format!(
+            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}{}\n",
+            self.txid,
+            self.gen_name,
+            self.layout.epoch,
+            self.layout.body_rows,
+            self.layout.parted_crc,
+            self.layout.body_crc,
+            self.snapshot_end,
+            self.patch_count,
+            self.file_len,
+            self.crc32c,
+            codec_suffix
+        )
+    }
+
+    /// Parse a pointer line (malformed = `CorruptColumnFile`, never a
+    /// silent drop — that would resurrect pre-update values).
+    pub fn parse_line(text: &str) -> Result<Self> {
+        let mut it = text.split_whitespace();
+        let version = it.next().unwrap_or_default();
+        if version != "v1" {
+            return Err(updated_corrupt(format!(
+                "bad .updated version {version:?} (expected v1)"
+            )));
+        }
+        let txid = parse_u64_field(it.next().unwrap_or_default(), "txid")?;
+        let gen_name = it.next().unwrap_or_default().to_string();
+        if gen_name != LEGACY_GEN_NAME && !is_generation_name(&gen_name) {
+            return Err(updated_corrupt(format!(
+                "bad gen_name {gen_name:?} (expected `-` or gen-<digits>)"
+            )));
+        }
+        let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
+        let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
+        let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
+        let body_crc = parse_hex_u32(it.next().unwrap_or_default(), "body_crc")?;
+        let snapshot_end = parse_u64_field(it.next().unwrap_or_default(), "snapshot_end")?;
+        let patch_count = parse_u64_field(it.next().unwrap_or_default(), "patch_count")?;
+        let file_len = parse_u64_field(it.next().unwrap_or_default(), "file_len")?;
+        let crc32c = parse_hex_u32(it.next().unwrap_or_default(), "crc32c")?;
+        let codec_crc = match it.next() {
+            None => 0,
+            Some(field) => parse_hex_u32(field, "codec_crc")?,
+        };
+        if it.next().is_some() {
+            return Err(updated_corrupt(
+                ".updated line has trailing fields".to_string(),
+            ));
+        }
+        Ok(UpdatedPointer {
+            txid,
+            gen_name,
+            layout: LayoutDesc {
+                epoch,
+                body_rows,
+                parted_crc,
+                body_crc,
+                codec_crc,
+            },
+            snapshot_end,
+            patch_count,
+            file_len,
+            crc32c,
+        })
+    }
+
+    /// Path of the patch file this pointer names.
+    pub fn patch_path(&self, partition_root: &Path) -> PathBuf {
+        partition_root.join(updated_patch_file_name(self.txid))
+    }
+
+    /// Atomically publish this pointer (temp + fsync + rename + dir fsync).
+    pub fn write_atomic(&self, partition_root: &Path) -> Result<()> {
+        use std::io::Write;
+        let tmp = partition_root.join(".updated.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(self.to_line().as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, partition_root.join(UPDATED_POINTER_FILE))?;
+        sync_dir(partition_root)?;
+        Ok(())
+    }
+
+    /// Read `<partition_root>/.updated`; `Ok(None)` when absent.
+    pub fn read_from(partition_root: &Path) -> Result<Option<Self>> {
+        let path = partition_root.join(UPDATED_POINTER_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(Self::parse_line(&text)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+}
+
+/// Outcome of validating an `.updated` pointer (mirrors
+/// [`DeletedPointerState`]): inert means a layout event superseded the
+/// overlay (GC it); any mismatch on a *live* pointer is hard corruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatedPointerState {
+    /// Pointer, descriptor, file length/CRC all agree.
+    Live,
+    /// `gen_name` != live generation.
+    InertGenMismatch,
+    /// Layout descriptor != live descriptor.
+    InertLayoutMismatch,
+}
+
+/// Validate a committed `.updated` pointer against live state.
+pub fn validate_updated_pointer(
+    pointer: &UpdatedPointer,
+    file_bytes: &[u8],
+    live_gen: &str,
+    layout: &LayoutDesc,
+    physical_rows: u64,
+) -> Result<UpdatedPointerState> {
+    if pointer.gen_name != live_gen {
+        return Ok(UpdatedPointerState::InertGenMismatch);
+    }
+    if pointer.layout != *layout {
+        return Ok(UpdatedPointerState::InertLayoutMismatch);
+    }
+    let corrupt = |what: String| {
+        Err(updated_corrupt(format!(
+            "tx {} in live generation {live_gen}: {what}",
+            pointer.txid
+        )))
+    };
+    if pointer.snapshot_end > physical_rows {
+        return corrupt(format!(
+            "snapshot_end {} exceeds recovered physical rows {physical_rows}",
+            pointer.snapshot_end
+        ));
+    }
+    if file_bytes.len() as u64 != pointer.file_len {
+        return corrupt(format!(
+            "patch file length {} != pointer file_len {}",
+            file_bytes.len(),
+            pointer.file_len
+        ));
+    }
+    let computed_crc = crc32c_fast(file_bytes);
+    if computed_crc != pointer.crc32c {
+        return corrupt(format!(
+            "patch file CRC {computed_crc:#010x} != pointer {:#010x}",
+            pointer.crc32c
+        ));
+    }
+    Ok(UpdatedPointerState::Live)
+}
+
+/// Live UPDATE overlay for one partition (UPDATE design §4.3):
+/// immutable behind `Arc`, so a query snapshot pins the exact state it
+/// started with. Positions are physical rows under `layout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedState {
+    /// UPDATE transaction that produced this state.
+    pub txid: u64,
+    /// Local generation binding (`-` = legacy gen 0).
+    pub gen_name: String,
+    /// Layout descriptor the positions refer to.
+    pub layout: LayoutDesc,
+    /// Scan universe bound captured at statement start.
+    pub snapshot_end: usize,
+    /// Patch file byte length (pointer cross-check, cached fast path).
+    pub file_len: u64,
+    /// Patch file CRC-32C (pointer cross-check, cached fast path).
+    pub file_crc32c: u32,
+    /// Per-column successor patches (merged over any predecessor).
+    pub patches: Vec<UpdatedColumnPatch>,
+}
+
+impl UpdatedState {
+    /// Build from a *validated* pointer + decoded patches.
+    pub fn from_validated(pointer: &UpdatedPointer, patches: Vec<UpdatedColumnPatch>) -> Self {
+        UpdatedState {
+            txid: pointer.txid,
+            gen_name: pointer.gen_name.clone(),
+            layout: pointer.layout,
+            snapshot_end: pointer.snapshot_end as usize,
+            file_len: pointer.file_len,
+            file_crc32c: pointer.crc32c,
+            patches,
+        }
+    }
+
+    /// Index of the patch for column `name`, if any.
+    pub fn patch_index(&self, name: &str) -> Option<usize> {
+        self.patches.iter().position(|p| p.name == name)
+    }
+
+    /// Whether this overlay patches column `name`.
+    pub fn patches_column(&self, name: &str) -> bool {
+        self.patch_index(name).is_some()
+    }
+
+    /// Replacement cell bytes for (`name`, `row`) in a fixed-width patch.
+    pub fn patched_cell(&self, name: &str, row: u32) -> Option<&[u8]> {
+        let ord = self.patch_index(name)?;
+        self.patches[ord].patched_cell(row)
+    }
+}
+
+/// Encode sparse typed `values` (aligned with `positions`) into raw
+/// patch cells for `def`: fixed-width little-endian cells, or
+/// `[len u32][record]` concatenated for the variable tier (empty
+/// record = NULL). Symbol columns take pre-interned local ids
+/// (`symbol_ids`, same length); other variants must match `def`
+/// exactly — a mismatch is a corrupt patch, never a silent skip.
+/// Returns `(width, cells)` for [`UpdatedColumnPatch::new`].
+pub(crate) fn patch_cells_from_values(
+    def: &ColumnDef,
+    values: &crate::types::ColumnData,
+    symbol_ids: Option<&[u32]>,
+) -> Result<(u32, Vec<u8>)> {
+    use crate::types::ColumnData;
+    let bad = |what: &str| {
+        Error::CorruptColumnFile(format!("UPDATE patch for column {:?}: {what}", def.name))
+    };
+    if def.is_variable_numeric() {
+        let ColumnData::NumericVar(vals) = values else {
+            return Err(bad("values are not the variable numeric tier"));
+        };
+        let mut cells = Vec::new();
+        for v in vals {
+            match v {
+                None => cells.extend_from_slice(&0u32.to_le_bytes()),
+                Some(d) => {
+                    let blob = d.to_var_blob();
+                    cells.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                    cells.extend_from_slice(&blob);
+                }
+            }
+        }
+        return Ok((0, cells));
+    }
+    let width = def.width() as u32;
+    let mut cells = Vec::with_capacity(values.len() * width as usize);
+    match (def.ty, values) {
+        (ColumnType::Bool, ColumnData::Bool(v)) => {
+            for &b in v {
+                cells.push(b);
+            }
+        }
+        (ColumnType::Short, ColumnData::Short(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Int, ColumnData::Int(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Long, ColumnData::Long(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Real, ColumnData::Real(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Float, ColumnData::Float(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Symbol, ColumnData::Symbol(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Symbol, ColumnData::SymbolStr(_)) => {
+            let ids = symbol_ids.ok_or_else(|| bad("symbol values without interned ids"))?;
+            if ids.len() != values.len() {
+                return Err(bad("symbol ids length mismatch"));
+            }
+            for &x in ids {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Timestamp, ColumnData::Timestamp(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Numeric, ColumnData::Numeric8(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Numeric, ColumnData::Numeric16(v)) => {
+            for &x in v {
+                cells.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        (ColumnType::Uuid, ColumnData::Uuid(v)) => {
+            for x in v {
+                cells.extend_from_slice(x.as_bytes());
+            }
+        }
+        _ => return Err(bad("values variant does not match the column type")),
+    }
+    Ok((width, cells))
+}
+
+/// Validate decoded patches against a schema: every name must be a
+/// schema column and every width must match the column's storage
+/// (`0` exactly for variable numerics).
+fn validate_updated_patches_against_schema(
+    patches: &[UpdatedColumnPatch],
+    schema: &[ColumnDef],
+) -> Result<()> {
+    for p in patches {
+        let def = schema.iter().find(|d| d.name == p.name).ok_or_else(|| {
+            updated_corrupt(format!(
+                "patch names unknown column {:?} (not in schema)",
+                p.name
+            ))
+        })?;
+        let want = if def.is_variable_numeric() {
+            0
+        } else {
+            def.width() as u32
+        };
+        if p.width != want {
+            return Err(updated_corrupt(format!(
+                "patch for column {:?} has width {} but schema width is {want}",
+                p.name, p.width
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Load and validate the live UPDATE overlay of one partition:
+/// absent pointer ⇒ `Ok(None)`; gen/layout mismatch ⇒ inert
+/// `Ok(None)`; any mismatch on a live pointer (missing/short patch
+/// file, bad CRC, unknown column, position out of universe) is
+/// [`Error::CorruptColumnFile`], never a silent `None`.
+pub(crate) fn load_updated_state(
+    partition_root: &Path,
+    physical_rows: u64,
+    schema: &[ColumnDef],
+) -> Result<Option<Arc<UpdatedState>>> {
+    let Some(pointer) = UpdatedPointer::read_from(partition_root)? else {
+        return Ok(None);
+    };
+    let live_gen = live_generation_name(partition_root);
+    let layout = current_layout_desc(partition_root)?;
+    if pointer.gen_name != live_gen || pointer.layout != layout {
+        return Ok(None);
+    }
+    let bytes = fs::read(pointer.patch_path(partition_root)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            updated_corrupt(format!(
+                "tx {} patch file {} missing for live pointer in generation {live_gen}",
+                pointer.txid,
+                updated_patch_file_name(pointer.txid)
+            ))
+        } else {
+            Error::Io(e)
+        }
+    })?;
+    match validate_updated_pointer(&pointer, &bytes, &live_gen, &layout, physical_rows)? {
+        UpdatedPointerState::Live => {}
+        UpdatedPointerState::InertGenMismatch | UpdatedPointerState::InertLayoutMismatch => {
+            return Ok(None);
+        }
+    }
+    let patches = decode_updated_patches(&bytes, pointer.snapshot_end)?;
+    if patches.len() as u64 != pointer.patch_count {
+        return Err(updated_corrupt(format!(
+            "tx {} patch file holds {} patches but pointer patch_count is {}",
+            pointer.txid,
+            patches.len(),
+            pointer.patch_count
+        )));
+    }
+    validate_updated_patches_against_schema(&patches, schema)?;
+    Ok(Some(Arc::new(UpdatedState::from_validated(
+        &pointer, patches,
+    ))))
+}
+
+/// [`load_updated_state`] with a pointer-compare fast path for
+/// read-only refresh (mirrors `load_deleted_state_cached`).
+pub(crate) fn load_updated_state_cached(
+    partition_root: &Path,
+    physical_rows: u64,
+    schema: &[ColumnDef],
+    cached: Option<&Arc<UpdatedState>>,
+) -> Result<Option<Arc<UpdatedState>>> {
+    let Some(pointer) = UpdatedPointer::read_from(partition_root)? else {
+        return Ok(None);
+    };
+    if let Some(state) = cached {
+        if state.txid == pointer.txid
+            && state.gen_name == pointer.gen_name
+            && state.layout == pointer.layout
+            && state.snapshot_end as u64 == pointer.snapshot_end
+            && state.patches.len() as u64 == pointer.patch_count
+            && state.file_len == pointer.file_len
+            && state.file_crc32c == pointer.crc32c
+            && pointer.snapshot_end <= physical_rows
+        {
+            return Ok(Some(Arc::clone(state)));
+        }
+    }
+    load_updated_state(partition_root, physical_rows, schema)
 }
 
 /// Live row count of a partition directory (min over column files in
@@ -3432,6 +4143,335 @@ pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDe
     Ok(())
 }
 
+/// One partition entry of a standalone UPDATE commit journal
+/// (UPDATE design §4.2): the partition date plus the full
+/// [`UpdatedPointer`] its roll-forward must publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdateJournalPartition {
+    pub(crate) date: crate::types::Date,
+    pub(crate) pointer: UpdatedPointer,
+}
+
+/// Parsed standalone UPDATE COMMIT journal record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdateCommitRecord {
+    pub(crate) txid: u64,
+    pub(crate) table: String,
+    pub(crate) schema_version: u64,
+    pub(crate) now_ns: i64,
+    pub(crate) partitions: Vec<UpdateJournalPartition>,
+}
+
+/// Encode one UPDATE COMMIT journal payload (kind `2`): header
+/// `(txid, table, schema_version, now_ns, partition_count)` then per
+/// partition `(date, gen_name, layout_epoch, body_rows, parted_crc,
+/// body_crc, codec_crc, snapshot_end, patch_count, file_len, crc32c)`.
+pub(crate) fn journal_encode_update_commit(
+    txid: u64,
+    table: &str,
+    schema_version: u64,
+    now_ns: i64,
+    partitions: &[UpdateJournalPartition],
+) -> Vec<u8> {
+    let mut out = vec![2u8];
+    jw_u64(&mut out, txid);
+    jw_str(&mut out, table);
+    jw_u64(&mut out, schema_version);
+    jw_i64(&mut out, now_ns);
+    jw_u32(&mut out, partitions.len() as u32);
+    for part in partitions {
+        jw_str(&mut out, &part.date.to_string());
+        jw_str(&mut out, &part.pointer.gen_name);
+        jw_u64(&mut out, part.pointer.layout.epoch);
+        jw_u64(&mut out, part.pointer.layout.body_rows);
+        jw_u32(&mut out, part.pointer.layout.parted_crc);
+        jw_u32(&mut out, part.pointer.layout.body_crc);
+        jw_u32(&mut out, part.pointer.layout.codec_crc);
+        jw_u64(&mut out, part.pointer.snapshot_end);
+        jw_u64(&mut out, part.pointer.patch_count);
+        jw_u64(&mut out, part.pointer.file_len);
+        jw_u32(&mut out, part.pointer.crc32c);
+    }
+    out
+}
+
+fn journal_decode_update_record(payload: &[u8]) -> Option<UpdateCommitRecord> {
+    let mut r = JournalReader {
+        buf: payload,
+        pos: 0,
+    };
+    if r.u8()? != 2 {
+        return None;
+    }
+    let txid = r.u64()?;
+    let table = r.string()?;
+    let schema_version = r.u64()?;
+    let now_ns = r.i64()?;
+    let count = r.u32()? as usize;
+    if count > 100_000
+        || count
+            .checked_mul(64)
+            .is_none_or(|need| need > payload.len())
+    {
+        return None;
+    }
+    let mut partitions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let date_s = r.string()?;
+        let date = crate::types::Date::parse(&date_s).ok()?;
+        let gen_name = r.string()?;
+        let epoch = r.u64()?;
+        let body_rows = r.u64()?;
+        let parted_crc = r.u32()?;
+        let body_crc = r.u32()?;
+        let codec_crc = r.u32()?;
+        let snapshot_end = r.u64()?;
+        let patch_count = r.u64()?;
+        let file_len = r.u64()?;
+        let crc32c = r.u32()?;
+        partitions.push(UpdateJournalPartition {
+            date,
+            pointer: UpdatedPointer {
+                txid,
+                gen_name,
+                layout: LayoutDesc {
+                    epoch,
+                    body_rows,
+                    parted_crc,
+                    body_crc,
+                    codec_crc,
+                },
+                snapshot_end,
+                patch_count,
+                file_len,
+                crc32c,
+            },
+        });
+    }
+    if r.done() {
+        Some(UpdateCommitRecord {
+            txid,
+            table,
+            schema_version,
+            now_ns,
+            partitions,
+        })
+    } else {
+        None
+    }
+}
+
+/// Parse framed UPDATE-journal bytes, stopping at the first torn or
+/// bad frame (a torn COMMIT parses as absent).
+pub(crate) fn journal_parse_update(bytes: &[u8]) -> Vec<UpdateCommitRecord> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let crc = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        pos += 8;
+        if len > JOURNAL_FRAME_MAX || pos + len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos..pos + len];
+        if crc32c_fast(payload) != crc {
+            break;
+        }
+        let Some(rec) = journal_decode_update_record(payload) else {
+            break;
+        };
+        out.push(rec);
+        pos += len;
+    }
+    out
+}
+
+/// Verify one journal-referenced patch file (present, length + CRC
+/// agree with the journal pointer) before roll-forward flips.
+fn validate_update_journal_patch(partition_root: &Path, pointer: &UpdatedPointer) -> Result<()> {
+    let path = pointer.patch_path(partition_root);
+    let bytes = fs::read(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            updated_corrupt(format!(
+                "UPDATE journal commit for tx {} references missing patch file {} \
+                 (partition {})",
+                pointer.txid,
+                path.display(),
+                partition_root.display()
+            ))
+        } else {
+            Error::Io(e)
+        }
+    })?;
+    if bytes.len() as u64 != pointer.file_len || crc32c_fast(&bytes) != pointer.crc32c {
+        return Err(updated_corrupt(format!(
+            "UPDATE journal commit for tx {} patch file {} length/CRC mismatch",
+            pointer.txid,
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Standalone UPDATE journal recovery (UPDATE design §6), run by
+/// `Database::recover_all` after DELETE-journal roll-forward: each
+/// `<root>/.tx/update-<txid>` COMMIT journal flips its partitions'
+/// `.updated` pointers idempotently, after every referenced patch
+/// file is verified. Torn journals are deleted (nothing was durable).
+pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
+    let tx_dir = root.join(".tx");
+    let Ok(entries) = fs::read_dir(&tx_dir) else {
+        return Ok(());
+    };
+    let mut journals: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("update-") else {
+            continue;
+        };
+        if let Ok(txid) = rest.parse::<u64>() {
+            journals.push((txid, entry.path()));
+        }
+    }
+    journals.sort_by_key(|(txid, _)| *txid);
+    for (txid, path) in journals {
+        let bytes = fs::read(&path)?;
+        let records = journal_parse_update(&bytes);
+        let commit = records.iter().rev().find(|r| r.txid == txid).cloned();
+        if let Some(commit) = commit {
+            for part in &commit.partitions {
+                let part_root = root.join(part.date.to_string()).join(&commit.table);
+                if !part_root.is_dir() {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "UPDATE journal commit for tx {txid} ({table} {date}): \
+                         partition directory {} missing (external damage)",
+                        part_root.display(),
+                        table = commit.table,
+                        date = part.date
+                    )));
+                }
+                validate_update_journal_patch(&part_root, &part.pointer)?;
+            }
+            for part in &commit.partitions {
+                let part_root = root.join(part.date.to_string()).join(&commit.table);
+                let existing = UpdatedPointer::read_from(&part_root).ok().flatten();
+                if existing.as_ref() != Some(&part.pointer) {
+                    part.pointer.write_atomic(&part_root)?;
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+        sync_dir_best_effort(&tx_dir);
+    }
+    Ok(())
+}
+
+/// Whether the live generation was written by an ALTER that carried
+/// UPDATE overlays over (its `.alter-complete` marker says so).
+fn alter_keeps_updated(partition_root: &Path) -> bool {
+    fs::read_to_string(resolve_storage_dir(partition_root).join(".alter-complete"))
+        .is_ok_and(|marker| marker.lines().any(|line| line.trim() == "carry_updated=1"))
+}
+
+/// Pointer validation + inert/orphan GC for one partition's
+/// `.updated` overlay, run by `Database::recover_all` mirroring
+/// [`recover_deleted_pointers`]: an ALTER that carried the overlay
+/// rebinds the pointer to the new generation/layout and continues;
+/// a stale pointer is inert (GC'd with its patch file); a live
+/// pointer is fully validated (hard error on any mismatch); orphan
+/// `.upd-*` files are removed.
+pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    let mut pointer = UpdatedPointer::read_from(partition_root)?;
+    let live_gen = live_generation_name(partition_root);
+    let layout = current_layout_desc(partition_root)?;
+    let physical_rows = live_partition_rows(partition_root, schema) as u64;
+    let mut keep_txid: Option<u64> = None;
+    if let Some(ptr) = pointer.as_mut() {
+        if (ptr.gen_name != live_gen || ptr.layout != layout) && alter_keeps_updated(partition_root)
+        {
+            ptr.gen_name = live_gen.clone();
+            ptr.layout = layout;
+            ptr.write_atomic(partition_root)?;
+        }
+    }
+    if let Some(ptr) = pointer {
+        if ptr.gen_name != live_gen || ptr.layout != layout {
+            let _ = fs::remove_file(partition_root.join(UPDATED_POINTER_FILE));
+            let _ = fs::remove_file(ptr.patch_path(partition_root));
+        } else {
+            let bytes = fs::read(ptr.patch_path(partition_root)).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    updated_corrupt(format!(
+                        "tx {} patch file {} missing for live pointer in generation {live_gen} \
+                         (partition {})",
+                        ptr.txid,
+                        updated_patch_file_name(ptr.txid),
+                        partition_root.display()
+                    ))
+                } else {
+                    Error::Io(e)
+                }
+            })?;
+            match validate_updated_pointer(&ptr, &bytes, &live_gen, &layout, physical_rows)? {
+                UpdatedPointerState::Live => {
+                    // Full structural validation (decode + schema).
+                    let patches = decode_updated_patches(&bytes, ptr.snapshot_end)?;
+                    if patches.len() as u64 != ptr.patch_count {
+                        return Err(updated_corrupt(format!(
+                            "tx {} patch file holds {} patches but pointer patch_count is {}",
+                            ptr.txid,
+                            patches.len(),
+                            ptr.patch_count
+                        )));
+                    }
+                    validate_updated_patches_against_schema(&patches, schema)?;
+                    keep_txid = Some(ptr.txid);
+                }
+                UpdatedPointerState::InertGenMismatch
+                | UpdatedPointerState::InertLayoutMismatch => {
+                    unreachable!("gen/layout were just re-checked above");
+                }
+            }
+        }
+    }
+    // Orphan GC: staging temp pointers and every patch file no live
+    // pointer references.
+    let Ok(entries) = fs::read_dir(partition_root) else {
+        return Ok(());
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let mut remove = name == ".updated.tmp";
+        if let Some(rest) = name.strip_prefix(".upd-") {
+            if let Some(txid_s) = rest.strip_suffix(".bin.tmp") {
+                remove |= txid_s.parse::<u64>().is_ok();
+            } else if let Some(txid_s) = rest.strip_suffix(".bin") {
+                if let Ok(txid) = txid_s.parse::<u64>() {
+                    remove |= keep_txid != Some(txid);
+                }
+            }
+        }
+        if remove {
+            let _ = fs::remove_file(entry.path());
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        sync_dir_best_effort(partition_root);
+    }
+    Ok(())
+}
+
 /// Generation-directory cleanup under a partition root, with F-10
 /// orphan adoption. Called by recovery only (no live mmaps are
 /// held then by contract); deletion failures are ignored —
@@ -3538,6 +4578,7 @@ pub fn cleanup_partition_generations(
         };
         if name.starts_with(".seal-")
             || name.starts_with(".compress-tmp-")
+            || name.starts_with(".compress-patched-")
             || name.starts_with(".alter-decoded-")
             || name.starts_with(".seal-decoded-")
             || name.starts_with(".vacuum-tmp-")
@@ -4317,6 +5358,14 @@ type VarPairMmap = (Arc<Mmap>, Option<Arc<Mmap>>);
 /// alignment the typed-slice casts rely on.
 type DecodedCells = Vec<OnceLock<Option<Arc<Vec<u128>>>>>;
 
+/// Key for the materialised UPDATE-overlay caches below: `(update
+/// txid, patch ordinal, base length)`.
+type UpdatedCacheKey = (u64, usize, usize);
+/// Materialised patched fixed-width columns (see `Partition::updated_cache`).
+type UpdatedFixedCache = HashMap<UpdatedCacheKey, Arc<Vec<u128>>>;
+/// Materialised patched variable-numeric `(offsets, blob)` pairs.
+type UpdatedVarCache = HashMap<UpdatedCacheKey, Arc<(Vec<u64>, Vec<u8>)>>;
+
 /// Read view over one partition directory, with lazy per-column mmap caching.
 #[derive(Debug)]
 pub struct Partition {
@@ -4359,6 +5408,21 @@ pub struct Partition {
     /// keeps the pre-publish state for its whole duration even if
     /// the template is later re-seeded (task 3) / published (task 5).
     deleted_state: Option<Arc<DeletedState>>,
+    /// UPDATE overlay pinned to this handle (UPDATE design §4.3):
+    /// `None` = no live `.updated` pointer. Like `deleted_state`, a
+    /// plain per-handle value copied by `snapshot_clone`, so a query
+    /// snapshot keeps the pre-update image for its whole duration.
+    updated_state: Option<Arc<UpdatedState>>,
+    /// Materialised patched fixed-width columns, keyed by
+    /// `(update txid, patch ordinal, base byte length)` and shared
+    /// with snapshot clones like the decoded cells. The byte-length
+    /// key makes append growth re-materialise instead of serving a
+    /// short image; entries live as long as the cache (never evicted
+    /// under a live borrow, `recover`/`close` reset the whole cache).
+    updated_cache: Arc<Mutex<UpdatedFixedCache>>,
+    /// Materialised patched variable-numeric `(offsets, blob)` pairs,
+    /// keyed by `(update txid, patch ordinal, offsets entry count)`.
+    updated_var_cache: Arc<Mutex<UpdatedVarCache>>,
     /// Compression plan for the generation this handle opened
     /// (shared with snapshot clones, like the mmap cells; `None` plan
     /// on a raw generation = today's path exactly).
@@ -4401,6 +5465,9 @@ impl Partition {
             parted_cache: Arc::new(Mutex::new(HashMap::new())),
             cluster_cache: Arc::new(Mutex::new(None)),
             deleted_state: None,
+            updated_state: None,
+            updated_cache: Arc::new(Mutex::new(HashMap::new())),
+            updated_var_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -4442,6 +5509,17 @@ impl Partition {
     /// live row count are [`Error::CorruptColumnFile`] — never a
     /// panic, never silently wrong slices.
     pub fn parted_index(&self, column: &str) -> Result<Option<Arc<PartedIndex>>> {
+        // UPDATE design §4.3: the persisted parted index slices the
+        // RAW symbol column; a live overlay patching it would serve
+        // pre-update slices. Report "no index" so callers fall back
+        // to the patched scan path.
+        if self
+            .updated_state
+            .as_ref()
+            .is_some_and(|s| s.patches_column(column))
+        {
+            return Ok(None);
+        }
         {
             let cache = crate::lock(&self.parted_cache);
             if let Some(pi) = cache.get(column) {
@@ -4518,6 +5596,9 @@ impl Partition {
             parted_cache: Arc::clone(&self.parted_cache),
             cluster_cache: Arc::clone(&self.cluster_cache),
             deleted_state: self.deleted_state.clone(),
+            updated_state: self.updated_state.clone(),
+            updated_cache: Arc::clone(&self.updated_cache),
+            updated_var_cache: Arc::clone(&self.updated_var_cache),
             compression: Arc::clone(&self.compression),
             decoded: Arc::clone(&self.decoded),
             cz_mmaps: Arc::clone(&self.cz_mmaps),
@@ -4538,6 +5619,18 @@ impl Partition {
     #[allow(dead_code)] // driven by tasks 3/5 seeding + publish
     pub(crate) fn set_deleted_state(&mut self, state: Option<Arc<DeletedState>>) {
         self.deleted_state = state;
+    }
+
+    /// UPDATE overlay pinned to this handle (UPDATE design §4.3):
+    /// `None` when the partition has no live `.updated` pointer.
+    pub fn updated_state(&self) -> Option<&Arc<UpdatedState>> {
+        self.updated_state.as_ref()
+    }
+
+    /// Pin (or clear) this handle's UPDATE overlay. Seeding at
+    /// snapshot acquisition and publish mirror the tombstone pinning.
+    pub(crate) fn set_updated_state(&mut self, state: Option<Arc<UpdatedState>>) {
+        self.updated_state = state;
     }
 
     /// Pin the row-count watermark returned by [`Partition::row_count`]
@@ -4590,6 +5683,9 @@ impl Partition {
         // Recovered handles re-seed tombstones at open (task 3);
         // never carry a pre-recovery pin across truncation.
         self.deleted_state = None;
+        self.updated_state = None;
+        self.updated_cache = Arc::new(Mutex::new(HashMap::new()));
+        self.updated_var_cache = Arc::new(Mutex::new(HashMap::new()));
         Ok(report)
     }
 
@@ -4618,6 +5714,9 @@ impl Partition {
         *crate::lock(&self.cluster_cache) = None;
         *crate::lock(&self.row_count_hint) = None;
         self.deleted_state = None;
+        self.updated_state = None;
+        self.updated_cache = Arc::new(Mutex::new(HashMap::new()));
+        self.updated_var_cache = Arc::new(Mutex::new(HashMap::new()));
         Ok(())
     }
 
@@ -4633,6 +5732,17 @@ impl Partition {
     /// on [`Partition::close`]). Errors when `column` is missing or not
     /// a timestamp column (in the compute path).
     pub fn sorted_attr(&self, column: &str) -> Result<bool> {
+        // UPDATE design §4.3: a persisted/cached flag describes the
+        // raw column; while an overlay patches it, recompute live
+        // over the patched slice (the designated timestamp column
+        // can never be patched, so its flag is unaffected).
+        if self
+            .updated_state
+            .as_ref()
+            .is_some_and(|s| s.patches_column(column))
+        {
+            return Ok(attributes::is_sorted(self.timestamp_column(column)?));
+        }
         {
             let cache = crate::lock(&self.attrs_cache);
             if let Some(flags) = cache.as_ref() {
@@ -4731,6 +5841,20 @@ impl Partition {
         // unpublished-tail positions — a torn view), and an
         // undersized one would hide visible rows.
         let rows = self.row_count()?;
+        // UPDATE design §4.3: a cached/persisted grouped index was
+        // built over pre-overlay symbol values. While an overlay
+        // patches this column, build an ephemeral index from the
+        // patched slice (the `typed_slice` funnel) — never served
+        // from or written to the caches.
+        if self
+            .updated_state
+            .as_ref()
+            .is_some_and(|s| s.patches_column(column))
+        {
+            let slice = self.symbol_column(column)?;
+            let slice = &slice[..rows.min(slice.len())];
+            return Ok(Arc::new(GroupIndex::build(slice)?));
+        }
         {
             let cache = crate::lock(&self.gidx_cache);
             if let Some(gi) = cache.get(column) {
@@ -5344,7 +6468,173 @@ impl Partition {
         Ok(stored.clone())
     }
 
-    fn typed_slice<'a, T>(&'a self, idx: usize) -> Result<&'a [T]> {
+    /// Typed slice with the UPDATE overlay applied (design §4.3):
+    /// when this handle's pinned [`UpdatedState`] patches column
+    /// `idx`, the materialised patched image is returned (cached in
+    /// `updated_cache`, exactly like the decoded-compression cache);
+    /// otherwise the raw slice, byte-for-byte the pre-UPDATE path.
+    fn typed_slice<T>(&self, idx: usize) -> Result<&[T]> {
+        if let Some(state) = &self.updated_state {
+            if let Some(def) = self.schema.get(idx) {
+                if let Some(ord) = state.patch_index(&def.name) {
+                    if state.patches[ord].width != 0 {
+                        return self.patched_fixed_slice(idx, ord, state);
+                    }
+                }
+            }
+        }
+        self.raw_typed_slice(idx)
+    }
+
+    /// Materialised patched image of fixed-width column `idx` under
+    /// overlay patch `ord` (see [`Self::typed_slice`]).
+    fn patched_fixed_slice<'a, T>(
+        &'a self,
+        idx: usize,
+        ord: usize,
+        state: &UpdatedState,
+    ) -> Result<&'a [T]> {
+        let column_name = match self.schema.get(idx) {
+            Some(column) => column.name.as_str(),
+            None => return Err(Error::UnknownColumn(format!("#{idx}"))),
+        };
+        let base: &[T] = self.raw_typed_slice(idx)?;
+        let size = std::mem::size_of::<T>();
+        let byte_len = std::mem::size_of_val(base);
+        let key = (state.txid, ord, byte_len);
+        {
+            let cache = crate::lock(&self.updated_cache);
+            if let Some(words) = cache.get(&key) {
+                let bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, byte_len) };
+                let slice: &[T] = unsafe { Self::cast_slice(bytes, column_name)? };
+                // SAFETY: the cache (held by `self`) retains the only
+                // `Arc` copy besides this transient clone; `&'a self`
+                // keeps it alive for `'a`. Same discipline as the
+                // decoded-compression image in `raw_typed_slice`.
+                return Ok(unsafe { std::mem::transmute::<&[T], &'a [T]>(slice) });
+            }
+        }
+        let patch = &state.patches[ord];
+        let width = patch.width as usize;
+        if width != size {
+            return Err(Error::CorruptColumnFile(format!(
+                "UPDATE patch for column {column_name:?} has cell width {width}, \
+                 schema element size is {size}"
+            )));
+        }
+        // SAFETY: `base` is a valid `byte_len`-byte image re-homed
+        // into 16-byte-aligned words (the `decoded_for_index`
+        // pattern); patch cells then overwrite their rows in place.
+        let base_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(base.as_ptr() as *const u8, byte_len) };
+        let n_words = byte_len.div_ceil(16);
+        let mut words = vec![0u128; n_words];
+        if byte_len > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    base_bytes.as_ptr(),
+                    words.as_mut_ptr() as *mut u8,
+                    byte_len,
+                );
+            }
+        }
+        let words_bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, n_words * 16) };
+        for (i, &row) in patch.positions.iter().enumerate() {
+            let at = row as usize * width;
+            if at + width <= byte_len {
+                if let Some(cell) = patch.cells.get(i * width..i * width + width) {
+                    words_bytes[at..at + width].copy_from_slice(cell);
+                }
+            }
+        }
+        let arc = Arc::new(words);
+        let stored = {
+            let mut cache = crate::lock(&self.updated_cache);
+            cache.entry(key).or_insert_with(|| Arc::clone(&arc)).clone()
+        };
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(stored.as_ptr() as *const u8, byte_len) };
+        let slice: &[T] = unsafe { Self::cast_slice(bytes, column_name)? };
+        Ok(unsafe { std::mem::transmute::<&[T], &'a [T]>(slice) })
+    }
+
+    /// Materialised patched `(offsets, blob)` pair for a
+    /// variable-numeric column under overlay patch `ord`: base
+    /// records decode, patch records replace, then the pair is
+    /// re-encoded (design §4.3 funnel for the variable tier).
+    fn patched_var_pair<'a>(
+        &'a self,
+        idx: usize,
+        ord: usize,
+        state: &UpdatedState,
+    ) -> Result<(&'a [u64], &'a [u8])> {
+        let (offsets, blob) = self.var_column_slices(idx)?;
+        let key = (state.txid, ord, offsets.len());
+        {
+            let cache = crate::lock(&self.updated_var_cache);
+            if let Some(pair) = cache.get(&key) {
+                let offsets_ref: &'a [u64] =
+                    unsafe { std::mem::transmute::<&[u64], &'a [u64]>(&pair.0) };
+                let blob_ref: &'a [u8] = unsafe { std::mem::transmute::<&[u8], &'a [u8]>(&pair.1) };
+                return Ok((offsets_ref, blob_ref));
+            }
+        }
+        let column_name = self
+            .schema
+            .get(idx)
+            .map(|c| c.name.as_str())
+            .unwrap_or("#idx");
+        let rows = offsets.len().saturating_sub(1);
+        let mut values: Vec<Option<crate::decimal::Decimal>> = Vec::with_capacity(rows);
+        for i in 0..rows {
+            let lo = offsets[i] as usize;
+            let hi = offsets[i + 1] as usize;
+            if lo == hi {
+                values.push(None);
+            } else {
+                let span = blob.get(lo..hi).ok_or_else(|| {
+                    Error::CorruptColumnFile(format!(
+                        "{column_name}: numeric-var span {lo}..{hi} exceeds blob"
+                    ))
+                })?;
+                values.push(Some(crate::decimal::Decimal::from_var_blob(span).map_err(
+                    |e| Error::CorruptColumnFile(format!("{column_name}: {e}")),
+                )?));
+            }
+        }
+        for (row, rec) in state.patches[ord].var_records() {
+            if (row as usize) < values.len() {
+                values[row as usize] = if rec.is_empty() {
+                    None
+                } else {
+                    Some(crate::decimal::Decimal::from_var_blob(rec).map_err(|e| {
+                        Error::CorruptColumnFile(format!("UPDATE patch for {column_name:?}: {e}"))
+                    })?)
+                };
+            }
+        }
+        let mut out_offsets: Vec<u64> = Vec::with_capacity(values.len() + 1);
+        let mut out_blob: Vec<u8> = Vec::new();
+        out_offsets.push(0);
+        for v in &values {
+            if let Some(d) = v {
+                out_blob.extend_from_slice(&d.to_var_blob());
+            }
+            out_offsets.push(out_blob.len() as u64);
+        }
+        let arc = Arc::new((out_offsets, out_blob));
+        let stored = {
+            let mut cache = crate::lock(&self.updated_var_cache);
+            cache.entry(key).or_insert_with(|| Arc::clone(&arc)).clone()
+        };
+        let offsets_ref: &'a [u64] = unsafe { std::mem::transmute::<&[u64], &'a [u64]>(&stored.0) };
+        let blob_ref: &'a [u8] = unsafe { std::mem::transmute::<&[u8], &'a [u8]>(&stored.1) };
+        Ok((offsets_ref, blob_ref))
+    }
+
+    fn raw_typed_slice<'a, T>(&'a self, idx: usize) -> Result<&'a [T]> {
         if let Some(e) = self.compression.error() {
             return Err(e);
         }
@@ -5632,6 +6922,14 @@ impl Partition {
             ColumnType::Symbol => ColumnSlice::Symbol(self.symbol_column(name)?),
             ColumnType::Timestamp => ColumnSlice::Timestamp(self.timestamp_column(name)?),
             ColumnType::Numeric if is_var => {
+                // UPDATE overlay funnel for the variable tier: the
+                // patched pair replaces the raw pair wholesale.
+                if let Some(state) = &self.updated_state {
+                    if let Some(ord) = state.patch_index(&self.schema[idx].name) {
+                        let (offsets, blob) = self.patched_var_pair(idx, ord, state)?;
+                        return Ok(ColumnSlice::NumericVar { offsets, blob });
+                    }
+                }
                 let (offsets, blob) = self.var_column_slices(idx)?;
                 ColumnSlice::NumericVar { offsets, blob }
             }

@@ -27,8 +27,9 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::partition::{
     current_layout_desc, deleted_bitmap_file_name, flip_current, is_generation_name,
-    live_generation_name, live_partition_rows, load_deleted_state, next_generation_name,
-    resolve_storage_dir, sync_dir, CompressionPlan, DeletedState, LayoutDesc, DELETED_POINTER_FILE,
+    live_generation_name, live_partition_rows, load_deleted_state, load_updated_state,
+    next_generation_name, resolve_storage_dir, sync_dir, updated_patch_file_name, CompressionPlan,
+    DeletedState, LayoutDesc, UpdatedState, DELETED_POINTER_FILE, UPDATED_POINTER_FILE,
 };
 use crate::types::ColumnDef;
 
@@ -72,6 +73,12 @@ pub(crate) struct VacuumFence {
     pub rows: usize,
     pub layout: LayoutDesc,
     pub deleted: Option<Arc<DeletedState>>,
+    /// Live UPDATE overlay at fence time (UPDATE design §4.5 twin of
+    /// `deleted`): the build bakes these sparse cells into the new
+    /// generation, so a concurrent UPDATE publishing a new overlay
+    /// mid-build must fence the build out (same-state test below)
+    /// instead of being silently dropped by the flip.
+    pub updated: Option<Arc<UpdatedState>>,
     pub schema_version: u64,
 }
 
@@ -86,6 +93,7 @@ pub(crate) fn vacuum_fence_of(
         rows,
         layout: current_layout_desc(root)?,
         deleted: load_deleted_state(root, rows as u64)?,
+        updated: load_updated_state(root, rows as u64, schema)?,
         schema_version,
     })
 }
@@ -96,7 +104,17 @@ pub(crate) fn same_state(a: &VacuumFence, b: &VacuumFence) -> bool {
     a.generation == b.generation
         && a.layout == b.layout
         && a.deleted == b.deleted
+        && a.updated == b.updated
         && a.schema_version == b.schema_version
+}
+
+/// The UPDATE patch for one column of `state`, if any (the bake
+/// argument the permuted writers substitute row-by-row).
+fn patch_for<'a>(
+    state: Option<&'a UpdatedState>,
+    def: &ColumnDef,
+) -> Option<&'a crate::partition::UpdatedColumnPatch> {
+    state.and_then(|s| s.patches.iter().find(|p| p.name == def.name))
 }
 
 /// (physical rows, tombstoned rows below physical, approx waste bytes).
@@ -322,12 +340,19 @@ fn build_vacuum_generation_inner(
         fault_checkpoint(1)?;
     }
     for def in schema {
+        // UPDATE bake: a patched row's replacement cell is written
+        // instead of its raw base cell (deleted rows are absent from
+        // `perm`, so patches on them vanish with their rows). The
+        // overlay is GC'd at publish; without this the flip would
+        // silently undo every committed update it carried.
+        let patch = patch_for(fence.updated.as_deref(), def);
         if def.is_variable_numeric() {
             crate::cluster::write_permuted_var_column(
                 &read_dir,
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
+                patch,
             )?;
         } else {
             // Throttled permuted writes: pace the rewrite in
@@ -345,6 +370,7 @@ fn build_vacuum_generation_inner(
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
+                patch,
                 64 * 1024,
                 std::time::Duration::from_millis(2),
             )?;
@@ -418,9 +444,11 @@ pub(crate) fn publish_built_vacuum(
     let live_layout = current_layout_desc(root)?;
     let live_gen = live_generation_name(root);
     let live_deleted = load_deleted_state(root, live_rows as u64)?;
+    let live_updated = load_updated_state(root, live_rows as u64, schema)?;
     if live_gen != built.fence.generation
         || live_layout != built.fence.layout
         || live_deleted != built.fence.deleted
+        || live_updated != built.fence.updated
         || live_rows < built.tail_merged_to
     {
         if let Some(d) = &built.decoded_dir {
@@ -492,6 +520,14 @@ pub(crate) fn publish_built_vacuum(
             let _ = fs::remove_file(root.join(deleted_bitmap_file_name(state.txid)));
         }
     }
+    // The flip baked the UPDATE overlay into the body: GC its
+    // pointer + patch file (a stale pointer would be inert under
+    // the new generation/layout, but recovery/executor loads must
+    // never mistake it for a live overlay).
+    if let Some(state) = &built.fence.updated {
+        let _ = fs::remove_file(root.join(UPDATED_POINTER_FILE));
+        let _ = fs::remove_file(root.join(updated_patch_file_name(state.txid)));
+    }
     // Superseded-generation cleanup is DEFERRED to the caller
     // (after it releases the publish guards): unlinking the old
     // generation and the decoded mirror under the writers guard
@@ -553,7 +589,12 @@ pub fn vacuum_partition_dir(
             .deleted
             .as_ref()
             .map_or(0, |d| d.deleted_below(fence.rows));
-        if below == 0 {
+        // Nothing to reclaim AND no live overlay to bake: a vacuum
+        // over an updated-but-not-deleted partition still rewrites
+        // (identity survivors) so the overlay is baked and GC'd —
+        // VACUUM is the documented way forward from a live overlay
+        // short of sealing (UPDATE design §4.5).
+        if below == 0 && fence.updated.is_none() {
             return Ok(VacuumOutcome {
                 rows: fence.rows,
                 generation: fence.generation.clone(),
@@ -602,8 +643,9 @@ pub(crate) fn predict_vacuum_desc(
     let rows = live_partition_rows(root, schema);
     let source = current_layout_desc(root)?;
     let deleted = load_deleted_state(root, rows as u64)?;
+    let updated = load_updated_state(root, rows as u64, schema)?;
     let below = deleted.as_ref().map_or(0, |d| d.deleted_below(rows));
-    if below == 0 {
+    if below == 0 && updated.is_none() {
         return Ok((source, source, 0));
     }
     let storage = resolve_storage_dir(root);
@@ -644,12 +686,17 @@ pub(crate) fn predict_vacuum_desc(
             }
             fs::create_dir_all(&staging)?;
             for def in schema {
+                // Bake identically to the build (see
+                // `build_vacuum_generation_inner`) or the predicted
+                // codec_crc fences every follower out.
+                let patch = patch_for(updated.as_deref(), def);
                 if def.is_variable_numeric() {
                     crate::cluster::write_permuted_var_column(
                         &decoded_dir,
                         def,
                         &perm,
                         &staging.join(&def.name),
+                        patch,
                     )?;
                 } else {
                     crate::cluster::write_permuted_column(
@@ -657,6 +704,7 @@ pub(crate) fn predict_vacuum_desc(
                         def,
                         &perm,
                         &staging.join(&def.name),
+                        patch,
                     )?;
                 }
             }

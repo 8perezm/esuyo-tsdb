@@ -49,6 +49,9 @@ pub(crate) enum TickKind {
     Rows,
     /// A DELETE commit: emitted as one layout-independent control row.
     Delete,
+    /// An UPDATE commit: emitted as one layout-independent control row
+    /// (updated rows are never re-emitted as new ticks, UPDATE §9).
+    Update,
     /// A schema/table change invalidated the virtual relation.
     Invalidated,
     /// A standalone COPY exceeded the live-row retention caps: its rows

@@ -537,7 +537,9 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
             return;
         }
         // Nothing to reclaim (standalone sweep races / idempotent replay).
-        if fence_vacuum(&job.fence) == 0 {
+        // A live UPDATE overlay is work even with zero tombstones: the
+        // rewrite bakes it (UPDATE design §4.5).
+        if fence_vacuum(&job.fence) == 0 && job.fence.updated.is_none() {
             mark_done(&job.done, None, None);
             return;
         }
@@ -570,7 +572,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         let decoded_dir = built.decoded_dir.clone();
         match publish(job, built) {
             Ok(outcome) => {
-                if outcome.deleted_removed > 0 {
+                if outcome.deleted_removed > 0 || job.fence.updated.is_some() {
                     crate::bg_seal::checkpoint_after_vacuum(&job.root);
                 }
                 stats_add(|s| {
@@ -602,7 +604,9 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                     );
                     return;
                 }
-                if refresh_fence(job) && fence_vacuum(&job.fence) > 0 {
+                if refresh_fence(job)
+                    && (fence_vacuum(&job.fence) > 0 || job.fence.updated.is_some())
+                {
                     continue;
                 }
                 mark_done(&job.done, None, None);

@@ -2401,6 +2401,12 @@ mod tests {
 
         // Lose the marker: the fence must not depend on it.
         fs::remove_file(part_path.join(".closed")).expect("remove closed marker");
+        // The engine's compress path drops the partition writer before
+        // publishing the compressed generation (the append fence in
+        // `append` only pays the manifest check when no writer is
+        // open); this test compressed the directory directly, so drop
+        // the still-cached writer the same way before asserting.
+        table.drop_writer_for_date(date).expect("drop writer");
         assert!(
             matches!(
                 table.append_columns(date, batch(base_ts + 9_999, 1.0)),

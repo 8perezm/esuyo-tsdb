@@ -34,7 +34,7 @@ use crate::error::{Error, Result};
 use crate::partition::{
     compression_col_ids, compression_manifest_order, compression_width, flip_current,
     is_generation_name, live_partition_rows, next_generation_name, resolve_storage_dir, sync_dir,
-    CompressionPlan, LayoutDesc,
+    updated_patch_file_name, CompressionPlan, LayoutDesc, UPDATED_POINTER_FILE,
 };
 use crate::types::ColumnDef;
 
@@ -148,8 +148,22 @@ fn write_raw_copy(src: &Path, dst: &Path) -> Result<()> {
 
 /// Copy generation-local sidecars (grouped indexes + the parted
 /// index) from a source generation into a staging/decoded dir.
-fn copy_sidecars(src_storage: &Path, dst: &Path, root: &Path, schema: &[ColumnDef]) -> Result<()> {
+/// With `bake` set (compress baking a live UPDATE overlay), the
+/// `.gidx` of every patched column and the `.parted` index when the
+/// cluster column itself is patched are NOT copied: baking changes
+/// the values those indexes were built over, so carrying them would
+/// resurrect stale value→position mappings (they rebuild lazily).
+fn copy_sidecars(
+    src_storage: &Path,
+    dst: &Path,
+    root: &Path,
+    schema: &[ColumnDef],
+    bake: Option<&crate::partition::UpdatedState>,
+) -> Result<()> {
     for def in schema {
+        if bake.is_some_and(|s| s.patches_column(&def.name)) {
+            continue;
+        }
         let gidx_src = crate::attributes::GroupIndex::file_path(src_storage, &def.name);
         if gidx_src.is_file() {
             let bytes = fs::read(&gidx_src)?;
@@ -160,13 +174,15 @@ fn copy_sidecars(src_storage: &Path, dst: &Path, root: &Path, schema: &[ColumnDe
         }
     }
     if let Some(cluster_col) = crate::attributes::read_cluster(root) {
-        let parted_src = crate::attributes::PartedIndex::file_path(src_storage, &cluster_col);
-        if parted_src.is_file() {
-            let bytes = fs::read(&parted_src)?;
-            write_file_sync(
-                &crate::attributes::PartedIndex::file_path(dst, &cluster_col),
-                &bytes,
-            )?;
+        if !bake.is_some_and(|s| s.patches_column(&cluster_col)) {
+            let parted_src = crate::attributes::PartedIndex::file_path(src_storage, &cluster_col);
+            if parted_src.is_file() {
+                let bytes = fs::read(&parted_src)?;
+                write_file_sync(
+                    &crate::attributes::PartedIndex::file_path(dst, &cluster_col),
+                    &bytes,
+                )?;
+            }
         }
     }
     Ok(())
@@ -247,6 +263,53 @@ fn build_manifest(
     crate::compress::manifest::Manifest::from_columns(rows, *suite, &columns, &widths)
 }
 
+/// Materialise a patched raw copy of `storage` (identity
+/// permutation, UPDATE overlay baked) into
+/// `.compress-patched-<gen>` under `root` (UPDATE design §4.5):
+/// compress encodes the baked image and GCs the overlay at publish,
+/// so a partition that cannot be sealed (unclustered, or the newest
+/// open day) still has a way forward — close it and COMPRESS.
+fn materialize_patched_dir(
+    root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    rows: u64,
+    state: &crate::partition::UpdatedState,
+    gen: &str,
+) -> Result<PathBuf> {
+    let dir = root.join(format!(".compress-patched-{gen}"));
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir)?;
+    let perm: Vec<u32> = (0..rows as usize)
+        .map(|r| u32::try_from(r).expect("row index fits u32"))
+        .collect();
+    for def in schema {
+        let patch = state.patches.iter().find(|p| p.name == def.name);
+        if def.is_variable_numeric() {
+            crate::cluster::write_permuted_var_column(
+                storage,
+                def,
+                &perm,
+                &dir.join(&def.name),
+                patch,
+            )?;
+        } else {
+            crate::cluster::write_permuted_column(
+                storage,
+                def,
+                &perm,
+                &dir.join(&def.name),
+                patch,
+            )?;
+        }
+        std::thread::yield_now();
+    }
+    sync_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Predict the descriptor a compress of this partition would publish
 /// (leader-side, before logging the replicated record): encodes in
 /// memory and returns `(rows, codec_crc)`. The apply side re-encodes
@@ -261,6 +324,17 @@ pub(crate) fn predict_compression(
         return Ok((plan.rows, plan.computed_codec_crc(&storage, schema)?));
     }
     let rows = live_partition_rows(root, schema) as u64;
+    if let Some(state) = crate::partition::load_updated_state(root, rows, schema)? {
+        let gen = next_generation_name(root);
+        let patched = materialize_patched_dir(root, &storage, schema, rows, &state, &gen)?;
+        let result = (|| -> Result<u32> {
+            let encoded = encode_source_columns(&patched, schema, rows, suite)?;
+            let manifest = build_manifest(rows, schema, &encoded, suite)?;
+            Ok(codec_crc_of(&manifest, &encoded))
+        })();
+        let _ = fs::remove_dir_all(&patched);
+        return Ok((rows, result?));
+    }
     let encoded = encode_source_columns(&storage, schema, rows, suite)?;
     let manifest = build_manifest(rows, schema, &encoded, suite)?;
     Ok((rows, codec_crc_of(&manifest, &encoded)))
@@ -337,6 +411,11 @@ pub(crate) fn check_compressible(
                 .into(),
         ));
     }
+    // A live UPDATE overlay does NOT refuse compression: the build
+    // bakes it into the encoded generation and GCs it at publish
+    // (UPDATE design §4.5), which is the way forward for partitions
+    // that cannot be sealed (unclustered / newest open day — close
+    // the partition, then COMPRESS).
     Ok(Some(crate::partition::current_layout_desc(root)?))
 }
 
@@ -380,6 +459,7 @@ fn revalidate_before_publish(
     prev_layout: &LayoutDesc,
     require_closed: bool,
     rows: u64,
+    updated: Option<&crate::partition::UpdatedState>,
 ) -> Result<()> {
     let changed = |what: &str| {
         Error::SchemaChanged(format!(
@@ -402,6 +482,19 @@ fn revalidate_before_publish(
     }
     if crate::partition::load_deleted_state(root, rows)?.is_some() {
         return Err(changed("live tombstone published"));
+    }
+    // The build baked the overlay it fenced; a different (or newly
+    // appeared/vanished) overlay means an UPDATE published mid-build
+    // and this build's bytes are stale — discard, never GC another
+    // statement's overlay.
+    let live_updated = crate::partition::load_updated_state(root, rows, schema)?;
+    let same_overlay = match (updated, live_updated.as_deref()) {
+        (None, None) => true,
+        (Some(baked), Some(live)) => baked.txid == live.txid,
+        _ => false,
+    };
+    if !same_overlay {
+        return Err(changed("live UPDATE overlay changed"));
     }
     Ok(())
 }
@@ -470,112 +563,144 @@ pub fn compress_partition_dir(
     };
     let rows = live_partition_rows(root, schema) as u64;
 
-    let encoded = encode_source_columns(&storage, schema, rows, &opts.suite)?;
-    let manifest = build_manifest(rows, schema, &encoded, &opts.suite)?;
-    let codec_crc = codec_crc_of(&manifest, &encoded);
-
-    let generation = next_generation_name(root);
-    let staging: PathBuf = root.join(format!(".compress-tmp-{generation}"));
-    if staging.exists() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    fs::create_dir_all(&staging)?;
-    fault_checkpoint(1)?;
-
-    for (idx, def) in schema.iter().enumerate() {
-        if def.is_variable_numeric() {
-            write_raw_copy(&storage.join(&def.name), &staging.join(&def.name))?;
-            let blob_src = PathBuf::from(crate::types::var_blob_file_name(
-                &storage.join(&def.name).to_string_lossy(),
-            ));
-            let blob_dst = PathBuf::from(crate::types::var_blob_file_name(
-                &staging.join(&def.name).to_string_lossy(),
-            ));
-            write_raw_copy(&blob_src, &blob_dst)?;
-            continue;
+    // UPDATE bake (design §4.5): a live overlay is materialised into
+    // a patched raw dir and encoded from there, then GC'd at publish
+    // (after the layout descriptor lands). This is the way forward
+    // for partitions that cannot be sealed — close, then COMPRESS.
+    let updated = crate::partition::load_updated_state(root, rows, schema)?;
+    let patched_dir = match &updated {
+        Some(state) => {
+            let gen = next_generation_name(root);
+            Some(materialize_patched_dir(
+                root, &storage, schema, rows, state, &gen,
+            )?)
         }
-        match &encoded[idx] {
-            EncodedColumn::Raw => {
-                write_raw_copy(&storage.join(&def.name), &staging.join(&def.name))?;
-            }
-            EncodedColumn::Encoded { container, .. } => {
-                write_file_sync(&staging.join(cz_file_name(&def.name)), container)?;
-            }
+        None => None,
+    };
+    let source_dir = patched_dir.clone().unwrap_or_else(|| storage.clone());
+
+    let result = (|| -> Result<CompressOutcome> {
+        let encoded = encode_source_columns(&source_dir, schema, rows, &opts.suite)?;
+        let manifest = build_manifest(rows, schema, &encoded, &opts.suite)?;
+        let codec_crc = codec_crc_of(&manifest, &encoded);
+
+        let generation = next_generation_name(root);
+        let staging: PathBuf = root.join(format!(".compress-tmp-{generation}"));
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
         }
-        std::thread::yield_now();
-    }
-    copy_sidecars(&storage, &staging, root, schema)?;
-    manifest.write_atomic(&staging)?;
-    fault_checkpoint(2)?;
+        fs::create_dir_all(&staging)?;
+        fault_checkpoint(1)?;
 
-    sync_dir(&staging)?;
-    fault_checkpoint(3)?;
+        for (idx, def) in schema.iter().enumerate() {
+            if def.is_variable_numeric() {
+                write_raw_copy(&source_dir.join(&def.name), &staging.join(&def.name))?;
+                let blob_src = PathBuf::from(crate::types::var_blob_file_name(
+                    &source_dir.join(&def.name).to_string_lossy(),
+                ));
+                let blob_dst = PathBuf::from(crate::types::var_blob_file_name(
+                    &staging.join(&def.name).to_string_lossy(),
+                ));
+                write_raw_copy(&blob_src, &blob_dst)?;
+                continue;
+            }
+            match &encoded[idx] {
+                EncodedColumn::Raw => {
+                    write_raw_copy(&source_dir.join(&def.name), &staging.join(&def.name))?;
+                }
+                EncodedColumn::Encoded { container, .. } => {
+                    write_file_sync(&staging.join(cz_file_name(&def.name)), container)?;
+                }
+            }
+            std::thread::yield_now();
+        }
+        copy_sidecars(&storage, &staging, root, schema, updated.as_deref())?;
+        manifest.write_atomic(&staging)?;
+        fault_checkpoint(2)?;
 
-    // Publish phase only: hold the caller's publish lock (table
-    // commit lock on the SQL path) across rename+flip+layout+cleanup
-    // so snapshot pinning cannot interleave with the flip. Encoding
-    // above ran lock-free.
-    let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
-    // Revalidate under the publish lock: a SEAL/DELETE/ALTER that
-    // landed while encoding ran lock-free must discard this build,
-    // never be overwritten by the flip below.
-    if let Err(e) = revalidate_before_publish(
-        root,
-        schema,
-        &storage,
-        &prev_layout,
-        opts.require_closed,
-        rows,
-    ) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
-    }
-    // The generation name was picked lock-free; a concurrent writer
-    // may have claimed it since. Never delete another generation to
-    // reuse the name — pick the next free one under the lock.
-    let mut generation = generation;
-    if root.join(&generation).exists() {
-        generation = next_generation_name(root);
-    }
-    let gen_dir = root.join(&generation);
-    fs::rename(&staging, &gen_dir)?;
-    sync_dir(root)?;
-    flip_current(root, &generation)?;
-    COMPRESSIONS_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    fault_checkpoint(4)?;
+        sync_dir(&staging)?;
+        fault_checkpoint(3)?;
 
-    // Layout v2 beside the flip (single-writer rule): epoch+1 over
-    // the pre-compress descriptor, body fields preserved (row
-    // positions unchanged), codec_crc fences the new payload. A
-    // crash before this write is healed by recovery.
-    let mut desc = prev_layout;
-    desc.epoch = desc.epoch.saturating_add(1);
-    desc.codec_crc = codec_crc;
-    desc.write_atomic(root)?;
-    fault_checkpoint(5)?;
-
-    // Best-effort superseded-generation cleanup (Windows readers may
-    // still mmap the old files; recovery GCs leftovers).
-    if storage != gen_dir {
-        if is_generation_name(
-            storage
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default(),
+        // Publish phase only: hold the caller's publish lock (table
+        // commit lock on the SQL path) across rename+flip+layout+cleanup
+        // so snapshot pinning cannot interleave with the flip. Encoding
+        // above ran lock-free.
+        let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
+        // Revalidate under the publish lock: a SEAL/DELETE/ALTER that
+        // landed while encoding ran lock-free must discard this build,
+        // never be overwritten by the flip below.
+        if let Err(e) = revalidate_before_publish(
+            root,
+            schema,
+            &storage,
+            &prev_layout,
+            opts.require_closed,
+            rows,
+            updated.as_deref(),
         ) {
-            let _ = fs::remove_dir_all(&storage);
-        } else {
-            remove_legacy_generation_files(&storage, schema, root);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
         }
-    }
+        // The generation name was picked lock-free; a concurrent writer
+        // may have claimed it since. Never delete another generation to
+        // reuse the name — pick the next free one under the lock.
+        let mut generation = generation;
+        if root.join(&generation).exists() {
+            generation = next_generation_name(root);
+        }
+        let gen_dir = root.join(&generation);
+        fs::rename(&staging, &gen_dir)?;
+        sync_dir(root)?;
+        flip_current(root, &generation)?;
+        COMPRESSIONS_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fault_checkpoint(4)?;
 
-    Ok(CompressOutcome {
-        rows,
-        generation,
-        codec_crc,
-        already_compressed: false,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+        // Layout v2 beside the flip (single-writer rule): epoch+1 over
+        // the pre-compress descriptor, body fields preserved (row
+        // positions unchanged), codec_crc fences the new payload. A
+        // crash before this write is healed by recovery.
+        let mut desc = prev_layout;
+        desc.epoch = desc.epoch.saturating_add(1);
+        desc.codec_crc = codec_crc;
+        desc.write_atomic(root)?;
+        fault_checkpoint(5)?;
+
+        // Best-effort superseded-generation cleanup (Windows readers may
+        // still mmap the old files; recovery GCs leftovers).
+        if storage != gen_dir {
+            if is_generation_name(
+                storage
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default(),
+            ) {
+                let _ = fs::remove_dir_all(&storage);
+            } else {
+                remove_legacy_generation_files(&storage, schema, root);
+            }
+        }
+
+        Ok(CompressOutcome {
+            rows,
+            generation,
+            codec_crc,
+            already_compressed: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    })();
+    if let Some(dir) = &patched_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
+    let outcome = result?;
+    // The flip baked the overlay into the encoded generation: GC
+    // its pointer + patch file. A crash between the flip/desc write
+    // and here leaves an inert (gen-mismatched) pointer that
+    // recovery GCs.
+    if let Some(state) = &updated {
+        let _ = fs::remove_file(root.join(UPDATED_POINTER_FILE));
+        let _ = fs::remove_file(root.join(updated_patch_file_name(state.txid)));
+    }
+    Ok(outcome)
 }
 
 /// Materialise a decoded raw mirror of a (possibly compressed)
@@ -634,7 +759,7 @@ pub(crate) fn materialize_decoded_generation(
             }
         }
     }
-    copy_sidecars(src_storage, dst, root, schema)?;
+    copy_sidecars(src_storage, dst, root, schema, None)?;
     sync_dir(dst)?;
     Ok(())
 }
@@ -951,7 +1076,7 @@ mod tests {
         let storage = resolve_storage_dir(&root);
         let prev = crate::partition::current_layout_desc(&root).expect("prev layout");
         let check =
-            || revalidate_before_publish(&root, &schema, &storage, &prev, true, rows as u64);
+            || revalidate_before_publish(&root, &schema, &storage, &prev, true, rows as u64, None);
         check().expect("unchanged state must validate");
 
         // `.closed` removed mid-build.

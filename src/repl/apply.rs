@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::record::{
     row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
+    UpdatePartitionCommit,
 };
 use super::state::Role;
 use crate::attributes::PartedIndex;
@@ -116,6 +117,7 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::AlterTable { table: name, .. }
         | RecordKind::RepairPartitions { table: name, .. }
         | RecordKind::DeleteCommit { table: name, .. }
+        | RecordKind::UpdateCommit { table: name, .. }
         | RecordKind::CompressPartition { table: name, .. }
         | RecordKind::VacuumPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
@@ -542,6 +544,7 @@ impl crate::Engine {
         if !is_vacuum_record
             && (removes_a_table_name(&record.kind)
                 || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+                || matches!(&record.kind, RecordKind::UpdateCommit { .. })
                 || vacuumed)
         {
             self.checkpoint_applied()?;
@@ -1237,6 +1240,15 @@ impl crate::Engine {
             } => {
                 self.apply_delete_commit(*txid, table, *schema_version, partitions, record_seq)?;
             }
+            RecordKind::UpdateCommit {
+                txid,
+                table,
+                schema_version,
+                now_ns: _,
+                partitions,
+            } => {
+                self.apply_update_commit(*txid, table, *schema_version, partitions, record_seq)?;
+            }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
             }
@@ -1464,6 +1476,215 @@ impl crate::Engine {
             // Fully-duplicate delete: nothing to publish, but the
             // subscription watermark must still advance past this seq.
             handle.publish_deleted_batch_at(&[], record_seq);
+        }
+        Ok(())
+    }
+
+    /// Apply one `UpdateCommit` (UPDATE design §7). The WAL record is
+    /// the durable marker: successor patch files and `.updated`
+    /// pointers are written here, on leader and followers through this
+    /// one path, and replay is idempotent. EVERY partition is validated
+    /// (layout fence, snapshot bound, schema shape) before ANY file is
+    /// written, so a mismatch applies nothing. Symbol values intern
+    /// into this node's dictionary.
+    fn apply_update_commit(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[UpdatePartitionCommit],
+        record_seq: u64,
+    ) -> Result<()> {
+        use crate::partition::{
+            current_layout_desc, encode_updated_patches, live_generation_name,
+            updated_patch_file_name, write_updated_patch_file, UpdatedColumnPatch, UpdatedPointer,
+            UpdatedState,
+        };
+
+        crate::sql::exec::update_fault_checkpoint(crate::sql::exec::UPDATE_FAULT_AFTER_LOG)?;
+
+        let handle = match self.lookup_table(table) {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        if handle.schema_version() != schema_version {
+            return Ok(());
+        }
+        let schema = handle.schema().to_vec();
+        if handle.is_in_memory() {
+            let mem = handle.mem_table_arc().ok_or_else(|| {
+                Error::CorruptLog("UpdateCommit on a mem handle without a mem table".into())
+            })?;
+            let mut changes: crate::sql::catalog::MemUpdateChanges =
+                Vec::with_capacity(partitions.len());
+            for part in partitions {
+                let physical = handle.row_count_for_date(part.date)?;
+                if part.snapshot_end as usize > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                        part.date, part.snapshot_end, physical
+                    )));
+                }
+                let mut patches = Vec::with_capacity(part.patches.len());
+                for patch in &part.patches {
+                    let Some(col_idx) = schema.iter().position(|d| d.name == patch.column) else {
+                        return Err(Error::CorruptLog(format!(
+                            "UpdateCommit on {table:?}: unknown column {:?}",
+                            patch.column
+                        )));
+                    };
+                    patches.push((col_idx, patch.positions.clone(), patch.values.clone()));
+                }
+                changes.push((part.date, part.snapshot_end as usize, patches));
+            }
+            if changes.is_empty() {
+                handle.publish_updated_batch_at(&[], record_seq);
+                return Ok(());
+            }
+            let active = Arc::clone(&handle);
+            let verify = move || {
+                if active.is_retired()
+                    || !self
+                        .lookup_table(table)
+                        .is_ok_and(|h| Arc::ptr_eq(&h, &active))
+                {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?}: table changed before apply"
+                    )));
+                }
+                Ok(())
+            };
+            let symbols = self.mem_symbols();
+            mem.publish_update(&schema, None, txid, symbols.as_deref(), &changes, verify)?;
+            handle.publish_updated_batch_at(&[], record_seq);
+            return Ok(());
+        }
+        let root = self.root().ok_or_else(|| {
+            Error::CorruptLog("UpdateCommit on an engine without a data directory".into())
+        })?;
+
+        type UpdateApplyPlan = (
+            crate::types::Date,
+            std::path::PathBuf,
+            UpdatedPointer,
+            Vec<UpdatedColumnPatch>,
+            Option<UpdatedPointer>,
+        );
+        let mut plans: Vec<UpdateApplyPlan> = Vec::with_capacity(partitions.len());
+        for part in partitions {
+            let part_root = root.join(part.date.to_string()).join(handle.name());
+            let live_layout = current_layout_desc(&part_root)?;
+            if live_layout != part.layout {
+                let reason = format!(
+                    "UpdateCommit layout mismatch on table {table:?} date {}: \
+                     expected {:?}, found {:?}; refusing to apply positions from a \
+                     different layout (snapshot resync required)",
+                    part.date, part.layout, live_layout
+                );
+                return Err(self.layout_mismatch(record_seq, &reason));
+            }
+            let physical = handle.row_count_for_date(part.date)? as u64;
+            if part.snapshot_end > physical {
+                return Err(Error::CorruptLog(format!(
+                    "UpdateCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                    part.date, part.snapshot_end, physical
+                )));
+            }
+            let previous = UpdatedPointer::read_from(&part_root)?;
+            if previous
+                .as_ref()
+                .is_some_and(|p| p.txid == txid && p.layout == part.layout)
+            {
+                continue;
+            }
+            let gen = live_generation_name(&part_root);
+            let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(part.patches.len());
+            for patch in &part.patches {
+                let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?}: unknown column {:?}",
+                        patch.column
+                    )));
+                };
+                if patch.values.len() != patch.positions.len() {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?} column {:?}: {} values vs {} positions",
+                        patch.column,
+                        patch.values.len(),
+                        patch.positions.len()
+                    )));
+                }
+                let symbol_ids = match &patch.values {
+                    ColumnData::SymbolStr(strings) => {
+                        let mut ids = Vec::with_capacity(strings.len());
+                        for s in strings {
+                            match s {
+                                Some(text) => ids.push(match self.backend() {
+                                    Backend::Disk { db } => db.intern_symbol(text)?,
+                                    Backend::Mem { symbols } => symbols.intern(text)?,
+                                }),
+                                None => ids.push(SYMBOL_NULL),
+                            }
+                        }
+                        Some(ids)
+                    }
+                    _ => None,
+                };
+                let (width, cells) = crate::partition::patch_cells_from_values(
+                    def,
+                    &patch.values,
+                    symbol_ids.as_deref(),
+                )
+                .map_err(|e| {
+                    Error::CorruptLog(format!("UpdateCommit on {table:?} date {}: {e}", part.date))
+                })?;
+                patches.push(UpdatedColumnPatch::new(
+                    patch.column.clone(),
+                    width,
+                    patch.positions.clone(),
+                    cells,
+                ));
+            }
+            // Pointer is derived from the encoded image (length/CRC).
+            let bytes = encode_updated_patches(&patches);
+            let pointer = UpdatedPointer::from_patches(
+                txid,
+                gen,
+                part.layout,
+                part.snapshot_end,
+                &patches,
+                &bytes,
+            );
+            plans.push((part.date, part_root, pointer, patches, previous));
+        }
+
+        let mut targets: Vec<(crate::types::Date, Arc<UpdatedState>)> =
+            Vec::with_capacity(plans.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for (date, part_root, pointer, patches, previous) in plans {
+            let bytes = encode_updated_patches(&patches);
+            write_updated_patch_file(&part_root, txid, &bytes)?;
+            pointer.write_atomic(&part_root)?;
+            targets.push((
+                date,
+                Arc::new(UpdatedState::from_validated(&pointer, patches)),
+            ));
+            if let Some(prev) = previous {
+                if prev.txid != txid {
+                    superseded.push((part_root, prev.txid));
+                }
+            }
+        }
+        crate::sql::exec::update_fault_checkpoint(
+            crate::sql::exec::UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
+        )?;
+        if !targets.is_empty() {
+            handle.publish_updated_batch_at(&targets, record_seq);
+            for (part_root, prev_txid) in superseded {
+                let _ = std::fs::remove_file(part_root.join(updated_patch_file_name(prev_txid)));
+            }
+        } else if !partitions.is_empty() {
+            handle.publish_updated_batch_at(&[], record_seq);
         }
         Ok(())
     }
