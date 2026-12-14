@@ -89,9 +89,21 @@ answered `N` (no TLS — see deviations).
   `ENCODING` accepts only `UTF8`/`SQLASCII` (anything else is
   `0A000`); `HEADER MATCH` is supported for `COPY FROM` only
   (`0A000` for `TO`), and `HEADER` with binary format is a syntax
-  error (`42601`). Unsupported (`0A000`): `COPY (SELECT …)`,
-  server-side files, `FORCE_NULL`/`FORCE_NOT_NULL` and other
-  options. Details and limits in `docs/INGEST.md`.
+  error (`42601`). Unsupported (`0A000`): server-side files,
+  `FORCE_NULL`/`FORCE_NOT_NULL` and other options. Details and
+  limits in `docs/INGEST.md`.
+- `COPY … TO STDOUT WITH (…, SUBSCRIBE [, FROM_SEQ n [, FROM_ORDINAL k]])`
+  (pub/sub v1): a long-lived live feed. Each row is a binary/text COPY row
+  whose first four columns are `esuyo_seq` (i64), `esuyo_ordinal` (i64),
+  `esuyo_kind` (`I`/`D`/`X`) and `esuyo_payload` (nullable text), followed by
+  the projected table columns. Resume with `FROM_SEQ`/`FROM_ORDINAL` using the
+  last `(esuyo_seq, esuyo_ordinal+1)` pair. A lagging subscriber gets one
+  in-band `X` control row and a clean CopyDone, then reconnects. `D` asks the
+  client to rebaseline after a DELETE. Leader-bound; `SUBSCRIBE` on `COPY FROM
+  STDIN` is rejected (`42601`). Config knobs: `subscription_lag_seq` (default
+  100000), `subscription_lag_secs` (30), `subscription_max_producers` (16).
+  Out-of-band `NoticeResponse` and `LISTEN`/`NOTIFY` are **not** used for the
+  feed (pgwire 0.43 limitation); see `docs/design/PUBSUB.md` §17.
 - Pipelined `executemany` (Phase 7b): consecutive Bind/Execute pairs
   for one fast INSERT on the unnamed portal are deferred and
   coalesced into a single append at Flush/Sync, then answered in

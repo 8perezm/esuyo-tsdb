@@ -811,6 +811,7 @@ Targets (validate in task 10; each is a pass/fail gate, not a promise):
 | Selective query with attributes on | ≤2× the measured 0.5 ms baseline (≤1 ms) **or** policy disabled for that table (D4) | The shape a whole-column decoder hurts. |
 | Symbol decode (4 B/row, dictionary) | decoded slices byte-identical; decode ≤0.5 s @1B parallel | `.gidx`/`.parted` correctness + speed. |
 | Insert/open partition | p99 unchanged from no-compression baseline | I1: codec never on the ingest path. |
+| Insert while compressing | INSERT p99 ≤1.1× baseline while the background job runs (low-priority threads) | Background CPU work must not hold up inserts. |
 | Space | ≥2× reduction on at least 3 of 5 representative columns; **zero** expansion (RAW fallback) | Value parity with kdb+ block compression. |
 | Replication | WAL bytes per compression = O(1) per partition; converged nodes byte-identical | §8.1/§8.3. |
 | Memory | decoded cache ≤ `decoded_cache_bytes`; no unbounded growth over many partitions | §5.3. |
@@ -825,7 +826,7 @@ or selective gate blocks enabling compression by default (D1).
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | Default policy | **Off by default until §12 gates pass**, then on for sealed/closed CLUSTER BY tables; opt-in per table via `EngineOptions` until then. |
+| D1 | Default policy | **Opt-in only** (per table, or for partitions older than a chosen age), as in kdb+. Never on by default: query speed comes first. |
 | D2 | Byte codec | **`lz4_flex`** for v1; zstd reserved (id 6) as a measured cold-tier follow-up. |
 | D3 | Block rows | **65,536** (4 per executor chunk; matches `src/schema_alter.rs:65`). |
 | D4 | Selective-query regression | Whole-column decode in v1; if the ≤2× gate fails, **restrict policy** and defer §5.4's range decoder rather than slow reads. |

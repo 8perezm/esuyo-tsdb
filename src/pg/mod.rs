@@ -54,7 +54,7 @@ use pgwire::api::{
 use pgwire::error::{
     ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL, SEVERITY_WARNING,
 };
-use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
+use pgwire::messages::copy::{CopyData, CopyDone, CopyFail, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{
     GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
@@ -75,6 +75,7 @@ use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, S
 mod copy;
 mod copy_out;
 mod select_out;
+mod subscription;
 use copy::{CopyDirection, CopyInState, CopySpec};
 
 /// Startup-phase per-message timeout (slow-loris protection).
@@ -161,6 +162,16 @@ pub struct PgConfig {
     /// the guard entirely. Overridable per session with
     /// `SET esuyo_result_memory_limit`.
     pub result_memory_limit_bytes: u64,
+    /// Live subscription cut-off: lag behind `publish_seq` beyond this
+    /// many commits ends the COPY cleanly so the client can reconnect from
+    /// its cursor (PUBSUB design §7, D3). Default 100_000.
+    pub subscription_lag_seq: u64,
+    /// Live subscription cut-off: a subscriber lagging for this many
+    /// seconds is ended cleanly (default 30). Set low in tests.
+    pub subscription_lag_secs: u64,
+    /// Maximum concurrent subscription producers (default 16). A stream
+    /// beyond this is rejected `0A000` rather than starving the pool.
+    pub subscription_max_producers: usize,
 }
 
 impl Debug for PgConfig {
@@ -178,6 +189,12 @@ impl Debug for PgConfig {
             .field("replication", &self.replication)
             .field("copy_chunk_rows", &self.copy_chunk_rows)
             .field("result_memory_limit_bytes", &self.result_memory_limit_bytes)
+            .field("subscription_lag_seq", &self.subscription_lag_seq)
+            .field("subscription_lag_secs", &self.subscription_lag_secs)
+            .field(
+                "subscription_max_producers",
+                &self.subscription_max_producers,
+            )
             .finish()
     }
 }
@@ -199,6 +216,9 @@ impl Default for PgConfig {
             replication: None,
             copy_chunk_rows: 100_000,
             result_memory_limit_bytes: 0,
+            subscription_lag_seq: 100_000,
+            subscription_lag_secs: 30,
+            subscription_max_producers: 16,
         }
     }
 }
@@ -3896,6 +3916,94 @@ where
     Ok(())
 }
 
+/// Serve a long-lived `COPY … WITH (SUBSCRIBE)` as a bounded commit-
+/// following CopyOut stream. Start-of-stream notices (rebaseline, live
+/// cursor) are pushed before the response; cut-off notices travel in-band
+/// as an `X` control row because pgwire 0.43 cannot yield a
+/// `NoticeResponse` from a CopyOut stream (design correction).
+async fn subscription_response<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    spec: CopySpec,
+    arming: QueryCancel,
+) -> Response
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let limits = subscription::SubLimits {
+        max_producers: inner.config.subscription_max_producers,
+        lag_seq: inner.config.subscription_lag_seq,
+        lag_secs: inner.config.subscription_lag_secs,
+    };
+    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits) {
+        Ok(Some((body, start_seq, ncols, format_code))) => {
+            send_notice(
+                client,
+                "01000",
+                &format!("SUBSCRIBE started at seq {start_seq}"),
+            )
+            .await;
+            // pgwire 0.43's `send_copy_out_response` buffers CopyData with
+            // `SinkExt::feed` and flushes only at CopyDone. A live COPY with
+            // no end would therefore never deliver a row to a client that
+            // waits for data (all wire tests, stock libpq/psycopg/pgjdbc).
+            // Drive the bounded stream here and `send` each frame so every
+            // chunk is flushed. The wire sequence is byte-identical to a
+            // finite CopyOut: header, CopyData*, CopyDone, then the
+            // framework's CommandComplete + ReadyForQuery (we return an
+            // `Execution` response so pgwire emits only CommandComplete).
+            let column_formats = vec![format_code as i16; ncols];
+            let header = PgWireBackendMessage::CopyOutResponse(CopyOutResponse::new(
+                format_code,
+                ncols as i16,
+                column_formats,
+            ));
+            if client.send(header).await.is_err() {
+                return Response::EmptyQuery;
+            }
+            let mut body = Box::pin(body);
+            while let Some(item) = body.next().await {
+                match item {
+                    Ok(data) => {
+                        if client
+                            .send(PgWireBackendMessage::CopyData(data))
+                            .await
+                            .is_err()
+                        {
+                            return Response::EmptyQuery;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = client
+                            .send(PgWireBackendMessage::CopyFail(CopyFail::new(format!(
+                                "{e}"
+                            ))))
+                            .await;
+                        return Response::EmptyQuery;
+                    }
+                }
+            }
+            let _ = client
+                .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
+                .await;
+            Response::Execution(Tag::new("COPY"))
+        }
+        Ok(None) => Response::Error(Box::new(err_info(
+            "0A000",
+            "too many concurrent subscriptions".to_string(),
+        ))),
+        Err(e) => {
+            let info = match &e {
+                EngineError::Unsupported(msg) => err_info("0A000", msg.clone()),
+                _ => map_engine_error(&e),
+            };
+            Response::Error(Box::new(info))
+        }
+    }
+}
+
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
 /// encode the result rows in the requested wire format.
 ///
@@ -3903,7 +4011,8 @@ where
 /// stream in bounded memory over a consistent partition snapshot.
 /// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
 /// original materialise-then-encode path. Both paths check the statement
-/// cancellation token.
+/// cancellation token. Live subscriptions are handed to
+/// [`subscription_response`] before any of this runs.
 async fn copy_out_response<C>(
     inner: &Arc<ServerInner>,
     client: &mut C,
@@ -3919,6 +4028,11 @@ where
     let session = session_state(client, &inner.config.user);
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
+
+    // Live subscription: a commit-following COPY-out (PUBSUB design).
+    if spec.subscribe.is_some() {
+        return subscription_response(inner, client, spec, arming).await;
+    }
     let tok = arming.token.clone();
     // One COPY TO statement. The streamed path hands this to the
     // CopyData stream (which records success/error on drop); the
@@ -6081,6 +6195,17 @@ mod tests {
             )])
         );
         assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
+        assert!(matches!(
+            classify("COPY t TO STDOUT WITH (SUBSCRIBE)"),
+            SessionCmd::CopyOut(_)
+        ));
+        assert!(matches!(
+            classify(
+                "COPY (SELECT * FROM t WHERE sym IN ('A')) TO STDOUT \
+                 WITH (FORMAT binary, SUBSCRIBE, FROM_SEQ 5)"
+            ),
+            SessionCmd::CopyOut(_)
+        ));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
     }
 

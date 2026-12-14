@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -183,7 +183,7 @@ use super::log::Wal;
 use super::net;
 use super::record::{
     decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind, KIND_BATCH, KIND_NOOP,
-    KIND_RAFT_MEMBERSHIP,
+    KIND_RAFT_MEMBERSHIP, KIND_SEQ_SETVAL,
 };
 use super::state::{RaftStatusInfo, ReplState, Role};
 use crate::error::{Error, Result};
@@ -562,6 +562,21 @@ impl RaftMetaFile {
         }
     }
 
+    /// Last committed log index known to the local storage, or 0 when
+    /// nothing has committed yet. `save_committed` updates the in-memory
+    /// value on every commit (only the disk write is tiered), so this is
+    /// current without asking the Raft core. It lets the watcher report
+    /// `commit_index` without `with_raft_state()`: that call sends an
+    /// external request to the core, whose `flush_metrics()` sends on the
+    /// same metrics watch channel the watcher waits on, creating a
+    /// self-sustaining wake ping-pong that pegged every idle node.
+    fn committed_index(&self) -> u64 {
+        match self.inner.lock() {
+            Ok(g) => g.committed.map(|l| l.index).unwrap_or(0),
+            Err(p) => p.into_inner().committed.map(|l| l.index).unwrap_or(0),
+        }
+    }
+
     fn persist_locked(&self, meta: &RaftMeta) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -767,6 +782,14 @@ fn raw_frame_to_entry(frame: &[u8], expected_seq: u64, meta: &RaftMeta) -> Optio
         return None;
     }
     let kind_byte = frame[24] & 0x7F;
+    // A CRC-valid frame can still carry an unknown kind (forged payload,
+    // or a future version whose kind byte decoding changed). The slow
+    // path rejects those at `decode_payload`; refuse them here too so a
+    // bad frame never leaves the leader as a Raft entry (where the
+    // failure would surface on every follower instead).
+    if kind_byte == 0 || kind_byte > KIND_SEQ_SETVAL {
+        return None;
+    }
     let log_id = make_log_id(term, meta.leader_node(term), seq.saturating_sub(1));
     let payload = match kind_byte {
         KIND_NOOP => EntryPayload::Blank,
@@ -889,31 +912,32 @@ fn scan_membership(
     };
     // `upto` is a WAL seq; scan wal seqs after the persisted
     // membership's wal seq (= raft index + 1).
-    let mut seq = match best.log_id() {
+    let from = match best.log_id() {
         Some(l) => l.index.saturating_add(2).max(wal.first_seq()),
         None => wal.first_seq(),
     };
-    while seq <= upto && seq <= wal.last_seq() {
-        match wal.read_at(seq) {
-            Ok(Some(rec)) => {
-                if let RecordKind::RaftMembership { bytes } = &rec.kind {
-                    if let Ok(m) = serde_json::from_slice::<Membership<u64, BasicNode>>(bytes) {
-                        best = StoredMembership::new(
-                            Some(make_log_id(
-                                rec.term,
-                                meta.leader_node(rec.term),
-                                rec.seq.saturating_sub(1),
-                            )),
-                            m,
-                        );
-                    }
-                }
+    // One file open per segment, not one per record. A restarted node
+    // with an uncompacted WAL can have tens of thousands of records
+    // above its persisted membership; `Wal::read_at` reopens the
+    // segment each time and took ~129 s for ~12.7k records on the
+    // soak host (harness timeout: 40 s). The scan only needs the
+    // membership frames, but it still has to walk every record to find
+    // them, so make that walk cheap. Any decode error is ignored here
+    // (as before) to keep startup tolerant of a torn tail.
+    let _ = wal.for_each_in_range(from, upto.min(wal.last_seq()), |rec| {
+        if let RecordKind::RaftMembership { bytes } = &rec.kind {
+            if let Ok(m) = serde_json::from_slice::<Membership<u64, BasicNode>>(bytes) {
+                best = StoredMembership::new(
+                    Some(make_log_id(
+                        rec.term,
+                        meta.leader_node(rec.term),
+                        rec.seq.saturating_sub(1),
+                    )),
+                    m,
+                );
             }
-            Ok(None) => break,
-            Err(_) => break,
         }
-        seq += 1;
-    }
+    });
     best
 }
 
@@ -2328,11 +2352,22 @@ pub struct RaftRuntime {
     failed: Arc<AtomicBool>,
     failed_reason: Arc<RwLock<Option<String>>>,
     meta: Arc<RaftMetaFile>,
+    /// Watcher-loop iteration counter, for the idle-CPU regression
+    /// test. Bounded (~10/s idle) after the ping-pong fix; it climbed
+    /// at tens of thousands per second when the watcher asked the core
+    /// for the commit index on every iteration.
+    watcher_iters: Arc<AtomicU64>,
 }
 
 impl RaftRuntime {
     pub fn raft_handle(&self) -> RaftHandle {
         self.raft.clone()
+    }
+
+    /// Number of watcher-loop iterations since this runtime started.
+    /// Exposed only for the idle-busy-loop regression test.
+    pub fn watcher_iterations(&self) -> u64 {
+        self.watcher_iters.load(Ordering::Relaxed)
     }
 
     pub fn self_id(&self) -> u64 {
@@ -3506,15 +3541,17 @@ async fn watcher_loop(
     failed_reason: Arc<RwLock<Option<String>>>,
     engine: Arc<crate::Engine>,
     runtime: Arc<RaftRuntime>,
+    meta: Arc<RaftMetaFile>,
+    iters: Arc<AtomicU64>,
 ) {
     let mut rx = raft.metrics();
     let mut elections: u64 = 0;
     let mut last_leader_term: u64 = 0;
     let mut last_role: Option<Role> = None;
     let mut last_leader_addr: Option<String> = None;
-    let mut last_commit: u64 = 0;
     let mut tick: u64 = 0;
     loop {
+        iters.fetch_add(1, Ordering::Relaxed);
         let changed = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
         tick += 1;
         let m = rx.borrow().clone();
@@ -3586,16 +3623,21 @@ async fn watcher_loop(
             last_leader_addr = leader_addr.clone();
             let _ = state.set_leader_addr(leader_addr.clone());
         }
-        // Commit index via raft state (throttled to the same loop).
-        // Reported in wal-seq space (raft index + 1) to match applied_seq.
-        if let Ok(Ok(Some(c))) = tokio::time::timeout(
-            Duration::from_millis(50),
-            raft.with_raft_state(|st| st.committed.map(|l| l.index)),
-        )
-        .await
-        {
-            last_commit = c.saturating_add(1);
-        }
+        // Commit index for status reporting, in wal-seq space (raft
+        // index + 1) to match applied_seq.
+        //
+        // Read it from the storage-side committed marker, NOT
+        // `raft.with_raft_state(...)`: that call sends an external
+        // request to the Raft core, whose `flush_metrics()` sends on
+        // the very `watch::Receiver` this loop waits on
+        // (`rx.changed()`). Every fetch therefore made the next
+        // `changed()` instantly ready, so the loop re-fetched without
+        // ever parking — a self-sustaining ping-pong (tens of
+        // thousands of eventfd wakeups/s on every idle node). The
+        // storage marker is updated on every `save_committed` (openraft
+        // calls it on each `Command::Commit`), so it is as current as
+        // the core's own committed index.
+        let commit_index = meta.committed_index().saturating_add(1);
         let peers_status: Vec<(u64, u64)> = m
             .replication
             .as_ref()
@@ -3618,7 +3660,7 @@ async fn watcher_loop(
             raft_state: raft_state.to_string(),
             leader_id: m.current_leader,
             leader_addr: leader_addr.unwrap_or_default(),
-            commit_index: last_commit,
+            commit_index,
             last_log_index: m.last_log_index.map(|i| i.saturating_add(1)).unwrap_or(0),
             peers: peers_status,
             elections,
@@ -3938,6 +3980,7 @@ pub async fn start_raft_node(
     let (bridge_tx, bridge_rx) = tokio::sync::mpsc::unbounded_channel();
     let failed = Arc::new(AtomicBool::new(false));
     let failed_reason: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let watcher_iters = Arc::new(AtomicU64::new(0));
     let runtime = Arc::new(RaftRuntime {
         raft: raft.clone(),
         self_id: cfg.raft_id,
@@ -3956,6 +3999,7 @@ pub async fn start_raft_node(
         failed: Arc::clone(&failed),
         failed_reason: Arc::clone(&failed_reason),
         meta: Arc::clone(&meta),
+        watcher_iters: Arc::clone(&watcher_iters),
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -3981,6 +4025,8 @@ pub async fn start_raft_node(
         watcher_reason,
         Arc::clone(&engine),
         Arc::clone(&runtime),
+        Arc::clone(&meta),
+        watcher_iters,
     ));
     // Bootstrap: initialize a pristine cluster with the full peer set.
     // ONLY the smallest-id peer calls initialize(): openraft's
@@ -4578,5 +4624,357 @@ mod tests {
         let good = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
         assert!(raw_frame_to_entry(&good, 3, &meta).is_none());
         assert!(raw_frame_to_entry(&good[..10], 2, &meta).is_none());
+    }
+
+    /// Build a WAL frame with an arbitrary kind byte (used to model
+    /// pre-v2 frames whose version bit is clear, and forged/forward
+    /// version kind bytes) without going through `encode_frame`.
+    fn raw_frame(kind_byte: u8, payload: &[u8], term: u64, seq: u64) -> Vec<u8> {
+        let mut body = Vec::with_capacity(17 + payload.len());
+        body.extend_from_slice(&term.to_le_bytes());
+        body.extend_from_slice(&seq.to_le_bytes());
+        body.push(kind_byte);
+        body.extend_from_slice(payload);
+        let crc = crate::repl::log::crc32c(&body);
+        let mut frame = Vec::with_capacity(8 + body.len());
+        // The length field counts the CRC word too (crc + term + seq +
+        // kind + payload), exactly like `log::encode_frame`.
+        frame.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    /// Every record kind the current encoders can write must take the
+    /// fast path and land on exactly the record the decode path would
+    /// have produced. The comparison is semantic (the state machine
+    /// applies `entry_to_record`) because an old-version CREATE_TABLE
+    /// payload is re-encoded to v2 by `record_to_entry`; that case is
+    /// covered separately below. Membership is the documented
+    /// exception and must fall back.
+    #[test]
+    fn raw_frame_to_entry_all_record_kinds_are_semantically_equal() {
+        use super::super::record::{
+            AlterOp, DeletePartitionCommit, TxPartitionChunk, TxPartitionCommit, TxPlacement,
+            TxPurpose, KIND_ALTER_TABLE, KIND_APPEND, KIND_CLOSE_PARTITION, KIND_CREATE_TABLE,
+            KIND_DELETE_COMMIT, KIND_DROP_TABLE, KIND_RENAME_TABLE, KIND_REPAIR_PARTITIONS,
+            KIND_SEAL_PARTITION, KIND_SEQ_ALLOC, KIND_SEQ_SETVAL, KIND_TERM_START, KIND_TX_ABORT,
+            KIND_TX_BEGIN, KIND_TX_CHUNK, KIND_TX_COMMIT,
+        };
+        use crate::partition::LayoutDesc;
+        use crate::types::{ColumnDef, ColumnType};
+
+        let mut meta = RaftMeta::default();
+        meta.term_leaders.insert(7, 3);
+        let date = Date::parse("2026.12.11").expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("col"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("col"),
+        ];
+        let columns = vec![
+            crate::ColumnData::Long(vec![1, 2]),
+            crate::ColumnData::SymbolStr(vec![Some("AAPL".into()), None]),
+        ];
+        let kinds: Vec<(u8, RecordKind)> = vec![
+            (KIND_NOOP, RecordKind::Noop),
+            (KIND_TERM_START, RecordKind::TermStart { term: 7 }),
+            (
+                KIND_CREATE_TABLE,
+                RecordKind::CreateTable {
+                    name: "t".into(),
+                    schema: schema.clone(),
+                    cluster_by: Some("sym".into()),
+                },
+            ),
+            (KIND_DROP_TABLE, RecordKind::DropTable { name: "t".into() }),
+            (
+                KIND_APPEND,
+                RecordKind::Append {
+                    table: "t".into(),
+                    date,
+                    start_row: 0,
+                    columns: columns.clone(),
+                },
+            ),
+            (
+                KIND_CLOSE_PARTITION,
+                RecordKind::ClosePartition {
+                    table: "t".into(),
+                    date,
+                },
+            ),
+            (
+                KIND_SEAL_PARTITION,
+                RecordKind::SealPartition {
+                    table: "t".into(),
+                    date,
+                },
+            ),
+            (
+                KIND_BATCH,
+                RecordKind::Batch {
+                    entries: vec![RecordKind::Noop, RecordKind::TermStart { term: 7 }],
+                },
+            ),
+            (
+                KIND_TX_BEGIN,
+                RecordKind::TxBegin {
+                    txid: 5,
+                    table: "t".into(),
+                    schema_version: 1,
+                    purpose: TxPurpose::Copy,
+                },
+            ),
+            (
+                KIND_TX_CHUNK,
+                RecordKind::TxChunk {
+                    txid: 5,
+                    chunk_seq: 1,
+                    partitions: vec![TxPartitionChunk {
+                        date,
+                        placement: TxPlacement::InPlace,
+                        start_row: 0,
+                        columns: columns.clone(),
+                    }],
+                },
+            ),
+            (
+                KIND_TX_COMMIT,
+                RecordKind::TxCommit {
+                    txid: 5,
+                    table: "t".into(),
+                    schema_version: 1,
+                    partitions: vec![TxPartitionCommit {
+                        date,
+                        placement: TxPlacement::InPlace,
+                        start_row: 0,
+                        row_count: 2,
+                    }],
+                },
+            ),
+            (KIND_TX_ABORT, RecordKind::TxAbort { txid: 5 }),
+            (
+                KIND_ALTER_TABLE,
+                RecordKind::AlterTable {
+                    txid: 6,
+                    table: "t".into(),
+                    expected_version: 1,
+                    final_schema: schema,
+                    final_cluster_by: None,
+                    ops: vec![AlterOp::SetGrouped { id: 1 }],
+                },
+            ),
+            (
+                KIND_RENAME_TABLE,
+                RecordKind::RenameTable {
+                    txid: 7,
+                    table_id: 9,
+                    old_name: "t".into(),
+                    new_name: "u".into(),
+                },
+            ),
+            (
+                KIND_REPAIR_PARTITIONS,
+                RecordKind::RepairPartitions {
+                    txid: 8,
+                    table: "t".into(),
+                    schema_version: 1,
+                },
+            ),
+            (
+                KIND_DELETE_COMMIT,
+                RecordKind::DeleteCommit {
+                    txid: 9,
+                    table: "t".into(),
+                    schema_version: 1,
+                    now_ns: 1_700_000_000_000_000_000,
+                    partitions: vec![DeletePartitionCommit {
+                        date,
+                        layout: LayoutDesc {
+                            epoch: 1,
+                            body_rows: 2,
+                            parted_crc: 3,
+                            body_crc: 4,
+                        },
+                        snapshot_end: 2,
+                        deleted_count: 1,
+                        bitmap: vec![1],
+                    }],
+                },
+            ),
+            (
+                KIND_SEQ_ALLOC,
+                RecordKind::SeqAlloc {
+                    seq_id: 2,
+                    high_water: 10,
+                },
+            ),
+            (
+                KIND_SEQ_SETVAL,
+                RecordKind::SeqSetVal {
+                    seq_id: 2,
+                    value: 9,
+                    is_called: true,
+                },
+            ),
+        ];
+        for (i, (_byte, kind)) in kinds.into_iter().enumerate() {
+            let seq = i as u64 + 1;
+            let rec = LogRecord::new(seq, 7, kind);
+            let frame = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
+            let fast = raw_frame_to_entry(&frame, seq, &meta)
+                .unwrap_or_else(|| panic!("fast path refused kind byte at seq {seq}"));
+            let decoded = crate::repl::log::decode_frame_bytes(&frame)
+                .expect("decode frame")
+                .expect("record");
+            let replayed = entry_to_record(&fast).expect("fast entry decodes");
+            assert_eq!(
+                format!("{:?}", replayed.kind),
+                format!("{:?}", decoded.kind),
+                "seq {seq}: fast path must replay to the decoded record"
+            );
+            assert_eq!((replayed.seq, replayed.term), (decoded.seq, decoded.term));
+            // Current encoders write version-2 payloads, so the fast
+            // path is byte-identical to the decode+re-encode path.
+            assert_eq!(
+                fast,
+                record_to_entry(&decoded, &meta).expect("decode path"),
+                "seq {seq}: fast path must equal the decode path byte-for-byte"
+            );
+        }
+    }
+
+    /// Version-bit and old-version frames: clearing the v2 flag (and
+    /// recomputing the CRC) must not change the entry the state machine
+    /// replays. A pre-v2 CREATE_TABLE *payload* decodes to the same
+    /// record but is re-encoded as v2 by the slow path, so the two
+    /// entry byte strings differ; what matters is that both replay to
+    /// the same record. Unknown kind bytes (forged or from a future
+    /// version) must refuse the fast path and fall back.
+    #[test]
+    fn raw_frame_to_entry_version_bits_and_old_version_payload() {
+        let mut meta = RaftMeta::default();
+        meta.term_leaders.insert(7, 3);
+
+        // (a) A current v2 frame with the version bit set.
+        let rec = LogRecord::new(
+            1,
+            7,
+            RecordKind::Append {
+                table: "t".into(),
+                date: Date::parse("2026.12.11").expect("date"),
+                start_row: 0,
+                columns: vec![crate::ColumnData::Long(vec![1])],
+            },
+        );
+        let v2 = crate::repl::log::encode_frame_bytes(&rec).expect("encode");
+        assert_ne!(v2[24] & 0x80, 0, "current frames carry the v2 flag");
+        let fast_v2 = raw_frame_to_entry(&v2, 1, &meta).expect("v2 fast path");
+
+        // (b) The same frame with the version bit cleared (v1 header).
+        let mut v1 = v2.clone();
+        v1[24] &= 0x7F;
+        let body_crc = crate::repl::log::crc32c(&v1[8..]);
+        v1[4..8].copy_from_slice(&body_crc.to_le_bytes());
+        let fast_v1 = raw_frame_to_entry(&v1, 1, &meta).expect("v1 fast path");
+        assert_eq!(fast_v1, fast_v2, "version bit must not change the entry");
+        assert_eq!(
+            format!("{:?}", entry_to_record(&fast_v1).expect("replay v1").kind),
+            format!("{:?}", entry_to_record(&fast_v2).expect("replay v2").kind),
+        );
+
+        // (c) A genuine pre-v2 CREATE_TABLE payload (no marker, no
+        // typmods/ids/defaults, trailing cluster flag). Decode path
+        // normalises ids and re-encodes v2; the fast path ships the
+        // original bytes. Both must replay to the same record.
+        let mut p = Vec::new();
+        p.extend_from_slice(&6u32.to_le_bytes());
+        p.extend_from_slice(b"trades");
+        p.extend_from_slice(&2u32.to_le_bytes());
+        p.extend_from_slice(&2u32.to_le_bytes());
+        p.extend_from_slice(b"ts");
+        p.push(4); // timestamp
+        p.extend_from_slice(&3u32.to_le_bytes());
+        p.extend_from_slice(b"sym");
+        p.push(3); // symbol
+        p.push(0); // no cluster column
+        let old = raw_frame(super::super::record::KIND_CREATE_TABLE, &p, 7, 2);
+        let fast_old = raw_frame_to_entry(&old, 2, &meta).expect("old fast path");
+        let decoded_old = crate::repl::log::decode_frame_bytes(&old)
+            .expect("decode old")
+            .expect("record");
+        let replayed = entry_to_record(&fast_old).expect("replay old");
+        assert_eq!(
+            format!("{:?}", replayed.kind),
+            format!("{:?}", decoded_old.kind),
+            "old-version frame must replay to the decode path's record"
+        );
+
+        // (d) Unknown kind bytes refuse the fast path (regression:
+        // they used to be shipped verbatim while the decode path
+        // rejected them on the leader).
+        let unknown = raw_frame(99, &[], 7, 3);
+        assert!(raw_frame_to_entry(&unknown, 3, &meta).is_none());
+        let reserved = raw_frame(0, &[], 7, 3);
+        assert!(raw_frame_to_entry(&reserved, 3, &meta).is_none());
+    }
+
+    /// A batch with a failing entry in the middle must apply the
+    /// prefix in order (advancing `applied_seq`/`last_write_seq`),
+    /// stop at that entry, and report the failure to Openraft
+    /// (`apply` returns Err) rather than claiming the suffix applied.
+    #[tokio::test]
+    async fn apply_batch_partial_failure_notes_prefix_and_errors() {
+        use super::super::record::KIND_APPEND;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        append_blanks(&wal, &meta, 0, 4);
+
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::new(FaultControl::new()),
+        );
+        // A valid Blank, another Blank, then an Append to a table
+        // that does not exist (apply fails), then a Blank that must
+        // never be applied.
+        let bad = RecordKind::Append {
+            table: "missing".into(),
+            date: Date::parse("2026.12.11").expect("date"),
+            start_row: 0,
+            columns: vec![crate::ColumnData::Long(vec![1])],
+        };
+        let bad_data = {
+            let body = encode_payload(&bad).expect("encode bad append");
+            let mut d = vec![KIND_APPEND];
+            d.extend_from_slice(&body);
+            RaftData(d)
+        };
+        let entries: Vec<RaftEntry> = vec![
+            blank_entry(1, 1, 0),
+            blank_entry(1, 1, 1),
+            RaftEntry {
+                log_id: make_log_id(1, 1, 2),
+                payload: EntryPayload::Normal(bad_data),
+            },
+            blank_entry(1, 1, 3),
+        ];
+        assert!(
+            sm.apply(entries).await.is_err(),
+            "apply must surface the mid-batch failure"
+        );
+        assert_eq!(state.applied_seq(), 2, "only the two prefix blanks applied");
+        assert_eq!(
+            state.last_write_seq(),
+            2,
+            "the applied prefix must be noted before the failure"
+        );
     }
 }

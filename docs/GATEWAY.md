@@ -186,6 +186,18 @@ pinned backend). Covered by
 gateway checks (manual and Raft) in `scripts/check_psycopg.py` /
 `scripts/JdbcCheck.java`.
 
+**Live `COPY … WITH (SUBSCRIBE)`:** already covered by the write class (a
+COPY-out is leader-bound), so no new routing class is needed. For a query
+containing `subscribe`, the gateway flushes each relayed `b'd'` CopyData
+frame immediately (`src/gateway/session.rs`) instead of batching to a
+CopyDone/CopyFail boundary — a live stream has no such boundary until the
+client disconnects or is cut off for lag. The subscriber's durable
+`(esuyo_seq, esuyo_ordinal)` cursor is supplied by the client via
+`FROM_SEQ`/`FROM_ORDINAL`; on backend death it reconnects to the new leader
+with that cursor (a node whose applied seq is behind the cursor must not be
+used). See `docs/design/PUBSUB.md` §10/§17. The cluster/failover tests for
+this path are still a v1 follow-up.
+
 **COPY failover:** once a COPY stream has started — the backend sent
 `CopyInResponse` or any CopyData has flowed — a leader disconnect
 mid-stream ends the client session with an error (`08006` or a closed

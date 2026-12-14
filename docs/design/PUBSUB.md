@@ -1,9 +1,17 @@
 # Live publish / subscribe (replacement for the kdb+ tickerplant)
 
-Status: **DESIGN ONLY.** This document specifies a feature to implement later,
-on the `feat/pubsub` worktree. It changes no behaviour by itself and adds no
-code. It closes item 3 of `docs/KDB-PARITY.md` (live feed / pub-sub) and is the
-prerequisite for item 4 (RDB-like rolling view).
+Status: **IMPLEMENTED (v1)** on `feat/pubsub` — live `COPY … WITH (SUBSCRIBE)`
+streams over WAL seq cursors, with exactly-once replay across disconnect and
+listener restart, a lagging-subscriber cut-off with an in-band control row,
+DELETE/tombstone control events, in-memory live-only mode, and leader-bound
+gateway routing. Closes item 3 of `docs/KDB-PARITY.md` (live feed / pub-sub).
+
+Wire tests: `tests/pubsub_wire.rs` (commit order, symbol filter, binary
+envelope, permit release, lag cut-off + reconnect, LISTEN/NOTIFY regression);
+`tests/pubsub_replay.rs` (reconnect / restart replay, DELETE control,
+in-memory live-only); `tests/pubsub_throughput.rs` (stalled subscriber does
+not slow writers). See **§17 Implementation deviations** for the places where
+the shipped code had to differ from this document.
 
 **The one-sentence design:** a subscriber issues a long-lived
 `COPY (SELECT …) TO STDOUT WITH (SUBSCRIBE, FROM_SEQ <n>)`; the server turns
@@ -819,3 +827,63 @@ C: COPY (SELECT * FROM trades WHERE sym IN ('AAPL','MSFT')) TO STDOUT
 
 The client's resume token after each `I` row is `(esuyo_seq, esuyo_ordinal+1)`;
 after a `D` it is `(seq, 0)` used with a fresh baseline.
+
+---
+
+## 17. Implementation deviations (v1)
+
+The shipped code differs from the idealised protocol above in four places,
+forced by pgwire 0.43's API and by scope. They are intentional and covered by
+tests; a client must implement against these, not the prose in §3/§6.
+
+1. **CopyData is written directly with `send()`.** §3.2 assumes
+   `Response::CopyOut` "streams CopyData only as fast as the socket drains".
+   In pgwire 0.43 `send_copy_out_response` uses `SinkExt::feed` and flushes
+   only at `CopyDone`; an unbounded live stream would buffer every row until
+   the client disconnects. `subscription_response` (`src/pg/mod.rs`) therefore
+   drives the bounded stream itself, `send`-ing each frame (header, CopyData\*,
+   CopyDone), and returns `Response::Execution(Tag::new("COPY"))` so pgwire
+   emits only the trailing CommandComplete + ReadyForQuery. The wire sequence
+   is byte-identical to a finite CopyOut; this is why stock `tokio-postgres`,
+   libpq/psycopg/pgjdbc all work unchanged.
+
+2. **Cut-off Notice is an in-band `X` control row, not a `NoticeResponse`.**
+   pgwire 0.43 has no `Response::Notification` and cannot emit a
+   `NoticeResponse` from inside a CopyOut stream. `emit_cutoff` writes one
+   `X` row (`esuyo_kind='X'`, payload `SUBSCRIBE lagged at seq N`) and ends
+   the COPY cleanly. The start-of-stream Notice *is* out-of-band (sent before
+   the header via `send_notice`). The PGCOPY header is regenerated for the
+   control row if the data chunk that carried it was dropped by the cut-off.
+
+3. **Gateway COPY is already `Class::Write`.** §10 asks for a distinct
+   `SUBSCRIBE` class; `COPY … TO STDOUT` is already classified `Write` in
+   `src/gateway/classify.rs`, so live subscriptions are leader-bound without
+   a new class. `src/gateway/session.rs` flushes each `b'd'` CopyData frame
+   when the raw query contains `subscribe`, so the relay does not buffer the
+   feed until CopyDone. `SUBSCRIBE` on `COPY … FROM STDIN` is rejected by the
+   parser.
+
+4. **Stale cursor fails explicitly (no silent skip).** §6.3's in-band baseline
+   row emission is not implemented. A resume cursor older than WAL retention
+   is rejected with a clear SQLSTATE `0A000` error naming WAL retention and
+   instructing the client to rebaseline with a fresh `COPY (SELECT …) TO
+   STDOUT` before resubscribing. A producer overtaken by compaction mid-stream
+   surfaces the same error on the COPY stream. A snapshot is never silently
+   substituted for the missing rows; exactly-once is the contract.
+   The coherent `(publish_seq, grouped snapshots)` primitive
+   (`TableHandle::baseline_snapshot`) is retained for the in-band baseline
+   emission follow-up.
+
+### Remaining v1 gaps
+
+- In-band baseline row emission (§6.3) is still a follow-up: clients must
+  re-scan the table themselves when their cursor falls out of retention. The
+  old silent snapshot shortcut is gone, so this is a visible error, never an
+  incomplete but "successful" feed.
+- Live rows-per-CopyData batching is bounded by `SUB_BATCH_ROWS` /
+  `SUB_BATCH_BYTES` in `src/pg/subscription.rs`; `ENCODE_BATCH_ROWS` in
+  `src/pg/copy_out.rs` bounds channel sends for finite COPY TO.
+- `crash_mid_publish` reopens the engine over its WAL rather than using a
+  `fault-inject` hook around hub feed; it verifies replay exactly-once but
+  does not exercise that specific hook.
+

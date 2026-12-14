@@ -366,6 +366,47 @@ pub(crate) fn deleted_bitmap_len(snapshot_end: u64) -> u64 {
     snapshot_end.div_ceil(8)
 }
 
+/// CRC32C of bitmap/journal bytes, bit-identical to
+/// [`crate::repl::log::crc32c`] but hardware-accelerated where
+/// available (design section 19 scan budget: pointer derivation
+/// and load validation CRC the whole bitmap serially and cost
+/// milliseconds at 10M+ rows with the byte-at-a-time software
+/// loop). Falls back to the software implementation unchanged.
+fn crc32c_fast(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("sse4.2") {
+            // SAFETY: the crc32 instruction is exercised only after
+            // runtime detection of SSE4.2 above.
+            return unsafe { crc32c_sse42(data) };
+        }
+    }
+    crate::repl::log::crc32c(data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    use core::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64, _mm_crc32_u8};
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for c in chunks {
+        crc = _mm_crc32_u64(u64::from(crc), u64::from_le_bytes(*c)) as u32;
+    }
+    if rem.len() >= 4 {
+        let w = u32::from_le_bytes(rem[..4].try_into().expect("4-byte chunk"));
+        crc = _mm_crc32_u32(crc, w);
+        for &b in &rem[4..] {
+            crc = _mm_crc32_u8(crc, b);
+        }
+    } else {
+        for &b in rem {
+            crc = _mm_crc32_u8(crc, b);
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
 /// In-memory tombstone bitmap (design §4.2): physical row `i` is
 /// byte `i / 8`, bit `1 << (i % 8)` (LSB-first). Length is
 /// `ceil(snapshot_end / 8)`; bits at `>= snapshot_end` are always 0
@@ -456,6 +497,128 @@ impl DeletedBitmap {
     /// Whether `row` is tombstoned (false beyond `snapshot_end`).
     pub fn is_set(&self, row: usize) -> bool {
         row < self.snapshot_end && (self.bits[row >> 3] >> (row & 7)) & 1 == 1
+    }
+
+    /// OR one 64-row word of bits into the bitmap at `start`
+    /// (bit `j` = row `start + j`), ignoring bits at or beyond
+    /// `snapshot_end`. Returns how many bits this call newly set —
+    /// the DELETE scan's per-chunk newly-deleted count without a
+    /// per-row `is_set`/`set` pair (design §19 scan budget).
+    pub fn or_word(&mut self, start: usize, word: u64) -> usize {
+        if word == 0 || start >= self.snapshot_end {
+            return 0;
+        }
+        let valid = (self.snapshot_end - start).min(64);
+        let mask: u64 = if valid >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let word = word & mask;
+        if word == 0 {
+            return 0;
+        }
+        let byte = start >> 3;
+        let shift = start & 7;
+        if shift == 0 {
+            // Aligned fast path: one 8-byte load/OR/store.
+            let avail = self.bits.len().saturating_sub(byte).min(8);
+            if avail == 0 {
+                return 0;
+            }
+            let mut buf = [0u8; 8];
+            buf[..avail].copy_from_slice(&self.bits[byte..byte + avail]);
+            let existing = u64::from_le_bytes(buf);
+            let combined = existing | word;
+            let newly = (word & !existing).count_ones() as usize;
+            self.bits[byte..byte + avail].copy_from_slice(&combined.to_le_bytes()[..avail]);
+            return newly;
+        }
+        // Unaligned fallback (rare): set the word's set bits one by
+        // one, counting only bits that were not already set.
+        let existing = load_word_window(&self.bits, byte, shift);
+        let newly = (word & !existing).count_ones() as usize;
+        let mut w = word;
+        while w != 0 {
+            let j = w.trailing_zeros() as usize;
+            self.set(start + j);
+            w &= w - 1;
+        }
+        newly
+    }
+
+    /// OR a chunk's raw bitmap bytes (covering rows
+    /// `[start, start + bytes.len() * 8)`) into this bitmap.
+    /// `start` must be byte-aligned (the DELETE scan's chunks are
+    /// `CHUNK_ROWS`-aligned, §5.3). Returns newly-set bit count.
+    /// Bits beyond `snapshot_end` in the last byte are masked off
+    /// so the §4.2 padding invariant holds by construction.
+    pub fn or_chunk_bytes(&mut self, start: usize, bytes: &[u8]) -> usize {
+        debug_assert_eq!(start % 8, 0, "chunk bitmaps are byte-aligned");
+        let base_byte = start >> 3;
+        // Word-at-a-time merge (design section 19): whole 8-byte
+        // words below `snapshot_end` OR + popcount-new per u64;
+        // only the word straddling `snapshot_end` needs masking and
+        // a final partial word is handled byte-wise.
+        let avail = bytes.len().min(self.bits.len().saturating_sub(base_byte));
+        if avail == 0 || start >= self.snapshot_end {
+            return 0;
+        }
+        let src = &bytes[..avail];
+        let dst = &mut self.bits[base_byte..base_byte + avail];
+        let mut newly = 0usize;
+        let n_words = avail / 8;
+        for w in 0..n_words {
+            let row0 = start + w * 64;
+            if row0 >= self.snapshot_end {
+                break;
+            }
+            let valid = (self.snapshot_end - row0).min(64);
+            let mask: u64 = if valid >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid) - 1
+            };
+            let sb: &[u8; 8] = src[w * 8..w * 8 + 8].try_into().expect("8-byte chunk");
+            let eb: &[u8; 8] = dst[w * 8..w * 8 + 8].try_into().expect("8-byte chunk");
+            let incoming = u64::from_le_bytes(*sb) & mask;
+            let existing = u64::from_le_bytes(*eb);
+            newly += (incoming & !existing).count_ones() as usize;
+            dst[w * 8..w * 8 + 8].copy_from_slice(&(existing | incoming).to_le_bytes());
+        }
+        // Tail bytes (< 8): byte-wise with the snapshot mask.
+        for i in n_words * 8..avail {
+            let row0 = start + i * 8;
+            if row0 >= self.snapshot_end {
+                break;
+            }
+            let m: u8 = if row0 + 8 > self.snapshot_end {
+                (1u8 << (self.snapshot_end - row0)) - 1
+            } else {
+                0xFF
+            };
+            let b = src[i] & m;
+            newly += (b & !dst[i]).count_ones() as usize;
+            dst[i] |= b;
+        }
+        newly
+    }
+
+    /// Mark every row in `[0, end)` deleted (whole-mode successor
+    /// expansion, §5.4) byte-at-a-time instead of per-row `set`.
+    pub fn fill_below(&mut self, end: usize) {
+        let upto = end.min(self.snapshot_end);
+        let whole = upto / 8;
+        let n_whole = whole.min(self.bits.len());
+        for b in self.bits[..n_whole].iter_mut() {
+            *b = 0xFF;
+        }
+        let rem = upto % 8;
+        if rem != 0 {
+            if let Some(slot) = self.bits.get_mut(whole) {
+                *slot |= (1u8 << rem) - 1;
+            }
+        }
     }
 
     /// Set bits below `snapshot_end` — the `deleted_count` stored in
@@ -584,7 +747,7 @@ impl DeletedPointer {
             snapshot_end: bitmap.snapshot_end() as u64,
             deleted_count: bitmap.popcount() as u64,
             bitmap_len: bitmap.len() as u64,
-            crc32c: crate::repl::log::crc32c(bitmap.as_bytes()),
+            crc32c: crc32c_fast(bitmap.as_bytes()),
         }
     }
 
@@ -797,7 +960,7 @@ pub fn validate_deleted_pointer(
             pointer.bitmap_len, pointer.snapshot_end
         ));
     }
-    let computed_crc = crate::repl::log::crc32c(bitmap);
+    let computed_crc = crc32c_fast(bitmap);
     if computed_crc != pointer.crc32c {
         return corrupt(format!(
             "bitmap CRC {computed_crc:#010x} != pointer {:#010x}",
@@ -843,6 +1006,25 @@ pub struct DeletedState {
     pub bitmap: Arc<[u8]>,
 }
 
+/// Load the 64 bitmap bits starting at absolute bit offset
+/// `byte * 8 + shift` from raw bitmap bytes (missing tail bytes
+/// read as zero). Shared by [`DeletedState::deleted_word`] and
+/// [`DeletedBitmap::or_word`].
+#[inline]
+pub(crate) fn load_word_window(bytes: &[u8], byte: usize, shift: usize) -> u64 {
+    let mut buf = [0u8; 9];
+    let avail = bytes.get(byte..).map_or(0, |s| s.len().min(9));
+    if avail > 0 {
+        buf[..avail].copy_from_slice(&bytes[byte..byte + avail]);
+    }
+    let lo = u64::from_le_bytes(buf[..8].try_into().expect("8-byte window"));
+    if shift == 0 {
+        return lo;
+    }
+    let hi = u64::from_le_bytes(buf[1..9].try_into().expect("8-byte window"));
+    (lo >> shift) | (hi << (8 - shift))
+}
+
 #[allow(dead_code)] // see above
 impl DeletedState {
     /// Build from a *validated* pointer + bitmap bytes (validate via
@@ -864,6 +1046,7 @@ impl DeletedState {
     }
 
     /// Whether physical `row` is tombstoned.
+    #[inline]
     pub fn is_deleted(&self, row: usize) -> bool {
         if row >= self.snapshot_end {
             return false;
@@ -874,6 +1057,36 @@ impl DeletedState {
         (self.bitmap[row >> 3] >> (row & 7)) & 1 == 1
     }
 
+    /// Tombstone bits for physical rows `[start, start + 64)`: bit
+    /// `j` set iff row `start + j` is deleted. Bits at or beyond
+    /// `snapshot_end` are always 0. This is the word-at-a-time form
+    /// the typed kernels consume (design §19 read-degradation
+    /// budget): one load serves 64 rows, whole words with no
+    /// tombstones run the unmodified no-delete kernel, and whole
+    /// words of tombstones are skipped without touching the data
+    /// columns. Handles any `start` (unaligned starts load a
+    /// 9-byte window and shift).
+    #[inline]
+    pub fn deleted_word(&self, start: usize) -> u64 {
+        if start >= self.snapshot_end {
+            return 0;
+        }
+        let valid = (self.snapshot_end - start).min(64);
+        let mask: u64 = if valid >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        if self.bitmap.is_empty() {
+            // Whole mode: every row below snapshot_end is deleted
+            // (mirrors `is_deleted`).
+            return mask;
+        }
+        let byte = start >> 3;
+        let shift = start & 7;
+        load_word_window(&self.bitmap, byte, shift) & mask
+    }
+
     /// Tombstoned rows below `end` (design §4.4): whole mode counts
     /// `min(end, snapshot_end)`; bitmap mode popcounts the prefix.
     pub fn deleted_below(&self, end: usize) -> usize {
@@ -881,11 +1094,19 @@ impl DeletedState {
         if self.bitmap.is_empty() {
             return upto;
         }
+        let whole_words = upto / 64;
+        let mut count: usize = 0;
+        for chunk in self.bitmap[..whole_words * 8].as_chunks::<8>().0 {
+            count += u64::from_le_bytes(*chunk).count_ones() as usize;
+        }
+        let tail_start = whole_words * 8;
         let whole_bytes = upto / 8;
-        let mut count: usize = self.bitmap[..whole_bytes]
-            .iter()
-            .map(|b| b.count_ones() as usize)
-            .sum();
+        if whole_bytes > tail_start {
+            count += self.bitmap[tail_start..whole_bytes]
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .sum::<usize>();
+        }
         let rem = upto % 8;
         if rem != 0 {
             if let Some(b) = self.bitmap.get(whole_bytes) {
@@ -961,7 +1182,7 @@ impl DeletedState {
 pub(crate) fn body_crc(offsets: &[u64], symbols: &[String]) -> u32 {
     let mut buf = Vec::new();
     if offsets.len() < 2 {
-        return crate::repl::log::crc32c(&buf);
+        return crc32c_fast(&buf);
     }
     let num_symbols = offsets.len() - 2;
     for slot in 0..num_symbols {
@@ -980,7 +1201,7 @@ pub(crate) fn body_crc(offsets: &[u64], symbols: &[String]) -> u32 {
         buf.push(1u8);
         buf.extend_from_slice(&null_run.to_le_bytes());
     }
-    crate::repl::log::crc32c(&buf)
+    crc32c_fast(&buf)
 }
 
 /// The on-disk dictionary strings for the database owning the
@@ -1024,7 +1245,7 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
     Ok(LayoutDesc {
         epoch: 0,
         body_rows: parted.body_rows() as u64,
-        parted_crc: crate::repl::log::crc32c(&offset_bytes),
+        parted_crc: crc32c_fast(&offset_bytes),
         // Derived with the same computation the seal-time `.layout`
         // write uses, over the CURRENT dictionary file: present-slot
         // strings are append-only, so growth since the seal (or
@@ -1096,7 +1317,7 @@ pub(crate) fn load_deleted_state_cached(
         let cached_crc = if state.bitmap.is_empty() {
             0
         } else {
-            crate::repl::log::crc32c(&state.bitmap)
+            crc32c_fast(&state.bitmap)
         };
         if state.txid == pointer.txid
             && state.gen_name == pointer.gen_name
@@ -2213,7 +2434,7 @@ pub(crate) fn journal_append_record(file: &mut File, payload: &[u8]) -> Result<(
     use std::io::Write;
     let mut frame = Vec::with_capacity(payload.len() + 8);
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&crate::repl::log::crc32c(payload).to_le_bytes());
+    frame.extend_from_slice(&crc32c_fast(payload).to_le_bytes());
     frame.extend_from_slice(payload);
     file.write_all(&frame)?;
     Ok(())
@@ -2238,7 +2459,7 @@ pub(crate) fn journal_parse(bytes: &[u8]) -> Vec<CopyJournalRecord> {
             break;
         }
         let payload = &bytes[pos..pos + len];
-        if crate::repl::log::crc32c(payload) != crc {
+        if crc32c_fast(payload) != crc {
             break;
         }
         let Some(rec) = journal_decode_record(payload) else {
@@ -2391,7 +2612,7 @@ pub(crate) fn journal_parse_delete(bytes: &[u8]) -> Vec<DeleteCommitRecord> {
             break;
         }
         let payload = &bytes[pos..pos + len];
-        if crate::repl::log::crc32c(payload) != crc {
+        if crc32c_fast(payload) != crc {
             break;
         }
         let Some(rec) = journal_decode_delete_record(payload) else {
@@ -2612,7 +2833,7 @@ fn validate_delete_journal_bitmap(partition_root: &Path, pointer: &DeletedPointe
             pointer.bitmap_len
         ));
     }
-    let computed_crc = crate::repl::log::crc32c(&bytes);
+    let computed_crc = crc32c_fast(&bytes);
     if computed_crc != pointer.crc32c {
         return corrupt(format!(
             "bitmap CRC {computed_crc:#010x} != journal bitmap crc {:#010x}",
@@ -4956,7 +5177,7 @@ mod tests {
             let mut frame = Vec::new();
             let payload = journal_encode_commit(10, "trades", 1, &[(date, 0, 2, 3)]);
             frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            frame.extend_from_slice(&crate::repl::log::crc32c(&payload).to_le_bytes());
+            frame.extend_from_slice(&crc32c_fast(&payload).to_le_bytes());
             frame.extend_from_slice(&payload);
             use std::io::Write as _;
             f.write_all(&frame[..frame.len() / 2]).expect("torn write");
@@ -5526,6 +5747,119 @@ mod tests {
         assert!(whole.any_deleted_in(0..1));
         assert!(whole.any_deleted_in(9..10));
         assert!(!whole.any_deleted_in(10..11));
+    }
+
+    #[test]
+    fn deleted_word_matches_per_row_bits_at_all_alignments() {
+        // Word-at-a-time bitmap access (design section 19): for
+        // every start alignment, `deleted_word` bit j must equal
+        // `is_deleted(start + j)`, including the snapshot_end tail.
+        let n = 200usize;
+        let mut bm = DeletedBitmap::new(n);
+        let deleted_rows: Vec<usize> = (0..n).filter(|i| i % 3 == 0 || i % 64 == 63).collect();
+        for &r in &deleted_rows {
+            bm.set(r);
+        }
+        let ptr = DeletedPointer::from_bitmap(31, "-".into(), test_layout(), &bm);
+        let state = DeletedState::from_validated(&ptr, bm.as_bytes().to_vec());
+        for start in 0..n {
+            let word = state.deleted_word(start);
+            for j in 0..64usize {
+                let row = start + j;
+                let expect = row < n && state.is_deleted(row);
+                assert_eq!(
+                    ((word >> j) & 1) == 1,
+                    expect,
+                    "start {start} bit {j} (row {row})"
+                );
+            }
+        }
+        assert_eq!(state.deleted_word(n), 0, "beyond snapshot_end");
+        assert_eq!(state.deleted_word(n + 100), 0);
+        // Whole mode: every in-universe bit set, tail masked.
+        let whole_ptr = DeletedPointer::for_whole_partition(32, "-".into(), test_layout(), 10);
+        let whole = DeletedState::from_validated(&whole_ptr, Vec::new());
+        assert_eq!(whole.deleted_word(0), (1u64 << 10) - 1, "rows 0..10 set");
+        assert_eq!(
+            whole.deleted_word(8),
+            0b11,
+            "only rows 8,9 below snapshot_end"
+        );
+        assert_eq!(whole.deleted_word(10), 0);
+        // deleted_below word-popcount agrees with per-row counting.
+        for end in 0..=n + 5 {
+            let expect = (0..end.min(n)).filter(|&r| state.is_deleted(r)).count();
+            assert_eq!(state.deleted_below(end), expect, "deleted_below({end})");
+        }
+    }
+
+    #[test]
+    fn crc32c_fast_matches_software_reference() {
+        // The hardware path (where present) must be bit-identical
+        // to the software CRC32C: pointers store CRCs that other
+        // modules validate with the reference implementation.
+        assert_eq!(crc32c_fast(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_fast(b""), 0);
+        let mut state = 0x1234_5678_9ABC_DEFCu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        };
+        for len in (0..300usize).chain([511, 512, 513, 4095, 4096, 4097, 65_537, 1_000_003]) {
+            let data: Vec<u8> = (0..len).map(|_| next()).collect();
+            assert_eq!(
+                crc32c_fast(&data),
+                crate::repl::log::crc32c(&data),
+                "len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_bitmap_or_word_and_chunk_bytes_count_newly() {
+        let n = 130usize;
+        let mut bm = DeletedBitmap::new(n);
+        bm.set(1);
+        bm.set(64);
+        // Word at 0: bits for rows 0..64 with rows 1 and 2 set ->
+        // only row 2 is newly set.
+        let newly = bm.or_word(0, 0b110);
+        assert_eq!(newly, 1);
+        assert!(bm.is_set(1) && bm.is_set(2) && !bm.is_set(3));
+        // Unaligned word at 63: rows 63 and 64 (64 already set).
+        let newly = bm.or_word(63, 0b11);
+        assert_eq!(newly, 1, "row 63 new, row 64 already set");
+        assert!(bm.is_set(63) && bm.is_set(64));
+        // Tail word at 128: only rows 128,129 are in-universe; the
+        // high bits of the supplied word must be masked off.
+        let newly = bm.or_word(128, u64::MAX);
+        assert_eq!(newly, 2);
+        assert_eq!(bm.popcount(), 6, "rows 1,2,63,64,128,129");
+        assert!(bm.as_bytes().last().is_some_and(|b| b & 0xFC == 0));
+
+        // Chunk-bytes merge (the DELETE scan path): OR + newly.
+        let mut bm2 = DeletedBitmap::new(n);
+        bm2.set(10);
+        let chunk: Vec<u8> = {
+            let mut c = DeletedBitmap::new(64);
+            c.set(10);
+            c.set(11);
+            c.set(63);
+            c.as_bytes().to_vec()
+        };
+        assert_eq!(bm2.or_chunk_bytes(0, &chunk), 2, "rows 11,63 newly set");
+        assert!(bm2.is_set(10) && bm2.is_set(11) && bm2.is_set(63));
+        assert_eq!(bm2.or_chunk_bytes(0, &chunk), 0, "idempotent re-merge");
+
+        // fill_below expands a whole-mode predecessor byte-wise.
+        let mut bm3 = DeletedBitmap::new(n);
+        bm3.fill_below(70);
+        assert_eq!(bm3.popcount(), 70);
+        assert!(bm3.is_set(69) && !bm3.is_set(70));
+        bm3.fill_below(0);
+        assert_eq!(bm3.popcount(), 70, "fill_below(0) is a no-op");
     }
 
     #[test]

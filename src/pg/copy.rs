@@ -51,6 +51,15 @@ impl CopyFormat {
     }
 }
 
+/// Live-subscription parameters (PUBSUB design §4). `from_seq` /
+/// `from_ordinal` are the client's opaque resume cursor; `None` for a
+/// fresh live-only subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubscribeSpec {
+    pub from_seq: Option<u64>,
+    pub from_ordinal: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopySpec {
     pub table: String,
@@ -69,6 +78,9 @@ pub(crate) struct CopySpec {
     /// `HEADER match`: the header line must exactly match the target
     /// column names (in number and order), as in PostgreSQL.
     pub header_match: bool,
+    /// `SUBSCRIBE` turns the COPY-out into a long-lived commit-following
+    /// feed (PUBSUB design §4.1). `None` for a normal bounded COPY.
+    pub subscribe: Option<SubscribeSpec>,
 }
 
 #[derive(Debug)]
@@ -435,8 +447,10 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         escape: None,
         header: false,
         header_match: false,
+        subscribe: None,
     };
     let mut format_set = false;
+    let mut subscribe_seen = false;
 
     // Option list: optional WITH/WITHOUT, then either a parenthesised
     // comma list or old-style bare options.
@@ -459,7 +473,7 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
                     if cur.peek().is_none() {
                         return Err(spec_err("42601", "unterminated COPY option list"));
                     }
-                    parse_one_option(&mut cur, &mut spec, &mut format_set)?;
+                    parse_one_option(&mut cur, &mut spec, &mut format_set, &mut subscribe_seen)?;
                 }
             }
             Some(_) => {
@@ -471,7 +485,7 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
                     let _ = cur.word_is("oids");
                     continue;
                 }
-                parse_one_option(&mut cur, &mut spec, &mut format_set)?;
+                parse_one_option(&mut cur, &mut spec, &mut format_set, &mut subscribe_seen)?;
             }
         }
     }
@@ -505,13 +519,63 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
             "HEADER MATCH is only supported for COPY FROM",
         ));
     }
+    if spec.subscribe.is_some() {
+        if !subscribe_seen {
+            return Err(spec_err(
+                "42601",
+                "FROM_SEQ / FROM_ORDINAL require SUBSCRIBE",
+            ));
+        }
+        if spec.direction != CopyDirection::Out {
+            return Err(spec_err(
+                "0A000",
+                "SUBSCRIBE is only supported with COPY TO STDOUT",
+            ));
+        }
+    }
     Ok(spec)
+}
+
+/// Parse an unsigned integer option value (`NAME = 123` or `NAME 123`).
+fn parse_u64_option(cur: &mut SpecCursor<'_>, what: &str) -> Result<u64, CopySpecError> {
+    let _ = cur.word_is("as");
+    cur.skip_ws();
+    if cur.peek() == Some(b'=') {
+        cur.pos += 1;
+    }
+    cur.skip_ws();
+    let raw = if cur.peek() == Some(b'\'') {
+        cur.string_literal()
+    } else {
+        // `word()` only accepts identifiers (letters/underscore), so an
+        // unquoted numeric cursor such as `FROM_SEQ 4210` needs its own
+        // digit scan here.
+        let start = cur.pos;
+        while cur.peek().is_some_and(|c| c.is_ascii_digit()) {
+            cur.pos += 1;
+        }
+        if cur.pos == start {
+            None
+        } else {
+            std::str::from_utf8(&cur.b[start..cur.pos])
+                .ok()
+                .map(str::to_string)
+        }
+    }
+    .ok_or_else(|| spec_err("42601", format!("expected value for COPY {what}")))?;
+    raw.parse::<u64>().map_err(|_| {
+        spec_err(
+            "42601",
+            format!("COPY {what} must be a non-negative integer"),
+        )
+    })
 }
 
 fn parse_one_option(
     cur: &mut SpecCursor<'_>,
     spec: &mut CopySpec,
     format_set: &mut bool,
+    subscribe_seen: &mut bool,
 ) -> Result<(), CopySpecError> {
     let opt = cur
         .word()
@@ -638,6 +702,27 @@ fn parse_one_option(
                     "0A000",
                     format!("COPY ENCODING {v:?} is not supported (only UTF8)"),
                 ));
+            }
+        }
+        "subscribe" => {
+            *subscribe_seen = true;
+            spec.subscribe.get_or_insert(SubscribeSpec {
+                from_seq: None,
+                from_ordinal: 0,
+            });
+        }
+        "from_seq" | "from_ordinal" => {
+            // These options only have meaning together with SUBSCRIBE;
+            // validate that at parse completion.
+            let value = parse_u64_option(cur, &opt.to_ascii_uppercase())?;
+            let s = spec.subscribe.get_or_insert(SubscribeSpec {
+                from_seq: None,
+                from_ordinal: 0,
+            });
+            if opt == "from_seq" {
+                s.from_seq = Some(value);
+            } else {
+                s.from_ordinal = value;
             }
         }
         other => {
@@ -3680,6 +3765,42 @@ mod tests {
             }
             assert_eq!(rows, 3, "after {ddl}");
         }
+    }
+
+    #[test]
+    fn subscribe_spec_parses_and_rejects_bad_options() {
+        let spec = parse_copy_spec(
+            "COPY (SELECT * FROM trades WHERE sym IN ('A','C')) TO STDOUT \
+             WITH (FORMAT binary, SUBSCRIBE, FROM_SEQ 4210, FROM_ORDINAL 3)",
+        )
+        .expect("subscribe spec");
+        assert_eq!(spec.format, CopyFormat::Binary);
+        assert_eq!(spec.direction, CopyDirection::Out);
+        assert_eq!(
+            spec.subscribe,
+            Some(SubscribeSpec {
+                from_seq: Some(4210),
+                from_ordinal: 3,
+            })
+        );
+
+        // Shorthand: all columns, no cursor.
+        let spec = parse_copy_spec("COPY trades TO STDOUT WITH (SUBSCRIBE)").expect("shorthand");
+        assert_eq!(
+            spec.subscribe,
+            Some(SubscribeSpec {
+                from_seq: None,
+                from_ordinal: 0,
+            })
+        );
+
+        // FROM_SEQ without SUBSCRIBE, negative/non-numeric cursor, and
+        // SUBSCRIBE on FROM STDIN are all rejected.
+        assert!(parse_copy_spec("COPY t TO STDOUT WITH (FROM_SEQ 5)").is_err());
+        assert!(parse_copy_spec("COPY t TO STDOUT WITH (SUBSCRIBE, FROM_SEQ -1)").is_err());
+        assert!(parse_copy_spec("COPY t TO STDOUT WITH (SUBSCRIBE, FROM_ORDINAL abc)").is_err());
+        let err = parse_copy_spec("COPY t FROM STDIN WITH (SUBSCRIBE)").unwrap_err();
+        assert_eq!(err.code, "0A000");
     }
 
     #[test]

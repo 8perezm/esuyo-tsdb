@@ -580,6 +580,7 @@ async fn pg_replica_write_returns_25006() {
         replication: Some(Arc::clone(&replica_state)),
         copy_chunk_rows: 100_000,
         result_memory_limit_bytes: 0,
+        ..Default::default()
     };
     let server = start(replica, cfg).await.expect("pg start");
     let addr = server.local_addr();

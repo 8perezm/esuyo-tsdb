@@ -965,8 +965,13 @@ impl Wal {
     /// exactly the frames the decode path would have decoded — callers
     /// that only need the payload bytes (Raft replication fetch, the
     /// manual streamer shipping frames verbatim) skip the
-    /// decode+re-encode round trip entirely. Frame-level validation
-    /// (length/CRC) stays with the caller; see `decode_frame`.
+    /// decode+re-encode round trip entirely. Every frame's length and
+    /// CRC32C are still validated here (the cheap part of
+    /// `decode_frame`): a torn/bit-rotted frame indexed before a write
+    /// failure must not ship verbatim to a follower, which would
+    /// poison it on an undecodable record that the old per-record
+    /// decode path simply refused. Payload decoding stays with the
+    /// caller (`decode_frame`/`entry_to_record`).
     pub fn read_range_raw(&self, from_seq: u64, to_seq_inclusive: u64) -> Result<Vec<Vec<u8>>> {
         let g = self.lock();
         if from_seq > to_seq_inclusive {
@@ -1025,10 +1030,65 @@ impl Wal {
             file.read_exact(&mut buf)?;
             for &(offset, len) in items {
                 let rel = (offset - first_off) as usize;
-                out.push(buf[rel..rel + len].to_vec());
+                let frame = &buf[rel..rel + len];
+                if !raw_frame_structurally_valid(frame) {
+                    return Err(corrupt(format!(
+                        "seq {} raw frame failed length/CRC validation",
+                        from_seq + out.len() as u64
+                    )));
+                }
+                out.push(frame.to_vec());
             }
         }
         Ok(out)
+    }
+
+    /// Visit every record with seq in `[from, to]` by reading each WAL
+    /// segment once and decoding the indexed frames in place.
+    ///
+    /// `read_at` deliberately reopens the segment file per record so it
+    /// never holds a stale handle across a concurrent truncate; that is
+    /// correct for point reads but disastrous for a startup scan: a node
+    /// whose WAL was never compacted can have tens of thousands of
+    /// records in one segment (measured on a killed node: ~12.7k), and
+    /// 12.7k `open`+`seek`+`read` calls took ~129 s on a loaded host —
+    /// far past the harness' 40 s "did not listen" timeout. Here the WAL
+    /// lock is held for the whole visit, so no truncate can race and a
+    /// single `fs::read` per segment is equally safe and ~1000x fewer
+    /// syscalls.
+    pub fn for_each_in_range<F>(&self, from: u64, to: u64, mut visit: F) -> Result<()>
+    where
+        F: FnMut(LogRecord),
+    {
+        let g = self.lock();
+        let mut seq = from.max(g.first_seq);
+        while seq <= to && seq <= g.last_seq {
+            let seg_first = match g.index.get(&seq) {
+                Some(e) => e.segment_first,
+                None => break,
+            };
+            let path = g.dir.join(segment_name(seg_first));
+            let bytes = fs::read(&path)?;
+            while seq <= to {
+                let entry = match g.index.get(&seq) {
+                    Some(e) if e.segment_first == seg_first => e,
+                    _ => break,
+                };
+                let start = entry.offset as usize;
+                let end = start.saturating_add(entry.total_len as usize);
+                if end > bytes.len() {
+                    return Err(corrupt(format!(
+                        "wal segment {} truncated at seq {seq}",
+                        path.display()
+                    )));
+                }
+                if let Some(rec) = decode_frame(&bytes[start..end])? {
+                    visit(rec);
+                }
+                seq += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Records with seq in `(after, ..]` up to `max`, stopping at the first
@@ -1394,6 +1454,24 @@ pub fn decode_frame_bytes(buf: &[u8]) -> Result<Option<LogRecord>> {
     decode_frame(buf)
 }
 
+/// Cheap structural validation of a stored frame: the length/CRC32C
+/// checks `decode_frame` performs before decoding the payload. Raw
+/// readers use it so a torn or bit-rotted frame (e.g. an indexed frame
+/// whose bytes were damaged after a write failure) is refused here,
+/// exactly as the old `read_at` + `decode_frame` path refused it,
+/// instead of being shipped verbatim to a follower.
+fn raw_frame_structurally_valid(buf: &[u8]) -> bool {
+    if buf.len() < 25 {
+        return false;
+    }
+    let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if buf.len() != 4 + len || len < 21 {
+        return false;
+    }
+    let crc_stored = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    crc32c(&buf[8..]) == crc_stored
+}
+
 fn decode_frame(buf: &[u8]) -> Result<Option<LogRecord>> {
     if buf.len() < 25 {
         return Err(corrupt("frame too short"));
@@ -1424,6 +1502,45 @@ mod tests {
         // CRC32C("123456789") = 0xE3069283
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
+    }
+
+    #[test]
+    fn for_each_in_range_visits_exact_range_and_handles_empty() {
+        // Startup membership scan walks every retained record of a
+        // never-compacted WAL. The batched range visitor must yield
+        // exactly [from, to] (no more, no less), including a single
+        // segment with many records and an out-of-range request.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::None,
+            },
+        )
+        .expect("open wal");
+        // 40 records in one segment (> MAX_BATCH_ENTRIES of a Raft
+        // replication fetch) so a naive per-record reopen is visible.
+        for _ in 1..=40 {
+            wal.append(RecordKind::Noop, 1).expect("append");
+        }
+        let mut seen = Vec::new();
+        wal.for_each_in_range(5, 12, |rec| seen.push(rec.seq))
+            .expect("scan");
+        assert_eq!(seen, (5..=12).collect::<Vec<_>>());
+        seen.clear();
+        wal.for_each_in_range(0, 3, |rec| seen.push(rec.seq))
+            .expect("scan from before floor");
+        assert_eq!(seen, vec![1, 2, 3], "must clamp to the WAL floor");
+        seen.clear();
+        wal.for_each_in_range(38, 100, |rec| seen.push(rec.seq))
+            .expect("scan past tail");
+        assert_eq!(seen, vec![38, 39, 40], "must stop at the WAL tail");
+        seen.clear();
+        wal.for_each_in_range(100, 200, |rec| seen.push(rec.seq))
+            .expect("empty scan");
+        assert!(seen.is_empty(), "out-of-range scan yields nothing");
+        wal.close().expect("close");
     }
 
     #[test]
@@ -1731,6 +1848,45 @@ mod tests {
         );
         assert!(wal.read_range_raw(7, 9).expect("past end").is_empty());
         assert!(wal.read_range_raw(4, 3).expect("inverted").is_empty());
+        wal.close().expect("close");
+    }
+
+    /// A frame with valid index/length but a damaged CRC (torn write
+    /// or bit rot after indexing) must be refused by `read_range_raw`
+    /// just as `read_at` + `decode_frame` refuses it. The manual
+    /// streamer ships raw frames verbatim, so without this check a
+    /// corrupt frame would reach a follower and poison it.
+    #[test]
+    fn read_range_raw_refuses_crc_damaged_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::None,
+            },
+        )
+        .expect("open wal");
+        for _ in 0..3 {
+            wal.append(RecordKind::Noop, 1).expect("append");
+        }
+        // Flip a payload byte of seq 2 in place; the index entry stays.
+        let (seg_first, offset, total_len) = {
+            let g = wal.lock();
+            let e = g.index.get(&2).expect("indexed");
+            (e.segment_first, e.offset, e.total_len as usize)
+        };
+        let path = dir.path().join(segment_name(seg_first));
+        let mut bytes = fs::read(&path).expect("read segment");
+        bytes[offset as usize + total_len - 1] ^= 0xFF;
+        fs::write(&path, &bytes).expect("write damaged segment");
+
+        assert!(
+            wal.read_range_raw(1, 3).is_err(),
+            "raw read must refuse a CRC-damaged frame"
+        );
+        // The decode path agrees (it never accepted the frame).
+        assert!(wal.read_at(2).is_err());
         wal.close().expect("close");
     }
 }
