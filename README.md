@@ -148,9 +148,10 @@ protocol path as `INSERT ... RETURNING` and keeps the `DELETE n` tag.
 To bound memory a RETURNING result over 1,000,000 rows is rejected with
 SQLSTATE `53200` before anything is deleted (`ESUYO_DELETE_RETURNING_MAX_ROWS`
 overrides the limit); plain `DELETE` is not limited. On disk, deleted
-rows keep their space until the partition is sealed or an `ALTER`
-rewrites it; on in-memory tables the rows are filtered from the vectors
-in place. `CLUSTER BY` tables work in Raft mode too, where every layout
+rows keep their space until vacuumed — `VACUUM TABLE t` (or bare
+`VACUUM` for all tables), a seal, an `ALTER` rewrite, or the threshold
+auto-vacuum sweep; on in-memory tables the rows are filtered from the
+vectors in place. `CLUSTER BY` tables work in Raft mode too, where every layout
 change is logged. Details are in
 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md#deleting-rows).
 

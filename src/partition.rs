@@ -3540,6 +3540,8 @@ pub fn cleanup_partition_generations(
             || name.starts_with(".compress-tmp-")
             || name.starts_with(".alter-decoded-")
             || name.starts_with(".seal-decoded-")
+            || name.starts_with(".vacuum-tmp-")
+            || name.starts_with(".vacuum-decoded-")
         {
             seal_tmps.push(path);
         } else if is_generation_name(&name) {

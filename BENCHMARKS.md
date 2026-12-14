@@ -1885,3 +1885,37 @@ uncontended scan keeps full CPU so the 1.25x gate is unaffected — but
 **the ~1.1x goal was not demonstrated here**. A clean exclusive-lock
 A/B (using the knobs above) remains the owner's verification step.
 
+## VACUUM: space reclaimed, wall time, INSERT latency during build
+
+Release build (`examples/bench_vacuum.rs`, DELETE design §9): 2M rows
+seeded (+100k baseline INSERTs), 1,050,000 rows (50%) tombstoned by
+`DELETE ... px < 50.0`, then an explicit `VACUUM TABLE t FOR DATE
+'2026-12-11'` on a thread while INSERT batches (20 rows) keep flowing
+into the same partition (2,816–3,313 of 5,000 overlapped the build;
+all overlapped rows survived via tail-merge — final row count asserted).
+
+Measurement note: the canonical bench node (`~/bench/bench.lock`
+under `flock`) was unreachable from this session, so these numbers are
+from the `coding-esuyo-play` Linux container (root, release build),
+three runs. Absolute latencies are sub-100µs and this host is shared/
+throttled, so the p99 ratio should be re-checked on the bench node
+before treating the 1.1x target as met or missed there. Space and
+vacuum-time figures were identical across runs.
+
+| metric | value |
+|---|---:|
+| partition bytes before vacuum | 42,262,658 |
+| partition bytes after vacuum | 23,000,114 |
+| space reclaimed | 19,262,544 (45.6%) |
+| VACUUM wall time | 0.197–0.224 s |
+
+| INSERT load | samples | p50 (ms) | p99 (ms) | p99 vs baseline |
+|---|---:|---:|---:|---:|
+| no VACUUM | 5000 | 0.039 | 0.066 | 1.00x |
+| during VACUUM | 2816–3313 | 0.041–0.047 | 0.090–0.111 | 1.37–1.68x |
+
+**Gate status in this container: INSERT p99 during VACUUM ≤1.1x
+baseline — FAIL (1.37–1.68x)**, driven by same-partition contention
+with the background build/publish at ~100µs scale. The harness exits
+non-zero on this gate so the bench node can deliver the verdict.
+

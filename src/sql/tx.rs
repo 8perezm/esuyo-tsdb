@@ -177,6 +177,10 @@ pub(crate) struct TxRegistry {
     txs: HashMap<u64, StagingTx>,
     pending_seals: Vec<(String, Date)>,
     pending_closes: Vec<(String, Date)>,
+    /// Deferred vacuums: `(table, date, expected_desc, record_seq)`
+    /// held while an in-place COPY tx is open on the partition
+    /// (a vacuum rewrite would scramble the invisible tail).
+    pending_vacuums: Vec<(String, Date, Option<crate::partition::LayoutDesc>, u64)>,
     /// Txids with a live COPY frontend on this node (registered by
     /// `CopyTxState::new`, removed on resolve/drop). The Raft
     /// orphan abort skips these: a transaction this node's own
@@ -1848,6 +1852,21 @@ impl crate::Engine {
             .push((table.to_string(), date));
     }
 
+    pub(crate) fn tx_defer_vacuum(
+        &self,
+        table: &str,
+        date: Date,
+        expected_desc: Option<crate::partition::LayoutDesc>,
+        record_seq: u64,
+    ) {
+        self.tx_registry_lock().pending_vacuums.push((
+            table.to_string(),
+            date,
+            expected_desc,
+            record_seq,
+        ));
+    }
+
     /// Execute deferred seals/closes whose partition no longer has
     /// an open in-place tx. Seals run first (a close may itself
     /// seal), then closes, repeating until no progress. Errors
@@ -1866,8 +1885,12 @@ impl crate::Engine {
                                 .is_some_and(|p| p.placement == TxPlacement::InPlace)
                     })
                 });
+                // kind: 2 = seal, 1 = close, 0 = vacuum.
                 match seal {
-                    Some(i) => Some((true, reg.pending_seals.remove(i))),
+                    Some(i) => {
+                        let (t, d) = reg.pending_seals.remove(i);
+                        Some((2u8, t, d, None, 0u64))
+                    }
                     None => {
                         let close =
                             reg.pending_closes
@@ -1880,18 +1903,48 @@ impl crate::Engine {
                                             })
                                     })
                                 })
-                                .map(|i| (false, reg.pending_closes.remove(i)));
-                        close
+                                .map(|i| {
+                                    let (t, d) = reg.pending_closes.remove(i);
+                                    (1u8, t, d, None, 0u64)
+                                });
+                        match close {
+                            Some(c) => Some(c),
+                            None => reg
+                                .pending_vacuums
+                                .iter()
+                                .position(|(t, d, _, _)| {
+                                    !reg.txs.values().any(|tx| {
+                                        tx.table == *t
+                                            && tx.partitions.get(d).is_some_and(|p| {
+                                                p.placement == TxPlacement::InPlace
+                                            })
+                                    })
+                                })
+                                .map(|i| {
+                                    let (t, d, e, s) = reg.pending_vacuums.remove(i);
+                                    (0u8, t, d, e, s)
+                                }),
+                        }
                     }
                 }
             };
-            let Some((is_seal, (table, date))) = next else {
+            let Some((kind, table, date, expected_desc, vac_seq)) = next else {
                 return Ok(());
             };
             let Ok(handle) = self.lookup_table(&table) else {
                 continue; // table dropped meanwhile: seal/close is moot
             };
-            if is_seal {
+            if kind == 0 {
+                let _ = crate::bg_vacuum::schedule_handle_at(
+                    Arc::clone(&handle),
+                    date,
+                    false,
+                    vac_seq,
+                    expected_desc,
+                );
+                continue;
+            }
+            if kind == 2 {
                 match handle.validate_sealable(date) {
                     Ok(()) => {
                         handle.seal_partition_date(date)?;

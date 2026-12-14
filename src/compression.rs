@@ -261,6 +261,49 @@ pub(crate) fn predict_compression(
     Ok((rows, codec_crc_of(&manifest, &encoded)))
 }
 
+/// Encode a raw directory in place (vacuum recompression, DELETE §9):
+/// every fixed column is encoded to its `.cz` container (raw file
+/// removed), variable columns stay raw, manifest written atomically.
+/// Returns the codec_crc. `rows` must match the directory's row count.
+pub(crate) fn compress_raw_directory(
+    dir: &Path,
+    schema: &[ColumnDef],
+    rows: u64,
+    suite: &SuiteConfig,
+) -> Result<u32> {
+    let encoded = encode_source_columns(dir, schema, rows, suite)?;
+    let manifest = build_manifest(rows, schema, &encoded, suite)?;
+    let crc = codec_crc_of(&manifest, &encoded);
+    for (idx, def) in schema.iter().enumerate() {
+        if def.is_variable_numeric() {
+            continue;
+        }
+        match &encoded[idx] {
+            EncodedColumn::Raw => {}
+            EncodedColumn::Encoded { container, .. } => {
+                write_file_sync(&dir.join(cz_file_name(&def.name)), container)?;
+                let _ = fs::remove_file(dir.join(&def.name));
+            }
+        }
+    }
+    manifest.write_atomic(dir)?;
+    sync_dir(dir)?;
+    Ok(crc)
+}
+
+/// Predict codec_crc for encoding `dir`'s raw columns at `rows`
+/// (leader-side vacuum prediction without writing anything).
+pub(crate) fn predict_raw_directory_crc(
+    dir: &Path,
+    schema: &[ColumnDef],
+    rows: u64,
+    suite: &SuiteConfig,
+) -> Result<u32> {
+    let encoded = encode_source_columns(dir, schema, rows, suite)?;
+    let manifest = build_manifest(rows, schema, &encoded, suite)?;
+    Ok(codec_crc_of(&manifest, &encoded))
+}
+
 /// Eligibility check shared by the SQL path, the leader preflight and
 /// replica apply. Returns the source `LayoutDesc` when eligible.
 pub(crate) fn check_compressible(

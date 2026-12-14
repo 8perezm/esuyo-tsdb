@@ -1689,6 +1689,103 @@ impl Table {
         crate::compression::check_compressible(&root, &self.schema, true)
     }
 
+    /// Flush + drop `date`'s writer and return `(partition_root,
+    /// schema)` for a lock-free vacuum build/prediction.
+    pub(crate) fn prepare_vacuum(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
+        self.ensure_writable()?;
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        let was_dirty: bool;
+        {
+            let mut writers = crate::lock(&self.writers);
+            was_dirty = writers.take_dirty(date);
+            if let Some(mut writer) = writers.remove(date) {
+                writer.sync_all()?;
+            }
+        }
+        if was_dirty {
+            self.sync_partition_files(date)?;
+        }
+        Ok((root, self.schema.clone()))
+    }
+
+    /// `(source_desc, expected_desc)` for a replicated vacuum of
+    /// `date` (leader prediction; equal descs = nothing to log).
+    pub(crate) fn vacuum_source_desc(
+        &self,
+        date: Date,
+    ) -> Result<(
+        crate::partition::LayoutDesc,
+        crate::partition::LayoutDesc,
+        usize,
+    )> {
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        crate::vacuum::predict_vacuum_desc(&root, &self.schema)
+    }
+
+    /// Synchronously vacuum `date`: build lock-free, publish under
+    /// the writers guard. No-op when nothing is reclaimable.
+    pub fn vacuum_partition(&self, date: Date) -> Result<crate::vacuum::VacuumOutcome> {
+        self.ensure_writable()?;
+        let (root, schema) = self.prepare_vacuum(date)?;
+        for _ in 0..3 {
+            let fence = crate::vacuum::vacuum_fence_of(&root, &schema, self.schema_version())?;
+            let below = fence
+                .deleted
+                .as_ref()
+                .map_or(0, |d| d.deleted_below(fence.rows));
+            if below == 0 {
+                return Ok(crate::vacuum::VacuumOutcome {
+                    rows: fence.rows,
+                    generation: fence.generation,
+                    deleted_removed: 0,
+                    elapsed_ms: 0,
+                    already_vacuumed: true,
+                });
+            }
+            let built = crate::vacuum::build_vacuum_generation(&root, &schema, fence, true)?;
+            let tmp_dir = built.tmp_dir.clone();
+            let decoded_dir = built.decoded_dir.clone();
+            let result = self.with_writers_for_seal(date, || {
+                crate::vacuum::publish_built_vacuum(&root, &schema, built, true)
+            });
+            match result {
+                Ok(o) => return Ok(o),
+                Err(Error::SchemaChanged(_)) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    if let Some(d) = &decoded_dir {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    if let Some(d) = &decoded_dir {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(Error::SchemaChanged(format!(
+            "partition {} changed during vacuum; retry VACUUM",
+            root.display()
+        )))
+    }
+
     /// Current layout descriptor of `date`'s partition.
     pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
         crate::partition::current_layout_desc(&self.partition_path(date))

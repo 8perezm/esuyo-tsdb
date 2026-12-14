@@ -383,7 +383,7 @@ fn compute_perm_streaming(
 /// Write one variable numeric column permuted as an `(offsets, blob)`
 /// pair (design §5.4). Out-of-range source rows read as NULL, matching
 /// the fixed-tier zero-row behaviour of [`write_permuted_column`].
-fn write_permuted_var_column(
+pub(crate) fn write_permuted_var_column(
     storage: &Path,
     def: &ColumnDef,
     perm: &[u32],
@@ -448,7 +448,7 @@ fn write_permuted_var_column(
 /// Write one column permuted, streaming through an mmap of the
 /// source (dropped on return). Missing/short source rows read as
 /// zero bytes, matching the old whole-file behaviour.
-fn write_permuted_column(
+pub(crate) fn write_permuted_column(
     storage: &Path,
     def: &ColumnDef,
     perm: &[u32],
@@ -537,7 +537,7 @@ fn next_generation(root: &Path) -> u64 {
 /// two levels up at `<data>/sym`. A missing/unreadable dictionary
 /// hashes present slots as empty strings, exactly as the derived
 /// descriptor does.
-fn layout_desc_for_body(
+pub(crate) fn layout_desc_for_body(
     root: &Path,
     epoch: u64,
     offsets: &[u64],
@@ -965,14 +965,32 @@ pub(crate) fn merge_tail(
     from_row: usize,
     to_row: usize,
 ) -> Result<()> {
+    merge_tail_into(
+        &built.source_storage,
+        &built.tmp_dir,
+        schema,
+        from_row,
+        to_row,
+    )
+}
+
+/// [`merge_tail`] over explicit directories (vacuum publish reuses it
+/// with its decoded/raw source and `.vacuum-tmp-*` staging).
+pub(crate) fn merge_tail_into(
+    source_storage: &Path,
+    tmp_dir: &Path,
+    schema: &[ColumnDef],
+    from_row: usize,
+    to_row: usize,
+) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     for def in schema {
         if def.is_variable_numeric() {
-            merge_tail_var(built, def, from_row, to_row)?;
+            merge_tail_var_into(source_storage, tmp_dir, def, from_row, to_row)?;
             continue;
         }
         let width = def.require_fixed_width()?;
-        let src_path = built.source_storage.join(&def.name);
+        let src_path = source_storage.join(&def.name);
         let meta = match std::fs::metadata(&src_path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -988,7 +1006,7 @@ pub(crate) fn merge_tail(
         source.seek(SeekFrom::Start(start))?;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
-            .open(built.tmp_dir.join(&def.name))?;
+            .open(tmp_dir.join(&def.name))?;
         let mut buf = vec![0u8; 1 << 20];
         let mut left = end - start;
         while left > 0 {
@@ -1010,14 +1028,15 @@ pub(crate) fn merge_tail(
 /// `from_row` belongs), so entries for rows `from_row + 1..=to_row`
 /// are appended rebased by that total. Streaming/chunked throughout:
 /// a large late tail must not load the source blob into memory.
-fn merge_tail_var(
-    built: &BuiltGeneration,
+fn merge_tail_var_into(
+    source_storage: &Path,
+    tmp_dir: &Path,
     def: &ColumnDef,
     from_row: usize,
     to_row: usize,
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let src_offsets_path = built.source_storage.join(&def.name);
+    let src_offsets_path = source_storage.join(&def.name);
     let src_blob_path = PathBuf::from(crate::types::var_blob_file_name(
         &src_offsets_path.to_string_lossy(),
     ));
@@ -1031,7 +1050,7 @@ fn merge_tail_var(
     if from >= to {
         return Ok(());
     }
-    let dst_offsets_path = built.tmp_dir.join(&def.name);
+    let dst_offsets_path = tmp_dir.join(&def.name);
     let dst_blob_path = PathBuf::from(crate::types::var_blob_file_name(
         &dst_offsets_path.to_string_lossy(),
     ));

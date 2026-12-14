@@ -10,7 +10,15 @@ captured from its statement snapshot before the commit marker. To bound
 memory, a RETURNING result above `1,000,000` rows (override with
 `ESUYO_DELETE_RETURNING_MAX_ROWS`) is rejected with SQLSTATE `53200`
 *before* any row is deleted — plain `DELETE` is not limited and its
-performance is unchanged. Measured gates are in §19.
+performance is unchanged. Measured gates are in §19. Space reclamation
+(§9) is likewise implemented: vacuum-on-seal/close (pre-existing),
+explicit `VACUUM` SQL, threshold auto-vacuum sweeps, and a logged
+`VacuumPartition` layout event (kind 21) covering every partition kind
+— open (tail-merge), closed, plain/CLUSTER BY, compressed
+(decode→filter→re-compress), standalone, manual replication and Raft.
+In-memory DELETE already reclaims at publish, so `VACUUM` there is a
+successful no-op. Decisions D2b and D9 below are superseded by §9's
+implementation notes.
 
 It builds directly on `docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`
 (cited below as **ATOMIC**). That document's shared mechanism — bytes
@@ -1457,13 +1465,35 @@ wrong by this design.
 
 Vacuum performs candidate A's rewrite (§3.1) where it is safe and
 nobody waits: survivors-only into a fresh generation, `CURRENT` flip,
-old generation cleanup. It is **not** a SQL statement in v1 (owner
-decision D9 — no `VACUUM TABLE` syntax; auto + seal/close driven only).
+old generation cleanup. As implemented it is reachable three ways:
+vacuum-on-seal/close (§9.1/§9.2, pre-existing), explicit SQL
+`VACUUM [(ANALYZE|VERBOSE)] [TABLE] t[, ...] [FOR DATE 'YYYY-MM-DD']`
+(bare `VACUUM` = all tables; PG-consistent tag, `FOR DATE` is this
+engine's extension), and threshold auto-vacuum sweeps (§9.3). D9's
+"no SQL surface" deferral is superseded. What vacuum does **not**
+reclaim: dictionary entries (the shared symbol dictionary is
+append-only — a symbol whose rows all died keeps its dictionary slot;
+this matches PostgreSQL not shrinking the toast/catalog either), and
+in-memory tables need none (mem DELETE filters vectors at publish).
 In replicated mode vacuum is a **layout event** (§8.4.3 rule 4): it
-runs only as a leader-proposed logged `VacuumPartition`, or piggybacked
-on a logged seal/close — never as a follower-local rewrite, which
-would diverge layouts exactly as local auto-seal does (§1.7). Every
+runs only as a leader-proposed logged `VacuumPartition` (kind 21,
+`[table][date][source_desc][expected_desc]`, mirroring
+`CompressPartition`), or piggybacked on a logged seal/close — never
+as a follower-local rewrite, which would diverge layouts exactly as
+local auto-seal does (§1.7). Apply verifies the source descriptor and
+deterministically predicts the expected descriptor before scheduling
+the background build (`src/bg_vacuum.rs`, mirroring `bg_seal`); the
+publish must reproduce the expected descriptor exactly or the build
+is discarded — nodes stay byte-identical by construction. Every
 vacuum flip bumps the layout epoch via the single flip writer (§4.6).
+Storage order is preserved (no re-sort): a sealed body's cluster
+order survives with `.parted` recomputed over body survivors keeping
+the old symbol span; `.gidx` sidecars are not copied (rebuilt lazily);
+`.attrs` is untouched (filtering preserves sortedness). Compressed
+sources (always closed, so no tail) are materialised decoded,
+filtered, and re-compressed with the default suite; the leader
+predicts `codec_crc` for the expected descriptor. Open/raw
+partitions tail-merge rows appended after the fence (§9.4, landed).
 
 ### 9.1 Vacuum-on-seal (nearly free)
 
@@ -1515,8 +1545,9 @@ DELETE (by design, §8.4.5):
 - waste = `deleted_count × row_width(schema)` exceeds **both**
   thresholds (recommended defaults, D2): **>20%** of the partition's
   physical bytes **and >10 MB** absolute,
-- the partition is **sealed or closed** (v1 scope; open-partition
-  vacuum needs the tail-merge of §9.4 — deferred, see there),
+- any partition kind (open partitions included via the §9.4
+  tail-merge, which landed with this implementation superseding
+  D2b; the original v1 sealed/closed-only scope is history),
 
 and rewrites it per §9.2's streaming survivor copy (storage order
 preserved; if the partition was `.parted`-sealed, the rewrite is the
@@ -1524,7 +1555,16 @@ preserved; if the partition was `.parted`-sealed, the rewrite is the
 `.parted`). One partition at a time per sweep step; `commit_guard`
 held only for the flip+publish (§9.5), never for the copy.
 
-### 9.4 Open-partition vacuum — designed, deferred (the tail-merge)
+### 9.4 Open-partition vacuum — implemented (the tail-merge)
+
+**Status: implemented** (`src/vacuum.rs` build/publish +
+`src/bg_vacuum.rs` worker, mirroring bg_seal's fence/tail-merge).
+D2b's deferral is superseded: open partitions vacuum like any other
+kind — the build filters the fenced rows, rows appended after the
+fence are tail-merged verbatim at publish (they carry no tombstone
+bits: `snapshot_end` ≤ fence rows), and any other fence change
+(new DELETE, seal, ALTER) discards and rebuilds. The deferred
+design below is kept as the record of the reasoning:
 
 For completeness, the deferred design: copy survivors of
 `[0, vac_end)` (vacuum's own snapshot, ≥ the DELETE's `snapshot_end`)
@@ -2167,15 +2207,15 @@ corner. The contract, binding on whichever lands second:
 | # | Decision | Recommendation (default if undecided) |
 |---|---|---|
 | D1 | Commit mechanism: bitmap-in-WAL vs per-node predicate re-eval | **Bitmap-in-WAL under layout identity** (§8.4.1 O1). Bitmaps alone (previous draft) could delete wrong rows on diverged followers (§1.7) — layout replication + descriptor fence is mandatory accompaniment. |
-| D2 | Vacuum thresholds | Auto-vacuum at **>20% waste AND >10 MB**, sealed/closed partitions only; vacuum-on-seal and vacuum-on-close always (§9.3). Revisit with task-13 numbers. |
-| D2b | Open-partition vacuum (tail-merge, §9.4) | **Defer past v1.** Seal/close triggers cover the kdb+ lifecycle. |
+| D2 | Vacuum thresholds | Auto-vacuum at **>20% waste AND >10 MB** (`EngineOptions::vacuum_min_waste_ratio` / `vacuum_min_waste_bytes`, env `ESUYO_VACUUM_MIN_RATIO` / `ESUYO_VACUUM_MIN_BYTES`); vacuum-on-seal and vacuum-on-close always (§9.3). Revisit with task-13 numbers. |
+| D2b | Open-partition vacuum (tail-merge, §9.4) | **Superseded — implemented** with the tail-merge (fence + verbatim tail append at publish); all partition kinds sweep. |
 | D3 | Space reclamation timing | Space is **not** reclaimed by the DELETE statement; documented in `OPERATIONS.md` (task 13) so operators are never surprised. |
 | D4 | Rows inserted during DELETE | **Survive** (§2.2). Re-run catches them. This is the load-bearing semantic; the alternative (wait/retry internally) reintroduces the INSERT stall. |
 | D5 | Concurrent DELETEs on one table | **Serialise** via per-table delete lock (§12). Different tables parallel. |
 | D6 | ALTER racing an in-flight DELETE | **Discard DELETE**, 40001 retryable (§22.1). |
 | D7 | Explicit standalone SEAL during a DELETE | **Discard DELETE**, 40001 (§12). Auto-seal instead *defers* (§12) — the asymmetry is deliberate: explicit operator action wins, background action waits. |
 | D8 | DELETE on `.closed` partitions | **Allow** (§13.3). |
-| D9 | `VACUUM TABLE` SQL surface | **Defer** — auto + seal/close only in v1 (§9). |
+| D9 | `VACUUM TABLE` SQL surface | **Superseded — implemented**: `VACUUM [(ANALYZE\|VERBOSE)] [TABLE] t[, ...] [FOR DATE '…']`, bare `VACUUM` = all tables, PG command tag (§9). |
 | D10 | `RETURNING` / `USING` / `LIMIT` / hints | **Reject** with `Unsupported` in v1 (§2.1). |
 | D11 | WAL kind numbering vs ALTER's 14–16 | **Whichever lands second takes the next free numbers** (§1.3). DELETE symbolically: Begin/Chunk/Commit/Abort. |
 | D12 | Dead symbol dictionary entries after mass deletes | **Accept** (append-only dictionary, §13.1). Offline compaction is a separate future design. |
@@ -2342,7 +2382,12 @@ seal generation flip while DELETE open, seals after abort/commit);
 clustered CLOSE mid-DELETE discards like SEAL, unclustered CLOSE
 proceeds (§12); DELETE-then-CLOSE vacuum (§9.2).
 
-**Task 9 — Background auto-vacuum.**
+**Task 9 — Background auto-vacuum. Status: implemented** (sweep at
+engine open, post-DELETE, and a periodic timer over registered
+engines, `ESUYO_VACUUM_SWEEP_SECS` default 60; leader-only and
+log-driven when replicated; open partitions included per §9.4's
+revision — the "open-partition **not** vacuumed" test line below is
+superseded by the tail-merge tests in `tests/vacuum_sql.rs`).
 Scope: sweep driver + thresholds (§9.3, `EngineOptions` knobs with D2
 defaults); sealed/closed scope only (§9.4 deferred — code carries the
 abort-condition checks so §9.4 can slot in later); one-partition-at-a-
