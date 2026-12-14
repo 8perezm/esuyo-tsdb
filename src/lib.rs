@@ -48,6 +48,7 @@
 
 mod attributes;
 pub mod cluster;
+pub mod compress;
 mod database;
 pub(crate) mod decimal;
 mod error;
