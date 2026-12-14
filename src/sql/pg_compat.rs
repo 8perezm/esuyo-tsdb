@@ -365,6 +365,39 @@ impl crate::Engine {
     }
 }
 
+/// Parse one statement and bind extended-protocol parameters into its
+/// AST, returning the rewritten statement plus time-series extras.
+/// Shared by the materialised executor and the streaming SELECT path so
+/// both plan the *same* statement (errors stay identical when streaming
+/// declines a shape and falls back).
+pub(crate) fn parse_one_with_params(
+    engine: &crate::Engine,
+    sql: &str,
+    params: &[Value],
+    hints: &[Option<u32>],
+) -> Result<(sast::Statement, super::ts_syntax::TsExtras)> {
+    let (mut stmt, extras) = engine.parse_one(sql)?;
+    maybe_refresh(engine, sql)?;
+    let count = placeholder_count(&stmt);
+    if count > MAX_PLACEHOLDER_PARAMS {
+        return Err(Error::TypeError(format!(
+            "statement requires {count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
+        )));
+    }
+    if params.len() != count {
+        return Err(Error::TypeError(format!(
+            "bind supplies {} parameters, but prepared statement requires {count}",
+            params.len()
+        )));
+    }
+    let hints: Vec<Option<u32>> = (0..count)
+        .map(|i| hints.get(i).copied().flatten())
+        .collect();
+    substitute_params(&mut stmt, params, &hints)?;
+    rewrite_statement(engine, &mut stmt)?;
+    Ok((stmt, extras))
+}
+
 fn dummy_value(oid: Option<u32>) -> Value {
     match oid {
         Some(OID_BOOL) => Value::Bool(false),

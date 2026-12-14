@@ -68,6 +68,7 @@ async fn copy(engine: &Arc<Engine>, state: &Arc<ReplState>, data: &'static str) 
             log_queries: false,
             replication: Some(Arc::clone(state)),
             copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
         },
     )
     .await
@@ -185,6 +186,7 @@ async fn pgwire_delete_on_server_like_engine() {
                 log_queries: false,
                 replication: Some(Arc::clone(&state)),
                 copy_chunk_rows: 2,
+                result_memory_limit_bytes: 0,
             },
         )
         .await

@@ -74,6 +74,7 @@ async fn copy(engine: &Arc<Engine>, state: &Arc<ReplState>, table: &str, data: &
             log_queries: false,
             replication: Some(Arc::clone(state)),
             copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
         },
     )
     .await
@@ -559,6 +560,7 @@ async fn restarts_after_changes_during_a_copy(into: &str, statements: &[&str]) {
             log_queries: false,
             replication: Some(Arc::clone(&state)),
             copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
         },
     )
     .await

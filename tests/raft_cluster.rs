@@ -479,6 +479,7 @@ impl Cluster {
             log_queries: false,
             replication: Some(node.st()),
             copy_chunk_rows: 100_000,
+            result_memory_limit_bytes: 0,
         };
         let server = pg_start(node.eng(), cfg).await.expect("pg start");
         let node = &mut self.nodes[idx];
@@ -3021,6 +3022,7 @@ async fn raft_copy_orphan_aborted_by_new_leader() {
             log_queries: false,
             replication: Some(node.st()),
             copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
         };
         let server = pg_start(node.eng(), cfg).await.expect("pg start");
         let addr = server.local_addr();
@@ -3111,6 +3113,7 @@ async fn start_pg_chunk2(cluster: &mut Cluster, idx: usize) -> std::net::SocketA
         log_queries: false,
         replication: Some(cluster.nodes[idx].st()),
         copy_chunk_rows: 2,
+        result_memory_limit_bytes: 0,
     };
     let server = pg_start(cluster.nodes[idx].eng(), cfg)
         .await
@@ -3843,6 +3846,7 @@ async fn start_pg_chunkn(
         log_queries: false,
         replication: Some(cluster.nodes[idx].st()),
         copy_chunk_rows,
+        result_memory_limit_bytes: 0,
     };
     let server = pg_start(cluster.nodes[idx].eng(), cfg)
         .await
