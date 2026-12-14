@@ -1,0 +1,192 @@
+# kdb+ capability parity — gap analysis for v1
+
+Scope: this repository (`esuyo-tsdb`), read-only source; the only new file is
+this one. No builds were run and no benchmark numbers appear here.
+
+Owner's v1 target (as stated): a finished general-purpose time-series database
+matching kdb+ capabilities **with clustering**, aimed at the financial workloads
+kdb+ is used for (ticks, quotes, orders, bars, as-of and window joins, intraday
+plus historical, real-time feeds). `DELETE` must work. Cluster *speed* is best
+effort for now; correctness and availability are not.
+
+## How to read this document
+
+- **Status** is `present`, `partial`, or `missing` against the kdb+ capability,
+  not against the project's own roadmap.
+- Evidence is a code path or test in this tree. I deliberately verified
+  doubtful claims against code rather than docs; two documentation claims were
+  wrong/stale (see **Verification notes** below). `docs/design/DELETE.md` still
+  opens with "Status: DESIGN ONLY" even though DELETE is implemented.
+- "kdb+" below means the publicly documented product: columnar splayed and
+  partitioned tables, q language, `s`/`g`/`p`/`u` attributes, ns timestamps,
+  `aj`/`wj`/`xbar`/`fby`/`wavg`/`percentile`/`piv`, tickerplant/RDB/HDB/gateway
+  tick architecture, IPC pub/sub with log replay, q scripts/stored functions,
+  `peach` parallelism, and multi-machine gateway/TP fan-out. No private or
+  local kdb+ material was consulted.
+
+### Architecture mapping (why the inventory is shaped this way)
+
+| kdb+ component | Closest thing here | Verdict |
+|---|---|---|
+| Tickerplant (live feed, pub/sub, log) | WAL + replication stream; batch `COPY`/`INSERT` ingest | **Partial** — durable log and replay exist, but no live subscribe/fan-out of ticks |
+| RDB (in-memory hot, recent ticks, subscriptions) | `--data-dir :memory:` engine + open daily partition | **Partial** — in-memory mode exists; no rolling real-time window or feed-driven RDB |
+| HDB (historical splayed/partitioned on disk) | splayed column files, daily partitions, `.attrs`, `CLUSTER BY` parted slices | **Present** |
+| Gateway (query routing) | `esuyo-gateway` PostgreSQL proxy with read/write routing and consistency modes | **Present** (different protocol, same role) |
+
+The product deliberately exposes PostgreSQL SQL/wire rather than q. This is a
+capability comparison, not a language comparison; anything that needs q
+syntax itself is called out as missing.
+
+---
+
+## 1. Query capabilities
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| `aj` (as-of join, last quote ≤ trade) | **present** | `ASOF JOIN` + `LT JOIN` (strict `<`) with `TOLERANCE`, equality keys plus one implicit time comparison. Executed in `src/sql/exec.rs` (`execute_asof_join`, `try_asof_direct`, `asof_cursor_*`, `AsofDecomp`/`decompose_asof`, parallel match/gather); planned via `JoinType::Asof` in `src/sql/plan.rs:4073`. Tests: `tests/sql/timeseries.test`, `tests/ts_reference.rs`, `tests/layout_differential.rs`. Single time comparison only; kdb+ `aj`/`aj0` allow more general key/time forms. |
+| `wj` / `wj1` (window/interval join) | **missing** | No window-join plan or executor exists — all `twj` hits in `src/sql/pg_compat.rs` are internal `TableWithJoins` identifiers, not a feature. `OVER (ROWS ...)` frames are row-based, not time-window joins per key. This is an explicit owner v1 requirement. |
+| `xbar` (time bucketing / bars) | **present** | `SAMPLE BY <n><unit>` with `FILL(NONE|NULL|PREV|LINEAR|<const>)`, `ALIGN TO FIRST OBSERVATION`, compound intervals. `src/sql/plan.rs` (`SampleByPlan`), executor in `src/sql/exec.rs`; tests `tests/sql/timeseries.test`, `tests/ts_reference.rs`. |
+| Moving functions (`mavg`, `msum`, `mcount`, `mdev`, `mmin`, `mmax`, `mmed`) | **partial** | Emulatable with window aggregates over `ROWS BETWEEN n PRECEDING AND CURRENT ROW`; `WindowFunc::Agg`, `FrameBound::Preceding` in `src/sql/plan.rs:493-539`, kernels in `src/sql/exec.rs`. No q-style names or dedicated vector kernels; tests `tests/sql/windows.test`, `tests/q11_window.rs`. |
+| Running/accumulating functions (`sums`, `avgs`, `maxs`, `mins`, `deltas`, `ratios`, `fills`, `prds`) | **partial** | Running forms via default/`UNBOUNDED PRECEDING` window frames and `lag`/`lead`; `deltas`/`ratios`/`fills` have no direct function. `src/sql/plan.rs:493-512`, `tests/sql/windows.test`. |
+| Grouped/vector aggregates: `wavg`/VWAP | **missing** (composable) | Full aggregate set is `count, sum, min, max, avg, first, last, count(DISTINCT), stddev_samp/pop, var_samp/pop, median, array_agg, string_agg` (`src/sql/expr.rs:77-151`, `tests/sql/functions2.test`). `SUM(px*qty)/SUM(qty)` works but there is no named `wavg`/VWAP aggregate. |
+| Percentiles (`percentile`, `percentile_cont`/`disc`) | **partial** | `median` only (`AggFunc::Median`, `median_value` in `src/sql/exec.rs:8334`); no arbitrary percentile functions. |
+| Pivots (`piv`, `crosstab`, `PIVOT`) | **missing** | No pivot/crosstab planner support; grouping + conditional aggregation is the only workaround. |
+| `fby` (group-then-apply vector op) | **partial** (composable) | `GROUP BY` and window `PARTITION BY` cover most uses; no `fby` syntax. `tests/sql/aggregates.test`, `tests/sql/windows.test`. |
+| Joins of each kind | **partial** | `INNER`/`JOIN`, `LEFT [OUTER]`, `CROSS`, comma joins, `ON`/`USING`, chained joins, `ASOF`/`LT`, derived tables; planned in `src/sql/plan.rs` (`JoinType`), tested in `tests/sql/joins.test`. Missing: `RIGHT`/`FULL`, `NATURAL`, `pj`/`uj`/`ej` q-join variants, correlated subqueries. Explicitly unsupported in `README.md` §SQL. |
+| Subqueries | **partial** | Scalar, `IN`/`NOT IN (SELECT …)`, `EXISTS`/`NOT EXISTS`, derived tables present (`tests/sql/subqueries.test`); correlated subqueries unsupported. |
+| CTEs | **partial** | Non-recursive `WITH` present (`tests/sql/subqueries.test`); recursive CTEs unsupported (`README.md` §SQL). |
+| Views (user-defined) | **missing** | `plan_statement` (`src/sql/plan.rs:1756-1784`) has no `CreateView` arm; no `CREATE VIEW`. The "views" in `src/sql/pg_compat.rs` are virtual catalog stubs (`pg_class`, `information_schema`), not user views. |
+
+## 2. Data types
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| Nanosecond timestamps | **present (internal) / partial (wire)** | `ColumnType::Timestamp` is 8-byte ns since epoch (`src/types.rs:119-120`, `TIMESTAMP_NULL` at `:35`); over the wire timestamps are truncated to microseconds (`README.md` line 176-177; `docs/PROTOCOL.md` type mapping). |
+| Time/date arithmetic | **partial** | `date_trunc`, `extract`/`date_part`, `now` exist (`src/sql/plan.rs:7328-7443`); `TIMESTAMP ± <integer>` is implemented (`src/sql/plan.rs:6559-6601` folds interval literals to ns; `src/sql/expr.rs:1254-1280` does the timestamp arithmetic). No interval/date/time column types; fixed-width "day" is 86400 s (`src/sql/pg_compat.rs:1745`), so calendar-aware month arithmetic, `age`, and tz types are absent. Docs claiming `ts + interval '1 day'` is unsupported are stale — see Verification notes. |
+| Strings | **present (different model)** | `SYMBOL`/`VARCHAR`/`TEXT` are 4-byte dictionary-encoded symbols (`src/types.rs:117-118`, `src/symbol.rs`, `tests/symresult.rs`), with string functions (`\|\|`, `lower`, `substring`, …). kdb+ char lists/byte lists/symbol atoms are not modelled; symbols share one append-only dictionary. |
+| GUIDs | **missing** | No GUID/UUID `ColumnType` (`src/types.rs:97-128`); the only `uuid`/`gen_random_uuid` occurrences are in a volatile-function name list (`src/sql/plan.rs:3001-3019`) with no implementation. No wire OID for a UUID type. |
+| Nested arrays (lists, dicts, tables-in-cells) | **missing** | All column types are scalar/fixed-width (`src/types.rs:97-128`); `array_agg` returns PostgreSQL array *literal text*, not an array value (`src/sql/expr.rs:104`). No list/dict column representation. |
+
+## 3. Storage
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| Splayed / partitioned tables | **present** | One directory per UTC day per table, one flat little-endian file per column, mmap per column (`src/lib.rs:1-13`, `README.md` §On-disk layout, `src/partition.rs`). This is the HDB shape. |
+| Attributes (`s`, `g`, `p`, `u`) | **partial** | Persisted `sorted` flag (`.attrs`), `grouped` symbol index (`.gidx`), and `parted` slice index (`.parted`) in `src/attributes.rs:1-14`; SQL `ALTER TABLE SET/DROP SORTED|GROUPED` in `src/sql/plan.rs:206-227`, `CLUSTER BY` in `plan.rs`; exercised by `tests/schema_alter.rs:357` and `tests/cluster_sql.rs`. Attribute-aware scans in `src/sql/catalog.rs`. No user-visible `u`nique attribute; attributes are engine-maintained, not q-style `x` syntax. |
+| Compression (on-disk block compression) | **missing** | No codec anywhere in `src/` — the only `attcompression` hits are a catalog column stub (`src/sql/pg_catalog_schema.rs:17`, `src/sql/pg_compat.rs:5385`). Column files are raw fixed-width. |
+| Tiering (hot/warm/cold across devices) | **missing** | No storage-tier policy; "tier" hits in `src/` are numeric precision tiers and snapshot state. Only daily partitions plus `SEAL`/`CLOSE` (library API) exist — `docs/USER-GUIDE.md` §CLUSTER BY. |
+
+## 4. Ingest and real-time subscription
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| Bulk ingest | **present** | `COPY FROM STDIN` text/CSV/binary, all-or-nothing chunked load (`src/pg/copy.rs`, `docs/INGEST.md`, `tests/ingest_copy.rs`), `INSERT ... VALUES`/`SELECT`/`RETURNING`, fast paths (`tests/ingest_fast.rs`). No server-side file paths. |
+| Publish/subscribe (tickerplant → subscribers), streaming feed | **missing** | `LISTEN`/`UNLISTEN`/`NOTIFY` are explicitly `SessionCmd::Unsupported` (`src/pg/mod.rs:1101`); the gateway only classifies them as writes (`src/gateway/classify.rs:277-278`). No subscribe API, no tickerplant log tailing to clients, no continuous queries. Internal "publish" in `src/` is a commit-visibility flip, not pub/sub. |
+| Streaming results to a client | **partial** | Bounded-memory `SELECT` streaming and `COPY ... TO STDOUT` streaming with backpressure (`tests/select_stream.rs`, `tests/copy_out_stream.rs`, `src/pg/select_out.rs`, `src/sql/exec.rs` streaming batches). This is *query result* streaming, not a live subscription. Queries that must materialise (sorts/aggregates) still buffer. |
+| Log replay / recovery | **present** | WAL append/flush, snapshot catch-up, `replay_wal` (`src/repl/apply.rs:1579`), manual replication and Raft apply (`src/repl/log.rs`, `src/repl/raft.rs`), `docs/REPLICATION.md`, `tests/repl_wal.rs`, `tests/repl_replication.rs`, `tests/raft_cluster.rs`. |
+
+## 5. Scripting / stored functions
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| q scripts, stored functions, lambdas | **missing** | `plan_statement` (`src/sql/plan.rs:1756-1784`) handles Query/CreateTable/AlterTable/Insert/Delete/Drop/Seal only — no `CREATE FUNCTION`, `CREATE PROCEDURE`, `DO`, `CALL`, or `CREATE VIEW`. `CALL`/`DO` are merely classified as writes by the gateway (`src/gateway/classify.rs:277`). PostgreSQL `PREPARE`/`DEALLOCATE` exist as session prepared statements (`src/pg/mod.rs:1088-1099`), which are not stored functions. |
+
+## 6. Parallelism
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| Parallel scan/aggregate/sort/join (`peach`) | **present (intra-node)** | `rayon` dependency (`Cargo.toml:18`); `par_iter`/`into_par_iter` across scans, grouped aggregation, stable parallel sort, hash-join probe and ASOF matching (`src/sql/exec.rs:13169, 13443, 17110, 21528, 23274`, plus chunked execution designed around 256Ki-row tasks in `exec.rs:4-57`). No cross-node query parallelism (that is a "later" item under scaling). |
+
+## 7. Scaling across machines
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| Clustering, replication, automatic failover | **present** | Manual leader/replica with WAL and HMAC-v3 auth (`docs/REPLICATION.md`, `src/repl/*`, `tests/repl_auth_mitm.rs`); Raft quorum-committed writes, membership and snapshots (`docs/RAFT.md`, `src/repl/raft.rs`, `tests/raft_cluster.rs`, `tests/raft_membership.rs`, `tests/raft_restart.rs`). Known gaps: no pre-vote/check-quorum step-down (`docs/RAFT.md` §Known gaps). Best-effort speed per owner. |
+| Read gateway / query fan-out | **partial** | `esuyo-gateway` leader discovery, read/write routing, per-session consistency modes (`docs/GATEWAY.md`, `src/gateway/*`, `tests/gateway.rs`, `tests/gateway_write_routing.rs`, `tests/replica_consistency.rs`). Fan-out of one query across nodes (kdb+ gateway parallelism) is not implemented. |
+
+## 8. Operations and security
+
+| kdb+ capability | Status | Evidence / gap |
+|---|---|---|
+| Authentication | **partial** | SCRAM-SHA-256 (default), md5, cleartext, trust; single configured user, no per-table privileges (`README.md` §Security model, `docs/PROTOCOL.md`). Cluster replication uses mutual HMAC-SHA256 + per-frame MAC (`src/repl/*`, `tests/repl_auth_mitm.rs`). |
+| Transport security | **missing** | `SSLRequest`/`GSSENCRequest` answered `N`; plaintext listener. Explicitly out of scope for v1 in `docs/SECURITY.md:11-17`. |
+| Backup/restore | **partial** | Offline `admin backup`/`verify`/`restore` with CRC32C manifest and data-directory lock (`docs/OPERATIONS.md`, `src/ops.rs`, `tests/backup_offline.rs`, `tests/backup_snapshot.rs`). No online/hot backup and no backup encryption. |
+| Health/metrics | **present** | `/health`, `/ready`, `/metrics` with opt-in, loopback-only-by-default listener (`src/ops.rs:1203-1302`, `docs/OPERATIONS.md`). |
+| `DELETE` (owner hard requirement) | **present** | `Statement::Delete` planned (`src/sql/plan.rs:1763`, `plan_delete` at `:3290`), executed on disk and in memory (`src/sql/exec.rs:1364` `execute_delete`, `:1793` `execute_delete_mem`), tombstone bitmaps carried across ALTER/SEAL and replicated (`tests/delete_equivalence.rs`, `tests/delete_replication.rs`, `tests/delete_matrix_*`, `tests/alter_after_delete.rs`). Limit: `DELETE ... RETURNING` unsupported (`README.md` line 71). |
+
+---
+
+## Verification notes (docs contradicted by code)
+
+1. **`docs/design/DELETE.md` says "DESIGN ONLY" / "There is no DELETE today".** False in this tree: `plan_delete` and both executors exist and are heavily tested (see above). Treat the design doc as historical.
+2. **`README.md` / `docs/USER-GUIDE.md` say `ts + interval '1 day'` is unsupported.** Code implements literal-interval folding to ns (`src/sql/plan.rs:6559-6601`, `src/sql/pg_compat.rs:1864`, `:1745`) and `Timestamp ± integer` arithmetic (`src/sql/expr.rs:1254-1280`). The real limits are: literal intervals only, no interval column type, fixed-length day (86400 s). Classified above as **partial**.
+3. **Compression appears only as a PostgreSQL catalog column name** (`attcompression`), not a storage feature — confirmed by searching all of `src/`.
+4. **`gen_random_uuid`/`uuid` appear only in a volatile-function name list** (`src/sql/plan.rs:3014-3016`) with no evaluator or type — GUID support is genuinely absent.
+5. **No window-join implementation exists**; `twj` identifiers in `pg_compat.rs` are unrelated (`TableWithJoins` walkers).
+
+---
+
+## Prioritised work items — **needed for v1**
+
+Ranked by value to financial users, then dependency/logic order. "Lane" is a
+set of items that can proceed in parallel because they touch disjoint primary
+files; items in the same lane must be sequenced or owned by one engineer.
+Cluster throughput tuning is explicitly **not** in this list (owner: best effort).
+
+| # | Item | Why it matters (value) | Size | Risk | Dependencies | Primary files / lane |
+|---|---|---|---|---|---|---|
+| 1 | **Window join (`wj`/`wj1`)** — per-key time-interval joins over quotes/trades | Owner explicitly requires window joins; core to bars, VWAP-from-quotes, spread/impact studies | M–L | M — tie/interval semantics, NULL keys, layout equivalence | Reuse ASOF scan/partition machinery; no new storage | `src/sql/plan.rs`, `src/sql/exec.rs`, `tests/sql/timeseries.test`, `tests/ts_reference.rs` — **Lane A** (do not parallelise with #2) |
+| 2 | **Named financial aggregates**: `wavg`/VWAP, `percentile_cont`/`percentile_disc` | Canonical q vector aggregates; currently manual SQL / median-only | S–M | L–M — exact decimal accumulators, type/wire OIDs | Extend `AggFunc`; reuse Welford/generic paths | `src/sql/expr.rs`, `src/sql/plan.rs`, `src/sql/exec.rs`, `tests/sql/aggregates.test` — **Lane A** (conflicts with #1) |
+| 3 | **Live feed / pub-sub**: subscription API + tickerplant log tail + wire `LISTEN`/`NOTIFY` style delivery | Owner explicitly requires real-time feeds; closes the tickerplant/RDB gap | L | **H** — concurrency, backpressure, replay semantics, wire protocol | WAL/repl stream, bounded channel used by streaming SELECT | `src/sql/mod.rs`, `src/pg/mod.rs`, `src/repl/net.rs`, new tests — **Lane C** (split in-process API vs wire delivery to parallelise carefully) |
+| 4 | **RDB-like rolling in-memory view** tied to the subscription feed | Makes "recent ticks" a first-class query target rather than a whole-DB in-memory mode | M | M | Depends on #3 | `src/sql/catalog.rs`, `src/sql/exec.rs`, `tests/` — **Lane C** |
+| 5 | **GUID/UUID column type** (+ wire OID, sentinel) | Order/trade IDs are GUIDs in many venues; small but blocks realistic schemas | S–M | M — sentinel/wire/client parity | None | `src/types.rs`, `src/sql/plan.rs`, `src/pg/mod.rs`, `src/sql/pg_catalog_schema.rs`, new test — **Lane B** |
+| 6 | **DELETE parity polish**: `DELETE ... RETURNING`, docs correction for `docs/design/DELETE.md` | Owner hard requirement is met; this removes the remaining rough edge and the stale-doc trap | S | L | None | `src/sql/plan.rs`, `src/sql/exec.rs`, `src/pg/mod.rs`, `docs/design/DELETE.md` — **Lane A** (small, can follow #1/#2) |
+| 7 | **Moving and fill functions**: `mavg`/`msum`-style moving aggregates, `deltas`, `ratios`, `fills` (forward fill) | Everyday tick-data cleaning and signal work | S–M | L | With #2 | `src/sql/expr.rs`, `src/sql/plan.rs`, `src/sql/exec.rs` — **Lane A** |
+| 8 | **Reclaim deleted space** (DELETE design tasks 8/9, vacuum) | Deleted rows otherwise occupy disk and slow reads for good | M | M — crash safety, replication determinism | Background day sealing | `src/partition.rs`, `src/repl/apply.rs` — **Lane D** |
+| 9 | **Column compression** for closed partitions | kdb+ offers it and tick history is large | L | **H** — on-disk format, mmap read path | #8 (same rewrite path) | `src/table.rs`, `src/partition.rs`, `src/cluster.rs` — **Lane D** |
+
+Notes on "needed for v1": #1 and #3 are the two explicit owner requirements not
+met today. #2 and #5 are small capability gaps that make financial schemas and
+queries natural. #4 is included because "intraday plus historical" implies a
+live recent-data tier; if the owner considers the existing open partition +
+in-memory mode sufficient, drop #4 (see owner questions). #6 is optional
+polish but the stale design doc should be corrected regardless.
+
+DELETE statements are present and broadly tested. What remains is the
+`RETURNING` variant, documentation, read speed with tombstones, and reclaiming
+space (#8).
+
+### Parallel lanes (v1)
+
+- **Lane A — query semantics:** items 1, 2, 6 (`plan.rs`/`exec.rs`/`expr.rs`). One owner or strict sequencing; all three edit the planner/executor.
+- **Lane B — type & wire surface:** item 5 (`types.rs`, `pg/`, catalog stubs). Disjoint from Lane A except `plan.rs` (coordinate the one-line type registration).
+- **Lane C — real-time feed:** items 3, 4 (`sql/mod.rs`, `pg/mod.rs`, `repl/net.rs`, `catalog.rs`). Disjoint from Lane A/B storage code; split the in-process subscription and wire-protocol halves to run in parallel.
+- **Lane D — storage:** items 8, 9, in that order.
+
+---
+
+## Later (not required for v1, listed so they are not mistaken for gaps)
+
+| Item | Status | Why later |
+|---|---|---|
+| Storage tiering (hot/warm/cold) | missing | Needs placement policy and ops tooling; daily partitions already give cheap range scans. |
+| Nested arrays / lists / dicts | missing | New `ColumnType` + `Value` + wire encoding; large blast radius (`types.rs`, `sql/value.rs`, `exec.rs`, `pg/`). |
+| Stored functions and user views | missing | Medium–large planner/catalog work (`plan.rs`, `catalog.rs`, `pg/`); scripts can live in client code for v1. |
+| `fby`, `piv`, `uj`/`pj`/`ej` sugar | partial/missing | Mostly planner sugar over `GROUP BY` + joins/conditional aggregation; low marginal value until core joins land. |
+| Correlated subqueries, recursive CTEs, `RIGHT`/`FULL` joins | missing | Substantial planner/executor work; not in the owner's named workload list. |
+| Cross-node query fan-out | missing | Depends on cluster speed investment, explicitly best effort for now. |
+| TLS, multi-user/privileges, separate admin credential | missing/partial | `docs/SECURITY.md` marks TLS out of scope for v1; trusted-network deployment assumed. |
+
+---
+
+## Working assumptions
+
+Used unless the owner says otherwise:
+
+- The interface stays PostgreSQL SQL and wire protocol; no q or q IPC.
+- Subscriptions are delivered over a PostgreSQL connection (`LISTEN`-style),
+  not by a separate tickerplant process.
+- Window joins follow kdb+ `wj` and `wj1` semantics.
+- The open partition and `:memory:` mode serve recent data; no separate RDB
+  tier in v1 (item 4 waits for need).
+- GUID is in v1; nested arrays are later. TLS was already deferred by the owner.

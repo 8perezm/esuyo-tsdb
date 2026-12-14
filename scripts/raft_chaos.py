@@ -43,15 +43,13 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import psycopg  # noqa: E402
 from raft_nemesis import Nemesis  # noqa: E402
+import chaos_util as cu  # noqa: E402
 
-BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", r"C:\Users\miguel\.cargo\target")) / "release"  # Phase 7b: ESUYO_TARGET overrides cargo target dir (default legacy shared target)
-EXE = str(BIN_DIR / "esuyo-server.exe")
-GW_EXE = str(BIN_DIR / "esuyo-gateway.exe")
+# Resolved in main() from ESUYO_BIN / ESUYO_TARGET, no hard-coded .exe name.
+EXE = None
+GW_EXE = None
 
 NODE_IDS = [1, 2, 3]
-PG = {1: 26432, 2: 26532, 3: 26632}
-RAFT = {1: 26433, 2: 26533, 3: 26633}
-GW_PG = 26732
 
 SYMS = [f"SYM{i:02d}" for i in range(20)]
 BASE = datetime.datetime(2026, 12, 11, 0, 0, 0)
@@ -98,8 +96,9 @@ class Ingest(threading.Thread):
     """Inserts batches [next, ...) through the gateway until stop_at
     or the first error (outcome of that batch is then unknown)."""
 
-    def __init__(self, start_row, stop_at):
+    def __init__(self, start_row, stop_at, gw_port):
         super().__init__(daemon=True)
+        self.gw_port = gw_port
         self.next = start_row
         self.acked = start_row
         self.stop_at = stop_at
@@ -114,7 +113,7 @@ class Ingest(threading.Thread):
             try:
                 if c is None or c.closed:
                     c = psycopg.connect(
-                        f"host=127.0.0.1 port={GW_PG} user=esuyo "
+                        f"host=127.0.0.1 port={self.gw_port} user=esuyo "
                         f"dbname=esuyo connect_timeout=5",
                         autocommit=True,
                     )
@@ -142,12 +141,17 @@ class Chaos:
         self.sec = self.root / "secret.txt"
         self.dirs = {i: self.root / f"node{i}" for i in NODE_IDS}
         self.procs = {}  # node id -> Popen, plus "gateway"
+        # Free ports per run: several harnesses share this node.
+        p = cu.free_ports(7)
+        self.pg = {nid: p[i] for i, nid in enumerate(NODE_IDS)}
+        self.raft = {nid: p[3 + i] for i, nid in enumerate(NODE_IDS)}
+        self.gw_port = p[6]
         self.nem = Nemesis()
         for src in NODE_IDS:
             for dst in NODE_IDS:
                 if src != dst:
                     self.nem.add_edge(
-                        f"{src}->{dst}", "127.0.0.1", 0, "127.0.0.1", RAFT[dst]
+                        f"{src}->{dst}", "127.0.0.1", 0, "127.0.0.1", self.raft[dst]
                     )
         self.unavailability = []
 
@@ -157,33 +161,32 @@ class Chaos:
         args = [
             EXE,
             "--data-dir", str(self.dirs[nid]),
-            "--listen", f"127.0.0.1:{PG[nid]}",
+            "--listen", f"127.0.0.1:{self.pg[nid]}",
             "--auth", "trust",
             "--raft-id", str(nid),
-            "--raft-listen", f"127.0.0.1:{RAFT[nid]}",
+            "--raft-listen", f"127.0.0.1:{self.raft[nid]}",
             "--raft-election-timeout-ms", "1000-2000",
             "--raft-heartbeat-ms", "150",
             "--raft-read-mode", "readindex",
             "--cluster-secret-file", str(self.sec),
         ]
         for pid in NODE_IDS:
-            args += ["--raft-peer", f"{pid}=127.0.0.1:{PG[pid]}@127.0.0.1:{RAFT[pid]}"]
+            args += ["--raft-peer", f"{pid}=127.0.0.1:{self.pg[pid]}@127.0.0.1:{self.raft[pid]}"]
         for pid in NODE_IDS:
             if pid != nid:
                 args += [
                     "--raft-proxy-peer",
                     f"{pid}={self.nem.listen_addr(f'{nid}->{pid}')}",
                 ]
-        log = open(self.root / f"node{nid}.log", "ab")
-        p = subprocess.Popen(args, stdout=log, stderr=log)
+        p = cu.spawn(args, self.root / f"node{nid}.log")
         self.procs[nid] = p
-        self.wait_pg(PG[nid], f"node{nid}", proc=p)
+        self.wait_pg(self.pg[nid], f"node{nid}", proc=p)
         print(f"  started node {nid} pid={p.pid}")
 
     def start_gateway(self):
         args = [
             GW_EXE,
-            "--listen", f"127.0.0.1:{GW_PG}",
+            "--listen", f"127.0.0.1:{self.gw_port}",
             "--auth", "trust",
             "--backend-auth", "trust",
             "--backend-user", "esuyo",
@@ -193,11 +196,10 @@ class Chaos:
             "--wait-for-seq-timeout-ms", "5000",
         ]
         for nid in NODE_IDS:
-            args += ["--node", f"127.0.0.1:{PG[nid]}@127.0.0.1:{RAFT[nid]}"]
-        log = open(self.root / "gateway.log", "ab")
-        p = subprocess.Popen(args, stdout=log, stderr=log)
+            args += ["--node", f"127.0.0.1:{self.pg[nid]}@127.0.0.1:{self.raft[nid]}"]
+        p = cu.spawn(args, self.root / "gateway.log")
         self.procs["gateway"] = p
-        self.wait_pg(GW_PG, "gateway", proc=p)
+        self.wait_pg(self.gw_port, "gateway", proc=p)
         print(f"  started gateway pid={p.pid}")
 
     def wait_pg(self, port, name, proc=None):
@@ -225,17 +227,14 @@ class Chaos:
 
     def hard_kill(self, nid):
         p = self.procs[nid]
-        subprocess.run(["taskkill", "/F", "/PID", str(p.pid)], capture_output=True)
-        p.wait()
+        # Only the Popen we started (and its own process group on POSIX).
+        cu.terminate(p)
         print(f"  killed node {nid} (pid {p.pid})")
 
     def kill_all(self):
         for name, p in list(self.procs.items()):
-            if p.poll() is None:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(p.pid)], capture_output=True
-                )
-                print(f"  cleaned up {name} (pid {p.pid})")
+            cu.terminate(p)
+            print(f"  cleaned up {name} (pid {p.pid})")
 
     def alive(self, nid):
         p = self.procs.get(nid)
@@ -246,7 +245,7 @@ class Chaos:
     def admin_status(self, nid):
         cmd = [
             EXE, "admin",
-            "--addr", f"127.0.0.1:{RAFT[nid]}",
+            "--addr", f"127.0.0.1:{self.raft[nid]}",
             "status",
             "--cluster-secret-file", str(self.sec),
         ]
@@ -289,10 +288,10 @@ class Chaos:
             return cur.fetchall() if cur.description else []
 
     def pg_count(self, nid):
-        return self.pg_query(PG[nid], "SELECT count(*) FROM trades")[0][0]
+        return self.pg_query(self.pg[nid], "SELECT count(*) FROM trades")[0][0]
 
     def gw_count(self):
-        return self.pg_query(GW_PG, "SELECT count(*) FROM trades")[0][0]
+        return self.pg_query(self.gw_port, "SELECT count(*) FROM trades")[0][0]
 
     def wait_counts(self, want, timeout=60):
         deadline = time.time() + timeout
@@ -349,7 +348,7 @@ class Chaos:
         n = nid_or_port_count
         exp_px = round(sum(row(i)[2] for i in range(n)), 4)
         exp_qty = sum(row(i)[3] for i in range(n))
-        got = self.pg_query(PG[self.leader_of() or 1], "SELECT sum(px), sum(qty) FROM trades")[0]
+        got = self.pg_query(self.pg[self.leader_of() or 1], "SELECT sum(px), sum(qty) FROM trades")[0]
         assert abs(got[0] - exp_px) < 1e-6 * max(1, exp_px) and got[1] == exp_qty, (
             got, exp_px, exp_qty,
         )
@@ -359,7 +358,7 @@ class Chaos:
         while time.time() < deadline:
             try:
                 with psycopg.connect(
-                    f"host=127.0.0.1 port={GW_PG} user=esuyo dbname=esuyo "
+                    f"host=127.0.0.1 port={self.gw_port} user=esuyo dbname=esuyo "
                     f"connect_timeout=5",
                     autocommit=True,
                 ) as c:
@@ -372,7 +371,7 @@ class Chaos:
         raise SystemExit("CREATE TABLE via gateway never succeeded")
 
     def run_ingest(self, start, stop):
-        ing = Ingest(start, stop)
+        ing = Ingest(start, stop, self.gw_port)
         ing.start()
         ing.join(timeout=180)
         assert not ing.is_alive(), "ingest thread stuck"
@@ -394,7 +393,7 @@ class Chaos:
     def phase_leader_kill(self, acked):
         leader = self.wait_leader()
         print(f"[2] kill leader node{leader} mid-ingest (acked={acked})")
-        ing = Ingest(acked, acked + 2000)
+        ing = Ingest(acked, acked + 2000, self.gw_port)
         ing.start()
         time.sleep(self.rng.uniform(0.3, 1.2))
         t_kill = time.time()
@@ -409,7 +408,7 @@ class Chaos:
               f"(client acked {ing.acked})")
         # Resume; measure kill -> first acked batch on the new leader.
         target = settled + 1000
-        ing2 = Ingest(settled, target)
+        ing2 = Ingest(settled, target, self.gw_port)
         t_resume = time.time()
         ing2.start()
         while ing2.is_alive():
@@ -436,7 +435,7 @@ class Chaos:
         leader = self.wait_leader()
         print(f"[3] partition leader node{leader} away (acked={acked})")
         self.nem.partition(leader, NODE_IDS)
-        ing = Ingest(acked, acked + 500)
+        ing = Ingest(acked, acked + 500, self.gw_port)
         ing.start()
         new_leader = self.wait_leader(timeout=30, exclude={leader})
         print(f"    majority elected node{new_leader}")
@@ -458,7 +457,7 @@ class Chaos:
         followers = [n for n in NODE_IDS if n != leader]
         victim = self.rng.choice(followers)
         print(f"[4] kill follower node{victim} mid-ingest (acked={acked})")
-        ing = Ingest(acked, acked + 1000)
+        ing = Ingest(acked, acked + 1000, self.gw_port)
         ing.start()
         time.sleep(self.rng.uniform(0.3, 1.0))
         self.hard_kill(victim)
@@ -547,11 +546,24 @@ class Chaos:
 
 
 def main():
+    global EXE, GW_EXE
     ap = argparse.ArgumentParser(description="Phase 6a Raft chaos harness")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--self-test", action="store_true",
+                    help="inject the guarded faults and verify every detector fires; "
+                         "exits non-zero if any invariant can pass vacuously")
     args = ap.parse_args()
+    if args.self_test:
+        return cu.self_test()
+    EXE = cu.find_binary("server")
+    GW_EXE = cu.find_binary("gateway")
     Chaos(args.seed).run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main() or 0)
+    except Exception as e:
+        print(f"RAFT CHAOS VIOLATION: {e!r}", file=sys.stderr)
+        sys.exit(1)
