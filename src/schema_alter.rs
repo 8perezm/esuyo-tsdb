@@ -102,9 +102,10 @@ fn fault_checkpoint(point: u32) -> Result<()> {
     {
         if ALTER_FAULT_POINT.load(Ordering::SeqCst) == point {
             ALTER_FAULT_POINT.store(0, Ordering::SeqCst);
-            return Err(Error::Io(std::io::Error::other(format!(
-                "injected ALTER fault at checkpoint {point}"
-            ))));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected ALTER fault at checkpoint {point}"),
+            )));
         }
     }
     let _ = point;
@@ -2147,7 +2148,11 @@ fn publish_partition(
         )?;
         m.sync_all()?;
     }
-    sync_dir_best_effort(&built.tmp);
+    // Commit point: the completion marker travels with the rename,
+    // so its directory entry must be journaled before the flip can
+    // acknowledge the ALTER. Best-effort syncing here could lose the
+    // whole generation on power loss after ENOSPC.
+    crate::partition::sync_dir(&built.tmp)?;
     fault_checkpoint(ALTER_FAULT_AFTER_MARKER)?;
     let delta_elapsed = seg.elapsed();
     seg = std::time::Instant::now();
@@ -2189,14 +2194,17 @@ fn publish_partition(
             let file = OpenOptions::new().write(true).open(path)?;
             file.sync_all()?;
         }
-        sync_dir_best_effort(&built.tmp);
+        // The rename below is the commit point; its entries must be
+        // durable first, so surface a failed directory sync.
+        crate::partition::sync_dir(&built.tmp)?;
     }
 
     let fsync_elapsed = seg.elapsed();
     seg = std::time::Instant::now();
     let gen_name = next_generation_name(part_root);
     fs::rename(&built.tmp, part_root.join(&gen_name))?;
-    sync_dir_best_effort(part_root);
+    // Journal the generation rename before CURRENT can be flipped.
+    crate::partition::sync_dir(part_root)?;
     fault_checkpoint(ALTER_FAULT_PRE_FLIP)?;
     flip_current(part_root, &gen_name)?;
     fault_checkpoint(ALTER_FAULT_AFTER_FLIP)?;

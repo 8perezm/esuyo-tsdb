@@ -123,7 +123,8 @@ pub fn set_staging_sync_fault(on: bool) {
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     if SYNC_DIR_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected directory sync failure",
         )));
     }
@@ -144,7 +145,8 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 fn staging_sync_all(f: &File) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     if STAGING_SYNC_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected staging sync failure",
         )));
     }

@@ -917,9 +917,10 @@ pub(crate) fn delete_fault_checkpoint(point: u32) -> Result<()> {
     {
         if DELETE_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) == point {
             DELETE_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
-            return Err(Error::Io(std::io::Error::other(format!(
-                "injected DELETE fault at checkpoint {point}"
-            ))));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected DELETE fault at checkpoint {point}"),
+            )));
         }
     }
     #[cfg(not(any(test, feature = "fault-inject")))]

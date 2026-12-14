@@ -70,6 +70,8 @@ pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::{Database, RootLockGuard};
 pub use decimal::Decimal;
 pub use error::{Error, Result};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use ops::set_backup_sync_fault;
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
@@ -100,6 +102,8 @@ pub use sql::{
     TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH,
     TX_FAULT_MID_SEGMENT_RENAME,
 };
+#[cfg(any(test, feature = "fault-inject"))]
+pub use symbol::set_symbol_flush_fault;
 pub use symbol::{SharedSymbols, SymbolDictionary};
 pub use table::Table;
 #[cfg(any(test, feature = "fault-inject"))]

@@ -1275,7 +1275,16 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
-        EngineError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "53100",
+        // PostgreSQL's errcode_for_file_access() maps both ENOSPC
+        // (StorageFull) and EDQUOT (QuotaExceeded) to 53100 disk_full.
+        EngineError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            "53100"
+        }
         _ => "XX000",
     };
     err_info(code, e.to_string())
@@ -5353,6 +5362,13 @@ mod tests {
             ))),
             "53100",
             "ENOSPC surfaces as 53100 disk_full"
+        );
+        assert_eq!(
+            code_of(&EngineError::Io(std::io::Error::from(
+                std::io::ErrorKind::QuotaExceeded
+            ))),
+            "53100",
+            "EDQUOT surfaces as 53100 disk_full"
         );
         // Pre-existing neighbours stay put.
         assert_eq!(
