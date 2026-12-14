@@ -376,6 +376,15 @@ impl Engine {
             // state only (apply-driven tests use the follower path).
             return Ok(());
         }
+        if !is_disk {
+            // A mem engine has no table files to discover on open: ALL
+            // state (including CREATE TABLE) lives in the WAL. A disk
+            // engine resumes from its persisted applied watermark after
+            // discovering its tables; a mem engine must rebuild from
+            // seq 1 or every table is missing after a restart.
+            state.force_set_applied_persisted(0)?;
+            state.set_replay_scope(0, Default::default());
+        }
         if state.wal().is_none() {
             let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
             state.attach_wal(wal);

@@ -1089,9 +1089,20 @@ fn execute_delete(
     // fenced to a snapshot instead of applying bits to the wrong rows
     // (design §1.7/§8.4). The apply path owns that check.
     if handle.is_in_memory() {
-        return Err(Error::Unsupported(format!(
-            "DELETE FROM {table:?} is not available on in-memory tables yet"
-        )));
+        // In-memory tables have no bitmap files: the statement snapshot
+        // is a clone of the partition vectors, and publish filters them
+        // in place under one write hold (design §16). Keep this hunk
+        // small; the implementation lives in `execute_delete_mem`.
+        return execute_delete_mem(
+            engine,
+            &handle,
+            table,
+            where_expr,
+            referenced_cols,
+            dict,
+            now_ns,
+            stats,
+        );
     }
     let cancel = stats.cancel_token();
     // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
@@ -1453,6 +1464,298 @@ fn execute_delete(
         tag: "DELETE".to_string(),
         rows_affected: total_newly,
     })
+}
+
+/// Execute `DELETE` on an in-memory table (design §16).
+///
+/// The statement snapshot is a clone of the affected `MemColumn` vectors
+/// taken under one brief read hold; the predicate is evaluated over the
+/// clone with no lock held, so INSERT/COPY appends flow throughout. At
+/// publish one write hold rechecks the structural-rewrite generation
+/// (seal / ALTER / another DELETE moves it; appends do not), filters
+/// `[0, snapshot_end)` out of the *current* columns and keeps the append
+/// tail verbatim. A moved generation or a swapped table handle yields
+/// `SchemaChanged` (40001, retryable) — never a silently half-done delete.
+/// Replicated engines log one `DeleteCommit`; the apply path (followers
+/// and WAL replay) runs the same filtered publish.
+#[allow(clippy::too_many_arguments)]
+fn execute_delete_mem(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &ExecStats,
+) -> Result<QueryResult> {
+    use crate::partition::DeletedBitmap;
+    use crate::sql::catalog::MemColumn;
+
+    let mem = handle
+        .mem_table_arc()
+        .ok_or_else(|| Error::TypeError("internal: DELETE on a non-mem handle".into()))?;
+    let cancel = stats.cancel_token();
+    // Serialize DELETE vs DELETE; INSERT, COPY and SELECT never take it.
+    let _delete_lock = handle.delete_guard(cancel)?;
+    check_token(cancel)?;
+    let schema_version = handle.schema_version();
+    let designated = handle.designated_ts_index();
+
+    let pruning = prune_from_where(where_expr, designated, dict, now_ns);
+    let delete_zero = || QueryResult::Command {
+        tag: "DELETE".to_string(),
+        rows_affected: 0,
+    };
+    if pruning.unknown_symbol {
+        return Ok(delete_zero());
+    }
+    let dates: Vec<Date> = handle
+        .list_dates()?
+        .into_iter()
+        .filter(|d| date_in_pruning(*d, &pruning))
+        .collect();
+    if dates.is_empty() {
+        return Ok(delete_zero());
+    }
+
+    // Snapshot: clone under a brief read hold, pin the rewrite gen.
+    let gen = mem.rewrite_generation();
+    let snapshot = mem.clone_delete_snapshot(&dates);
+    delete_pause_after_snapshot(cancel, table);
+    check_token(cancel)?;
+
+    let txid = crate::Engine::new_tx_id();
+    let mut changes: Vec<(Date, usize, Vec<u8>)> = Vec::with_capacity(dates.len());
+    let mut total_newly: u64 = 0;
+    let schema = handle.schema();
+
+    for date in &dates {
+        let Some(cols) = snapshot.get(date) else {
+            continue;
+        };
+        let snapshot_end = cols.first().map_or(0, MemColumn::len);
+        if snapshot_end == 0 {
+            continue; // §5.2: nothing visible to delete
+        }
+        check_token(cancel)?;
+
+        // Whole-partition proof → empty bitmap (delete every row below
+        // the snapshot), no vector evaluation needed (§5.5).
+        if whole_partition_proof(where_expr, designated, *date, dict, now_ns) {
+            changes.push((*date, snapshot_end, Vec::new()));
+            total_newly += snapshot_end as u64;
+            continue;
+        }
+
+        let source = PartitionSource::Mem {
+            columns: cols,
+            row_count: snapshot_end,
+        };
+        let mut bm = DeletedBitmap::new(snapshot_end);
+        let mut newly = 0u64;
+        let mut start = 0usize;
+        while start < snapshot_end {
+            check_token(cancel)?;
+            let end = (start + CHUNK_ROWS).min(snapshot_end);
+            let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+            for &idx in referenced_cols {
+                let slice = source.column_slice(schema, idx)?;
+                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+            }
+            let chunk = ChunkView {
+                slices,
+                len: end - start,
+                deleted: None,
+                base_row: start,
+                dict,
+                now_ns,
+            };
+            let tri = match where_expr {
+                None => vec![1; end - start],
+                Some(expr) => eval_tri(expr, &chunk)?,
+            };
+            for (i, t) in tri.iter().enumerate() {
+                if *t == 1 {
+                    bm.set(start + i);
+                    newly += 1;
+                }
+            }
+            start = end;
+        }
+        if newly == 0 {
+            continue;
+        }
+        total_newly += newly;
+        changes.push((*date, snapshot_end, bm.as_bytes().to_vec()));
+    }
+
+    if total_newly == 0 {
+        return Ok(delete_zero());
+    }
+    check_token(cancel)?;
+
+    // Verify, inside the publish lock, that this handle is still the
+    // catalog's table and that ALTER did not move the schema version.
+    let verify = || -> Result<()> {
+        if handle.is_retired()
+            || !engine
+                .lookup_table(table)
+                .is_ok_and(|h| Arc::ptr_eq(&h, handle))
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} changed during DELETE; retry the statement"
+            )));
+        }
+        if handle.schema_version() != schema_version {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} is at schema version {} (expected {schema_version}); \
+                 retry the statement",
+                handle.schema_version()
+            )));
+        }
+        Ok(())
+    };
+
+    // Replicated modes: one durable DeleteCommit is the marker; the
+    // apply path (leader + followers + WAL replay) filters the columns.
+    if engine.replication().is_some() {
+        return commit_delete_mem_replicated(
+            engine,
+            handle,
+            table,
+            &changes,
+            txid,
+            schema_version,
+            now_ns,
+            total_newly,
+            cancel,
+            verify,
+        );
+    }
+
+    // Standalone: one generation-checked write hold publishes all dates.
+    if mem.publish_delete(schema, Some(gen), 0, &changes, verify)? {
+        Ok(QueryResult::Command {
+            tag: "DELETE".to_string(),
+            rows_affected: total_newly,
+        })
+    } else {
+        Err(Error::SchemaChanged(format!(
+            "table {table:?} layout changed during DELETE (seal/DELETE raced \
+             the scan); retry the statement"
+        )))
+    }
+}
+
+/// Replicated commit for a mem DELETE (design §16). The snapshot's
+/// generation and the catalog identity are rechecked under the transport
+/// write lock before the single `DeleteCommit` is logged; apply then
+/// filters the current columns under one write hold, preserving any tail
+/// appended after each `snapshot_end`.
+#[allow(clippy::too_many_arguments)]
+fn commit_delete_mem_replicated<F>(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    changes: &[(Date, usize, Vec<u8>)],
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    total_newly: u64,
+    cancel: Option<&CancelToken>,
+    verify: F,
+) -> Result<QueryResult>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let mem = handle
+        .mem_table_arc()
+        .ok_or_else(|| Error::TypeError("internal: mem DELETE without a mem table".into()))?;
+    let gen = mem.rewrite_generation();
+
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        verify()?;
+        if gen != mem.rewrite_generation() {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} layout changed during DELETE; retry the statement"
+            )));
+        }
+        check_token(cancel)?;
+        rt.propose_blocking(vec![delete_mem_record(
+            handle,
+            txid,
+            schema_version,
+            now_ns,
+            changes,
+        )])?;
+        return Ok(QueryResult::Command {
+            tag: "DELETE".to_string(),
+            rows_affected: total_newly,
+        });
+    }
+
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    verify()?;
+    if gen != mem.rewrite_generation() {
+        return Err(Error::SchemaChanged(format!(
+            "table {table:?} layout changed during DELETE; retry the statement"
+        )));
+    }
+    check_token(cancel)?;
+    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+    let rec = engine.log_and_apply_locked(delete_mem_record(
+        handle,
+        txid,
+        schema_version,
+        now_ns,
+        changes,
+    ))?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(QueryResult::Command {
+        tag: "DELETE".to_string(),
+        rows_affected: total_newly,
+    })
+}
+
+fn delete_mem_record(
+    handle: &Arc<TableHandle>,
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    changes: &[(Date, usize, Vec<u8>)],
+) -> crate::repl::RecordKind {
+    use crate::repl::DeletePartitionCommit;
+    let partitions: Vec<DeletePartitionCommit> = changes
+        .iter()
+        .map(|(date, snapshot_end, bitmap)| DeletePartitionCommit {
+            date: *date,
+            layout: crate::partition::LayoutDesc::default(),
+            snapshot_end: *snapshot_end as u64,
+            deleted_count: if bitmap.is_empty() {
+                *snapshot_end as u64
+            } else {
+                // The bitmap was just built; popcount validates cheaply.
+                crate::partition::DeletedBitmap::from_bytes(bitmap.clone(), *snapshot_end)
+                    .map_or(0, |b| b.popcount() as u64)
+            },
+            bitmap: bitmap.clone(),
+        })
+        .collect();
+    crate::repl::RecordKind::DeleteCommit {
+        txid,
+        table: handle.name().to_string(),
+        schema_version,
+        now_ns,
+        partitions,
+    }
 }
 
 /// Best-effort removal of the bitmap files superseded by a committed
@@ -25044,7 +25347,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_replicated_succeeds_mem_still_unsupported() {
+    fn delete_replicated_and_mem_succeeds() {
         // Manual WAL (a server with a data directory) is supported:
         // the DELETE commits as one WAL record and survives replay.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -25065,17 +25368,18 @@ mod tests {
         assert!(tomb_scan_nums(&reopened, "SELECT px FROM t").is_empty());
         drop(reopened);
 
-        // In-memory engine: Unsupported (task 11 owns mem).
+        // In-memory engine: DELETE now works (design task 11).
         let mem = crate::Engine::in_memory();
         tomb_ok(&mem, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
         tomb_ok(&mem, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");
-        let err = mem
-            .execute("DELETE FROM t")
-            .expect_err("mem DELETE must refuse");
-        assert!(
-            matches!(err, Error::Unsupported(ref m) if m.contains("in-memory")),
-            "expected in-memory Unsupported, got {err:?}"
-        );
+        match mem.execute("DELETE FROM t").expect("mem DELETE") {
+            crate::QueryResult::Command { tag, rows_affected } => {
+                assert_eq!(tag, "DELETE");
+                assert_eq!(rows_affected, 1);
+            }
+            other => panic!("unexpected DELETE result: {other:?}"),
+        }
+        assert!(tomb_scan_nums(&mem, "SELECT px FROM t").is_empty());
     }
 
     #[test]
