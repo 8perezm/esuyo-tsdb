@@ -202,6 +202,11 @@ pub enum Error {
     /// constraint (design decision D9, §10.8). Surfaced as SQLSTATE `23502`.
     #[error("not-null constraint: {0}")]
     NotNull(String),
+
+    /// `currval` was called for a sequence this session has not advanced
+    /// with `nextval` (design §10.6). Surfaced as SQLSTATE `55000`.
+    #[error("currval of sequence {0} is not yet defined in this session")]
+    SeqUndefined(String),
 }
 
 /// Convenience alias used throughout the crate.

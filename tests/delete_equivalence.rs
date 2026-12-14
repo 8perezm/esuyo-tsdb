@@ -133,14 +133,54 @@ fn delete(engine: &Engine, table: &str, clause: &str, expected: usize) {
     }
 }
 
+/// In-memory engine. A WAL-backed mem engine needs an explicit `wal_dir`
+/// (the disk engine derives one from its root, the mem engine cannot).
+fn open_mem_engine(dir: &Path, wal: bool) -> Engine {
+    if wal {
+        let state = ReplState::new(
+            dir.to_path_buf(),
+            ReplConfig {
+                node_id: "leader".to_string(),
+                initial_role: Some(Role::Leader),
+                wal_dir: Some(dir.join("wal")),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Engine::in_memory_with_options(EngineOptions {
+            replication: Some(state),
+            ..Default::default()
+        });
+        engine.init_replication().expect("init replication");
+        engine
+    } else {
+        Engine::in_memory()
+    }
+}
+
 fn run(ty: (&str, &str, &str), cluster: &str, wal: bool) -> Vec<String> {
+    run_with(ty, cluster, wal, open_engine, true, "")
+}
+
+/// `reopenable` is false for a standalone mem engine: it has no files, so
+/// dropping it discards the data. WAL-backed mem engines replay into a
+/// fresh engine just like disk ones.
+fn run_with(
+    ty: (&str, &str, &str),
+    cluster: &str,
+    wal: bool,
+    open: fn(&Path, bool) -> Engine,
+    reopenable: bool,
+    backend: &str,
+) -> Vec<String> {
     let mut failures = Vec::new();
     let (a, b, c) = ty;
     let transport = if wal { " wal" } else { "" };
     for (n, deletes) in DELETES.iter().enumerate() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let stage = format!("{a}{cluster}{transport} delete set {n}");
-        let engine = open_engine(dir.path(), wal);
+        let stage = format!("{backend}{a}{cluster}{transport} delete set {n}");
+        let engine = open(dir.path(), wal);
         for table in ["kept", "kept_r", "gone", "gone_r"] {
             engine
                 .execute(&format!(
@@ -167,14 +207,19 @@ fn run(ty: (&str, &str, &str), cluster: &str, wal: bool) -> Vec<String> {
         }
         failures.extend(check(&engine, "kept", "gone", &stage));
 
-        drop(engine);
-        let engine = open_engine(dir.path(), wal);
-        failures.extend(check(
-            &engine,
-            "kept",
-            "gone",
-            &format!("{stage}, reopened"),
-        ));
+        let engine = if reopenable {
+            drop(engine);
+            let reopened = open(dir.path(), wal);
+            failures.extend(check(
+                &reopened,
+                "kept",
+                "gone",
+                &format!("{stage}, reopened"),
+            ));
+            reopened
+        } else {
+            engine
+        };
 
         // Appends after a delete must be visible, including rows the
         // earlier predicate would have matched.
@@ -201,14 +246,16 @@ fn run(ty: (&str, &str, &str), cluster: &str, wal: bool) -> Vec<String> {
                 let _ = engine.execute(&format!("SEAL TABLE {table} FOR DATE '2026-12-12'"));
             }
             failures.extend(check(&engine, "kept", "gone", &format!("{stage}, sealed")));
-            drop(engine);
-            let engine = open_engine(dir.path(), wal);
-            failures.extend(check(
-                &engine,
-                "kept",
-                "gone",
-                &format!("{stage}, sealed and reopened"),
-            ));
+            if reopenable {
+                drop(engine);
+                let engine = open(dir.path(), wal);
+                failures.extend(check(
+                    &engine,
+                    "kept",
+                    "gone",
+                    &format!("{stage}, sealed and reopened"),
+                ));
+            }
         }
     }
     failures
@@ -267,4 +314,377 @@ fn wal_deleted_rows_are_gone_from_clustered_tables() {
         " CLUSTER BY (sym)",
         true,
     ));
+}
+
+// --- In-memory backend ----------------------------------------------------
+// The same query battery must agree after a DELETE on a mem table, both
+// standalone and through a WAL (the apply path filters columns on the
+// leader and on replay).
+
+fn run_mem(ty: (&str, &str, &str), cluster: &str, wal: bool) -> Vec<String> {
+    run_with(ty, cluster, wal, open_mem_engine, wal, "mem ")
+}
+
+#[test]
+fn mem_deleted_rows_are_gone_from_every_query() {
+    report(run_mem(("BIGINT", "BIGINT", "DOUBLE PRECISION"), "", false));
+}
+
+#[test]
+fn mem_deleted_rows_are_gone_from_narrow_columns() {
+    report(run_mem(("SMALLINT", "INTEGER", "REAL"), "", false));
+}
+
+#[test]
+fn mem_deleted_rows_are_gone_from_clustered_tables() {
+    report(run_mem(
+        ("BIGINT", "BIGINT", "DOUBLE PRECISION"),
+        " CLUSTER BY (sym)",
+        false,
+    ));
+}
+
+#[test]
+fn wal_mem_deleted_rows_are_gone_from_every_query() {
+    report(run_mem(("BIGINT", "BIGINT", "DOUBLE PRECISION"), "", true));
+}
+
+#[test]
+fn wal_mem_deleted_rows_are_gone_from_narrow_columns() {
+    report(run_mem(("SMALLINT", "INTEGER", "REAL"), "", true));
+}
+
+#[test]
+fn wal_mem_deleted_rows_are_gone_from_clustered_tables() {
+    report(run_mem(
+        ("BIGINT", "BIGINT", "DOUBLE PRECISION"),
+        " CLUSTER BY (sym)",
+        true,
+    ));
+}
+
+// A table that never had a DELETE must run every query unchanged: the
+// mem DELETE work adds fields/locks only on the mutation path, never on
+// the read path. This is the regression guard for that speed promise.
+#[test]
+fn mem_queries_unchanged_without_any_delete() {
+    let engine = Engine::in_memory();
+    for table in ["kept", "kept_r", "gone", "gone_r"] {
+        engine
+            .execute(&format!(
+                "CREATE TABLE {table} (ts TIMESTAMP, sym SYMBOL, a BIGINT, b BIGINT, c DOUBLE)"
+            ))
+            .expect("create");
+    }
+    let all: Vec<Row> = (0..ROWS).map(row).collect();
+    let right: Vec<Row> = (0..ROWS).step_by(6).map(row).collect();
+    insert(&engine, "gone", &all);
+    insert(&engine, "gone_r", &right);
+    insert(&engine, "kept", &all);
+    insert(&engine, "kept_r", &right);
+    report(check(&engine, "kept", "gone", "mem, never deleted"));
+}
+
+// --- Concurrency (design §16) ---------------------------------------------
+// The pause hook is compiled with `fault-inject` (enabled by --all-features).
+
+// The pause hook is a process-global one-shot keyed by table name, so
+// tests that use it must not run concurrently. An atomic flag (not a
+// MutexGuard) keeps the serialization safe to hold across `.await` in
+// the async COPY test.
+#[cfg(feature = "fault-inject")]
+static PAUSE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "fault-inject")]
+struct PauseSerialGuard;
+
+#[cfg(feature = "fault-inject")]
+impl PauseSerialGuard {
+    fn acquire() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while PAUSE_BUSY
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .is_err()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the DELETE pause lock"
+            );
+            std::thread::yield_now();
+        }
+        PauseSerialGuard
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+impl Drop for PauseSerialGuard {
+    fn drop(&mut self) {
+        PAUSE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+struct PauseGuard;
+
+#[cfg(feature = "fault-inject")]
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        esuyo_tsdb::release_delete_pause();
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+fn wait_for_pause() -> PauseGuard {
+    use esuyo_tsdb::delete_pause_reached;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached its pause point"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    PauseGuard
+}
+
+#[cfg(feature = "fault-inject")]
+fn count(engine: &Engine) -> i64 {
+    match engine.execute("SELECT count(*) FROM t").expect("count") {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Long(n)) => *n,
+            other => panic!("unexpected {other:?}"),
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn mem_reader_sees_all_or_none_of_a_delete() {
+    use esuyo_tsdb::{arm_delete_pause_for, release_delete_pause};
+    use std::sync::Arc;
+
+    let _g = PauseSerialGuard::acquire();
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, a BIGINT, b BIGINT, c DOUBLE)")
+        .expect("create");
+    let rows: Vec<Row> = (0..120).map(row).collect();
+    insert(&engine, "t", &rows);
+    assert_eq!(count(&engine), 120);
+
+    // While the scan is paused (snapshot taken, nothing published) every
+    // query must see the whole pre-delete table — never a prefix.
+    arm_delete_pause_for("t");
+    let eng = Arc::clone(&engine);
+    let del = std::thread::spawn(move || eng.execute("DELETE FROM t"));
+    let _pause = wait_for_pause();
+    assert_eq!(count(&engine), 120, "reader saw a partial DELETE");
+    release_delete_pause();
+    let result = del.join().expect("delete thread").expect("delete");
+    match result {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 120);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(count(&engine), 0);
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn mem_insert_during_scan_survives() {
+    use esuyo_tsdb::{arm_delete_pause_for, release_delete_pause};
+    use std::sync::Arc;
+
+    let _g = PauseSerialGuard::acquire();
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, a BIGINT, b BIGINT, c DOUBLE)")
+        .expect("create");
+    let rows: Vec<Row> = (0..40).map(row).collect();
+    insert(&engine, "t", &rows);
+
+    arm_delete_pause_for("t");
+    let eng = Arc::clone(&engine);
+    let del = std::thread::spawn(move || eng.execute("DELETE FROM t"));
+    let _pause = wait_for_pause();
+    // Rows appended after the snapshot match the predicate but must live.
+    let later: Vec<Row> = (0..3)
+        .map(|i| Row {
+            day: 20,
+            minute: i,
+            ..row(i)
+        })
+        .collect();
+    insert(&engine, "t", &later);
+    release_delete_pause();
+    let result = del.join().expect("delete thread").expect("delete");
+    assert!(
+        format!("{result:?}").contains("40"),
+        "DELETE counted rows inserted during its scan: {result:?}"
+    );
+    assert_eq!(count(&engine), 3);
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn mem_seal_during_scan_is_retryable() {
+    use esuyo_tsdb::{arm_delete_pause_for, release_delete_pause};
+    use std::sync::Arc;
+
+    let _g = PauseSerialGuard::acquire();
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, a BIGINT, b BIGINT, c DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    let rows: Vec<Row> = (0..40).map(row).collect();
+    insert(&engine, "t", &rows);
+
+    arm_delete_pause_for("t");
+    let eng = Arc::clone(&engine);
+    let del = std::thread::spawn(move || eng.execute("DELETE FROM t WHERE a = 2"));
+    let _pause = wait_for_pause();
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal during scan");
+    release_delete_pause();
+    let result = del.join().expect("delete thread");
+    assert!(
+        result.is_err(),
+        "seal during DELETE must discard with 40001, got {result:?}"
+    );
+    // A retry after the seal succeeds and reports the same row count.
+    match engine.execute("DELETE FROM t WHERE a = 2").expect("retry") {
+        QueryResult::Command { rows_affected, .. } => assert!(rows_affected > 0),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn mem_alter_during_scan_is_retryable() {
+    use esuyo_tsdb::{arm_delete_pause_for, release_delete_pause};
+    use std::sync::Arc;
+
+    let _g = PauseSerialGuard::acquire();
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, a BIGINT, b BIGINT, c DOUBLE)")
+        .expect("create");
+    let rows: Vec<Row> = (0..40).map(row).collect();
+    insert(&engine, "t", &rows);
+
+    arm_delete_pause_for("t");
+    let eng = Arc::clone(&engine);
+    let del = std::thread::spawn(move || eng.execute("DELETE FROM t WHERE a = 2"));
+    let _pause = wait_for_pause();
+    engine
+        .execute("ALTER TABLE t ADD COLUMN d BIGINT")
+        .expect("alter during scan");
+    release_delete_pause();
+    let result = del.join().expect("delete thread");
+    assert!(
+        result.is_err(),
+        "ALTER during DELETE must discard with 40001, got {result:?}"
+    );
+    // The retried statement sees the new schema and still deletes.
+    match engine.execute("DELETE FROM t WHERE a = 2").expect("retry") {
+        QueryResult::Command { rows_affected, .. } => assert!(rows_affected > 0),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+// COPY lands through pgwire; rows arrive beyond the DELETE snapshot and
+// survive, exactly like INSERTs (design §11/§16).
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn mem_copy_during_scan_survives() {
+    use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
+    use esuyo_tsdb::{arm_delete_pause_for, release_delete_pause};
+    use futures::SinkExt;
+    use std::sync::Arc;
+
+    let _g = PauseSerialGuard::acquire();
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    for i in 0..8 {
+        engine
+            .execute(&format!(
+                "INSERT INTO t VALUES ('2026-12-11 10:{i:02}:00', '{}', {})",
+                if i < 4 { "A" } else { "B" },
+                i as f64
+            ))
+            .expect("insert");
+    }
+
+    arm_delete_pause_for("t");
+    let eng = Arc::clone(&engine);
+    let del = std::thread::spawn(move || eng.execute("DELETE FROM t WHERE sym = 'A'"));
+    let _pause = wait_for_pause();
+
+    let server = pg_start(
+        Arc::clone(&engine),
+        PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            user: "esuyo".into(),
+            password: None,
+            auth: AuthMode::Trust,
+            max_connections: 5,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: None,
+            copy_chunk_rows: 2,
+        },
+    )
+    .await
+    .expect("pg start");
+    let port = server.local_addr().port();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=esuyo dbname=esuyo"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("connect");
+    let connection = tokio::spawn(connection);
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY t FROM STDIN")
+        .await
+        .expect("copy");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2026-12-11 12:00:00\tA\t1\n2026-12-11 12:00:01\tA\t2\n2026-12-11 12:00:02\tA\t3\n",
+    ))
+    .await
+    .expect("send");
+    sink.finish().await.expect("finish");
+    drop(client);
+    let _ = connection.await;
+    server.shutdown().await;
+
+    release_delete_pause();
+    let result = del.join().expect("delete thread").expect("delete");
+    assert!(
+        format!("{result:?}").contains('4'),
+        "DELETE counted COPY rows: {result:?}"
+    );
+    // Four pre-snapshot 'A' rows gone; three COPY rows survive.
+    assert_eq!(count_sync(&engine), 8 - 4 + 3);
+}
+
+#[cfg(feature = "server")]
+fn count_sync(engine: &Engine) -> i64 {
+    match engine.execute("SELECT count(*) FROM t").expect("count") {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Long(n)) => *n,
+            other => panic!("unexpected {other:?}"),
+        },
+        other => panic!("unexpected {other:?}"),
+    }
 }

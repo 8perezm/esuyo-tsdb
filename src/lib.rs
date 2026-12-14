@@ -70,6 +70,8 @@ pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::{Database, RootLockGuard};
 pub use decimal::Decimal;
 pub use error::{Error, Result};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use ops::set_backup_sync_fault;
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
@@ -88,15 +90,21 @@ pub use schema_alter::{
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::{
-    arm_delete_pause_for, delete_fault_checkpoint_disarm, delete_pause_reached,
-    release_delete_pause, set_delete_fault, set_tx_fault,
+    arm_delete_pause_for, arm_snapshot_pause_for, delete_fault_checkpoint_disarm,
+    delete_pause_reached, release_delete_pause, release_snapshot_pause, set_delete_fault,
+    set_tx_fault, snapshot_pause_reached,
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
-    SymSnapshot, TxOutcome, Value, DELETE_FAULT_AFTER_LOG, DELETE_FAULT_BEFORE_LOG,
-    TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY, TX_FAULT_AFTER_PUBLISH_MOVES,
-    TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
+    SymSnapshot, TxOutcome, Value, DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL,
+    DELETE_FAULT_AFTER_LOG, DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING,
+    DELETE_FAULT_BEFORE_APPLY_PUBLISH, DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG,
+    DELETE_FAULT_BETWEEN_FLIPS, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
+    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH,
+    TX_FAULT_MID_SEGMENT_RENAME,
 };
+#[cfg(any(test, feature = "fault-inject"))]
+pub use symbol::set_symbol_flush_fault;
 pub use symbol::{SharedSymbols, SymbolDictionary};
 pub use table::Table;
 #[cfg(any(test, feature = "fault-inject"))]

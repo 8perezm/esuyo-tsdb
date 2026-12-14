@@ -1,0 +1,122 @@
+//! Upgrade compatibility: data written by an earlier build must open
+//! unchanged with the current one, and the current build must be able to
+//! keep writing to it. The cross-build matrix is exercised against real
+//! older binaries on the Linux test node (see docs/OPERATIONS.md); these
+//! small, self-contained tests guard the on-disk contract itself so a
+//! future format change cannot silently break it.
+
+use std::fs;
+use std::path::Path;
+
+use esuyo_tsdb::{parse_schema_file_text, Batch, ColumnData, ColumnType, Database, Date};
+
+/// Write a minimal pre-v2 data directory: one `name:type` line per column,
+/// no `#table`/`#version` headers and no typmods, exactly as early builds
+/// wrote it. Column files are flat little-endian and the symbol dictionary
+/// is one symbol per line.
+fn write_old_dir(root: &Path) {
+    fs::create_dir_all(root.join("2026.12.11/t")).expect("dirs");
+    fs::write(root.join("sym"), "AAA\nBBB\n").expect("sym");
+    fs::write(
+        root.join("2026.12.11/t/.schema"),
+        "ts:timestamp\nsym:symbol\npx:float\n",
+    )
+    .expect("schema");
+    let ts = [1_700_000_000_000_000_000i64, 1_700_000_001_000_000_000i64];
+    let sym = [0u32, 1u32];
+    let px = [1.5f64, 2.5f64];
+    let bytes: Vec<u8> = ts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::write(root.join("2026.12.11/t/ts"), bytes).expect("ts");
+    let bytes: Vec<u8> = sym.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::write(root.join("2026.12.11/t/sym"), bytes).expect("sym col");
+    let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::write(root.join("2026.12.11/t/px"), bytes).expect("px");
+}
+
+#[test]
+fn pre_v2_data_dir_opens_and_keeps_writing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    write_old_dir(&root);
+    let date = Date::new(2026, 12, 11).expect("date");
+
+    {
+        let db = Database::open(&root).expect("open old dir");
+        let table = db.table("t").expect("table t");
+        let part = table.partition(date).expect("partition");
+        assert_eq!(part.row_count().expect("row count"), 2);
+        assert_eq!(part.float_column("px").expect("px"), &[1.5f64, 2.5f64]);
+        assert_eq!(part.symbol_column("sym").expect("sym"), &[0u32, 1u32]);
+        assert_eq!(db.symbol(0).as_deref(), Some("AAA"));
+        assert_eq!(db.symbol(1).as_deref(), Some("BBB"));
+
+        // Keep writing to the old-format directory with the new build.
+        let mut table = table;
+        table
+            .append(
+                date,
+                Batch::new(vec![
+                    ColumnData::Timestamp(vec![1_700_000_002_000_000_000]),
+                    ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+                    ColumnData::Float(vec![3.5]),
+                ]),
+            )
+            .expect("append to old dir");
+        table.flush().expect("flush");
+    }
+
+    // Reopen after the write: all three rows must be visible and correct.
+    let db = Database::open(&root).expect("reopen");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date).expect("partition");
+    assert_eq!(part.row_count().expect("row count"), 3);
+    assert_eq!(part.float_column("px").expect("px").len(), 3);
+}
+
+#[test]
+fn old_schema_text_variants_parse_without_typmod() {
+    // Pure v1: no headers, no ids.
+    let v1 = parse_schema_file_text("ts:timestamp\nsym:symbol\npx:float\n").expect("v1");
+    assert_eq!(v1.table_id, None);
+    assert_eq!(v1.version, 1);
+    assert_eq!(v1.columns.len(), 3);
+    assert_eq!(v1.columns[2].ty, ColumnType::Float);
+    assert_eq!(v1.columns[0].id, 1);
+
+    // v2 headers with explicit ids but no typmod: as earlier builds wrote.
+    let v2 = parse_schema_file_text(
+        "#table 42\n#version 1\nts:timestamp#1\namt:numeric#2\nsym:symbol#3\n",
+    )
+    .expect("v2 no typmod");
+    assert_eq!(v2.table_id, Some(42));
+    assert_eq!(v2.version, 1);
+    assert_eq!(v2.columns[1].ty, ColumnType::Numeric);
+    assert_eq!(v2.columns[1].id, 2);
+
+    // Unknown `#` comment lines are ignored (forward compatibility).
+    let commented =
+        parse_schema_file_text("#some future header\nts:timestamp\npx:float\n").expect("comment");
+    assert_eq!(commented.columns.len(), 2);
+}
+
+#[test]
+fn repl_state_missing_new_fields_defaults_to_full_replay() {
+    // `.repl_state` written by an earlier build: it has no `synced_seq`,
+    // `needs_snapshot_seq` or `needs_snapshot_reason` fields. The current
+    // build must default those to zero (full WAL replay, no fence).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    fs::write(
+        root.join(".repl_state"),
+        "mode=manual\nrole=leader\nterm=3\nnode_id=old-leader\n\
+         applied_seq=12\nlast_write_seq=12\nleader=\n",
+    )
+    .expect("state");
+    let state = esuyo_tsdb::ReplState::new(root, Default::default()).expect("reopen state");
+    assert_eq!(state.applied_seq(), 12);
+    assert!(!state.needs_snapshot());
+    assert!(
+        state.is_write_allowed(),
+        "a persisted leader stays writable"
+    );
+}

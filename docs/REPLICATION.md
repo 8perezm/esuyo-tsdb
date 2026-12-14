@@ -181,14 +181,18 @@ allocating the frame buffer (and, for secure frames, a
 minimum-length check first); handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
-and increase by exactly one per frame. `PROTO_VERSION = 2`. All multi-byte integers in payloads
-are LE. **Protocol v2 is a stop-all upgrade from v1** (which
-authenticated only the client, once, and then relied on the WAL
-CRC): there is no rolling compatibility and no downgrade — a node
-with a cluster secret refuses v1/unauthenticated peers with an
-error naming the expected protocol version, and a secret-holding
-client refuses a server that cannot prove the secret. Upgrade
-every node, the gateway and admin clients together.
+and increase by exactly one per frame. `PROTO_VERSION = 3`. All multi-byte integers in payloads
+are LE. **Protocol v3 is a stop-all upgrade from v2** (which was
+itself a stop-all upgrade from v1, where only the client was
+authenticated and frames relied on the WAL CRC). v2 followers
+silently skipped WAL record kinds 17/18 and numeric data tags 8/9
+they could not decode, leaving them diverged while they kept ACKing;
+v3 refuses those peers at the handshake instead. There is no
+rolling compatibility and no downgrade — a node refuses any peer
+advertising another protocol version with an error naming the
+expected version, and a secret-holding client refuses a server
+that cannot prove the secret. Upgrade every node, the gateway and
+admin clients together.
 
 | type | name | payload |
 |---|---|---|

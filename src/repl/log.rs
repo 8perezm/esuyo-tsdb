@@ -137,6 +137,9 @@ struct WalInner {
     /// as if durable, and `synced_seq` must not advance past the
     /// failed sync.
     sync_error: Option<String>,
+    /// Kind of the I/O error behind `sync_error`/`broken`, so later
+    /// callers report the same cause (disk full or otherwise).
+    fail_kind: Option<std::io::ErrorKind>,
     /// Bumped by truncate/reset so a concurrently finishing fsync does
     /// not advance `synced_seq` past a seq written after the truncation.
     sync_generation: u64,
@@ -156,6 +159,13 @@ struct WalInner {
     /// segment tail: every further append fails until the WAL is
     /// truncated/reset or reopened (reopen truncates the torn tail).
     broken: Option<String>,
+}
+
+impl WalInner {
+    /// Kind of the sticky I/O failure.
+    fn kind(&self) -> std::io::ErrorKind {
+        self.fail_kind.unwrap_or(std::io::ErrorKind::Other)
+    }
 }
 
 /// Bit 7 of the frame kind byte: set on every format-version-2 frame.
@@ -427,6 +437,7 @@ impl Wal {
                 synced_seq: last_seq,
                 sync_in_flight: false,
                 sync_error: None,
+                fail_kind: None,
                 sync_generation: 0,
                 closed: false,
                 fault_fsync: false,
@@ -483,7 +494,8 @@ impl Wal {
                 // believing unsynced data is durable). The error is
                 // recorded sticky and surfaced to waiters instead.
                 let sync_result: std::result::Result<(), std::io::Error> = if fault {
-                    Err(std::io::Error::other(
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
                         "injected fsync failure (fault_fsync)",
                     ))
                 } else {
@@ -511,6 +523,7 @@ impl Wal {
                     }
                     Err(e) => {
                         if g.sync_generation == generation && g.sync_error.is_none() {
+                            g.fail_kind = Some(e.kind());
                             g.sync_error = Some(e.to_string());
                         }
                     }
@@ -605,6 +618,10 @@ impl Wal {
         // (reopen discards a zero-length trailing segment).
         if let Err(e) = crate::partition::sync_dir(&g.dir) {
             let msg = format!("wal segment creation dir sync failed: {e}");
+            g.fail_kind = Some(match &e {
+                Error::Io(io) => io.kind(),
+                _ => std::io::ErrorKind::Other,
+            });
             g.broken = Some(msg.clone());
             g.sync_error = Some(msg);
             g.writer = Some(file);
@@ -695,17 +712,19 @@ impl Wal {
                 return Ok(());
             }
             if g.fault_fsync {
-                return Err(Error::Io(std::io::Error::other(
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
                     "injected fsync failure (fault_fsync)",
                 )));
             }
             if let Some(m) = &g.broken {
-                return Err(Error::Io(std::io::Error::other(m.clone())));
+                return Err(Error::Io(std::io::Error::new(g.kind(), m.clone())));
             }
             if let Some(m) = &g.sync_error {
-                return Err(Error::Io(std::io::Error::other(format!(
-                    "wal fsync failed: {m}"
-                ))));
+                return Err(Error::Io(std::io::Error::new(
+                    g.kind(),
+                    format!("wal fsync failed: {m}"),
+                )));
             }
             if g.closed {
                 return Err(Error::Repl("wal closed while waiting for sync".to_string()));
@@ -775,7 +794,7 @@ impl Wal {
         inline_always_sync: bool,
     ) -> Result<()> {
         if let Some(m) = &g.broken {
-            return Err(Error::Io(std::io::Error::other(m.clone())));
+            return Err(Error::Io(std::io::Error::new(g.kind(), m.clone())));
         }
         let frame = encode_frame(record)?;
         let frame_len = frame.len() as u64;
@@ -793,7 +812,8 @@ impl Wal {
             // can slip past the unsynced sealed segment either.
             if let Some(mut w) = g.writer.take() {
                 let sync_res: std::io::Result<()> = if g.fault_fsync || g.fault_rotation_fsync {
-                    Err(std::io::Error::other(
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
                         "injected fsync failure (rotation sync)",
                     ))
                 } else {
@@ -805,6 +825,7 @@ impl Wal {
                     }
                     Err(e) => {
                         let msg = e.to_string();
+                        g.fail_kind = Some(e.kind());
                         g.sync_error = Some(format!("wal segment rotation sync failed: {msg}"));
                         g.broken = Some(format!("wal segment rotation sync failed: {msg}"));
                         g.writer = Some(w);
@@ -842,6 +863,7 @@ impl Wal {
                 Ok(())
             })();
             if let Err(rb) = recovered {
+                g.fail_kind = Some(e.kind());
                 g.broken = Some(format!(
                     "wal write failed ({msg}); segment tail rollback to {offset} also failed ({rb})"
                 ));
@@ -872,7 +894,8 @@ impl Wal {
         match g.config.sync {
             WalSync::Always => {
                 if g.fault_fsync {
-                    return Err(Error::Io(std::io::Error::other(
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
                         "injected fsync failure (fault_fsync)",
                     )));
                 }
@@ -1008,7 +1031,8 @@ impl Wal {
     pub fn sync(&self) -> Result<()> {
         let mut g = self.lock();
         if g.fault_fsync {
-            return Err(Error::Io(std::io::Error::other(
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
                 "injected fsync failure (fault_fsync)",
             )));
         }
@@ -1222,7 +1246,8 @@ impl Wal {
                 return Ok(());
             }
             if g.fault_fsync {
-                first_err = Some(Error::Io(std::io::Error::other(
+                first_err = Some(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
                     "injected fsync failure (fault_fsync): wal close sync failed",
                 )));
             }
@@ -1245,11 +1270,12 @@ impl Wal {
             // to sync, surface any sticky failure instead.
             if first_err.is_none() && !synced_ok {
                 if let Some(m) = &g.sync_error {
-                    first_err = Some(Error::Io(std::io::Error::other(format!(
-                        "wal fsync failed: {m}"
-                    ))));
+                    first_err = Some(Error::Io(std::io::Error::new(
+                        g.kind(),
+                        format!("wal fsync failed: {m}"),
+                    )));
                 } else if let Some(m) = &g.broken {
-                    first_err = Some(Error::Io(std::io::Error::other(m.clone())));
+                    first_err = Some(Error::Io(std::io::Error::new(g.kind(), m.clone())));
                 }
             }
             g.closed = true;

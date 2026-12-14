@@ -131,10 +131,10 @@ client retry after an unknown outcome is idempotent (positional).
 ### Transport
 
 Raft RPCs ride the **existing** repl listener and framing — same
-protocol-v2 mutually-authenticated handshake (both nonces/node
+protocol-v3 mutually-authenticated handshake (both nonces/node
 ids/terms bound into both proofs), same per-frame HMAC-SHA256 +
 sequence-number authentication after the handshake (stop-all
-upgrade from v1; see `docs/REPLICATION.md` §Replication
+upgrade from v2; see `docs/REPLICATION.md` §Replication
 transport), same bounded frame allocation checked before any
 payload-sized allocation. New frame types (later RPCs reuse the
 cached authenticated connection):

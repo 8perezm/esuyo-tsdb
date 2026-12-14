@@ -176,7 +176,8 @@ fn column_write_fault_check() -> Result<()> {
         }
         if cur == 0 {
             c.set(-1);
-            return Err(Error::Io(std::io::Error::other(
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
                 "injected column write failure (simulated ENOSPC)",
             )));
         }
@@ -206,7 +207,8 @@ pub fn set_partition_truncate_fault() {
 fn truncate_fault_check() -> Result<()> {
     let armed = TRUNCATE_FAIL_NEXT.with(|c| c.replace(false));
     if armed {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected partition truncate failure",
         )));
     }
@@ -381,6 +383,9 @@ struct WritersState {
     clock: u64,
     open_files: usize,
     dirty_evicted: HashSet<Date>,
+    /// Dates whose writer was opened ahead of an append and has had no
+    /// rows yet. The first append to one still triggers auto-seal.
+    unappended: HashSet<Date>,
 }
 
 impl WritersState {
@@ -615,12 +620,15 @@ impl Table {
     /// Hold (or release) the `append`-triggered auto-seal of `date`
     /// (see the `auto_seal_holds` field). Idempotent: holding an
     /// already-held date or releasing an unheld one is a no-op.
-    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
+    ///
+    /// Returns whether the set changed, so that a caller releases only
+    /// what it took.
+    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) -> bool {
         let mut holds = crate::lock(&self.auto_seal_holds);
         if held {
-            holds.insert(date);
+            holds.insert(date)
         } else {
-            holds.remove(&date);
+            holds.remove(&date)
         }
     }
 
@@ -1026,6 +1034,7 @@ impl Table {
         self.evict_writers_locked(&mut writers, self.schema.len())?;
         let writer = self.open_writer(&path)?;
         writers.insert(date, writer);
+        writers.unappended.insert(date);
         Ok(())
     }
 
@@ -1113,7 +1122,11 @@ impl Table {
         // of a clustered table. Best-effort — a seal failure never
         // blocks ingest (the partition simply stays ts-ordered).
         if rows > 0 && self.cluster_by.is_some() {
-            let first_for_date = !crate::lock(&self.writers).contains(date);
+            let first_for_date = {
+                let mut writers = crate::lock(&self.writers);
+                let unappended = writers.unappended.remove(&date);
+                unappended || !writers.contains(date)
+            };
             if first_for_date {
                 self.maybe_auto_seal_older(date);
             }
