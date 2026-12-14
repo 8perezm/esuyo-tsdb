@@ -1792,26 +1792,27 @@ pub fn plan_statement(
 // CREATE TABLE / INSERT planning
 // ---------------------------------------------------------------------------
 
-/// Validate that a numeric column's typmod names a supported fixed
-/// tier (design §5.5): precision ≤ 38. Larger precision and
-/// unconstrained numeric columns belong to the variable tier (task
-/// N6) and are rejected `0A000` at DDL time in N3.
+/// Validate a numeric column's typmod (design §4.1 / §5.5). Since
+/// task N6 every legal PostgreSQL typmod is accepted: precision ≤ 38
+/// uses the fixed coefficient tiers, while p > 38 and unconstrained
+/// numeric use the variable offset-pair tier. Out-of-range typmods
+/// (p > 1000, |s| > 1000) are rejected as `InvalidColumnType`.
 fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
-    if ty == ColumnType::Numeric {
-        match numeric_precision(typmod) {
-            Some(p) if p <= 38 => Ok(typmod),
-            Some(p) => Err(Error::Unsupported(format!(
-                "numeric({p},{}) columns require the variable-width tier (task N6)",
-                numeric_scale(typmod)
-            ))),
-            None => Err(Error::Unsupported(
-                "unconstrained numeric columns require the variable-width tier (task N6)"
-                    .to_string(),
-            )),
+    if ty == ColumnType::Numeric && typmod != NUMERIC_UNCONSTRAINED {
+        let p = numeric_precision(typmod)
+            .ok_or_else(|| Error::InvalidColumnType("numeric typmod is malformed".to_string()))?;
+        let s = numeric_scale(typmod);
+        if !validate_numeric_typmod(p, s) {
+            return Err(Error::InvalidColumnType(format!(
+                "numeric({p},{s}) precision must be 1..1000 and scale -1000..1000"
+            )));
         }
-    } else {
-        Ok(NUMERIC_UNCONSTRAINED)
     }
+    Ok(if ty == ColumnType::Numeric {
+        typmod
+    } else {
+        NUMERIC_UNCONSTRAINED
+    })
 }
 
 fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPlan> {
@@ -2412,15 +2413,6 @@ fn plan_alter_actions(
                     working[src_idx].name.clone(),
                     working[src_idx].typmod,
                 );
-                if working[src_idx].is_variable_numeric() {
-                    // No fixed width exists to copy (task N6);
-                    // fail cleanly at plan time (`Unsupported`),
-                    // never a width-0 copy at build time.
-                    return Err(Error::Unsupported(format!(
-                        "COPY COLUMN from variable-tier numeric column {src_name:?} \
-                         is not supported until task N6"
-                    )));
-                }
                 let dst_id = next_id;
                 next_id += 1;
                 working.push(ColumnDef {
@@ -2831,6 +2823,7 @@ fn eval_alter_default(
             v[0],
             i32::from(numeric_scale(typmod)),
         ))),
+        ColumnData::NumericVar(v) => v[0].as_ref().cloned().map(ColumnDefault::Numeric),
     })
 }
 

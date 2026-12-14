@@ -26,7 +26,7 @@ pub const MAX_DIGITS_BEFORE_POINT: i64 = 131_072;
 #[allow(dead_code)]
 pub const MAX_DIGITS_AFTER_POINT: i64 = 16_383;
 /// Total coefficient digits we will materialise in one operation.
-const MAX_COEFF_DIGITS: usize = 200_000;
+pub const MAX_COEFF_DIGITS: usize = 200_000;
 
 /// `10^scale` for `0..=22`, each exactly representable as `f64`
 /// (5^22 < 2^53 and 2^22 is an exact power of two). Used by the
@@ -938,6 +938,103 @@ impl Decimal {
         out.push('@');
         out.push_str(&scale.to_string());
         out
+    }
+
+    // ------------------------------------------------------------------
+    // Variable-tier storage record (design §6.3, task N6)
+    // ------------------------------------------------------------------
+
+    /// Encode this value as an on-disk record for the variable numeric
+    /// tier's blob file (design §6.3):
+    ///
+    /// ```text
+    /// [kind u8][scale i32 LE][dscale i16 LE][neg u8]
+    /// [limb_count u32 LE][limbs base-1e9 LE u32 ...]
+    /// ```
+    ///
+    /// `kind` is 1 (finite), 2 (NaN), 3 (+Inf) or 4 (-Inf); kind 0
+    /// (NULL) is reserved and never written (the offsets file carries
+    /// NULL as a zero-length span). Specials carry no payload. Finite
+    /// values keep their exact scale/display-scale and base-1e9
+    /// magnitude so a round-trip preserves value *and* dscale.
+    pub fn to_var_blob(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Decimal::Nan => {
+                out.push(2);
+                return out;
+            }
+            Decimal::PosInf => {
+                out.push(3);
+                return out;
+            }
+            Decimal::NegInf => {
+                out.push(4);
+                return out;
+            }
+            _ => {}
+        }
+        let p = self.parts();
+        out.push(1);
+        out.extend_from_slice(&p.scale.to_le_bytes());
+        out.extend_from_slice(&p.dscale.to_le_bytes());
+        out.push(u8::from(p.neg));
+        out.extend_from_slice(&(p.mag.len() as u32).to_le_bytes());
+        for limb in &p.mag {
+            out.extend_from_slice(&limb.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode a variable-tier blob record written by
+    /// [`Decimal::to_var_blob`]. Rejects malformed/truncated records
+    /// (including an unknown kind) with a `22P02`-class type error.
+    pub fn from_var_blob(bytes: &[u8]) -> Result<Decimal> {
+        let bad = || Error::TypeError("invalid variable numeric record".to_string());
+        let kind = *bytes.first().ok_or_else(bad)?;
+        match kind {
+            2 => Ok(Decimal::Nan),
+            3 => Ok(Decimal::PosInf),
+            4 => Ok(Decimal::NegInf),
+            1 => {
+                if bytes.len() < 12 {
+                    return Err(bad());
+                }
+                let scale = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                let dscale = i16::from_le_bytes(bytes[5..7].try_into().unwrap());
+                let neg = bytes[7] != 0;
+                let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                if count > (bytes.len() - 12) / 4 {
+                    return Err(bad());
+                }
+                let mut mag = Vec::with_capacity(count);
+                for i in 0..count {
+                    let at = 12 + i * 4;
+                    mag.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                }
+                Ok(from_parts(neg, mag, scale, dscale))
+            }
+            _ => Err(bad()),
+        }
+    }
+
+    /// Exact byte length of the canonical record starting at `bytes[0]`,
+    /// or `None` for an unknown/truncated header. A variable-tier span
+    /// whose length differs from this value is a torn/corrupt record,
+    /// not NULL (NULL is a zero-length span, design §5.4). Used by the
+    /// storage reader to reject damage before any row is decoded.
+    pub(crate) fn var_blob_record_len(bytes: &[u8]) -> Option<usize> {
+        let kind = *bytes.first()?;
+        match kind {
+            2..=4 => Some(1),
+            1 => {
+                let header: [u8; 12] = bytes.get(..12)?.try_into().ok()?;
+                let limbs = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+                let len = 12usize.checked_add(limbs.checked_mul(4)?)?;
+                (bytes.len() >= len).then_some(len)
+            }
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2057,6 +2154,121 @@ mod tests {
             Decimal::from_pg_binary(&bytes).unwrap().to_display_string(),
             "0.00"
         );
+    }
+
+    /// The implementation encodes NULL as a zero-length offset span
+    /// instead of the design's `u64::MAX` sentinel (§5.4). That is only
+    /// sound if NO representable value can encode to zero bytes: a
+    /// finite record always has a 12-byte header, every special has a
+    /// 1-byte kind. This test pins that invariant across the whole
+    /// value space we can construct (including zero, specials and a
+    /// 200-digit coefficient), so an empty span is unambiguously NULL.
+    #[test]
+    fn var_blob_no_value_encodes_to_zero_bytes() {
+        let mut cases: Vec<Decimal> = [
+            "0",
+            "0.00",
+            "1",
+            "-1",
+            "1.5",
+            "-0.25",
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890.00123",
+        ]
+        .iter()
+        .map(|s| d(s))
+        .collect();
+        cases.extend([Decimal::Nan, Decimal::PosInf, Decimal::NegInf]);
+        cases.push(d(&format!("{}.0001", "9".repeat(200))));
+        for value in cases {
+            let bytes = value.to_var_blob();
+            assert!(
+                !bytes.is_empty(),
+                "{:?} encoded to a zero-byte span (would be read as NULL)",
+                value.to_display_string()
+            );
+        }
+    }
+
+    #[test]
+    fn var_blob_round_trip_small_wide_big_and_specials() {
+        // Variable-tier storage records (§6.3 / task N6) must preserve
+        // the value, its display scale and its sign, across all three
+        // finite tiers and all specials.
+        let cases = [
+            "0",
+            "0.00",
+            "1",
+            "-1",
+            "1.5",
+            "-0.25",
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890.00123",
+        ];
+        for text in cases {
+            let d = d(text);
+            let bytes = d.to_var_blob();
+            let back = Decimal::from_var_blob(&bytes).unwrap();
+            assert_eq!(back, d, "value for {text}");
+            assert_eq!(
+                back.to_display_string(),
+                d.to_display_string(),
+                "dscale for {text}"
+            );
+        }
+        for special in [Decimal::Nan, Decimal::PosInf, Decimal::NegInf] {
+            let bytes = special.to_var_blob();
+            assert_eq!(Decimal::from_var_blob(&bytes).unwrap(), special);
+        }
+        // 200-digit coefficient (PG allows up to 131072 before the point).
+        let big = d(&format!("{}{}", "9".repeat(200), ".0001"));
+        let back = Decimal::from_var_blob(&big.to_var_blob()).unwrap();
+        assert_eq!(back, big);
+        assert_eq!(back.to_display_string(), big.to_display_string());
+    }
+
+    #[test]
+    fn var_blob_rejects_malformed_records() {
+        assert!(Decimal::from_var_blob(&[]).is_err());
+        assert!(Decimal::from_var_blob(&[9]).is_err()); // unknown kind
+        assert!(Decimal::from_var_blob(&[1, 0, 0]).is_err()); // truncated header
+        let mut finite = d("1").to_var_blob();
+        // Claim 2 limbs but provide none.
+        finite[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(Decimal::from_var_blob(&finite).is_err());
+        assert!(Decimal::from_var_blob(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    /// Unconstrained `numeric` round-trips specials through both text
+    /// and the PG binary wire format (task N6 proving test), and wide
+    /// coefficients survive arithmetic exactly.
+    #[test]
+    fn numeric_var_specials_text_binary_and_wide_arithmetic() {
+        for (text, expected) in [
+            ("NaN", Decimal::Nan),
+            ("Infinity", Decimal::PosInf),
+            ("-Infinity", Decimal::NegInf),
+            ("inf", Decimal::PosInf),
+        ] {
+            let parsed = Decimal::parse(text).expect("parse special");
+            assert_eq!(parsed, expected, "text {text}");
+            assert_eq!(parsed.to_display_string(), expected.to_display_string());
+            assert_eq!(
+                Decimal::from_pg_binary(&parsed.to_pg_binary()).expect("PG binary"),
+                expected
+            );
+            assert_eq!(
+                Decimal::from_var_blob(&parsed.to_var_blob()).expect("var blob"),
+                expected
+            );
+        }
+        let big = d(&format!("{}.12345", "9".repeat(200)));
+        assert_eq!(Decimal::from_var_blob(&big.to_var_blob()).unwrap(), big);
+        assert_eq!(Decimal::from_pg_binary(&big.to_pg_binary()).unwrap(), big);
+        // 200-digit arithmetic: 10^200 + 1 is exact.
+        let power = d(&format!("1{}", "0".repeat(200)));
+        let sum = power.add(&d("1")).expect("wide add");
+        assert_eq!(sum.to_display_string(), format!("1{}1", "0".repeat(199)));
     }
 
     #[test]

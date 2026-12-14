@@ -51,8 +51,8 @@ fn dec(s: &str) -> Value {
 
 /// CREATE/INSERT/SELECT for F8 `numeric(10,2)` and F16
 /// `numeric(38,4)`: assignment rounds half away from zero, typmod
-/// overflow is `22003` ("numeric field overflow"), and the
-/// variable tier (p > 38, unconstrained) is rejected at DDL.
+/// overflow is `22003` ("numeric field overflow"). The variable tier
+/// (p > 38, unconstrained) is accepted at DDL since N6.
 #[test]
 fn numeric_create_insert_select_rounding_overflow() {
     both_backends(|engine| {
@@ -99,17 +99,23 @@ fn numeric_create_insert_select_rounding_overflow() {
             value_rows(engine, "SELECT COUNT(*) FROM t"),
             vec![vec![Value::Long(4)]]
         );
-        // Variable tier is not a column type yet (task N6): clean
-        // Unsupported, never a panic or a width-0 path.
-        for ddl in [
-            "CREATE TABLE v1 (ts TIMESTAMP, x NUMERIC)",
-            "CREATE TABLE v2 (ts TIMESTAMP, x NUMERIC(39,0))",
-            "CREATE TABLE v3 (ts TIMESTAMP, x NUMERIC(100,2))",
+        // N6: the variable tier is a first-class column type (the
+        // §5.5 rejection is removed). Unconstrained and p>38 DDL is
+        // accepted and the new columns are immediately queryable;
+        // wide-value / specials round trips are covered in the
+        // storage and executor tests.
+        for (ddl, table) in [
+            ("CREATE TABLE v1 (ts TIMESTAMP, x NUMERIC)", "v1"),
+            ("CREATE TABLE v2 (ts TIMESTAMP, x NUMERIC(39,0))", "v2"),
+            ("CREATE TABLE v3 (ts TIMESTAMP, x NUMERIC(100,2))", "v3"),
         ] {
-            match engine.execute(ddl) {
-                Err(Error::Unsupported(_)) => {}
-                other => panic!("expected Unsupported for {ddl:?}, got {other:?}"),
-            }
+            engine
+                .execute(ddl)
+                .unwrap_or_else(|e| panic!("{ddl} must be accepted: {e}"));
+            assert_eq!(
+                value_rows(engine, &format!("SELECT x FROM {table}")),
+                Vec::<Vec<Value>>::new()
+            );
         }
         // Invalid typmods are rejected outright.
         for ddl in [

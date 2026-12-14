@@ -1053,6 +1053,7 @@ impl crate::Engine {
                 | ColumnData::Float(_)
                 | ColumnData::Numeric8(_)
                 | ColumnData::Numeric16(_)
+                | ColumnData::NumericVar(_)
                 | ColumnData::Timestamp(_) => {}
                 ColumnData::Symbol(_) => {
                     return Err(Error::CorruptLog(
@@ -1792,6 +1793,12 @@ impl crate::Engine {
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
                 self.sequences.mark_logged(&ops);
+                // Keep the WAL bounded even when every follower is dead:
+                // startup replay is too early to help a long-running
+                // leader. Throttled to at most one directory scan/second.
+                if !raft_mode {
+                    state.maybe_apply_retention();
+                }
                 Ok(record)
             }
             Err(e) => {
@@ -2296,6 +2303,10 @@ impl crate::Engine {
             Ok(()) => {
                 state.pipeline_complete();
                 ticket.done = true;
+                // Keep the WAL bounded with a dead follower, as the
+                // serial path does. Later records still in flight are
+                // above `applied_seq`, which retention never drops.
+                state.maybe_apply_retention();
                 Ok(record.seq)
             }
             Err(e) => {
@@ -2529,6 +2540,9 @@ enum CellKey {
     /// Numeric coefficient at the column scale (`None` = NULL); the
     /// tier is fixed per column, so raw coefficients compare equal.
     Numeric(Option<i128>),
+    /// Variable-tier numeric value, canonicalised to a value-key
+    /// string (unbounded coefficients do not fit `i128`).
+    NumericBig(Option<String>),
 }
 
 /// Canonical bits for a float cell: all NaNs (the float NULL) collapse
@@ -2628,6 +2642,10 @@ fn record_row_keys(
                     .get(r)
                     .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x)))
                     .ok_or_else(|| missing_cell(ci, r))?,
+                ColumnData::NumericVar(v) => v
+                    .get(r)
+                    .map(|d| CellKey::NumericBig(d.as_ref().map(|x| x.canonical_key())))
+                    .ok_or_else(|| missing_cell(ci, r))?,
                 ColumnData::Symbol(v) => v
                     .get(r)
                     .map(|&x| sym_cell_key(x))
@@ -2669,6 +2687,9 @@ fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
         MemColumn::Numeric16 { coeff, .. } => coeff
             .get(row)
             .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x))),
+        MemColumn::NumericVar { values, .. } => values
+            .get(row)
+            .map(|d| CellKey::NumericBig(d.as_ref().map(|x| x.canonical_key()))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }
@@ -2694,6 +2715,20 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
         ColumnSlice::Numeric16 { coeff, .. } => coeff
             .get(row)
             .map(|&x| CellKey::Numeric((x != NUMERIC16_NULL).then_some(x))),
+        ColumnSlice::NumericVar { offsets, blob } => {
+            let (Some(&lo), Some(&hi)) = (offsets.get(row), offsets.get(row + 1)) else {
+                return Err(missing_cell(0, row));
+            };
+            let d = if lo == hi {
+                None
+            } else {
+                Some(crate::decimal::Decimal::from_var_blob(
+                    blob.get(lo as usize..hi as usize)
+                        .ok_or_else(|| missing_cell(0, row))?,
+                )?)
+            };
+            Some(CellKey::NumericBig(d.map(|x| x.canonical_key())))
+        }
     };
     key.ok_or_else(|| missing_cell(0, row))
 }

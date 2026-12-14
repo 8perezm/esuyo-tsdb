@@ -21,7 +21,7 @@
 //! (which only scans subdirectories) never treats it as a table.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,6 +35,14 @@ pub(crate) const SEQ_BLOCK: i64 = 1024;
 /// The session id used by callers that have no session concept (the plain
 /// `Engine::execute` entry points). pgwire gives every connection its own id.
 pub(crate) const DEFAULT_SESSION_ID: u64 = 0;
+
+/// Bound the per-session `currval` state. pgwire assigns a fresh session id
+/// to every connection, so without a cap a server that sees many short-lived
+/// clients accumulates one entry per connection forever (design §10.6 keeps
+/// `currval` session-local; a disconnected session can never query it again).
+/// The cap is far above any realistic number of concurrent sessions, so a
+/// live session's `currval` is never evicted; only long-gone ones are.
+const CURRVAL_SESSION_CAP: usize = 4096;
 
 thread_local! {
     /// Session id of the statement currently executing on this thread. Set
@@ -115,8 +123,12 @@ struct SequenceState {
     pending: Vec<SeqOp>,
     /// Last value each session obtained via `nextval` (explicit call or a
     /// serial column default), keyed `(session_id, seq_id)`. This is the
-    /// session-local `currval` of design §10.6.
+    /// session-local `currval` of design §10.6. Bounded by
+    /// [`CURRVAL_SESSION_CAP`]: entries are FIFO-evicted by first use so a
+    /// connection-churn soak cannot grow this without limit.
     currvals: BTreeMap<u64, BTreeMap<u64, i64>>,
+    /// Session ids in order of first `nextval` use, for LRU eviction above.
+    currval_order: VecDeque<u64>,
     /// `.seq` may be behind `next` because a write of it failed.
     dirty: bool,
 }
@@ -187,12 +199,14 @@ impl SequenceAllocator {
             blocks,
             pending,
             currvals,
+            currval_order,
             ..
         } = &mut *guard;
         pending.clear();
         // A reopened/resnapshotted engine has no live sessions, so no
         // `currval` is defined until this session calls `nextval` again.
         currvals.clear();
+        currval_order.clear();
         blocks.retain(|id, v| next.get(id).is_none_or(|&n| v.1 > n));
         Ok(())
     }
@@ -252,11 +266,21 @@ impl SequenceAllocator {
         *cursor += 1;
         // currval is session-local (design §10.6): both an explicit
         // nextval() and a serial default on INSERT land in the same slot.
-        guard
-            .currvals
-            .entry(current_session_id())
-            .or_default()
-            .insert(seq_id, value);
+        // Bound the number of tracked sessions: pgwire gives every
+        // connection a fresh id, so an unbounded map grows once per client
+        // forever. Evict the oldest first-use session beyond the cap; a
+        // live session's id cannot be evicted while fewer than the cap of
+        // other sessions have touched a sequence since.
+        let sid = current_session_id();
+        if !guard.currvals.contains_key(&sid) {
+            guard.currval_order.push_back(sid);
+            while guard.currval_order.len() > CURRVAL_SESSION_CAP {
+                if let Some(old) = guard.currval_order.pop_front() {
+                    guard.currvals.remove(&old);
+                }
+            }
+        }
+        guard.currvals.entry(sid).or_default().insert(seq_id, value);
         Ok(value)
     }
 
@@ -453,4 +477,46 @@ impl SequenceAllocator {
 
 fn seq_file_path(root: &Path) -> PathBuf {
     root.join(".seq")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for the connection-churn soak: pgwire assigns a new
+    /// session id per connection, and every INSERT into a serial column
+    /// calls `next_value`. Before the cap, `currvals` grew one entry per
+    /// connection forever. Churn more sessions than the cap and assert the
+    /// map stays bounded while a still-recent session keeps its currval.
+    #[test]
+    fn currval_state_is_bounded_across_connection_churn() {
+        let alloc = SequenceAllocator::new(None);
+        {
+            let _g = enter_session(1);
+            assert_eq!(alloc.next_value(7, ColumnType::Int).unwrap(), 1);
+        }
+        assert_eq!(alloc.currval(7, 1).unwrap(), 1);
+
+        let last = CURRVAL_SESSION_CAP as u64 + 19;
+        for session in 2..=last {
+            let _g = enter_session(session);
+            assert_eq!(
+                alloc.next_value(7, ColumnType::Int).unwrap(),
+                session as i64
+            );
+        }
+
+        {
+            let g = alloc.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                g.currvals.len() <= CURRVAL_SESSION_CAP,
+                "currvals grew unbounded: {}",
+                g.currvals.len()
+            );
+            assert!(g.currval_order.len() <= CURRVAL_SESSION_CAP);
+        }
+        // Oldest sessions were evicted; the most recent survives intact.
+        assert!(alloc.currval(7, 1).is_err());
+        assert_eq!(alloc.currval(7, last).unwrap(), last as i64);
+    }
 }

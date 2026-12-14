@@ -46,7 +46,8 @@ SELECT ts, sym, avg(px) FROM trades SAMPLE BY 1h ORDER BY ts, sym;
 Server defaults: listen `127.0.0.1:5432`, user `esuyo`, auth `scram`
 (SCRAM-SHA-256, 4096 iterations), `--max-connections 100`,
 `--idle-timeout-secs 0` (off), `--statement-timeout-ms 0` (off),
-`--max-message-bytes 16777216`, `--copy-chunk-rows 100000`. Run
+`--max-message-bytes 16777216`, `--copy-chunk-rows 100000`,
+`--result-memory-limit-bytes 0` (off). Run
 `esuyo-server --help` for the full flag list;
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) documents the wire protocol,
 type mapping and catalog stubs.
@@ -65,8 +66,9 @@ query message. Supported:
   `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
   `ALTER COLUMN <col> SET/DROP DEFAULT`; multiple comma-separated
   actions in one statement are applied together)
-- `INSERT ... VALUES` (single- or multi-row, optional column list)
-  and `INSERT ... SELECT`
+- `INSERT ... VALUES` (single- or multi-row, optional column list,
+  bare `DEFAULT` cells and `DEFAULT VALUES`), `INSERT ... SELECT`, and
+  `INSERT ... RETURNING` (`DELETE ... RETURNING` is unsupported)
 - `SELECT` with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
   `LIMIT`/`OFFSET`, `DISTINCT`; joins (`INNER`/`JOIN`, `LEFT [OUTER]
   JOIN`, `CROSS JOIN`, comma joins, `ON`, `USING`); scalar subqueries,
@@ -120,7 +122,9 @@ or `2e3`) are typed `numeric` (PG OID 1700). So `SELECT 1.5` reports
 When a decimal literal is used with a `DOUBLE`/`REAL` column it is
 folded to a float at planning time, so float predicates, arithmetic,
 partition pruning and sorted/parted-column searches keep their
-existing vectorised fast path. Untyped (OID 0) text parameters with a
+existing vectorised fast path; the fast `INSERT ... VALUES` path
+resolves decimal literals once against the target column type before
+appending rows. Untyped (OID 0) text parameters with a
 decimal point or exponent follow the same rule; explicitly typed
 `float4`/`float8`/`numeric` parameters are decoded by their OID as
 before. `SAMPLE BY FILL(...)` and `ASOF`/`SAMPLE BY` literal syntax
@@ -136,8 +140,10 @@ Column options in `ALTER TABLE` such as `NOT NULL` are unsupported
 it masks the rows that matched when the statement started, so it is
 all-or-nothing and `INSERT`/`COPY`/`SELECT` keep running; the tag is
 `DELETE n` (`n` = rows newly deleted). Rows appended after the scan
-began survive. Deleted rows keep their disk space until the partition
-is sealed. Details are in
+began survive. On disk, deleted rows keep their space until the
+partition is sealed or an `ALTER` rewrites it; on in-memory tables the
+rows are filtered from the vectors in place. `CLUSTER BY` tables work
+in Raft mode too, where every layout change is logged. Details are in
 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md#deleting-rows).
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
@@ -151,12 +157,14 @@ NULL); `SMALLINT`/`INT2` (2 B), `INTEGER`/`INT`/`INT4` (4 B),
 `BIGINT`/`LONG`/`INT8` (8 B); `REAL`/`FLOAT4` (4 B),
 `DOUBLE`/`DOUBLE PRECISION`/`FLOAT`/`FLOAT8` (8 B);
 `NUMERIC`/`DECIMAL(p,s)` (exact decimal: 8 B for `p ≤ 18`, 16 B for
-`19 ≤ p ≤ 38`); `TIMESTAMP` (8 B); and `SYMBOL`/`VARCHAR`/`TEXT`
+`19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained);
+`TIMESTAMP` (8 B); and `SYMBOL`/`VARCHAR`/`TEXT`
 (4 B dictionary-encoded symbols surfaced as text). Writing a type's
 minimum value into a column is an overflow error (`22003`), not a
-silent NULL. Unconstrained `NUMERIC` and `p > 38` are not available
-as column types (`0A000`); a bare `CAST(... AS NUMERIC)` in a query
-still works and is exact. `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` are
+silent NULL. Every legal PostgreSQL typmod is accepted:
+`1 ≤ p ≤ 1000` and `-1000 ≤ s ≤ 1000`; out-of-range typmods are
+`InvalidColumnType`. A bare `CAST(... AS NUMERIC)` in a query is
+exact and unconstrained. `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` are
 pseudo-types expanding to the matching integer column plus a
 server-side sequence (next value on omitted columns, explicit values
 do not advance it, implicitly `NOT NULL`); they are refused in Raft
@@ -183,6 +191,12 @@ the engine; over the wire they are truncated to microseconds.
   at `CopyDone`. See [`docs/INGEST.md`](docs/INGEST.md)
   for supported options and limits (including `ENCODING` accepting
   only UTF8/SQLASCII and `HEADER MATCH` for `COPY FROM` only).
+- **Results stream in bounded memory.** Simple single-table `SELECT`s
+  over disk tables and `COPY ... TO STDOUT` push encoded rows through
+  a bounded channel to the client, with backpressure from a slow
+  reader. Queries that must materialise (sorts, aggregates, derived
+  tables) and in-memory tables keep the normal buffered path; the
+  wire bytes are identical either way.
 - **Statement timeout and cancel are cooperative.** `--statement-timeout-ms`
   (default `0` = off; also settable per session with
   `SET statement_timeout`) and PostgreSQL `CancelRequest` cancel the
@@ -332,6 +346,7 @@ files and `<col>.parted` slice indexes; see
 | `float`                     | 8 B   | `f64::NAN` (`0n`)                    |
 | `numeric(p,s)`, `p ≤ 18`    | 8 B   | `i64::MIN` coefficient               |
 | `numeric(p,s)`, `19 ≤ p ≤ 38` | 16 B | `i128::MIN` coefficient            |
+| `numeric`, `p > 38` / unconstrained | variable | zero-length blob (NULL)       |
 | `symbol`                    | 4 B   | `u32::MAX` (dictionary index)        |
 | `timestamp`                 | 8 B   | `i64::MIN` (nanoseconds since epoch) |
 

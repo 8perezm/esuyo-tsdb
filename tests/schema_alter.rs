@@ -2449,12 +2449,13 @@ fn alter_wal_retypes_on_mem_engine() {
     }
 }
 
-/// Variable-tier NUMERIC (unconstrained or precision > 38) in a
-/// WAL `AlterTable` final schema fails cleanly with `Unsupported`
-/// — never a division by a width of 0 or a panic — and leaves the
-/// schema unchanged, on disk and mem alike.
+/// Retyping an existing column TO the variable numeric tier in a WAL
+/// `AlterTable` succeeds (task N7): the rewrite materialises an
+/// `(offsets, ~var)` pair with the converted value, on disk and in
+/// memory, instead of dividing by a width of 0 or panicking. Adding a
+/// NEW variable column stays an all-NULL pair (task N6).
 #[test]
-fn alter_variable_numeric_fails_unsupported() {
+fn alter_variable_numeric_retype_succeeds() {
     let _g = alter_test_lock();
     let apply = |engine: &Engine, final_schema: Vec<ColumnDef>, ops: Vec<AlterOp>| {
         engine.apply_log_record(&alter_record(1, final_schema, ops))
@@ -2473,14 +2474,11 @@ fn alter_variable_numeric_fails_unsupported() {
             two_col(col_numeric("n", "numeric")),
             vec![retype_op(2, None)],
         );
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "unconstrained numeric retype: {res:?}"
-        );
+        assert!(res.is_ok(), "unconstrained numeric retype: {res:?}");
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
-            vec![vec![Value::Long(1)]],
-            "schema unchanged after Unsupported"
+            vec![vec![n7_num("1")]],
+            "unconstrained variable retype must keep the exact value"
         );
     }
     // Disk: retype LONG -> numeric(39,0) (variable tier).
@@ -2495,16 +2493,16 @@ fn alter_variable_numeric_fails_unsupported() {
             two_col(col_numeric("n", "numeric(39,0)")),
             vec![retype_op(2, None)],
         );
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "numeric(39,0) retype: {res:?}"
-        );
+        assert!(res.is_ok(), "numeric(39,0) retype: {res:?}");
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
-            vec![vec![Value::Long(1)]]
+            vec![vec![n7_num("1")]]
         );
     }
-    // Disk: ADD COLUMN numeric(100,2) (variable tier).
+    // Disk: ADD COLUMN numeric(100,2) (variable tier) is supported
+    // post-N6: the new column is an empty (offsets, ~var) pair and its
+    // existing rows read back as NULL. A variable REWRITE target (the
+    // retype cases above) is supported since N7.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("db");
@@ -2514,11 +2512,11 @@ fn alter_variable_numeric_fails_unsupported() {
         let mut final_schema = two_col(col_with("n", ColumnType::Long, None));
         final_schema.push(col_numeric("amount", "numeric(100,2)"));
         let res = apply(&engine, final_schema, vec![AlterOp::AddColumn { id: 3 }]);
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "add numeric(100,2): {res:?}"
+        assert!(res.is_ok(), "add numeric(100,2): {res:?}");
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t"),
+            vec![vec![Value::Null]]
         );
-        assert!(engine.execute("SELECT amount FROM t").is_err());
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
             vec![vec![Value::Long(1)]]
@@ -2614,26 +2612,29 @@ fn alter_variable_numeric_fails_unsupported() {
             two_col(col_numeric("n", "numeric")),
             vec![retype_op(2, None)],
         );
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "mem unconstrained numeric retype: {res:?}"
-        );
+        assert!(res.is_ok(), "mem unconstrained numeric retype: {res:?}");
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
-            vec![vec![Value::Long(1)]]
+            vec![vec![n7_num("1")]]
         );
 
-        let mut final_schema = two_col(col_with("n", ColumnType::Long, None));
+        let mut final_schema = two_col(col_numeric("n", "numeric"));
         final_schema.push(col_numeric("amount", "numeric(39,0)"));
-        let res = apply(&engine, final_schema, vec![AlterOp::AddColumn { id: 3 }]);
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "mem add numeric(39,0): {res:?}"
+        // The unconstrained retype above now succeeds, so the catalog is
+        // at version 2 and this ADD must expect version 2.
+        let res = engine.apply_log_record(&alter_record(
+            2,
+            final_schema,
+            vec![AlterOp::AddColumn { id: 3 }],
+        ));
+        assert!(res.is_ok(), "mem add numeric(39,0): {res:?}");
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t"),
+            vec![vec![Value::Null]]
         );
-        assert!(engine.execute("SELECT amount FROM t").is_err());
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
-            vec![vec![Value::Long(1)]]
+            vec![vec![n7_num("1")]]
         );
     }
 }
@@ -2746,4 +2747,426 @@ fn alter_if_exists_forms_skip_missing_in_memory_and_disk() {
         assert_eq!(column_names(&engine, "t"), vec!["ts", "sym", "n"]);
         assert_eq!(count_rows(&engine, "t"), 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// N7: ALTER retype across the whole numeric family (§8.4) — including the
+// variable offset-pair tier (§5.4) — on disk and in memory, with tombstones,
+// typmod preservation, atomic overflow failure, publish faults and a manual
+// follower byte comparison.
+// ---------------------------------------------------------------------------
+
+fn n7_seed_long(engine: &Engine, vals: &[i64]) {
+    ok(engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
+    for (i, v) in vals.iter().enumerate() {
+        ok(
+            engine,
+            &format!(
+                "INSERT INTO t VALUES ('2026-12-11 {:02}:00:00', {v})",
+                10 + i
+            ),
+        );
+    }
+}
+
+fn n7_num(s: &str) -> Value {
+    Value::Numeric(Decimal::parse(s).expect("decimal literal"))
+}
+
+/// Mirror of `partition::resolve_storage_dir` (that module is private to
+/// the library): `CURRENT` names a `gen-*` directory once the ALTER has
+/// flipped a partition; before that the column files sit at the root.
+fn n7_storage_dir(part: &Path) -> PathBuf {
+    if let Ok(text) = fs::read_to_string(part.join("CURRENT")) {
+        let name = text.trim();
+        if name
+            .strip_prefix("gen-")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return part.join(name);
+        }
+    }
+    part.to_path_buf()
+}
+
+fn n7_long_rows(engine: &Engine) -> Vec<Vec<Value>> {
+    value_rows(engine, "SELECT n FROM t ORDER BY ts")
+}
+
+/// LONG -> variable numeric -> LONG -> fixed F8 -> fixed F16 -> variable
+/// (unconstrained). Every tier change must round-trip the exact values,
+/// on disk and in memory. The F8 -> F16 step is the design's generation
+/// flip with a tier change.
+#[test]
+fn n7_variable_retype_roundtrip_disk_and_mem() {
+    let _g = alter_test_lock();
+    let steps: &[(&str, Vec<Vec<Value>>)] = &[
+        (
+            "NUMERIC(39,2)",
+            vec![vec![n7_num("1.00")], vec![n7_num("2.00")]],
+        ),
+        ("LONG", vec![vec![Value::Long(1)], vec![Value::Long(2)]]),
+        (
+            "NUMERIC(10,2)",
+            vec![vec![n7_num("1.00")], vec![n7_num("2.00")]],
+        ),
+        // Generation flip F8 -> F16 (precision 19 changes the tier).
+        (
+            "NUMERIC(20,2)",
+            vec![vec![n7_num("1.00")], vec![n7_num("2.00")]],
+        ),
+        ("NUMERIC", vec![vec![n7_num("1.00")], vec![n7_num("2.00")]]),
+    ];
+    // Disk.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open");
+        n7_seed_long(&engine, &[1, 2]);
+        for (ty, want) in steps {
+            ok(
+                &engine,
+                &format!("ALTER TABLE t ALTER COLUMN n SET DATA TYPE {ty}"),
+            );
+            assert_eq!(n7_long_rows(&engine), *want, "disk retype to {ty}");
+        }
+    }
+    // Disk, sealed: the build reads a sealed `gen-*` generation and
+    // flips to a fresh one; the variable pair must survive the seal.
+    // A seal needs a CLUSTER BY column, so seed a clustered table and
+    // retype the non-cluster column `n`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open");
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)",
+        );
+        for (i, v) in [1, 2].iter().enumerate() {
+            ok(
+                &engine,
+                &format!(
+                    "INSERT INTO t (ts, sym, n) VALUES ('2026-12-11 {:02}:00:00', 'A', {v})",
+                    10 + i
+                ),
+            );
+        }
+        ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        for (ty, want) in steps {
+            ok(
+                &engine,
+                &format!("ALTER TABLE t ALTER COLUMN n SET DATA TYPE {ty}"),
+            );
+            assert_eq!(n7_long_rows(&engine), *want, "sealed disk retype to {ty}");
+        }
+    }
+    // Memory: same matrix through the mem transform / pair path.
+    {
+        let engine = Engine::in_memory();
+        n7_seed_long(&engine, &[1, 2]);
+        for (ty, want) in steps {
+            ok(
+                &engine,
+                &format!("ALTER TABLE t ALTER COLUMN n SET DATA TYPE {ty}"),
+            );
+            assert_eq!(n7_long_rows(&engine), *want, "mem retype to {ty}");
+        }
+    }
+}
+
+/// USING into a variable column, and PostgreSQL rounding on the way in.
+/// `n / 4` on 1, 2, 3 rounds half away from zero to 0.25, 0.50, 0.75.
+#[test]
+fn n7_variable_retype_using_rounds_pg_style() {
+    let _g = alter_test_lock();
+    let engine = Engine::in_memory();
+    n7_seed_long(&engine, &[1, 2, 3]);
+    ok(
+        &engine,
+        "ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(39,2) USING n::numeric / 4",
+    );
+    assert_eq!(
+        n7_long_rows(&engine),
+        vec![
+            vec![n7_num("0.25")],
+            vec![n7_num("0.50")],
+            vec![n7_num("0.75")]
+        ]
+    );
+}
+
+/// A retype that overflows any row fails the WHOLE ALTER: the record is
+/// not published, the old schema and all old values remain, and a later
+/// valid ALTER still works (no half-built generation leaked).
+#[test]
+fn n7_retype_overflow_fails_whole_alter() {
+    let _g = alter_test_lock();
+    // integer -> smallint (seed via the storage API: SQL has no SMALLINT
+    // literal type yet, but the WAL matrix is the same one SQL drives).
+    {
+        let (_dir, engine) = fresh_numeric_engine(
+            vec![0, 0],
+            vec![1, 40_000],
+            vec![0.0, 0.0],
+            vec![0, 0],
+            vec![0.0, 0.0],
+        );
+        let mut schema = numeric_final_schema(&[("i", ColumnType::Short)]);
+        // id 4 = `i` in the seed schema (ts=1 sym=2 s=3 i=4).
+        let res =
+            engine.apply_log_record(&alter_record(1, schema.clone(), vec![retype_op(4, None)]));
+        assert!(
+            res.is_err(),
+            "integer -> smallint overflow must fail: {res:?}"
+        );
+        assert_eq!(
+            value_rows(&engine, "SELECT i FROM t ORDER BY ts"),
+            vec![vec![Value::Long(1)], vec![Value::Long(40_000)]]
+        );
+        // A valid retype on the same table still applies.
+        schema = numeric_final_schema(&[("i", ColumnType::Long)]);
+        engine
+            .apply_log_record(&alter_record(1, schema, vec![retype_op(4, None)]))
+            .expect("identity retype after failed ALTER");
+    }
+    // numeric(10,2) -> numeric(5,2) overflow (variable-free fixed tiers).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open");
+        ok(&engine, "CREATE TABLE t (ts TIMESTAMP, n NUMERIC(10,2))");
+        // 1234.56 needs 6 digits; numeric(5,2) holds at most 5 (3
+        // integer + 2 fractional), so the assignment must overflow.
+        ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1234.56)",
+        );
+        let res = engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(5,2)");
+        assert!(
+            res.is_err(),
+            "numeric(10,2) -> numeric(5,2) overflow: {res:?}"
+        );
+        assert_eq!(
+            value_rows(&engine, "SELECT n FROM t"),
+            vec![vec![n7_num("1234.56")]]
+        );
+    }
+}
+
+/// A DELETE tombstone is carried into the rewritten generation: the
+/// retired row never reappears and every survivor keeps its exact value
+/// after a retype into the variable tier.
+#[test]
+fn n7_variable_retype_preserves_delete_tombstones() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    n7_seed_long(&engine, &[1, 2, 3]);
+    ok(&engine, "DELETE FROM t WHERE n = 2");
+    ok(
+        &engine,
+        "ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(39,2)",
+    );
+    assert_eq!(
+        value_rows(&engine, "SELECT n FROM t ORDER BY n"),
+        vec![vec![n7_num("1.00")], vec![n7_num("3.00")]]
+    );
+    // The tombstone survives a reopen (the pointer is rebound to the
+    // flipped generation, not resurrected).
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen");
+    assert_eq!(
+        value_rows(&engine, "SELECT n FROM t ORDER BY n"),
+        vec![vec![n7_num("1.00")], vec![n7_num("3.00")]]
+    );
+}
+
+/// Typmod survives a rename + add + drop in one ALTER: the renamed
+/// column still reads as numeric(39,2), the added variable column fills
+/// default values, and the dropped column is gone.
+#[test]
+fn n7_typmod_preserved_across_rename_add_drop() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, n NUMERIC(39,2), x LONG)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 12.34, 7)",
+    );
+    // ids: ts=1, n=2, x=3; add id=4.
+    let mut renamed = col_numeric("m", "numeric(39,2)");
+    renamed.id = 2;
+    let ts = col_with("ts", ColumnType::Timestamp, None);
+    let mut amount = col_numeric("amount", "numeric(100,4)");
+    amount.id = 4;
+    amount.default = Some(ColumnDefault::Numeric(Decimal::parse("9.99").unwrap()));
+    engine
+        .apply_log_record(&alter_record(
+            1,
+            vec![ts, renamed, amount],
+            vec![AlterOp::DropColumn { id: 3 }, AlterOp::AddColumn { id: 4 }],
+        ))
+        .expect("rename+add+drop");
+    assert_eq!(
+        value_rows(&engine, "SELECT m, amount FROM t"),
+        vec![vec![n7_num("12.34"), n7_num("9.99")]]
+    );
+    assert_eq!(column_names(&engine, "t"), vec!["ts", "m", "amount"]);
+    // Both typmods are persisted verbatim in the on-disk schema.
+    let schema_text = fs::read_to_string(
+        dir.path()
+            .join("db")
+            .join("2026.12.11")
+            .join("t")
+            .join(".schema"),
+    )
+    .expect(".schema");
+    assert!(schema_text.contains("numeric(39,2)"), "{schema_text}");
+    assert!(schema_text.contains("numeric(100,4)"), "{schema_text}");
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn n7_variable_retype_fault_at_each_publish_step() {
+    let _g = alter_test_lock();
+    for point in PUBLISH_FAULT_POINTS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        {
+            let engine = Engine::open(&root).expect("open");
+            n7_seed_long(&engine, &[1, 2]);
+            set_alter_fault(point);
+            let res = engine.execute("ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(39,2)");
+            set_alter_fault(0);
+            assert!(
+                res.is_err(),
+                "fault point {point}: ALTER unexpectedly succeeded"
+            );
+            assert_eq!(
+                n7_long_rows(&engine),
+                vec![vec![Value::Long(1)], vec![Value::Long(2)]],
+                "fault point {point}: values changed in-process"
+            );
+        }
+        let engine = Engine::open(&root).expect("reopen");
+        assert_eq!(
+            n7_long_rows(&engine),
+            vec![vec![Value::Long(1)], vec![Value::Long(2)]],
+            "fault point {point}: values changed after restart"
+        );
+    }
+}
+
+/// Compare the variable pair bytes the leader and a manual-mode follower
+/// materialise for the same ALTER: offsets, blob and `.schema` must be
+/// byte-identical (the determinism contract for replicated builds).
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread")]
+async fn n7_manual_follower_byte_comparison_variable_retype() {
+    use esuyo_tsdb::repl::net::{start_node, NodeConfig};
+    use esuyo_tsdb::AckMode;
+    use std::time::Duration;
+
+    let secret = b"n7-byte-compare-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let mk = |root: &Path, role: Role, id: &str| {
+        let cfg = ReplConfig {
+            node_id: id.to_string(),
+            initial_role: Some(role),
+            ack_mode: AckMode::Local,
+            ..Default::default()
+        };
+        let state = Arc::new(ReplState::new(root.to_path_buf(), cfg).expect("repl state"));
+        let _ = state.set_role(role);
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..EngineOptions::default()
+        };
+        (
+            Arc::new(Engine::open_with_options(root, opts).expect("engine")),
+            state,
+        )
+    };
+    // Scope the process-global ALTER lock to the synchronous write:
+    // an async node must never hold it across an await.
+    let (leader, lstate) = {
+        let _g = alter_test_lock();
+        let (leader, lstate) = mk(ldir.path(), Role::Leader, "n7-leader");
+        n7_seed_long(&leader, &[1, 2, 3]);
+        ok(
+            &leader,
+            "ALTER TABLE t ALTER COLUMN n SET DATA TYPE NUMERIC(39,2)",
+        );
+        (leader, lstate)
+    };
+
+    let lnode = start_node(
+        Arc::clone(&leader),
+        Arc::clone(&lstate),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: None,
+        },
+    )
+    .await
+    .expect("leader node");
+    let addr = lnode.repl_addr().expect("repl addr").to_string();
+
+    let (follower, fstate) = mk(rdir.path(), Role::Replica, "n7-replica");
+    fstate
+        .set_leader_addr(Some(addr.clone()))
+        .expect("leader addr");
+    let fnode = start_node(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        NodeConfig {
+            secret: Some(secret),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: Some(addr),
+        },
+    )
+    .await
+    .expect("follower node");
+    let seq = lstate.applied_seq();
+    assert!(
+        fstate.wait_for_seq(seq, Duration::from_secs(20)),
+        "follower did not replay the retype: {:?}",
+        fstate.status_rows()
+    );
+    assert_eq!(
+        value_rows(&follower, "SELECT n FROM t ORDER BY ts"),
+        vec![
+            vec![n7_num("1.00")],
+            vec![n7_num("2.00")],
+            vec![n7_num("3.00")]
+        ]
+    );
+
+    let pair_bytes = |root: &Path| {
+        let part = root.join("2026.12.11").join("t");
+        let live = n7_storage_dir(&part);
+        (
+            fs::read(live.join("n")).expect("offsets"),
+            fs::read(live.join("n~var")).expect("blob"),
+            // `.schema` is rewritten at the partition root, not in the
+            // flipped generation directory.
+            fs::read(part.join(".schema")).expect(".schema"),
+        )
+    };
+    assert_eq!(
+        pair_bytes(ldir.path()),
+        pair_bytes(rdir.path()),
+        "leader/follower variable pair bytes diverged"
+    );
+    fnode.shutdown();
+    lnode.shutdown();
 }

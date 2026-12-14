@@ -376,8 +376,23 @@ enum TypedChunk {
     Float(Vec<f64>),
     Symbol(Vec<u32>),
     Timestamp(Vec<i64>),
-    Numeric8 { coeff: Vec<i64>, scale: i32 },
-    Numeric16 { coeff: Vec<i128>, scale: i32 },
+    Numeric8 {
+        coeff: Vec<i64>,
+        scale: i32,
+    },
+    Numeric16 {
+        coeff: Vec<i128>,
+        scale: i32,
+    },
+    /// Variable-tier numeric source: owned exact decimals for the
+    /// range plus the `(offsets, blob)` pair backing `as_slice()`
+    /// (task N7). The pair slices are relative to this chunk only,
+    /// so USING expressions over a variable source decode correctly.
+    NumericVar {
+        values: Vec<Option<Decimal>>,
+        offsets: Vec<u64>,
+        blob: Vec<u8>,
+    },
 }
 
 /// Fixed width of a column ALTER may materialise values for: the
@@ -406,6 +421,7 @@ impl TypedChunk {
             TypedChunk::Timestamp(v) => v.len(),
             TypedChunk::Numeric8 { coeff, .. } => coeff.len(),
             TypedChunk::Numeric16 { coeff, .. } => coeff.len(),
+            TypedChunk::NumericVar { values, .. } => values.len(),
         }
     }
 
@@ -427,11 +443,21 @@ impl TypedChunk {
                 coeff,
                 scale: *scale,
             },
+            TypedChunk::NumericVar { offsets, blob, .. } => {
+                ColumnSlice::NumericVar { offsets, blob }
+            }
         }
     }
 
     /// `n` NULL sentinels (missing-file fill).
     fn filled(def: &ColumnDef, n: usize) -> Result<TypedChunk> {
+        if def.is_variable_numeric() {
+            return Ok(TypedChunk::NumericVar {
+                values: vec![None; n],
+                offsets: vec![0u64; n + 1],
+                blob: Vec::new(),
+            });
+        }
         Ok(match def.ty {
             ColumnType::Bool => TypedChunk::Bool(vec![0; n]),
             ColumnType::Short => TypedChunk::Short(vec![SHORT_NULL; n]),
@@ -469,9 +495,14 @@ fn read_typed_range(
     start: usize,
     count: usize,
 ) -> Result<TypedChunk> {
-    // Variable-tier numeric fails here (`Unsupported` via
-    // `require_fixed_width`, never a width-0 division); fixed-tier
-    // numeric reads its 8/16-byte coefficients.
+    // Variable-tier numeric is an (offsets, blob) file pair (task N7):
+    // decode the requested row range into owned decimals so it can be
+    // a retype source (or a USING input) like any other column.
+    if def.is_variable_numeric() {
+        return read_var_range(path, start, count);
+    }
+    // Fixed-tier numeric reads its 8/16-byte coefficients; a stray
+    // variable tier never reaches the width-0 division below.
     let width = require_materialisable_width(def)?;
     if count == 0 {
         return TypedChunk::filled(def, 0);
@@ -584,9 +615,145 @@ fn read_typed_range(
             TypedChunk::Numeric16 { coeff, .. } => {
                 coeff.extend(std::iter::repeat_n(NUMERIC16_NULL, pad))
             }
+            // Variable source ranges are padded inside `read_var_range`.
+            TypedChunk::NumericVar { .. } => unreachable!("variable range read"),
         }
     }
     Ok(tc)
+}
+
+/// Read `[start, start+count)` rows of a variable numeric (offsets,
+/// blob) pair into a [`TypedChunk::NumericVar`]. Short/torn pairs pad
+/// with NULLs rather than panicking (the same contract as
+/// `read_typed_range`); a malformed record is a hard error so a
+/// retype can never silently turn corrupt data into NULL.
+fn read_var_range(path: &Path, start: usize, count: usize) -> Result<TypedChunk> {
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let offsets = match fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let blob = match fs::read(&blob_path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if offsets.len() % 8 != 0 {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var offsets length {} is not a multiple of 8",
+            path.display(),
+            offsets.len()
+        )));
+    }
+    let at = |row: usize| -> Option<u64> {
+        let lo = row.checked_mul(8)?;
+        let slice = offsets.get(lo..lo + 8)?;
+        Some(u64::from_le_bytes(slice.try_into().expect("8-byte offset")))
+    };
+    let mut values = Vec::with_capacity(count);
+    let mut rel = vec![0u64; count + 1];
+    let mut rel_blob = Vec::new();
+    for i in 0..count {
+        let row = start + i;
+        match (at(row), at(row + 1)) {
+            (Some(lo), Some(hi)) => {
+                if hi < lo || hi as usize > blob.len() || lo as usize > blob.len() {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: numeric-var span {lo}..{hi} for row {row} exceeds blob length {}",
+                        path.display(),
+                        blob.len()
+                    )));
+                }
+                let lo = lo as usize;
+                let hi = hi as usize;
+                if lo == hi {
+                    values.push(None);
+                } else {
+                    values.push(Some(Decimal::from_var_blob(&blob[lo..hi])?));
+                    rel_blob.extend_from_slice(&blob[lo..hi]);
+                }
+                rel[i + 1] = rel_blob.len() as u64;
+            }
+            _ => {
+                // Short tail: pad with NULL, as the fixed-width path does.
+                values.push(None);
+                rel[i + 1] = rel_blob.len() as u64;
+            }
+        }
+    }
+    Ok(TypedChunk::NumericVar {
+        values,
+        offsets: rel,
+        blob: rel_blob,
+    })
+}
+
+/// Apply a variable-tier numeric target's typmod: constrained
+/// columns round half away from zero and range-check (PG rules),
+/// unconstrained columns keep the exact value (including specials).
+fn decimal_for_var_target(def: &ColumnDef, d: Decimal) -> Result<Decimal> {
+    if let Some(p) = def.precision() {
+        if d.is_special() {
+            return Err(Error::Overflow("numeric field overflow".into()));
+        }
+        d.apply_precision_scale(Some(p), def.scale())
+    } else {
+        Ok(d)
+    }
+}
+
+/// Write a fresh variable numeric pair (`path` offsets, `path~var`
+/// blob) holding exactly `values`. NULL rows produce zero-length
+/// spans (design §5.4).
+fn write_var_pair(path: &Path, values: &[Option<Decimal>]) -> Result<()> {
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let mut off = File::create(path)?;
+    let mut blob = File::create(&blob_path)?;
+    let mut len = 0u64;
+    off.write_all(&len.to_le_bytes())?;
+    for value in values {
+        if let Some(d) = value {
+            let record = d.to_var_blob();
+            blob.write_all(&record)?;
+            len += record.len() as u64;
+        }
+        off.write_all(&len.to_le_bytes())?;
+    }
+    blob.sync_all()?;
+    off.sync_all()?;
+    Ok(())
+}
+
+/// Append `values` to an existing variable numeric pair. `start` is
+/// the number of rows already encoded (offsets has `start + 1`
+/// entries); the blob prefix length is read from that last offset.
+fn append_var_pair(path: &Path, start: usize, values: &[Option<Decimal>]) -> Result<()> {
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let offsets = fs::read(path)?;
+    let at = start
+        .checked_mul(8)
+        .and_then(|lo| offsets.get(lo..lo + 8))
+        .ok_or_else(|| {
+            Error::CorruptColumnFile(format!(
+                "{}: numeric-var offsets has no entry for row {start}",
+                path.display()
+            ))
+        })?;
+    let mut len = u64::from_le_bytes(at.try_into().expect("8-byte offset"));
+    let mut blob = OpenOptions::new().append(true).open(&blob_path)?;
+    let mut off = OpenOptions::new().append(true).open(path)?;
+    for value in values {
+        if let Some(d) = value {
+            let record = d.to_var_blob();
+            blob.write_all(&record)?;
+            len += record.len() as u64;
+        }
+        off.write_all(&len.to_le_bytes())?;
+    }
+    blob.sync_all()?;
+    off.sync_all()?;
+    Ok(())
 }
 
 /// One scalar value lifted out of a typed chunk / mem column.
@@ -632,6 +799,7 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
                 .get(i)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        TypedChunk::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
     }
 }
 
@@ -655,6 +823,7 @@ fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
                 .get(i)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        MemColumn::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
     }
 }
 
@@ -1057,6 +1226,23 @@ fn mem_column_from_scalars(def: &ColumnDef, scalars: &[Scalar]) -> Result<MemCol
                 "implicit conversion to SYMBOL requires USING".to_string(),
             ))
         }
+        ColumnType::Numeric if def.is_variable_numeric() => {
+            // Task N7: a rewrite INTO the variable tier keeps each
+            // exact decimal (typmod rounded/checked) and owns the
+            // lazily-built offset/blob pair, like an ingested column.
+            let values = scalars
+                .iter()
+                .map(|sc| {
+                    scalar_to_decimal_opt(sc)?
+                        .map(|d| decimal_for_var_target(def, d))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            MemColumn::NumericVar {
+                values,
+                pair: std::sync::OnceLock::new(),
+            }
+        }
         ColumnType::Numeric => {
             let scale = i32::from(def.scale());
             if numeric_is_f16(def) {
@@ -1109,6 +1295,20 @@ fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
             }
         }
     })
+}
+
+/// Materialise an all-NULL variable numeric pair of `rows` values:
+/// `rows + 1` zero offsets (every span is zero-length = NULL) plus an
+/// empty blob. Used when an ALTER needs a fresh variable column and
+/// when a missing source pair falls back to NULLs.
+fn write_empty_var_pair(path: &Path, rows: usize) -> Result<()> {
+    let mut f = File::create(path)?;
+    let offsets = vec![0u8; (rows.saturating_add(1)).saturating_mul(8)];
+    f.write_all(&offsets)?;
+    f.sync_all()?;
+    let blob = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    File::create(&blob)?.sync_all()?;
+    Ok(())
 }
 
 /// File bytes of one default value (interning symbol defaults).
@@ -1261,6 +1461,15 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
                 out.extend_from_slice(&n.to_le_bytes());
             }
         }
+        ColumnData::NumericVar(_) => {
+            // Variable targets are materialised by `write_var_pair` /
+            // `append_var_pair` at the build level (task N7); a single
+            // output byte stream cannot carry an (offsets, blob) pair.
+            // Refuse here rather than silently write offsets only.
+            return Err(Error::Unsupported(
+                "numeric-var pair reached the single-stream ALTER writer".into(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -1319,8 +1528,23 @@ fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
                 min = 0;
                 continue;
             }
-            let width = def.require_fixed_width()? as u64;
-            min = min.min((meta.len() / width) as usize);
+            if def.is_variable_numeric() {
+                // Offsets hold `rows + 1` u64 entries, not `rows ×
+                // width`. Dividing by a fixed width here made ALTER of
+                // an unrelated column fail on any table with a
+                // variable numeric column.
+                if !meta.len().is_multiple_of(8) {
+                    return Err(crate::Error::CorruptColumnFile(format!(
+                        "{}: numeric-var offsets length {} is not a multiple of 8",
+                        dir.join(&def.name).display(),
+                        meta.len()
+                    )));
+                }
+                min = min.min((meta.len() / 8).saturating_sub(1) as usize);
+            } else {
+                let width = def.require_fixed_width()? as u64;
+                min = min.min((meta.len() / width) as usize);
+            }
         }
     }
     Ok(if min == usize::MAX { 0 } else { min })
@@ -1378,7 +1602,8 @@ fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
         | TypedChunk::Float(_)
         | TypedChunk::Timestamp(_)
         | TypedChunk::Numeric8 { .. }
-        | TypedChunk::Numeric16 { .. } => {
+        | TypedChunk::Numeric16 { .. }
+        | TypedChunk::NumericVar { .. } => {
             Err(Error::TypeError("expected symbol-typed read".to_string()))
         }
     }
@@ -1695,6 +1920,127 @@ fn append_converted_range(
     }
 }
 
+/// Materialise a variable-tier numeric target's values for rows
+/// `[start, start+count)` (task N7). Shared by the initial generation
+/// build and the post-snapshot delta copy so both apply exactly the
+/// §8.4 cast matrix (including USING and PG typmod rounding) rather
+/// than silently NULL-filling rewritten rows.
+#[allow(clippy::too_many_arguments)]
+fn variable_values_for_range(
+    ctx: &AlterCtx,
+    action: &ColAction,
+    final_def: &ColumnDef,
+    old_schema: &[ColumnDef],
+    live_dir: &Path,
+    start: usize,
+    count: usize,
+    using_plans: &HashMap<u32, crate::sql::expr::Expr>,
+) -> Result<Vec<Option<Decimal>>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(count);
+    match action {
+        ColAction::Fill { default } => {
+            let value = match default {
+                None => None,
+                Some(ColumnDefault::Numeric(d)) => {
+                    Some(decimal_for_var_target(final_def, d.clone())?)
+                }
+                Some(other) => {
+                    return Err(type_err(format!(
+                        "default for column {:?} has type {}, expected NUMERIC",
+                        final_def.name,
+                        other.ty().as_str()
+                    )))
+                }
+            };
+            out.extend(std::iter::repeat_n(value, count));
+        }
+        ColAction::Link { old_idx }
+        | ColAction::Copy {
+            src_old_idx: old_idx,
+        } => {
+            let src_def = &old_schema[*old_idx];
+            if src_def.ty != ColumnType::Numeric || src_def.typmod != final_def.typmod {
+                return Err(type_err(format!(
+                    "implicit conversion from {} to {} requires USING",
+                    src_def.ty.as_str(),
+                    final_def.ty.as_str()
+                )));
+            }
+            let tc = read_typed_range(&live_dir.join(&src_def.name), src_def, start, count)?;
+            for i in 0..count {
+                let d = scalar_to_decimal_opt(&scalar_at(&tc, i))?;
+                out.push(
+                    d.map(|d| decimal_for_var_target(final_def, d))
+                        .transpose()?,
+                );
+            }
+        }
+        ColAction::Convert { old_idx, using_sql } => {
+            if let Some(expr) = using_sql
+                .as_ref()
+                .and_then(|_| using_plans.get(&final_def.id))
+            {
+                let mut pos = start;
+                let end = start + count;
+                while pos < end {
+                    let n = CHUNK_ROWS.min(end - pos);
+                    let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
+                    for c in old_schema {
+                        chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                    }
+                    let slices: Vec<Option<ChunkCol<'_>>> = chunks
+                        .iter()
+                        .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
+                        .collect();
+                    let chunk = ChunkView {
+                        // Rewrites see every physical row: tombstones are
+                        // carried by the DELETE pointer, not applied here.
+                        base_row: 0,
+                        deleted: None,
+                        slices,
+                        len: n,
+                        dict: &ctx.dict,
+                        now_ns: 0,
+                    };
+                    let vec = eval_expr(expr, &chunk)?;
+                    let mut col = ColumnData::NumericVar(Vec::new());
+                    for i in 0..n {
+                        let v = vec.get_value(i, &ctx.dict);
+                        let raw = RawScalar::from_value(&v);
+                        push_typed(&mut col, final_def, &raw)?;
+                    }
+                    let ColumnData::NumericVar(values) = col else {
+                        unreachable!("variable target builds a NumericVar column")
+                    };
+                    out.extend(values);
+                    pos += n;
+                }
+            } else {
+                let old_def = &old_schema[*old_idx];
+                let path = live_dir.join(&old_def.name);
+                let mut pos = start;
+                let end = start + count;
+                while pos < end {
+                    let n = CHUNK_ROWS.min(end - pos);
+                    let tc = read_typed_range(&path, old_def, pos, n)?;
+                    for i in 0..n {
+                        let d = scalar_to_decimal_opt(&scalar_at(&tc, i))?;
+                        out.push(
+                            d.map(|d| decimal_for_var_target(final_def, d))
+                                .transpose()?,
+                        );
+                    }
+                    pos += n;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Build (or reuse) the `.alter-tmp-<txid>` generation for one
 /// partition at snapshot rows `R0` = rows present in the live
 /// generation right now. Reuse requires a `.alter-built` marker
@@ -1759,6 +2105,44 @@ fn build_partition(
     let mut linked = vec![false; final_schema.len()];
     for (i, (fdef, action)) in final_schema.iter().zip(actions).enumerate() {
         let dst = tmp.join(&fdef.name);
+        if fdef.is_variable_numeric() {
+            // A variable column is a file pair. A `Link` hardlinks both
+            // files (and stays delta-shared via the inode); every other
+            // action materialises the §8.4 cast result into a fresh
+            // (offsets, blob) pair (task N7).
+            match action {
+                ColAction::Link { old_idx } => {
+                    let src = live_dir.join(&basis_schema[*old_idx].name);
+                    if src.exists() {
+                        link_or_copy(&src, &dst)?;
+                        let src_blob =
+                            PathBuf::from(crate::types::var_blob_file_name(&src.to_string_lossy()));
+                        let dst_blob =
+                            PathBuf::from(crate::types::var_blob_file_name(&dst.to_string_lossy()));
+                        if src_blob.exists() {
+                            link_or_copy(&src_blob, &dst_blob)?;
+                        }
+                        linked[i] = true;
+                    } else {
+                        write_empty_var_pair(&dst, rows0)?;
+                    }
+                }
+                _ => {
+                    let values = variable_values_for_range(
+                        ctx,
+                        action,
+                        fdef,
+                        basis_schema,
+                        &live_dir,
+                        0,
+                        rows0,
+                        using_plans,
+                    )?;
+                    write_var_pair(&dst, &values)?;
+                }
+            }
+            continue;
+        }
         match action {
             ColAction::Link { old_idx } => {
                 let src = live_dir.join(&basis_schema[*old_idx].name);
@@ -2115,6 +2499,23 @@ fn publish_partition(
             if built.linked[i] {
                 continue; // shared inode already carries the delta
             }
+            if fdef.is_variable_numeric() {
+                // Convert the rows appended since the snapshot with
+                // the same cast matrix as the prefix (task N7); a
+                // bare zero-offset append would silently NULL them.
+                let values = variable_values_for_range(
+                    ctx,
+                    action,
+                    fdef,
+                    &basis,
+                    &live_dir,
+                    start,
+                    count,
+                    &using_plans,
+                )?;
+                append_var_pair(&built.tmp.join(&fdef.name), start, &values)?;
+                continue;
+            }
             let mut f = OpenOptions::new()
                 .append(true)
                 .open(built.tmp.join(&fdef.name))?;
@@ -2187,7 +2588,15 @@ fn publish_partition(
             if built.linked[i] {
                 let path = built.tmp.join(&fdef.name);
                 if path.exists() {
-                    entries.push(path);
+                    entries.push(path.clone());
+                    if fdef.is_variable_numeric() {
+                        let blob = PathBuf::from(crate::types::var_blob_file_name(
+                            &path.to_string_lossy(),
+                        ));
+                        if blob.exists() {
+                            entries.push(blob);
+                        }
+                    }
                 }
             }
         }
@@ -2737,13 +3146,11 @@ pub(crate) fn leader_prebuild_alter(
     }
 
     let actions = classify(handle.schema(), final_schema, ops);
-    // A variable-tier numeric column in the final schema must
-    // fail here, before any WAL/journal marker, even for a
-    // metadata-only ALTER whose build would otherwise be skipped
-    // (and even on a table with no partitions yet).
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // Variable-tier numeric columns are file pairs: altering an
+    // UNRELATED column must keep them (the build links both files).
+    // A variable column that is itself a rewrite target is converted
+    // through `variable_values_for_range` / the mem pair path (N7),
+    // never by a width-0 division.
     if handle.is_in_memory() {
         // Dry transform: USING/conversion errors surface here.
         let mem = handle.mem_table_arc().expect("mem handle");
@@ -2837,7 +3244,7 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
     for (date, part_root) in scan_partitions(root, handle.name()) {
         let storage = resolve_storage_dir(&part_root);
         let path = storage.join(&col.name);
-        if !path.exists() {
+        if !path.exists() || col.is_variable_numeric() {
             continue;
         }
         let width = col.require_fixed_width()? as u64;
@@ -2856,7 +3263,8 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
                 | TypedChunk::Float(_)
                 | TypedChunk::Symbol(_)
                 | TypedChunk::Numeric8 { .. }
-                | TypedChunk::Numeric16 { .. } => {
+                | TypedChunk::Numeric16 { .. }
+                | TypedChunk::NumericVar { .. } => {
                     return Err(Error::Unsupported(format!(
                         "SET SORTED validation is only supported on the designated timestamp column, not {:?}",
                         col.name
@@ -2887,8 +3295,30 @@ fn mem_fill(
     interner: &Interner,
     n: usize,
 ) -> Result<MemColumn> {
+    // A variable numeric column is an owned `(offsets, blob)` pair:
+    // an ADD with no default is an all-NULL pair, exactly like the
+    // disk path's `write_empty_var_pair`. A numeric default is
+    // materialised once (typmod rounded/checked) and repeated (task
+    // N7); a disk ADD with a default uses the matching pair path.
+    if def.is_variable_numeric() {
+        let value = match default {
+            None => None,
+            Some(ColumnDefault::Numeric(d)) => Some(decimal_for_var_target(def, d.clone())?),
+            Some(other) => {
+                return Err(type_err(format!(
+                    "default for column {:?} has type {}, expected NUMERIC",
+                    def.name,
+                    other.ty().as_str()
+                )))
+            }
+        };
+        return Ok(MemColumn::NumericVar {
+            values: vec![value; n],
+            pair: std::sync::OnceLock::new(),
+        });
+    }
     // Fixed-tier numeric fills materialise at the column scale;
-    // the variable tier fails in `require_fixed_width` first.
+    // the variable tier was handled above.
     require_materialisable_width(def)?;
     Ok(match default {
         None => MemColumn::filled(def, n, None),
@@ -2959,12 +3389,9 @@ fn transform_mem_partitions(
     partitions: &BTreeMap<Date, Vec<MemColumn>>,
     mem_symbols: &MemSymbols,
 ) -> Result<BTreeMap<Date, Vec<MemColumn>>> {
-    // Variable-tier numeric anywhere in the final schema fails
-    // cleanly here (never a width-0 path); fixed-tier numeric
-    // columns materialise at their coefficient widths.
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // Variable-tier numeric columns are owned `MemColumn::NumericVar`
+    // values and need no fixed width: `mem_fill` / `mem_column_from_scalars`
+    // / `push_typed` all handle them as sources and targets (task N7).
     let actions = classify(old_schema, final_schema, ops);
     let using_plans = build_using_plans(ctx.planner, old_schema, ops)?;
     let mut out: BTreeMap<Date, Vec<MemColumn>> = BTreeMap::new();
@@ -2987,6 +3414,10 @@ fn transform_mem_partitions(
                     cols[*src_old_idx].clone()
                 }
                 ColAction::Convert { old_idx, using_sql } => {
+                    // A variable rewrite target is materialised by
+                    // `push_typed` into `ColumnData::NumericVar` (USING)
+                    // or `mem_column_from_scalars` (implicit); both apply
+                    // the §8.4 cast matrix and typmod (task N7).
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
                         let mut accumulated = empty_column_for_def(fdef);
                         let mut pos = 0usize;
@@ -3104,12 +3535,10 @@ pub(crate) fn apply_alter_table_record(
             "ALTER_TABLE for {table:?} expected version {expected_version}, catalog is at {cur}"
         )));
     }
-    // cur == expected_version: build + publish. A variable-tier
-    // numeric column in the final schema fails cleanly here
-    // (`Unsupported`, never a width-0 division downstream).
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // cur == expected_version: build + publish. Variable-tier
+    // numeric columns are file pairs and are carried through the
+    // generation build; a variable rewrite target still fails
+    // cleanly in the build rather than dividing by a width of 0.
     let spec = AlterSpec {
         txid: _txid,
         table: table.to_string(),
