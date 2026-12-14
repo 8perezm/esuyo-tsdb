@@ -288,6 +288,84 @@ malformed frames).
 never called `nextval` still gets the engine's usual "not yet defined"
 error.
 
+## Client retry rules
+
+These are the rules a real client should follow when it talks to the gateway
+during failover. They are the contract exercised by
+`scripts/gateway_failover_load.py` (psycopg, manual + Raft, with node and
+gateway kills/pauses/restarts); the harness records each write as `acked`,
+`rejected` or `unknown` and verifies the converged table against that history.
+
+1. **Reads are always safe to retry.** A `SELECT` that fails mid-flight
+   (`08006`, `08003`, `08000`, `08007`, a dropped connection) may be replayed
+   immediately on a fresh connection. Honour the chosen consistency mode:
+   - `leader` and `read_your_writes` (the default) must never return a stale
+     image; `read_your_writes` verifies the session's last write seq and falls
+     back to the leader on timeout.
+   - `eventual` may return a stale image from any eligible replica; it must
+     never invent a row that was never committed.
+   - `seq:<n>` is an explicit read-your-writes barrier at seq `n`.
+   A per-statement `/*+ leader */` / `/*+ eventual */` / `/*+ seq:<n> */`
+   hint overrides the session mode.
+
+2. **Classify every write error before retrying.** The following mean "the
+   outcome is unknown — it may have committed"; they are retryable only after
+   the client has ruled out a committed effect:
+   - `08006` / `08003` / `08000` / `08007` — connection failure / closed
+     connection / connection exception (including a backend dying *after*
+     applying a write but before replying);
+   - `25006` — read-only / "not leader" refusal (route changed mid-batch);
+   - `40001` — serialization / schema-change retry;
+   - any `OperationalError` / `InterfaceError` from the driver, and any
+     timeout or cancellation (`57014`) whose WAL marker may have passed.
+   Everything else (constraint/type/syntax errors) is a genuine `rejected`
+   outcome: the write did not apply and must **not** be retried unchanged.
+
+3. **Never blindly replay a write with an unknown outcome.** Inserts and COPY
+   rows carry client-chosen unique ids; before retrying, query `SELECT … WHERE
+   id = …` on a fresh connection and only apply the rows that are absent.
+   `UPDATE` markers and `DELETE … RETURNING` are naturally idempotent: re-run
+   the `UPDATE` (absolute value) or re-issue the `DELETE` and treat `DELETE 0`
+   as "already applied". The gateway itself auto-retries at most once, and
+   only when it can prove nothing reached a backend; a batch whose bytes may
+   have been sent is surfaced as `08006` for the client to decide.
+
+4. **`57P03` ("no leader available") is retryable.** Wait for a leader to be
+   elected/promoted, then retry on a fresh connection. `25006` on a write
+   means the client was pointed at a replica; reconnect and retry (the gateway
+   normally rediscovers the leader for you).
+
+5. **Never retry a started COPY stream.** Once `CopyInResponse`/`CopyData` has
+   flowed, a leader disconnect ends the session with `08006`; the gateway does
+   not resume it because a partial stream could duplicate committed rows.
+   Retry the whole COPY from the start (it is all-or-nothing) after checking
+   whether its rows are already present. Failures *before* the stream starts
+   are safe to retry.
+
+6. **Reconnect in place; do not restart the process.** On any connection
+   error, drop the connection and open a fresh one to the same gateway address
+   (with a short backoff). The gateway re-discovers the leader; server-side
+   prepared statements and `SET esuyo.consistency` are replayed onto every
+   backend the session uses, so a named statement or a consistency setting
+   survives failover and gateway restarts. In-flight work at disconnect time
+   must be classified per rule 2, not discarded silently.
+
+7. **Live subscriptions resume from a durable cursor.** For
+   `COPY … WITH (SUBSCRIBE)`, persist `(esuyo_seq, esuyo_ordinal)` and restart
+   with `FROM_SEQ / FROM_ORDINAL` after a disconnect. A node whose applied seq
+   is behind the cursor must not be used. A control row of kind `X` (or a
+   "compacted"/"fell out of WAL" error) is a documented terminal condition:
+   the client must fall back to a table scan rather than retry the stream.
+
+Run the end-to-end check with (Linux server, shared lock):
+
+```sh
+PYTHONPATH=$HOME/bench/pyclient \
+flock -s -w 1800 ~/bench/bench.lock timeout 300 \
+  python3 scripts/gateway_failover_load.py --mode raft --duration 60 --clients 4
+# use --mode manual for the leader/replica pair
+```
+
 ## Operational notes
 
 - Followers capture their leader's address at startup; admin
