@@ -27,6 +27,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.request
 from collections import deque
 
 import psycopg
@@ -172,6 +173,16 @@ def worker(worker_id, args, seq):
         while not _stop.is_set():
             n += 1
             i = seq.increment()
+            # Constant-data mode: worker 0 periodically drops/recreates the
+            # hot table so the dataset stays small while all other work
+            # (including the latency-sensitive query set) continues.
+            if args.recycle_every and worker_id == 0 and i % args.recycle_every == 0:
+                try:
+                    timed(cur, "ddl", "DROP TABLE IF EXISTS soak_hot")
+                    timed(cur, "ddl", "CREATE TABLE soak_hot (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, id SERIAL)")
+                    conn.commit()
+                except Exception:
+                    pass
             pick = rnd.random()
 
             try:
@@ -350,6 +361,21 @@ def proc_stat(pid):
                     threads = int(line.split()[1])
     except Exception:
         pass
+    # Split RSS into anonymous (heap/stack/anon mmap) and file-backed pages
+    # (page cache of mmapped column files, which is reclaimable and harmless).
+    # smaps_rollup is a single cheap read per PID per minute.
+    anon_kb = pss_anon_kb = pss_file_kb = 0
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            for line in f:
+                if line.startswith("Anonymous:"):
+                    anon_kb = int(line.split()[1])
+                elif line.startswith("Pss_Anon:"):
+                    pss_anon_kb = int(line.split()[1])
+                elif line.startswith("Pss_File:"):
+                    pss_file_kb = int(line.split()[1])
+    except Exception:
+        pass
     fds = maps = 0
     try:
         fds = len(os.listdir(f"/proc/{pid}/fd"))
@@ -360,7 +386,7 @@ def proc_stat(pid):
             maps = sum(1 for _ in f)
     except Exception:
         pass
-    return rss_kb, threads, fds, maps
+    return rss_kb, threads, fds, maps, anon_kb, pss_anon_kb, pss_file_kb
 
 
 def dir_size(path):
@@ -408,7 +434,9 @@ def read_pidfile(path):
 
 
 FIELDS = [
-    "minute", "rss_kb_total", "threads_total", "fds_total", "maps_total",
+    "minute", "rss_kb_total", "rss_anon_kb_total", "rss_file_kb_total",
+    "pss_anon_kb_total", "pss_file_kb_total",
+    "threads_total", "fds_total", "maps_total",
     "data_bytes", "wal_bytes", "sym_bytes", "free_gb", "ops_total",
     "p50_ms", "p99_ms", "max_ms", "unexpected_errors", "note",
 ]
@@ -416,13 +444,16 @@ FIELDS = [
 
 def sample(minute, args, csvw, start):
     pids = read_pidfile(args.pidfile)
-    rss = threads = fds = maps = 0
+    rss = anon = pss_anon = pss_file = threads = fds = maps = 0
     for pid in pids:
-        a, b, c, d = proc_stat(pid)
+        a, b, c, d, e, f, g = proc_stat(pid)
         rss += a
         threads += b
         fds += c
         maps += d
+        anon += e
+        pss_anon += f
+        pss_file += g
     data_bytes = dir_size(args.datadir)
     wal_bytes = dir_size(os.path.join(args.datadir, "wal"))
     sym_path = os.path.join(args.datadir, "sym")
@@ -436,7 +467,8 @@ def sample(minute, args, csvw, start):
     counts, unexpected = err_counts()
     note = ";".join(f"{k}={v}" for k, v in sorted(counts.items()))
     row = dict(zip(FIELDS, [
-        minute, rss, threads, fds, maps, data_bytes, wal_bytes, sym_bytes,
+        minute, rss, anon, max(0, rss - anon), pss_anon, pss_file,
+        threads, fds, maps, data_bytes, wal_bytes, sym_bytes,
         round(free, 2), ops, round(allp50, 2), round(allp99, 2), round(allmax, 2),
         len(unexpected), note,
     ]))
@@ -468,6 +500,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--data-cap-gb", type=float, default=5.0)
     ap.add_argument("--disk-stop-gb", type=float, default=45.0)
+    ap.add_argument("--recycle-every", type=int, default=0,
+                    help="worker 0 drops/recreates soak_hot every N ops (holds data size constant)")
     args = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

@@ -251,6 +251,8 @@ pub enum MemColumn {
         values: Vec<Option<crate::decimal::Decimal>>,
         pair: std::sync::OnceLock<(Vec<u64>, Vec<u8>)>,
     },
+    /// UUID values (`UUID_NULL` is NULL).
+    Uuid(Vec<crate::uuid::Uuid>),
 }
 
 impl MemColumn {
@@ -268,6 +270,7 @@ impl MemColumn {
             MemColumn::Numeric8 { coeff, .. } => coeff.len(),
             MemColumn::Numeric16 { coeff, .. } => coeff.len(),
             MemColumn::NumericVar { values, .. } => values.len(),
+            MemColumn::Uuid(v) => v.len(),
         }
     }
 
@@ -325,6 +328,7 @@ impl MemColumn {
                 let (offsets, blob) = self.var_pair().expect("numeric-var pair");
                 ColumnSlice::NumericVar { offsets, blob }
             }
+            MemColumn::Uuid(v) => ColumnSlice::Uuid(v),
         }
     }
 
@@ -355,6 +359,7 @@ impl MemColumn {
                 values: perm.iter().map(|&i| values[i as usize].clone()).collect(),
                 pair: std::sync::OnceLock::new(),
             },
+            MemColumn::Uuid(v) => MemColumn::Uuid(perm.iter().map(|&i| v[i as usize]).collect()),
         }
     }
 
@@ -377,6 +382,7 @@ impl MemColumn {
             (MemColumn::NumericVar { values: a, .. }, MemColumn::NumericVar { values: b, .. }) => {
                 a.extend(b)
             }
+            (MemColumn::Uuid(a), MemColumn::Uuid(b)) => a.extend(b),
             _ => {}
         }
         self.invalidate_var_pair();
@@ -421,6 +427,7 @@ impl MemColumn {
                 coeff: Vec::new(),
                 scale: 0,
             },
+            ColumnType::Uuid => MemColumn::Uuid(Vec::new()),
         }
     }
 
@@ -458,6 +465,7 @@ impl MemColumn {
                     },
                 }
             }
+            ColumnType::Uuid => MemColumn::Uuid(vec![crate::types::UUID_NULL; n]),
         }
     }
 }
@@ -807,6 +815,7 @@ impl MemTable {
                     MemColumn::Numeric8 { coeff, .. } => coeff.truncate(keep_rows),
                     MemColumn::Numeric16 { coeff, .. } => coeff.truncate(keep_rows),
                     MemColumn::NumericVar { values, .. } => values.truncate(keep_rows),
+                    MemColumn::Uuid(v) => v.truncate(keep_rows),
                 }
             }
             let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
@@ -2858,6 +2867,7 @@ pub(crate) fn data_to_mem_columns(
                 values: v,
                 pair: std::sync::OnceLock::new(),
             },
+            (ColumnType::Uuid, ColumnData::Uuid(v)) => MemColumn::Uuid(v),
             (ColumnType::Symbol, ColumnData::SymbolStr(v)) => {
                 // Per-batch repeat cache (Phase 7b): ingest batches
                 // repeat a small symbol set heavily; a capped linear
@@ -3012,6 +3022,20 @@ pub(crate) fn build_disk_columns(
                         ))),
                     })
                     .collect::<Result<Vec<i64>>>()?,
+            ),
+            ColumnType::Uuid => ColumnData::Uuid(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(crate::types::UUID_NULL),
+                        Value::Uuid(u) => u.checked(),
+                        Value::Text(s) => crate::uuid::Uuid::parse(s)?.checked(),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into UUID column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
             ),
             ColumnType::Numeric => {
                 let decimals: Vec<Option<Decimal>> = rows
@@ -3192,6 +3216,20 @@ fn build_mem_columns_interner(
                     })
                     .collect::<Result<Vec<i64>>>()?,
             ),
+            ColumnType::Uuid => MemColumn::Uuid(
+                rows.iter()
+                    .map(|row| match &row[idx] {
+                        Value::Null => Ok(crate::types::UUID_NULL),
+                        Value::Uuid(u) => u.checked(),
+                        Value::Text(s) => crate::uuid::Uuid::parse(s)?.checked(),
+                        other => Err(Error::TypeError(format!(
+                            "cannot insert {} into UUID column {:?}",
+                            value_desc(other),
+                            def.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
             ColumnType::Numeric => {
                 let scale = i32::from(def.scale());
                 let decimals: Vec<Option<Decimal>> = rows
@@ -3247,6 +3285,7 @@ fn value_desc(v: &Value) -> &'static str {
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
         Value::Numeric(_) => "numeric",
+        Value::Uuid(_) => "uuid",
     }
 }
 
@@ -3372,6 +3411,7 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
             offsets: &offsets[..(n + 1).min(offsets.len())],
             blob,
         },
+        ColumnSlice::Uuid(v) => ColumnSlice::Uuid(&v[..n.min(v.len())]),
     }
 }
 

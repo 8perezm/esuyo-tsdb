@@ -31,14 +31,13 @@ import time
 
 import psycopg
 
-BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", r"C:\Users\miguel\.cargo\target")) / "release"  # Phase 7b: ESUYO_TARGET overrides cargo target dir (default legacy shared target)
-EXE = str(BIN_DIR / "esuyo-server.exe")
-GW_EXE = str(BIN_DIR / "esuyo-gateway.exe")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import chaos_util as cu  # noqa: E402
 
-L_PG, L_REPL = 25432, 25433
-R1_PG, R1_REPL = 25532, 25533
-R2_PG, R2_REPL = 25632, 25633
-GW_PG = 25732
+# Resolved in main() from ESUYO_BIN / ESUYO_TARGET.  No hard-coded .exe
+# name and no hard-coded user-home path: Linux uses extensionless binaries.
+EXE = None
+GW_EXE = None
 
 SYMS = [f"SYM{i:02d}" for i in range(20)]
 BASE = datetime.datetime(2026, 12, 11, 0, 0, 0)
@@ -73,11 +72,15 @@ class Cluster:
             "r1": root / "r1",
             "r2": root / "r2",
         }
+        # Every port is chosen free at run time: concurrent harness runs on
+        # this shared node must never collide on a hard-coded port.
+        p = cu.free_ports(7)
         self.ports = {
-            "leader": (L_PG, L_REPL),
-            "r1": (R1_PG, R1_REPL),
-            "r2": (R2_PG, R2_REPL),
+            "leader": (p[0], p[1]),
+            "r1": (p[2], p[3]),
+            "r2": (p[4], p[5]),
         }
+        self.gw_port = p[6]
         self.leader_name = "leader"
 
     # -- process management -------------------------------------------
@@ -100,30 +103,29 @@ class Cluster:
         ]
         if follow:
             args += ["--follow", follow]
-        log = open(self.root / f"{name}.log", "ab")
-        p = subprocess.Popen(args, stdout=log, stderr=log)
+        p = cu.spawn(args, self.root / f"{name}.log")
         self.procs[name] = p
         self.wait_pg(pg, name, proc=p)
         print(f"  started {name} role={role} follow={follow} pid={p.pid}")
 
     def start_gateway(self):
+        nodes = []
+        for name in ("leader", "r1", "r2"):
+            pg, repl = self.ports[name]
+            nodes += ["--node", f"127.0.0.1:{pg}@127.0.0.1:{repl}"]
         args = [
             GW_EXE,
-            "--listen", f"127.0.0.1:{GW_PG}",
+            "--listen", f"127.0.0.1:{self.gw_port}",
             "--auth", "trust",
             "--backend-auth", "trust",
             "--backend-user", "esuyo",
             "--cluster-secret-file", str(self.sec),
             "--poll-interval-ms", "200",
             "--max-lag-records", "1000000",
-            "--node", f"127.0.0.1:{L_PG}@127.0.0.1:{L_REPL}",
-            "--node", f"127.0.0.1:{R1_PG}@127.0.0.1:{R1_REPL}",
-            "--node", f"127.0.0.1:{R2_PG}@127.0.0.1:{R2_REPL}",
-        ]
-        log = open(self.root / "gateway.log", "ab")
-        p = subprocess.Popen(args, stdout=log, stderr=log)
+        ] + nodes
+        p = cu.spawn(args, self.root / "gateway.log")
         self.procs["gateway"] = p
-        self.wait_pg(GW_PG, "gateway", proc=p)
+        self.wait_pg(self.gw_port, "gateway", proc=p)
         print(f"  started gateway pid={p.pid}")
 
     def wait_pg(self, port, name, proc=None):
@@ -151,17 +153,15 @@ class Cluster:
 
     def hard_kill(self, name):
         p = self.procs[name]
-        subprocess.run(["taskkill", "/F", "/PID", str(p.pid)], capture_output=True)
-        p.wait()
+        # Kill only the Popen we started (its own process group on POSIX);
+        # never by name and never via the Windows-only taskkill shim.
+        cu.terminate(p)
         print(f"  killed {name} (pid {p.pid})")
 
     def kill_all(self):
         for name, p in list(self.procs.items()):
-            if p.poll() is None:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(p.pid)], capture_output=True
-                )
-                print(f"  cleaned up {name} (pid {p.pid})")
+            cu.terminate(p)
+            print(f"  cleaned up {name} (pid {p.pid})")
 
     def admin(self, name, op, arg=""):
         _, repl = self.ports[name]
@@ -230,7 +230,7 @@ class Cluster:
             return c.execute("SELECT sum(px), sum(qty) FROM trades").fetchone()
 
     def gw_count(self):
-        return self.count(GW_PG, retries=10)
+        return self.count(self.gw_port, retries=10)
 
     def leader_port(self):
         return self.ports[self.leader_name][0]
@@ -284,7 +284,7 @@ class Ingest(threading.Thread):
             hi = min(self.next + BATCH, self.stop_at)
             try:
                 if c is None or c.closed:
-                    c = self.cluster.conn(GW_PG)
+                    c = self.cluster.conn(self.cluster.gw_port)
                 c.execute(batch_sql(self.next, hi))
                 self.next = hi
                 self.acked = hi
@@ -320,10 +320,18 @@ def files_digest(base):
 
 
 def main():
+    global EXE, GW_EXE
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--self-test", action="store_true",
+                    help="inject the guarded faults and verify every detector fires; "
+                         "exits non-zero if any invariant can pass vacuously")
     args = ap.parse_args()
+    if args.self_test:
+        return cu.self_test()
+    EXE = cu.find_binary("server")
+    GW_EXE = cu.find_binary("gateway")
     seed = args.seed
     root = pathlib.Path(__file__).parent / f"work-chaos-{seed}"
     if root.exists():
@@ -331,8 +339,7 @@ def main():
     root.mkdir(parents=True)
     cl = Cluster(root, seed)
     cl.sec.write_text("chaos-secret-xyz")
-    leader_repl = f"127.0.0.1:{L_REPL}"
-    r1_repl = f"127.0.0.1:{R1_REPL}"
+    leader_repl = f"127.0.0.1:{cl.ports['leader'][1]}"
     try:
         print(f"[chaos seed={seed}] start leader + r1 + r2 + gateway")
         cl.start_node("leader", "leader")
@@ -344,7 +351,7 @@ def main():
 
         for _try in range(20):
             try:
-                with cl.conn(GW_PG) as c:
+                with cl.conn(cl.gw_port) as c:
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
                 break
             except Exception as e:
@@ -455,4 +462,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Any invariant breach (assert or exception) must exit non-zero.  A bare
+    # `main()` would print a traceback but still exit 1; make it explicit.
+    try:
+        sys.exit(main() or 0)
+    except Exception as e:
+        print(f"CHAOS VIOLATION: {e!r}", file=sys.stderr)
+        sys.exit(1)

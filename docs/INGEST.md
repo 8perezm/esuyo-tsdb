@@ -306,9 +306,14 @@ per-chunk fsync (standalone). See `BENCHMARKS.md` Phase 7d.
 The CopyIn/CopyOut overall-format byte is 0 for text *and* CSV, 1
 for binary (CSV=2 desyncs libpq/psycopg). `COPY TO STDOUT` runs an
 internal `SELECT` of the target columns and emits one CopyData per
-row (pgwire counts the tag from those messages; a zero-row copy with
-header/binary framing can therefore report `COPY n±1` — accepted
-pgwire limitation). COPY parsers are fuzzed in unit tests
+row. For non-empty results the binary/CSV header is folded into the
+first row's CopyData, so pgwire's row counter yields the correct tag.
+A zero-row COPY still sends the CSV HEADER line and, for binary, the
+19-byte `PGCOPY` signature header and 2-byte trailer exactly as
+PostgreSQL does; because pgwire counts every non-empty CopyData as a
+row, that case is written to the client sink directly
+(`send_empty_copy_out` in `src/pg/mod.rs`) and answered with an
+execution tag `COPY 0`. COPY parsers are fuzzed in unit tests
 (24,000-case data fuzz + 8,000-case spec fuzz; no panics on garbage).
 
 ### Raft write pipelining (`src/repl/raft.rs`, `src/sql/exec.rs`)
@@ -404,8 +409,9 @@ gateway checks below.
 
 ## Known deviations / residual risks
 
-- Zero-row COPY TO can report a tag count off by one (pgwire counts
-  CopyData messages we must send for framing).
+- Zero-row COPY TO sends the CSV HEADER line and the binary signature
+  header/trailer (as PostgreSQL does); pgwire's CopyData row counter is
+  bypassed for that one case so the command tag stays `COPY 0`.
 - Deferred coalescing: engine errors on non-deferred fallthrough
   executes do not skip-until-sync (see Design).
 - COPY after the EOF marker is now a hard `22P04` protocol error

@@ -40,14 +40,15 @@ import os
 import pathlib
 import random
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import threading
 import time
 
 import psycopg
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import chaos_util as cu  # noqa: E402
 
 BATCH = 50
 SYMS = [f"SYM{i:02d}" for i in range(20)]
@@ -70,11 +71,7 @@ def warn(msg):
 
 
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    return cu.free_port()
 
 
 # ---------------------------------------------------------------------------
@@ -158,17 +155,14 @@ class Node:
     def start(self, exe, extra_args):
         args = [exe, "--data-dir", str(self.dir), "--listen", f"127.0.0.1:{self.pg}",
                 "--auth", "trust", "--node-id", self.name] + extra_args
-        log = open(self.logpath, "ab")
         if self.rlimit_blocks:
             # RLIMIT_FSIZE in 1024-byte blocks (bash `ulimit -f`).
             cmd = ["bash", "-c",
                    f"ulimit -f {self.rlimit_blocks}; exec " +
                    " ".join(f"'{a}'" for a in args)]
-            self.proc = subprocess.Popen(cmd, stdout=log, stderr=log,
-                                         start_new_session=True)
+            self.proc = cu.spawn(cmd, self.logpath)
         else:
-            self.proc = subprocess.Popen(args, stdout=log, stderr=log,
-                                         start_new_session=True)
+            self.proc = cu.spawn(args, self.logpath)
         print(f"  started {self.name} pid={self.proc.pid} pg={self.pg} repl={self.repl}",
               flush=True)
         self.wait_up()
@@ -195,18 +189,9 @@ class Node:
         p = self.proc
         if p is None:
             return
-        if p.poll() is None:
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-        try:
-            p.wait(timeout=15)
-        except Exception:
-            pass
+        # Kill only this node's own process group (started by us), never by
+        # name and never a process we did not spawn.
+        cu.terminate(p)
         print(f"  SIGKILL {self.name} {tag} (pid {p.pid}, rc={p.returncode})", flush=True)
 
     def alive(self):
@@ -245,133 +230,16 @@ def table_columns(port, table):
 # Offline data-dir audit.
 # ---------------------------------------------------------------------------
 
-WIDTHS = {"bool": 1, "long": 8, "float": 8, "symbol": 4, "timestamp": 8}
-TYPE_ALIASES = {"bigint": "long", "int": "long", "integer": "long",
-                "double": "float", "real": "float", "varchar": "symbol",
-                "text": "symbol"}
-
-
 def audit_dir(root, strict, tag):
-    """Check dictionary/column agreement under `root`.
+    """Dictionary/column agreement under `root` (see chaos_util).
 
-    strict=True (server quiesced after a restart): column files must
-    agree exactly, sym file must end with newline, schemas consistent.
-    strict=False (just SIGKILLed, pre-recovery): torn shapes allowed;
-    only shapes recovery cannot explain are failures.
+    The schema parser must accept the server's current v2
+    ``#table``/``#version`` header and ``name:type#id`` column lines; an
+    older parser flagged every header line as a corrupt schema, producing
+    thousands of false failures.  The shared implementation is unit-tested
+    by scripts/test_chaos_harness.py, including the torn-file fault.
     """
-    root = pathlib.Path(root)
-    problems = []
-    sym_path = root / "sym"
-    sym_lines = []
-    torn_sym = False
-    if sym_path.exists():
-        data = sym_path.read_bytes()
-        if data and not data.endswith(b"\n"):
-            torn_sym = True
-            if strict:
-                problems.append(f"{tag}: sym file has torn final line")
-        text = data.decode("utf-8", errors="replace")
-        sym_lines = [ln for ln in text.split("\n")]
-        if sym_lines and sym_lines[-1] == "":
-            sym_lines.pop()
-        if torn_sym and sym_lines:
-            # last partial line is not a complete symbol
-            sym_lines = sym_lines[:-1]
-    n_syms = len(sym_lines)
-    schemas = {}
-    for date_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        if not date_dir.name[0].isdigit():
-            continue
-        for tdir in sorted(p for p in date_dir.iterdir() if p.is_dir()):
-            schema_file = tdir / ".schema"
-            if not schema_file.exists() or schema_file.stat().st_size == 0:
-                # Torn-create orphan (preflight created the dir, the WAL
-                # frame was torn, recovery ignores it by design) is fine
-                # only while it holds no data. Data under a missing
-                # schema would be invisible = real corruption.
-                has_data = any(f.stat().st_size > 0 for f in tdir.iterdir()
-                               if f.is_file() and not f.name.startswith("."))
-                msg = (f"{tag}: partition {date_dir.name}/{tdir.name} has missing/empty "
-                       f".schema (orphan torn-create dir, holds data={has_data})")
-                if has_data:
-                    problems.append(msg)
-                else:
-                    warn(msg)
-                continue
-            cols = []
-            ok = True
-            for line in schema_file.read_text(errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                if ":" not in line:
-                    ok = False
-                    problems.append(f"{tag}: bad .schema line {line!r} in {tdir}")
-                    continue
-                nm, ty = line.split(":", 1)
-                ty = TYPE_ALIASES.get(ty.strip().lower(), ty.strip().lower())
-                cols.append((nm.strip(), ty))
-            if not ok or not cols:
-                continue
-            prev = schemas.setdefault(tdir.name, cols)
-            if prev != cols:
-                problems.append(f"{tag}: schema disagreement for {tdir.name}: "
-                                f"{prev} vs {cols} at {tdir}")
-            storage = tdir
-            cur = tdir / "CURRENT"
-            if cur.exists():
-                gen = cur.read_text(errors="replace").strip()
-                if gen:
-                    storage = tdir / gen
-                    if not storage.is_dir():
-                        problems.append(f"{tag}: CURRENT points at missing gen {gen} in {tdir}")
-                        continue
-            counts = {}
-            missing = []
-            for nm, ty in cols:
-                f = storage / nm
-                if not f.exists():
-                    missing.append(nm)
-                    counts[nm] = None
-                    continue
-                w = WIDTHS.get(ty, 8)
-                size = f.stat().st_size
-                if size % w != 0 and strict:
-                    problems.append(f"{tag}: {tdir.name}/{nm} size {size} not multiple of {w}")
-                counts[nm] = size // w
-                if ty == "symbol" and size > 0:
-                    raw = f.read_bytes()
-                    whole = len(raw) - (len(raw) % 4)
-                    mx = -1
-                    for off in range(0, whole, 4):
-                        v = int.from_bytes(raw[off:off + 4], "little")
-                        if v != 0xFFFFFFFF and v > mx:
-                            mx = v
-                    if mx >= n_syms:
-                        msg = (f"{tag}: {tdir.name}/{nm} references symbol idx {mx} "
-                               f"but dictionary has {n_syms} lines")
-                        if strict:
-                            problems.append(msg)
-                        else:
-                            warn(msg + " (pre-recovery; replay must heal)")
-            present = [c for c in counts.values() if c is not None]
-            if missing and any(c > 0 for c in counts.values() if c):
-                problems.append(f"{tag}: {tdir.name} missing column files {missing} "
-                                f"beside nonempty columns")
-            elif missing:
-                # all present columns empty: interrupted creation, the
-                # shape recovery treats as an empty partition.
-                warn(f"{tag}: {tdir.name} missing column files {missing} "
-                     f"beside all-empty columns (torn create)")
-            if present and len(set(present)) > 1:
-                msg = f"{tag}: {tdir.name} column row counts disagree: {counts}"
-                if strict:
-                    problems.append(msg)
-                else:
-                    warn(msg + " (pre-recovery torn append)")
-    for p in problems:
-        fail(p)
-    return problems
+    return cu.audit_data_dir(root, strict, tag, fail=fail, warn=warn)
 
 
 # ---------------------------------------------------------------------------
@@ -421,18 +289,19 @@ class Ingest(threading.Thread):
 def check_table(port, table, prefix, acked_min, tag, sym_check=False):
     """Settled count must be >= acked_min, a batch multiple, exact prefix."""
     n = sql(port, f"SELECT count(*) FROM {table}")[0][0]
-    if n < acked_min:
-        fail(f"{tag}: {table} LOST ACKED WRITES count={n} < acked={acked_min}")
+    err = cu.check_acked(n, acked_min, f"{tag}: {table}")
+    if err:
+        fail(err)
         return n
-    if n % BATCH != 0:
-        fail(f"{tag}: {table} PARTIAL STATEMENT VISIBLE count={n} not multiple of {BATCH}")
+    err = cu.check_batch(n, BATCH, f"{tag}: {table}")
+    if err:
+        fail(err)
         return n
     prefix.ensure(n)
     got = sql(port, f"SELECT sum(px), sum(qty) FROM {table}")[0]
-    exp_px, exp_qty = prefix.px[n], prefix.qty[n]
-    if got[0] is None or abs(got[0] - exp_px) > 1e-6 * max(1.0, abs(exp_px)) or got[1] != exp_qty:
-        fail(f"{tag}: {table} PREFIX MISMATCH at n={n}: got sum(px)={got[0]} sum(qty)={got[1]} "
-             f"expected ({exp_px}, {exp_qty})")
+    err = cu.check_prefix(got[0], got[1], n, prefix.fn, f"{tag}: {table}")
+    if err:
+        fail(err)
         return n
     if sym_check:
         got_syms = {r[0]: r[1] for r in sql(port, f"SELECT sym, count(*) FROM {table} GROUP BY sym")}
@@ -1152,25 +1021,49 @@ def run_diskfull(args):
         setup_tables(node.pg)
         ing = Ingest(lambda: node.pg, 10**9)
         ing.start()
-        deadline = time.time() + args.diskfull_timeout
-        # ingest until the limit bites (error, death, or timeout)
+        # Keep writing until the size limit actually bites.  A slow run may
+        # not reach it inside the nominal window, so allow a bounded 3x
+        # grace while statements keep completing; only a real lack of
+        # progress (with the server still up) counts as a hang.
+        deadline = time.time() + args.diskfull_timeout * 3
+        last_batches = ing.batches_done
+        last_change = time.time()
+        status = "idle"
         while time.time() < deadline:
-            if ing.error or not node.alive():
+            status = cu.monitor_status(
+                ing.error, node.alive(), ing.batches_done, last_batches,
+                time.time() - last_change)
+            if status in ("stopped", "hung") or ing.batches_done > 200000:
                 break
-            if ing.batches_done > 200000:
-                break
+            if ing.batches_done > last_batches:
+                last_batches = ing.batches_done
+                last_change = time.time()
             time.sleep(0.2)
+        # Re-evaluate at the exit boundary: the limit can bite during the
+        # final sleep, so the last loop-iteration status may be stale.
+        # Take one snapshot for the status and the log line so they cannot
+        # disagree when the server dies between two reads.
         ing.join(timeout=30)
-        stuck = ing.is_alive()
+        err_now = ing.error
+        alive_now = node.alive()
+        status = cu.monitor_status(
+            err_now, alive_now, ing.batches_done, last_batches,
+            time.time() - last_change)
         acked, nxt = dict(ing.acked), dict(ing.next)
-        print(f"diskfull: batches_done={ing.batches_done} acked={acked} err={ing.error} "
-              f"alive={node.alive()} rc={node.proc.returncode if node.proc else None} stuck={stuck}",
-              flush=True)
-        if stuck:
-            fail("diskfull: ingest thread stuck (hung) after hitting RLIMIT_FSIZE")
+        print(f"diskfull: batches_done={ing.batches_done} acked={acked} err={err_now} "
+              f"alive={alive_now} rc={node.proc.returncode if node.proc else None} "
+              f"status={status}", flush=True)
+        if status == "hung":
+            fail("diskfull: ingest made no progress for 20s while the server was "
+                 "still up (hung) after hitting RLIMIT_FSIZE")
+        elif status == "progressing":
+            fail(f"diskfull: RLIMIT_FSIZE never engaged within "
+                 f"{args.diskfull_timeout * 3}s (still writing at "
+                 f"{ing.batches_done} batches); lower --rlimit-blocks or "
+                 f"increase --diskfull-timeout")
         if ing.batches_done < 50:
             fail(f"diskfull: limit never engaged usefully (only {ing.batches_done} batches); "
-                 f"raise --rlimit-blocks or check the limit is applied")
+                 f"lower --rlimit-blocks or check the limit is applied")
         if node.alive():
             node.kill9("diskfull-after-error")
         audit_dir(node.dir, strict=False, tag="diskfull-pre-restart")
@@ -1246,10 +1139,19 @@ def main():
         "ESUYO_BIN",
         str(pathlib.Path(os.environ.get("ESUYO_TARGET", "target")) / "release" / "esuyo-server")))
     ap.add_argument("--keep-work", action="store_true")
+    ap.add_argument("--self-test", action="store_true",
+                    help="inject the guarded faults and verify every detector fires; "
+                         "exits non-zero if any invariant can pass vacuously")
     args = ap.parse_args()
 
-    if not pathlib.Path(args.bin).exists():
-        print(f"server binary not found: {args.bin}", file=sys.stderr)
+    if args.self_test:
+        return cu.self_test()
+    try:
+        # Accept directory or full path; extensionless on Linux, .exe on
+        # Windows.  Never fall back to a process we did not start.
+        args.bin = cu.find_binary("server", args.bin)
+    except SystemExit as e:
+        print(f"server binary not found: {e}", file=sys.stderr)
         return 2
     work = pathlib.Path(args.work)
     if work.exists() and not args.keep_work:

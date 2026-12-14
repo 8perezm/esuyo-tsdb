@@ -4715,6 +4715,12 @@ impl Partition {
         self.typed_slice(idx)
     }
 
+    /// UUID values borrowed zero-copy from the mmap (`UUID_NULL` marks NULL).
+    pub fn uuid_column(&self, name: &str) -> Result<&[crate::uuid::Uuid]> {
+        let idx = self.typed_index(name, ColumnType::Uuid)?;
+        self.typed_slice(idx)
+    }
+
     /// Any column as a [`ColumnSlice`], dispatching on the schema type.
     pub fn column(&self, name: &str) -> Result<ColumnSlice<'_>> {
         let idx = self.column_index(name)?;
@@ -4752,6 +4758,7 @@ impl Partition {
                     scale,
                 },
             },
+            ColumnType::Uuid => ColumnSlice::Uuid(self.uuid_column(name)?),
         })
     }
 

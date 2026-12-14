@@ -29,9 +29,9 @@ use rayon::prelude::*;
 use crate::decimal::{Decimal, FixedCoeff, MAX_COEFF_DIGITS, MAX_DIGITS_BEFORE_POINT};
 use crate::error::{Error, Result};
 use crate::types::{
-    checked_int, checked_long, checked_short, ColumnData, ColumnDef, ColumnDefault, ColumnSlice,
-    ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL,
-    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    checked_int, checked_long, checked_short, numeric_precision, numeric_scale, ColumnData,
+    ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL,
+    NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -41,6 +41,7 @@ use super::expr::{
     AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
     Vector,
 };
+use super::financial::{compute_window_generic, FinAggState};
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
@@ -174,6 +175,14 @@ fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
 enum FusedPred<'a> {
     CmpF64(&'a [f64], Option<f64>, BinaryOp),
     CmpI64(&'a [i64], Option<i64>, BinaryOp),
+    /// Narrow integer slice vs a constant that fits the type; the
+    /// value is widened to i64 in-register so the sentinel check and
+    /// comparison stay tight (§9.3: same kernel shape as `CmpI64`).
+    CmpI16(&'a [i16], Option<i16>, BinaryOp),
+    CmpI32(&'a [i32], Option<i32>, BinaryOp),
+    /// Fixed-tier numeric column vs a constant already converted to a
+    /// coefficient at the column scale (same-scale kernel, §9.3).
+    CmpNum8(&'a [i64], Option<i64>, BinaryOp),
     CmpBool(&'a [u8], Option<bool>, BinaryOp),
     SymCmp(&'a [u32], SymConst, bool),
 }
@@ -203,6 +212,50 @@ impl FusedPred<'_> {
             },
             FusedPred::CmpI64(s, c, op) => match (s.get(i), c) {
                 (Some(&v), Some(c)) if v != LONG_NULL => match op {
+                    BinaryOp::Eq => v == *c,
+                    BinaryOp::NotEq => v != *c,
+                    BinaryOp::Lt => v < *c,
+                    BinaryOp::LtEq => v <= *c,
+                    BinaryOp::Gt => v > *c,
+                    BinaryOp::GtEq => v >= *c,
+                    _ => false,
+                },
+                _ => false,
+            },
+            FusedPred::CmpI16(s, c, op) => match (s.get(i), c) {
+                (Some(&v), Some(c)) if v != SHORT_NULL => {
+                    let v = i64::from(v);
+                    let c = i64::from(*c);
+                    match op {
+                        BinaryOp::Eq => v == c,
+                        BinaryOp::NotEq => v != c,
+                        BinaryOp::Lt => v < c,
+                        BinaryOp::LtEq => v <= c,
+                        BinaryOp::Gt => v > c,
+                        BinaryOp::GtEq => v >= c,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            FusedPred::CmpI32(s, c, op) => match (s.get(i), c) {
+                (Some(&v), Some(c)) if v != INT_NULL => {
+                    let v = i64::from(v);
+                    let c = i64::from(*c);
+                    match op {
+                        BinaryOp::Eq => v == c,
+                        BinaryOp::NotEq => v != c,
+                        BinaryOp::Lt => v < c,
+                        BinaryOp::LtEq => v <= c,
+                        BinaryOp::Gt => v > c,
+                        BinaryOp::GtEq => v >= c,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            FusedPred::CmpNum8(s, c, op) => match (s.get(i), c) {
+                (Some(&v), Some(c)) if v != NUMERIC8_NULL => match op {
                     BinaryOp::Eq => v == *c,
                     BinaryOp::NotEq => v != *c,
                     BinaryOp::Lt => v < *c,
@@ -367,6 +420,28 @@ fn fused_cmp_pred<'a>(
         }
         Vector::LongSlice(s) | Vector::TimestampSlice(s) => {
             super::expr::const_i64_of(const_val).map(|c| FusedPred::CmpI64(s, c, eff_op))
+        }
+        Vector::ShortSlice(s) => super::expr::const_i64_of(const_val)
+            .and_then(|c| match c {
+                None => Some(None),                         // NULL constant
+                Some(v) => i16::try_from(v).ok().map(Some), // out-of-range: decline
+            })
+            .map(|c| FusedPred::CmpI16(s, c, eff_op)),
+        Vector::IntSlice(s) => super::expr::const_i64_of(const_val)
+            .and_then(|c| match c {
+                None => Some(None),
+                Some(v) => i32::try_from(v).ok().map(Some),
+            })
+            .map(|c| FusedPred::CmpI32(s, c, eff_op)),
+        Vector::Numeric8Slice { coeff, scale } => {
+            use super::expr::{const_coeff_at_scale, ConstCoeff};
+            match const_coeff_at_scale(const_val, *scale) {
+                ConstCoeff::Null => Some(FusedPred::CmpNum8(coeff, None, eff_op)),
+                ConstCoeff::Exact(c) => i64::try_from(c)
+                    .ok()
+                    .map(|c| FusedPred::CmpNum8(coeff, Some(c), eff_op)),
+                ConstCoeff::Fallback => None,
+            }
         }
         Vector::BoolSlice(s) => {
             let c = match const_val {
@@ -2963,6 +3038,8 @@ pub(crate) enum RawScalar<'a> {
     OwnedText(String),
     /// Exact decimal (owned; expression/COPY-decoded values).
     Numeric(Decimal),
+    /// UUID/GUID (owned copy; 16 bytes).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl<'a> RawScalar<'a> {
@@ -2975,6 +3052,7 @@ impl<'a> RawScalar<'a> {
             Value::Text(s) => RawScalar::Text(s.as_str()),
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
+            Value::Uuid(u) => RawScalar::Uuid(*u),
         }
     }
 
@@ -2988,6 +3066,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Text(_) | RawScalar::OwnedText(_) => "text",
             RawScalar::Timestamp(_) => "timestamp",
             RawScalar::Numeric(_) => "numeric",
+            RawScalar::Uuid(_) => "uuid",
         }
     }
 
@@ -3011,6 +3090,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Text(s) => (*s).to_string(),
             RawScalar::OwnedText(s) => s.clone(),
             RawScalar::Numeric(d) => d.to_display_string(),
+            RawScalar::Uuid(u) => u.to_string(),
         }
     }
 }
@@ -3028,6 +3108,7 @@ fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
         ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
         ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
         ColumnDefault::Numeric(d) => RawScalar::Numeric(d.clone()),
+        ColumnDefault::Uuid(u) => RawScalar::Uuid(*u),
         // Serial defaults are allocated by `PartitionedColumns::push_row`
         // with the leader's sequence allocator; this fallback is never
         // used for a serial column (it could become a timestamp only if a
@@ -3077,6 +3158,7 @@ pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
         // definition use `empty_column_for_def`. This placeholder is
         // only reached for non-schema scratch columns.
         ColumnType::Numeric => ColumnData::Numeric8(Vec::new()),
+        ColumnType::Uuid => ColumnData::Uuid(Vec::new()),
     }
 }
 
@@ -3119,6 +3201,11 @@ fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
         RawScalar::Timestamp(_) => {
             return Err(Error::TypeError(
                 "cannot insert timestamp into NUMERIC column".into(),
+            ))
+        }
+        RawScalar::Uuid(_) => {
+            return Err(Error::TypeError(
+                "cannot insert uuid into NUMERIC column".into(),
             ))
         }
     })
@@ -3336,6 +3423,21 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
                 }
             }
         },
+        (ColumnType::Uuid, ColumnData::Uuid(out)) => match v {
+            RawScalar::Null => out.push(UUID_NULL),
+            RawScalar::Uuid(u) => out.push(u.checked()?),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+                let t = v.as_str().unwrap_or_default().trim();
+                out.push(crate::uuid::Uuid::parse(t)?.checked()?);
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot insert {} into UUID column {:?}",
+                    other.kind(),
+                    def.name
+                )))
+            }
+        },
         _ => {
             return Err(Error::TypeError(format!(
                 "internal: column {:?} type mismatch in typed ingest",
@@ -3360,6 +3462,7 @@ fn column_len(col: &ColumnData) -> usize {
         ColumnData::Numeric8(v) => v.len(),
         ColumnData::Numeric16(v) => v.len(),
         ColumnData::NumericVar(v) => v.len(),
+        ColumnData::Uuid(v) => v.len(),
     }
 }
 
@@ -3377,6 +3480,7 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
         ColumnData::Numeric8(v) => v.truncate(len),
         ColumnData::Numeric16(v) => v.truncate(len),
         ColumnData::NumericVar(v) => v.truncate(len),
+        ColumnData::Uuid(v) => v.truncate(len),
     }
 }
 
@@ -4223,6 +4327,7 @@ fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
                 Some(Some(s)) => 5 + s.len(),
                 _ => 1,
             },
+            ColumnData::Uuid(_) => 16,
         };
     }
     total
@@ -4254,6 +4359,7 @@ fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<
             ColumnData::NumericVar(v) => {
                 ColumnData::NumericVar(v.get(start..end).unwrap_or(&[]).to_vec())
             }
+            ColumnData::Uuid(v) => ColumnData::Uuid(v.get(start..end).unwrap_or(&[]).to_vec()),
         })
         .collect()
 }
@@ -5473,6 +5579,7 @@ fn insert_returning_result(
                 scale: i32::from(def.scale()),
             }),
             ColumnData::NumericVar(v) => ChunkCol::Numeric(v),
+            ColumnData::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
         }));
     }
     let chunk = ChunkView {
@@ -6431,6 +6538,8 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
                 })?)
             } else if hint == Some(1700) {
                 RawScalar::Numeric(Decimal::parse(s.trim())?)
+            } else if hint == Some(2950) {
+                RawScalar::Uuid(crate::uuid::Uuid::parse(s.trim())?.checked()?)
             } else if hint == Some(OID_BOOL) {
                 match parse_bool_text(s) {
                     Some(b) => RawScalar::Bool(b),
@@ -6447,6 +6556,7 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
+        Value::Uuid(u) => RawScalar::Uuid(*u),
     })
 }
 
@@ -8014,6 +8124,8 @@ enum KeyVal {
     /// Canonical decimal key (`Decimal::canonical_key`): equal iff
     /// the values are equal (`1.0` and `1.00` share a key).
     Numeric(String),
+    /// 16-byte UUID key (GROUP BY / DISTINCT / joins).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl KeyVal {
@@ -8030,6 +8142,7 @@ impl KeyVal {
             Value::Text(s) => KeyVal::Text(s.clone()),
             Value::Timestamp(ns) => KeyVal::Timestamp(*ns),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
+            Value::Uuid(u) => KeyVal::Uuid(*u),
         }
     }
 }
@@ -8084,6 +8197,8 @@ enum AggKind {
     List(Vec<Value>),
     /// Collected non-NULL values + literal delimiter for `string_agg`.
     StrList(Vec<Value>, Option<String>),
+    /// Ordered-set / weighted aggregates (see `sql::financial`).
+    Financial(FinAggState),
 }
 
 /// Numerically stable Welford update of `(n, mean, m2)` with one
@@ -8186,6 +8301,11 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         AggFunc::Median => AggKind::Median(Vec::new()),
         AggFunc::ArrayAgg => AggKind::List(Vec::new()),
         AggFunc::StringAgg => AggKind::StrList(Vec::new(), def.delim.clone()),
+        AggFunc::PercentileCont
+        | AggFunc::PercentileDisc
+        | AggFunc::WAvg
+        | AggFunc::VWap
+        | AggFunc::WeightedSum => AggKind::Financial(FinAggState::new(def)),
     };
     AggState {
         kind,
@@ -8208,10 +8328,17 @@ fn float_value(f: f64) -> Value {
 fn update_agg(
     state: &mut AggState,
     def: &AggregateDef,
-    arg: Option<&Value>,
+    args: &[Option<&Value>],
     dict: &SymSnapshot,
 ) -> Result<()> {
+    let arg = args.first().copied().flatten();
     match def.func {
+        _ if def.func.is_financial() => {
+            if let AggKind::Financial(st) = &mut state.kind {
+                st.update(args)?;
+            }
+            Ok(())
+        }
         AggFunc::ArrayAgg => {
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
@@ -8468,6 +8595,9 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         (AggKind::StrList(dst, _), AggKind::StrList(mut src, _)) => {
             dst.append(&mut src);
         }
+        (AggKind::Financial(dst), AggKind::Financial(src)) => {
+            dst.merge(src)?;
+        }
         _ => {
             return Err(Error::TypeError(
                 "aggregate state kind mismatch while merging (internal)".into(),
@@ -8550,6 +8680,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             }
         }
         AggKind::Median(values) => median_value(values, dict)?,
+        AggKind::Financial(st) => st.finalize(dict)?,
         AggKind::List(values) => {
             if values.is_empty() {
                 Value::Null
@@ -8856,6 +8987,39 @@ enum Acc {
     SumFloat(f64, u64),
     AvgLong(i128, u64),
     AvgFloat(f64, u64),
+    /// Typed same-scale numeric sum/avg over fixed-tier columns
+    /// (design §11.4): coefficients accumulate in `i128` (promoting
+    /// to exact `Decimal` on overflow or scale change) instead of
+    /// per-row `Decimal` adds. Finalisation reproduces the generic
+    /// path's scale/dscale exactly (see `num_dec_at_scale`).
+    SumNum(NumSumState),
+    AvgNum(NumSumState),
+    /// Typed weighted accumulator for `wavg`/`vwap`/`weighted_sum`
+    /// over float/real/integer columns: `sum(w*v)` and `sum(w)`,
+    /// accumulated in f64 exactly like the generic `FinAggState::Weighted`
+    /// so results stay bit-identical regardless of chunk/thread layout.
+    WFloat {
+        swv: f64,
+        sw: f64,
+        n: u64,
+        sum_only: bool,
+    },
+    /// Exact-decimal weighted accumulator for fixed-tier NUMERIC
+    /// columns, mirroring the generic `FinAggState::WeightedDec`.
+    WNum {
+        swv: Decimal,
+        sw: Decimal,
+        n: u64,
+        sum_only: bool,
+    },
+    /// Typed numeric min/max: the winning coefficient at the locked
+    /// scale, or the winning original `Decimal` once scales mix.
+    MinMaxNum {
+        scale: i32,
+        locked: bool,
+        best: Option<NumBest>,
+        is_max: bool,
+    },
     MinMaxI(Option<i64>, bool),
     MinMaxTS(Option<i64>, bool),
     MinMaxF(Option<f64>, bool),
@@ -8881,18 +9045,433 @@ enum Acc {
     },
 }
 
+/// Coefficient-sum state for typed numeric aggregates. `I` is the
+/// exact same-scale integer fast path; `Dec` is the promoted exact
+/// decimal path (generic-path semantics) entered on `i128` overflow
+/// or when a value arrives at a different scale/dscale invariant.
+#[derive(Clone)]
+enum NumSum {
+    I(i128),
+    Dec(Decimal),
+}
+
+#[derive(Clone)]
+struct NumSumState {
+    /// Scale locked by the first value (`scale` in
+    /// `value = coeff × 10^-scale`).
+    scale: i32,
+    locked: bool,
+    sum: NumSum,
+    n: u64,
+}
+
+impl NumSumState {
+    fn new(scale: i32) -> Self {
+        NumSumState {
+            scale,
+            locked: false,
+            sum: NumSum::I(0),
+            n: 0,
+        }
+    }
+}
+
+/// Winning value of a typed numeric min/max.
+#[derive(Clone)]
+enum NumBest {
+    /// Coefficient at the accumulator's locked scale.
+    Coeff(i128),
+    /// Winning original decimal (preserves its exact dscale).
+    Dec(Decimal),
+}
+
+/// One numeric aggregate input, normalised for the typed kernels.
+enum NumCand {
+    Coeff(i128, i32),
+    Dec(Decimal),
+}
+
+/// The constrained-typmod scale of a numeric aggregate argument when
+/// it is eligible for the typed kernels (fixed tiers, p=1..=38).
+fn numeric_agg_scale(def: &AggregateDef) -> Option<i32> {
+    let SqlType::Numeric(typmod) = def.arg.as_ref()?.ty() else {
+        return None;
+    };
+    let p = numeric_precision(typmod)?;
+    (1..=38)
+        .contains(&p)
+        .then(|| i32::from(numeric_scale(typmod)))
+}
+
+/// Whether a numeric-argument aggregate may use the typed kernels:
+/// plain column argument with a fixed-tier typmod for
+/// Sum/Avg/Min/Max (Count/First/Last handle any width, including
+/// the variable tier and derived columns, through their generic
+/// null-checked kernels). Stddev/variance over numeric stay on the
+/// generic path, as do unconstrained/expression arguments.
+fn numeric_typed_ok(def: &AggregateDef) -> bool {
+    match def.arg.as_ref().map(|a| a.ty()) {
+        // The typed/fused kernels read fixed-width views into `RunView`.
+        // A UUID column has no `RunView` variant: the direct SAMPLE BY
+        // kernel would map it to `RunView::None`, which counts all rows
+        // (including all-zero NULLs) and reports MIN/MAX as NULL. Route
+        // UUID aggregates to the generic Value path, which sees the real
+        // values through `ScalarRef::Uuid` / `KeyVal::Uuid`.
+        Some(SqlType::Uuid) => false,
+        Some(SqlType::Numeric(_)) => match def.func {
+            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
+                matches!(def.arg, Some(Expr::Column { .. })) && numeric_agg_scale(def).is_some()
+            }
+            AggFunc::Count | AggFunc::First | AggFunc::Last => true,
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// Whether a weighted aggregate (`wavg`/`vwap`/`weighted_sum`) can run
+/// on the typed columnar kernels. Both operands must be plain columns
+/// of the kind implied by the aggregate's result type: non-NUMERIC
+/// (float/real/integer) for the f64 kernel, fixed-tier NUMERIC for the
+/// exact-decimal kernel. Everything else stays on the generic
+/// collecting path.
+fn weighted_typed_ok(def: &AggregateDef) -> bool {
+    if !def.func.is_weighted() {
+        return false;
+    }
+    let numeric = matches!(def.ty, SqlType::Numeric(_));
+    let column_kind = |e: Option<&Expr>| match e {
+        Some(Expr::Column { .. }) => {
+            matches!(e.map(Expr::ty), Some(SqlType::Numeric(_))) == numeric
+        }
+        _ => false,
+    };
+    if !column_kind(def.arg.as_ref()) || !column_kind(def.extra_args.first()) {
+        return false;
+    }
+    if numeric {
+        return [def.arg.as_ref(), def.extra_args.first()]
+            .into_iter()
+            .flatten()
+            .all(|e| match e.ty() {
+                SqlType::Numeric(tm) => {
+                    numeric_precision(tm).is_some_and(|p| (1..=38).contains(&p))
+                }
+                _ => false,
+            });
+    }
+    true
+}
+
+/// The generic path's partial sum for `coeff × 10^-scale` terms:
+/// it starts from `Decimal::zero(0)` (scale 0), so a negative column
+/// scale ends at scale 0 with the coefficient scaled up, while a
+/// non-negative scale ends at that scale with
+/// `dscale = max(scale, 0)`. Reproduce that construction exactly so
+/// typed results are textually identical to the generic path.
+fn num_dec_at_scale(coeff: i128, scale: i32) -> Result<Decimal> {
+    let d = Decimal::from_coeff16(coeff, scale);
+    if scale < 0 {
+        d.add(&Decimal::zero(0))
+    } else {
+        Ok(d)
+    }
+}
+
+fn num_sum_to_dec(st: &NumSumState) -> Result<Decimal> {
+    match &st.sum {
+        NumSum::I(c) => num_dec_at_scale(*c, st.scale),
+        NumSum::Dec(d) => Ok(d.clone()),
+    }
+}
+
+/// Expected display scale of a fixed-tier-style decimal at `scale`
+/// (`from_coeff8/16` construction). The integer fast path is only
+/// used while every value satisfies this invariant; anything else
+/// promotes to exact `Decimal` adds, mirroring the generic path's
+/// `dscale = max(dscale)` tracking.
+fn num_expected_dscale(scale: i32) -> i16 {
+    scale.max(0).min(i16::MAX as i32) as i16
+}
+
+fn num_sum_push_coeff(st: &mut NumSumState, coeff: i128, scale: i32) -> Result<()> {
+    if !st.locked {
+        st.locked = true;
+        st.scale = scale;
+        st.sum = NumSum::I(coeff);
+        st.n += 1;
+        return Ok(());
+    }
+    let cur_i = match &st.sum {
+        NumSum::I(c) => Some(*c),
+        NumSum::Dec(_) => None,
+    };
+    if let Some(cur) = cur_i {
+        if scale == st.scale {
+            match cur.checked_add(coeff) {
+                Some(v) => st.sum = NumSum::I(v),
+                None => {
+                    let d = num_dec_at_scale(cur, st.scale)?
+                        .add(&Decimal::from_coeff16(coeff, scale))?;
+                    st.sum = NumSum::Dec(d);
+                }
+            }
+        } else {
+            let d = num_dec_at_scale(cur, st.scale)?.add(&Decimal::from_coeff16(coeff, scale))?;
+            st.sum = NumSum::Dec(d);
+        }
+    } else if let NumSum::Dec(d) = &mut st.sum {
+        *d = d.add(&Decimal::from_coeff16(coeff, scale))?;
+    }
+    st.n += 1;
+    Ok(())
+}
+
+fn num_sum_push_dec_generic(st: &mut NumSumState, d: &Decimal) -> Result<()> {
+    if !st.locked {
+        st.locked = true;
+        st.scale = d.scale();
+        st.sum = NumSum::Dec(Decimal::zero(0).add(d)?);
+    } else {
+        let cur = num_sum_to_dec(st)?;
+        st.sum = NumSum::Dec(cur.add(d)?);
+    }
+    st.n += 1;
+    Ok(())
+}
+
+fn num_sum_push_dec(st: &mut NumSumState, d: &Decimal) -> Result<()> {
+    // Integer fast path: finite, fits `i128` at its own scale, and
+    // carries the fixed-tier dscale invariant (see
+    // `num_expected_dscale`).
+    if !d.is_special() && d.dscale() == num_expected_dscale(d.scale()) {
+        if let Some(c) = d.coeff_i128() {
+            if !st.locked {
+                st.locked = true;
+                st.scale = d.scale();
+                st.sum = NumSum::I(c);
+                st.n += 1;
+                return Ok(());
+            }
+            if d.scale() == st.scale {
+                if let NumSum::I(cur) = &mut st.sum {
+                    match cur.checked_add(c) {
+                        Some(v) => {
+                            *cur = v;
+                            st.n += 1;
+                            return Ok(());
+                        }
+                        None => return num_sum_push_dec_generic(st, d),
+                    }
+                }
+            }
+        }
+    }
+    num_sum_push_dec_generic(st, d)
+}
+
+fn num_sum_push_cand(st: &mut NumSumState, cand: &NumCand) -> Result<()> {
+    match cand {
+        NumCand::Coeff(c, s) => num_sum_push_coeff(st, *c, *s),
+        NumCand::Dec(d) => num_sum_push_dec(st, d),
+    }
+}
+
+/// Merge a same-scale partial total (one lane/run) into `st`.
+fn num_sum_add_total(st: &mut NumSumState, total: i128, scale: i32, n: u64) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    if !st.locked {
+        st.locked = true;
+        st.scale = scale;
+        st.sum = NumSum::I(total);
+        st.n += n;
+        return Ok(());
+    }
+    let cur_i = match &st.sum {
+        NumSum::I(c) => Some(*c),
+        NumSum::Dec(_) => None,
+    };
+    if let Some(cur) = cur_i {
+        if scale == st.scale {
+            match cur.checked_add(total) {
+                Some(v) => {
+                    st.sum = NumSum::I(v);
+                    st.n += n;
+                    return Ok(());
+                }
+                None => {
+                    let d =
+                        num_dec_at_scale(cur, st.scale)?.add(&num_dec_at_scale(total, scale)?)?;
+                    st.sum = NumSum::Dec(d);
+                    st.n += n;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let cur = num_sum_to_dec(st)?;
+    let d = cur.add(&num_dec_at_scale(total, scale)?)?;
+    st.sum = NumSum::Dec(d);
+    st.n += n;
+    Ok(())
+}
+
+fn num_sum_merge(dst: &mut NumSumState, src: NumSumState) -> Result<()> {
+    if src.n == 0 {
+        return Ok(());
+    }
+    if !dst.locked {
+        dst.scale = src.scale;
+        dst.locked = src.locked;
+        dst.sum = src.sum;
+        dst.n += src.n;
+        return Ok(());
+    }
+    // Both-integer same-scale merge stays exact in `i128` when it fits.
+    if dst.scale == src.scale {
+        if let (NumSum::I(a), NumSum::I(b)) = (&dst.sum, &src.sum) {
+            if let Some(v) = a.checked_add(*b) {
+                dst.sum = NumSum::I(v);
+                dst.n += src.n;
+                return Ok(());
+            }
+        }
+    }
+    let d = num_sum_to_dec(dst)?.add(&num_sum_to_dec(&src)?)?;
+    dst.sum = NumSum::Dec(d);
+    dst.n += src.n;
+    Ok(())
+}
+
+fn num_best_to_dec(best: &NumBest, scale: i32) -> Result<Decimal> {
+    match best {
+        NumBest::Coeff(c) => num_dec_at_scale(*c, scale),
+        NumBest::Dec(d) => Ok(d.clone()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn num_minmax_push_coeff(
+    scale: &mut i32,
+    locked: &mut bool,
+    best: &mut Option<NumBest>,
+    is_max: bool,
+    coeff: i128,
+    cand_scale: i32,
+) -> Result<()> {
+    if !*locked {
+        *locked = true;
+        *scale = cand_scale;
+        *best = Some(NumBest::Coeff(coeff));
+        return Ok(());
+    }
+    match best {
+        None => {
+            *best = Some(NumBest::Coeff(coeff));
+        }
+        Some(NumBest::Coeff(cur)) if cand_scale == *scale => {
+            let replace = if is_max { coeff > *cur } else { coeff < *cur };
+            if replace {
+                *best = Some(NumBest::Coeff(coeff));
+            }
+        }
+        Some(current) => {
+            let cur_dec = num_best_to_dec(current, *scale)?;
+            let cand_dec = num_dec_at_scale(coeff, cand_scale)?;
+            let replace = if is_max {
+                cand_dec > cur_dec
+            } else {
+                cand_dec < cur_dec
+            };
+            if replace {
+                *best = Some(NumBest::Dec(cand_dec));
+            } else if matches!(current, NumBest::Coeff(_)) {
+                *best = Some(NumBest::Dec(cur_dec));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn num_minmax_push_dec(
+    scale: &mut i32,
+    locked: &mut bool,
+    best: &mut Option<NumBest>,
+    is_max: bool,
+    d: &Decimal,
+) -> Result<()> {
+    if !*locked {
+        *locked = true;
+        *scale = d.scale();
+        *best = Some(NumBest::Dec(d.clone()));
+        return Ok(());
+    }
+    match best {
+        None => {
+            *best = Some(NumBest::Dec(d.clone()));
+        }
+        Some(current) => {
+            let cur_dec = num_best_to_dec(current, *scale)?;
+            let replace = if is_max { *d > cur_dec } else { *d < cur_dec };
+            if replace {
+                *best = Some(NumBest::Dec(d.clone()));
+            } else if matches!(current, NumBest::Coeff(_)) {
+                *best = Some(NumBest::Dec(cur_dec));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn num_minmax_push_cand(
+    scale: &mut i32,
+    locked: &mut bool,
+    best: &mut Option<NumBest>,
+    is_max: bool,
+    cand: &NumCand,
+) -> Result<()> {
+    match cand {
+        NumCand::Coeff(c, s) => num_minmax_push_coeff(scale, locked, best, is_max, *c, *s),
+        NumCand::Dec(d) => num_minmax_push_dec(scale, locked, best, is_max, d),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn num_minmax_merge(
+    scale: &mut i32,
+    locked: &mut bool,
+    best: &mut Option<NumBest>,
+    is_max: bool,
+    src_best: Option<NumBest>,
+    src_scale: i32,
+) -> Result<()> {
+    match src_best {
+        None => Ok(()),
+        Some(NumBest::Coeff(c)) => num_minmax_push_coeff(scale, locked, best, is_max, c, src_scale),
+        Some(NumBest::Dec(d)) => num_minmax_push_dec(scale, locked, best, is_max, &d),
+    }
+}
+
 fn fresh_acc(def: &AggregateDef) -> Acc {
     match def.func {
         AggFunc::Count => Acc::Count(0),
         AggFunc::Sum => {
-            if matches!(def.ty, SqlType::Float | SqlType::Real) {
+            if let Some(scale) = numeric_agg_scale(def) {
+                Acc::SumNum(NumSumState::new(scale))
+            } else if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 Acc::SumFloat(0.0, 0)
             } else {
                 Acc::SumLong(0, 0)
             }
         }
         AggFunc::Avg => {
-            if matches!(
+            if let Some(scale) = numeric_agg_scale(def) {
+                Acc::AvgNum(NumSumState::new(scale))
+            } else if matches!(
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
             ) {
@@ -8901,18 +9480,40 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 Acc::AvgLong(0, 0)
             }
         }
-        AggFunc::Min => match def.ty {
-            SqlType::Float | SqlType::Real => Acc::MinMaxF(None, false),
-            SqlType::Timestamp => Acc::MinMaxTS(None, false),
-            SqlType::Bool => Acc::MinMaxB(None, false),
-            _ => Acc::MinMaxI(None, false),
-        },
-        AggFunc::Max => match def.ty {
-            SqlType::Float | SqlType::Real => Acc::MinMaxF(None, true),
-            SqlType::Timestamp => Acc::MinMaxTS(None, true),
-            SqlType::Bool => Acc::MinMaxB(None, true),
-            _ => Acc::MinMaxI(None, true),
-        },
+        AggFunc::Min => {
+            if numeric_agg_scale(def).is_some() {
+                Acc::MinMaxNum {
+                    scale: 0,
+                    locked: false,
+                    best: None,
+                    is_max: false,
+                }
+            } else {
+                match def.ty {
+                    SqlType::Float | SqlType::Real => Acc::MinMaxF(None, false),
+                    SqlType::Timestamp => Acc::MinMaxTS(None, false),
+                    SqlType::Bool => Acc::MinMaxB(None, false),
+                    _ => Acc::MinMaxI(None, false),
+                }
+            }
+        }
+        AggFunc::Max => {
+            if numeric_agg_scale(def).is_some() {
+                Acc::MinMaxNum {
+                    scale: 0,
+                    locked: false,
+                    best: None,
+                    is_max: true,
+                }
+            } else {
+                match def.ty {
+                    SqlType::Float | SqlType::Real => Acc::MinMaxF(None, true),
+                    SqlType::Timestamp => Acc::MinMaxTS(None, true),
+                    SqlType::Bool => Acc::MinMaxB(None, true),
+                    _ => Acc::MinMaxI(None, true),
+                }
+            }
+        }
         AggFunc::First => Acc::FirstIdx(None),
         AggFunc::Last => Acc::LastIdx(None),
         AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop => {
@@ -8925,8 +9526,31 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
         }
-        // Median/array_agg are routed to the generic path by `agg_mode`.
-        AggFunc::Median | AggFunc::ArrayAgg | AggFunc::StringAgg => Acc::Val(None),
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => {
+            // `agg_mode` only routes eligible weighted aggregates here.
+            let sum_only = def.func == AggFunc::WeightedSum;
+            if matches!(def.ty, SqlType::Numeric(_)) {
+                Acc::WNum {
+                    swv: Decimal::zero(0),
+                    sw: Decimal::zero(0),
+                    n: 0,
+                    sum_only,
+                }
+            } else {
+                Acc::WFloat {
+                    swv: 0.0,
+                    sw: 0.0,
+                    n: 0,
+                    sum_only,
+                }
+            }
+        }
+        // Median/array_agg/percentiles are routed to the generic path.
+        AggFunc::Median
+        | AggFunc::ArrayAgg
+        | AggFunc::StringAgg
+        | AggFunc::PercentileCont
+        | AggFunc::PercentileDisc => Acc::Val(None),
     }
 }
 
@@ -8968,10 +9592,65 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
                 float_value(sum / *n as f64)
             }
         }
+        Acc::SumNum(st) => {
+            if st.n == 0 {
+                Value::Null
+            } else {
+                Value::Numeric(num_sum_to_dec(st)?)
+            }
+        }
+        Acc::AvgNum(st) => {
+            if st.n == 0 {
+                Value::Null
+            } else {
+                // One exact division per group/finalize, exactly the
+                // generic `AvgDecimal` construction (PG
+                // `select_div_scale` inside `Decimal::div`).
+                Value::Numeric(num_sum_to_dec(st)?.div(&Decimal::from_i64(st.n as i64))?)
+            }
+        }
+        Acc::MinMaxNum { scale, best, .. } => match best {
+            None => Value::Null,
+            Some(b) => Value::Numeric(num_best_to_dec(b, *scale)?),
+        },
         Acc::MinMaxI(best, _) => best.map_or(Value::Null, Value::Long),
         Acc::MinMaxTS(best, _) => best.map_or(Value::Null, Value::Timestamp),
         Acc::MinMaxF(best, _) => best.map_or(Value::Null, float_value),
         Acc::MinMaxB(best, _) => best.map_or(Value::Null, |b| Value::Bool(b != 0)),
+        Acc::WFloat {
+            swv,
+            sw,
+            n,
+            sum_only,
+            ..
+        } => {
+            if *n == 0 {
+                Value::Null
+            } else if *sum_only {
+                float_value(*swv)
+            } else if *sw == 0.0 {
+                Value::Null
+            } else {
+                float_value(*swv / *sw)
+            }
+        }
+        Acc::WNum {
+            swv,
+            sw,
+            n,
+            sum_only,
+            ..
+        } => {
+            if *n == 0 {
+                Value::Null
+            } else if *sum_only {
+                Value::Numeric(swv.clone())
+            } else if sw.is_zero() {
+                Value::Null
+            } else {
+                Value::Numeric(swv.div(sw)?)
+            }
+        }
         Acc::Val(v) => v.clone().unwrap_or(Value::Null),
         Acc::FirstIdx(_) | Acc::LastIdx(_) => Value::Null,
         Acc::Welford {
@@ -9016,6 +9695,24 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
         (Acc::AvgFloat(a, x), Acc::AvgFloat(b, y)) => {
             *a += b;
             *x += y;
+        }
+        (Acc::SumNum(a), Acc::SumNum(b)) | (Acc::AvgNum(a), Acc::AvgNum(b)) => {
+            num_sum_merge(a, b)?;
+        }
+        (
+            Acc::MinMaxNum {
+                scale: ds,
+                locked: dl,
+                best: db,
+                is_max: mx,
+            },
+            Acc::MinMaxNum {
+                scale: ss,
+                best: sb,
+                ..
+            },
+        ) => {
+            num_minmax_merge(ds, dl, db, *mx, sb, ss)?;
         }
         (Acc::MinMaxI(db, mx), Acc::MinMaxI(sb, _)) => merge_best_i(db, *mx, sb),
         (Acc::MinMaxTS(db, mx), Acc::MinMaxTS(sb, _)) => merge_best_i(db, *mx, sb),
@@ -9066,6 +9763,34 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
             },
         ) => {
             welford_merge(n, mean, m2, shift, bn, bmean, bm2, bshift);
+        }
+        (
+            Acc::WFloat { swv, sw, n, .. },
+            Acc::WFloat {
+                swv: owv,
+                sw: ow,
+                n: on,
+                ..
+            },
+        ) => {
+            // Deterministic task-order fold, exactly like SumFloat's
+            // partial merge: identical at any rayon thread count.
+            *swv += owv;
+            *sw += ow;
+            *n += on;
+        }
+        (
+            Acc::WNum { swv, sw, n, .. },
+            Acc::WNum {
+                swv: owv,
+                sw: ow,
+                n: on,
+                ..
+            },
+        ) => {
+            *swv = swv.add(&owv)?;
+            *sw = sw.add(&ow)?;
+            *n += on;
         }
         (Acc::Val(d), Acc::Val(s)) => match def.func {
             AggFunc::First => {
@@ -9129,10 +9854,25 @@ enum ArgCol<'a> {
     B(BoolCol<'a>),
     Sym(&'a [u32]),
     Text(&'a [Option<String>]),
+    /// Fixed-tier numeric coefficients borrowed from storage
+    /// (`NUMERIC8_NULL` is NULL) at the column scale.
+    Num8(&'a [i64], i32),
+    /// 16-byte fixed-tier numeric coefficients (`NUMERIC16_NULL`).
+    Num16(&'a [i128], i32),
+    /// Materialised exact decimals (`None` is NULL) — the
+    /// SAMPLE BY materialised-route and derived-column shape.
+    NumDec(&'a [Option<Decimal>]),
     Any(&'a Vector<'a>),
 }
 
 fn arg_col<'a>(v: &'a Vector<'a>) -> ArgCol<'a> {
+    match v {
+        Vector::Numeric8Slice { coeff, scale } => return ArgCol::Num8(coeff, *scale),
+        Vector::Numeric16Slice { coeff, scale } => return ArgCol::Num16(coeff, *scale),
+        Vector::NumericVec(s) => return ArgCol::NumDec(s),
+        Vector::NumericOptSlice(s) => return ArgCol::NumDec(s),
+        _ => {}
+    }
     if let Some(c) = i64_col(v) {
         return ArgCol::I(c);
     }
@@ -9201,30 +9941,113 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
         MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => count_filtered(keys, |v| !v.is_nan() && v == *c),
-            BinaryOp::NotEq => count_filtered(keys, |v| !v.is_nan() && v != *c),
-            BinaryOp::Lt => count_filtered(keys, |v| !v.is_nan() && v < *c),
-            BinaryOp::LtEq => count_filtered(keys, |v| !v.is_nan() && v <= *c),
-            BinaryOp::Gt => count_filtered(keys, |v| !v.is_nan() && v > *c),
-            BinaryOp::GtEq => count_filtered(keys, |v| !v.is_nan() && v >= *c),
+            BinaryOp::Eq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v == *c)
+            }
+            BinaryOp::NotEq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v != *c)
+            }
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v < *c),
+            BinaryOp::LtEq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v <= *c)
+            }
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v > *c),
+            BinaryOp::GtEq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v >= *c)
+            }
             _ => 0,
         },
         MaskPred::Pred(FusedPred::CmpI64(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => count_filtered(keys, |v| v != LONG_NULL && v == *c),
-            BinaryOp::NotEq => count_filtered(keys, |v| v != LONG_NULL && v != *c),
-            BinaryOp::Lt => count_filtered(keys, |v| v != LONG_NULL && v < *c),
-            BinaryOp::LtEq => count_filtered(keys, |v| v != LONG_NULL && v <= *c),
-            BinaryOp::Gt => count_filtered(keys, |v| v != LONG_NULL && v > *c),
-            BinaryOp::GtEq => count_filtered(keys, |v| v != LONG_NULL && v >= *c),
+            BinaryOp::Eq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v == *c)
+            }
+            BinaryOp::NotEq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v != *c)
+            }
+            BinaryOp::Lt => {
+                count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v < *c)
+            }
+            BinaryOp::LtEq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v <= *c)
+            }
+            BinaryOp::Gt => {
+                count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v > *c)
+            }
+            BinaryOp::GtEq => {
+                count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v >= *c)
+            }
+            _ => 0,
+        },
+        MaskPred::Pred(FusedPred::CmpI16(keys, Some(c), op)) => match op {
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != SHORT_NULL && i64::from(v) == i64::from(*c)
+            }),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != SHORT_NULL && i64::from(v) != i64::from(*c)
+            }),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != SHORT_NULL && i64::from(v) < i64::from(*c)
+            }),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != SHORT_NULL && i64::from(v) <= i64::from(*c)
+            }),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != SHORT_NULL && i64::from(v) > i64::from(*c)
+            }),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != SHORT_NULL && i64::from(v) >= i64::from(*c)
+            }),
+            _ => 0,
+        },
+        MaskPred::Pred(FusedPred::CmpI32(keys, Some(c), op)) => match op {
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != INT_NULL && i64::from(v) == i64::from(*c)
+            }),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != INT_NULL && i64::from(v) != i64::from(*c)
+            }),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != INT_NULL && i64::from(v) < i64::from(*c)
+            }),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != INT_NULL && i64::from(v) <= i64::from(*c)
+            }),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != INT_NULL && i64::from(v) > i64::from(*c)
+            }),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != INT_NULL && i64::from(v) >= i64::from(*c)
+            }),
+            _ => 0,
+        },
+        MaskPred::Pred(FusedPred::CmpNum8(keys, Some(c), op)) => match op {
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != NUMERIC8_NULL && v == *c
+            }),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != NUMERIC8_NULL && v != *c
+            }),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != NUMERIC8_NULL && v < *c
+            }),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != NUMERIC8_NULL && v <= *c
+            }),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != NUMERIC8_NULL && v > *c
+            }),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                v != NUMERIC8_NULL && v >= *c
+            }),
             _ => 0,
         },
         MaskPred::Pred(FusedPred::CmpBool(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => count_filtered(keys, |v| (v != 0) == *c),
-            BinaryOp::NotEq => count_filtered(keys, |v| (v != 0) != *c),
-            BinaryOp::Lt => count_filtered(keys, |v| v == 0 && *c),
-            BinaryOp::LtEq => count_filtered(keys, |v| (v != 0) <= *c),
-            BinaryOp::Gt => count_filtered(keys, |v| v != 0 && !*c),
-            BinaryOp::GtEq => count_filtered(keys, |v| (v != 0) >= *c),
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) == *c),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) != *c),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| v == 0 && *c),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) <= *c),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| v != 0 && !*c),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) >= *c),
             _ => 0,
         },
         MaskPred::Pred(FusedPred::SymCmp(keys, kind, negated)) => keys
@@ -9428,6 +10251,209 @@ fn kern_sum_float<F: Fn(usize) -> Option<Result<f64>>>(
                     *n += 1;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract one f64 operand from a typed argument column (NULL/NaN → None).
+#[inline(always)]
+fn wf_val(col: &ArgCol<'_>, i: usize) -> Option<f64> {
+    match col {
+        ArgCol::F(c) => c.get(i).filter(|v| !v.is_nan()),
+        ArgCol::I(c) => c.get(i).map(|v| v as f64),
+        _ => None,
+    }
+}
+
+/// Typed weighted kernel for `wavg`/`vwap`/`weighted_sum` over
+/// float/real/integer columns. Accumulates `sum(w*v)` and `sum(w)` in f64
+/// in row order, exactly like `FinAggState::Weighted`; partials merge in
+/// task order, so the result is identical at any thread count. Pairs with
+/// a NULL/NaN operand are skipped.
+#[allow(clippy::too_many_arguments)]
+fn kern_wfloat(
+    weight: &ArgCol<'_>,
+    value: &ArgCol<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        // Ungrouped: hoist the column match out of the loop and keep the
+        // accumulators in registers, as the other slice kernels do.
+        let (mut swv, mut sw, mut n) = (0.0f64, 0.0f64, 0u64);
+        match (weight, value) {
+            (ArgCol::F(x), ArgCol::F(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (
+                        x.get(i).filter(|v| !v.is_nan()),
+                        y.get(i).filter(|v| !v.is_nan()),
+                    ) {
+                        swv += w * v;
+                        sw += w;
+                        n += 1;
+                    }
+                }
+            }
+            (ArgCol::F(x), ArgCol::I(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (x.get(i).filter(|v| !v.is_nan()), y.get(i)) {
+                        swv += w * v as f64;
+                        sw += w;
+                        n += 1;
+                    }
+                }
+            }
+            (ArgCol::I(x), ArgCol::F(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i).filter(|v| !v.is_nan())) {
+                        swv += w as f64 * v;
+                        sw += w as f64;
+                        n += 1;
+                    }
+                }
+            }
+            (ArgCol::I(x), ArgCol::I(y)) => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
+                        swv += w as f64 * v as f64;
+                        sw += w as f64;
+                        n += 1;
+                    }
+                }
+            }
+            _ => {
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    if let (Some(w), Some(v)) = (wf_val(weight, i), wf_val(value, i)) {
+                        swv += w * v;
+                        sw += w;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        match acc_at(accs, di)? {
+            Acc::WFloat {
+                swv: dswv,
+                sw: dsw,
+                n: dn,
+                ..
+            } => {
+                *dswv += swv;
+                *dsw += sw;
+                *dn += n;
+            }
+            _ => return Err(internal_err("weighted float accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    let gids = gids.unwrap_or(&[]);
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let (Some(w), Some(v)) = (wf_val(weight, i), wf_val(value, i)) {
+            match acc_at(accs, gid_at(Some(gids), i) * stride + di)? {
+                Acc::WFloat {
+                    swv: dswv,
+                    sw: dsw,
+                    n: dn,
+                    ..
+                } => {
+                    *dswv += w * v;
+                    *dsw += w;
+                    *dn += 1;
+                }
+                _ => return Err(internal_err("weighted float accumulator mismatch")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the exact Decimal pair for one fixed-tier numeric weighted row.
+#[inline(always)]
+fn wnum_dec(col: &ArgCol<'_>, i: usize) -> Option<Result<Decimal>> {
+    match col {
+        ArgCol::Num8(s, scale) => match s.get(i) {
+            Some(&v) if v != NUMERIC8_NULL => Some(Ok(Decimal::from_coeff8(v, *scale))),
+            _ => None,
+        },
+        ArgCol::Num16(s, scale) => match s.get(i) {
+            Some(&v) if v != NUMERIC16_NULL => Some(Ok(Decimal::from_coeff16(v, *scale))),
+            _ => None,
+        },
+        ArgCol::NumDec(s) => match s.get(i) {
+            Some(Some(d)) => Some(Ok(d.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Exact-decimal typed weighted kernel, mirroring
+/// `FinAggState::WeightedDec` (`sum(w*v)` and `sum(w)` with Decimal adds).
+#[allow(clippy::too_many_arguments)]
+fn kern_wnum<F: Fn(usize) -> Option<Result<(Decimal, Decimal)>>>(
+    get: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        let idx = di;
+        for i in 0..len {
+            if !kept(mask, i) {
+                continue;
+            }
+            if let Some((w, v)) = get(i).transpose()? {
+                match acc_at(accs, idx)? {
+                    Acc::WNum { swv, sw, n, .. } => {
+                        *swv = swv.add(&w.mul(&v)?)?;
+                        *sw = sw.add(&w)?;
+                        *n += 1;
+                    }
+                    _ => return Err(internal_err("weighted numeric accumulator mismatch")),
+                }
+            }
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some((w, v)) = get(i).transpose()? {
+            match acc_at(accs, gid_at(gids, i) * stride + di)? {
+                Acc::WNum { swv, sw, n, .. } => {
+                    *swv = swv.add(&w.mul(&v)?)?;
+                    *sw = sw.add(&w)?;
+                    *n += 1;
+                }
+                _ => return Err(internal_err("weighted numeric accumulator mismatch")),
             }
         }
     }
@@ -9939,7 +10965,10 @@ fn kern_sum_long_slice(
     if gids.is_none() && mask.is_all() {
         let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
-        let (chunks, remainder) = slice.as_chunks::<4>();
+        // Adversarial review: honour `len` — the ungrouped branch
+        // previously summed the whole slice even if the caller
+        // passed a longer buffer than the chunk length.
+        let (chunks, remainder) = slice[..len.min(slice.len())].as_chunks::<4>();
         for &[a, b, c, d] in chunks {
             if a != LONG_NULL {
                 s0 += i128::from(a);
@@ -10176,6 +11205,466 @@ fn kern_sum_long_slice(
                 *n += 1;
             }
             _ => return Err(internal_err("integer sum accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+/// Narrow (smallint/integer) slice sum: the ungrouped/unfiltered case
+/// uses the same four widened i128 partials as `kern_sum_long_slice`;
+/// grouped/masked shapes reuse the generic checked loop (§9.3).
+#[allow(clippy::too_many_arguments)]
+fn kern_sum_narrow_slice<T: Copy + PartialEq + Into<i128>>(
+    slice: &[T],
+    null: T,
+    is_avg: bool,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() && mask.is_all() {
+        let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+        let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+        // Honour `len` (see `kern_sum_long_slice`).
+        let (chunks, remainder) = slice[..len.min(slice.len())].as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            if a != null {
+                s0 += a.into();
+                n0 += 1;
+            }
+            if b != null {
+                s1 += b.into();
+                n1 += 1;
+            }
+            if c != null {
+                s2 += c.into();
+                n2 += 1;
+            }
+            if d != null {
+                s3 += d.into();
+                n3 += 1;
+            }
+        }
+        for &v in remainder {
+            if v != null {
+                s0 += v.into();
+                n0 += 1;
+            }
+        }
+        match acc_at(accs, di)? {
+            Acc::SumLong(s, n) | Acc::AvgLong(s, n) => {
+                *s = s
+                    .checked_add((s0 + s1) + (s2 + s3))
+                    .ok_or_else(|| overflow_msg(is_avg))?;
+                *n += n0 + n1 + n2 + n3;
+            }
+            _ => return Err(internal_err("integer sum accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    kern_sum_long(
+        |i| {
+            slice
+                .get(i)
+                .copied()
+                .filter(|&v| v != null)
+                .map(|v| Ok(v.into()))
+        },
+        is_avg,
+        accs,
+        di,
+        stride,
+        gids,
+        mask,
+        len,
+    )
+}
+
+fn num_sum_state_at(accs: &mut [Acc], idx: usize) -> Result<&mut NumSumState> {
+    match acc_at(accs, idx)? {
+        Acc::SumNum(st) | Acc::AvgNum(st) => Ok(st),
+        _ => Err(internal_err("numeric sum accumulator mismatch")),
+    }
+}
+
+/// Typed fixed-tier numeric sum over an 8-byte coefficient slice.
+/// Ungrouped/unfiltered uses four `i128` lanes (a chunk of `i64`
+/// coefficients cannot overflow them); masked ungrouped is
+/// branchless; grouped scatters per row through the checked
+/// same-scale push (promotion to `Decimal` only on overflow).
+#[allow(clippy::too_many_arguments)]
+fn kern_sum_num8_slice(
+    slice: &[i64],
+    scale: i32,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() && mask.is_all() {
+        let lim = len.min(slice.len());
+        let s = &slice[..lim];
+        let (mut s0, mut s1, mut s2, mut s3) = (0i128, 0i128, 0i128, 0i128);
+        let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+        let (chunks, remainder) = s.as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            if a != NUMERIC8_NULL {
+                s0 += i128::from(a);
+                n0 += 1;
+            }
+            if b != NUMERIC8_NULL {
+                s1 += i128::from(b);
+                n1 += 1;
+            }
+            if c != NUMERIC8_NULL {
+                s2 += i128::from(c);
+                n2 += 1;
+            }
+            if d != NUMERIC8_NULL {
+                s3 += i128::from(d);
+                n3 += 1;
+            }
+        }
+        for &v in remainder {
+            if v != NUMERIC8_NULL {
+                s0 += i128::from(v);
+                n0 += 1;
+            }
+        }
+        let st = num_sum_state_at(accs, di)?;
+        return num_sum_add_total(st, (s0 + s1) + (s2 + s3), scale, n0 + n1 + n2 + n3);
+    }
+    if gids.is_none() {
+        let mut sum: i128 = 0;
+        let mut count: u64 = 0;
+        for i in 0..len {
+            let v = slice.get(i).copied().unwrap_or(NUMERIC8_NULL);
+            let valid = mask.test(i) && v != NUMERIC8_NULL;
+            sum += i128::from(v) & -i128::from(valid);
+            count += u64::from(valid);
+        }
+        let st = num_sum_state_at(accs, di)?;
+        return num_sum_add_total(st, sum, scale, count);
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let v = match slice.get(i) {
+            Some(&v) if v != NUMERIC8_NULL => v,
+            _ => continue,
+        };
+        let st = num_sum_state_at(accs, gid_at(gids, i) * stride + di)?;
+        num_sum_push_coeff(st, i128::from(v), scale)?;
+    }
+    Ok(())
+}
+
+/// Typed fixed-tier numeric sum over a 16-byte coefficient slice.
+/// Coefficients can approach `10^38`, so adds are checked per row
+/// and promote the accumulator to exact `Decimal` on overflow
+/// (the generic path's result, only slower on extreme sums).
+#[allow(clippy::too_many_arguments)]
+fn kern_sum_num16_slice(
+    slice: &[i128],
+    scale: i32,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        let st = num_sum_state_at(accs, di)?;
+        if mask.is_all() {
+            let lim = len.min(slice.len());
+            for &v in &slice[..lim] {
+                if v != NUMERIC16_NULL {
+                    num_sum_push_coeff(st, v, scale)?;
+                }
+            }
+        } else {
+            for i in 0..len {
+                if !kept(mask, i) {
+                    continue;
+                }
+                if let Some(&v) = slice.get(i) {
+                    if v != NUMERIC16_NULL {
+                        num_sum_push_coeff(st, v, scale)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let v = match slice.get(i) {
+            Some(&v) if v != NUMERIC16_NULL => v,
+            _ => continue,
+        };
+        let st = num_sum_state_at(accs, gid_at(gids, i) * stride + di)?;
+        num_sum_push_coeff(st, v, scale)?;
+    }
+    Ok(())
+}
+
+/// Generic typed-numeric sum kernel over normalised candidates
+/// (materialised decimals and exotic derived columns). The slice
+/// kernels above cover the storage shapes; this path keeps every
+/// other numeric shape exact without plan-level fallbacks.
+#[allow(clippy::too_many_arguments)]
+fn kern_sum_num_cand<F: Fn(usize) -> Option<Result<NumCand>>>(
+    get: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        let st = num_sum_state_at(accs, di)?;
+        for i in 0..len {
+            if !kept(mask, i) {
+                continue;
+            }
+            if let Some(cand) = get(i) {
+                num_sum_push_cand(st, &cand?)?;
+            }
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some(cand) = get(i) {
+            let cand = cand?;
+            let st = num_sum_state_at(accs, gid_at(gids, i) * stride + di)?;
+            num_sum_push_cand(st, &cand)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kern_minmax_num8_slice(
+    slice: &[i64],
+    scale: i32,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        let is_max = match accs.get(di) {
+            Some(Acc::MinMaxNum { is_max, .. }) => *is_max,
+            _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+        };
+        let lim = len.min(slice.len());
+        let mut best: Option<i64> = None;
+        if mask.is_all() {
+            for &v in &slice[..lim] {
+                if v != NUMERIC8_NULL {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if is_max {
+                                v > cur
+                            } else {
+                                v < cur
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some(v);
+                    }
+                }
+            }
+        } else {
+            for (i, &v) in slice.iter().enumerate().take(lim) {
+                if !kept(mask, i) || v == NUMERIC8_NULL {
+                    continue;
+                }
+                let replace = match best {
+                    None => true,
+                    Some(cur) => {
+                        if is_max {
+                            v > cur
+                        } else {
+                            v < cur
+                        }
+                    }
+                };
+                if replace {
+                    best = Some(v);
+                }
+            }
+        }
+        match accs.get_mut(di) {
+            Some(Acc::MinMaxNum {
+                scale: s,
+                locked,
+                best: b,
+                is_max: mx,
+            }) => {
+                if let Some(v) = best {
+                    return num_minmax_push_coeff(s, locked, b, *mx, i128::from(v), scale);
+                }
+            }
+            _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let v = match slice.get(i) {
+            Some(&v) if v != NUMERIC8_NULL => v,
+            _ => continue,
+        };
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::MinMaxNum {
+                scale: s,
+                locked,
+                best: b,
+                is_max,
+            } => num_minmax_push_coeff(s, locked, b, *is_max, i128::from(v), scale)?,
+            _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kern_minmax_num16_slice(
+    slice: &[i128],
+    scale: i32,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    if gids.is_none() {
+        let is_max = match accs.get(di) {
+            Some(Acc::MinMaxNum { is_max, .. }) => *is_max,
+            _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+        };
+        let lim = len.min(slice.len());
+        let mut best: Option<i128> = None;
+        if mask.is_all() {
+            for &v in &slice[..lim] {
+                if v != NUMERIC16_NULL {
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => {
+                            if is_max {
+                                v > cur
+                            } else {
+                                v < cur
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some(v);
+                    }
+                }
+            }
+        } else {
+            for (i, &v) in slice.iter().enumerate().take(lim) {
+                if !kept(mask, i) || v == NUMERIC16_NULL {
+                    continue;
+                }
+                let replace = match best {
+                    None => true,
+                    Some(cur) => {
+                        if is_max {
+                            v > cur
+                        } else {
+                            v < cur
+                        }
+                    }
+                };
+                if replace {
+                    best = Some(v);
+                }
+            }
+        }
+        match accs.get_mut(di) {
+            Some(Acc::MinMaxNum {
+                scale: s,
+                locked,
+                best: b,
+                is_max: mx,
+            }) => {
+                if let Some(v) = best {
+                    return num_minmax_push_coeff(s, locked, b, *mx, v, scale);
+                }
+            }
+            _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let v = match slice.get(i) {
+            Some(&v) if v != NUMERIC16_NULL => v,
+            _ => continue,
+        };
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::MinMaxNum {
+                scale: s,
+                locked,
+                best: b,
+                is_max,
+            } => num_minmax_push_coeff(s, locked, b, *is_max, v, scale)?,
+            _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+/// Generic typed-numeric min/max kernel over normalised candidates.
+#[allow(clippy::too_many_arguments)]
+fn kern_minmax_num_cand<F: Fn(usize) -> Option<NumCand>>(
+    get: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some(cand) = get(i) {
+            match acc_at(accs, gid_at(gids, i) * stride + di)? {
+                Acc::MinMaxNum {
+                    scale: s,
+                    locked,
+                    best: b,
+                    is_max,
+                } => num_minmax_push_cand(s, locked, b, *is_max, &cand)?,
+                _ => return Err(internal_err("numeric min/max accumulator mismatch")),
+            }
         }
     }
     Ok(())
@@ -10557,6 +12046,7 @@ fn kern_welford<F: Fn(usize) -> Option<f64>>(
 fn apply_kernel(
     def: &AggregateDef,
     arg: Option<&ArgCol<'_>>,
+    extra: Option<&ArgCol<'_>>,
     accs: &mut [Acc],
     di: usize,
     stride: usize,
@@ -10566,6 +12056,25 @@ fn apply_kernel(
     dict: &SymSnapshot,
 ) -> Result<()> {
     match def.func {
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra, accs.get(di)) {
+            (Some(a), Some(b), Some(Acc::WFloat { .. })) => {
+                kern_wfloat(a, b, accs, di, stride, gids, mask, len)
+            }
+            (Some(a), Some(b), Some(Acc::WNum { .. })) => kern_wnum(
+                |i| match (wnum_dec(a, i), wnum_dec(b, i)) {
+                    (Some(Ok(w)), Some(Ok(v))) => Some(Ok((w, v))),
+                    (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
+                    _ => None,
+                },
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
+            _ => Err(internal_err("weighted aggregate argument shape changed")),
+        },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
         AggFunc::Count | AggFunc::First | AggFunc::Last => match arg {
             Some(ArgCol::I(c)) => kern_count_first_last(
@@ -10618,6 +12127,36 @@ fn apply_kernel(
                 mask,
                 len,
             ),
+            Some(ArgCol::Num8(s, _)) => kern_count_first_last(
+                def.func,
+                |i| s.get(i).is_none_or(|&x| x == NUMERIC8_NULL),
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
+            Some(ArgCol::Num16(s, _)) => kern_count_first_last(
+                def.func,
+                |i| s.get(i).is_none_or(|&x| x == NUMERIC16_NULL),
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
+            Some(ArgCol::NumDec(s)) => kern_count_first_last(
+                def.func,
+                |i| s.get(i).is_none_or(|o| o.is_none()),
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
             Some(ArgCol::Any(v)) => kern_count_first_last(
                 def.func,
                 |i| v.get_scalar(i, dict).is_null(),
@@ -10632,6 +12171,65 @@ fn apply_kernel(
         },
         AggFunc::Sum | AggFunc::Avg => {
             let is_avg = def.func == AggFunc::Avg;
+            if matches!(accs.get(di), Some(Acc::SumNum(..) | Acc::AvgNum(..))) {
+                return match arg {
+                    Some(ArgCol::Num8(s, scale)) => {
+                        kern_sum_num8_slice(s, *scale, accs, di, stride, gids, mask, len)
+                    }
+                    Some(ArgCol::Num16(s, scale)) => {
+                        kern_sum_num16_slice(s, *scale, accs, di, stride, gids, mask, len)
+                    }
+                    Some(ArgCol::NumDec(s)) => kern_sum_num_cand(
+                        |i| {
+                            s.get(i)
+                                .and_then(|o| o.as_ref())
+                                .map(|d| Ok(NumCand::Dec(d.clone())))
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    ),
+                    Some(ArgCol::Any(v)) => kern_sum_num_cand(
+                        |i| match v.get_scalar(i, dict) {
+                            ScalarRef::Numeric8(c, s) => Some(Ok(NumCand::Coeff(i128::from(c), s))),
+                            ScalarRef::Numeric16(c, s) => Some(Ok(NumCand::Coeff(c, s))),
+                            ScalarRef::Decimal(d) => Some(Ok(NumCand::Dec(d.clone()))),
+                            ScalarRef::Long(x) => Some(Ok(NumCand::Dec(Decimal::from_i64(x)))),
+                            ScalarRef::Float(f) => Some(Ok(NumCand::Dec(Decimal::from_f64(f)))),
+                            ScalarRef::Null => None,
+                            _ => Some(Err(Error::TypeError("expected a numeric value".into()))),
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    ),
+                    Some(ArgCol::I(c)) => kern_sum_num_cand(
+                        |i| c.get(i).map(|v| Ok(NumCand::Dec(Decimal::from_i64(v)))),
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    ),
+                    Some(ArgCol::F(c)) => kern_sum_num_cand(
+                        |i| c.get(i).map(|v| Ok(NumCand::Dec(Decimal::from_f64(v)))),
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    ),
+                    _ => Err(internal_err("numeric aggregate argument has no typed view")),
+                };
+            }
             let float_acc = matches!(accs.get(di), Some(Acc::SumFloat(..) | Acc::AvgFloat(..)));
             if float_acc {
                 if let Some(ArgCol::F(F64Col::Slice(s))) = arg {
@@ -10672,6 +12270,16 @@ fn apply_kernel(
             } else {
                 if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
                     return kern_sum_long_slice(s, is_avg, accs, di, stride, gids, mask, len);
+                }
+                if let Some(ArgCol::I(I64Col::Short(s))) = arg {
+                    return kern_sum_narrow_slice(
+                        s, SHORT_NULL, is_avg, accs, di, stride, gids, mask, len,
+                    );
+                }
+                if let Some(ArgCol::I(I64Col::Int(s))) = arg {
+                    return kern_sum_narrow_slice(
+                        s, INT_NULL, is_avg, accs, di, stride, gids, mask, len,
+                    );
                 }
                 match arg {
                     Some(ArgCol::I(c)) => kern_sum_long(
@@ -10747,6 +12355,64 @@ fn apply_kernel(
         AggFunc::Median => Err(internal_err("median reached the typed kernel")),
         AggFunc::ArrayAgg => Err(internal_err("array_agg reached the typed kernel")),
         AggFunc::StringAgg => Err(internal_err("string_agg reached the typed kernel")),
+        AggFunc::Min | AggFunc::Max if matches!(accs.get(di), Some(Acc::MinMaxNum { .. })) => {
+            match arg {
+                Some(ArgCol::Num8(s, scale)) => {
+                    kern_minmax_num8_slice(s, *scale, accs, di, stride, gids, mask, len)
+                }
+                Some(ArgCol::Num16(s, scale)) => {
+                    kern_minmax_num16_slice(s, *scale, accs, di, stride, gids, mask, len)
+                }
+                Some(ArgCol::NumDec(s)) => kern_minmax_num_cand(
+                    |i| {
+                        s.get(i)
+                            .and_then(|o| o.as_ref())
+                            .map(|d| NumCand::Dec(d.clone()))
+                    },
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
+                Some(ArgCol::Any(v)) => kern_minmax_num_cand(
+                    |i| match v.get_scalar(i, dict) {
+                        ScalarRef::Numeric8(c, s) => Some(NumCand::Coeff(i128::from(c), s)),
+                        ScalarRef::Numeric16(c, s) => Some(NumCand::Coeff(c, s)),
+                        ScalarRef::Decimal(d) => Some(NumCand::Dec(d.clone())),
+                        ScalarRef::Long(x) => Some(NumCand::Dec(Decimal::from_i64(x))),
+                        ScalarRef::Float(f) => Some(NumCand::Dec(Decimal::from_f64(f))),
+                        _ => None,
+                    },
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
+                Some(ArgCol::I(c)) => kern_minmax_num_cand(
+                    |i| c.get(i).map(|v| NumCand::Dec(Decimal::from_i64(v))),
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
+                Some(ArgCol::F(c)) => kern_minmax_num_cand(
+                    |i| c.get(i).map(|v| NumCand::Dec(Decimal::from_f64(v))),
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ),
+                _ => Err(internal_err("min/max argument has no typed view")),
+            }
+        }
         AggFunc::Min | AggFunc::Max => match accs.get(di) {
             Some(Acc::MinMaxF(..)) => match arg {
                 Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_f_values(
@@ -10869,6 +12535,9 @@ fn apply_kernel(
                 _ => Err(internal_err("min/max argument has no typed view")),
             },
         },
+        AggFunc::PercentileCont | AggFunc::PercentileDisc => {
+            Err(internal_err("percentile reached the typed kernel"))
+        }
     }
 }
 
@@ -10939,8 +12608,11 @@ impl KeyCol<'_> {
                     }
                 }
                 ScalarRef::Text(_) => None,
-                // Numeric keys decline the packed-gid fast path.
-                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => None,
+                // Numeric/UUID keys decline the packed-gid fast path.
+                ScalarRef::Numeric8(..)
+                | ScalarRef::Numeric16(..)
+                | ScalarRef::Decimal(_)
+                | ScalarRef::Uuid(_) => None,
             },
         }
     }
@@ -11233,14 +12905,83 @@ fn materialise_first_last(
     }
 }
 
-struct TypedGroup {
+/// One group of a [`TypedChunk`]: identity plus (except for the
+/// single-symbol placeholder case below) its materialised key values.
+/// For a single symbol key the producer deliberately leaves
+/// `key_values` empty: the dictionary text is reconstructed from
+/// `rep` once per *final* group at merge time instead of paying a
+/// dictionary lookup + string clone per group per chunk.
+struct TypedGroupMeta {
     rep: GroupKey,
     key_values: Vec<Value>,
-    accs: Vec<Acc>,
 }
 
+/// Per-chunk typed aggregate partials: group metadata plus one flat
+/// accumulator array (`accs[gid * stride + di]`, stride = number of
+/// aggregate defs). When `dense_slots` is `Some(nslots)` the array is
+/// indexed directly by dictionary slot (raw symbol id, slot
+/// `nslots - 1` = the NULL group) instead of by compact group id, and
+/// `metas[i]` describes the slot at its first-seen position `i`.
 struct TypedChunk {
-    groups: Vec<TypedGroup>,
+    metas: Vec<TypedGroupMeta>,
+    accs: Vec<Acc>,
+    dense_slots: Option<usize>,
+}
+
+/// Caps for the dense slot-indexed typed paths (perf-queries Q6):
+/// accumulator budget per chunk, and dictionary slots the dense
+/// finalize merge will index directly.
+const DENSE_AGG_ACC_CAP: usize = 262_144;
+const DENSE_FINALIZE_SLOT_LIMIT: usize = 262_144;
+
+/// Whether a chunk's symbol layout warrants slot-indexed dense
+/// accumulators. Plain/interleaved symbols change nearly every row;
+/// sealed CLUSTER BY chunks hold long constant-symbol runs (only a
+/// handful of slots per chunk). A short prefix exposes that difference
+/// directly, without a second remap pass over the whole chunk.
+///
+/// The threshold is prefix diversity (distinct per kept row), not a
+/// fraction of the dictionary: with a Zipf-skewed 5000-slot dict a
+/// 256-row prefix sees only ~70 distinct slots, so comparing it to
+/// `nslots / 2` would wrongly classify every chunk as sparse and throw
+/// away the dense path. A generous 1/8 diversity floor keeps plain
+/// chunks dense (~0.28 observed) and clustered chunks compact (~0.01),
+/// with ample margin for skew. Small dictionaries are always dense.
+fn dense_slot_path_worth_prefix(distinct: usize, rows: usize, nslots: usize) -> bool {
+    nslots <= 64 || (rows > 0 && distinct.saturating_mul(8) >= rows)
+}
+
+/// Dictionary slot for a single-symbol group rep (`SYMBOL_NULL`
+/// canonicalises to the trailing NULL slot `dict_len`).
+fn sym_rep_slot(rep: &GroupKey, dict_len: usize) -> Option<usize> {
+    match rep {
+        GroupKey::Sym(id) if *id == SYMBOL_NULL => Some(dict_len),
+        GroupKey::Sym(id) if (*id as usize) < dict_len => Some(*id as usize),
+        _ => None,
+    }
+}
+
+/// Key values for a merged single-symbol group, reconstructed from
+/// its rep (the producer leaves `key_values` empty for these).
+fn sym_group_key_values(rep: &GroupKey, dict: &SymSnapshot) -> Vec<Value> {
+    match rep {
+        GroupKey::Sym(id) if *id != SYMBOL_NULL => {
+            vec![dict
+                .get_str(*id)
+                .map_or(Value::Null, |s| Value::Text(s.to_string()))]
+        }
+        _ => vec![Value::Null],
+    }
+}
+
+fn sym_slot_key_values(slot: usize, dict_len: usize, dict: &SymSnapshot) -> Vec<Value> {
+    if slot == dict_len {
+        vec![Value::Null]
+    } else {
+        vec![dict
+            .get_str(slot as u32)
+            .map_or(Value::Null, |s| Value::Text(s.to_string()))]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11267,12 +13008,20 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| d.distinct) {
         return AggMode::Generic;
     }
-    // Median and array_agg collect values per group in the generic path.
+    // Median/array_agg/string_agg and ordered-set percentiles collect
+    // values per group in the generic path. Weighted aggregates use the
+    // typed columnar kernels when both operands are eligible plain
+    // columns (`weighted_typed_ok`); otherwise they fall back to the
+    // generic collecting state.
     if plan.aggregates.iter().any(|d| {
         matches!(
             d.func,
-            AggFunc::Median | AggFunc::ArrayAgg | AggFunc::StringAgg
-        )
+            AggFunc::Median
+                | AggFunc::ArrayAgg
+                | AggFunc::StringAgg
+                | AggFunc::PercentileCont
+                | AggFunc::PercentileDisc
+        ) || (d.func.is_weighted() && !weighted_typed_ok(d))
     }) {
         return AggMode::Generic;
     }
@@ -11282,15 +13031,14 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     }) {
         return AggMode::Generic;
     }
-    // Numeric-argument aggregates accumulate exact Decimals in the
-    // generic path (the typed Acc kernels have no decimal state).
-    // sum(bigint)/avg(int) keep their i128 typed kernels and finalize
-    // to numeric via the def result type.
-    if plan
-        .aggregates
-        .iter()
-        .any(|d| matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))))
-    {
+    // Numeric-argument aggregates: fixed-tier plain-column
+    // Sum/Avg/Min/Max run the typed coefficient kernels
+    // (`numeric_typed_ok`); Count/First/Last handle any numeric
+    // width. Unconstrained (variable-tier) typmods, numeric
+    // expressions, and stddev-family numeric arguments stay on the
+    // generic exact-Decimal path. sum(bigint)/avg(int) keep their
+    // i128 typed kernels and finalize to numeric via the def type.
+    if plan.aggregates.iter().any(|d| !numeric_typed_ok(d)) {
         return AggMode::Generic;
     }
     // Numeric group keys have no packed-word representation (F16
@@ -11299,7 +13047,7 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan
         .group_by
         .iter()
-        .any(|e| matches!(e.ty(), SqlType::Numeric(_)))
+        .any(|e| matches!(e.ty(), SqlType::Numeric(_) | SqlType::Uuid))
     {
         return AggMode::Generic;
     }
@@ -11325,24 +13073,43 @@ fn fused_agg_eligible(
         return false;
     }
     plan.aggregates.iter().enumerate().all(|(di, def)| {
+        if def.distinct {
+            return false;
+        }
         let arg = argcols.get(di).and_then(|o| o.as_ref());
         match def.func {
             AggFunc::Count => {
                 def.star
                     || matches!(
                         arg,
-                        Some(ArgCol::I(_) | ArgCol::F(_) | ArgCol::B(_) | ArgCol::Sym(_))
+                        Some(
+                            ArgCol::I(_)
+                                | ArgCol::F(_)
+                                | ArgCol::B(_)
+                                | ArgCol::Sym(_)
+                                | ArgCol::Num8(..)
+                                | ArgCol::Num16(..)
+                                | ArgCol::NumDec(_)
+                        )
                     )
             }
             AggFunc::Sum | AggFunc::Avg => match fresh_acc(def) {
                 Acc::SumFloat(..) | Acc::AvgFloat(..) => {
                     matches!(arg, Some(ArgCol::F(_) | ArgCol::I(_)))
                 }
+                Acc::SumNum(..) | Acc::AvgNum(..) => matches!(
+                    arg,
+                    Some(ArgCol::Num8(..) | ArgCol::Num16(..) | ArgCol::NumDec(_))
+                ),
                 _ => matches!(arg, Some(ArgCol::I(_) | ArgCol::F(_))),
             },
             AggFunc::Min | AggFunc::Max => match fresh_acc(def) {
                 Acc::MinMaxF(..) => matches!(arg, Some(ArgCol::F(_) | ArgCol::I(_))),
                 Acc::MinMaxB(..) => matches!(arg, Some(ArgCol::B(_))),
+                Acc::MinMaxNum { .. } => matches!(
+                    arg,
+                    Some(ArgCol::Num8(..) | ArgCol::Num16(..) | ArgCol::NumDec(_))
+                ),
                 _ => matches!(arg, Some(ArgCol::I(_) | ArgCol::F(_))),
             },
             _ => false,
@@ -11368,6 +13135,9 @@ fn fused_acc_update(
                 Some(ArgCol::F(c)) => c.get(i).is_some(),
                 Some(ArgCol::B(c)) => c.get(i).is_some(),
                 Some(ArgCol::Sym(s)) => s.get(i).is_some_and(|&x| x != SYMBOL_NULL),
+                Some(ArgCol::Num8(s, _)) => s.get(i).is_some_and(|&x| x != NUMERIC8_NULL),
+                Some(ArgCol::Num16(s, _)) => s.get(i).is_some_and(|&x| x != NUMERIC16_NULL),
+                Some(ArgCol::NumDec(s)) => s.get(i).is_some_and(|o| o.is_some()),
                 _ => false,
             };
             if inc {
@@ -11406,6 +13176,34 @@ fn fused_acc_update(
                 if let Some(v) = v {
                     *sum += v;
                     *n += 1;
+                }
+            }
+            Acc::SumNum(st) | Acc::AvgNum(st) => {
+                // Parted SAMPLE BY fused path: plain storage slices
+                // (Num8/Num16) and materialised decimals (NumDec).
+                // `Any` is excluded by `fused_agg_eligible` for
+                // numeric defs, so it never reaches here.
+                match arg {
+                    Some(ArgCol::Num8(s, scale)) => {
+                        if let Some(&v) = s.get(i) {
+                            if v != NUMERIC8_NULL {
+                                num_sum_push_coeff(st, i128::from(v), *scale)?;
+                            }
+                        }
+                    }
+                    Some(ArgCol::Num16(s, scale)) => {
+                        if let Some(&v) = s.get(i) {
+                            if v != NUMERIC16_NULL {
+                                num_sum_push_coeff(st, v, *scale)?;
+                            }
+                        }
+                    }
+                    Some(ArgCol::NumDec(s)) => {
+                        if let Some(Some(d)) = s.get(i) {
+                            num_sum_push_dec(st, d)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -11462,6 +13260,40 @@ fn fused_acc_update(
                     merge_best_i(best, *is_max, Some(v));
                 }
             }
+            Acc::MinMaxNum {
+                scale,
+                locked,
+                best,
+                is_max,
+            } => match arg {
+                Some(ArgCol::Num8(s, sc)) => {
+                    if let Some(&v) = s.get(i) {
+                        if v != NUMERIC8_NULL {
+                            num_minmax_push_coeff(
+                                scale,
+                                locked,
+                                best,
+                                *is_max,
+                                i128::from(v),
+                                *sc,
+                            )?;
+                        }
+                    }
+                }
+                Some(ArgCol::Num16(s, sc)) => {
+                    if let Some(&v) = s.get(i) {
+                        if v != NUMERIC16_NULL {
+                            num_minmax_push_coeff(scale, locked, best, *is_max, v, *sc)?;
+                        }
+                    }
+                }
+                Some(ArgCol::NumDec(s)) => {
+                    if let Some(Some(d)) = s.get(i) {
+                        num_minmax_push_dec(scale, locked, best, *is_max, d)?;
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         },
         _ => {}
@@ -11794,11 +13626,15 @@ fn kern_grouped_runs(
                 F(&'a [f64]),
                 I(&'a [i64]),
                 Sym(&'a [u32]),
+                Num8(&'a [i64]),
+                Num16(&'a [i128]),
             }
             let cnt = match arg {
                 Some(ArgCol::F(F64Col::Slice(s))) => Cnt::F(s),
                 Some(ArgCol::I(I64Col::Slice(s))) => Cnt::I(s),
                 Some(ArgCol::Sym(s)) => Cnt::Sym(s),
+                Some(ArgCol::Num8(s, _)) => Cnt::Num8(s),
+                Some(ArgCol::Num16(s, _)) => Cnt::Num16(s),
                 _ => return None,
             };
             for &(gid, ref range) in runs {
@@ -11814,6 +13650,14 @@ fn kern_grouped_runs(
                     Cnt::Sym(s) => s
                         .get(range.clone())
                         .map_or(0, |v| v.iter().filter(|x| **x != SYMBOL_NULL).count())
+                        as u64,
+                    Cnt::Num8(s) => s
+                        .get(range.clone())
+                        .map_or(0, |v| v.iter().filter(|x| **x != NUMERIC8_NULL).count())
+                        as u64,
+                    Cnt::Num16(s) => s
+                        .get(range.clone())
+                        .map_or(0, |v| v.iter().filter(|x| **x != NUMERIC16_NULL).count())
                         as u64,
                 };
                 match acc_at(accs, gid as usize * stride + di) {
@@ -11869,6 +13713,60 @@ fn kern_grouped_runs(
                 }
                 return None;
             }
+            if matches!(fresh_acc(def), Acc::SumNum(..) | Acc::AvgNum(..)) {
+                match arg {
+                    Some(ArgCol::Num8(s, scale)) => {
+                        for &(gid, ref range) in runs {
+                            let sub = s.get(range.clone()).unwrap_or(&[]);
+                            let mut total: i128 = 0;
+                            let mut n: u64 = 0;
+                            for &v in sub {
+                                if v != NUMERIC8_NULL {
+                                    total += i128::from(v);
+                                    n += 1;
+                                }
+                            }
+                            match acc_at(accs, gid as usize * stride + di) {
+                                Ok(Acc::SumNum(st)) | Ok(Acc::AvgNum(st)) => {
+                                    if let Err(e) = num_sum_add_total(st, total, *scale, n) {
+                                        return Some(Err(e));
+                                    }
+                                }
+                                Ok(_) => {
+                                    return Some(Err(internal_err(
+                                        "numeric sum accumulator mismatch",
+                                    )))
+                                }
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+                        return Some(Ok(()));
+                    }
+                    Some(ArgCol::Num16(s, scale)) => {
+                        for &(gid, ref range) in runs {
+                            match acc_at(accs, gid as usize * stride + di) {
+                                Ok(Acc::SumNum(st)) | Ok(Acc::AvgNum(st)) => {
+                                    for &v in s.get(range.clone()).unwrap_or(&[]) {
+                                        if v != NUMERIC16_NULL {
+                                            if let Err(e) = num_sum_push_coeff(st, v, *scale) {
+                                                return Some(Err(e));
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    return Some(Err(internal_err(
+                                        "numeric sum accumulator mismatch",
+                                    )))
+                                }
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+                        return Some(Ok(()));
+                    }
+                    _ => return None,
+                }
+            }
             if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
                 for &(gid, ref range) in runs {
                     let (sum, n, _, _) = i64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
@@ -11892,6 +13790,106 @@ fn kern_grouped_runs(
         }
         AggFunc::Min | AggFunc::Max => {
             let is_max = def.func == AggFunc::Max;
+            if matches!(fresh_acc(def), Acc::MinMaxNum { .. }) {
+                match arg {
+                    Some(ArgCol::Num8(s, scale)) => {
+                        for &(gid, ref range) in runs {
+                            let mut cand: Option<i64> = None;
+                            for &v in s.get(range.clone()).unwrap_or(&[]) {
+                                if v != NUMERIC8_NULL {
+                                    let replace = match cand {
+                                        None => true,
+                                        Some(cur) => {
+                                            if is_max {
+                                                v > cur
+                                            } else {
+                                                v < cur
+                                            }
+                                        }
+                                    };
+                                    if replace {
+                                        cand = Some(v);
+                                    }
+                                }
+                            }
+                            if let Some(v) = cand {
+                                match acc_at(accs, gid as usize * stride + di) {
+                                    Ok(Acc::MinMaxNum {
+                                        scale: sc,
+                                        locked,
+                                        best: b,
+                                        is_max: mx,
+                                    }) => {
+                                        if let Err(e) = num_minmax_push_coeff(
+                                            sc,
+                                            locked,
+                                            b,
+                                            *mx,
+                                            i128::from(v),
+                                            *scale,
+                                        ) {
+                                            return Some(Err(e));
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        return Some(Err(internal_err(
+                                            "numeric min/max accumulator mismatch",
+                                        )))
+                                    }
+                                    Err(e) => return Some(Err(e)),
+                                }
+                            }
+                        }
+                        return Some(Ok(()));
+                    }
+                    Some(ArgCol::Num16(s, scale)) => {
+                        for &(gid, ref range) in runs {
+                            let mut cand: Option<i128> = None;
+                            for &v in s.get(range.clone()).unwrap_or(&[]) {
+                                if v != NUMERIC16_NULL {
+                                    let replace = match cand {
+                                        None => true,
+                                        Some(cur) => {
+                                            if is_max {
+                                                v > cur
+                                            } else {
+                                                v < cur
+                                            }
+                                        }
+                                    };
+                                    if replace {
+                                        cand = Some(v);
+                                    }
+                                }
+                            }
+                            if let Some(v) = cand {
+                                match acc_at(accs, gid as usize * stride + di) {
+                                    Ok(Acc::MinMaxNum {
+                                        scale: sc,
+                                        locked,
+                                        best: b,
+                                        is_max: mx,
+                                    }) => {
+                                        if let Err(e) =
+                                            num_minmax_push_coeff(sc, locked, b, *mx, v, *scale)
+                                        {
+                                            return Some(Err(e));
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        return Some(Err(internal_err(
+                                            "numeric min/max accumulator mismatch",
+                                        )))
+                                    }
+                                    Err(e) => return Some(Err(e)),
+                                }
+                            }
+                        }
+                        return Some(Ok(()));
+                    }
+                    _ => return None,
+                }
+            }
             // Float accumulator over float / integer slices.
             if matches!(fresh_acc(def), Acc::MinMaxF(..)) {
                 if let Some(ArgCol::F(F64Col::Slice(s))) = arg {
@@ -12095,8 +14093,19 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         }
         mul_arg_vecs.push(fused);
     }
+    // Second operand for weighted aggregates (percentile fraction for
+    // ordered-set ones, value for wavg/vwap/weighted_sum).
+    let mut extra_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(stride);
+    for def in &plan.aggregates {
+        match def.extra_args.first() {
+            Some(extra) => extra_vecs.push(Some(eval_expr(extra, chunk)?)),
+            None => extra_vecs.push(None),
+        }
+    }
     let argcols: Vec<Option<ArgCol<'_>>> =
         arg_vecs.iter().map(|o| o.as_ref().map(arg_col)).collect();
+    let extra_argcols: Vec<Option<ArgCol<'_>>> =
+        extra_vecs.iter().map(|o| o.as_ref().map(arg_col)).collect();
     // NOTE (Phase 7a B2 A/B): a dispatch-per-row fused kernel was
     // measured 2-4x slower than the per-aggregate slice kernels
     // below on the laptop (chunk working sets fit in cache, so
@@ -12204,6 +14213,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             apply_kernel(
                 def,
                 argcols.get(di).and_then(|o| o.as_ref()),
+                extra_argcols.get(di).and_then(|o| o.as_ref()),
                 &mut accs,
                 di,
                 stride,
@@ -12215,17 +14225,137 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         }
         materialise_first_last(&mut accs, stride, 1, &arg_vecs, dict);
         return Ok(TypedChunk {
-            groups: vec![TypedGroup {
+            metas: vec![TypedGroupMeta {
                 rep: GroupKey::Empty,
                 key_values: Vec::new(),
-                accs,
             }],
+            accs,
+            dense_slots: None,
         });
     }
 
     let keycols: Vec<KeyCol<'_>> = group_vecs.iter().map(key_col).collect();
-    let GidResult { gids, reps } = compute_gids(plan, &keycols, mask_ref, len, dict)?;
-    let ngroups = reps.len();
+    // Dense slot-indexed single-symbol grouping (perf-queries Q6):
+    // when the dictionary is small enough that a slot-indexed
+    // accumulator array fits the budget, group ids *are* dictionary
+    // slots (raw id, trailing slot = NULL group) instead of compact
+    // first-seen ids. The kernels/run detection are unchanged (they
+    // index accumulators by gid), but the chunk partial needs no
+    // per-group key materialisation at all: present slots in
+    // first-seen order plus the slot-indexed flat accumulators are
+    // the whole output, and the finalize merge is a direct-index
+    // fold instead of a hash merge over per-group allocations.
+    let dict_len = dict.len();
+    let sym_slice: Option<&[u32]> = if keycols.len() == 1 {
+        match &keycols[0] {
+            KeyCol::Sym(s) => Some(s),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let dense_nslots: Option<usize> = sym_slice.and_then(|_| {
+        let nslots = dict_len + 1;
+        if dict_len <= DENSE_SYMBOL_LIMIT
+            && dict_len <= len.saturating_mul(4).saturating_add(8192)
+            && nslots.saturating_mul(stride) <= DENSE_AGG_ACC_CAP
+        {
+            Some(nslots)
+        } else {
+            None
+        }
+    });
+    // (gids for the kernels, accumulator group count, dense slot
+    // count, present slots in first-seen order for the dense path,
+    // representative rows for the compact path)
+    let (gids, acc_groups, dense_slots, present_slots, reps): (
+        Vec<u32>,
+        usize,
+        Option<usize>,
+        Vec<u32>,
+        Vec<usize>,
+    ) = if let Some(nslots) = dense_nslots {
+        let slice = sym_slice.unwrap_or(&[]);
+        // Decide the layout from a short prefix of kept rows. Each
+        // branch then assigns gids in a single pass, so neither plain
+        // nor clustered chunks pay a second remap scan.
+        let mut seen = vec![false; nslots];
+        let mut prefix_rows = 0usize;
+        let mut prefix_distinct = 0usize;
+        for i in 0..len.min(256) {
+            if !kept(mask_ref, i) {
+                continue;
+            }
+            prefix_rows += 1;
+            let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
+            let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                raw as usize
+            } else {
+                dict_len
+            };
+            if !seen[slot] {
+                seen[slot] = true;
+                prefix_distinct += 1;
+            }
+        }
+        if dense_slot_path_worth_prefix(prefix_distinct, prefix_rows, nslots) {
+            seen.fill(false);
+            // Dense (plain/interleaved): gids are raw slots, ready to
+            // index slot-based accumulators with no remap.
+            let mut gids = vec![0u32; len];
+            let mut present: Vec<u32> = Vec::new();
+            for (i, gid_slot) in gids.iter_mut().enumerate().take(len) {
+                if !kept(mask_ref, i) {
+                    continue;
+                }
+                let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
+                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                    raw as usize
+                } else {
+                    dict_len
+                };
+                *gid_slot = slot as u32;
+                if !seen[slot] {
+                    seen[slot] = true;
+                    present.push(slot as u32);
+                }
+            }
+            (gids, nslots, Some(nslots), present, Vec::new())
+        } else {
+            // Sparse / clustered: assign compact ids directly in the
+            // one scan, exactly as the ordinary path does.
+            let mut slot_to_gid = vec![u32::MAX; nslots];
+            let mut gids = vec![0u32; len];
+            let mut present: Vec<u32> = Vec::new();
+            for (i, gid_slot) in gids.iter_mut().enumerate().take(len) {
+                if !kept(mask_ref, i) {
+                    continue;
+                }
+                let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
+                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                    raw as usize
+                } else {
+                    dict_len
+                };
+                let gid = match slot_to_gid[slot] {
+                    u32::MAX => {
+                        let gid = present.len() as u32;
+                        slot_to_gid[slot] = gid;
+                        present.push(slot as u32);
+                        gid
+                    }
+                    gid => gid,
+                };
+                *gid_slot = gid;
+            }
+            (gids, present.len(), None, present, Vec::new())
+        }
+    } else {
+        let GidResult { gids, reps } = compute_gids(plan, &keycols, mask_ref, len, dict)?;
+        let n = reps.len();
+        (gids, n, None, Vec::new(), reps)
+    };
+    let ngroups = acc_groups;
 
     let mut accs: Vec<Acc> = Vec::with_capacity(ngroups * stride);
     for _ in 0..ngroups {
@@ -12265,6 +14395,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         apply_kernel(
             def,
             argcols.get(di).and_then(|o| o.as_ref()),
+            extra_argcols.get(di).and_then(|o| o.as_ref()),
             &mut accs,
             di,
             stride,
@@ -12276,31 +14407,62 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     }
     materialise_first_last(&mut accs, stride, ngroups, &arg_vecs, dict);
 
-    let mut groups: Vec<TypedGroup> = Vec::with_capacity(ngroups);
-    let mut acc_iter = accs.into_iter();
-    for &rep_row in &reps {
-        let key_values: Vec<Value> = group_vecs
-            .iter()
-            .map(|v| v.get_value(rep_row, dict))
-            .collect();
-        let rep_key = if keycols.len() == 1 {
-            if let KeyCol::Sym(slice) = &keycols[0] {
-                let raw = slice.get(rep_row).copied().unwrap_or(SYMBOL_NULL);
-                GroupKey::Sym(canon_symbol(raw, dict.len()))
+    // Metadata only: accumulators stay in the one flat array (the
+    // old per-group `Vec<Acc>` segment collect allocated once per
+    // group per chunk). For a single symbol key, `key_values` stays
+    // empty — finalize reconstructs it from `rep` per final group.
+    let single_sym = sym_slice.is_some();
+    let mut metas: Vec<TypedGroupMeta> = Vec::with_capacity(if dense_slots.is_some() {
+        present_slots.len()
+    } else {
+        reps.len()
+    });
+    if dense_slots.is_some() || !present_slots.is_empty() {
+        // Both the dense and the compact (sparse/clustered) variants
+        // of the single-symbol path carry their groups as slots in
+        // `present_slots`; the compact variant assigns gids in that
+        // same order, so `mi` is its accumulator base at merge.
+        for &slot in &present_slots {
+            metas.push(TypedGroupMeta {
+                rep: GroupKey::Sym(if slot as usize == dict_len {
+                    SYMBOL_NULL
+                } else {
+                    slot
+                }),
+                key_values: Vec::new(),
+            });
+        }
+    } else {
+        for &rep_row in &reps {
+            let key_values: Vec<Value> = if single_sym {
+                Vec::new()
+            } else {
+                group_vecs
+                    .iter()
+                    .map(|v| v.get_value(rep_row, dict))
+                    .collect()
+            };
+            let rep_key = if keycols.len() == 1 {
+                if let KeyCol::Sym(slice) = &keycols[0] {
+                    let raw = slice.get(rep_row).copied().unwrap_or(SYMBOL_NULL);
+                    GroupKey::Sym(canon_symbol(raw, dict.len()))
+                } else {
+                    GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
+                }
             } else {
                 GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
-            }
-        } else {
-            GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
-        };
-        let seg: Vec<Acc> = acc_iter.by_ref().take(stride).collect();
-        groups.push(TypedGroup {
-            rep: rep_key,
-            key_values,
-            accs: seg,
-        });
+            };
+            metas.push(TypedGroupMeta {
+                rep: rep_key,
+                key_values,
+            });
+        }
     }
-    Ok(TypedChunk { groups })
+    Ok(TypedChunk {
+        metas,
+        accs,
+        dense_slots,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -12565,6 +14727,11 @@ fn vector_to_result_column(
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
+        Vector::UuidSlice(s) => {
+            ResultColumn::Uuid(s.iter().map(|&u| (!u.is_null()).then_some(u)).collect())
+        }
+        Vector::UuidVec(s) => ResultColumn::Uuid(s.clone()),
+        Vector::UuidOptSlice(s) => ResultColumn::Uuid(s.to_vec()),
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
@@ -12575,6 +14742,7 @@ fn vector_to_result_column(
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Numeric(_), SqlType::Numeric(_)) => true,
+        (ResultColumn::Uuid(_), SqlType::Uuid) => true,
         (ResultColumn::Text(_), _) => expected_text,
         (ResultColumn::Symbol { .. }, _) => expected_text,
         _ => false,
@@ -12683,6 +14851,15 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             for (i, x) in v.iter().enumerate() {
                 if mask.get(i).copied().unwrap_or(false) {
                     out.push(x.clone());
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Uuid(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, &x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x);
                 }
             }
             *v = out;
@@ -12902,6 +15079,11 @@ fn gather_result_columns(
                     .map(|&p| b.get(p as usize).cloned().flatten())
                     .collect(),
             ),
+            ResultColumn::Uuid(b) => ResultColumn::Uuid(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
             ResultColumn::Symbol { ids, symbols, len } => ResultColumn::Symbol {
                 ids: perm
                     .iter()
@@ -12934,6 +15116,7 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
             RC::Float(v) => RC::Float(v[start..end].to_vec()),
             RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
             RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
+            RC::Uuid(v) => RC::Uuid(v[start..end].to_vec()),
             RC::Text(v) => RC::Text(v[start..end].to_vec()),
             RC::Symbol { ids, symbols, len } => RC::Symbol {
                 ids: ids[start..end].to_vec(),
@@ -13026,6 +15209,14 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                 }
             }
             ResultColumn::Numeric(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Uuid(v) => {
                 if offset > 0 {
                     v.drain(0..offset.min(v.len()));
                 }
@@ -13242,13 +15433,18 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     for expr in &plan.group_by {
         group_vectors.push(eval_expr(expr, chunk)?);
     }
-    let mut arg_vectors: Vec<Option<super::expr::Vector<'_>>> =
+    let mut arg_vectors: Vec<Vec<Option<super::expr::Vector<'_>>>> =
         Vec::with_capacity(plan.aggregates.len());
     for def in &plan.aggregates {
+        let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
         match &def.arg {
-            Some(arg) => arg_vectors.push(Some(eval_expr(arg, chunk)?)),
-            None => arg_vectors.push(None),
+            Some(arg) => vectors.push(Some(eval_expr(arg, chunk)?)),
+            None => vectors.push(None),
         }
+        for extra in &def.extra_args {
+            vectors.push(Some(eval_expr(extra, chunk)?));
+        }
+        arg_vectors.push(vectors);
     }
 
     // Single-symbol-column fast path: group on raw dictionary indexes.
@@ -13289,20 +15485,19 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
             (key, values)
         };
         let group = ensure_group(plan, key, key_values, &mut result);
-        for (def, (state, arg_vector)) in plan
+        for (def, (state, vectors)) in plan
             .aggregates
             .iter()
             .zip(group.states.iter_mut().zip(arg_vectors.iter()))
         {
-            let arg_value;
-            let arg_ref = match arg_vector {
-                Some(vector) => {
-                    arg_value = vector.get_value(i, dict);
-                    Some(&arg_value)
-                }
-                None => None,
-            };
-            update_agg(state, def, arg_ref, dict)?;
+            // Fixed stack array: every planned aggregate has at most two
+            // operands, so the generic path never allocates per row.
+            let mut owned: [Option<Value>; 2] = [None, None];
+            for (k, vector) in vectors.iter().enumerate().take(2) {
+                owned[k] = vector.as_ref().map(|v| v.get_value(i, dict));
+            }
+            let args = [owned[0].as_ref(), owned[1].as_ref()];
+            update_agg(state, def, &args, dict)?;
         }
     }
     Ok(result)
@@ -13803,6 +15998,134 @@ fn run_select<'a>(
     finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns, stats.cancel_token())
 }
 
+/// Dense single-symbol typed merge (perf-queries Q6): every chunk's
+/// groups are dictionary slots, so merging is a direct-index fold
+/// over slot accumulators instead of a hash merge over per-chunk
+/// group allocations. Groups come out in first-seen order (chunk
+/// order, then meta order within the chunk) exactly like the hash
+/// merge. The parallel form transposes (chunk, base) references
+/// into per-slot lists band-by-band and merges each slot's list in
+/// chunk order, so every accumulator sees the identical sequence of
+/// `merge_acc` calls as the serial fold — float sums are
+/// bit-identical, only the interleaving across groups changes.
+fn merge_typed_dense_sym(
+    defs: &[AggregateDef],
+    chunks: &[TypedChunk],
+    dict_ref: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<(Vec<Value>, Vec<Acc>)>> {
+    let stride = defs.len();
+    let dict_len = dict_ref.len();
+    let nslots = dict_len + 1;
+    let slot_and_base =
+        |chunk: &TypedChunk, mi: usize, meta: &TypedGroupMeta| -> Result<(usize, usize)> {
+            let slot = sym_rep_slot(&meta.rep, dict_len)
+                .ok_or_else(|| internal_err("dense typed group rep out of range"))?;
+            let base = if chunk.dense_slots.is_some() {
+                slot
+            } else {
+                mi
+            };
+            Ok((slot, base))
+        };
+    // First-seen slot order (cheap: metas only, no accumulator touch).
+    let mut seen = vec![false; nslots];
+    let mut order: Vec<u32> = Vec::new();
+    for chunk in chunks {
+        for (mi, meta) in chunk.metas.iter().enumerate() {
+            let (slot, _) = slot_and_base(chunk, mi, meta)?;
+            if !seen[slot] {
+                seen[slot] = true;
+                order.push(slot as u32);
+            }
+        }
+    }
+    let total_metas: usize = chunks.iter().map(|c| c.metas.len()).sum();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let use_parallel = total_metas > 16_384 && threads > 1 && nslots <= (1 << 18);
+    let merged_accs: Vec<(u32, Vec<Acc>)> = if use_parallel {
+        // Collect chunk-ordered (chunk, base) refs per slot in a
+        // single serial pass (integer pushes only), then fold each
+        // slot in parallel. Each slot sees its partials in exactly
+        // chunk order, so merges are bit-identical to the serial
+        // path. This avoids the band transpose's O(threads * slots)
+        // Vec allocations, which regressed the already-fast
+        // clustered Q6 path.
+        let mut slot_refs: Vec<Vec<u64>> = (0..nslots).map(|_| Vec::new()).collect();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            if ci & 15 == 0 {
+                check_token(cancel)?;
+            }
+            for (mi, meta) in chunk.metas.iter().enumerate() {
+                let (slot, base) = slot_and_base(chunk, mi, meta)?;
+                slot_refs[slot].push(((ci as u64) << 32) | base as u64);
+            }
+        }
+        order
+            .par_iter()
+            .map(|&slot| -> Result<(u32, Vec<Acc>)> {
+                let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
+                for &packed in &slot_refs[slot as usize] {
+                    let ci = (packed >> 32) as usize;
+                    let base = (packed & 0xffff_ffff) as usize;
+                    let chunk = &chunks[ci];
+                    let seg = chunk
+                        .accs
+                        .get(base * stride..base * stride + stride)
+                        .ok_or_else(|| {
+                            internal_err("typed chunk accumulator segment out of range")
+                        })?;
+                    for (def, (dacc, sacc)) in
+                        defs.iter().zip(accs.iter_mut().zip(seg.iter().cloned()))
+                    {
+                        merge_acc(dacc, sacc, def, dict_ref)?;
+                    }
+                }
+                Ok((slot, accs))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let mut slots: Vec<Option<Vec<Acc>>> = (0..nslots).map(|_| None).collect();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            if ci & 15 == 0 {
+                check_token(cancel)?;
+            }
+            for (mi, meta) in chunk.metas.iter().enumerate() {
+                let (slot, base) = slot_and_base(chunk, mi, meta)?;
+                let seg = chunk
+                    .accs
+                    .get(base * stride..base * stride + stride)
+                    .ok_or_else(|| internal_err("typed chunk accumulator segment out of range"))?;
+                match slots[slot].as_mut() {
+                    None => slots[slot] = Some(seg.to_vec()),
+                    Some(dst) => {
+                        for (def, (dacc, sacc)) in
+                            defs.iter().zip(dst.iter_mut().zip(seg.iter().cloned()))
+                        {
+                            merge_acc(dacc, sacc, def, dict_ref)?;
+                        }
+                    }
+                }
+            }
+        }
+        order
+            .iter()
+            .map(|&slot| {
+                let accs = slots[slot as usize]
+                    .take()
+                    .ok_or_else(|| internal_err("dense typed merged group missing"))?;
+                Ok((slot, accs))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    Ok(merged_accs
+        .into_iter()
+        .map(|(slot, accs)| (sym_slot_key_values(slot as usize, dict_len, dict_ref), accs))
+        .collect())
+}
+
 fn finalize_task_outputs(
     plan: &SelectPlan,
     outputs: Vec<TaskOutput>,
@@ -13820,45 +16143,99 @@ fn finalize_task_outputs(
         let mut merged: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
         match mode {
             AggMode::Typed => {
-                let mut tgroups: Vec<TypedGroup> = Vec::new();
-                let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
+                // Collect the typed chunks first so the dense
+                // single-symbol merge (direct slot indexing, optional
+                // parallel per-slot fold) can index them; the hash
+                // merge below is the general fallback.
+                let mut chunks: Vec<TypedChunk> = Vec::with_capacity(outputs.len());
                 for output in outputs {
                     check_token(cancel)?;
-                    let chunk_result = match output {
-                        TaskOutput::Typed(chunk_result) => chunk_result,
+                    match output {
+                        TaskOutput::Typed(chunk_result) => chunks.push(chunk_result),
                         _ => {
                             return Err(Error::TypeError(
                                 "internal: non-typed task in a typed aggregate query".into(),
                             ))
                         }
-                    };
-                    for tg in chunk_result.groups {
-                        match index.get(&tg.rep) {
-                            None => {
-                                index.insert(tg.rep.clone(), tgroups.len());
-                                tgroups.push(tg);
-                            }
-                            Some(&gi) => {
-                                let dst = tgroups.get_mut(gi).ok_or_else(|| {
-                                    internal_err("merged typed group index out of range")
+                    }
+                }
+                let dict_len = dict_ref.len();
+                let dense_ok = !chunks.is_empty()
+                    && dict_len < DENSE_FINALIZE_SLOT_LIMIT
+                    // Sparse/clustered chunks use compact accumulators;
+                    // the slot-indexed merge would add slot-array and
+                    // parallel-dispatch overhead over the ordinary hash
+                    // merge without saving anything. Keep those chunks
+                    // on the pre-existing merge to avoid any regression.
+                    && chunks.iter().all(|c| c.dense_slots.is_some())
+                    && chunks
+                        .iter()
+                        .all(|c| c.metas.iter().all(|m| matches!(m.rep, GroupKey::Sym(_))));
+                if dense_ok {
+                    for (key_values, accs) in
+                        merge_typed_dense_sym(&plan.aggregates, &chunks, dict_ref, cancel)?
+                    {
+                        let agg_values = accs
+                            .iter()
+                            .zip(plan.aggregates.iter())
+                            .map(|(a, d)| finalize_acc(a, d))
+                            .collect::<Result<Vec<Value>>>()?;
+                        merged.push((key_values, agg_values));
+                    }
+                } else {
+                    let stride = plan.aggregates.len();
+                    let mut tgroups: Vec<(Vec<Value>, Vec<Acc>)> = Vec::new();
+                    let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
+                    for chunk in &chunks {
+                        for (mi, meta) in chunk.metas.iter().enumerate() {
+                            let base = if chunk.dense_slots.is_some() {
+                                sym_rep_slot(&meta.rep, dict_len).ok_or_else(|| {
+                                    internal_err("dense typed group rep out of range")
+                                })?
+                            } else {
+                                mi
+                            };
+                            let seg = chunk
+                                .accs
+                                .get(base * stride..base * stride + stride)
+                                .ok_or_else(|| {
+                                    internal_err("typed chunk accumulator segment out of range")
                                 })?;
-                                for (def, (dacc, sacc)) in
-                                    plan.aggregates.iter().zip(dst.accs.iter_mut().zip(tg.accs))
-                                {
-                                    merge_acc(dacc, sacc, def, dict_ref)?;
+                            match index.get(&meta.rep) {
+                                None => {
+                                    index.insert(meta.rep.clone(), tgroups.len());
+                                    let key_values = if meta.key_values.is_empty()
+                                        && matches!(meta.rep, GroupKey::Sym(_))
+                                    {
+                                        sym_group_key_values(&meta.rep, dict_ref)
+                                    } else {
+                                        meta.key_values.clone()
+                                    };
+                                    tgroups.push((key_values, seg.to_vec()));
+                                }
+                                Some(&gi) => {
+                                    let dst = tgroups.get_mut(gi).ok_or_else(|| {
+                                        internal_err("merged typed group index out of range")
+                                    })?;
+                                    for (def, (dacc, sacc)) in plan
+                                        .aggregates
+                                        .iter()
+                                        .zip(dst.1.iter_mut().zip(seg.iter().cloned()))
+                                    {
+                                        merge_acc(dacc, sacc, def, dict_ref)?;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for tg in tgroups {
-                    let agg_values = tg
-                        .accs
-                        .iter()
-                        .zip(plan.aggregates.iter())
-                        .map(|(a, d)| finalize_acc(a, d))
-                        .collect::<Result<Vec<Value>>>()?;
-                    merged.push((tg.key_values, agg_values));
+                    for (key_values, accs) in tgroups {
+                        let agg_values = accs
+                            .iter()
+                            .zip(plan.aggregates.iter())
+                            .map(|(a, d)| finalize_acc(a, d))
+                            .collect::<Result<Vec<Value>>>()?;
+                        merged.push((key_values, agg_values));
+                    }
                 }
             }
             AggMode::Generic => {
@@ -14137,6 +16514,7 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
                 SqlType::Symbol | SqlType::Text | SqlType::Null
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
+            | (RelCol::Uuid(_), SqlType::Uuid)
     )
 }
 
@@ -14211,6 +16589,7 @@ fn relcol_to_result_column(
         (RelCol::Numeric(v), SqlType::Numeric(_)) => {
             ResultColumn::Numeric(v[..n.min(v.len())].to_vec())
         }
+        (RelCol::Uuid(v), SqlType::Uuid) => ResultColumn::Uuid(v[..n.min(v.len())].to_vec()),
         _ => return None,
     })
 }
@@ -14280,6 +16659,11 @@ fn relcol_key_cmp(
                 _ => Ordering::Equal,
             };
             (va.is_none(), vb.is_none(), ord)
+        }
+        RelCol::Uuid(v) => {
+            let va = v.get(a).copied().flatten();
+            let vb = v.get(b).copied().flatten();
+            (va.is_none(), vb.is_none(), va.cmp(&vb))
         }
     };
     let nulls_first = item.nulls_first.unwrap_or(item.desc);
@@ -14845,6 +17229,14 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
+        SqlType::Uuid => RelCol::Uuid(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Uuid(u) => Some(*u),
+                    _ => None,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -14965,6 +17357,11 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 };
             }
         }
+        RelCol::Uuid(o) => {
+            if let Some(slot) = o.get_mut(row) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -14998,6 +17395,7 @@ impl WinCol<'_> {
             RelCol::Bool(v) => Some(WinCol::B(v)),
             RelCol::Text(_) => None,
             RelCol::Numeric(_) => None,
+            RelCol::Uuid(_) => None,
         }
     }
 
@@ -15295,6 +17693,260 @@ fn identity_ordered_f64(
     Some(true)
 }
 
+fn i128_to_i64_clamped(v: i128) -> i64 {
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn wval_cmp(a: WVal, b: WVal) -> std::cmp::Ordering {
+    match (a, b) {
+        (WVal::F(x), WVal::F(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        (WVal::I(x) | WVal::T(x), WVal::I(y) | WVal::T(y)) => x.cmp(&y),
+        (WVal::S(x), WVal::S(y)) => x.cmp(&y),
+        (WVal::B(x), WVal::B(y)) => x.cmp(&y),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Typed trailing-window / row-to-row kernels over one partition segment.
+/// `sorted` holds row indexes in window order; all arithmetic is on
+/// typed scalars (`f64`, `i128`, typed sentinels) with no per-row `Value`.
+#[allow(clippy::too_many_arguments)]
+fn compute_financial_window_typed(
+    def: &WindowDef,
+    arg: &WinCol<'_>,
+    sorted: &[u32],
+    out: &mut RelCol,
+    gs: usize,
+    cancel: Option<&CancelToken>,
+) -> Option<()> {
+    let m = sorted.len();
+    if m == 0 {
+        return Some(());
+    }
+    let checked = |p: usize| p & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled());
+    let win = (def.offset as usize).min(m).max(1);
+    match &def.func {
+        WindowFunc::Moving(func) => match func {
+            AggFunc::Sum | AggFunc::Avg => {
+                let is_avg = *func == AggFunc::Avg;
+                if matches!(def.ty, SqlType::Float | SqlType::Real) {
+                    let mut pref = vec![0f64; m + 1];
+                    let mut cnt = vec![0u64; m + 1];
+                    for i in 0..m {
+                        if checked(gs + i) {
+                            return None;
+                        }
+                        let (v, c) = arg.num_f64(sorted[i] as usize);
+                        pref[i + 1] = pref[i] + v;
+                        cnt[i + 1] = cnt[i] + c;
+                    }
+                    for pos in 0..m {
+                        let l = pos.saturating_sub(win - 1);
+                        let c = cnt[pos + 1] - cnt[l];
+                        let v = if c == 0 {
+                            WVal::Null
+                        } else {
+                            let s = pref[pos + 1] - pref[l];
+                            WVal::F(if is_avg { s / c as f64 } else { s })
+                        };
+                        win_set(out, sorted[pos] as usize, v);
+                    }
+                } else {
+                    let mut pref = vec![0i128; m + 1];
+                    let mut cnt = vec![0u64; m + 1];
+                    for i in 0..m {
+                        if checked(gs + i) {
+                            return None;
+                        }
+                        let (v, c) = arg.num_i128(sorted[i] as usize);
+                        pref[i + 1] = pref[i] + v;
+                        cnt[i + 1] = cnt[i] + c;
+                    }
+                    for pos in 0..m {
+                        let l = pos.saturating_sub(win - 1);
+                        let c = cnt[pos + 1] - cnt[l];
+                        let v = if c == 0 {
+                            WVal::Null
+                        } else {
+                            WVal::I(i128_to_i64_clamped(pref[pos + 1] - pref[l]))
+                        };
+                        win_set(out, sorted[pos] as usize, v);
+                    }
+                }
+            }
+            AggFunc::Count => {
+                let mut pref = vec![0u64; m + 1];
+                for i in 0..m {
+                    if checked(gs + i) {
+                        return None;
+                    }
+                    pref[i + 1] = pref[i] + u64::from(!arg.is_null(sorted[i] as usize));
+                }
+                for pos in 0..m {
+                    let l = pos.saturating_sub(win - 1);
+                    win_set(
+                        out,
+                        sorted[pos] as usize,
+                        WVal::I((pref[pos + 1] - pref[l]) as i64),
+                    );
+                }
+            }
+            AggFunc::Min | AggFunc::Max => {
+                let want_min = *func == AggFunc::Min;
+                let mut deque: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+                let mut inserted = 0usize;
+                for pos in 0..m {
+                    if checked(gs + pos) {
+                        return None;
+                    }
+                    let r = pos.min(m - 1);
+                    while inserted <= r {
+                        let p = inserted;
+                        let row = sorted[p] as usize;
+                        if !arg.is_null(row) {
+                            let v = arg.scalar(row);
+                            while let Some(&back) = deque.back() {
+                                let bv = arg.scalar(sorted[back] as usize);
+                                let worse = if want_min {
+                                    wval_cmp(bv, v) == std::cmp::Ordering::Greater
+                                } else {
+                                    wval_cmp(bv, v) == std::cmp::Ordering::Less
+                                };
+                                if worse {
+                                    deque.pop_back();
+                                } else {
+                                    break;
+                                }
+                            }
+                            deque.push_back(p);
+                        }
+                        inserted += 1;
+                    }
+                    let l = pos.saturating_sub(win - 1);
+                    while matches!(deque.front(), Some(&f) if f < l) {
+                        deque.pop_front();
+                    }
+                    let v = match deque.front() {
+                        Some(&f) if f >= l => arg.scalar(sorted[f] as usize),
+                        _ => WVal::Null,
+                    };
+                    win_set(out, sorted[pos] as usize, v);
+                }
+            }
+            AggFunc::StddevSamp => {
+                let shift = (0..m)
+                    .map(|i| arg.num_f64(sorted[i] as usize))
+                    .find(|(_, c)| *c > 0)
+                    .map_or(0.0, |(v, _)| v);
+                let mut s1 = vec![0f64; m + 1];
+                let mut s2 = vec![0f64; m + 1];
+                let mut cnt = vec![0u64; m + 1];
+                for i in 0..m {
+                    if checked(gs + i) {
+                        return None;
+                    }
+                    let (v, c) = arg.num_f64(sorted[i] as usize);
+                    let d = if c == 0 { 0.0 } else { v - shift };
+                    s1[i + 1] = s1[i] + d;
+                    s2[i + 1] = s2[i] + d * d;
+                    cnt[i + 1] = cnt[i] + c;
+                }
+                for pos in 0..m {
+                    let l = pos.saturating_sub(win - 1);
+                    let c = cnt[pos + 1] - cnt[l];
+                    let v = if c < 2 {
+                        WVal::Null
+                    } else {
+                        let a = s1[pos + 1] - s1[l];
+                        let b = s2[pos + 1] - s2[l];
+                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        WVal::F(var.sqrt())
+                    };
+                    win_set(out, sorted[pos] as usize, v);
+                }
+            }
+            _ => return None,
+        },
+        WindowFunc::Deltas => {
+            let mut prev: Option<WVal> = None;
+            for (pos, &srow) in sorted.iter().enumerate() {
+                if checked(gs + pos) {
+                    return None;
+                }
+                let row = srow as usize;
+                let cur = arg.scalar(row);
+                let v = match prev {
+                    Some(p) if !p.is_null_like() && !cur.is_null_like() => match (p, cur) {
+                        (WVal::I(a), WVal::I(b)) => {
+                            WVal::I(i128_to_i64_clamped(i128::from(b) - i128::from(a)))
+                        }
+                        (WVal::T(a), WVal::T(b)) => {
+                            WVal::I(i128_to_i64_clamped(i128::from(b) - i128::from(a)))
+                        }
+                        (a, b) => WVal::F(as_f64_wval(b) - as_f64_wval(a)),
+                    },
+                    _ => WVal::Null,
+                };
+                win_set(out, row, v);
+                prev = Some(cur);
+            }
+        }
+        WindowFunc::Ratios => {
+            let mut prev: Option<WVal> = None;
+            for (pos, &srow) in sorted.iter().enumerate() {
+                if checked(gs + pos) {
+                    return None;
+                }
+                let row = srow as usize;
+                let cur = arg.scalar(row);
+                let v = match prev {
+                    Some(p) if !p.is_null_like() && !cur.is_null_like() => {
+                        let d = as_f64_wval(p);
+                        if d == 0.0 {
+                            WVal::Null
+                        } else {
+                            WVal::F(as_f64_wval(cur) / d)
+                        }
+                    }
+                    _ => WVal::Null,
+                };
+                win_set(out, row, v);
+                prev = Some(cur);
+            }
+        }
+        WindowFunc::Fills => {
+            let mut last: WVal = WVal::Null;
+            for &pos in sorted {
+                if checked(gs + pos as usize) {
+                    return None;
+                }
+                let cur = arg.scalar(pos as usize);
+                if !cur.is_null_like() {
+                    last = cur;
+                }
+                win_set(out, pos as usize, last);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+impl WVal {
+    fn is_null_like(&self) -> bool {
+        matches!(self, WVal::Null)
+    }
+}
+
+fn as_f64_wval(v: WVal) -> f64 {
+    match v {
+        WVal::F(x) => x,
+        WVal::I(x) | WVal::T(x) => x as f64,
+        _ => f64::NAN,
+    }
+}
+
 /// Typed fast path for one window definition. `None` = shape not
 /// covered (caller falls back to the generic implementation).
 fn compute_window_column_fast(
@@ -15372,6 +18024,23 @@ fn compute_window_column_fast(
         },
         WindowFunc::Agg(AggFunc::Count) => {}
         WindowFunc::Agg(_) => return None,
+        WindowFunc::Moving(
+            AggFunc::Avg
+            | AggFunc::Sum
+            | AggFunc::Min
+            | AggFunc::Max
+            | AggFunc::Count
+            | AggFunc::StddevSamp,
+        ) => match &arg_col {
+            Some(WinCol::F(_)) | Some(WinCol::I(_)) | Some(WinCol::T(_)) => {}
+            _ => return None,
+        },
+        WindowFunc::Deltas | WindowFunc::Ratios | WindowFunc::Fills => match &arg_col {
+            Some(WinCol::F(_)) | Some(WinCol::I(_)) | Some(WinCol::T(_)) | Some(WinCol::S(_))
+            | Some(WinCol::B(_)) => {}
+            _ => return None,
+        },
+        WindowFunc::Moving(_) => return None,
         WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {}
         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
     }
@@ -15835,6 +18504,20 @@ fn compute_window_column_fast(
         }
         let sorted = &perm[gs..ge];
 
+        // Financial window functions use typed scalar kernels over the
+        // already-partitioned/ordered permutation. Any unsupported shape
+        // declines here and is handled by the generic Value path.
+        if matches!(
+            def.func,
+            WindowFunc::Moving(_) | WindowFunc::Deltas | WindowFunc::Ratios | WindowFunc::Fills
+        ) {
+            let Some(arg) = &arg_col else {
+                return None;
+            };
+            compute_financial_window_typed(def, arg, sorted, &mut out, gs, cancel)?;
+            continue;
+        }
+
         // Peer groups over the order key (when needed).
         let need_peers = matches!(def.func, WindowFunc::Rank | WindowFunc::DenseRank)
             || match &def.frame {
@@ -16189,9 +18872,142 @@ fn compute_window_column_fast(
                 }
                 _ => return None,
             },
+            // Financial windows are handled before this match; a decline
+            // here routes them to the generic Value kernel.
+            _ => return None,
         }
     }
     Some(out)
+}
+
+/// Exact numeric window `SUM`/`AVG` over one sorted partition
+/// segment. The generic window arms previously ignored
+/// `Value::Numeric` arguments (window sums over numeric columns
+/// returned NULL); this helper computes checked same-scale `i128`
+/// coefficient prefix sums (the aggregate path's construction),
+/// falling back to exact `Decimal` prefix sums on overflow or
+/// mixed scales. Callers route only numeric-argument windows here:
+/// bigint/smallint windows keep their legacy paths and rendering
+/// (`tests/q11_window.rs` pins them exactly).
+fn window_num_sum_avg(
+    result: &mut [Value],
+    sorted: &[usize],
+    arg_vals: &[Value],
+    frames: &[Option<(usize, usize)>],
+    is_avg: bool,
+) -> Result<()> {
+    let m = sorted.len();
+    let mut scale: Option<i32> = None;
+    for &row in sorted {
+        if let Value::Numeric(d) = &arg_vals[row] {
+            if !d.is_special() {
+                scale = Some(d.scale());
+                break;
+            }
+        }
+    }
+    let s = scale.unwrap_or(0);
+    let mut coeffs: Vec<Option<i128>> = Vec::with_capacity(m);
+    let mut all_coeff = true;
+    for &row in sorted {
+        let c = match &arg_vals[row] {
+            Value::Null => None,
+            Value::Numeric(d) => match d.coeff_i128_at_scale(s) {
+                Some(v) => Some(v),
+                None => {
+                    all_coeff = false;
+                    None
+                }
+            },
+            Value::Long(x) => match Decimal::from_i64(*x).coeff_i128_at_scale(s) {
+                Some(v) => Some(v),
+                None => {
+                    all_coeff = false;
+                    None
+                }
+            },
+            _ => {
+                all_coeff = false;
+                None
+            }
+        };
+        coeffs.push(c);
+    }
+    if all_coeff {
+        let mut pref = vec![0i128; m + 1];
+        let mut cnt = vec![0u64; m + 1];
+        let mut overflow = false;
+        for (i, c) in coeffs.iter().enumerate() {
+            cnt[i + 1] = cnt[i];
+            pref[i + 1] = pref[i];
+            if let Some(v) = c {
+                match pref[i].checked_add(*v) {
+                    Some(nv) => pref[i + 1] = nv,
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                }
+                cnt[i + 1] += 1;
+            }
+        }
+        if !overflow {
+            for (pos, &row) in sorted.iter().enumerate() {
+                result[row] = match frames.get(pos).copied().flatten() {
+                    Some((l, r)) => {
+                        let c = cnt[r + 1] - cnt[l];
+                        if c == 0 {
+                            Value::Null
+                        } else {
+                            let diff = pref[r + 1] - pref[l];
+                            let sum = num_dec_at_scale(diff, s)?;
+                            Value::Numeric(if is_avg {
+                                sum.div(&Decimal::from_i64(c as i64))?
+                            } else {
+                                sum
+                            })
+                        }
+                    }
+                    None => Value::Null,
+                };
+            }
+            return Ok(());
+        }
+    }
+    // Exact decimal prefix fallback (mixed scales / overflow).
+    let mut pref: Vec<Decimal> = Vec::with_capacity(m + 1);
+    pref.push(Decimal::zero(0));
+    let mut cnt = vec![0u64; m + 1];
+    for (i, &row) in sorted.iter().enumerate() {
+        cnt[i + 1] = cnt[i];
+        let prev = pref[i].clone();
+        if arg_vals[row].is_null() {
+            pref.push(prev);
+        } else {
+            let d = value_to_decimal(&arg_vals[row])?;
+            pref.push(prev.add(&d)?);
+            cnt[i + 1] += 1;
+        }
+    }
+    for (pos, &row) in sorted.iter().enumerate() {
+        result[row] = match frames.get(pos).copied().flatten() {
+            Some((l, r)) => {
+                let c = cnt[r + 1] - cnt[l];
+                if c == 0 {
+                    Value::Null
+                } else {
+                    let diff = pref[r + 1].sub(&pref[l])?;
+                    Value::Numeric(if is_avg {
+                        diff.div(&Decimal::from_i64(c as i64))?
+                    } else {
+                        diff
+                    })
+                }
+            }
+            None => Value::Null,
+        };
+    }
+    Ok(())
 }
 
 fn compute_window_columns_generic(
@@ -16374,6 +19190,12 @@ fn compute_window_columns_generic(
             };
 
             match &def.func {
+                WindowFunc::Moving(_)
+                | WindowFunc::Deltas
+                | WindowFunc::Ratios
+                | WindowFunc::Fills => {
+                    compute_window_generic(def, &arg_vals, &sorted, &mut result, dict, cancel, 0)?;
+                }
                 WindowFunc::RowNumber => {
                     for (pos, &row) in sorted.iter().enumerate() {
                         if pos & (CHUNK_ROWS - 1) == 0 {
@@ -16506,36 +19328,58 @@ fn compute_window_columns_generic(
                         }
                     }
                     AggFunc::Sum => {
-                        let mut pref = vec![0i128; m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Long(x) => (i128::from(*x), 1u64),
-                                Value::Float(f) => (*f as i128, 1u64),
-                                _ => (0i128, 0u64),
-                            };
-                            pref[i + 1] = pref[i] + v;
-                            cnt[i + 1] = cnt[i] + c;
-                        }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                    let s = pref[r + 1] - pref[l];
-                                    Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                        i64::MAX
-                                    } else {
-                                        i64::MIN
-                                    }))
+                        // Numeric-argument windows only: `def.ty` is
+                        // also Numeric for `sum(bigint)`, whose legacy
+                        // window path (and text rendering) is pinned by
+                        // `tests/q11_window.rs` and must not change here.
+                        if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+                            || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
+                        {
+                            let frames: Vec<Option<(usize, usize)>> =
+                                (0..m).map(&frame_range).collect();
+                            window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, false)?;
+                        } else {
+                            let mut pref = vec![0i128; m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
                                 }
-                                _ => Value::Null,
-                            };
+                                let (v, c) = match &arg_vals[row] {
+                                    Value::Long(x) => (i128::from(*x), 1u64),
+                                    Value::Float(f) => (*f as i128, 1u64),
+                                    _ => (0i128, 0u64),
+                                };
+                                pref[i + 1] = pref[i] + v;
+                                cnt[i + 1] = cnt[i] + c;
+                            }
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                        let s = pref[r + 1] - pref[l];
+                                        Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
+                                            i64::MAX
+                                        } else {
+                                            i64::MIN
+                                        }))
+                                    }
+                                    _ => Value::Null,
+                                };
+                            }
                         }
+                    }
+                    AggFunc::Avg
+                        if matches!(
+                            def.arg.as_ref().map(|a| a.ty()),
+                            Some(SqlType::Numeric(_))
+                        ) || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_))) =>
+                    {
+                        let frames: Vec<Option<(usize, usize)>> =
+                            (0..m).map(&frame_range).collect();
+                        window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
                     }
                     AggFunc::Avg => {
                         let mut pref = vec![0f64; m + 1];
@@ -17021,6 +19865,111 @@ fn sample_synthetic_parts(
     (ts_name, bucket_expr, group_by, out_plan)
 }
 
+/// Build one output column directly from sorted SAMPLE BY rows at
+/// `pos` (perf-queries Q9all finish): exact-type arms mirror
+/// `column_append` (sentinel/NaN → NULL, `Long` widening into
+/// numeric columns); any other value kind returns `None` so the
+/// caller falls back to the generic Entry path, which then handles
+/// (or errors on) the conversion exactly as before.
+fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<ResultColumn> {
+    match ty {
+        SqlType::Bool => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Bool(b)) => Some(Some(*b)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<bool>>>>()
+            .map(ResultColumn::Bool),
+        SqlType::Short => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Long(x)) => checked_short(*x).ok().map(Some),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i16>>>>()
+            .map(ResultColumn::Short),
+        SqlType::Int => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Long(x)) => checked_int(*x).ok().map(Some),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i32>>>>()
+            .map(ResultColumn::Int),
+        SqlType::Long => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Long(x)) => Some(Some(*x)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::Long),
+        SqlType::Real => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f as f32) }),
+                Some(Value::Long(x)) => Some(Some(*x as f32)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<f32>>>>()
+            .map(ResultColumn::Real),
+        SqlType::Float => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f) }),
+                Some(Value::Long(x)) => Some(Some(*x as f64)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<f64>>>>()
+            .map(ResultColumn::Float),
+        SqlType::Numeric(_) => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Numeric(d)) => Some(Some(d.clone())),
+                Some(Value::Long(x)) => Some(Some(Decimal::from_i64(*x))),
+                Some(Value::Float(f)) => Some(Some(Decimal::from_f64(*f))),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<Decimal>>>>()
+            .map(ResultColumn::Numeric),
+        SqlType::Timestamp => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Timestamp(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::Timestamp),
+        SqlType::Symbol | SqlType::Text | SqlType::Null => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Text(s)) => Some(Some(s.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<String>>>>()
+            .map(ResultColumn::Text),
+        SqlType::Uuid => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Uuid(u)) => Some(Some(*u)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<crate::uuid::Uuid>>>>()
+            .map(ResultColumn::Uuid),
+    }
+}
+
 /// Shared SAMPLE BY tail: HAVING filter (observed groups, before
 /// FILL), FILL expansion, default bucket/key ordering, projection and
 /// ORDER BY/LIMIT evaluation. `rows` are synthetic
@@ -17038,12 +19987,17 @@ fn finish_sample_by(
 ) -> Result<ResultSet> {
     check_token(cancel)?;
     let nkey = group_by.len();
-    let mut observed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for (ri, row) in rows.into_iter().enumerate() {
-        if ri & (CHUNK_ROWS - 1) == 0 {
-            check_token(cancel)?;
-        }
-        if let Some(having) = &out_plan.having {
+    // No HAVING: rows pass through untouched (the loop below would
+    // only move them into a second Vec).
+    let observed: Vec<Vec<Value>> = if out_plan.having.is_none() {
+        rows
+    } else {
+        let mut observed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        for (ri, row) in rows.into_iter().enumerate() {
+            if ri & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
+            let having = out_plan.having.as_ref().unwrap_or_else(|| unreachable!());
             // Borrow segments instead of cloning both per row.
             let klen = nkey.min(row.len());
             let agg_values: &[Value] = if row.len() >= nkey { &row[nkey..] } else { &[] };
@@ -17052,11 +20006,138 @@ fn finish_sample_by(
             if !matches!(verdict, Value::Bool(true)) {
                 continue;
             }
+            observed.push(row);
         }
-        observed.push(row);
-    }
+        observed
+    };
     let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref)?;
     let mut filled_rows = rows;
+    // Direct resolvers, computed once: when every projection /
+    // ORDER BY item resolves to a group key or aggregate slot,
+    // `eval_group_expr`'s per-row re-search of `group_by` (and the
+    // Entry build/clone/sort/resolve chain) can be skipped entirely.
+    #[derive(Clone, Copy)]
+    enum GroupRef {
+        Key(usize),
+        Agg(usize),
+    }
+    fn resolve_group_ref(expr: &Expr, group_by: &[Expr]) -> Option<GroupRef> {
+        if let Some(pos) = group_by.iter().position(|g| g == expr) {
+            return Some(GroupRef::Key(pos));
+        }
+        match expr {
+            Expr::Aggregate { id, .. } => Some(GroupRef::Agg(*id)),
+            _ => None,
+        }
+    }
+    let proj_refs: Option<Vec<GroupRef>> = out_plan
+        .projection
+        .iter()
+        .map(|item| resolve_group_ref(&item.expr, group_by))
+        .collect();
+    let order_refs: Option<Vec<GroupRef>> = out_plan
+        .order_by
+        .iter()
+        .map(|item| resolve_group_ref(&item.expr, group_by))
+        .collect();
+    // Fast path (perf-queries Q9all finish): no FILL, no DISTINCT, no
+    // cancel token, and every projection/ORDER BY item resolves
+    // directly. Rows are sorted in place with the exact generic
+    // comparators (stable parallel sort == stable serial sort), then
+    // columns are built straight from the sorted rows. Any value kind
+    // `build_sample_column` cannot mirror exactly bails to the
+    // generic Entry path below (re-sorting is then a stable no-op).
+    if cancel.is_none()
+        && matches!(sample.fill, FillSpec::None)
+        && !out_plan.distinct
+        && plan.order_by.is_empty() == out_plan.order_by.is_empty()
+    {
+        if let (Some(prefs), Some(orefs)) = (&proj_refs, &order_refs) {
+            let pos_of = |r: GroupRef| -> usize {
+                match r {
+                    GroupRef::Key(i) => i,
+                    GroupRef::Agg(id) => nkey + id,
+                }
+            };
+            if filled_rows.len() >= 2 {
+                if plan.order_by.is_empty() {
+                    let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
+                        for pos in 0..nkey {
+                            let ord = compare_values(
+                                a.get(pos).unwrap_or(&Value::Null),
+                                b.get(pos).unwrap_or(&Value::Null),
+                                dict_ref,
+                            );
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    };
+                    let already = filled_rows
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater);
+                    if !already {
+                        if filled_rows.len() >= 16_384 {
+                            filled_rows.par_sort_by(cmp);
+                        } else {
+                            filled_rows.sort_by(cmp);
+                        }
+                    }
+                } else {
+                    let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
+                        for (idx, item) in out_plan.order_by.iter().enumerate() {
+                            let ord = compare_key(
+                                a.get(pos_of(orefs[idx])).unwrap_or(&Value::Null),
+                                b.get(pos_of(orefs[idx])).unwrap_or(&Value::Null),
+                                item,
+                                dict_ref,
+                            );
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    };
+                    let already = filled_rows
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater);
+                    if !already {
+                        if filled_rows.len() >= 16_384 {
+                            filled_rows.par_sort_by(cmp);
+                        } else {
+                            filled_rows.sort_by(cmp);
+                        }
+                    }
+                }
+            }
+            let start = out_plan.offset.min(filled_rows.len());
+            let end = out_plan.limit.map_or(filled_rows.len(), |l| {
+                start.saturating_add(l).min(filled_rows.len())
+            });
+            let slice = &filled_rows[start..end];
+            let tys = out_plan.output_types();
+            let cols: Option<Vec<ResultColumn>> = if slice.len() >= 16_384 {
+                (0..prefs.len())
+                    .into_par_iter()
+                    .map(|i| build_sample_column(slice, pos_of(prefs[i]), tys[i]))
+                    .collect()
+            } else {
+                prefs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| build_sample_column(slice, pos_of(r), tys[i]))
+                    .collect()
+            };
+            if let Some(columns) = cols {
+                return Ok(ResultSet {
+                    column_names: out_plan.output_names(),
+                    columns,
+                    column_types: tys,
+                });
+            }
+        }
+    }
     if plan.order_by.is_empty() {
         // SAMPLE BY default order: bucket, then group keys. With a
         // token, cancellable merge sort over a row permutation.
@@ -17092,36 +20173,6 @@ fn finish_sample_by(
             filled_rows.sort_by(|a, b| cmp_filled(a, b));
         }
     }
-    // Fast path (Phase 7c Q9all): when every projection / ORDER BY
-    // item resolves directly to a group key or aggregate slot,
-    // precompute the resolvers once — `eval_group_expr` otherwise
-    // re-searches `group_by` by Expr equality for every item of
-    // every row (millions at 1B scale) — and move the row segments
-    // instead of cloning them.
-    #[derive(Clone, Copy)]
-    enum GroupRef {
-        Key(usize),
-        Agg(usize),
-    }
-    fn resolve_group_ref(expr: &Expr, group_by: &[Expr]) -> Option<GroupRef> {
-        if let Some(pos) = group_by.iter().position(|g| g == expr) {
-            return Some(GroupRef::Key(pos));
-        }
-        match expr {
-            Expr::Aggregate { id, .. } => Some(GroupRef::Agg(*id)),
-            _ => None,
-        }
-    }
-    let proj_refs: Option<Vec<GroupRef>> = out_plan
-        .projection
-        .iter()
-        .map(|item| resolve_group_ref(&item.expr, group_by))
-        .collect();
-    let order_refs: Option<Vec<GroupRef>> = out_plan
-        .order_by
-        .iter()
-        .map(|item| resolve_group_ref(&item.expr, group_by))
-        .collect();
     let mut entries: Vec<Entry> = Vec::with_capacity(filled_rows.len());
     for (ri, row) in filled_rows.into_iter().enumerate() {
         if ri & (CHUNK_ROWS - 1) == 0 {
@@ -17199,6 +20250,8 @@ fn parted_direct_agg(
         R(&'a [f32]),
         B(&'a [u8]),
         Sym(&'a [u32]),
+        Num8(&'a [i64], i32),
+        Num16(&'a [i128], i32),
         None,
     }
     fn sub<'a, T>(v: &'a [T], range: &std::ops::Range<usize>) -> &'a [T] {
@@ -17214,9 +20267,9 @@ fn parted_direct_agg(
         Some(ColumnSlice::Short(v)) => RunView::S(sub(v, range)),
         Some(ColumnSlice::Int(v)) => RunView::I32(sub(v, range)),
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
-        Some(ColumnSlice::Numeric8 { .. })
-        | Some(ColumnSlice::Numeric16 { .. })
-        | Some(ColumnSlice::NumericVar { .. }) => RunView::None,
+        Some(ColumnSlice::Numeric8 { coeff, scale }) => RunView::Num8(sub(coeff, range), *scale),
+        Some(ColumnSlice::Numeric16 { coeff, scale }) => RunView::Num16(sub(coeff, range), *scale),
+        Some(ColumnSlice::NumericVar { .. }) | Some(ColumnSlice::Uuid(_)) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -17229,10 +20282,45 @@ fn parted_direct_agg(
                 RunView::S(v) => v.iter().filter(|x| **x != SHORT_NULL).count() as u64,
                 RunView::I32(v) => v.iter().filter(|x| **x != INT_NULL).count() as u64,
                 RunView::Sym(v) => v.iter().filter(|x| **x != SYMBOL_NULL).count() as u64,
+                RunView::Num8(v, _) => v.iter().filter(|x| **x != NUMERIC8_NULL).count() as u64,
+                RunView::Num16(v, _) => v.iter().filter(|x| **x != NUMERIC16_NULL).count() as u64,
             };
             finalize_acc(&Acc::Count(n), def)
         }
         AggFunc::Sum | AggFunc::Avg => {
+            // Fixed-tier numeric runs use the typed coefficient
+            // accumulator (exact promotion on overflow).
+            match &view {
+                RunView::Num8(v, scale) => {
+                    let mut st = NumSumState::new(*scale);
+                    for &x in *v {
+                        if x != NUMERIC8_NULL {
+                            num_sum_push_coeff(&mut st, i128::from(x), *scale)?;
+                        }
+                    }
+                    let acc = if def.func == AggFunc::Sum {
+                        Acc::SumNum(st)
+                    } else {
+                        Acc::AvgNum(st)
+                    };
+                    return finalize_acc(&acc, def);
+                }
+                RunView::Num16(v, scale) => {
+                    let mut st = NumSumState::new(*scale);
+                    for &x in *v {
+                        if x != NUMERIC16_NULL {
+                            num_sum_push_coeff(&mut st, x, *scale)?;
+                        }
+                    }
+                    let acc = if def.func == AggFunc::Sum {
+                        Acc::SumNum(st)
+                    } else {
+                        Acc::AvgNum(st)
+                    };
+                    return finalize_acc(&acc, def);
+                }
+                _ => {}
+            }
             let float_target = if def.func == AggFunc::Sum {
                 matches!(def.ty, SqlType::Float | SqlType::Real)
             } else {
@@ -17334,6 +20422,53 @@ fn parted_direct_agg(
         }
         AggFunc::Min | AggFunc::Max => {
             let is_max = def.func == AggFunc::Max;
+            match &view {
+                RunView::Num8(v, scale) => {
+                    let mut acc = Acc::MinMaxNum {
+                        scale: 0,
+                        locked: false,
+                        best: None,
+                        is_max,
+                    };
+                    if let Acc::MinMaxNum {
+                        scale: sc,
+                        locked,
+                        best: b,
+                        is_max: mx,
+                    } = &mut acc
+                    {
+                        for &x in *v {
+                            if x != NUMERIC8_NULL {
+                                num_minmax_push_coeff(sc, locked, b, *mx, i128::from(x), *scale)?;
+                            }
+                        }
+                    }
+                    return finalize_acc(&acc, def);
+                }
+                RunView::Num16(v, scale) => {
+                    let mut acc = Acc::MinMaxNum {
+                        scale: 0,
+                        locked: false,
+                        best: None,
+                        is_max,
+                    };
+                    if let Acc::MinMaxNum {
+                        scale: sc,
+                        locked,
+                        best: b,
+                        is_max: mx,
+                    } = &mut acc
+                    {
+                        for &x in *v {
+                            if x != NUMERIC16_NULL {
+                                num_minmax_push_coeff(sc, locked, b, *mx, x, *scale)?;
+                            }
+                        }
+                    }
+                    return finalize_acc(&acc, def);
+                }
+                _ => {}
+            }
             if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 let mut best: Option<f64> = None;
                 let mut consider = |x: f64| {
@@ -17937,13 +21072,16 @@ fn try_sample_by_parted(
     }
     let key_idx = sample.key_cols[0];
     // Fused-kernel shape: Count/Sum/Avg/Min/Max over plain columns.
-    // Numeric-argument aggregates decline to the generic SAMPLE BY
-    // path (the direct/fused kernels have no decimal state).
+    // Fixed-tier numeric plain columns run the typed coefficient
+    // kernels (`numeric_typed_ok`); variable-tier numeric declines
+    // to the generic SAMPLE BY path.
     let fused_shape = plan.aggregates.iter().all(|d| {
-        matches!(
-            d.func,
-            AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-        ) && !matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+        !d.distinct
+            && matches!(
+                d.func,
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+            )
+            && numeric_typed_ok(d)
             && match &d.arg {
                 None => d.func == AggFunc::Count,
                 Some(Expr::Column { .. }) => true,
@@ -18298,6 +21436,36 @@ fn try_sample_by_streaming(
     if sample.align_first || plan.source.is_some() || !plan.windows.is_empty() {
         return None;
     }
+    // DISTINCT needs per-group value deduplication, which neither the
+    // fused nor the per-slot streaming kernel performs; let the
+    // materialised generic path handle it.
+    if plan.aggregates.iter().any(|d| d.distinct) {
+        return None;
+    }
+    // Numeric Sum/Avg/Min/Max stream through generic `AggState`
+    // here; decline those shapes so the materialised route runs
+    // the typed coefficient kernels instead (correct either way).
+    // Weighted aggregates have two operands: the per-slot streaming
+    // loop is single-operand, so let the materialised route run their
+    // typed two-column kernels as well.
+    if plan.aggregates.iter().any(|d| {
+        (matches!(
+            d.func,
+            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+        ) && matches!(d.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))))
+            || d.func.is_weighted()
+    }) {
+        return None;
+    }
+    // Parallel segments are per-partition ranges: a bucket must be
+    // contained in one day partition for groups to stay whole inside
+    // a segment. Intervals that do not divide a day (e.g. 1w) can
+    // span partitions — the serial scan merged those via carried
+    // bucket state, segments cannot — so decline to the generic
+    // path (same gate as the parted path).
+    if sample.interval_ns <= 0 || crate::sql::value::NS_PER_DAY % sample.interval_ns != 0 {
+        return None;
+    }
     let table_name = plan.table.as_ref()?;
     let handle = match engine.lookup_table(table_name) {
         Ok(h) => h,
@@ -18414,66 +21582,72 @@ fn try_sample_by_streaming(
         Some(_) => dict_ref.len() + 1,
         None => 1,
     };
-    let mut states: Vec<Option<Vec<AggState>>> = (0..num_slots).map(|_| None).collect();
-    let mut touched: Vec<usize> = Vec::new();
-    let mut rows_out: Vec<Vec<Value>> = Vec::new();
-    let mut cur_bucket: Option<i64> = None;
-    let mut cur_next: i64 = i64::MIN;
     let interval = sample.interval_ns;
+    let cancel_token_stream = stats.cancel_token.clone();
 
-    // Flush helper as a macro-free closure over mutable state is awkward
-    // with the scan loop; inline the flush via a small fn.
+    // Emit one finished row per touched slot for `bucket`. Slot state
+    // reset is deferred to next activation (stamp-based, see the
+    // segment loop), so flushing only reads.
     #[allow(clippy::too_many_arguments)]
     fn flush_bucket(
         rows_out: &mut Vec<Vec<Value>>,
-        states: &mut [Option<Vec<AggState>>],
-        touched: &mut Vec<usize>,
+        states: &[Option<Vec<AggState>>],
+        touched: &[usize],
         bucket: i64,
         has_key: bool,
         null_slot: usize,
         dict: &SymSnapshot,
         defs: &[AggregateDef],
     ) -> Result<()> {
-        {
-            for &slot in touched.iter() {
-                let Some(slot_states) = states.get(slot).and_then(|s| s.as_ref()) else {
-                    continue;
-                };
-                let mut row: Vec<Value> = Vec::with_capacity(1 + slot_states.len() + 1);
-                row.push(if bucket == i64::MIN {
-                    Value::Null
-                } else {
-                    Value::Timestamp(bucket)
-                });
-                if has_key {
-                    if slot == null_slot {
-                        row.push(Value::Null);
-                    } else {
-                        row.push(match dict.get_str(slot as u32) {
-                            Some(s) => Value::Text(s.to_string()),
-                            None => Value::Null,
-                        });
-                    }
-                }
-                for (st, def) in slot_states.iter().zip(defs.iter()) {
-                    row.push(finalize_agg(st, def, dict)?);
-                }
-                rows_out.push(row);
-            }
-        }
         for &slot in touched.iter() {
-            if let Some(s) = states.get_mut(slot) {
-                *s = None;
+            let Some(slot_states) = states.get(slot).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let mut row: Vec<Value> = Vec::with_capacity(1 + slot_states.len() + 1);
+            row.push(if bucket == i64::MIN {
+                Value::Null
+            } else {
+                Value::Timestamp(bucket)
+            });
+            if has_key {
+                if slot == null_slot {
+                    row.push(Value::Null);
+                } else {
+                    row.push(match dict.get_str(slot as u32) {
+                        Some(s) => Value::Text(s.to_string()),
+                        None => Value::Null,
+                    });
+                }
             }
+            for (st, def) in slot_states.iter().zip(defs.iter()) {
+                row.push(finalize_agg(st, def, dict)?);
+            }
+            rows_out.push(row);
         }
-        touched.clear();
         Ok(())
     }
 
-    for source in &sources {
-        if let Err(e) = stats.check_cancel() {
-            return Some(Err(e));
+    #[inline]
+    fn bucket_of_ts(ts: i64, interval: i64) -> i64 {
+        if ts == i64::MIN {
+            i64::MIN
+        } else {
+            bucket_start_ns(ts, interval, 0)
         }
+    }
+
+    // Pre-pass (serial, stats exactly as the old scan): per-source
+    // ts/key slices and the pruned row range. Bail-outs restore stats.
+    if let Err(e) = stats.check_cancel() {
+        return Some(Err(e));
+    }
+    struct SourceInfo<'a> {
+        ts_all: &'a [i64],
+        key_all: Option<&'a [u32]>,
+        range: std::ops::Range<usize>,
+    }
+    let mut infos: Vec<SourceInfo<'_>> = Vec::with_capacity(sources.len());
+    for source in &sources {
         let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
             Ok(ColumnSlice::Timestamp(v)) => v,
             _ => {
@@ -18506,124 +21680,229 @@ fn try_sample_by_streaming(
             },
             None => None,
         };
-        let mut start = range.start;
-        while start < range.end {
-            if let Err(e) = stats.check_cancel() {
-                return Some(Err(e));
+        infos.push(SourceInfo {
+            ts_all,
+            key_all,
+            range,
+        });
+    }
+
+    // Segment planning (perf-queries Q9all plain-layout parallelism):
+    // each source range is cut into pieces whose interior boundaries
+    // snap forward to the end of the boundary row's bucket, so every
+    // (bucket, symbol) group lies wholly inside one segment and sees
+    // its rows in exactly the serial scan order (bit-identical float
+    // and first/last semantics). A huge dictionary keeps one segment
+    // per source, bounding per-segment slot-state allocation.
+    struct Segment {
+        source_idx: usize,
+        range: std::ops::Range<usize>,
+    }
+    let total_rows: usize = infos.iter().map(|i| i.range.len()).sum();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let target_total: usize = (total_rows / CHUNK_ROWS).clamp(1, 96).max(threads.min(96));
+    let single_per_source = num_slots > 65_536;
+    let mut segments: Vec<Segment> = Vec::new();
+    for (si, info) in infos.iter().enumerate() {
+        let src_len = info.range.len();
+        if src_len == 0 {
+            continue;
+        }
+        let pieces = if single_per_source {
+            1
+        } else {
+            (target_total.saturating_mul(src_len) / total_rows.max(1))
+                .max(1)
+                .min(src_len)
+        };
+        let mut bounds: Vec<usize> = vec![info.range.start];
+        if pieces > 1 {
+            let approx = src_len.div_ceil(pieces);
+            let mut b = info.range.start + approx;
+            while b < info.range.end {
+                let prev_bucket = bucket_of_ts(info.ts_all[b - 1], interval);
+                let mut nb = b;
+                while nb < info.range.end && bucket_of_ts(info.ts_all[nb], interval) == prev_bucket
+                {
+                    nb += 1;
+                }
+                if nb < info.range.end {
+                    bounds.push(nb);
+                }
+                if nb >= info.range.end {
+                    break;
+                }
+                b = nb + approx;
             }
-            let end = (start + CHUNK_ROWS).min(range.end);
-            let chunk = match make_chunk(plan, source, start..end, dict_ref, now_ns) {
-                Ok(c) => c,
-                Err(e) => return Some(Err(e)),
-            };
-            let mask = match where_mask(plan.where_expr.as_ref(), &chunk) {
-                Ok(m) => m,
-                Err(e) => return Some(Err(e)),
-            };
-            let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(plan.aggregates.len());
-            for def in &plan.aggregates {
-                match &def.arg {
-                    Some(a) => match eval_expr(a, &chunk) {
-                        Ok(v) => arg_vecs.push(Some(v)),
-                        Err(e) => return Some(Err(e)),
-                    },
-                    None => arg_vecs.push(None),
-                }
+        }
+        bounds.push(info.range.end);
+        for w in bounds.windows(2) {
+            if w[1] > w[0] {
+                segments.push(Segment {
+                    source_idx: si,
+                    range: w[0]..w[1],
+                });
             }
-            let ts_sub = ts_all.get(start..end).unwrap_or(&[]);
-            let key_sub: &[u32] = match key_all {
-                Some(v) => v.get(start..end).unwrap_or(&[]),
-                None => &[],
-            };
-            for (i, &keep) in mask.iter().enumerate().take(chunk.len) {
-                if !keep {
-                    continue;
-                }
-                let ts = ts_sub.get(i).copied().unwrap_or(i64::MIN);
-                let bucket = if ts == i64::MIN {
-                    i64::MIN
-                } else if let Some(cb) = cur_bucket {
-                    if ts >= cb && ts < cur_next {
-                        cb
-                    } else {
-                        bucket_start_ns(ts, interval, 0)
-                    }
-                } else {
-                    bucket_start_ns(ts, interval, 0)
-                };
-                if Some(bucket) != cur_bucket {
-                    if let Some(cb) = cur_bucket {
-                        if bucket < cb {
-                            *stats = saved_stats;
-                            return None;
-                        }
-                        if let Err(e) = flush_bucket(
-                            &mut rows_out,
-                            &mut states,
-                            &mut touched,
-                            cb,
-                            key_idx.is_some(),
-                            num_slots - 1,
-                            dict_ref,
-                            &plan.aggregates,
-                        ) {
-                            return Some(Err(e));
-                        }
-                    }
-                    cur_bucket = Some(bucket);
-                    cur_next = bucket.saturating_add(interval);
-                }
-                let slot = match key_idx {
-                    None => 0,
-                    Some(_) => {
-                        let id = key_sub.get(i).copied().unwrap_or(SYMBOL_NULL);
-                        if id == SYMBOL_NULL {
-                            num_slots - 1
-                        } else if (id as usize) < num_slots - 1 {
-                            id as usize
-                        } else {
-                            *stats = saved_stats;
-                            return None;
-                        }
-                    }
-                };
-                if states[slot].is_none() {
-                    states[slot] = Some(plan.aggregates.iter().map(fresh_agg_state).collect());
-                    touched.push(slot);
-                }
-                if let Some(slot_states) = states[slot].as_mut() {
-                    for (j, def) in plan.aggregates.iter().enumerate() {
-                        let arg_value;
-                        let arg_ref = match arg_vecs.get(j).and_then(|v| v.as_ref()) {
-                            Some(vec) => {
-                                arg_value = vec.get_value(i, dict_ref);
-                                Some(&arg_value)
-                            }
-                            None => None,
-                        };
-                        if let Some(state) = slot_states.get_mut(j) {
-                            if let Err(e) = update_agg(state, def, arg_ref, dict_ref) {
-                                return Some(Err(e));
-                            }
-                        }
-                    }
-                }
-            }
-            start = end;
         }
     }
-    if let Some(cb) = cur_bucket {
-        if let Err(e) = flush_bucket(
-            &mut rows_out,
-            &mut states,
-            &mut touched,
-            cb,
-            key_idx.is_some(),
-            num_slots - 1,
-            dict_ref,
-            &plan.aggregates,
-        ) {
-            return Some(Err(e));
+
+    // Parallel segment scan. Each segment runs the old serial loop
+    // verbatim over its range (chunking, mask, arg evaluation, bucket
+    // caching, decline conditions); outcomes are collected in segment
+    // order, so the first decline/error in scan order decides the
+    // result exactly as the serial loop did, and concatenated rows
+    // are byte-identical to the serial emission order. Slot states
+    // are stamp-activated and reset in place on activation, avoiding
+    // a Vec<AggState> alloc/drop per (bucket, symbol).
+    let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
+        .par_iter()
+        .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
+            check_token(cancel_token_stream.as_deref())?;
+            let source = &sources[seg.source_idx];
+            let info = &infos[seg.source_idx];
+            let ts_all = info.ts_all;
+            let key_all = info.key_all;
+            let defs = &plan.aggregates;
+            let mut slots: Vec<Option<Vec<AggState>>> = (0..num_slots).map(|_| None).collect();
+            let mut stamps: Vec<u32> = vec![0; num_slots];
+            let mut cur_stamp: u32 = 1;
+            let mut touched: Vec<usize> = Vec::new();
+            let mut rows_out: Vec<Vec<Value>> = Vec::new();
+            let mut cur_bucket: Option<i64> = None;
+            let mut cur_next: i64 = i64::MIN;
+            let mut start = seg.range.start;
+            while start < seg.range.end {
+                check_token(cancel_token_stream.as_deref())?;
+                let end = (start + CHUNK_ROWS).min(seg.range.end);
+                let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
+                let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
+                let mut arg_vecs: Vec<Vec<Option<Vector<'_>>>> = Vec::with_capacity(defs.len());
+                for def in defs.iter() {
+                    let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
+                    match &def.arg {
+                        Some(a) => vectors.push(Some(eval_expr(a, &chunk)?)),
+                        None => vectors.push(None),
+                    }
+                    for extra in &def.extra_args {
+                        vectors.push(Some(eval_expr(extra, &chunk)?));
+                    }
+                    arg_vecs.push(vectors);
+                }
+                let ts_sub = ts_all.get(start..end).unwrap_or(&[]);
+                let key_sub: &[u32] = match key_all {
+                    Some(v) => v.get(start..end).unwrap_or(&[]),
+                    None => &[],
+                };
+                for (i, &keep) in mask.iter().enumerate().take(chunk.len) {
+                    if !keep {
+                        continue;
+                    }
+                    let ts = ts_sub.get(i).copied().unwrap_or(i64::MIN);
+                    let bucket = if ts == i64::MIN {
+                        i64::MIN
+                    } else if let Some(cb) = cur_bucket {
+                        if ts >= cb && ts < cur_next {
+                            cb
+                        } else {
+                            bucket_start_ns(ts, interval, 0)
+                        }
+                    } else {
+                        bucket_start_ns(ts, interval, 0)
+                    };
+                    if Some(bucket) != cur_bucket {
+                        if let Some(cb) = cur_bucket {
+                            if bucket < cb {
+                                return Ok(None);
+                            }
+                            flush_bucket(
+                                &mut rows_out,
+                                &slots,
+                                &touched,
+                                cb,
+                                key_idx.is_some(),
+                                num_slots - 1,
+                                dict_ref,
+                                defs,
+                            )?;
+                            touched.clear();
+                            cur_stamp += 1;
+                            if cur_stamp == u32::MAX {
+                                for s in stamps.iter_mut() {
+                                    *s = 0;
+                                }
+                                cur_stamp = 1;
+                            }
+                        }
+                        cur_bucket = Some(bucket);
+                        cur_next = bucket.saturating_add(interval);
+                    }
+                    let slot = match key_idx {
+                        None => 0,
+                        Some(_) => {
+                            let id = key_sub.get(i).copied().unwrap_or(SYMBOL_NULL);
+                            if id == SYMBOL_NULL {
+                                num_slots - 1
+                            } else if (id as usize) < num_slots - 1 {
+                                id as usize
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                    };
+                    if stamps[slot] != cur_stamp {
+                        stamps[slot] = cur_stamp;
+                        if slots[slot].is_none() {
+                            slots[slot] = Some(defs.iter().map(fresh_agg_state).collect());
+                        } else if let Some(existing) = slots[slot].as_mut() {
+                            for (st, def) in existing.iter_mut().zip(defs.iter()) {
+                                *st = fresh_agg_state(def);
+                            }
+                        }
+                        touched.push(slot);
+                    }
+                    if let Some(slot_states) = slots[slot].as_mut() {
+                        for (j, def) in defs.iter().enumerate() {
+                            let mut owned: [Option<Value>; 2] = [None, None];
+                            if let Some(vectors) = arg_vecs.get(j) {
+                                for (k, vector) in vectors.iter().enumerate().take(2) {
+                                    owned[k] = vector.as_ref().map(|v| v.get_value(i, dict_ref));
+                                }
+                            }
+                            let args = [owned[0].as_ref(), owned[1].as_ref()];
+                            if let Some(state) = slot_states.get_mut(j) {
+                                update_agg(state, def, &args, dict_ref)?;
+                            }
+                        }
+                    }
+                }
+                start = end;
+            }
+            if let Some(cb) = cur_bucket {
+                flush_bucket(
+                    &mut rows_out,
+                    &slots,
+                    &touched,
+                    cb,
+                    key_idx.is_some(),
+                    num_slots - 1,
+                    dict_ref,
+                    defs,
+                )?;
+            }
+            Ok(Some(rows_out))
+        })
+        .collect();
+    let mut rows_out: Vec<Vec<Value>> = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Err(e) => return Some(Err(e)),
+            Ok(None) => {
+                *stats = saved_stats;
+                return None;
+            }
+            Ok(Some(mut seg_rows)) => rows_out.append(&mut seg_rows),
         }
     }
 
@@ -18879,6 +22158,7 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
         ),
         // No zero-copy stride: prefetch is a no-op for the var tier.
         ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
+        ColumnSlice::Uuid(v) => (v.len(), v.as_ptr().cast::<u8>(), 16),
     };
     if pos < len {
         // SAFETY: `pos` is in bounds for the borrowed slice, so
@@ -19795,6 +23075,10 @@ fn rewrite_select_plan(
         if let Some(a) = def.arg.clone() {
             def.arg = Some(rewrite_expr(engine, &a, dict, now_ns, stats)?);
         }
+        for extra in &mut def.extra_args {
+            let e = extra.clone();
+            *extra = rewrite_expr(engine, &e, dict, now_ns, stats)?;
+        }
     }
     if let Some(src) = &plan.source {
         out.source = Some(Box::new(rewrite_source(engine, src, dict, now_ns, stats)?));
@@ -19817,6 +23101,7 @@ enum RelCol {
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
 impl RelCol {
@@ -19835,6 +23120,7 @@ impl RelCol {
             SqlType::Timestamp => RelCol::Timestamp(Vec::new()),
             SqlType::Text => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
+            SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
     }
 
@@ -19848,6 +23134,7 @@ impl RelCol {
             RelCol::Timestamp(v) => v.resize(v.len() + count, i64::MIN),
             RelCol::Text(v) => v.resize(v.len() + count, None),
             RelCol::Numeric(v) => v.resize(v.len() + count, None),
+            RelCol::Uuid(v) => v.resize(v.len() + count, None),
         }
     }
 
@@ -19887,6 +23174,11 @@ impl RelCol {
             RelCol::Numeric(v) => RelCol::Numeric(
                 idxs.iter()
                     .map(|o| o.and_then(|i| v.get(i).cloned().flatten()))
+                    .collect(),
+            ),
+            RelCol::Uuid(v) => RelCol::Uuid(
+                idxs.iter()
+                    .map(|o| o.and_then(|i| v.get(i).copied().flatten()))
                     .collect(),
             ),
         }
@@ -19941,6 +23233,8 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Numeric(v), Value::Long(x)) => v.push(Some(Decimal::from_i64(x))),
                 (RelCol::Numeric(v), Value::Float(f)) => v.push(Some(Decimal::from_f64(f))),
                 (RelCol::Numeric(v), _) => v.push(None),
+                (RelCol::Uuid(v), Value::Uuid(u)) => v.push(Some(u)),
+                (RelCol::Uuid(v), _) => v.push(None),
             }
         }
     }
@@ -19987,6 +23281,7 @@ fn relation_chunk<'a>(
             RelCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(clamp(v, &range))),
             RelCol::Text(v) => ChunkCol::Text(clamp(v, &range)),
             RelCol::Numeric(v) => ChunkCol::Numeric(clamp(v, &range)),
+            RelCol::Uuid(v) => ChunkCol::Uuid(clamp(v, &range)),
         }));
     }
     ChunkView {
@@ -20142,6 +23437,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
         ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+        ColumnSlice::Uuid(v) => v.len(),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
     match (&mut *col, slice) {
@@ -20253,6 +23549,14 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
                     }
+                }
+            }
+        }
+        (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &u) in v.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push((!u.is_null()).then_some(u));
                 }
             }
         }
@@ -20531,6 +23835,7 @@ fn materialize_table(
                         ColumnSlice::NumericVar { offsets, blob } => {
                             ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
+                        ColumnSlice::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
                     });
                 }
                 let chunk = ChunkView {
@@ -20976,6 +24281,8 @@ enum JoinKey {
     S(u32),
     /// Resolved text (cross-dictionary symbol/text joins).
     T(String),
+    /// UUID/GUID (16 bytes; hashed to a word for join probing).
+    Uuid(crate::uuid::Uuid),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20985,6 +24292,7 @@ enum KeyMode {
     BoolK,
     SymRaw,
     Str,
+    Uuid,
 }
 
 fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
@@ -20992,6 +24300,7 @@ fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
         (RelCol::Symbol(_), RelCol::Symbol(_)) => KeyMode::SymRaw,
         (RelCol::Bool(_), RelCol::Bool(_)) => KeyMode::BoolK,
         (RelCol::Float(_), _) | (_, RelCol::Float(_)) => KeyMode::F64,
+        (RelCol::Uuid(_), RelCol::Uuid(_)) => KeyMode::Uuid,
         (RelCol::Long(_), RelCol::Long(_))
         | (RelCol::Timestamp(_), RelCol::Timestamp(_))
         | (RelCol::Long(_), RelCol::Timestamp(_))
@@ -21006,6 +24315,8 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::F64
     } else if l == SqlType::Bool && r == SqlType::Bool {
         KeyMode::BoolK
+    } else if l == SqlType::Uuid && r == SqlType::Uuid {
+        KeyMode::Uuid
     } else if (l == SqlType::Symbol || l == SqlType::Text)
         && (r == SqlType::Symbol || r == SqlType::Text)
     {
@@ -21115,6 +24426,11 @@ fn extract_col_keys(
                         .map(|o| o.as_ref().map(|s| JoinKey::T(s.clone())))
                         .collect(),
                 ),
+                (RelCol::Uuid(v), KeyMode::Uuid) => Some(
+                    v.iter()
+                        .map(|o| (*o).and_then(|u| (!u.is_null()).then_some(JoinKey::Uuid(u))))
+                        .collect(),
+                ),
                 _ => None,
             };
             if let Some(v) = fast {
@@ -21150,6 +24466,7 @@ fn extract_col_keys(
                 (KeyMode::SymRaw, super::expr::ScalarRef::Symbol(idx)) => {
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
+                (KeyMode::Uuid, super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
                 (KeyMode::Str, super::expr::ScalarRef::Text(s)) => Some(JoinKey::T(s.to_string())),
                 (KeyMode::Str, super::expr::ScalarRef::Symbol(idx)) => {
                     if idx == SYMBOL_NULL {
@@ -21559,6 +24876,7 @@ fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
         }
         (SqlType::Long | SqlType::Timestamp, RelCol::Float(_)) => KeyMode::F64,
         (SqlType::Float, RelCol::Long(_) | RelCol::Timestamp(_)) => KeyMode::F64,
+        (SqlType::Uuid, RelCol::Uuid(_)) => KeyMode::Uuid,
         _ => return None,
     })
 }
@@ -21568,6 +24886,13 @@ fn stream_hash_bytes(s: &str) -> u64 {
     let mut h = FxHasher::default();
     h.write(s.as_bytes());
     h.add(s.len() as u64);
+    h.finish()
+}
+
+fn stream_hash_raw(bytes: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(bytes);
+    h.add(bytes.len() as u64);
     h.finish()
 }
 
@@ -21617,6 +24942,10 @@ fn rel_key_word(col: &RelCol, row: usize, mode: KeyMode, dict: &SymSnapshot) -> 
             f64_key_word(x)
         }
         (RelCol::Bool(v), KeyMode::BoolK) => u64::from(v.get(row).copied().flatten()?),
+        (RelCol::Uuid(v), KeyMode::Uuid) => {
+            let u = v.get(row).copied().flatten()?;
+            stream_hash_raw(u.as_bytes())
+        }
         (RelCol::Symbol(v), KeyMode::SymRaw) => {
             let x = *v.get(row)?;
             if x == SYMBOL_NULL {
@@ -21818,6 +25147,7 @@ enum GatheredCol {
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
 impl GatheredCol {
@@ -21829,6 +25159,7 @@ impl GatheredCol {
             SqlType::Timestamp => GatheredCol::Timestamp(vec![i64::MIN; n]),
             SqlType::Text => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
+            SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
             SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => {
                 GatheredCol::Long(vec![LONG_NULL; n])
@@ -21846,6 +25177,7 @@ impl GatheredCol {
             GatheredCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
             GatheredCol::Text(v) => ChunkCol::Text(v),
             GatheredCol::Numeric(v) => ChunkCol::Numeric(v),
+            GatheredCol::Uuid(v) => ChunkCol::Uuid(v),
         }
     }
 }
@@ -21936,6 +25268,16 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| var_decimal_at(offsets, blob, i as usize))
                 .collect(),
         ),
+        ColumnSlice::Uuid(v) => GatheredCol::Uuid(
+            positions
+                .iter()
+                .map(|&i| {
+                    v.get(i as usize)
+                        .copied()
+                        .and_then(|u| (!u.is_null()).then_some(u))
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -21983,6 +25325,11 @@ fn gather_build_col(col: &RelCol, rows: &[u32]) -> GatheredCol {
                 .map(|&i| at(i).and_then(|r| v.get(r).cloned().flatten()))
                 .collect(),
         ),
+        RelCol::Uuid(v) => GatheredCol::Uuid(
+            rows.iter()
+                .map(|&i| at(i).and_then(|r| v.get(r).copied().flatten()))
+                .collect(),
+        ),
     }
 }
 
@@ -22022,6 +25369,12 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
             (0..n.min(offsets.len().saturating_sub(1)))
                 .map(|i| var_decimal_at(offsets, blob, i))
+                .collect(),
+        ),
+        ColumnSlice::Uuid(v) => GatheredCol::Uuid(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&u| (!u.is_null()).then_some(u))
                 .collect(),
         ),
     }
@@ -22122,6 +25475,8 @@ enum ProbeCol<'a> {
     ShortF(&'a [i16]),
     IntF(&'a [i32]),
     RealF(&'a [f32]),
+    /// UUID/GUID storage (hashed from the 16 raw bytes).
+    Uuid(&'a [crate::uuid::Uuid]),
     None,
 }
 
@@ -22200,6 +25555,13 @@ impl ProbeCol<'_> {
                 }
                 f64_key_word(x as f64)
             }
+            ProbeCol::Uuid(v) => {
+                let u = *v.get(pos)?;
+                if u.is_null() {
+                    return None;
+                }
+                stream_hash_raw(u.as_bytes())
+            }
             ProbeCol::None => return None,
         })
     }
@@ -22243,6 +25605,7 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
         (ColumnSlice::Short(v), KeyMode::F64) => ProbeCol::ShortF(v),
         (ColumnSlice::Int(v), KeyMode::F64) => ProbeCol::IntF(v),
         (ColumnSlice::Real(v), KeyMode::F64) => ProbeCol::RealF(v),
+        (ColumnSlice::Uuid(v), KeyMode::Uuid) => ProbeCol::Uuid(v),
         _ => ProbeCol::None,
     }
 }
@@ -22439,14 +25802,19 @@ fn stream_join_task(
             (true, AggMode::Typed) => {
                 if plan.group_by.is_empty() {
                     TaskOutput::Typed(TypedChunk {
-                        groups: vec![TypedGroup {
+                        metas: vec![TypedGroupMeta {
                             rep: GroupKey::Empty,
                             key_values: Vec::new(),
-                            accs: plan.aggregates.iter().map(fresh_acc).collect(),
                         }],
+                        accs: plan.aggregates.iter().map(fresh_acc).collect(),
+                        dense_slots: None,
                     })
                 } else {
-                    TaskOutput::Typed(TypedChunk { groups: Vec::new() })
+                    TaskOutput::Typed(TypedChunk {
+                        metas: Vec::new(),
+                        accs: Vec::new(),
+                        dense_slots: None,
+                    })
                 }
             }
             (true, AggMode::Generic) => TaskOutput::Agg(AggChunk::default()),
@@ -22618,6 +25986,12 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
             .flatten()
             .map(Value::Numeric)
             .unwrap_or(Value::Null),
+        RelCol::Uuid(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(Value::Uuid)
+            .unwrap_or(Value::Null),
     }
 }
 
@@ -22658,6 +26032,11 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
+            v.get(pos)
+                .copied()
+                .and_then(|u| (!u.is_null()).then_some(u)),
+        ),
         _ => col.extend_nulls(1),
     }
 }
@@ -22681,6 +26060,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
+        (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
         _ => {
             let n = match g {
                 GatheredCol::Bool(v) => v.len(),
@@ -22691,6 +26071,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
                 GatheredCol::Timestamp(v) => v.len(),
                 GatheredCol::Text(v) => v.len(),
                 GatheredCol::Numeric(v) => v.len(),
+                GatheredCol::Uuid(v) => v.len(),
             };
             col.extend_nulls(n);
         }
@@ -22717,6 +26098,7 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
+        (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
     }
 }
@@ -24503,6 +27885,10 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
             _ => out.push(i64::MIN),
         },
         GatheredCol::Text(out) => out.push(None),
+        GatheredCol::Uuid(out) => match slice {
+            Some(ColumnSlice::Uuid(v)) => out.push(v.get(pos).copied().filter(|u| !u.is_null())),
+            _ => out.push(None),
+        },
         GatheredCol::Numeric(out) => {
             let v = match slice {
                 Some(ColumnSlice::Numeric8 { coeff, scale }) => coeff
@@ -24641,6 +28027,9 @@ fn try_execute_asof_streaming_agg(
     for a in &plan.aggregates {
         if let Some(arg) = &a.arg {
             wanted.extend(expr_column_set(arg));
+        }
+        for extra in &a.extra_args {
+            wanted.extend(expr_column_set(extra));
         }
     }
     let mut right_wanted: Vec<usize> = wanted
@@ -25885,6 +29274,86 @@ mod tests {
             "1".repeat(MAX_COEFF_DIGITS + 1)
         );
         assert!(parse_fast_insert(&huge_coeff).is_none());
+    }
+
+    #[test]
+    fn dense_slot_layout_decision() {
+        // Decision is prefix-diversity-based, never thread-based. With
+        // a Zipf-skewed 5000-slot dict a 256-row plain prefix sees ~70
+        // distinct slots (~0.28/row); a sealed clustered prefix sees 1
+        // or 2 (~0.01/row). The 1/8 floor separates them with margin.
+        assert!(dense_slot_path_worth_prefix(70, 256, 5001)); // plain
+        assert!(dense_slot_path_worth_prefix(21, 64, 5001)); // plain, short
+        assert!(dense_slot_path_worth_prefix(32, 256, 5001)); // at threshold
+        assert!(!dense_slot_path_worth_prefix(2, 256, 5001)); // clustered
+        assert!(!dense_slot_path_worth_prefix(16, 256, 5001)); // just below
+        assert!(!dense_slot_path_worth_prefix(0, 256, 5001)); // all deleted
+                                                              // Small dictionaries are cheap to index densely regardless.
+        assert!(dense_slot_path_worth_prefix(1, 256, 50));
+        assert!(dense_slot_path_worth_prefix(0, 0, 64));
+        // No rows kept (large dict): sparse; saturating_mul avoids wrap.
+        assert!(!dense_slot_path_worth_prefix(0, 0, 5001));
+        assert!(dense_slot_path_worth_prefix(usize::MAX, 256, 5001));
+    }
+
+    /// Dense single-symbol merge (perf-queries Q6): groups come out in
+    /// first-seen slot order, per-slot accumulators merge in chunk
+    /// order, and `merge_acc` errors (e.g. integer overflow) propagate
+    /// instead of being swallowed by the direct-index fold.
+    #[test]
+    fn dense_typed_merge_order_and_overflow() {
+        let dict = Arc::new(SymSnapshot::from_shared(
+            Arc::new(crate::symbol::SharedSymbols::new()),
+            1,
+        ));
+        let def = AggregateDef {
+            func: AggFunc::Sum,
+            arg: None,
+            extra_args: Vec::new(),
+            delim: None,
+            distinct: false,
+            star: false,
+            ty: SqlType::Long,
+        };
+        let chunk = |slot: u32, v: i128| TypedChunk {
+            metas: vec![TypedGroupMeta {
+                rep: GroupKey::Sym(slot),
+                key_values: Vec::new(),
+            }],
+            // nslots = dict_len + 1 = 2, one accumulator per slot.
+            accs: if slot == SYMBOL_NULL {
+                vec![Acc::SumLong(0, 0), Acc::SumLong(v, 1)]
+            } else {
+                vec![Acc::SumLong(v, 1), Acc::SumLong(0, 0)]
+            },
+            dense_slots: Some(2),
+        };
+        let merged = merge_typed_dense_sym(
+            std::slice::from_ref(&def),
+            &[chunk(0, 10), chunk(SYMBOL_NULL, 7)],
+            &dict,
+            None,
+        )
+        .expect("dense merge");
+        assert_eq!(merged.len(), 2, "both slots present");
+        match (merged[0].1.as_slice(), merged[1].1.as_slice()) {
+            ([Acc::SumLong(v0, n0)], [Acc::SumLong(v1, n1)]) => {
+                assert_eq!((*v0, *n0), (10, 1));
+                assert_eq!((*v1, *n1), (7, 1));
+            }
+            _ => panic!("unexpected dense merge accumulators"),
+        }
+
+        let overflow = match merge_typed_dense_sym(
+            std::slice::from_ref(&def),
+            &[chunk(0, i128::MAX - 1), chunk(0, 10)],
+            &dict,
+            None,
+        ) {
+            Ok(_) => panic!("overflowed sum must propagate"),
+            Err(e) => e,
+        };
+        assert!(matches!(overflow, Error::Overflow(_)), "unexpected error");
     }
 
     /// Plan a simple SELECT exactly as the pg SELECT streaming path does.

@@ -1693,6 +1693,12 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
             })?;
             Ok(RawScalar::Numeric(d))
         }
+        ColumnType::Uuid => {
+            let u = crate::uuid::Uuid::from_binary(bytes)
+                .and_then(|u| u.checked())
+                .map_err(|_| data_err(format!("invalid binary uuid for column {:?}", def.name)))?;
+            Ok(RawScalar::Uuid(u))
+        }
     }
 }
 
@@ -1985,16 +1991,34 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             };
             out.extend_from_slice(&d.to_pg_binary());
         }
+        ColumnType::Uuid => {
+            let u = match value {
+                Value::Uuid(u) => *u,
+                Value::Text(t) => crate::uuid::Uuid::parse(t).unwrap_or(crate::uuid::UUID_NULL),
+                _ => crate::uuid::UUID_NULL,
+            };
+            if u.is_null() {
+                // Never emit the all-zero sentinel as a real 16-byte
+                // value in binary COPY — it means SQL NULL on this
+                // engine, which the wire format encodes as -1.
+                out[start..start + 4].copy_from_slice(&(-1i32).to_be_bytes());
+                return;
+            }
+            out.extend_from_slice(u.as_bytes());
+        }
     }
     let len = (out.len() - start - 4) as i32;
     out[start..start + 4].copy_from_slice(&len.to_be_bytes());
 }
 
 /// Encode all rows; the first returned chunk carries the binary
-/// header / CSV header so pgwire's row counting stays correct
-/// (see `Response::CopyOut` handling notes in `docs/INGEST.md`).
-/// Retained as the reference implementation: production COPY TO
-/// uses [`encode_copy_out_rs`], and tests assert byte-equality.
+/// header / CSV header, folded into the first data row. For a zero-row
+/// COPY the header is emitted as its own chunk so the stream still
+/// carries the framing bytes PostgreSQL sends (see the empty-COPY
+/// handling in `pg/mod.rs`, which bypasses pgwire's CopyData row
+/// counting to keep the tag at `COPY 0`). Retained as the reference
+/// implementation: production COPY TO uses [`encode_copy_out_rs`],
+/// and tests assert byte-equality.
 #[allow(dead_code)]
 pub(crate) fn encode_copy_out(
     spec: &CopySpec,
@@ -2065,6 +2089,8 @@ pub(crate) fn encode_copy_out(
         chunks.push(chunk);
     }
     if !prefix.is_empty() {
+        // Zero-row COPY: the header is the whole stream. Keep it so
+        // CSV HEADER / binary clients receive PostgreSQL's framing.
         chunks.push(prefix);
     }
     Ok(chunks)
@@ -2144,6 +2170,16 @@ fn encode_field_binary_rs(out: &mut Vec<u8>, def: &ColumnDef, col: &crate::Resul
                     out.extend_from_slice(s.as_bytes());
                 }
                 _ => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+            return;
+        }
+        (ColumnType::Uuid, RC::Uuid(v)) => {
+            match v.get(i).copied().flatten() {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(u) => {
+                    out.extend_from_slice(&16i32.to_be_bytes());
+                    out.extend_from_slice(u.as_bytes());
+                }
             }
             return;
         }
@@ -2262,6 +2298,9 @@ pub(crate) fn encode_copy_out_rs(
         chunks.push(chunk);
     }
     if !prefix.is_empty() {
+        // Zero-row COPY: emit the header on its own so the stream has
+        // PostgreSQL's framing bytes. The empty-COPY path in pg/mod.rs
+        // writes the response itself so pgwire cannot count it as a row.
         chunks.push(prefix);
     }
     Ok(chunks)
@@ -3475,6 +3514,7 @@ mod tests {
                                     | crate::SqlType::Null => ColumnType::Symbol,
                                     crate::SqlType::Timestamp => ColumnType::Timestamp,
                                     crate::SqlType::Numeric(_) => ColumnType::Numeric,
+                                    crate::SqlType::Uuid => ColumnType::Uuid,
                                 },
                             )
                             .expect("def")

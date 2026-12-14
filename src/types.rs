@@ -14,6 +14,7 @@
 //! | `Timestamp` | [`TIMESTAMP_NULL`] (`i64::MIN`, nanoseconds since the Unix epoch) |
 //! | `Numeric` (p≤18) | [`NUMERIC8_NULL`] (`i64::MIN` coefficient) |
 //! | `Numeric` (p≤38) | [`NUMERIC16_NULL`] (`i128::MIN` coefficient) |
+//! | `Uuid`/`Guid` | [`UUID_NULL`] (the all-zero GUID, kdb+'s null GUID) |
 //!
 //! Writing a type's minimum *value* is an error (`22003`) on every
 //! value-bearing write path (design §5.1, settled 13 Dec 2026): the
@@ -48,6 +49,11 @@ pub const NUMERIC8_NULL: i64 = i64::MIN;
 /// Null sentinel for fixed-tier `Numeric` (19..=38) columns: the
 /// `i128::MIN` coefficient (unreachable since `|coeff| < 10^38`).
 pub const NUMERIC16_NULL: i128 = i128::MIN;
+/// Null sentinel for `Uuid` columns: the all-zero GUID, matching kdb+.
+/// PostgreSQL treats all-zero as an ordinary UUID value; this engine
+/// reserves it for NULL and rejects it on value-bearing writes (see
+/// [`docs/design/UUID.md`](../../docs/design/UUID.md)).
+pub const UUID_NULL: crate::uuid::Uuid = crate::uuid::Uuid::from_bytes([0u8; 16]);
 /// Suffix separating a variable numeric column's blob file from its
 /// offsets file. `~` cannot appear in a validated column name, so no
 /// column file can collide with a generated blob name (design §5.4).
@@ -125,6 +131,10 @@ pub enum ColumnType {
     /// width. Storage/SQL support lands in tasks N3/N6; until then
     /// only the schema representation (typmod) is plumbed.
     Numeric,
+    /// 16-byte UUID/GUID (PostgreSQL `uuid`, OID 2950). The
+    /// all-zero GUID ([`UUID_NULL`]) is the NULL sentinel; writing it
+    /// as a value is a `22003` error.
+    Uuid,
 }
 
 /// PostgreSQL typmod encoding for `numeric(p,s)`:
@@ -221,6 +231,10 @@ impl ColumnType {
             ColumnType::Symbol => "symbol",
             ColumnType::Timestamp => "timestamp",
             ColumnType::Numeric => "numeric",
+            // Canonical spelling; `guid` is accepted at parse time as
+            // an alias but always normalised to `uuid` on disk so
+            // existing data directories never need rewriting.
+            ColumnType::Uuid => "uuid",
         }
     }
 
@@ -249,6 +263,7 @@ impl ColumnType {
             "smallint" => Ok((ColumnType::Short, NUMERIC_UNCONSTRAINED)),
             "integer" => Ok((ColumnType::Int, NUMERIC_UNCONSTRAINED)),
             "long" => Ok((ColumnType::Long, NUMERIC_UNCONSTRAINED)),
+            "uuid" | "guid" => Ok((ColumnType::Uuid, NUMERIC_UNCONSTRAINED)),
             "real" => Ok((ColumnType::Real, NUMERIC_UNCONSTRAINED)),
             "float" => Ok((ColumnType::Float, NUMERIC_UNCONSTRAINED)),
             "symbol" => Ok((ColumnType::Symbol, NUMERIC_UNCONSTRAINED)),
@@ -429,6 +444,8 @@ pub enum ColumnDefault {
     Timestamp(i64),
     /// Numeric default (exact decimal; typmod-applied when stored).
     Numeric(crate::decimal::Decimal),
+    /// UUID/GUID default (16 bytes; all-zero is rejected by validation).
+    Uuid(crate::uuid::Uuid),
     /// Serial sequence default: allocate the next value from sequence
     /// `seq_id` on the leader (design §10). Legal on integer-family
     /// columns only; the concrete column type is validated by
@@ -449,6 +466,7 @@ impl ColumnDefault {
             ColumnDefault::Symbol(_) => ColumnType::Symbol,
             ColumnDefault::Timestamp(_) => ColumnType::Timestamp,
             ColumnDefault::Numeric(_) => ColumnType::Numeric,
+            ColumnDefault::Uuid(_) => ColumnType::Uuid,
             // `NextVal` is type-polymorphic (Short/Int/Long). `Long` is a
             // placeholder here; [`validate_schema`] checks the real column
             // type. Callers that must distinguish use a direct match.
@@ -537,6 +555,7 @@ impl ColumnDef {
                 Some(p) if p <= 38 => Some(16),
                 _ => None,
             },
+            ColumnType::Uuid => Some(16),
         }
     }
 
@@ -684,6 +703,7 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
             let sentinel_default = match default {
                 ColumnDefault::Short(n) => *n == SHORT_NULL,
                 ColumnDefault::Int(n) => *n == INT_NULL,
+                ColumnDefault::Uuid(u) => u.is_null(),
                 _ => false,
             };
             if sentinel_default {
@@ -757,7 +777,7 @@ fn percent_decode(text: &str) -> Result<String> {
 /// Encode a column default in the `.schema` v2 `<enc>` grammar:
 /// `b0|b1 | h<i16> | i<i32> | l<i64> | r<f32 decimal> |
 /// f<f64 decimal> | t<ns i64> | s<percent-encoded> |
-/// n<decimal> | q<seq_id u64>`.
+/// n<decimal> | u<uuid> | q<seq_id u64>`.
 fn encode_default(default: &ColumnDefault) -> String {
     match default {
         ColumnDefault::Bool(b) => (if *b { "b1" } else { "b0" }).to_string(),
@@ -793,6 +813,7 @@ fn encode_default(default: &ColumnDefault) -> String {
         ColumnDefault::Timestamp(ns) => format!("t{ns}"),
         ColumnDefault::Symbol(s) => format!("s{}", percent_encode(s)),
         ColumnDefault::Numeric(v) => format!("n{}", v.to_display_string()),
+        ColumnDefault::Uuid(u) => format!("u{u}"),
         ColumnDefault::NextVal(id) => format!("q{id}"),
     }
 }
@@ -841,6 +862,9 @@ fn decode_default(enc: &str) -> Result<ColumnDefault> {
         ("s", encoded) => Ok(ColumnDefault::Symbol(percent_decode(encoded)?)),
         ("n", text) => crate::decimal::Decimal::parse(text)
             .map(ColumnDefault::Numeric)
+            .map_err(|_| bad()),
+        ("u", text) => crate::uuid::Uuid::parse(text)
+            .map(ColumnDefault::Uuid)
             .map_err(|_| bad()),
         ("q", digits) => digits
             .parse::<u64>()
@@ -1111,6 +1135,8 @@ pub enum ColumnData {
     /// records carry owned decimals; the on-disk form is the offset
     /// pair (design §5.4, task N6).
     NumericVar(Vec<Option<crate::decimal::Decimal>>),
+    /// 16-byte UUID/GUID values; [`UUID_NULL`] is null.
+    Uuid(Vec<crate::uuid::Uuid>),
 }
 
 impl ColumnData {
@@ -1133,6 +1159,7 @@ impl ColumnData {
             ColumnData::Numeric8(_) | ColumnData::Numeric16(_) | ColumnData::NumericVar(_) => {
                 ColumnType::Numeric
             }
+            ColumnData::Uuid(_) => ColumnType::Uuid,
         }
     }
 
@@ -1152,6 +1179,7 @@ impl ColumnData {
             ColumnData::Numeric8(_) => 8,
             ColumnData::Numeric16(_) => 16,
             ColumnData::NumericVar(_) => 0,
+            ColumnData::Uuid(_) => 16,
         }
     }
 
@@ -1170,6 +1198,7 @@ impl ColumnData {
             ColumnData::Numeric8(v) => v.len(),
             ColumnData::Numeric16(v) => v.len(),
             ColumnData::NumericVar(v) => v.len(),
+            ColumnData::Uuid(v) => v.len(),
         }
     }
 
@@ -1253,6 +1282,8 @@ pub enum ColumnSlice<'a> {
     /// Each non-null row is decoded on demand with
     /// [`crate::decimal::Decimal::from_var_blob`] (design §5.4).
     NumericVar { offsets: &'a [u64], blob: &'a [u8] },
+    /// 16-byte UUID/GUID values ([`UUID_NULL`] is null).
+    Uuid(&'a [crate::uuid::Uuid]),
 }
 
 impl<'a> ColumnSlice<'a> {
@@ -1270,6 +1301,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Numeric8 { .. }
             | ColumnSlice::Numeric16 { .. }
             | ColumnSlice::NumericVar { .. } => ColumnType::Numeric,
+            ColumnSlice::Uuid(_) => ColumnType::Uuid,
         }
     }
 
@@ -1297,6 +1329,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
             ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
             ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+            ColumnSlice::Uuid(v) => v.len(),
         }
     }
 
@@ -1336,6 +1369,7 @@ mod tests {
             ("float", ColumnType::Float, 8),
             ("symbol", ColumnType::Symbol, 4),
             ("timestamp", ColumnType::Timestamp, 8),
+            ("uuid", ColumnType::Uuid, 16),
         ] {
             assert_eq!(ColumnType::parse(text).expect("known type"), ty);
             assert_eq!(ty.as_str(), text);
@@ -1348,6 +1382,13 @@ mod tests {
             assert_eq!(def.scale(), 0);
         }
         assert!(ColumnType::parse("varchar").is_err());
+        // `guid` is an accepted type-name alias that normalises to `uuid`.
+        assert_eq!(
+            ColumnType::parse("guid").expect("guid alias"),
+            ColumnType::Uuid
+        );
+        assert_eq!(ColumnType::Uuid.as_str(), "uuid");
+        assert_eq!(UUID_NULL, crate::uuid::Uuid::from_bytes([0u8; 16]));
         assert_eq!(LONG_NULL, i64::MIN);
         assert_eq!(TIMESTAMP_NULL, i64::MIN);
         assert!(FLOAT_NULL.is_nan());
@@ -1492,7 +1533,9 @@ mod tests {
              c:real#3:default=r1.5\n\
              d:numeric(10,2)#4\n\
              e:numeric#5\n\
-             f:numeric(12,-3)#6\n",
+             f:numeric(12,-3)#6\n\
+             g:uuid#7\n\
+             h:uuid#8:default=u3f2504e0-4f89-11d3-9a0c-0305e82c3301\n",
         )
         .expect("v2.1 parse");
         let cols = &parsed.columns;
@@ -1511,6 +1554,14 @@ mod tests {
         assert_eq!(cols[4].typmod, NUMERIC_UNCONSTRAINED);
         assert_eq!(cols[5].precision(), Some(12));
         assert_eq!(cols[5].scale(), -3);
+        assert_eq!(cols[6].ty, ColumnType::Uuid);
+        assert_eq!(cols[6].width(), 16);
+        assert_eq!(
+            cols[7].default,
+            Some(ColumnDefault::Uuid(
+                crate::uuid::Uuid::parse("3f2504e0-4f89-11d3-9a0c-0305e82c3301").unwrap()
+            ))
+        );
         // Rendering reproduces the v2.1 tokens.
         let text = format_schema(cols);
         assert!(text.contains("a:smallint#1:default=h7\n"), "{text:?}");
@@ -1519,7 +1570,16 @@ mod tests {
         assert!(text.contains("d:numeric(10,2)#4\n"), "{text:?}");
         assert!(text.contains("e:numeric#5\n"), "{text:?}");
         assert!(text.contains("f:numeric(12,-3)#6\n"), "{text:?}");
+        assert!(text.contains("g:uuid#7\n"), "{text:?}");
+        assert!(
+            text.contains("h:uuid#8:default=u3f2504e0-4f89-11d3-9a0c-0305e82c3301\n"),
+            "{text:?}"
+        );
         assert_eq!(parse_schema_text(&text).expect("reparse"), *cols);
+        // The all-zero sentinel cannot be a column default.
+        assert!(
+            parse_schema_text("g:uuid#7:default=u00000000-0000-0000-0000-000000000000\n").is_err()
+        );
     }
 
     #[test]

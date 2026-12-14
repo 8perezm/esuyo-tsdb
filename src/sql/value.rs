@@ -16,6 +16,7 @@ use crate::sql::cancel::{check_token, CancelToken};
 use crate::sql::catalog::SymSnapshot;
 use crate::symbol::SharedSymbols;
 use crate::types::{checked_int, checked_short, ColumnDef, ColumnType, Date};
+use crate::uuid::Uuid;
 
 /// Logical SQL types known to the planner. `Symbol` is the dictionary-encoded
 /// storage type (`VARCHAR`/`TEXT`/`SYMBOL` columns); `Text` is a plain
@@ -44,6 +45,8 @@ pub enum SqlType {
     /// `NUMERIC(p,s)` exact decimal; carries the PostgreSQL typmod
     /// (`-1` = unconstrained, see `crate::types::encode_numeric_typmod`).
     Numeric(i32),
+    /// `UUID` / `GUID` (16 bytes; the all-zero GUID is NULL).
+    Uuid,
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
 }
@@ -63,6 +66,7 @@ impl SqlType {
             ColumnType::Float => SqlType::Float,
             ColumnType::Symbol => SqlType::Symbol,
             ColumnType::Timestamp => SqlType::Timestamp,
+            ColumnType::Uuid => SqlType::Uuid,
         }
     }
 
@@ -112,6 +116,7 @@ impl SqlType {
             SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
             SqlType::Timestamp => Some(ColumnType::Timestamp),
             SqlType::Numeric(_) => Some(ColumnType::Numeric),
+            SqlType::Uuid => Some(ColumnType::Uuid),
             SqlType::Null => None,
         }
     }
@@ -129,6 +134,7 @@ impl SqlType {
             SqlType::Text => "text",
             SqlType::Timestamp => "timestamp",
             SqlType::Numeric(_) => "numeric",
+            SqlType::Uuid => "uuid",
             SqlType::Null => "null",
         }
     }
@@ -176,6 +182,8 @@ pub enum Value {
     /// Exact decimal value (specials are genuine values here:
     /// `NaN`/`±Infinity` are not NULL for numeric).
     Numeric(Decimal),
+    /// UUID/GUID (16 bytes; the all-zero GUID is NULL).
+    Uuid(Uuid),
 }
 
 impl Value {
@@ -202,6 +210,13 @@ impl Value {
             Value::Text(s) => Some(s.clone()),
             Value::Timestamp(ns) => Some(format_timestamp_ns(*ns)),
             Value::Numeric(d) => Some(d.to_display_string()),
+            Value::Uuid(u) => {
+                if u.is_null() {
+                    None
+                } else {
+                    Some(u.to_string())
+                }
+            }
         }
     }
 }
@@ -280,6 +295,8 @@ pub enum ResultColumn {
     Timestamp(Vec<Option<i64>>),
     /// Exact decimal column.
     Numeric(Vec<Option<Decimal>>),
+    /// UUID/GUID column (`None` is the all-null sentinel).
+    Uuid(Vec<Option<Uuid>>),
 }
 
 impl PartialEq for ResultColumn {
@@ -333,6 +350,7 @@ impl PartialEq for ResultColumn {
             (RC::Float(a), RC::Float(b)) => a == b,
             (RC::Text(a), RC::Text(b)) => a == b,
             (RC::Timestamp(a), RC::Timestamp(b)) => a == b,
+            (RC::Uuid(a), RC::Uuid(b)) => a == b,
             _ => false,
         }
     }
@@ -487,6 +505,7 @@ impl ResultColumn {
             SqlType::Real => ResultColumn::Real(Vec::new()),
             SqlType::Float => ResultColumn::Float(Vec::new()),
             SqlType::Numeric(_) => ResultColumn::Numeric(Vec::new()),
+            SqlType::Uuid => ResultColumn::Uuid(Vec::new()),
             SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
             SqlType::Symbol | SqlType::Text | SqlType::Null => ResultColumn::Text(Vec::new()),
         }
@@ -544,6 +563,7 @@ impl ResultColumn {
             ResultColumn::Symbol { ids, .. } => ids.len(),
             ResultColumn::Timestamp(v) => v.len(),
             ResultColumn::Numeric(v) => v.len(),
+            ResultColumn::Uuid(v) => v.len(),
         }
     }
 
@@ -566,6 +586,7 @@ impl ResultColumn {
             ResultColumn::Symbol { ids, .. } => ids.reserve(additional),
             ResultColumn::Timestamp(v) => v.reserve(additional),
             ResultColumn::Numeric(v) => v.reserve(additional),
+            ResultColumn::Uuid(v) => v.reserve(additional),
         }
     }
 
@@ -777,6 +798,10 @@ pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
             Some(Some(d)) => Value::Numeric(d.clone()),
             _ => Value::Null,
         },
+        ResultColumn::Uuid(v) => match v.get(i) {
+            Some(Some(u)) => Value::Uuid(*u),
+            _ => Value::Null,
+        },
     }
 }
 
@@ -918,6 +943,17 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
                 )))
             }
         },
+        ResultColumn::Uuid(v) => match value {
+            Value::Null => v.push(None),
+            Value::Uuid(u) => v.push(Some(u)),
+            Value::Text(s) => v.push(Some(Uuid::parse(&s)?.checked()?)),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a uuid result column",
+                    value_kind(&other)
+                )))
+            }
+        },
     }
     Ok(())
 }
@@ -950,6 +986,7 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
         Value::Numeric(_) => "numeric",
+        Value::Uuid(_) => "uuid",
     }
 }
 
