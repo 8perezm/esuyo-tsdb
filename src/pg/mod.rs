@@ -54,7 +54,7 @@ use pgwire::api::{
 use pgwire::error::{
     ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL, SEVERITY_WARNING,
 };
-use pgwire::messages::copy::{CopyData, CopyDone, CopyFail, CopyOutResponse};
+use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{
     GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
@@ -3976,10 +3976,16 @@ where
                         }
                     }
                     Err(e) => {
+                        // CopyFail is a FRONTEND->backend message: sending
+                        // it to a stock client is protocol garbage ("unknown
+                        // message tag") that hides the real error. Terminate
+                        // the COPY with a proper ErrorResponse instead.
+                        let info = match e {
+                            PgWireError::UserError(info) => *info,
+                            other => err_info("XX000", format!("{other}")),
+                        };
                         let _ = client
-                            .send(PgWireBackendMessage::CopyFail(CopyFail::new(format!(
-                                "{e}"
-                            ))))
+                            .send(PgWireBackendMessage::ErrorResponse(info.into()))
                             .await;
                         return Response::EmptyQuery;
                     }
