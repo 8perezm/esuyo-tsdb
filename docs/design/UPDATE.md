@@ -176,11 +176,17 @@ values. Guards while an overlay touches a column:
 Seal and ALTER rewrites apply the pinned overlay while copying columns (symbol
 ids remapped per the overlay; raw values read through the same funnel where the
 rewrite uses `Partition` handles), then drop the `.updated` pointer + patch files
-in the new generation. COMPRESS refuses a partition with a live overlay
-(`Unsupported`: *"seal the partition first to bake its UPDATE overlay"*), mirroring
-the existing tombstone refusal in `check_compressible`; a racing compress is
-revalidated and discarded/rejected the same way. Backup/snapshot copies include
-`.updated` + `.upd-*.bin` like `.deleted` + `.del-*.bm`.
+in the new generation. VACUUM and COMPRESS bake the same way: both fence on the
+live overlay's identity (`VacuumFence.updated` / the compress publish
+revalidation), encode/write from a patched image, and GC the pointer + patch
+file at publish — a concurrent UPDATE publishing a new overlay mid-build
+discards the build (`SchemaChanged`, retryable) instead of being dropped by the
+flip. COMPRESS baking is the way forward for partitions that cannot be sealed
+(unclustered tables, or the newest open day once closed): close the partition,
+then `COMPRESS TABLE`. (An already-compressed partition stays an idempotent
+COMPRESS no-op with the overlay on top; VACUUM bakes that form.)
+Backup/snapshot copies include `.updated` + `.upd-*.bin` like `.deleted` +
+`.del-*.bm`.
 
 ## 5. Concurrency
 

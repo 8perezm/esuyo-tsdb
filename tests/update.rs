@@ -355,7 +355,7 @@ fn sealed_clustered_update_and_query_shapes() {
         text_of(&e, "SELECT sym, px FROM c WHERE n = 1"),
         vec![vec!["Z", "10"]]
     );
-    let part_root = dir.path().join("2026-12-11").join("c");
+    let part_root = dir.path().join("2026.12.11").join("c");
     assert!(
         !part_root.join(".updated").exists(),
         "seal must GC the baked UPDATE pointer"
@@ -400,21 +400,48 @@ fn compressed_partition_update() {
         vec![vec!["204"]]
     );
 
-    // Already-compressed is an idempotent no-op (the overlay stays on top).
+    // Already-compressed is an idempotent no-op (the overlay stays on top
+    // of the compressed generation; VACUUM is the bake path for it).
     assert_eq!(
         command(&e, "COMPRESS TABLE t FOR DATE '2026-12-11'"),
-        ("COMPRESS TABLE".into(), 1)
+        ("COMPRESS TABLE".into(), 0)
     );
     assert_eq!(
         text_of(&e, "SELECT SUM(px) FROM t WHERE sym = 'A'"),
         vec![vec!["204"]]
     );
+    // VACUUM over the compressed+updated partition bakes the overlay.
+    assert_eq!(
+        command(&e, "VACUUM TABLE t FOR DATE '2026-12-11'"),
+        ("VACUUM".into(), 0)
+    );
+    assert_eq!(
+        text_of(&e, "SELECT SUM(px) FROM t WHERE sym = 'A'"),
+        vec![vec!["204"]]
+    );
+    let part_root = dir.path().join("2026.12.11").join("t");
+    assert!(
+        !part_root.join(".updated").exists(),
+        "vacuum must GC the baked UPDATE pointer"
+    );
+    drop(e);
+    let e = open(dir.path());
+    assert_eq!(
+        text_of(&e, "SELECT sym, px, n FROM t ORDER BY ts"),
+        vec![
+            vec!["A", "101", "1"],
+            vec!["B", "2", "2"],
+            vec!["A", "103", "3"],
+        ]
+    );
 }
 
 #[test]
-fn compress_refuses_live_overlay_on_raw_partition() {
+fn compress_bakes_live_overlay_on_raw_partition() {
     let dir = tempfile::tempdir().expect("tempdir");
     let e = open(dir.path());
+    // Unclustered table: SEAL is impossible, so COMPRESS itself must be
+    // the way forward from a live overlay (UPDATE design §4.5).
     ok(&e, "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)");
     ok(
         &e,
@@ -427,15 +454,86 @@ fn compress_refuses_live_overlay_on_raw_partition() {
         command(&e, "UPDATE t SET px = 99 WHERE sym = 'A'"),
         ("UPDATE".into(), 1)
     );
-    // Encoding the raw column files would lose the patch: refuse loudly.
-    let err = err_of(&e, "COMPRESS TABLE t FOR DATE '2026-12-11'");
-    assert!(
-        err.contains("UPDATE overlay"),
-        "compress over live overlay must refuse clearly: {err}"
+    assert_eq!(
+        command(&e, "COMPRESS TABLE t FOR DATE '2026-12-11'"),
+        ("COMPRESS TABLE".into(), 1),
+        "compress bakes the live overlay instead of refusing"
     );
     assert_eq!(
         text_of(&e, "SELECT px FROM t WHERE sym = 'A'"),
         vec![vec!["99"]]
+    );
+    let part_root = dir.path().join("2026.12.11").join("t");
+    assert!(
+        !part_root.join(".updated").exists(),
+        "compress must GC the baked UPDATE pointer"
+    );
+    drop(e);
+    let e = open(dir.path());
+    assert_eq!(
+        text_of(&e, "SELECT sym, px FROM t ORDER BY ts"),
+        vec![vec!["A", "99"], vec!["B", "2"]]
+    );
+}
+
+#[test]
+fn compress_bake_with_patched_cluster_column_groupby_correct() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let e = open(dir.path());
+    ok(
+        &e,
+        "CREATE TABLE c (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    ok(
+        &e,
+        "INSERT INTO c VALUES ('2026-12-11 10:00:00', 'A', 1.0), \
+         ('2026-12-11 10:01:00', 'B', 2.0), ('2026-12-11 10:02:00', 'A', 3.0)",
+    );
+    // Seal day 11 (builds the parted index over the raw symbols), make
+    // day 12 the newest open day, then patch the CLUSTER column on the
+    // sealed day: the persisted parted/gidx indexes are now stale.
+    ok(&e, "SEAL TABLE c FOR DATE '2026-12-11'");
+    ok(
+        &e,
+        "INSERT INTO c VALUES ('2026-12-12 10:00:00', 'A', 10.0)",
+    );
+    assert_eq!(
+        command(&e, "UPDATE c SET sym = 'Z' WHERE px = 1.0"),
+        ("UPDATE".into(), 1)
+    );
+    // COMPRESS auto-closes the older day 11 and bakes the overlay; the
+    // stale parted index over the patched cluster column must not be
+    // carried into the compressed generation.
+    assert_eq!(
+        command(&e, "COMPRESS TABLE c FOR DATE '2026-12-11'"),
+        ("COMPRESS TABLE".into(), 1)
+    );
+    assert_eq!(
+        text_of(
+            &e,
+            "SELECT sym, COUNT(*), SUM(px) FROM c WHERE ts < '2026-12-12' \
+             GROUP BY sym ORDER BY sym"
+        ),
+        vec![
+            vec!["A", "1", "3"],
+            vec!["B", "1", "2"],
+            vec!["Z", "1", "1"]
+        ]
+    );
+    drop(e);
+    let e = open(dir.path());
+    assert_eq!(
+        text_of(
+            &e,
+            "SELECT sym, COUNT(*), SUM(px) FROM c WHERE ts < '2026-12-12' \
+             GROUP BY sym ORDER BY sym"
+        ),
+        vec![
+            vec!["A", "1", "3"],
+            vec!["B", "1", "2"],
+            vec!["Z", "1", "1"]
+        ],
+        "patched cluster column must not resurrect a stale parted index after compress"
     );
 }
 

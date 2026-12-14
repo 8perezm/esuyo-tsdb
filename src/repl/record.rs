@@ -75,8 +75,17 @@ pub const KIND_SEQ_SETVAL: u8 = 19;
 /// Apply verifies the source descriptor, re-encodes deterministically,
 /// and fences on any codec_crc/epoch mismatch (design §8.4).
 pub const KIND_COMPRESS_PARTITION: u8 = 20;
-/// UPDATE commit marker (UPDATE design §7). Kind 21 is taken by VACUUM
-/// on the unmerged branch, so UPDATE is 22. One record carries the
+/// Space-reclamation layout event (design DELETE §9, kind 21):
+/// vacuum one partition — rewrite its live generation with only the
+/// survivors of its tombstone bitmap, in storage order (a sealed
+/// body's cluster order is preserved and its `.parted` recomputed).
+/// Payload `[table][date][source_desc][expected_desc]` where a desc is
+/// `[epoch u64][body_rows u64][parted_crc u32][body_crc u32][codec_crc u32]`.
+/// Apply verifies the source descriptor, rebuilds deterministically
+/// (background worker, §9.5), and fences on any expected-descriptor
+/// mismatch — nodes stay byte-identical by construction.
+pub const KIND_VACUUM_PARTITION: u8 = 21;
+/// UPDATE commit marker (UPDATE design §7). One record carries the
 /// whole statement's successor sparse patches per partition (symbol
 /// values as strings, interned locally by every applier); older
 /// binaries reject this kind as `CorruptLog` and fence cleanly.
@@ -316,6 +325,17 @@ pub enum RecordKind {
         suite: u32,
         plan_id: u32,
     },
+    /// VACUUM design §9: rewrite one partition with survivors only.
+    /// `source_desc` is the layout (incl. live tombstone binding) the
+    /// leader observed; `expected_desc` is the layout after the event
+    /// (epoch+1, recomputed body/codec fields). Apply fences on any
+    /// mismatch — never a silent local rewrite.
+    VacuumPartition {
+        table: String,
+        date: Date,
+        source_desc: LayoutDesc,
+        expected_desc: LayoutDesc,
+    },
     /// A whole statement (e.g. a multi-partition INSERT) as one atomic
     /// log record. Entries are applied entry-by-entry, idempotently,
     /// under one write lock on replay.
@@ -464,6 +484,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::SeqAlloc { .. } => KIND_SEQ_ALLOC,
         RecordKind::SeqSetVal { .. } => KIND_SEQ_SETVAL,
         RecordKind::CompressPartition { .. } => KIND_COMPRESS_PARTITION,
+        RecordKind::VacuumPartition { .. } => KIND_VACUUM_PARTITION,
     }
 }
 
@@ -1131,6 +1152,18 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_u32(&mut out, *suite);
             w_u32(&mut out, *plan_id);
         }
+        RecordKind::VacuumPartition {
+            table,
+            date,
+            source_desc,
+            expected_desc,
+        } => {
+            check_name(table)?;
+            w_str(&mut out, table);
+            w_str(&mut out, &date.to_string());
+            w_layout_desc(&mut out, source_desc);
+            w_layout_desc(&mut out, expected_desc);
+        }
         RecordKind::Batch { entries } => {
             if entries.is_empty() {
                 return Err(corrupt("Batch with no entries"));
@@ -1766,6 +1799,19 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 expected_desc: r_layout_desc(&mut r)?,
                 suite: r.u32()?,
                 plan_id: r.u32()?,
+            }
+        }
+        KIND_VACUUM_PARTITION => {
+            let table = r.string()?;
+            check_name(&table)?;
+            let date_s = r.string()?;
+            let date = Date::parse(&date_s)
+                .map_err(|_| corrupt(format!("bad date in VacuumPartition: {date_s:?}")))?;
+            RecordKind::VacuumPartition {
+                table,
+                date,
+                source_desc: r_layout_desc(&mut r)?,
+                expected_desc: r_layout_desc(&mut r)?,
             }
         }
         KIND_BATCH => {

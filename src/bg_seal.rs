@@ -215,7 +215,7 @@ pub fn register_repl_state(root: PathBuf, state: &Arc<crate::repl::state::ReplSt
 /// record can apply past a vacuum publish whose checkpoint is
 /// not yet durable). Standalone engines have no registered
 /// state and skip this.
-fn checkpoint_after_vacuum(part_root: &Path) {
+pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
     let mut state = coord().state.lock().expect("bg-seal state");
     state.repl_states.retain(|_, w| w.upgrade().is_some());
     let found = state

@@ -73,7 +73,12 @@ pub enum Error {
     },
 
     /// The partition has been closed (sealed) and no longer accepts appends.
-    #[error("partition {0} is closed")]
+    #[error(
+        "partition {0} is closed: late rows for a closed/compressed date are refused \
+         (a closed partition is immutable and there is no reopen; send the rows to a \
+         newer date or a separate table, or restore a backup taken before the \
+         partition was closed and re-apply them there before compressing again)"
+    )]
     PartitionClosed(Date),
 
     /// A symbol contained a newline (or the dictionary grew past `u32` indexes).

@@ -2500,7 +2500,13 @@ fn publish_partition(
 
     // UPDATE §4.6: refuse shape changes over live sparse patches
     // (unchanged columns carry forward below).
-    validate_alter_against_updated(part_root, &basis, &spec.final_schema, &spec.ops)?;
+    validate_alter_against_updated(
+        ctx.planner,
+        part_root,
+        &basis,
+        &spec.final_schema,
+        &spec.ops,
+    )?;
 
     if is_metadata_only(&actions, &basis, &spec.final_schema) {
         // Metadata-only ALTER (§4.3): no generation build; the
@@ -3040,15 +3046,60 @@ fn updated_live_before_alter(part_root: &Path, basis_schema: &[ColumnDef]) -> Re
     Ok(crate::partition::load_updated_state(part_root, rows, basis_schema)?.is_some())
 }
 
+/// Whether a retype `USING` expression reads column `target`.
+/// Plans the expression against the basis schema and checks the
+/// referenced column indexes (precise); if planning fails, falls
+/// back to a case-insensitive identifier-token scan (the build
+/// path surfaces the planning error itself afterwards).
+fn using_sql_references_column(
+    planner: &crate::Engine,
+    basis_schema: &[ColumnDef],
+    text: &str,
+    target: &ColumnDef,
+) -> bool {
+    match crate::sql::plan::plan_alter_using_sql(planner, basis_schema, text) {
+        Ok(expr) => {
+            let mut cols = std::collections::BTreeSet::new();
+            expr.collect_columns(&mut cols);
+            cols.iter()
+                .any(|&idx| basis_schema.get(idx).is_some_and(|d| d.id == target.id))
+        }
+        Err(_) => sql_text_references_identifier(text, &target.name),
+    }
+}
+
+/// Case-insensitive whole-identifier scan of `text` for `name`
+/// (fallback when a USING expression cannot be planned here).
+fn sql_text_references_identifier(text: &str, name: &str) -> bool {
+    let mut token = String::new();
+    let flush = |token: &mut String| -> bool {
+        let hit = token.eq_ignore_ascii_case(name);
+        token.clear();
+        hit
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else if flush(&mut token) {
+            return true;
+        }
+    }
+    flush(&mut token)
+}
+
 /// Refuse an ALTER that would strand a live UPDATE overlay (UPDATE
 /// design §4.6): a patched column that is dropped, retyped, copied
-/// over (`COPY ... TO` it) or renamed cannot keep its sparse cells
-/// meaningful in the new generation. Unchanged surviving columns
-/// carry forward (raw bytes are preserved by the build and the
-/// pointer is rebound). Checked pre-log on the leader and again at
-/// publish on every node; sealing first bakes the overlay and makes
-/// any ALTER legal.
+/// over (`COPY ... TO` it), copied FROM (`COPY ... FROM` it — the
+/// build reads raw base bytes, so the copy would resurrect stale
+/// values), renamed, or referenced by a retype `USING` expression
+/// (same raw-read problem) cannot keep its sparse cells meaningful
+/// in the new generation. Unchanged surviving columns carry
+/// forward (raw bytes are preserved by the build and the pointer
+/// is rebound). Checked pre-log on the leader and again at publish
+/// on every node; sealing first bakes the overlay and makes any
+/// ALTER legal.
 fn validate_alter_against_updated(
+    planner: &crate::Engine,
     part_root: &Path,
     basis_schema: &[ColumnDef],
     final_schema: &[ColumnDef],
@@ -3088,6 +3139,25 @@ fn validate_alter_against_updated(
                 {
                     return Err(refuse(format!(
                         "patched column {:?} is overwritten by COPY COLUMN",
+                        patch.name
+                    )));
+                }
+                crate::repl::record::AlterOp::CopyColumn { src_id, .. }
+                    if *src_id == basis_def.id =>
+                {
+                    return Err(refuse(format!(
+                        "patched column {:?} is copied from by COPY COLUMN (the build \
+                         reads raw base values, not the patched image)",
+                        patch.name
+                    )));
+                }
+                crate::repl::record::AlterOp::RetypeColumn {
+                    using_sql: Some(text),
+                    ..
+                } if using_sql_references_column(planner, basis_schema, text, basis_def) => {
+                    return Err(refuse(format!(
+                        "patched column {:?} is referenced by a retype USING expression \
+                         (the build reads raw base values, not the patched image)",
                         patch.name
                     )));
                 }
@@ -3391,7 +3461,7 @@ pub(crate) fn leader_prebuild_alter(
     // sparse patches must fail here, before any WAL record exists.
     if let Backend::Disk { db } = engine.backend() {
         for (_, part_root) in scan_partitions(db.root(), table) {
-            validate_alter_against_updated(&part_root, handle.schema(), final_schema, ops)?;
+            validate_alter_against_updated(engine, &part_root, handle.schema(), final_schema, ops)?;
         }
     }
     if is_metadata_only(&actions, handle.schema(), final_schema) {

@@ -62,6 +62,14 @@ pub enum LogicalPlan {
         /// Partition date, or `None` for all partitions.
         date: Option<Date>,
     },
+    /// `VACUUM [(ANALYZE|VERBOSE)] [TABLE] t[, ...] [FOR DATE '<date>']`
+    /// (DELETE design §9). Empty `tables` = all tables.
+    Vacuum {
+        /// Table names (normalized); empty = every table.
+        tables: Vec<String>,
+        /// Partition date, or `None` for all partitions.
+        date: Option<Date>,
+    },
     /// `DROP TABLE`.
     Drop {
         /// Table names (normalized).

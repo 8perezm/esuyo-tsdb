@@ -65,7 +65,8 @@ query message. Supported:
   [DEFAULT <literal>]`, `DROP COLUMN`, `RENAME TO`,
   `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
   `ALTER COLUMN <col> SET/DROP DEFAULT`; multiple comma-separated
-  actions in one statement are applied together)
+  actions in one statement are applied together),
+  `COMPRESS TABLE <t> [FOR DATE '...']` (see below)
 - `INSERT ... VALUES` (single- or multi-row, optional column list,
   bare `DEFAULT` cells and `DEFAULT VALUES`), `INSERT ... SELECT`, and
   `INSERT ... RETURNING`; `DELETE ... RETURNING` is supported too
@@ -148,9 +149,10 @@ protocol path as `INSERT ... RETURNING` and keeps the `DELETE n` tag.
 To bound memory a RETURNING result over 1,000,000 rows is rejected with
 SQLSTATE `53200` before anything is deleted (`ESUYO_DELETE_RETURNING_MAX_ROWS`
 overrides the limit); plain `DELETE` is not limited. On disk, deleted
-rows keep their space until the partition is sealed or an `ALTER`
-rewrites it; on in-memory tables the rows are filtered from the vectors
-in place. `CLUSTER BY` tables work in Raft mode too, where every layout
+rows keep their space until vacuumed — `VACUUM TABLE t` (or bare
+`VACUUM` for all tables), a seal, or an `ALTER` rewrite (the threshold
+auto-vacuum sweep is opt-in and off by default); on in-memory tables the rows are filtered from the
+vectors in place. `CLUSTER BY` tables work in Raft mode too, where every layout
 change is logged. Details are in
 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md#deleting-rows).
 
@@ -170,10 +172,11 @@ with SQLSTATE `53200` before anything changes
 not limited). Assigning the designated timestamp column — the one that
 keys the daily partitions — is rejected with a clear error. On disk an
 update commits as a sparse per-partition patch overlay (positions never
-move), baked into the base columns by a later `SEAL` (or `ALTER`
-rewrite); `COMPRESS TABLE` refuses a raw partition that still carries
-a live overlay (seal it first), and an `ALTER` that drops, retypes,
-renames or copies over a patched column refuses until it is sealed.
+move), baked into the base columns by a later `SEAL`, `VACUUM` or
+`COMPRESS TABLE` rewrite (or carried forward by an unrelated
+`ALTER`); an `ALTER` that drops, retypes, renames, copies over,
+copies from, or reads a patched column in a retype `USING`
+expression refuses until the partition is sealed.
 Updates replicate as one WAL record (kind 22) in manual mode and Raft;
 older binaries reject that kind and fence cleanly. Live subscribers are
 not sent updated rows as new ticks — they receive the same
@@ -182,7 +185,7 @@ and proof obligations are in [`docs/design/UPDATE.md`](docs/design/UPDATE.md).
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
 the wire): `MERGE`, `RIGHT`/`FULL` joins, correlated
-subqueries, recursive CTEs, the `VACUUM` statement, and other
+subqueries, recursive CTEs, and other
 statements outside the list above. Column options in `ALTER TABLE`
 such as `NOT NULL` are unsupported (`0A000`).
 
@@ -193,7 +196,9 @@ NULL); `SMALLINT`/`INT2` (2 B), `INTEGER`/`INT`/`INT4` (4 B),
 `NUMERIC`/`DECIMAL(p,s)` (exact decimal: 8 B for `p ≤ 18`, 16 B for
 `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained);
 `TIMESTAMP` (8 B); and `SYMBOL`/`VARCHAR`/`TEXT`
-(4 B dictionary-encoded symbols surfaced as text). Writing a type's
+(4 B dictionary-encoded symbols surfaced as text). Because the shared
+dictionary is one symbol per line, values containing `\n` or `\r` are
+rejected (SQLSTATE `22023`), including quoted newlines in CSV. Writing a type's
 minimum value into a column is an overflow error (`22003`), not a
 silent NULL. Every legal PostgreSQL typmod is accepted:
 `1 ≤ p ≤ 1000` and `-1000 ≤ s ≤ 1000`; out-of-range typmods are
@@ -203,6 +208,19 @@ pseudo-types expanding to the matching integer column plus a
 server-side sequence (next value on omitted columns, explicit values
 do not advance it, implicitly `NOT NULL`); they are refused in Raft
 mode and cannot be added with `ALTER TABLE`.
+
+**`COMPRESS TABLE`** encodes a partition's columns into an immutable
+compressed generation (`docs/design/COMPRESSION.md`). It requires a
+*closed* partition (`SEAL TABLE` is not enough), and the statement closes
+older-than-newest open partitions itself as part of the command (a logged
+`ClosePartition` on a leader, ahead of the `CompressPartition` record),
+while the newest open day is refused/skipped — it may still receive rows.
+Unqualified `COMPRESS TABLE t` compresses every eligible older day and
+reports the newly-compressed count. Late rows for a closed/compressed
+date are refused (`55000`, “late rows for a closed/compressed date are
+refused”; send them to a newer date/a separate table, or restore a
+pre-close backup and re-apply there). Compressed reads are transparent
+and survive a restart; repeated `COMPRESS TABLE` is a no-op.
 
 The first `TIMESTAMP` column is the designated time column:
 rows are routed to daily partitions by its date, and a `NULL` there is

@@ -162,6 +162,8 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
             || s.starts_with(".compress-tmp-")
             || s.starts_with(".alter-decoded-")
             || s.starts_with(".seal-decoded-")
+            || s.starts_with(".vacuum-tmp-")
+            || s.starts_with(".vacuum-decoded-")
             || s.starts_with(".compression.tmp")
             || s.contains(".alter-tmp")
         {

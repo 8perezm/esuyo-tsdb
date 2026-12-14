@@ -811,6 +811,7 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::Update { .. }
                 | LogicalPlan::Seal { .. }
                 | LogicalPlan::Compress { .. }
+                | LogicalPlan::Vacuum { .. }
                 | LogicalPlan::Alter(_)
                 | LogicalPlan::RenameTable { .. }
         );
@@ -871,6 +872,13 @@ pub fn execute_plan<'a>(
                 execute_compress(engine, table, *date)
             }
         }
+        LogicalPlan::Vacuum { tables, date } => {
+            if repl_wal_ready(engine)? {
+                repl_vacuum(engine, tables, *date, stats.cancel_token())
+            } else {
+                execute_vacuum(engine, tables, *date, stats.cancel_token())
+            }
+        }
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
                 repl_drop(engine, names, *if_exists, stats.cancel_token())
@@ -887,16 +895,25 @@ pub fn execute_plan<'a>(
             where_expr,
             referenced_cols,
             returning,
-        } => execute_delete(
-            engine,
-            table,
-            where_expr.as_ref(),
-            referenced_cols,
-            returning,
-            dict,
-            now_ns,
-            stats,
-        ),
+        } => {
+            let result = execute_delete(
+                engine,
+                table,
+                where_expr.as_ref(),
+                referenced_cols,
+                returning,
+                dict,
+                now_ns,
+                stats,
+            );
+            // Auto-vacuum sweep trigger (DELETE design §9.6): a
+            // successful DELETE may have pushed partitions over the
+            // waste thresholds. Best-effort — never fails the DELETE.
+            if result.is_ok() {
+                run_auto_vacuum_sweep_table(engine, table);
+            }
+            result
+        }
         LogicalPlan::Update {
             table,
             assignments,
@@ -1480,7 +1497,9 @@ fn wait_vacuum_before_reserve(
         return Ok(());
     };
     let targets: Vec<(String, Date)> = dates.iter().map(|d| (table.to_string(), *d)).collect();
-    crate::bg_seal::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
+    crate::bg_seal::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))?;
+    // A pending logged vacuum shrinks the same coordinates (DELETE §9.5).
+    crate::bg_vacuum::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
 }
 
 /// Standalone (no WAL) `SEAL TABLE`: schedule the build in the background
@@ -1531,9 +1550,133 @@ fn execute_seal(
     })
 }
 
-/// Standalone (no WAL) `COMPRESS TABLE`: compress directly,
+/// The plan of one SQL `COMPRESS TABLE` statement, fully validated
+/// before anything is closed or compressed (atomic preflight):
+/// `to_compress` partitions to encode, `to_close` the subset that is
+/// still open and must be closed (locally, or through the log in
+/// replicated modes) as part of the same statement first.
+struct CompressPlan {
+    to_compress: Vec<Date>,
+    to_close: Vec<Date>,
+}
+
+/// Compute the [`CompressPlan`] for a `COMPRESS TABLE` statement.
+///
+/// Semantics (COMPRESSION design §6.5): a `FOR DATE` older than the
+/// newest date-with-rows auto-closes its partition as part of the
+/// command; the newest date-with-rows is the still-open current day,
+/// so naming it explicitly while it is open (and not already
+/// compressed) is refused — it may still receive rows. The
+/// unqualified form skips an open newest day and covers every other
+/// eligible day. A newest day that is already closed (library
+/// `close_partition`, older WAL replay, ...) stays eligible, as do
+/// already-compressed days (idempotent no-ops, reported as 0 newly
+/// compressed). A live tombstone refuses unless the impending close
+/// itself seals-and-vacuums it (valid clustered seal column on an
+/// open partition); an open COPY transaction touching any candidate
+/// refuses up front, before anything is closed or logged.
+fn compress_plan(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    date: Option<Date>,
+) -> Result<CompressPlan> {
+    let with_rows = handle.list_dates_with_rows()?;
+    let newest = with_rows.iter().max().copied();
+    let candidates: Vec<Date> = match date {
+        Some(d) => {
+            if Some(d) == newest && !handle.is_closed(d) && !handle.partition_is_compressed(d) {
+                return Err(Error::Unsupported(format!(
+                    "COMPRESS TABLE FOR DATE '{d}' refused: {d} is the newest partition \
+                     with rows of table {:?} and is still open; the newest open partition \
+                     is never auto-closed by COMPRESS TABLE because it may still receive \
+                     rows — compress an older date instead (unqualified COMPRESS TABLE \
+                     compresses every older eligible partition), or close this partition \
+                     first (library Table::close_partition / Engine::close_partition)",
+                    handle.name()
+                )));
+            }
+            vec![d]
+        }
+        None => with_rows
+            .into_iter()
+            .filter(|d| {
+                Some(*d) != newest || handle.is_closed(*d) || handle.partition_is_compressed(*d)
+            })
+            .collect(),
+    };
+
+    let mut plan = CompressPlan {
+        to_compress: Vec::new(),
+        to_close: Vec::new(),
+    };
+    for d in &candidates {
+        if handle.partition_is_compressed(*d) {
+            continue; // idempotent no-op: contributes 0 newly compressed
+        }
+        let closed = handle.is_closed(*d);
+        let has_tombstone = handle.partition_has_live_tombstone(*d)?;
+        let seal_col = handle.seal_column_for_date(*d);
+        // A clustered close seals first, vacuum-filtering tombstones
+        // (§9.1), so a live tombstone on an OPEN clustered partition
+        // is cleared by the impending close itself. Every other live
+        // tombstone refuses before anything is closed/logged.
+        let vacuum_via_close = !closed && seal_col.is_some();
+        if has_tombstone && !vacuum_via_close {
+            return Err(Error::Unsupported(
+                "COMPRESS TABLE over a partition with a live tombstone requires \
+                 vacuum/seal first (close a clustered partition to seal-vacuum it, \
+                 then retry COMPRESS TABLE)"
+                    .into(),
+            ));
+        }
+        match handle.validate_compressible_maybe_open(*d) {
+            Ok(_) => {}
+            Err(e) if vacuum_via_close && has_tombstone && e.to_string().contains("tombstone") => {}
+            Err(e) => return Err(e),
+        }
+        if !closed {
+            // Validate the seal column while still in preflight: on
+            // apply, an invalid cluster column silently skips the
+            // close, and the following CompressPartition would fence.
+            if let Some(col) = &seal_col {
+                handle.validate_seal_column(col)?;
+            }
+            plan.to_close.push(*d);
+        }
+        plan.to_compress.push(*d);
+    }
+
+    // An open COPY tail on a candidate would defer the logged close
+    // (and the compress right behind it would fence), so refuse up
+    // front instead: finish/abort the COPY, then retry.
+    if !plan.to_compress.is_empty() {
+        for tx in engine.snapshot_open_txs() {
+            if tx.table != handle.name() {
+                continue;
+            }
+            if let Some(part) = tx
+                .partitions
+                .iter()
+                .find(|p| plan.to_compress.iter().any(|d| d.to_string() == p.date))
+            {
+                return Err(Error::Unsupported(format!(
+                    "COMPRESS TABLE refused: open COPY transaction {} is still streaming \
+                     rows for partition {} of table {:?}; finish or abort the COPY and \
+                     retry COMPRESS TABLE",
+                    tx.txid,
+                    part.date,
+                    handle.name()
+                )));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Standalone (no WAL) `COMPRESS TABLE`: settle pending background
+/// seals, auto-close older open partitions, then compress directly,
 /// synchronously. Encoding runs lock-free (INSERTs keep flowing);
-/// only the publish phase takes the commit lock.
+/// only the close and the publish phase take the commit lock.
 fn execute_compress(
     engine: &crate::Engine,
     table: &str,
@@ -1545,20 +1688,51 @@ fn execute_compress(
             "COMPRESS TABLE requires a disk-backed table".into(),
         ));
     }
-    let dates = seal_dates(engine, table, date)?;
-    // Validate every date before compressing any (atomic preflight,
-    // mirroring execute_seal).
-    for d in &dates {
-        handle.validate_compressible(*d)?;
+    // Settle pending bg seals first so the preflight sees published
+    // layouts/tombstones rather than mid-build fences.
+    let settle_dates = seal_dates(engine, table, date)?;
+    wait_bg_seals(engine, handle.name(), &settle_dates)?;
+    // Atomic preflight: validate every date before closing any.
+    let plan = compress_plan(engine, &handle, date)?;
+
+    // Clustered close seals synchronously under the commit lock;
+    // schedule that build in the background first (brief commit lock
+    // to schedule only, no lock held during the build/wait, so
+    // INSERTs keep flowing) and let the close take the seal's fast
+    // path. A row landing during the build invalidates/mends the
+    // fence as a tail; the close below still re-seals the final
+    // body synchronously if needed, so correctness never depends on
+    // the fence surviving.
+    let seal_first: Vec<Date> = plan
+        .to_close
+        .iter()
+        .copied()
+        .filter(|d| handle.cluster_by().is_some() && handle.seal_column_for_date(*d).is_some())
+        .collect();
+    if !seal_first.is_empty() {
+        {
+            let _commit = handle.commit_guard();
+            for d in &seal_first {
+                crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
+            }
+        }
+        wait_bg_seals(engine, handle.name(), &seal_first)?;
     }
-    let affected = partitions_with_rows(engine, table, &dates)?;
+    for d in &plan.to_close {
+        handle.close_partition_date(*d)?;
+    }
+
     let opts = crate::compression::CompressOptions {
         suite: crate::compress::DEFAULT_SUITE,
         require_closed: true,
         publish_lock: Some(handle.commit_lock_arc()),
     };
-    for d in &dates {
-        handle.compress_partition_date(*d, &opts)?;
+    let mut affected: u64 = 0;
+    for d in &plan.to_compress {
+        let outcome = handle.compress_partition_date(*d, &opts)?;
+        if !outcome.already_compressed {
+            affected += 1;
+        }
     }
     Ok(QueryResult::Command {
         tag: "COMPRESS TABLE".to_string(),
@@ -1609,10 +1783,16 @@ fn compress_entries(
     Ok(entries)
 }
 
-/// Replicated `COMPRESS TABLE` (COMPRESSION §8): one
-/// `CompressPartition` log entry per closed, not-yet-compressed
-/// date, applied deterministically on every node with a
-/// descriptor/codec_crc fence.
+/// Replicated `COMPRESS TABLE` (COMPRESSION §8): under the pipeline
+/// barrier (+ write gate/lock), first log one `ClosePartition` per
+/// still-open older date and wait until the close has landed, then
+/// log one `CompressPartition` per date, applied deterministically
+/// on every node with a descriptor/codec_crc fence. The close is a
+/// logged event like any other, so followers seal+close then
+/// compress at the same log positions, and a crash between the two
+/// phases is retryable (the retry finds the day already closed and
+/// goes straight to the compress phase). `rows_affected` counts the
+/// partitions this statement newly compressed.
 fn repl_compress(
     engine: &crate::Engine,
     table: &str,
@@ -1629,13 +1809,44 @@ fn repl_compress(
         ));
     }
     let tname = handle.name().to_string();
-    let dates = seal_dates(engine, table, date)?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
-        let entries = compress_entries(engine, table, &tname, &dates)?;
+        // Settle bg seals scheduled by earlier applies so the
+        // preflight and the recorded source descriptors name the
+        // published layout, exactly as followers will see it.
+        let settle_dates = seal_dates(engine, table, date)?;
+        wait_bg_seals(engine, &tname, &settle_dates)?;
+        let fresh = engine.lookup_table(table)?;
+        let plan = compress_plan(engine, &fresh, date)?;
+        if !plan.to_close.is_empty() {
+            check_token(cancel)?;
+            let closes: Vec<crate::repl::RecordKind> = plan
+                .to_close
+                .iter()
+                .map(|d| crate::repl::RecordKind::ClosePartition {
+                    table: tname.clone(),
+                    date: *d,
+                })
+                .collect();
+            rt.propose_blocking(closes)?;
+            // The close must actually have landed before we record
+            // descriptors: a deferred/skipped close would otherwise
+            // let the CompressPartition fence on `require_closed`.
+            let fresh = engine.lookup_table(table)?;
+            for d in &plan.to_close {
+                if !fresh.is_closed(*d) {
+                    return Err(Error::Unsupported(format!(
+                        "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                         take effect (the close was deferred or skipped); retry \
+                         COMPRESS TABLE"
+                    )));
+                }
+            }
+        }
+        let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
         if entries.is_empty() {
             return Ok(QueryResult::Command {
                 tag: "COMPRESS TABLE".to_string(),
@@ -1643,7 +1854,7 @@ fn repl_compress(
             });
         }
         check_token(cancel)?;
-        let affected = partitions_with_rows(engine, table, &dates)?;
+        let affected = entries.len() as u64;
         rt.propose_blocking(entries)?;
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
@@ -1652,20 +1863,355 @@ fn repl_compress(
     }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    let entries = compress_entries(engine, table, &tname, &dates)?;
+    let settle_dates = seal_dates(engine, table, date)?;
+    wait_bg_seals(engine, &tname, &settle_dates)?;
+    let fresh = engine.lookup_table(table)?;
+    let plan = compress_plan(engine, &fresh, date)?;
+    if !plan.to_close.is_empty() {
+        check_token(cancel)?;
+        let closes: Vec<crate::repl::RecordKind> = plan
+            .to_close
+            .iter()
+            .map(|d| crate::repl::RecordKind::ClosePartition {
+                table: tname.clone(),
+                date: *d,
+            })
+            .collect();
+        let rec = engine.log_and_apply_batch_locked(closes)?;
+        engine.wait_ack_mode(rec.seq)?;
+        let fresh = engine.lookup_table(table)?;
+        for d in &plan.to_close {
+            if !fresh.is_closed(*d) {
+                return Err(Error::Unsupported(format!(
+                    "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                     take effect (the close was deferred or skipped); retry \
+                     COMPRESS TABLE"
+                )));
+            }
+        }
+    }
+    let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
     if entries.is_empty() {
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
             rows_affected: 0,
         });
     }
-    let affected = partitions_with_rows(engine, table, &dates)?;
+    let affected = entries.len() as u64;
     let rec = engine.log_and_apply_batch_locked(entries)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {
         tag: "COMPRESS TABLE".to_string(),
         rows_affected: affected,
     })
+}
+
+/// Resolve VACUUM targets to `(handle, dates)`: empty `tables` = every
+/// catalog table. Dates are the explicit one, else every partition date
+/// (physical rows included — an all-tombstoned partition is the worst
+/// waste and has zero visible rows).
+fn vacuum_targets(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+) -> Result<Vec<(Arc<TableHandle>, Vec<Date>)>> {
+    let handles: Vec<Arc<TableHandle>> = if tables.is_empty() {
+        let catalog = engine.catalog().read().expect("catalog");
+        catalog.values().cloned().collect()
+    } else {
+        tables
+            .iter()
+            .map(|t| engine.lookup_table(t))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let mut out = Vec::new();
+    for handle in handles {
+        let dates = match date {
+            Some(d) => vec![d],
+            None => handle.list_dates()?,
+        };
+        out.push((handle, dates));
+    }
+    Ok(out)
+}
+
+fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    for d in dates {
+        let part = root.join(d.to_string()).join(table);
+        crate::bg_vacuum::wait_vacuum_result_settled(&part, *d)?;
+    }
+    Ok(())
+}
+
+/// Standalone `VACUUM`: schedule background builds (commit guard held
+/// only while scheduling+fencing), then wait for each publish.
+/// In-memory tables are a successful no-op (DELETE reclaims there).
+fn execute_vacuum(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let targets = vacuum_targets(engine, tables, date)?;
+    let mut scheduled: Vec<(String, Vec<Date>)> = Vec::new();
+    for (handle, dates) in &targets {
+        if handle.is_in_memory() {
+            continue;
+        }
+        let mut mine = Vec::new();
+        {
+            let _commit = handle.commit_guard();
+            for d in dates {
+                check_token(cancel)?;
+                match handle.vacuum_waste_for_date(*d) {
+                    // Schedule on tombstone waste OR a live UPDATE
+                    // overlay (the rewrite bakes it; UPDATE §4.5).
+                    Some(Ok((_phys, below, _bytes)))
+                        if below > 0 || handle.partition_has_live_update(*d).unwrap_or(false) =>
+                    {
+                        // In-place COPY deferral (standalone mirror of
+                        // the replicated apply barrier): an open tail
+                        // records positional coordinates a vacuum flip
+                        // would scramble. Defer to the pending-vacuum
+                        // queue — tx commit/abort drains it exactly —
+                        // and do NOT wait for it here (the statement
+                        // returns; the drain publishes later, exactly
+                        // like a deferred seal). A chunk landing after
+                        // this check is caught by the tail hold the
+                        // background worker rechecks before its build
+                        // and again under the publish guards.
+                        if engine.tx_must_defer_seal(handle, *d) {
+                            engine.tx_defer_vacuum(handle.name(), *d, None, 0);
+                        } else {
+                            crate::bg_vacuum::schedule_handle(Arc::clone(handle), *d, true)?;
+                            mine.push(*d);
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e),
+                    None => {} // partition does not exist: no-op
+                }
+            }
+        }
+        if !mine.is_empty() {
+            scheduled.push((handle.name().to_string(), mine));
+        }
+    }
+    for (tname, dates) in &scheduled {
+        wait_bg_vacuums(engine, tname, dates)?;
+    }
+    Ok(QueryResult::Command {
+        tag: "VACUUM".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// Leader-side `VacuumPartition` entries: source + predicted expected
+/// descriptors per reclaimable partition (fence captured after the
+/// execute/repl barriers settled pending layout events).
+fn vacuum_entries(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+) -> Result<Vec<crate::repl::RecordKind>> {
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
+        crate::bg_vacuum::wait_all_settled(root);
+    }
+    let targets = vacuum_targets(engine, tables, date)?;
+    let mut entries = Vec::new();
+    for (handle, dates) in &targets {
+        if handle.is_in_memory() {
+            continue;
+        }
+        let tname = handle.name().to_string();
+        for d in dates.iter() {
+            let Some((root, _schema)) = handle.vacuum_root_schema(*d) else {
+                continue;
+            };
+            if !root.is_dir() {
+                continue;
+            }
+            // Flush writers so the fence/prediction sees landed rows.
+            let _ = handle.prepare_vacuum_date(*d)?;
+            let Some((source_desc, expected_desc)) = handle.vacuum_descs_for_date(*d)? else {
+                continue;
+            };
+            if source_desc == expected_desc {
+                continue; // nothing reclaimable: log nothing
+            }
+            entries.push(crate::repl::RecordKind::VacuumPartition {
+                table: tname.clone(),
+                date: *d,
+                source_desc,
+                expected_desc,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Replicated `VACUUM` (DELETE design §9): one `VacuumPartition` log
+/// entry per reclaimable partition, applied deterministically (bg
+/// build + descriptor fence) on every node.
+fn repl_vacuum(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        rt.ensure_leader_for_write()?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        let entries = vacuum_entries(engine, tables, date)?;
+        if entries.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "VACUUM".to_string(),
+                rows_affected: 0,
+            });
+        }
+        check_token(cancel)?;
+        // Dates waited on below (one per entry, canonical table name).
+        let waits: Vec<(String, Date)> = entries
+            .iter()
+            .map(|e| match e {
+                crate::repl::RecordKind::VacuumPartition { table, date, .. } => {
+                    (table.clone(), *date)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        rt.propose_blocking(entries)?;
+        for (t, d) in &waits {
+            wait_bg_vacuums(engine, t, &[*d])?;
+        }
+        return Ok(QueryResult::Command {
+            tag: "VACUUM".to_string(),
+            rows_affected: 0,
+        });
+    }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    let entries = vacuum_entries(engine, tables, date)?;
+    if entries.is_empty() {
+        return Ok(QueryResult::Command {
+            tag: "VACUUM".to_string(),
+            rows_affected: 0,
+        });
+    }
+    let waits: Vec<(String, Date)> = entries
+        .iter()
+        .map(|e| match e {
+            crate::repl::RecordKind::VacuumPartition { table, date, .. } => (table.clone(), *date),
+            _ => unreachable!(),
+        })
+        .collect();
+    let rec = engine.log_and_apply_batch_locked(entries)?;
+    engine.wait_ack_mode(rec.seq)?;
+    for (t, d) in &waits {
+        wait_bg_vacuums(engine, t, &[*d])?;
+    }
+    Ok(QueryResult::Command {
+        tag: "VACUUM".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// Auto-vacuum candidates for one table (thresholds from engine
+/// options): dates whose tombstone waste qualifies.
+fn auto_vacuum_candidates(engine: &crate::Engine, handle: &TableHandle) -> Vec<Date> {
+    if handle.is_in_memory() {
+        return Vec::new();
+    }
+    let opts = engine.options();
+    // Opt-in only: the default ratio (1.0) can never be exceeded
+    // (deleted/physical <= 1), so the sweep is disabled. Skip the
+    // per-partition waste scan entirely instead of paying it
+    // synchronously after every DELETE and at engine open.
+    if opts.vacuum_min_waste_ratio >= 1.0 {
+        return Vec::new();
+    }
+    let dates = match handle.list_dates() {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for d in dates {
+        if let Some(Ok((phys, below, bytes))) = handle.vacuum_waste_for_date(d) {
+            if crate::vacuum::meets_thresholds(
+                phys,
+                below,
+                bytes,
+                opts.vacuum_min_waste_ratio,
+                opts.vacuum_min_waste_bytes,
+            ) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// Sweep one table: standalone schedules bg jobs; replicated nodes
+/// log `VacuumPartition` records (leader only — layout events are
+/// log-driven, never local decisions). Best-effort.
+pub(crate) fn run_auto_vacuum_sweep_table(engine: &crate::Engine, table: &str) {
+    let Ok(handle) = engine.lookup_table(table) else {
+        return;
+    };
+    let candidates = auto_vacuum_candidates(engine, &handle);
+    if candidates.is_empty() {
+        return;
+    }
+    if engine.replication().is_some() {
+        // Leader-only: repl_vacuum re-checks leadership (Raft gate /
+        // manual write-allowed) and logs; followers never reach it.
+        #[cfg(feature = "server")]
+        let is_leader = engine
+            .raft_runtime()
+            .map(|rt| rt.ensure_leader_for_write().is_ok())
+            .unwrap_or_else(|| engine.replication().is_some_and(|s| s.is_write_allowed()));
+        #[cfg(not(feature = "server"))]
+        let is_leader = engine.replication().is_some_and(|s| s.is_write_allowed());
+        if !is_leader {
+            return;
+        }
+        let tname = handle.name().to_string();
+        for d in candidates {
+            let _ = repl_vacuum(engine, std::slice::from_ref(&tname), Some(d), None);
+        }
+    } else {
+        for d in candidates {
+            // Same in-place COPY deferral as explicit standalone
+            // VACUUM: never flip a generation under an open tail.
+            if engine.tx_must_defer_seal(&handle, d) {
+                engine.tx_defer_vacuum(table, d, None, 0);
+            } else {
+                let _ = crate::bg_vacuum::schedule_handle(Arc::clone(&handle), d, false);
+            }
+        }
+    }
+}
+
+/// Full auto-vacuum sweep (engine open, post-DELETE hook via the
+/// per-table variant, periodic timer in `bg_vacuum`).
+pub(crate) fn run_auto_vacuum_sweep(engine: &crate::Engine) {
+    let tables: Vec<String> = {
+        let catalog = engine.catalog().read().expect("catalog");
+        catalog.keys().cloned().collect()
+    };
+    for t in tables {
+        run_auto_vacuum_sweep_table(engine, &t);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2130,6 +2676,10 @@ fn delete_scan_nice() -> i32 {
         .unwrap_or(DELETE_SCAN_NICE)
 }
 
+/// Fast scan pool: every core but one, at the default mild nice. Used
+/// when no INSERT stream is active so the §19 scan-vs-SELECT gate is
+/// unchanged (the gate's benchmark seeds with bulk appends and has no
+/// live INSERTs at scan time).
 fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -2166,6 +2716,58 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+/// Gentle scan pool for a DELETE that overlaps a live INSERT stream
+/// (design §11): two workers at the lowest OS priority, with a yield
+/// between chunks. Two workers leave the host's other cores entirely
+/// free for INSERTs, so their p99 stays at baseline; the scan itself
+/// simply takes a little longer while INSERTs are flowing, which is the
+/// right trade-off for the owner's first priority. Overridable for A/B.
+const DELETE_GENTLE_THREADS: usize = 2;
+#[cfg(unix)]
+const DELETE_GENTLE_NICE: i32 = 19;
+
+fn delete_gentle_threads() -> usize {
+    std::env::var("ESUYO_DELETE_GENTLE_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DELETE_GENTLE_THREADS)
+}
+
+fn delete_scan_gentle_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(delete_gentle_threads())
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: as above; a positive nice never needs privileges.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, DELETE_GENTLE_NICE);
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Pick the scan pool for one DELETE statement. Returns the pool and
+/// whether it is the gentle pool (which forces a yield between chunks).
+/// The decision is made once per statement, never mid-scan, so a scan
+/// sees a stable scheduling regime from snapshot to publish.
+fn delete_scan_pool_for_statement() -> (Option<&'static rayon::ThreadPool>, bool) {
+    // A/B knob: `ESUYO_DELETE_GENTLE=0` forces the fast pool everywhere
+    // (useful when a replicated DELETE's single large commit, not its
+    // scan, is the dominant INSERT-stall source).
+    let gentle_allowed = !std::env::var("ESUYO_DELETE_GENTLE").is_ok_and(|v| v == "0");
+    if gentle_allowed && crate::delete_sched::inserts_active() {
+        (delete_scan_gentle_pool().or_else(delete_scan_pool), true)
+    } else {
+        (delete_scan_pool().or_else(delete_scan_gentle_pool), false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2501,6 +3103,13 @@ fn execute_delete(
     // bits against a layout the publish is about to replace.
     if let Some(root) = engine.root() {
         crate::bg_seal::wait_all_settled(root);
+        // A pending background VACUUM flips the generation and
+        // shrinks physical coordinates exactly like a vacuuming
+        // seal (DELETE §9.5). Without this wait the snapshot below
+        // pins the pre-flip layout and the commit recheck fails
+        // the DELETE with a spurious layout-change error whenever
+        // a vacuum was merely in flight. Settle first, then pin.
+        crate::bg_vacuum::wait_all_settled(root);
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each
@@ -2624,9 +3233,11 @@ fn execute_delete(
         let schema_len = handle.schema().len();
         // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
         // yield the OS thread between chunk tasks so a concurrent
-        // INSERT can run. Default off; the shipped mitigation is the
-        // lower-priority scan pool above.
-        let yield_between_chunks = std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
+        // INSERT can run. Always on for the gentle pool (live INSERT
+        // stream); for the fast pool it is an optional A/B knob.
+        let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
+        let yield_between_chunks =
+            gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
         let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
             ranges
                 .par_iter()
@@ -2672,7 +3283,7 @@ fn execute_delete(
                 })
                 .collect::<Result<Vec<(usize, Vec<u8>)>>>()
         };
-        let chunk_bytes = match delete_scan_pool() {
+        let chunk_bytes = match scan_pool {
             Some(pool) => pool.install(scan_chunks)?,
             None => scan_chunks()?,
         };

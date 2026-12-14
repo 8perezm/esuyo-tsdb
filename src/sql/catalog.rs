@@ -2167,6 +2167,15 @@ impl TableHandle {
         }
     }
 
+    /// Whether `date` is auto-seal-held (in-place COPY tail open).
+    /// See `Table::auto_seal_hold`.
+    pub(crate) fn auto_seal_hold(&self, date: Date) -> bool {
+        match &self.kind {
+            TableKind::Mem(_) => false,
+            TableKind::Disk(disk) => disk.lock().auto_seal_hold(date),
+        }
+    }
+
     /// Hold (or release) the `append`-triggered auto-seal of `date`
     /// for an in-flight standalone DELETE scan (design §12:
     /// auto-seal *defers* partitions with an open DELETE instead
@@ -2343,6 +2352,38 @@ impl TableHandle {
         }
     }
 
+    /// Like [`Self::validate_compressible`] but tolerates an open
+    /// partition (`None` still means already compressed). SQL
+    /// `COMPRESS TABLE` uses it for older-than-newest dates it closes
+    /// itself as part of the command.
+    pub(crate) fn validate_compressible_maybe_open(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        match &self.kind {
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "COMPRESS TABLE requires a disk-backed table".into(),
+            )),
+            TableKind::Disk(disk) => disk.lock().compress_source_desc_maybe_open(date),
+        }
+    }
+
+    /// Whether `date`'s live generation is already column-compressed.
+    pub(crate) fn partition_is_compressed(&self, date: Date) -> bool {
+        match &self.kind {
+            TableKind::Mem(_) => false,
+            TableKind::Disk(disk) => disk.lock().partition_generation_is_compressed(date),
+        }
+    }
+
+    /// Whether `date` carries a live tombstone pointer.
+    pub(crate) fn partition_has_live_tombstone(&self, date: Date) -> Result<bool> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(false),
+            TableKind::Disk(disk) => disk.lock().has_live_tombstone(date),
+        }
+    }
+
     /// Flush `date` and return its `(root, schema)` for a lock-free
     /// compression build/prediction (see `Table::prepare_compress`).
     pub(crate) fn prepare_compress_date(
@@ -2385,6 +2426,108 @@ impl TableHandle {
                 let (root, schema) = self.prepare_compress_date(date)?;
                 let outcome = crate::compression::compress_partition_dir(&root, &schema, opts)?;
                 disk.invalidate_date(date);
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// `(source_desc, expected_desc)` pair for a replicated vacuum
+    /// of `date` (equal descs = nothing reclaimable).
+    pub(crate) fn vacuum_descs_for_date(
+        &self,
+        date: Date,
+    ) -> Result<Option<(crate::partition::LayoutDesc, crate::partition::LayoutDesc)>> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(None),
+            TableKind::Disk(disk) => {
+                let (source, expected, _below) = disk.lock().vacuum_source_desc(date)?;
+                Ok(Some((source, expected)))
+            }
+        }
+    }
+
+    /// Flush `date` and return `(root, schema)` for a lock-free
+    /// vacuum build/prediction.
+    pub(crate) fn prepare_vacuum_date(
+        &self,
+        date: Date,
+    ) -> Result<(std::path::PathBuf, Vec<ColumnDef>)> {
+        match &self.kind {
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "VACUUM requires a disk-backed table".into(),
+            )),
+            TableKind::Disk(disk) => disk.lock().prepare_vacuum(date),
+        }
+    }
+
+    /// Partition root + schema for `date` without flushing (sweep /
+    /// prediction reads files directly).
+    pub(crate) fn vacuum_root_schema(
+        &self,
+        date: Date,
+    ) -> Option<(std::path::PathBuf, Vec<ColumnDef>)> {
+        let table = self.disk_table_clone()?;
+        Some((table.partition_path_bg(date), self.schema.clone()))
+    }
+
+    /// Waste stats for the auto-vacuum sweep: `(physical, deleted, bytes)`.
+    pub(crate) fn vacuum_waste_for_date(&self, date: Date) -> Option<Result<(usize, usize, u64)>> {
+        match &self.kind {
+            TableKind::Mem(_) => None,
+            TableKind::Disk(_) => {
+                let (root, schema) = self.vacuum_root_schema(date)?;
+                if !root.is_dir() {
+                    return None;
+                }
+                Some(crate::vacuum::vacuum_waste(&root, &schema))
+            }
+        }
+    }
+
+    /// Whether `date` carries a live UPDATE overlay (explicit
+    /// VACUUM schedules a bake rewrite for it even when no rows
+    /// were deleted; UPDATE design §4.5).
+    pub(crate) fn partition_has_live_update(&self, date: Date) -> Result<bool> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(false),
+            TableKind::Disk(_) => {
+                let Some((root, schema)) = self.vacuum_root_schema(date) else {
+                    return Ok(false);
+                };
+                if !root.is_dir() {
+                    return Ok(false);
+                }
+                let rows = crate::partition::live_partition_rows(&root, &schema);
+                Ok(crate::partition::load_updated_state(&root, rows as u64, &schema)?.is_some())
+            }
+        }
+    }
+
+    /// Synchronously vacuum one partition (standalone paths that do
+    /// not go through the background worker). Adjusts the visible
+    /// watermark by the tombstones removed.
+    pub fn vacuum_partition_date(&self, date: Date) -> Result<crate::vacuum::VacuumOutcome> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(crate::vacuum::VacuumOutcome {
+                rows: self.row_count_for_date(date).unwrap_or(0),
+                generation: "mem".to_string(),
+                deleted_removed: 0,
+                elapsed_ms: 0,
+                already_vacuumed: true,
+                superseded_cleanup: Vec::new(),
+            }),
+            TableKind::Disk(disk) => {
+                let _commit = self.commit_guard();
+                let outcome = disk.lock().vacuum_partition(date)?;
+                disk.invalidate_date(date);
+                if outcome.deleted_removed > 0 {
+                    if let Ok(cur) = self.row_count_for_date_gated(date) {
+                        self.set_visible_count_gated(
+                            date,
+                            cur.saturating_sub(outcome.deleted_removed),
+                        );
+                    }
+                }
                 Ok(outcome)
             }
         }
@@ -3182,6 +3325,11 @@ impl TableHandle {
         columns: Vec<ColumnData>,
         mem_symbols: Option<&MemSymbols>,
     ) -> Result<usize> {
+        // DELETE §11 adaptive scan: record that a per-statement INSERT is
+        // flowing so an in-flight DELETE can pick the gentle scan pool
+        // instead of starving this append.  Bulk seeds use `Table::append`
+        // directly and deliberately do not touch this signal.
+        crate::delete_sched::note_append();
         self.check_not_retired()?;
         if columns.is_empty() {
             return Err(Error::TypeError("append with no columns".into()));

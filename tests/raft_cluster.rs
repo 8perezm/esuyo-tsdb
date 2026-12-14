@@ -970,6 +970,118 @@ async fn raft_update_converges_and_survives_leader_restart() {
         got.sort_unstable();
         assert_eq!(got, expected, "node {} changed across restart", node.id);
     }
+
+    // UPDATE + DELETE, then VACUUM (kind 21) through Raft: every node
+    // must bake the overlay into its vacuumed generation (follower
+    // builds fence on the leader's predicted descriptor) and GC both
+    // pointers — values identical everywhere.
+    let leader = cluster.leader_idx().expect("leader after restart");
+    let engine = cluster.nodes[leader].eng();
+    engine
+        .execute("UPDATE trades SET n = n + 1000 WHERE n < 10")
+        .expect("second update");
+    engine
+        .execute("DELETE FROM trades WHERE n >= 1007")
+        .expect("delete over updated rows");
+    engine
+        .execute("VACUUM TABLE trades FOR DATE '2026-12-11'")
+        .expect("vacuum");
+    let applied_vacuum = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied_vacuum, Duration::from_secs(20)).await;
+        }
+    }
+    let expected_vacuum: Vec<i64> = vec![10, 11, 100, 101, 102, 103, 1004, 1005, 1006];
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        let mut got = values(&eng);
+        got.sort_unstable();
+        assert_eq!(
+            got, expected_vacuum,
+            "node {} diverged after VACUUM",
+            node.id
+        );
+    }
+    // Follower vacuum builds are background: bounded wait until every
+    // node's baked generation has GC'd the overlay + tombstone.
+    for node in &cluster.nodes {
+        let part = node.root.join("2026.12.11").join("trades");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while part.join(".updated").exists() || part.join(".deleted").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node {} vacuum never published (updated/deleted still live): {}",
+                node.id,
+                node.diag()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // A fresh UPDATE overlay on the vacuumed generation, a newer day
+    // (so day 11 auto-closes), then COMPRESS through Raft (kind 20):
+    // compress bakes the overlay identically on every node.
+    let leader = cluster.leader_idx().expect("leader before compress");
+    let engine = cluster.nodes[leader].eng();
+    engine
+        .execute("UPDATE trades SET n = n + 7 WHERE n = 10")
+        .expect("third update");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-12 10:00:00', 555)")
+        .expect("insert newest day");
+    let res = engine
+        .execute("COMPRESS TABLE trades FOR DATE '2026-12-11'")
+        .expect("compress");
+    match res {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!((tag.as_str(), rows_affected), ("COMPRESS TABLE", 1))
+        }
+        other => panic!("unexpected COMPRESS result: {other:?}"),
+    }
+    let applied_compress = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied_compress, Duration::from_secs(20)).await;
+        }
+    }
+    let expected_final: Vec<i64> = vec![11, 17, 100, 101, 102, 103, 555, 1004, 1005, 1006];
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        let mut got = values(&eng);
+        got.sort_unstable();
+        assert_eq!(
+            got, expected_final,
+            "node {} diverged after COMPRESS",
+            node.id
+        );
+        assert!(
+            !node
+                .root
+                .join("2026.12.11")
+                .join("trades")
+                .join(".updated")
+                .exists(),
+            "node {} still carries the baked overlay pointer",
+            node.id
+        );
+    }
+
+    // Cold-restart the (possibly new) leader: the baked, compressed
+    // image must reproduce exactly from the log + tree.
+    let leader = cluster.leader_idx().expect("leader before final restart");
+    cluster.restart_cold(leader).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        let mut got = values(&eng);
+        got.sort_unstable();
+        assert_eq!(
+            got, expected_final,
+            "node {} changed across final restart",
+            node.id
+        );
+    }
     cluster.stop_all().await;
 }
 

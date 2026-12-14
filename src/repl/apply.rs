@@ -119,6 +119,7 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::DeleteCommit { table: name, .. }
         | RecordKind::UpdateCommit { table: name, .. }
         | RecordKind::CompressPartition { table: name, .. }
+        | RecordKind::VacuumPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
         | RecordKind::TxCommit { table: name, .. } => out.push(name),
         RecordKind::RenameTable {
@@ -388,8 +389,10 @@ impl crate::Engine {
             let mut targets: Vec<(String, Date)> = Vec::new();
             if collect_insert_targets(&record.kind, &mut targets) {
                 crate::bg_seal::wait_pending_vacuum(root, &targets);
+                crate::bg_vacuum::wait_pending_vacuum(root, &targets);
             } else {
                 crate::bg_seal::wait_all_settled(root);
+                crate::bg_vacuum::wait_all_settled(root);
             }
         }
         // One statement, one log record: entries apply in order
@@ -474,6 +477,7 @@ impl crate::Engine {
                     RecordKind::AlterTable { table, .. }
                     | RecordKind::RepairPartitions { table, .. }
                     | RecordKind::SealPartition { table, .. }
+                    | RecordKind::VacuumPartition { table, .. }
                     | RecordKind::ClosePartition { table, .. } => out.push(table),
                     RecordKind::RenameTable { new_name, .. } => out.push(new_name),
                     RecordKind::Batch { entries } => {
@@ -531,10 +535,17 @@ impl crate::Engine {
         let vacuumed = vacuum_watch
             .iter()
             .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
-        if removes_a_table_name(&record.kind)
-            || matches!(&record.kind, RecordKind::DeleteCommit { .. })
-            || matches!(&record.kind, RecordKind::UpdateCommit { .. })
-            || vacuumed
+        // A `VacuumPartition` record never checkpoints at apply time:
+        // its bg publish checkpoints after the flip is durable
+        // (`bg_seal::checkpoint_after_vacuum`, DELETE §9.5) — for a
+        // Batch carrying one, no other trigger here fires either
+        // (vacuum_watch only watches top-level seal/close kinds).
+        let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
+        if !is_vacuum_record
+            && (removes_a_table_name(&record.kind)
+                || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+                || matches!(&record.kind, RecordKind::UpdateCommit { .. })
+                || vacuumed)
         {
             self.checkpoint_applied()?;
         }
@@ -1097,6 +1108,79 @@ impl crate::Engine {
                                         "CompressPartition for {table:?} at {date} not compressible locally: {e}"
                                     ),
                                 ));
+                            }
+                        }
+                    }
+                }
+            }
+            RecordKind::VacuumPartition {
+                table,
+                date,
+                source_desc,
+                expected_desc,
+            } => {
+                // DELETE §9 fence: verify the source layout, predict
+                // the expected descriptor deterministically from the
+                // local files, and schedule the bg build only when
+                // both match the record — any divergence fences this
+                // replica for snapshot resync, never a silent apply.
+                // Missing table: poison-skip no-op (dropped table).
+                // In-memory: successful no-op (DELETE reclaims there;
+                // the leader never logs a record for mem tables).
+                if let Ok(handle) = self.lookup_table(table) {
+                    if handle.is_in_memory() {
+                        eprintln!(
+                            "[repl] skipping VacuumPartition for in-memory table {table:?} at {date}"
+                        );
+                    } else {
+                        let cur = handle.current_layout_desc_for_date(*date)?;
+                        if cur == *expected_desc {
+                            // Idempotent replay: this vacuum (epoch)
+                            // already published here.
+                        } else if cur != *source_desc {
+                            return Err(self.layout_mismatch(
+                                record_seq,
+                                &format!(
+                                    "VacuumPartition for {table:?} at {date}: source layout {cur:?} != recorded {source_desc:?}"
+                                ),
+                            ));
+                        } else {
+                            // Deterministic expected-desc check at apply
+                            // (the worker re-checks at publish).
+                            match handle.vacuum_descs_for_date(*date) {
+                                Ok(Some((_src, predicted))) if predicted == *expected_desc => {}
+                                Ok(other) => {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "VacuumPartition for {table:?} at {date}: predicted layout {other:?} != expected {expected_desc:?}"
+                                        ),
+                                    ));
+                                }
+                                Err(e) => {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "VacuumPartition for {table:?} at {date} not vacuumable locally: {e}"
+                                        ),
+                                    ));
+                                }
+                            }
+                            if self.tx_must_defer_seal(&handle, *date) {
+                                self.tx_defer_vacuum(
+                                    table,
+                                    *date,
+                                    Some(*expected_desc),
+                                    record_seq,
+                                );
+                            } else {
+                                crate::bg_vacuum::schedule_handle_at(
+                                    Arc::clone(&handle),
+                                    *date,
+                                    false,
+                                    record_seq,
+                                    Some(*expected_desc),
+                                )?;
                             }
                         }
                     }
@@ -2857,6 +2941,7 @@ impl crate::Engine {
                 .map(|(d, _)| (table.to_string(), *d))
                 .collect();
             crate::bg_seal::wait_pending_vacuum(root, &targets);
+            crate::bg_vacuum::wait_pending_vacuum(root, &targets);
         }
         let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {

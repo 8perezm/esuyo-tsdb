@@ -48,11 +48,13 @@
 
 mod attributes;
 pub mod bg_seal;
+pub mod bg_vacuum;
 pub mod cluster;
 pub mod compress;
 pub mod compression;
 mod database;
 pub(crate) mod decimal;
+pub mod delete_sched;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
@@ -69,6 +71,9 @@ mod symbol;
 mod table;
 mod types;
 pub mod uuid;
+pub mod vacuum;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use vacuum::set_vacuum_fault;
 
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::{Database, RootLockGuard};

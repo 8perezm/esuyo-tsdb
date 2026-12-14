@@ -12,8 +12,9 @@ instead of repeating them.
 
 > **Not available on this branch** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-> a `VACUUM` SQL statement. `UPDATE` is supported
-> ([Updating rows](#updating-rows)) and `DELETE` is supported with a
+<> `UPDATE` ([Updating rows](#updating-rows)) and `VACUUM` (space
+> reclamation, see [Deleting rows](#deleting-rows)) are supported.
+> `DELETE` is supported with a
 > few limits ([Deleting rows](#deleting-rows)); the
 > `SMALLINT`/`INTEGER`/`REAL`/`NUMERIC`/`SERIAL` families are real
 > column types now ([Integer, numeric and serial types](#integer-numeric-and-serial-types));
@@ -405,6 +406,12 @@ value on any write path is rejected with `22003` rather than silently
 turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
 full rationale, the replication protocol v4 bump, and the executor notes.
 
+`SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
+dictionary, so a value containing a newline or carriage return is refused
+with `22023` ("invalid symbol") — including a quoted newline inside a CSV
+field. The CSV parser still handles quoted embedded newlines correctly; it
+is the symbol storage format that rejects the value.
+
 ## Altering a table
 
 `ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
@@ -503,10 +510,8 @@ SELECT COUNT(*) FROM cp;
 [(0,)]
 ```
 
-One behaviour differs from PostgreSQL:
-
-- A zero-row `COPY ... TO STDOUT` with header/binary framing can
-  report a row count off by one in its tag.
+A zero-row `COPY ... TO STDOUT` still emits the CSV header or binary
+signature/trailer framing (as PostgreSQL does) and reports `COPY 0`.
 
 Python COPY examples are in [Connecting with Python](#connecting-with-python-psycopg-3).
 
@@ -524,8 +529,17 @@ DELETE, which you then retry. The tag is `DELETE n`, where `n` counts
 rows *newly* deleted, so a second run prints `DELETE 0`. Rows appended
 after the scan began sit past its snapshot and survive — re-run the
 statement to catch them. On disk, deleted rows still occupy space until
-the partition is sealed or an `ALTER` rewrites it; both vacuum-filter
-the tombstones away.
+the partition is vacuumed: run `VACUUM TABLE t [FOR DATE 'YYYY-MM-DD']`
+(bare `VACUUM` = all tables) or wait for a `SEAL`. The threshold
+auto-vacuum sweep is **off by default** — it would rewrite partitions
+behind your back (at open, after DELETEs, and periodically); opt in by
+setting a waste ratio below 1.0 (`ESUYO_VACUUM_MIN_RATIO`, e.g. `0.2`
+for waste >20% and >10 MiB, the historical default) via
+`EngineOptions::vacuum_min_waste_ratio`. Vacuum rewrites the partition with survivors
+only — INSERTs keep flowing during the rewrite — and returns the bare
+tag `VACUUM`. It does not reclaim symbol-dictionary entries. On
+in-memory tables `VACUUM` is a successful no-op (the rows are already
+gone). A `SEAL` or an `ALTER` rewrite also vacuum-filters tombstones.
 
 `RETURNING` keeps the `DELETE n` command tag (e.g. `DELETE 2`) while
 returning rows, over both the simple and extended query protocols. Rows
@@ -626,11 +640,12 @@ Remaining limits, verified against live servers:
   DELETE record whose layout descriptor does not match the local
   partition fences that node until a leader snapshot heals it.
 
-- **No `VACUUM` statement:** reclaimed space from deleted rows comes
-  from `SEAL TABLE` (clustered tables) and from being carried forward
-  across ALTER; there is no standalone `VACUUM` SQL statement. This no
-  longer blocks ALTER: unclustered tables can be altered after a DELETE
-  without sealing.
+- **`VACUUM`:** `VACUUM [TABLE] t[, ...] [FOR DATE 'YYYY-MM-DD']`
+  (parenthesised `(ANALYZE)`/`(VERBOSE)` options accepted) reclaims
+  tombstoned space in every partition kind — open, closed, clustered
+  and compressed — without stopping INSERTs. Bare `VACUUM` targets all
+  tables; in-memory tables are a no-op. Dictionary entries of
+  fully-deleted symbols are not reclaimed.
 
 Deletes replicate through the WAL in manual mode and Raft, on clustered
 and unclustered tables alike, and a replica whose partition layout
@@ -670,11 +685,13 @@ column is updatable; `SET col = DEFAULT` resolves the column default
 
 On disk an update commits as a sparse per-partition patch overlay
 (positions never move), so `INSERT` never stalls behind an `UPDATE`
-scan. A later `SEAL` (or `ALTER` rewrite) bakes the patches into the
-new generation; `COMPRESS TABLE` refuses a raw partition that still
-carries a live overlay (seal it first), and an `ALTER` that drops,
-retypes, renames or copies over a patched column refuses until the
-partition is sealed — unrelated alters carry the overlay forward.
+scan. A later `SEAL`, `VACUUM` or `COMPRESS TABLE` bakes the patches
+into the new generation (close the partition first for `COMPRESS`
+— that is the way forward for unclustered tables and the newest
+open day, which cannot be sealed); an `ALTER` that drops, retypes,
+renames, copies over, copies **from**, or reads a patched column in
+a retype `USING` expression refuses until the partition is sealed —
+unrelated alters carry the overlay forward.
 Updates replicate as one WAL record (kind 22) in manual mode and
 Raft; older binaries reject that kind and fence cleanly rather than
 diverge. Live subscribers are not sent updated rows as new ticks —
@@ -1071,10 +1088,11 @@ SEAL TABLE bars FOR DATE '2026-12-11';
 - Sealing is **not** closing. Late rows appended to a sealed partition
   land in a small timestamp-ordered tail segment and merge into the
   body at the next seal; results are never affected, only speed.
-- There is **no `CLOSE TABLE` SQL statement**. Closing is the Rust
-  library API only (`Table::close_partition`): it seals the partition
+- There is **no `CLOSE TABLE` SQL statement**. Closing directly is the
+  Rust library API only (`Table::close_partition`): it seals the partition
   first (on clustered tables) and then marks it `.closed`, after which
-  appends to that date fail — including after a restart.
+  appends to that date fail — including after a restart. (`COMPRESS TABLE`,
+  below, closes older partitions itself as part of the statement.)
 
 ```rust
 use esuyo_tsdb::{Database, Date};
@@ -1083,6 +1101,46 @@ let db = Database::open("./db")?;
 let bars = db.table("bars")?;
 bars.close_partition(Date::new(2026, 12, 11)?)?;
 ```
+
+#### Compressing partitions (`COMPRESS TABLE`)
+
+`COMPRESS TABLE <t> [FOR DATE 'YYYY-MM-DD']` rewrites a partition's columns
+into an immutable compressed generation (`docs/design/COMPRESSION.md`).
+Queries read it transparently and results are byte-identical to the raw
+generation, across restarts. The statement returns a `COMPRESS TABLE` tag
+whose count is the number of partitions it **newly** compressed (0 when
+everything targeted was already compressed or skipped); re-running it is
+idempotent.
+
+Compression requires a **closed** partition (`SEAL TABLE` alone does not
+close one), and `COMPRESS TABLE` supplies the close itself:
+
+- `... FOR DATE '<older date>'` — a date older than the newest
+  date-with-rows is **auto-closed as part of the statement** (sealed
+  first on clustered tables, which also vacuum-filters tombstones), then
+  compressed. On a replicated leader the close is logged as a
+  `ClosePartition` record ahead of the `CompressPartition` record, so
+  every node closes and compresses at the same log position.
+- `... FOR DATE '<newest date>'` while that day is still open is
+  **refused** (`0A000`, “…newest partition … still open…”): the newest
+  day may still receive rows and is never auto-closed by this statement.
+- Unqualified `COMPRESS TABLE <t>` skips the open newest day and
+  compresses every other eligible (older, or already-closed) day.
+- A live tombstone refuses unless the impending clustered close will
+  seal-vacuum it; an open `COPY` streaming into a candidate partition
+  also refuses — finish or abort the `COPY`, then retry. Nothing is
+  closed or compressed when the preflight refuses.
+
+**Late rows are refused.** Once a date is closed/compressed it is
+immutable: an `INSERT` (or `COPY`) for that date fails with SQLSTATE
+`55000` (“partition … is closed: late rows for a closed/compressed date
+are refused …”) and there is no reopen. If you need late rows for such a
+day afterwards, send them to a newer (open) date or a separate table, or
+restore a backup taken before the partition was closed, re-apply the late
+rows there, then re-close/re-compress. Do not hand-delete the `.closed`
+marker. INSERTs to the still-open newest day keep flowing while older
+days are compressed (in replicated modes they queue behind the statement
+for its duration, as with `SEAL TABLE`).
 
 On disk, a sealed clustered partition keeps `.schema`/`.attrs`/`.closed`
 at the partition root, a `CURRENT` generation pointer, and the column
@@ -1334,11 +1392,12 @@ curl localhost:9187/ready    # 200 ready when accepting queries
 Differences that will bite if you assume stock PostgreSQL behaviour,
 each verified against the code/tests on this branch:
 
-- **Not available:** the `VACUUM` statement (`0A000`). `UPDATE` is
-  supported on disk and in-memory tables, on open, sealed, clustered
-  and compressed partitions, in standalone, manual replication and
-  Raft modes ([Updating rows](#updating-rows)). `DELETE` is supported
-  on disk and in-memory tables, on clustered and
+<- `UPDATE` and `VACUUM` are supported. `UPDATE` works on disk and
+  in-memory tables, on open, sealed, clustered and compressed
+  partitions, in standalone, manual replication and Raft modes
+  ([Updating rows](#updating-rows)); `VACUUM` reclaims space from
+  deleted rows (see [Deleting rows](#deleting-rows)). `DELETE` is
+  supported on disk and in-memory tables, on clustered and
   unclustered tables in Raft mode, with the limits described in
   [Deleting rows](#deleting-rows). `ALTER TABLE` carries committed
   tombstones forward, so a DELETE does not block it on any table.
@@ -1400,8 +1459,8 @@ each verified against the code/tests on this branch:
   `timestamp`. A bare `INTERVAL '1 day'` expression (without a timestamp
   operand) is still unsupported (`0A000`).
 - **COPY deviations:** `ENCODING` accepts only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
-  `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported, and a
-  possible off-by-one tag count on zero-row `COPY TO` with framing.
+  `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported. A zero-row
+  `COPY TO` still emits header/binary framing and reports `COPY 0`.
 - **Statement timeout / cancel are cooperative** (SQLSTATE `57014`):
   checked at chunk granularity, so a very long uninterruptible segment
   finishes first; a write already past its log/propose point always
