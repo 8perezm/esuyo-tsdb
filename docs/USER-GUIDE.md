@@ -289,6 +289,51 @@ INSERT INTO events (ts, id, note) VALUES ('2026-12-11 10:04:00', NULL, 'e');
 Serial columns are refused with `0A000` in Raft mode (use standalone
 or manual replication), and they cannot be added with `ALTER TABLE`.
 
+### Sequence functions: `nextval`, `currval`, `setval`
+
+The sequence behind a serial column can also be driven explicitly. Pass the
+name returned by `pg_get_serial_sequence` (both `<table>_<column>_seq` and
+the catalog's internal `sequence_<id>` spelling are accepted):
+
+```sql
+SELECT nextval('events_id_seq');        -- 1, then 2, 3, ...
+SELECT currval('events_id_seq');        -- last value this session obtained
+SELECT setval('events_id_seq', 100);    -- 100; next nextval returns 101
+SELECT setval('events_id_seq', 200, false); -- next nextval returns 200 itself
+```
+
+`nextval`/`currval`/`setval` work anywhere a scalar expression is allowed:
+in a `SELECT` list, in `INSERT ... VALUES` and `INSERT` column lists, and in
+`INSERT ... SELECT` projections, including inside expressions such as
+`nextval('events_id_seq') + 1`.
+
+PostgreSQL-compatible details and deviations:
+
+- `currval` is **per session**. It returns the last value *this* session
+  obtained, whether from an explicit `nextval` or from an omitted serial
+  column (the serial default calls the same allocator). Calling it before
+  any `nextval` on that sequence errors `55000` ("currval of sequence ...
+  is not yet defined in this session"). `setval` deliberately does **not**
+  change `currval`, matching PostgreSQL.
+- `setval` defaults to `is_called = true`; pass `false` to make the value
+  itself be handed out next. Values outside the sequence's integer width
+  error `22003`.
+- An explicit `nextval` advances the sequence even when its result is put
+  into a serial column; an ordinary explicit value never does.
+- A sequence call is evaluated **once per call site**, like `now()`, not
+  once per row of a multi-row scan. `SELECT nextval('s') FROM t` returns
+  the same value for every row. This is a deviation from PostgreSQL's
+  row-by-row evaluation.
+- `nextval` and `setval` are writes even inside `SELECT`: a follower refuses
+  them with `25006`, and they are refused with `0A000` in Raft mode (as are
+  serial columns). They are logged through the leader's write path.
+- Values are **never reused after a failure, restart, or promotion**. Each
+  block reservation is fsynced to `<data-root>/.seq` before any value is
+  handed out, and sequence WAL records apply with absolute high-water
+  semantics. A failed statement therefore leaves a gap, not a reusable id.
+  `setval` is replayed in log order (an explicit operator action may lower
+  the high-water).
+
 ## Altering a table
 
 `ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
