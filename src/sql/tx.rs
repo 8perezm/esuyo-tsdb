@@ -808,7 +808,7 @@ impl crate::Engine {
                 // legacy Append overlap/verify machinery; the
                 // publish target is deliberately dropped (invisible
                 // until TX_COMMIT, §3.2).
-                self.apply_append(handle.name(), date, part.start_row, &part.columns)?;
+                self.apply_append(handle.name(), date, part.start_row, &part.columns, u64::MAX)?;
                 Ok(())
             }
             TxPlacement::NewPartition => {
