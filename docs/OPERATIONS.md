@@ -283,3 +283,86 @@ that definition: `backup`/`restore` refuse to run against a
 directory a server currently holds. If downtime must shrink, stop
 writers, stop the server, backup, restart — the copy is fast local
 file I/O.
+
+## 4. Upgrades: data written by an earlier build
+
+The on-disk and log formats have changed several times: `.schema`
+v2 headers and `numeric(p,s)` typmods, `.repl_state` fields such as
+`synced_seq` and `needs_snapshot`, `.seq` sequence high-water files,
+`.deleted` pointers / bitmaps and `.layout` descriptors, new WAL
+record kinds (DELETE commit 17, sequence allocation 18) and numeric
+data tags, cluster generations, and Raft state. A data directory is
+**not** version-stamped as a whole; the rules below come from each
+reader accepting the older spellings of every file it opens.
+
+### Direction of compatibility
+
+| Operation | Result |
+|---|---|
+| New binary opens an **old** data directory | **Supported.** All old spellings are read and no rewrite is performed (schema v1/v2-without-typmod, WAL frames v1/v2, old record kinds/tags, old `.repl_state` without the new fields, absent `.seq`/`.deleted`/`.layout`). Rows compare equal and the new build keeps writing. |
+| Old binary opens a **new** data directory | **Unsupported (no downgrade).** New schema lines, typmods, record kinds and data tags fail to decode. Do not restore a new-build backup into an old build. |
+| New leader + new follower, or old leader + old follower | **Supported** (same protocol version). |
+| Old leader + new follower | **Refused at the replication handshake** (protocol version mismatch); the reverse is refused the same way. |
+
+### Upgrade procedure (stop-all)
+
+1. Stop **every** node and gateway (and any admin client). Live
+   mixed-version replication is not supported: v2 peers silently
+   skipped WAL records they could not decode and drifted apart while
+   still ACKing progress, so the transport now bumps to protocol v3
+   and refuses a v2 peer at the handshake with an error naming the
+   expected version. A refusal is deliberate — do not "work around"
+   it by running mixed versions.
+2. Upgrade all binaries to the same build.
+3. Start the nodes. Each node opens its existing data directory as-is;
+   there is no migration step, no format conversion and no data copy.
+   WAL replay and (in Raft mode) the usual snapshot catch-up populate
+   any new in-memory fields.
+4. Verify with `SELECT`/`COUNT` that every table's rows match the
+   pre-upgrade snapshot before resuming writes.
+
+### What is safe to keep from an older build
+
+- Column files, symbol dictionaries, `CURRENT`/generation directories,
+  `.attrs`, sealed clustered partitions, `.deleted` bitmaps and
+  `.layout` descriptors are read unchanged.
+- `.repl_state`: unknown keys are ignored and missing keys take their
+  zero/default value. An old state has no `synced_seq`, so the new
+  build starts with `replay_floor = 0` and replays the whole WAL;
+  replay is idempotent for every old record kind.
+- `.seq`: absent means an empty sequence state — correct for tables
+  without serial columns. Serial columns added only in a new build
+  allocate from the persisted high-water written thereafter.
+- WAL: old frames (kinds 1–16, data tags 1–7, frame format v1 or v2)
+  decode unchanged. A new build that receives a record it genuinely
+  cannot decode (corruption, or a future kind) **refuses the follower
+  session and poisons the node** rather than silently skipping it;
+  the error names the upgrade requirement. A poisoned node must be
+  restarted after the peer is upgraded.
+- A directory killed with `kill -9` (including with an open
+  transaction) opens normally: uncommitted journal state is
+  discarded and committed records are replayed.
+
+### Downgrades and backups
+
+Never run an older build against a directory written by a newer one.
+Backups taken by a new build restore only into a new build. When
+replicating, upgrade the whole cluster at once; a single old peer
+will be refused until it is upgraded.
+
+### Verification performed
+
+The matrix above was exercised on the Linux test node against
+binaries built from commits `937cef7`, `1c789a0` and `59c4117`: each
+created a directory with SQL and COPY (all fixed types, clustered
+and sealed tables, DELETEs, ALTER/RENAME, serial/numeric where the
+build supported them, and a transaction left open at an unclean
+`kill -9`), the current build reopened it and every row compared
+equal, and writes continued and survived a second restart. Both
+mixed-version leader/follower directions were checked: with the v3
+handshake bump they refuse the peer at connect time (the follower
+applies no records at all) instead of the v2 behaviour where an old
+follower silently skipped new-kind records and diverged.
+`tests/upgrade_compat.rs` and the
+`undecodable_record_poisons_node_and_explains_upgrade` unit test
+guard the on-disk contract and the refusal behaviour.

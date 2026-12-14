@@ -37,10 +37,14 @@ use crate::error::{Error, Result};
 
 /// Replication protocol version. v2 (mutual authentication +
 /// per-frame MAC/sequence) replaced v1 (client proof only, CRC-only
-/// frames) as a stop-all upgrade: peers advertising any other
-/// version are refused outright — there is no rolling compatibility
-/// and no downgrade path.
-pub const PROTO_VERSION: u32 = 2;
+/// frames) as a stop-all upgrade. v3 is a further stop-all bump: it
+/// carries WAL record kinds 17/18 (DELETE, sequence allocation) and
+/// numeric data tags 8/9 that v2 followers cannot decode. A v2 peer
+/// silently skipped such records and diverged while ACKing progress;
+/// refusing the handshake is the only safe answer. Peers advertising
+/// any other version are refused outright — no rolling compatibility,
+/// no downgrade path.
+pub const PROTO_VERSION: u32 = 3;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript
@@ -223,7 +227,7 @@ where
 }
 
 // ---------------------------------------------------------------------
-// Authenticated framing (protocol v2, post-handshake)
+// Authenticated framing (post-handshake, current protocol version)
 // ---------------------------------------------------------------------
 
 fn hmac256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -738,8 +742,8 @@ async fn do_handshake_server(
         // name, never negotiated down to an older format.
         let msg = format!(
             "authentication failed: unsupported replication protocol version \
-             {proto} (expected {PROTO_VERSION}); protocol v2 is a stop-all \
-             upgrade and old-format peers are refused"
+             {proto} (expected {PROTO_VERSION}); peers on another protocol \
+             version are refused (stop-all upgrade: upgrade every node together)"
         );
         let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(&msg)).await;
         return Err(Error::Repl(msg));
@@ -1274,8 +1278,8 @@ pub(crate) async fn connect_client_on_stream(
     if proto != PROTO_VERSION {
         return Err(Error::Repl(format!(
             "expected replication protocol v{PROTO_VERSION} challenge, got protocol \
-             version {proto}; protocol v2 is a stop-all upgrade and old-format \
-             (v1) peers are refused"
+             version {proto}; peers on another protocol version are refused \
+             (stop-all upgrade: upgrade every node together)"
         )));
     }
     let nonce_server = r.take(32)?.to_vec();
@@ -1374,6 +1378,29 @@ fn ack_payload(node_id: &str, acked: u64, term: u64) -> Vec<u8> {
     w_u64(&mut p, term);
     w_str(&mut p, node_id);
     p
+}
+
+/// Turn an undecodable replication record into a loud, durable refusal.
+///
+/// Replication is a stop-all upgrade (see docs/OPERATIONS.md): a leader
+/// running a newer build writes WAL kinds/payloads an older follower
+/// cannot decode. Skipping such a record would silently diverge the
+/// follower while it keeps ACKing progress. Instead poison this node
+/// (it must not serve as a writable/leader node with divergent data),
+/// print the reason once, and end the session. A restart retries and
+/// refuses again until every node runs the same build.
+fn refuse_undecodable_record(state: &ReplState, e: &crate::Error) -> crate::Error {
+    let reason = format!(
+        "cannot decode a replication record (next seq {}) from the leader: {e}; \
+         the leader writes a format this build cannot read — mixed-version \
+         replication is unsupported (stop every node, upgrade all, then restart)",
+        state.applied_seq().saturating_add(1)
+    );
+    if state.apply_poison().as_deref() != Some(reason.as_str()) {
+        eprintln!("[repl] REFUSING incompatible leader: {reason}");
+        state.poison_apply(reason.clone());
+    }
+    crate::Error::Repl(reason)
 }
 
 fn is_diverged_local(state: &ReplState, snap_seq: u64, snap_term: u64) -> bool {
@@ -1490,7 +1517,16 @@ async fn follower_session(
                     let record = match decode_frame_bytes(&frame_bytes) {
                         Ok(Some(rec)) => rec,
                         Ok(None) => continue,
-                        Err(_) => continue,
+                        Err(e) => {
+                            // A record we cannot decode must NEVER be
+                            // silently skipped: that leaves the follower
+                            // diverged while it keeps ACKing (mixed-version
+                            // leaders write kinds/tags older builds cannot
+                            // read). Refuse loudly, poison this node so it
+                            // cannot be promoted with divergent data, and
+                            // end the session instead of acknowledging.
+                            return Err(refuse_undecodable_record(state, &e));
+                        }
                     };
                     // Divergence: overlapping seq with a different term.
                     if record.seq <= state.applied_seq() {
@@ -1796,7 +1832,7 @@ mod tests {
         assert!(parse_snapshot_manifest(&body).is_err());
     }
 
-    // --- secure framing (protocol v2) --------------------------------
+    // --- secure framing (current protocol version) -------------------
 
     fn key(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -1928,6 +1964,39 @@ mod tests {
         let proof_client = hmac256(b"cluster-secret", &[CLIENT_PROOF_LABEL, &transcript]);
         let proof_server = hmac256(b"cluster-secret", &[SERVER_PROOF_LABEL, &transcript]);
         assert_ne!(proof_client, proof_server);
+    }
+
+    /// A follower that receives a record it cannot decode must refuse
+    /// loudly and durably, never skip it: skipping leaves the follower
+    /// silently diverged while it keeps ACKing the leader. Regression
+    /// for the mixed-version stop-all upgrade rule (OPERATIONS.md).
+    #[test]
+    fn undecodable_record_poisons_node_and_explains_upgrade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(
+            dir.path().to_path_buf(),
+            crate::repl::state::ReplConfig::default(),
+        )
+        .expect("repl state");
+        assert!(state.apply_poison().is_none());
+
+        let decode_err = Error::Repl("unknown record kind 17".into());
+        let err = refuse_undecodable_record(&state, &decode_err);
+        let msg = err.to_string();
+        assert!(msg.contains("cannot decode"), "{msg}");
+        assert!(msg.contains("mixed-version"), "{msg}");
+        assert!(msg.contains("upgrade"), "{msg}");
+        assert!(
+            !state.is_write_allowed(),
+            "poisoned node must refuse writes"
+        );
+
+        let poisoned = state.apply_poison().expect("node poisoned");
+        assert!(poisoned.contains("upgrade"), "{poisoned}");
+        // Repeating the failure keeps the same reason (no reason churn).
+        let again = refuse_undecodable_record(&state, &decode_err).to_string();
+        assert_eq!(again, msg);
+        assert_eq!(state.apply_poison().as_deref(), Some(poisoned.as_str()));
     }
 
     #[test]
