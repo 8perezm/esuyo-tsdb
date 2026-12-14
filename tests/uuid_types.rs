@@ -298,16 +298,17 @@ fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, 
 }
 
 /// WAL records carrying UUID columns encode/decode byte-exactly and
-/// replay positionally on a replica. The protocol is bumped to v4 so
+/// replay positionally on a replica. The protocol is bumped (now v5) so
 /// an older follower refuses the handshake instead of skipping the
 /// UUID records and diverging.
 #[test]
 fn wal_uuid_roundtrip_replica_apply_and_protocol_version() {
-    assert_eq!(
-        esuyo_tsdb::repl::net::PROTO_VERSION,
-        4,
-        "old followers must refuse UUID WAL records"
-    );
+    const {
+        assert!(
+            esuyo_tsdb::repl::net::PROTO_VERSION >= 4,
+            "old followers must refuse UUID WAL records"
+        );
+    }
 
     // 1. WAL encode/decode round trip.
     let dir = tempfile::tempdir().expect("tempdir");

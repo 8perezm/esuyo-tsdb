@@ -356,18 +356,19 @@ fields such as `synced_seq` and `needs_snapshot`, `.seq` sequence
 high-water files, `.deleted` pointers / bitmaps and `.layout`
 descriptors, new WAL record kinds (DELETE commit 17, sequence
 allocation 18, explicit `setval` 19, compression layout event 20,
-vacuum layout event 21), numeric data tags (8–10) and
-the UUID column data tag 12 (replication protocol v4; older peers are
-refused at handshake), cluster generations, and Raft state. A data directory is
-**not** version-stamped as a whole; the rules below come from each
-reader accepting the older spellings of every file it opens.
+vacuum layout event 21, UPDATE commit 22), numeric data tags (8–10) and
+the UUID column data tag 12 (replication protocol v5; older peers are
+refused at handshake), cluster generations, and Raft state. This build also
+stamps every `.schema` file with an `ESUYO-FORMAT-<n>` on-disk format
+marker; a marker this build cannot read is a hard refusal. See
+`UPGRADING.md` for the exact stop-all procedure.
 
 ### Direction of compatibility
 
 | Operation | Result |
 |---|---|
 | New binary opens an **old** data directory | **Supported.** All old spellings are read and no rewrite is performed (schema v1/v2-without-typmod, WAL frames v1/v2, old record kinds/tags, old `.repl_state` without the new fields, absent `.seq`/`.deleted`/`.layout`). Rows compare equal and the new build keeps writing. |
-| Old binary opens a **new** data directory | **Unsupported (no downgrade).** New schema lines, typmods, record kinds and data tags fail to decode. Do not restore a new-build backup into an old build. |
+| Old binary opens a **new** data directory | **Refused (no downgrade).** The v2 `.schema` format marker is not a valid column line for a v1 reader, so the table is skipped/refused rather than read with stale UPDATE values. Do not restore a new-build backup into an old build. |
 | New leader + new follower, or old leader + old follower | **Supported** (same protocol version). |
 | Old leader + new follower | **Refused at the replication handshake** (protocol version mismatch); the reverse is refused the same way. |
 
@@ -378,7 +379,8 @@ reader accepting the older spellings of every file it opens.
    skipped WAL records they could not decode and drifted apart while
    still ACKing progress, and v3 peers cannot decode the UUID column
    data tag 12 or default schema tag 11, so the transport now bumps to
-   protocol v4 and refuses an older peer at the handshake with an error
+   protocol v5 (adding record kinds 20/21/22) and refuses an older peer
+   at the handshake with an error
    naming the expected version. A refusal is deliberate — do not
    "work around" it by running mixed versions.
 2. Upgrade all binaries to the same build.

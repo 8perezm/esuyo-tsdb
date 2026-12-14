@@ -8,7 +8,10 @@
 use std::fs;
 use std::path::Path;
 
-use esuyo_tsdb::{parse_schema_file_text, Batch, ColumnData, ColumnType, Database, Date};
+use esuyo_tsdb::{
+    disk_format_marker_line, format_schema_with_header, parse_schema_file_text, Batch, ColumnData,
+    ColumnDef, ColumnType, Database, Date, DISK_FORMAT_VERSION,
+};
 
 /// Write a minimal pre-v2 data directory: one `name:type` line per column,
 /// no `#table`/`#version` headers and no typmods, exactly as early builds
@@ -118,5 +121,81 @@ fn repl_state_missing_new_fields_defaults_to_full_replay() {
     assert!(
         state.is_write_allowed(),
         "a persisted leader stays writable"
+    );
+}
+
+#[test]
+fn current_disk_format_marker_roundtrips() {
+    // Every `.schema` file written by this build declares the on-disk
+    // format. A directory without the marker (written by an older
+    // build) is still accepted as format 1 — see the tests above.
+    let schema = vec![
+        ColumnDef::new("ts", ColumnType::Timestamp).expect("def"),
+        ColumnDef::new("px", ColumnType::Float).expect("def"),
+    ];
+    let text = format_schema_with_header(&schema, 42, 7);
+    assert!(text.starts_with(&format!("{}\n", disk_format_marker_line())));
+    assert!(text.contains("#table 42\n#version 7\n"));
+
+    let parsed = parse_schema_file_text(&text).expect("marked schema parses");
+    assert_eq!(parsed.table_id, Some(42));
+    assert_eq!(parsed.version, 7);
+    assert_eq!(parsed.columns.len(), 2);
+    assert_eq!(parsed.columns[1].ty, ColumnType::Float);
+    assert_eq!(DISK_FORMAT_VERSION, 2);
+}
+
+#[test]
+fn future_disk_format_is_refused_with_clear_message() {
+    // A build that writes a format we cannot decode must be refused,
+    // never guessed at: the UPDATE overlay (kind 22) that a v1 binary
+    // silently ignored is exactly the failure this marker prevents.
+    let text = format!(
+        "ESUYO-FORMAT-{}-REQUIRES-NEWER\n\
+         #version 1\nts:timestamp\npx:float\n",
+        DISK_FORMAT_VERSION + 1
+    );
+    let err = parse_schema_file_text(&text).expect_err("future format must be refused");
+    let msg = err.to_string();
+    assert!(msg.contains("unsupported on-disk format"), "{msg}");
+    assert!(
+        msg.contains(&format!("version {}", DISK_FORMAT_VERSION + 1)),
+        "{msg}"
+    );
+    assert!(msg.contains("upgrade all binaries"), "{msg}");
+}
+
+#[test]
+fn future_disk_format_directory_cannot_be_read() {
+    // End-to-end: even when the data directory opens far enough to
+    // enumerate partitions, its table cannot be read as a healthy one.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    write_old_dir(&root);
+    let schema_path = root.join("2026.12.11/t/.schema");
+    fs::write(
+        &schema_path,
+        format!(
+            "ESUYO-FORMAT-{}-REQUIRES-NEWER\nts:timestamp\nsym:symbol\npx:float\n",
+            DISK_FORMAT_VERSION + 1
+        ),
+    )
+    .expect("future marker");
+    let db = Database::open(&root).expect("directory open still reports the table");
+    let err = db.table("t").expect_err("table must not be readable");
+    let msg = err.to_string();
+    assert!(msg.contains("unsupported on-disk format"), "{msg}");
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn replication_protocol_covers_layout_record_kinds() {
+    // v4 peers cannot decode record kinds 20/21/22; the handshake must
+    // demand v5 so a mixed-version session never starts (Raft uses the
+    // same Challenge/Hello/Welcome handshake).
+    assert_eq!(
+        esuyo_tsdb::repl::net::PROTO_VERSION,
+        5,
+        "bump PROTO_VERSION whenever a new WAL kind/tag is added"
     );
 }
