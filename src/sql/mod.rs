@@ -146,6 +146,10 @@ pub struct Engine {
     pub(crate) tx_rebuild_lock: std::sync::Mutex<()>,
     /// Resolved-tx outcomes (design §5.3), pruned on take.
     pub(crate) tx_outcomes: std::sync::Mutex<tx::TxOutcomes>,
+    /// Open chunked replicated DELETEs (DeleteBegin/Chunk staging;
+    /// invisible until DeleteCommitMarker). Feeds the same blocked
+    /// watermark as COPY transactions.
+    pub(crate) delete_registry: std::sync::Mutex<tx::DeleteRegistry>,
     /// Write ban (atomic-COPY commit rollback failure): when a
     /// commit byte-move fails AND rolling touched partitions back
     /// to their allocated starts also fails, the physical state is
@@ -184,6 +188,7 @@ impl Engine {
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
             tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
+            delete_registry: std::sync::Mutex::new(tx::DeleteRegistry::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
@@ -222,6 +227,7 @@ impl Engine {
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
             tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
+            delete_registry: std::sync::Mutex::new(tx::DeleteRegistry::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,

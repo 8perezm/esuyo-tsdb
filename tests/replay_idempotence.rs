@@ -347,7 +347,9 @@ fn replay_every_suffix_is_idempotent() {
                 RecordKind::Batch { .. }
                 | RecordKind::TxBegin { .. }
                 | RecordKind::TxCommit { .. } => "COPY",
-                RecordKind::DeleteCommit { .. } => "DELETE",
+                RecordKind::DeleteCommit { .. }
+                | RecordKind::DeleteBegin { .. }
+                | RecordKind::DeleteCommitMarker { .. } => "DELETE",
                 _ => "other",
             };
             covered.insert(label);

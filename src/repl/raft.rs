@@ -182,8 +182,8 @@ impl RaftProfileTimer {
 use super::log::Wal;
 use super::net;
 use super::record::{
-    decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind, KIND_BATCH, KIND_NOOP,
-    KIND_RAFT_MEMBERSHIP, KIND_SEQ_SETVAL,
+    decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind, KIND_BATCH,
+    KIND_DELETE_ABORT, KIND_NOOP, KIND_RAFT_MEMBERSHIP,
 };
 use super::state::{RaftStatusInfo, ReplState, Role};
 use crate::error::{Error, Result};
@@ -787,7 +787,7 @@ fn raw_frame_to_entry(frame: &[u8], expected_seq: u64, meta: &RaftMeta) -> Optio
     // path rejects those at `decode_payload`; refuse them here too so a
     // bad frame never leaves the leader as a Raft entry (where the
     // failure would surface on every follower instead).
-    if kind_byte == 0 || kind_byte > KIND_SEQ_SETVAL {
+    if kind_byte == 0 || kind_byte > KIND_DELETE_ABORT {
         return None;
     }
     let log_id = make_log_id(term, meta.leader_node(term), seq.saturating_sub(1));
@@ -3503,6 +3503,33 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     return;
                 }
                 let rx = match rt.pipeline_submit(vec![RecordKind::TxAbort { txid }]) {
+                    Ok(rx) => rx,
+                    Err(_) => {
+                        all_ok = false;
+                        continue;
+                    }
+                };
+                match rt.await_pipeline_reply(rx) {
+                    Ok(idx) => {
+                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
+                            all_ok = false;
+                        }
+                    }
+                    Err(_) => all_ok = false,
+                }
+            }
+            // Orphaned chunked DELETEs from the previous term likewise:
+            // abort unless this node is actively shipping one.
+            let del_orphans: Vec<u64> = engine
+                .open_delete_ids_snapshot()
+                .into_iter()
+                .filter(|txid| !engine.delete_has_live_frontend(*txid))
+                .collect();
+            for txid in del_orphans {
+                if rt.ensure_leader_for_write().is_err() {
+                    return;
+                }
+                let rx = match rt.pipeline_submit(vec![RecordKind::DeleteAbort { txid }]) {
                     Ok(rx) => rx,
                     Err(_) => {
                         all_ok = false;

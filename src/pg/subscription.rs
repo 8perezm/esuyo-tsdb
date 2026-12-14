@@ -712,6 +712,7 @@ fn entry_row_count(entry: &RecordKind, plan: &Plan, seq: u64) -> u64 {
             table, partitions, ..
         } if plan.matches(table, seq) => partitions.iter().map(|p| p.row_count).sum(),
         RecordKind::DeleteCommit { table, .. } if plan.matches(table, seq) => 1,
+        RecordKind::DeleteCommitMarker { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
             if event_matches(plan, table, seq) =>
         {
@@ -753,7 +754,7 @@ fn decode_entry(
                 }
             }
         }
-        RecordKind::DeleteCommit { table, .. } => {
+        RecordKind::DeleteCommit { table, .. } | RecordKind::DeleteCommitMarker { table, .. } => {
             if plan.matches(table, seq) {
                 emit_control(
                     'D',

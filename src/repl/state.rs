@@ -952,7 +952,11 @@ impl ReplState {
             RecordKind::TxBegin { txid, .. }
             | RecordKind::TxChunk { txid, .. }
             | RecordKind::TxCommit { txid, .. }
-            | RecordKind::TxAbort { txid } => g.settled_txs.contains(txid),
+            | RecordKind::TxAbort { txid }
+            | RecordKind::DeleteBegin { txid, .. }
+            | RecordKind::DeleteChunk { txid, .. }
+            | RecordKind::DeleteCommitMarker { txid, .. }
+            | RecordKind::DeleteAbort { txid } => g.settled_txs.contains(txid),
             _ => true,
         }
     }

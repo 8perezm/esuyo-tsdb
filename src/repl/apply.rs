@@ -116,6 +116,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::AlterTable { table: name, .. }
         | RecordKind::RepairPartitions { table: name, .. }
         | RecordKind::DeleteCommit { table: name, .. }
+        | RecordKind::DeleteBegin { table: name, .. }
+        | RecordKind::DeleteCommitMarker { table: name, .. }
         | RecordKind::CompressPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
         | RecordKind::TxCommit { table: name, .. } => out.push(name),
@@ -136,6 +138,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::SeqSetVal { .. }
         | RecordKind::TxChunk { .. }
         | RecordKind::TxAbort { .. }
+        | RecordKind::DeleteChunk { .. }
+        | RecordKind::DeleteAbort { .. }
         | RecordKind::RaftMembership { .. } => {}
     }
 }
@@ -341,7 +345,10 @@ impl crate::Engine {
         if self.writes_banned()
             && !matches!(
                 &record.kind,
-                RecordKind::Noop | RecordKind::TermStart { .. } | RecordKind::TxAbort { .. }
+                RecordKind::Noop
+                    | RecordKind::TermStart { .. }
+                    | RecordKind::TxAbort { .. }
+                    | RecordKind::DeleteAbort { .. }
             )
         {
             return Err(self.write_ban_error());
@@ -530,7 +537,10 @@ impl crate::Engine {
             .iter()
             .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
         if removes_a_table_name(&record.kind)
-            || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+            || matches!(
+                &record.kind,
+                RecordKind::DeleteCommit { .. } | RecordKind::DeleteCommitMarker { .. }
+            )
             || vacuumed
         {
             self.checkpoint_applied()?;
@@ -590,6 +600,14 @@ impl crate::Engine {
                         open.remove(txid);
                         settled.insert(*txid);
                     }
+                    RecordKind::DeleteBegin { txid, table, .. } => {
+                        open.insert(*txid, table.clone());
+                    }
+                    RecordKind::DeleteCommitMarker { txid, .. }
+                    | RecordKind::DeleteAbort { txid } => {
+                        open.remove(txid);
+                        settled.insert(*txid);
+                    }
                     other => {
                         let Some(name) = removed_table_name(other) else {
                             continue;
@@ -599,6 +617,7 @@ impl crate::Engine {
                             if gone {
                                 settled.insert(*txid);
                                 self.discard_tx_of_removed_table(*txid, name);
+                                self.discard_delete_of_removed_table(*txid);
                             }
                             !gone
                         });
@@ -1153,6 +1172,48 @@ impl crate::Engine {
             } => {
                 self.apply_delete_commit(*txid, table, *schema_version, partitions, record_seq)?;
             }
+            RecordKind::DeleteBegin {
+                txid,
+                table,
+                schema_version,
+                now_ns,
+                partitions,
+            } => {
+                self.apply_delete_begin(
+                    record_seq,
+                    *txid,
+                    table,
+                    *schema_version,
+                    *now_ns,
+                    partitions,
+                )?;
+            }
+            RecordKind::DeleteChunk {
+                txid,
+                date,
+                offset,
+                bytes,
+            } => {
+                self.apply_delete_chunk(record_seq, *txid, *date, *offset, bytes)?;
+            }
+            RecordKind::DeleteCommitMarker {
+                txid,
+                table,
+                schema_version,
+                now_ns: _,
+                partitions,
+            } => {
+                self.apply_delete_commit_marker(
+                    *txid,
+                    table,
+                    *schema_version,
+                    partitions,
+                    record_seq,
+                )?;
+            }
+            RecordKind::DeleteAbort { txid } => {
+                self.apply_delete_abort(*txid)?;
+            }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
             }
@@ -1179,6 +1240,85 @@ impl crate::Engine {
             }
         }
         Error::CorruptLog(reason.to_string())
+    }
+
+    /// Apply one chunked `DeleteCommitMarker`: assemble each
+    /// partition's bitmap from the staging fed by `DeleteBegin` /
+    /// `DeleteChunk` records, then run the exact legacy
+    /// `DeleteCommit` publish for it. Staging is dropped (and the
+    /// blocked watermark released) only after a successful publish,
+    /// so a fence/error leaves the delete open for snapshot resync.
+    /// A marker for an already-resolved txid is a duplicate-delivery
+    /// no-op (staging was dropped by the first apply).
+    fn apply_delete_commit_marker(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[super::record::DeletePartitionMeta],
+        record_seq: u64,
+    ) -> Result<()> {
+        // (The AFTER_LOG fault checkpoint fires inside apply_delete_commit.)
+        let Some(staging) = self.peek_delete_staging(txid) else {
+            if self.delete_is_resolved(txid) {
+                // Duplicate marker: advance the subscription watermark
+                // past this seq like a fully-duplicate DeleteCommit.
+                if let Ok(handle) = self.lookup_table(table) {
+                    handle.publish_deleted_batch_at(&[], record_seq);
+                }
+                return Ok(());
+            }
+            return Err(Error::LogGap(format!(
+                "DeleteCommitMarker seq {record_seq} for tx {txid} on {table:?} \
+                 without a staged DeleteBegin (snapshot resync required)"
+            )));
+        };
+        if staging.table != table || staging.schema_version != schema_version {
+            return Err(Error::CorruptLog(format!(
+                "DeleteCommitMarker for tx {txid} disagrees with staged begin \
+                 ({} v{}, marker {table:?} v{schema_version})",
+                staging.table, staging.schema_version
+            )));
+        }
+        let mut assembled: Vec<DeletePartitionCommit> = Vec::with_capacity(partitions.len());
+        for meta in partitions {
+            let part = staging.partitions.get(&meta.date).ok_or_else(|| {
+                Error::CorruptLog(format!(
+                    "DeleteCommitMarker tx {txid} names unstaged partition {}",
+                    meta.date
+                ))
+            })?;
+            if part.layout != meta.layout
+                || part.snapshot_end != meta.snapshot_end
+                || part.deleted_count != meta.deleted_count
+                || part.bitmap_len != meta.bitmap_len
+            {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommitMarker tx {txid} partition {} metadata disagrees \
+                     with staged begin",
+                    meta.date
+                )));
+            }
+            if part.received.len() as u64 != meta.bitmap_len {
+                return Err(Error::LogGap(format!(
+                    "DeleteCommitMarker tx {txid} partition {} staged {} of {} \
+                     bitmap bytes (missing DeleteChunk records)",
+                    meta.date,
+                    part.received.len(),
+                    meta.bitmap_len
+                )));
+            }
+            assembled.push(DeletePartitionCommit {
+                date: meta.date,
+                layout: meta.layout,
+                snapshot_end: meta.snapshot_end,
+                deleted_count: meta.deleted_count,
+                bitmap: part.received.clone(),
+            });
+        }
+        self.apply_delete_commit(txid, table, schema_version, &assembled, record_seq)?;
+        self.finish_delete_staging(txid);
+        Ok(())
     }
 
     /// Apply one `DeleteCommit` (DELETE design §8.3). The WAL record is
