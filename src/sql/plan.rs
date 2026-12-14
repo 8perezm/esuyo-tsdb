@@ -850,7 +850,9 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
         }
         "CHAR" | "CHARACTER" | "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR"
         | "TEXT" | "STRING" | "SYMBOL" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" | "NAME"
-        | "BPCHAR" | "JSON" | "JSONB" | "UUID" => SqlType::Text,
+        | "BPCHAR" | "JSON" | "JSONB" => SqlType::Text,
+        // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
+        "UUID" | "GUID" => SqlType::Uuid,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
         | "REGROLE" | "REGNAMESPACE" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" | "DATE" => {
             // regclass/oid values behave as Long in catalog queries;
@@ -2297,6 +2299,9 @@ fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
         | (Symbol, Bool | Short | Int | Long | Real | Float | Symbol | Timestamp | Numeric)
         | (Timestamp, Bool | Short | Int | Real | Float | Symbol | Timestamp | Numeric)
         | (Numeric, Bool | Symbol | Timestamp | Numeric) => false,
+        // UUID has no implicit conversion to or from any other type in
+        // v1 (identity is handled above); such retypes require USING.
+        (Uuid, _) | (_, Uuid) => false,
     }
 }
 
@@ -2837,6 +2842,7 @@ fn eval_alter_default(
             i32::from(numeric_scale(typmod)),
         ))),
         ColumnData::NumericVar(v) => v[0].as_ref().cloned().map(ColumnDefault::Numeric),
+        ColumnData::Uuid(v) => (!v[0].is_null()).then_some(ColumnDefault::Uuid(v[0])),
     })
 }
 
@@ -2920,6 +2926,7 @@ fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
                 | SqlType::Text
                 | SqlType::Null
         ),
+        Uuid => matches!(result, SqlType::Uuid | SqlType::Text | SqlType::Null),
     };
     strict
         || result
@@ -5184,6 +5191,11 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
         || (a == SqlType::Text && b == SqlType::Timestamp)
         || (a == SqlType::Timestamp && b == SqlType::Timestamp)
         || (a == SqlType::Bool && b == SqlType::Bool)
+        || (a == SqlType::Uuid && b == SqlType::Uuid)
+        // PostgreSQL coerces an unknown text literal to uuid in
+        // comparisons (`uuid_col = '...'`).
+        || (a == SqlType::Uuid && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::Uuid)
 }
 
 /// Coerce a text *literal* (an untyped literal in PostgreSQL) to a
@@ -5237,6 +5249,7 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
         // Unknown-typed literal: parsed as unconstrained numeric
         // (the comparison itself is exact; no typmod rounding).
         SqlType::Numeric(_) => Value::Numeric(Decimal::parse(t)?),
+        SqlType::Uuid => Value::Uuid(crate::uuid::Uuid::parse(t)?.checked()?),
         _ => return Ok(expr),
     };
     Ok(Expr::Literal(v))
@@ -5245,6 +5258,15 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
 /// Coerce whichever side of a comparison is a text literal to the
 /// other side's numeric/bool type (see [`coerce_text_literal`]).
 fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
+    // PG coerces an unknown text literal to uuid (and back) in
+    // comparisons; do it at plan time so the executor only ever sees
+    // two uuid values.
+    if left.ty() == SqlType::Uuid && right.ty() == SqlType::Text {
+        return Ok((left, coerce_text_literal(right, SqlType::Uuid)?));
+    }
+    if right.ty() == SqlType::Uuid && left.ty() == SqlType::Text {
+        return Ok((coerce_text_literal(left, SqlType::Uuid)?, right));
+    }
     if comparable(left.ty(), right.ty()) {
         return Ok((left, right));
     }
@@ -7536,6 +7558,10 @@ impl<'a> ExprPlanner<'a> {
             "now" => {
                 arity((0, 0))?;
                 SqlType::Timestamp
+            }
+            "gen_random_uuid" | "gen_random_guid" => {
+                arity((0, 0))?;
+                SqlType::Uuid
             }
             "abs" => {
                 arity((1, 1))?;

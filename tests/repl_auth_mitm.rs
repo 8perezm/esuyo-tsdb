@@ -188,7 +188,10 @@ impl Mitm {
                                 if raw.len() >= 9 && raw[4] == 2 {
                                     let proto =
                                         u32::from_le_bytes(raw[5..9].try_into().unwrap_or([0; 4]));
-                                    secure.store(proto == 3, Ordering::SeqCst);
+                                    secure.store(
+                                        proto == esuyo_tsdb::repl::net::PROTO_VERSION,
+                                        Ordering::SeqCst,
+                                    );
                                 }
                                 if u_write.write_all(&raw).await.is_err() {
                                     break;

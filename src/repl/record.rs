@@ -230,6 +230,10 @@ const TAG_NUMERIC_VAR: u8 = 10;
 /// ALTER_TABLE payloads (the tier is derived from the typmod);
 /// distinct from the numeric *data* tags above.
 const TAG_NUMERIC: u8 = 11;
+/// UUID column data: 16 raw bytes per row in PostgreSQL network field
+/// order (the all-zero value is the NULL sentinel). Tag 12 was chosen
+/// as the next free value; unknown-tag readers fail closed.
+const TAG_UUID: u8 = 12;
 
 #[derive(Debug, Clone)]
 pub enum RecordKind {
@@ -622,6 +626,12 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
                     w_i64(out, x);
                 }
             }
+            ColumnData::Uuid(v) => {
+                w_u8(out, TAG_UUID);
+                for &u in v {
+                    out.extend_from_slice(u.as_bytes());
+                }
+            }
         }
     }
     Ok(rows)
@@ -653,6 +663,9 @@ fn parse_date(r: &mut Reader, what: &str) -> Result<Date> {
 //   6 = Short     [i16 LE]
 //   7 = Int       [i32 LE]
 //   8 = Real      [u32 LE bits]
+//   9 = Numeric   [string]
+//  10 = NextVal   [u64 seq id] (integer-family columns only)
+//  11 = UUID      [16 raw bytes]
 // A default whose value type disagrees with the column type is
 // corruption at both encode and decode.
 
@@ -669,6 +682,8 @@ const DEFAULT_TAG_NUMERIC: u8 = 9;
 /// Serial `nextval` default (design §10.2): `[seq_id u64]`, legal on any
 /// integer-family column (Short/Int/Long).
 const DEFAULT_TAG_NEXTVAL: u8 = 10;
+/// UUID default: 16 raw bytes in PostgreSQL network field order.
+const DEFAULT_TAG_UUID: u8 = 11;
 
 fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
     w_u32(out, schema.len() as u32);
@@ -723,6 +738,10 @@ fn encode_schema_v21(out: &mut Vec<u8>, schema: &[ColumnDef]) -> Result<()> {
                         w_u8(out, DEFAULT_TAG_NUMERIC);
                         w_str(out, &d.to_display_string());
                     }
+                    (ColumnDefault::Uuid(u), ColumnType::Uuid) => {
+                        w_u8(out, DEFAULT_TAG_UUID);
+                        out.extend_from_slice(u.as_bytes());
+                    }
                     (ColumnDefault::NextVal(id), ColumnType::Short)
                     | (ColumnDefault::NextVal(id), ColumnType::Int)
                     | (ColumnDefault::NextVal(id), ColumnType::Long) => {
@@ -774,6 +793,7 @@ fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
             DEFAULT_TAG_INT => Some(ColumnType::Int),
             DEFAULT_TAG_REAL => Some(ColumnType::Real),
             DEFAULT_TAG_NUMERIC => Some(ColumnType::Numeric),
+            DEFAULT_TAG_UUID => Some(ColumnType::Uuid),
             // `NextVal` is legal on any integer-family column; the
             // concrete type is checked against `ty` in the default arm.
             DEFAULT_TAG_NEXTVAL => None,
@@ -806,6 +826,13 @@ fn decode_schema(r: &mut Reader, v21: bool) -> Result<Vec<ColumnDef>> {
                 crate::Decimal::parse(&r.string()?)
                     .map_err(|e| corrupt(format!("bad numeric default: {e}")))?,
             )),
+            DEFAULT_TAG_UUID => {
+                let bytes: [u8; 16] = r
+                    .take(16)?
+                    .try_into()
+                    .map_err(|_| corrupt("bad uuid default in log"))?;
+                Some(ColumnDefault::Uuid(crate::uuid::Uuid::from_bytes(bytes)))
+            }
             DEFAULT_TAG_NEXTVAL => {
                 if !matches!(ty, ColumnType::Short | ColumnType::Int | ColumnType::Long) {
                     return Err(corrupt(format!(
@@ -1214,6 +1241,7 @@ fn type_tag(ty: ColumnType) -> u8 {
         ColumnType::Symbol => TAG_SYMBOL_STR,
         ColumnType::Timestamp => TAG_TIMESTAMP,
         ColumnType::Numeric => TAG_NUMERIC,
+        ColumnType::Uuid => TAG_UUID,
     }
 }
 fn tag_type(tag: u8) -> Result<ColumnType> {
@@ -1227,6 +1255,7 @@ fn tag_type(tag: u8) -> Result<ColumnType> {
         TAG_SYMBOL_STR => ColumnType::Symbol,
         TAG_TIMESTAMP => ColumnType::Timestamp,
         TAG_NUMERIC => ColumnType::Numeric,
+        TAG_UUID => ColumnType::Uuid,
         other => return Err(corrupt(format!("unknown column tag {other}"))),
     })
 }
@@ -1258,7 +1287,7 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
         let tag = r.u8()?;
         // Per-tag minimum bytes/row must also fit what's left.
         let min_per_row = match tag {
-            TAG_NUMERIC_F16 => 16,
+            TAG_NUMERIC_F16 | TAG_UUID => 16,
             TAG_LONG | TAG_FLOAT | TAG_TIMESTAMP | TAG_NUMERIC_F8 => 8,
             TAG_INTEGER | TAG_REAL | TAG_NUMERIC_VAR => 4,
             TAG_SMALLINT => 2,
@@ -1380,6 +1409,17 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                     }
                 }
                 ColumnData::SymbolStr(v)
+            }
+            TAG_UUID => {
+                let mut v = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    let bytes: [u8; 16] = r
+                        .take(16)?
+                        .try_into()
+                        .map_err(|_| corrupt("bad uuid column value in log"))?;
+                    v.push(crate::uuid::Uuid::from_bytes(bytes));
+                }
+                ColumnData::Uuid(v)
             }
             other => return Err(corrupt(format!("unknown column tag {other}"))),
         };
@@ -1833,6 +1873,7 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
             ColumnData::NumericVar(v) => {
                 ColumnData::NumericVar(v.get(skip..).unwrap_or(&[]).to_vec())
             }
+            ColumnData::Uuid(v) => ColumnData::Uuid(v.get(skip..).unwrap_or(&[]).to_vec()),
         })
         .collect()
 }

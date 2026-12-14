@@ -60,6 +60,7 @@ const OID_TIMESTAMP: u32 = 1114;
 const OID_TIMESTAMPTZ: u32 = 1184;
 const OID_DATE: u32 = 1082;
 const OID_NUMERIC: u32 = 1700;
+const OID_UUID: u32 = 2950;
 
 fn is_int_oid(oid: Option<u32>) -> bool {
     matches!(
@@ -599,6 +600,13 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
                 value: sast::Value::SingleQuotedString(text).into(),
                 uses_odbc_syntax: false,
             })
+        }
+        Value::Uuid(u) => {
+            if hint == Some(OID_UUID) {
+                cast_expr(string_value(&u.to_string()), sast::DataType::Uuid)
+            } else {
+                string_value(&u.to_string())
+            }
         }
     }
 }
@@ -4890,9 +4898,10 @@ fn reorder_rows(
                         ColumnType::Bool => Value::Bool(false),
                         ColumnType::Short | ColumnType::Int | ColumnType::Long => Value::Long(0),
                         ColumnType::Real | ColumnType::Float => Value::Float(0.0),
-                        ColumnType::Numeric | ColumnType::Symbol | ColumnType::Timestamp => {
-                            Value::Null
-                        }
+                        ColumnType::Numeric
+                        | ColumnType::Symbol
+                        | ColumnType::Timestamp
+                        | ColumnType::Uuid => Value::Null,
                     },
                 })
                 .collect()
@@ -4969,6 +4978,7 @@ fn render_column_default(default: &ColumnDefault) -> String {
         }
         ColumnDefault::Symbol(s) => format!("'{}'", s.replace('\'', "''")),
         ColumnDefault::Timestamp(ns) => format!("'{}'", format_timestamp_ns(*ns)),
+        ColumnDefault::Uuid(u) => format!("'{}'::uuid", u),
         ColumnDefault::NextVal(id) => format!("nextval('sequence_{id}')"),
     }
 }
@@ -4988,6 +4998,7 @@ fn pg_type_oid(ty: ColumnType) -> i64 {
         ColumnType::Symbol => 1043,
         ColumnType::Timestamp => 1114,
         ColumnType::Numeric => 1700,
+        ColumnType::Uuid => 2950,
     }
 }
 
@@ -5002,6 +5013,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Symbol => "varchar",
         ColumnType::Timestamp => "timestamp",
         ColumnType::Numeric => "numeric",
+        ColumnType::Uuid => "uuid",
     }
 }
 
@@ -5016,6 +5028,7 @@ fn pg_data_type(ty: ColumnType) -> &'static str {
         ColumnType::Symbol => "character varying",
         ColumnType::Timestamp => "timestamp without time zone",
         ColumnType::Numeric => "numeric",
+        ColumnType::Uuid => "uuid",
     }
 }
 
@@ -5026,6 +5039,7 @@ fn typlen(ty: ColumnType) -> i64 {
         ColumnType::Int | ColumnType::Real => 4,
         ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => 8,
         ColumnType::Symbol | ColumnType::Numeric => -1,
+        ColumnType::Uuid => 16,
     }
 }
 
@@ -5394,7 +5408,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_type ---
-    let builtin_types: [(i64, &str, i64, &str); 15] = [
+    let builtin_types: [(i64, &str, i64, &str); 16] = [
         (16, "bool", 1, "B"),
         (20, "int8", 8, "N"),
         (21, "int2", 2, "N"),
@@ -5410,6 +5424,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (26, "oid", 4, "N"),
         (2205, "regclass", 4, "N"),
         (1700, "numeric", -1, "N"),
+        (2950, "uuid", 16, "U"),
     ];
     defs.push((
         "pg_type".into(),
