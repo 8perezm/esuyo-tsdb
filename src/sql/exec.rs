@@ -4768,13 +4768,23 @@ pub(crate) enum FastCast {
     Numeric,
 }
 
+/// A quoted literal: either a byte range into `FastInsert::sql` (the
+/// common case — no escaping) or an owned, unescaped string. Borrowing
+/// the range avoids one `String` allocation per text literal per
+/// statement (two per trades-style row, 20k for a 10k-row INSERT).
+#[derive(Debug, Clone)]
+pub(crate) enum FastText {
+    Borrowed(usize, usize),
+    Owned(String),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum FastValue {
     Null,
     Bool(bool),
     Long(i64),
     Float(f64),
-    Text(String),
+    Text(FastText),
     Param(usize),
     Cast(Box<FastValue>, FastCast),
 }
@@ -4786,6 +4796,8 @@ pub(crate) struct FastInsert {
     pub rows: Vec<Vec<FastValue>>,
     /// Number of bind parameters (`max $n`, or count of `?`).
     pub param_count: usize,
+    /// Original SQL: backs the borrowed `FastText::Borrowed` ranges.
+    pub sql: String,
 }
 
 struct FastCursor<'a> {
@@ -4900,33 +4912,43 @@ impl<'a> FastCursor<'a> {
     }
 
     /// Plain `'...'` string (already positioned at the opening quote).
-    fn plain_string(&mut self) -> Option<String> {
+    /// A string with no doubled quotes borrows its bytes from the
+    /// statement; only `''` doubling needs an owned, unescaped copy.
+    fn plain_string(&mut self) -> Option<FastText> {
         if self.peek() != Some(b'\'') {
             return None;
         }
         self.pos += 1;
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
+        let start = self.pos;
+        // Scan once for the closing quote and any `''` doubling.
+        let end;
+        let mut doubled = false;
         loop {
             match self.peek()? {
                 b'\'' => {
-                    out.push_str(std::str::from_utf8(&self.b[chunk_start..self.pos]).ok()?);
-                    self.pos += 1;
-                    if self.peek() == Some(b'\'') {
-                        out.push('\'');
-                        self.pos += 1;
-                        chunk_start = self.pos;
+                    if self.peek_at(1) == Some(b'\'') {
+                        doubled = true;
+                        self.pos += 2;
                         continue;
                     }
-                    return Some(out);
+                    end = self.pos;
+                    self.pos += 1;
+                    break;
                 }
                 _ => self.pos += 1,
             }
         }
+        std::str::from_utf8(&self.b[start..end]).ok()?;
+        if !doubled {
+            return Some(FastText::Borrowed(start, end));
+        }
+        // Rare path: rebuild with `''` -> `'`.
+        let out = String::from_utf8_lossy(&self.b[start..end]).replace("''", "'");
+        Some(FastText::Owned(out))
     }
 
     /// `E'...'` string with backslash escapes (positioned just after `E`).
-    fn escape_string(&mut self) -> Option<String> {
+    fn escape_string(&mut self) -> Option<FastText> {
         if self.peek() != Some(b'\'') {
             return None;
         }
@@ -4942,7 +4964,7 @@ impl<'a> FastCursor<'a> {
                         self.pos += 1;
                         continue;
                     }
-                    return Some(out);
+                    return Some(FastText::Owned(out));
                 }
                 b'\\' => {
                     let e = self.peek()?;
@@ -5421,10 +5443,11 @@ pub(crate) fn parse_fast_insert(sql: &str) -> Option<FastInsert> {
         target_columns,
         rows,
         param_count,
+        sql: sql.to_string(),
     })
 }
 
-fn apply_fast_cast(raw: RawScalar<'_>, kind: &FastCast) -> Result<RawScalar<'static>> {
+fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<'a>> {
     if matches!(raw, RawScalar::Null) {
         return Ok(RawScalar::Null);
     }
@@ -5563,17 +5586,21 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
     })
 }
 
-fn eval_fast_value(
-    template: &FastValue,
+fn eval_fast_value<'a>(
+    template: &'a FastValue,
+    sql: &'a str,
     params: &[Value],
     hints: &[Option<u32>],
-) -> Result<RawScalar<'static>> {
+) -> Result<RawScalar<'a>> {
     Ok(match template {
         FastValue::Null => RawScalar::Null,
         FastValue::Bool(b) => RawScalar::Bool(*b),
         FastValue::Long(n) => RawScalar::Long(*n),
         FastValue::Float(f) => RawScalar::Float(*f),
-        FastValue::Text(s) => RawScalar::OwnedText(s.clone()),
+        // Borrow the statement's literal bytes (or the rare unescaped
+        // copy) instead of cloning a String per text field per row.
+        FastValue::Text(FastText::Borrowed(a, b)) => RawScalar::Text(&sql[*a..*b]),
+        FastValue::Text(FastText::Owned(s)) => RawScalar::Text(s.as_str()),
         FastValue::Param(idx) => {
             let value = params.get(*idx).ok_or_else(|| {
                 Error::TypeError(format!(
@@ -5586,7 +5613,7 @@ fn eval_fast_value(
             param_value_to_raw(value, hint)?
         }
         FastValue::Cast(inner, kind) => {
-            let raw = eval_fast_value(inner, params, hints)?;
+            let raw = eval_fast_value(inner, sql, params, hints)?;
             apply_fast_cast(raw, kind)?
         }
     })
@@ -5612,31 +5639,21 @@ fn fast_builder(
     ))
 }
 
-fn push_fast_row(
+fn push_fast_row<'a>(
     builder: &mut PartitionedColumns,
-    template_row: &[FastValue],
+    template_row: &'a [FastValue],
+    sql: &'a str,
     params: &[Value],
     hints: &[Option<u32>],
+    scalars: &mut Vec<RawScalar<'a>>,
 ) -> Result<()> {
-    let mut scalars: Vec<RawScalar<'static>> = Vec::with_capacity(template_row.len());
+    // One scratch Vec for the whole statement: a fresh allocation per
+    // row (1000/10000 rows per INSERT) showed up as pure overhead.
+    scalars.clear();
     for t in template_row {
-        scalars.push(eval_fast_value(t, params, hints)?);
+        scalars.push(eval_fast_value(t, sql, params, hints)?);
     }
-    builder.push_row(
-        &scalars
-            .iter()
-            .map(|s| match s {
-                RawScalar::Null => RawScalar::Null,
-                RawScalar::Bool(b) => RawScalar::Bool(*b),
-                RawScalar::Long(n) => RawScalar::Long(*n),
-                RawScalar::Float(f) => RawScalar::Float(*f),
-                RawScalar::Timestamp(ns) => RawScalar::Timestamp(*ns),
-                RawScalar::Text(t) => RawScalar::Text(t),
-                RawScalar::OwnedText(s) => RawScalar::Text(s.as_str()),
-                RawScalar::Numeric(d) => RawScalar::Numeric(d.clone()),
-            })
-            .collect::<Vec<_>>(),
-    )
+    builder.push_row(scalars)
 }
 
 /// Manual-replication read-only rejection, mirroring the pre-check in
@@ -5676,11 +5693,13 @@ pub(crate) fn try_fast_insert(
     Some((|| {
         check_token(cancel)?;
         let (handle, mut builder) = fast_builder(engine, &parsed)?;
+        let mut scalars: Vec<RawScalar<'_>> =
+            Vec::with_capacity(parsed.rows.first().map_or(0, Vec::len));
         for (ri, row) in parsed.rows.iter().enumerate() {
             if ri & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
-            push_fast_row(&mut builder, row, params, hints)?;
+            push_fast_row(&mut builder, row, &parsed.sql, params, hints, &mut scalars)?;
         }
         let total = builder.total_rows();
         append_partitioned(engine, &handle, builder.take_partitions(), cancel)?;
@@ -5733,6 +5752,8 @@ pub(crate) fn try_execute_insert_many(
             }
         };
         let mut per_execute_rows: Vec<u64> = Vec::with_capacity(param_sets.len());
+        let mut scalars: Vec<RawScalar<'_>> =
+            Vec::with_capacity(parsed.rows.first().map_or(0, Vec::len));
         for (s, params) in param_sets.iter().enumerate() {
             // Cancellation gate between executes (every 32 sets):
             // sets built so far live only in the in-memory
@@ -5771,7 +5792,14 @@ pub(crate) fn try_execute_insert_many(
             let cp = accumulator.checkpoint();
             let mut build_err: Option<Error> = None;
             for row in &parsed.rows {
-                if let Err(e) = push_fast_row(&mut accumulator, row, params, hints) {
+                if let Err(e) = push_fast_row(
+                    &mut accumulator,
+                    row,
+                    &parsed.sql,
+                    params,
+                    hints,
+                    &mut scalars,
+                ) {
                     build_err = Some(e);
                     break;
                 }
