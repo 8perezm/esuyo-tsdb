@@ -5170,7 +5170,11 @@ pub(crate) enum FastValue {
     Default,
     Bool(bool),
     Long(i64),
+    /// N5: `Decimal` canonicalises zero to unsigned, so a literal such as
+    /// `-0.0` needs its sign carried explicitly to store IEEE -0.0 bits.
     Float(f64),
+    /// N5 (D4): a decimal/exponent literal is `numeric`, not float8.
+    Numeric(Decimal),
     Text(FastText),
     Param(usize),
     Cast(Box<FastValue>, FastCast),
@@ -5469,13 +5473,22 @@ impl<'a> FastCursor<'a> {
             .chars()
             .filter(|c| *c != '_')
             .collect();
-        if is_float {
-            raw.parse::<f64>().ok().map(FastValue::Float)
-        } else {
-            match raw.parse::<i64>() {
-                Ok(n) => Some(FastValue::Long(n)),
-                Err(_) => raw.parse::<f64>().ok().map(FastValue::Float),
+        // N5 / D4: mirror `plan::number_literal` so a bare decimal or
+        // exponent literal reaching the fast INSERT template is numeric
+        // (with PG's half-away rounding on integer targets) rather than
+        // float8 (ties-to-even). In-range integers stay `Long`.
+        if !is_float {
+            if let Ok(n) = raw.parse::<i64>() {
+                return Some(FastValue::Long(n));
             }
+        }
+        let d = Decimal::parse(&raw).ok()?;
+        if raw.starts_with('-') && d.is_zero() {
+            // Decimal normalises -0 to +0; preserve the literal's sign so
+            // the stored DOUBLE matches str::parse::<f64> bit-for-bit.
+            Some(FastValue::Float(-0.0))
+        } else {
+            Some(FastValue::Numeric(d))
         }
     }
 
@@ -5986,6 +5999,7 @@ fn eval_fast_value<'a>(
         FastValue::Bool(b) => RawScalar::Bool(*b),
         FastValue::Long(n) => RawScalar::Long(*n),
         FastValue::Float(f) => RawScalar::Float(*f),
+        FastValue::Numeric(d) => RawScalar::Numeric(d.clone()),
         // Borrow the statement's literal bytes (or the rare unescaped
         // copy) instead of cloning a String per text field per row.
         FastValue::Text(FastText::Borrowed(a, b)) => RawScalar::Text(&sql[*a..*b]),
@@ -13925,6 +13939,10 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Long(x) => *x,
                     Value::Float(f) => *f as i64,
+                    // N5: a numeric literal used as e.g. a LEAD/LAG
+                    // default against a float/int window must still
+                    // convert, not silently become NULL.
+                    Value::Numeric(d) => decimal_to_i64_round(d).unwrap_or(LONG_NULL),
                     _ => LONG_NULL,
                 })
                 .collect(),
@@ -13934,6 +13952,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Float(f) => f64::from(*f as f32),
                     Value::Long(x) => f64::from(*x as f32),
+                    Value::Numeric(d) => f64::from(d.to_f64() as f32),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -13943,6 +13962,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 .map(|v| match v {
                     Value::Float(f) => *f,
                     Value::Long(x) => *x as f64,
+                    Value::Numeric(d) => d.to_f64(),
                     _ => f64::NAN,
                 })
                 .collect(),
