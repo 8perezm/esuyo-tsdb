@@ -30,7 +30,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::log::decode_frame_bytes;
+use super::log::{decode_frame_bytes, encode_frame_bytes};
 use super::snapshot::{create_snapshot, SnapshotManifest, SnapshotReceiver};
 use super::state::{ReplState, Role};
 use crate::error::{Error, Result};
@@ -963,24 +963,19 @@ async fn handle_conn(
         // semantics) must never reach a replica. Apply advances wake
         // this loop via the WAL notify (see `apply_log_record_inner`).
         let applied_cap = state.applied_seq();
-        // Ship the stored frame bytes verbatim (one span read per
-        // segment run instead of a per-record open + decode +
-        // re-encode through `read_from`/`encode_frame_bytes`): the
-        // frames on disk are exactly what `append_locked` encoded,
-        // contiguous from `from_seq` while present, and only those
-        // at or below the applied cap may ship (see above).
-        let mut frames = wal
-            .read_range_raw(from_seq, from_seq.saturating_add(127))
-            .unwrap_or_default();
-        let keep = (applied_cap + 1)
-            .saturating_sub(from_seq)
-            .min(frames.len() as u64) as usize;
-        frames.truncate(keep);
-        if !frames.is_empty() {
+        let records: Vec<_> = wal
+            .read_from(from_seq.saturating_sub(1), 128)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.seq <= applied_cap)
+            .collect();
+        if !records.is_empty() {
             let mut payload = Vec::new();
-            w_u32(&mut payload, frames.len() as u32);
-            for bytes in &frames {
-                w_bytes(&mut payload, bytes);
+            w_u32(&mut payload, records.len() as u32);
+            for rec in &records {
+                if let Ok(bytes) = encode_frame_bytes(rec) {
+                    w_bytes(&mut payload, &bytes);
+                }
             }
             if write_secure_frame(&mut write, &mut tx, MSG_ENTRIES, &payload)
                 .await
@@ -988,7 +983,7 @@ async fn handle_conn(
             {
                 break 'outer;
             }
-            from_seq += frames.len() as u64;
+            from_seq = records.last().map(|r| r.seq + 1).unwrap_or(from_seq);
             // Loop immediately: more records may already be queued, and
             // the follower acks each Entries frame right after applying
             // it (handled in the idle wait below).
@@ -1001,11 +996,11 @@ async fn handle_conn(
         let notified = notify.notified();
         tokio::pin!(notified);
         let _ = notified.as_mut().enable();
-        if from_seq <= state.applied_seq()
-            && !wal
-                .read_range_raw(from_seq, from_seq)
-                .unwrap_or_default()
-                .is_empty()
+        if wal
+            .read_from(from_seq.saturating_sub(1), 1)
+            .unwrap_or_default()
+            .first()
+            .is_some_and(|r| r.seq <= state.applied_seq())
         {
             continue 'outer;
         }
