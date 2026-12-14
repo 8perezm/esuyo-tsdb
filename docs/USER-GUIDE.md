@@ -157,7 +157,8 @@ stored rows, so serial ids can be read back in one statement;
 subqueries, CTEs, set operations, expressions, scalar functions,
 aggregates) is in [`README.md`](../README.md#sql).
 
-**Decimal literals are `numeric`, not `double precision`.** A literal
+**Release note (N5, breaking): decimal literals are `numeric`, not
+`double precision`.** A literal
 with a decimal point or exponent (`1.5`, `2e3`) has PostgreSQL's
 `numeric` type (OID 1700), so `SELECT 1.5` is reported as `numeric`
 and arithmetic such as `0.1 + 0.2` is exact. Integers that fit in
@@ -1254,6 +1255,34 @@ each verified against the code/tests on this branch:
   in its own view but never acks (see
   [`docs/RAFT.md`](RAFT.md#known-gaps)); both are safe, both are worth
   knowing before you page anyone.
+
+### Numeric and serial deviations from PostgreSQL
+
+The integer/numeric families follow PostgreSQL's visible semantics except
+for the following deliberate, documented deviations (the consolidated list
+is in [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md#16-deviations-from-postgresql-consolidated),
+§16). Most are already described in
+[Integer, numeric and serial types](#integer-numeric-and-serial-types) and
+[Sequence functions](#sequence-functions-nextval-currval-setval); they are
+collected here so an application porting from PostgreSQL can see them in
+one place.
+
+| # | Deviation | Consequence |
+|---|---|---|
+| 1 | A signed integer type's minimum (`-32768`, `-2147483648`, `i64::MIN`) is the on-disk NULL sentinel | Writing it fails with `22003`; reading such a byte pattern yields NULL |
+| 2 | Float `NaN` stored to a column becomes NULL | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
+| 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** since N6 (variable offset/blob tier, §5.4); the earlier `0A000` rejection is gone |
+| 4 | `sum(real)` accumulates in `f64` and rounds at finalize | Last-bit differences from PG's float4 accumulation |
+| 5 | `stddev`/`variance` over `numeric` compute in `f64`, return `double precision` | PG returns exact `numeric` |
+| 6 | Serial sequences reserve blocks of 1024 and fsync `<data-root>/.seq` per reserve | Larger gaps than PG's default per-session cache on crash/restart; no `CACHE`/`INCREMENT` DDL, no gapless mode; `ADD COLUMN … SERIAL` unsupported |
+| 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
+| 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
+| 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
+
+The fixed-tier scan path (§9.3) compares and sums same-scale
+`NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this
+against `bigint`); cross-scale and variable-tier work materialises an exact
+`Decimal` and is slower.
 
 ## Where to go next
 
