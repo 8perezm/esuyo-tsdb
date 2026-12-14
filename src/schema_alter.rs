@@ -3672,9 +3672,21 @@ pub(crate) fn apply_rename_table_record(
             }
             Ok(())
         }
-        (None, None) => Err(Error::LogGap(format!(
-            "RENAME_TABLE {old_name:?}->{new_name:?}: neither name exists"
-        ))),
+        (None, None) => {
+            // Idempotent replay: neither name exists because the table was
+            // already dropped (or this record is being re-applied after a
+            // DROP). The post-rename state the record describes — no old
+            // name, no new name — already holds, so there is nothing to do.
+            // The other two replay cases ((None, Some) and (Some, Some))
+            // are already no-ops; treating this one as a fatal LogGap
+            // fail-stopped the Raft core of a healthy follower during the
+            // Raft soak (node3, `RENAME_TABLE ... neither name exists`),
+            // leaving it in ServerState::Shutdown with its process and
+            // listeners alive and destroying quorum. A forward SQL rename
+            // of a missing table is rejected by preflight in exec.rs, so
+            // this arm is only reached when applying a committed record.
+            Ok(())
+        }
     }
 }
 
