@@ -68,6 +68,13 @@ pub const KIND_SEQ_ALLOC: u8 = 18;
 /// apply is an absolute set (it may lower the high-water) replayed in log
 /// order — `setval` is an operator action, not a block reservation.
 pub const KIND_SEQ_SETVAL: u8 = 19;
+/// Column-compression layout event (COMPRESSION design §8, kind 20):
+/// compress one closed partition into an encoded generation.
+/// Payload `[table][date][source_desc][expected_desc][suite u32][plan_id u32]`
+/// where a desc is `[epoch u64][body_rows u64][parted_crc u32][body_crc u32][codec_crc u32]`.
+/// Apply verifies the source descriptor, re-encodes deterministically,
+/// and fences on any codec_crc/epoch mismatch (design §8.4).
+pub const KIND_COMPRESS_PARTITION: u8 = 20;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
 /// bound). The COPY frontend (task A3) splits builder flushes to
@@ -269,6 +276,18 @@ pub enum RecordKind {
         table: String,
         date: Date,
     },
+    /// COMPRESSION §8: compress one closed partition. `source_desc`
+    /// is the layout the leader observed; `expected_desc` is the
+    /// layout after the event (epoch+1, codec_crc set). `plan_id`
+    /// carries the expected codec_crc for the fence.
+    CompressPartition {
+        table: String,
+        date: Date,
+        source_desc: LayoutDesc,
+        expected_desc: LayoutDesc,
+        suite: u32,
+        plan_id: u32,
+    },
     /// A whole statement (e.g. a multi-partition INSERT) as one atomic
     /// log record. Entries are applied entry-by-entry, idempotently,
     /// under one write lock on replay.
@@ -405,6 +424,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DeleteCommit { .. } => KIND_DELETE_COMMIT,
         RecordKind::SeqAlloc { .. } => KIND_SEQ_ALLOC,
         RecordKind::SeqSetVal { .. } => KIND_SEQ_SETVAL,
+        RecordKind::CompressPartition { .. } => KIND_COMPRESS_PARTITION,
     }
 }
 
@@ -417,6 +437,24 @@ fn w_u8(out: &mut Vec<u8>, v: u8) {
 }
 fn w_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn w_layout_desc(out: &mut Vec<u8>, desc: &LayoutDesc) {
+    w_u64(out, desc.epoch);
+    w_u64(out, desc.body_rows);
+    w_u32(out, desc.parted_crc);
+    w_u32(out, desc.body_crc);
+    w_u32(out, desc.codec_crc);
+}
+
+fn r_layout_desc(r: &mut Reader) -> Result<LayoutDesc> {
+    Ok(LayoutDesc {
+        epoch: r.u64()?,
+        body_rows: r.u64()?,
+        parted_crc: r.u32()?,
+        body_crc: r.u32()?,
+        codec_crc: r.u32()?,
+    })
 }
 fn w_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -1038,6 +1076,22 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, table);
             w_str(&mut out, &date.to_string());
         }
+        RecordKind::CompressPartition {
+            table,
+            date,
+            source_desc,
+            expected_desc,
+            suite,
+            plan_id,
+        } => {
+            check_name(table)?;
+            w_str(&mut out, table);
+            w_str(&mut out, &date.to_string());
+            w_layout_desc(&mut out, source_desc);
+            w_layout_desc(&mut out, expected_desc);
+            w_u32(&mut out, *suite);
+            w_u32(&mut out, *plan_id);
+        }
         RecordKind::Batch { entries } => {
             if entries.is_empty() {
                 return Err(corrupt("Batch with no entries"));
@@ -1202,6 +1256,14 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                 w_u64(&mut out, part.deleted_count);
                 w_u32(&mut out, part.bitmap.len() as u32);
                 out.extend_from_slice(&part.bitmap);
+            }
+            // COMPRESSION §8.4: trailing codec_crc section, present
+            // only when some partition's layout is compressed.
+            // Old logs have no trailing bytes here and decode as 0.
+            if partitions.iter().any(|part| part.layout.codec_crc != 0) {
+                for part in partitions {
+                    w_u32(&mut out, part.layout.codec_crc);
+                }
             }
         }
         RecordKind::SeqAlloc { seq_id, high_water } => {
@@ -1599,6 +1661,21 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 .map_err(|_| corrupt(format!("bad date in SealPartition: {date_s:?}")))?;
             RecordKind::SealPartition { table, date }
         }
+        KIND_COMPRESS_PARTITION => {
+            let table = r.string()?;
+            check_name(&table)?;
+            let date_s = r.string()?;
+            let date = Date::parse(&date_s)
+                .map_err(|_| corrupt(format!("bad date in CompressPartition: {date_s:?}")))?;
+            RecordKind::CompressPartition {
+                table,
+                date,
+                source_desc: r_layout_desc(&mut r)?,
+                expected_desc: r_layout_desc(&mut r)?,
+                suite: r.u32()?,
+                plan_id: r.u32()?,
+            }
+        }
         KIND_BATCH => {
             let count = r.u32()? as usize;
             if count == 0 || count > 100_000 {
@@ -1804,6 +1881,7 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                     body_rows: r.u64()?,
                     parted_crc: r.u32()?,
                     body_crc: r.u32()?,
+                    codec_crc: 0,
                 };
                 let snapshot_end = r.u64()?;
                 let deleted_count = r.u64()?;
@@ -1815,6 +1893,28 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                     snapshot_end,
                     deleted_count,
                     bitmap,
+                });
+            }
+            // Optional trailing codec_crc section (see encode):
+            // absent in old logs (all zero), else exactly 4×count.
+            if r.remaining() > 0 {
+                if r.remaining() != count.saturating_mul(4) {
+                    return Err(corrupt(format!(
+                        "DeleteCommit trailing codec_crc bytes {} != {}",
+                        r.remaining(),
+                        count.saturating_mul(4)
+                    )));
+                }
+                let mut partitions = partitions;
+                for part in partitions.iter_mut() {
+                    part.layout.codec_crc = r.u32()?;
+                }
+                return Ok(RecordKind::DeleteCommit {
+                    txid,
+                    table,
+                    schema_version,
+                    now_ns,
+                    partitions,
                 });
             }
             RecordKind::DeleteCommit {
@@ -2443,5 +2543,103 @@ mod tests {
             RecordKind::Append { columns, .. } => assert_eq!(columns.len(), 1),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn compress_partition_record_roundtrips() {
+        let date = Date::parse("2026.12.11").expect("date");
+        let source = LayoutDesc {
+            epoch: 3,
+            body_rows: 100,
+            parted_crc: 0x1111_2222,
+            body_crc: 0x3333_4444,
+            codec_crc: 0,
+        };
+        let mut expected = source;
+        expected.epoch = 4;
+        expected.codec_crc = 0xdead_beef;
+        let kind = RecordKind::CompressPartition {
+            table: "trades".to_string(),
+            date,
+            source_desc: source,
+            expected_desc: expected,
+            suite: 1,
+            plan_id: 0xdead_beef,
+        };
+        assert_eq!(kind_byte_of(&kind), KIND_COMPRESS_PARTITION);
+        assert_eq!(KIND_COMPRESS_PARTITION, 20);
+        let payload = encode_payload(&kind).expect("encode");
+        let decoded = decode_payload(KIND_COMPRESS_PARTITION, &payload).expect("decode");
+        assert_eq!(format!("{decoded:?}"), format!("{kind:?}"));
+        // Truncated/forged payloads are errors, never panics.
+        assert!(decode_payload(KIND_COMPRESS_PARTITION, &payload[..payload.len() - 3]).is_err());
+        let mut forged = payload.clone();
+        forged[0] = 0xff; // corrupts the length-prefixed table name
+        assert!(decode_payload(KIND_COMPRESS_PARTITION, &forged)
+            .map(|k| format!("{k:?}") != format!("{kind:?}"))
+            .unwrap_or(true));
+    }
+
+    #[test]
+    fn delete_commit_codec_crc_trailing_section_roundtrips_and_old_logs_decode_zero() {
+        let date = Date::parse("2026.12.11").expect("date");
+        let layout = LayoutDesc {
+            epoch: 2,
+            body_rows: 50,
+            parted_crc: 0xaaaa,
+            body_crc: 0xbbbb,
+            codec_crc: 0xcafe_1234,
+        };
+        let kind = RecordKind::DeleteCommit {
+            txid: 9,
+            table: "trades".to_string(),
+            schema_version: 1,
+            now_ns: 123,
+            partitions: vec![DeletePartitionCommit {
+                date,
+                layout,
+                snapshot_end: 50,
+                deleted_count: 3,
+                bitmap: vec![0b1010, 0],
+            }],
+        };
+        let payload = encode_payload(&kind).expect("encode");
+        let decoded = decode_payload(KIND_DELETE_COMMIT, &payload).expect("decode");
+        assert_eq!(format!("{decoded:?}"), format!("{kind:?}"));
+
+        // Old-style payload (no trailing section) decodes codec_crc 0:
+        // strip the final 4 bytes (the single trailing codec_crc).
+        let old_payload = &payload[..payload.len() - 4];
+        match decode_payload(KIND_DELETE_COMMIT, old_payload).expect("old decode") {
+            RecordKind::DeleteCommit { partitions, .. } => {
+                assert_eq!(partitions[0].layout.codec_crc, 0);
+                assert_eq!(partitions[0].layout.epoch, 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // A raw (codec_crc == 0) commit encodes no trailing section.
+        let mut raw_layout = layout;
+        raw_layout.codec_crc = 0;
+        let raw_kind = RecordKind::DeleteCommit {
+            txid: 9,
+            table: "trades".to_string(),
+            schema_version: 1,
+            now_ns: 123,
+            partitions: vec![DeletePartitionCommit {
+                date,
+                layout: raw_layout,
+                snapshot_end: 50,
+                deleted_count: 3,
+                bitmap: vec![0b1010, 0],
+            }],
+        };
+        let raw_payload = encode_payload(&raw_kind).expect("encode raw");
+        let decoded_raw = decode_payload(KIND_DELETE_COMMIT, &raw_payload).expect("decode raw");
+        assert_eq!(format!("{decoded_raw:?}"), format!("{raw_kind:?}"));
+        // Trailing garbage that is not a whole 4×count section errors.
+        let mut garbage = raw_payload.clone();
+        garbage.extend_from_slice(&[1, 2]);
+        assert!(decode_payload(KIND_DELETE_COMMIT, &garbage).is_err());
     }
 }

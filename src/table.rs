@@ -1561,6 +1561,58 @@ impl Table {
         Ok(outcome)
     }
 
+    /// Flush + drop `date`'s writer and return `(partition_root,
+    /// schema)` for a lock-free compression build (COMPRESSION §6):
+    /// the caller runs `compress_partition_dir` WITHOUT holding the
+    /// table lock, passing the commit lock as the publish lock so
+    /// INSERTs keep flowing during encoding.
+    pub(crate) fn prepare_compress(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
+        self.ensure_writable()?;
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        let was_dirty: bool;
+        {
+            let mut writers = crate::lock(&self.writers);
+            was_dirty = writers.take_dirty(date);
+            if let Some(mut writer) = writers.remove(date) {
+                writer.sync_all()?;
+            }
+        }
+        if was_dirty {
+            self.sync_partition_files(date)?;
+        }
+        Ok((root, self.schema.clone()))
+    }
+
+    /// Source layout descriptor for a compress of `date`, or `None`
+    /// when the live generation is already compressed. Eligibility
+    /// failures (open partition, live tombstone) are errors.
+    pub(crate) fn compress_source_desc(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        crate::compression::check_compressible(&root, &self.schema, true)
+    }
+
+    /// Current layout descriptor of `date`'s partition.
+    pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
+        crate::partition::current_layout_desc(&self.partition_path(date))
+    }
+
     /// Convenience wrapper around [`Table::append`] taking raw column vectors.
     pub fn append_columns(&mut self, date: Date, columns: Vec<ColumnData>) -> Result<usize> {
         self.append(date, crate::types::Batch::new(columns))

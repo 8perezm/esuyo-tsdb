@@ -551,3 +551,94 @@ fn codec_ids_and_flags_are_stable() {
     assert!(ColumnFlags::from_bits(4).is_err());
     assert_eq!(codec_crc("abc", &[b"x", b"y"]), crc32c(b"abcxy"));
 }
+
+/// Allocation-order hardening: a huge manifest row count beside a small
+/// valid container must fail by cross-check, not by attempting a huge
+/// allocation first (both decode paths).
+#[test]
+fn decode_rejects_huge_manifest_rows_against_small_container() {
+    let raw = words_to_raw(&[7u128; 8], 8);
+    let container = encode_with_codec(CodecId::Const, 65_536, 8, &raw, None).expect("encode const");
+    for huge in [u64::MAX / 8, 1u64 << 40, 9] {
+        assert!(
+            matches!(
+                decode_column(CodecId::Const, 8, huge, &container),
+                Err(crate::Error::CorruptColumnFile(_))
+            ),
+            "sequential decode must reject manifest rows {huge}"
+        );
+        assert!(
+            matches!(
+                decode_column_parallel(CodecId::Const, 8, huge, &container),
+                Err(crate::Error::CorruptColumnFile(_))
+            ),
+            "parallel decode must reject manifest rows {huge}"
+        );
+    }
+    // Equal-but-absurd counts still cross-check (container disagrees).
+    assert!(decode_column(CodecId::Const, 8, 0, &container).is_err());
+}
+
+/// A container forged with a huge declared row count but a directory too
+/// small to justify it is rejected at parse, before any allocation.
+#[test]
+fn container_rejects_huge_declared_rows_with_tiny_directory() {
+    let raw = words_to_raw(&[7u128; 8], 8);
+    let mut container =
+        encode_with_codec(CodecId::Const, 65_536, 8, &raw, None).expect("encode const");
+    // Header row_count at offset 16 (u64), block_rows at 24.
+    container[16..24].copy_from_slice(&((1u64 << 48).to_le_bytes()));
+    assert!(Container::parse(&container).is_err());
+    assert!(decode_column(CodecId::Const, 8, 1u64 << 48, &container).is_err());
+    assert!(decode_column_parallel(CodecId::Const, 8, 1u64 << 48, &container).is_err());
+}
+
+/// Forged-CRC bit-width: take a valid BITPACK_FOR block, widen its declared
+/// bit width beyond `8×width` (recomputing block + directory CRCs so the
+/// forgery passes framing), and require a loud decode error, not a panic
+/// or silently masked garbage presented as valid.
+#[test]
+fn decode_rejects_forged_bit_width_beyond_type_width() {
+    let words: Vec<u128> = (0..64).map(|i| i as u128).collect();
+    let raw = words_to_raw(&words, 2);
+    let mut container =
+        encode_with_codec(CodecId::BitPackFor, 65_536, 2, &raw, None).expect("encode bitpack");
+    // Locate the single block via the directory and widen the declared
+    // bit width (u16 after the `width`-byte bias; see bitpack.rs) to 200,
+    // beyond the decoder's 128 maximum, then re-forge the block CRC in
+    // the first directory entry so framing passes and only the codec's
+    // own validation can reject it.
+    let parsed = Container::parse(&container).expect("parse valid container");
+    let entry = parsed.blocks()[0];
+    container[entry.offset + 2] = 200;
+    container[entry.offset + 3] = 0;
+    let crc = crc32c(&container[entry.offset..entry.offset + entry.len]);
+    container[64 + 16..64 + 20].copy_from_slice(&crc.to_le_bytes());
+    let result = decode_column(CodecId::BitPackFor, 2, 64, &container);
+    let result_par = decode_column_parallel(CodecId::BitPackFor, 2, 64, &container);
+    assert!(
+        result.is_err(),
+        "forged bit width must error, got {result:?}"
+    );
+    assert!(result_par.is_err(), "parallel forged bit width must error");
+}
+
+/// Trailing garbage after the last block (with the container otherwise
+/// valid) is damage and must be rejected at parse.
+#[test]
+fn container_rejects_trailing_bytes() {
+    let raw = words_to_raw(&[3u128; 16], 4);
+    let mut container =
+        encode_with_codec(CodecId::Const, 65_536, 4, &raw, None).expect("encode const");
+    container.extend_from_slice(&[1, 2, 3, 4, 5]);
+    assert!(Container::parse(&container).is_err());
+    assert!(decode_column(CodecId::Const, 4, 16, &container).is_err());
+    // A flipped payload byte breaks the block CRC.
+    let mut flipped =
+        encode_with_codec(CodecId::Const, 65_536, 4, &raw, None).expect("encode const");
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    // Padding bytes at the tail are zero by construction; flipping a
+    // non-padding byte must fail, flipping padding must also fail.
+    assert!(decode_column(CodecId::Const, 4, 16, &flipped).is_err());
+}

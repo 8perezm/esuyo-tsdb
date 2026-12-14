@@ -1,0 +1,459 @@
+//! `COMPRESS TABLE` SQL + manual-replication convergence
+//! (COMPRESSION design §6/§8, steps 2 and 4): a closed partition
+//! compresses into an encoded generation, queries answer identically
+//! before/after (and after reopen), open partitions refuse, and a
+//! follower replaying the leader WAL (kind 20) converges to the
+//! same codec_crc descriptor.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use esuyo_tsdb::repl::state::Role;
+use esuyo_tsdb::{
+    Date, Engine, EngineOptions, LogRecord, QueryResult, RecordKind, ReplConfig, ReplState,
+};
+
+fn ok(engine: &Engine, sql: &str) -> QueryResult {
+    engine
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("statement failed: {sql}\nerror: {e}"))
+}
+
+fn tag_of(result: &QueryResult) -> (String, u64) {
+    match result {
+        QueryResult::Command { tag, rows_affected } => (tag.clone(), *rows_affected),
+        other => panic!("expected command result, got {other:?}"),
+    }
+}
+
+fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+    match ok(engine, sql) {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("expected rows for {sql}, got {other:?}"),
+    }
+}
+
+fn seed_day(engine: &Engine, day: u32, rows: usize) {
+    // Two batches of deterministic rows (delta-like timestamps,
+    // repeated symbols, a NULL every 997 rows).
+    for start in (0..rows).step_by(500) {
+        let end = (start + 500).min(rows);
+        let mut values = String::new();
+        for i in start..end {
+            let sec = i % 60;
+            let min = (i / 60) % 60;
+            let px = if i % 997 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("{:.2}", 100.0 + (i % 100) as f64 * 0.01)
+            };
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('2026-12-{day:02} 10:{min:02}:{sec:02}', 'S{}', {}, {})",
+                i % 37,
+                px,
+                (i % 1000) as i64 - 500
+            ));
+        }
+        ok(engine, &format!("INSERT INTO t VALUES {values}"));
+    }
+}
+
+fn live_gen(root: &Path, date: &str, table: &str) -> PathBuf {
+    let part = root.join(date).join(table);
+    let current = std::fs::read_to_string(part.join("CURRENT"))
+        .expect("CURRENT marker")
+        .trim()
+        .to_string();
+    part.join(current)
+}
+
+fn has_manifest(root: &Path, date: &str) -> bool {
+    live_gen(root, date, "t").join(".compression").is_file()
+}
+
+fn layout_codec_crc(root: &Path, date: &str) -> Option<u32> {
+    let part = root.join(date).join("t");
+    let text = std::fs::read_to_string(part.join(".layout")).ok()?;
+    let mut it = text.split_whitespace();
+    if it.next()? != "v2" {
+        return None;
+    }
+    let _epoch = it.next()?;
+    let _body = it.next()?;
+    let _parted = it.next()?;
+    let _body_crc = it.next()?;
+    u32::from_str_radix(it.next()?, 16).ok()
+}
+
+const SELECT_ALL: &str = "SELECT ts, sym, px, n FROM t ORDER BY ts, sym, n";
+
+#[test]
+fn compress_table_sql_round_trip_and_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (before, after, reopened) = {
+        let engine = Engine::open(&root).expect("open");
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+        );
+        seed_day(&engine, 11, 3000);
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine.close_partition("t", date).expect("close");
+
+        let before = text_rows(&engine, SELECT_ALL);
+        assert_eq!(before.len(), 3000);
+
+        let (tag, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+        assert_eq!(tag, "COMPRESS TABLE");
+        assert_eq!(affected, 1);
+        assert!(has_manifest(&root, "2026.12.11"), "manifest must exist");
+        assert!(layout_codec_crc(&root, "2026.12.11").is_some_and(|crc| crc != 0));
+
+        let after = text_rows(&engine, SELECT_ALL);
+        assert_eq!(before, after, "compressed reads must match raw twin");
+
+        // Idempotent repeated statement.
+        let (tag2, _) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+        assert_eq!(tag2, "COMPRESS TABLE");
+
+        // DELETE tombstone over the compressed generation.
+        ok(&engine, "DELETE FROM t WHERE n < -490");
+        let after_delete = text_rows(&engine, SELECT_ALL);
+        assert!(after_delete.len() < before.len(), "delete must hide rows");
+        assert!(
+            after_delete.iter().all(|r| {
+                r[3].as_ref()
+                    .is_none_or(|v| v.parse::<i64>().expect("n") >= -490)
+            }),
+            "deleted rows must stay deleted over compressed storage"
+        );
+        (before, after_delete, ())
+    };
+    let _ = (after, reopened);
+    // Reopen: manifest path + tombstone survive restart.
+    let engine = Engine::open(&root).expect("reopen");
+    let reopened_rows = text_rows(&engine, SELECT_ALL);
+    assert_eq!(reopened_rows.len(), before.len() - 30);
+}
+
+#[test]
+fn compress_open_partition_refuses_and_unqualified_covers_closed_dates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 600);
+    seed_day(&engine, 12, 600);
+
+    // Open (unclosed) partitions refuse loudly, nothing published.
+    let err = engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        .expect_err("open partition must refuse compression");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::Unsupported(ref m) if m.contains("closed")),
+        "expected closed-partition refusal, got {err:?}"
+    );
+    assert!(!root.join("2026.12.11").join("t").join("CURRENT").exists());
+
+    engine
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close 11");
+    engine
+        .close_partition("t", Date::new(2026, 12, 12).expect("date"))
+        .expect("close 12");
+    let expected = text_rows(&engine, SELECT_ALL);
+    let (tag, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t"));
+    assert_eq!(tag, "COMPRESS TABLE");
+    assert_eq!(affected, 2);
+    assert!(has_manifest(&root, "2026.12.11"));
+    assert!(has_manifest(&root, "2026.12.12"));
+    assert_eq!(text_rows(&engine, SELECT_ALL), expected);
+}
+
+#[test]
+fn compress_in_memory_table_refuses() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 10);
+    let err = engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        .expect_err("in-memory table must refuse");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::Unsupported(_)),
+        "got {err:?}"
+    );
+}
+
+fn repl_engine(root: &Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+    let rcfg = ReplConfig {
+        node_id: node.to_string(),
+        initial_role: Some(role),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+    if role == Role::Leader {
+        let _ = state.set_role(Role::Leader);
+    }
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(root, opts).expect("open engine");
+    (Arc::new(engine), state)
+}
+
+#[test]
+fn compress_replicates_kind20_and_follower_converges() {
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&leader, 11, 2000);
+    leader
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("leader close");
+    let expected = text_rows(&leader, SELECT_ALL);
+
+    let (tag, affected) = tag_of(&ok(&leader, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+    assert_eq!(tag, "COMPRESS TABLE");
+    assert_eq!(affected, 1);
+    assert_eq!(text_rows(&leader, SELECT_ALL), expected);
+    let leader_crc = layout_codec_crc(ldir.path(), "2026.12.11").expect("leader v2 layout");
+
+    // Replay the whole leader WAL (incl. kind-20 CompressPartition)
+    // onto a fresh replica, in order.
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 10_000).expect("read leader wal");
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.kind, RecordKind::CompressPartition { .. })),
+        "leader WAL must carry a CompressPartition record"
+    );
+    let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    for rec in &records {
+        replica.apply_log_record(rec).expect("replica replay");
+    }
+    assert!(
+        has_manifest(rdir.path(), "2026.12.11"),
+        "replica must compress"
+    );
+    assert_eq!(
+        layout_codec_crc(rdir.path(), "2026.12.11"),
+        Some(leader_crc),
+        "follower codec_crc must converge to the leader's"
+    );
+    assert_eq!(text_rows(&replica, SELECT_ALL), expected);
+
+    // Idempotent replay of the compress record.
+    let compress_rec = records
+        .iter()
+        .find(|r| matches!(r.kind, RecordKind::CompressPartition { .. }))
+        .expect("compress record")
+        .clone();
+    replica
+        .apply_log_record(&compress_rec)
+        .expect("idempotent replay");
+
+    // Fence: a forged expected codec_crc must be rejected loudly.
+    let forged_kind = match &compress_rec.kind {
+        RecordKind::CompressPartition {
+            table,
+            date,
+            source_desc,
+            expected_desc,
+            suite,
+            plan_id,
+        } => {
+            let mut forged_desc = *expected_desc;
+            forged_desc.codec_crc ^= 0x5a5a_5a5a;
+            RecordKind::CompressPartition {
+                table: table.clone(),
+                date: *date,
+                source_desc: *source_desc,
+                expected_desc: forged_desc,
+                suite: *suite,
+                plan_id: *plan_id,
+            }
+        }
+        other => panic!("unexpected record {other:?}"),
+    };
+    let forged = LogRecord::new(compress_rec.seq + 1000, compress_rec.term, forged_kind);
+    let err = replica
+        .apply_log_record(&forged)
+        .expect_err("forged codec_crc must fence");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::CorruptLog(_)),
+        "expected layout fence CorruptLog, got {err:?}"
+    );
+}
+
+#[test]
+fn alter_over_compressed_partition_preserves_data() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 1500);
+    engine
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    assert!(has_manifest(&root, "2026.12.11"));
+    let before = text_rows(&engine, "SELECT sym, px, n FROM t ORDER BY n, sym");
+
+    // ADD COLUMN over a compressed source (decoded mirror path).
+    ok(&engine, "ALTER TABLE t ADD COLUMN qty LONG DEFAULT 7");
+    let after_add = text_rows(&engine, "SELECT sym, px, n, qty FROM t ORDER BY n, sym");
+    assert_eq!(after_add.len(), before.len());
+    for (b, a) in before.iter().zip(after_add.iter()) {
+        assert_eq!(
+            &a[..3],
+            &b[..3],
+            "row data must survive ALTER over compressed source"
+        );
+        assert_eq!(a[3].as_deref(), Some("7"), "added column default must fill");
+    }
+    // ALTER output generation is raw (re-compression is a later sweep).
+    assert!(
+        !live_gen(&root, "2026.12.11", "t")
+            .join(".compression")
+            .exists(),
+        "ALTER output must be a raw generation"
+    );
+
+    // DROP COLUMN over the (now raw) generation also works.
+    ok(&engine, "ALTER TABLE t DROP COLUMN px");
+    let after_drop = text_rows(&engine, "SELECT sym, n, qty FROM t ORDER BY n, sym");
+    assert_eq!(after_drop.len(), before.len());
+}
+
+#[test]
+fn seal_over_compressed_partition_is_idempotent_and_readable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+    );
+    seed_day(&engine, 11, 1500);
+    // Clustered close seals first; compress the sealed+closed gen.
+    engine
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    assert!(has_manifest(&root, "2026.12.11"));
+    let before = text_rows(&engine, SELECT_ALL);
+
+    // SEAL over the compressed generation: idempotent fast path
+    // (rows from the manifest, .parted carried into the cz gen).
+    let (tag, _) = tag_of(&ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'"));
+    assert_eq!(tag, "SEAL TABLE");
+    assert_eq!(text_rows(&engine, SELECT_ALL), before);
+    // Grouped query over the sealed compressed partition.
+    let grouped = text_rows(
+        &engine,
+        "SELECT sym, COUNT(*) FROM t GROUP BY sym ORDER BY sym",
+    );
+    assert!(!grouped.is_empty());
+    let total: usize = grouped
+        .iter()
+        .map(|r| {
+            r[1].as_ref()
+                .expect("count")
+                .parse::<usize>()
+                .expect("count")
+        })
+        .sum();
+    assert_eq!(total, 1500);
+}
+
+#[test]
+fn repair_partitions_skips_compressed_generation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 800);
+    engine
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    let before = text_rows(&engine, SELECT_ALL);
+    let gen = live_gen(&root, "2026.12.11", "t");
+    let files_before: Vec<String> = std::fs::read_dir(&gen)
+        .expect("gen dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+
+    // REPAIR must not write raw column files into the compressed gen.
+    ok(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    let after = text_rows(&engine, SELECT_ALL);
+    assert_eq!(before, after);
+    let files_after: Vec<String> = std::fs::read_dir(&gen)
+        .expect("gen dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        files_before, files_after,
+        "repair must not touch a compressed generation"
+    );
+}
+
+#[test]
+#[cfg(feature = "server")]
+fn snapshot_of_compressed_partition_installs_and_converges() {
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let sdir = tempfile::tempdir().expect("snap dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&leader, 11, 2000);
+    leader
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&leader, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    // Tombstone over the compressed generation: visible < physical.
+    ok(&leader, "DELETE FROM t WHERE n < -480");
+    let expected = text_rows(&leader, SELECT_ALL);
+    assert!(expected.len() < 2000);
+
+    let manifest = create_snapshot(&leader, &lstate, sdir.path()).expect("create snapshot");
+    let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    install_snapshot(&replica, &rstate, sdir.path(), &manifest, false).expect("install snapshot");
+    assert!(
+        has_manifest(rdir.path(), "2026.12.11"),
+        "snapshot must carry the compressed gen"
+    );
+    assert_eq!(
+        text_rows(&replica, SELECT_ALL),
+        expected,
+        "installed snapshot must match the leader exactly (no truncated raw siblings)"
+    );
+}

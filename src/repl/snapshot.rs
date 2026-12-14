@@ -157,7 +157,14 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     //   of an *unlisted* tx avoids resurrecting crashed payloads).
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
-        if s == ".tx" || s.starts_with(".seal-") || s.contains(".alter-tmp") {
+        if s == ".tx"
+            || s.starts_with(".seal-")
+            || s.starts_with(".compress-tmp-")
+            || s.starts_with(".alter-decoded-")
+            || s.starts_with(".seal-decoded-")
+            || s.starts_with(".compression.tmp")
+            || s.contains(".alter-tmp")
+        {
             return true;
         }
         match crate::partition::tx_staging_txid(&s) {
@@ -269,6 +276,14 @@ pub fn create_snapshot(
                 let Ok(storage_rel) = storage.strip_prefix(&root) else {
                     continue;
                 };
+                // Compressed generation: NEVER truncate its files to
+                // the visible prefix — encoded columns have no raw
+                // file, and RAW siblings in a mixed generation must
+                // keep manifest length (tombstone rows stay physical
+                // for bitmap positions even when invisible).
+                if crate::compression::generation_is_compressed(&storage) {
+                    continue;
+                }
                 let storage_rel_s = storage_rel
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())

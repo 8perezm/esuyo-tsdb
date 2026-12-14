@@ -1568,6 +1568,11 @@ fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
 /// while materialising paths reject numeric via
 /// [`require_materialisable_width`].
 fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
+    // R1: a compressed generation reports its manifest rows (its
+    // encoded columns have no raw file to measure).
+    if let Ok(Some(plan)) = crate::partition::CompressionPlan::load(dir, schema) {
+        return Ok(plan.rows_usize());
+    }
     let mut min = usize::MAX;
     for def in schema {
         // Missing or empty files need no width: an absent column
@@ -2119,7 +2124,29 @@ fn build_partition(
         // hold only; INSERTs are not blocked behind the build.
         h.flush_disk_date(date)?;
     }
-    let live_dir = resolve_storage_dir(part_root);
+    // Compressed source: materialise a decoded raw mirror and build
+    // from it (Link actions hardlink raw files; an encoded column
+    // has none, and a missing source would fill NULLs — data loss).
+    // The ALTER output generation is raw; re-compression is a later
+    // sweep. `live_gen`/`live_rows` still describe the real live
+    // generation (rows via the manifest, R1).
+    let live_dir_real = resolve_storage_dir(part_root);
+    let decoded_mirror: Option<PathBuf> =
+        if crate::compression::generation_is_compressed(&live_dir_real) {
+            let mirror = part_root.join(format!(".alter-decoded-{}", spec.txid));
+            crate::compression::materialize_decoded_generation(
+                &live_dir_real,
+                part_root,
+                basis_schema,
+                &mirror,
+            )?;
+            Some(mirror)
+        } else {
+            None
+        };
+    let live_dir = decoded_mirror
+        .clone()
+        .unwrap_or_else(|| live_dir_real.clone());
     let live_gen = current_gen_name(part_root);
     let live_rows = rows_in_storage(&live_dir, basis_schema)?;
     let tmp = alter_tmp_dir(part_root, spec.txid);
@@ -2146,6 +2173,9 @@ fn build_partition(
             }
         })();
         if let Some(built) = reusable {
+            if let Some(mirror) = &decoded_mirror {
+                let _ = fs::remove_dir_all(mirror);
+            }
             fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
             return Ok(built);
         }
@@ -2348,6 +2378,9 @@ fn build_partition(
     }
     sync_dir_best_effort(&tmp);
     sync_dir_best_effort(part_root);
+    if let Some(mirror) = &decoded_mirror {
+        let _ = fs::remove_dir_all(mirror);
+    }
     fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
     Ok(BuiltPartition {
         rows0,
@@ -2742,6 +2775,9 @@ struct PartitionRollback {
     /// original so the pointer binds the generation `CURRENT` is
     /// flipped back to (never a stranded, now-deleted generation).
     deleted_pointer: Option<Vec<u8>>,
+    /// Raw pre-ALTER `.layout` bytes (codec_crc fence state for a
+    /// compressed source generation).
+    layout: Option<Vec<u8>>,
     current: Option<String>,
     gens: Vec<PathBuf>,
     gidx: Vec<(PathBuf, Vec<u8>)>,
@@ -2813,6 +2849,7 @@ fn capture_partition_rollback(part_root: &Path) -> PartitionRollback {
         schema: fs::read(part_root.join(".schema")).ok(),
         attrs: fs::read(part_root.join(".attrs")).ok(),
         deleted_pointer: fs::read(part_root.join(crate::partition::DELETED_POINTER_FILE)).ok(),
+        layout: fs::read(part_root.join(crate::partition::LAYOUT_FILE)).ok(),
         current,
         gens,
         gidx,
@@ -2899,6 +2936,10 @@ fn rollback_partition(snap: &PartitionRollback) -> Result<()> {
     note(restore_file_bytes(
         &snap.part_root.join(crate::partition::DELETED_POINTER_FILE),
         snap.deleted_pointer.as_deref(),
+    ));
+    note(restore_file_bytes(
+        &snap.part_root.join(crate::partition::LAYOUT_FILE),
+        snap.layout.as_deref(),
     ));
     note(restore_gidx_sidecars(snap));
     note(remove_new_generations(snap));
@@ -3294,6 +3335,31 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
     };
     for (date, part_root) in scan_partitions(root, handle.name()) {
         let storage = resolve_storage_dir(&part_root);
+        if crate::compression::generation_is_compressed(&storage) {
+            // Validate through decoded slices: file-length derivation
+            // would see a missing raw file and silently skip the gate.
+            let part = crate::partition::Partition::new(
+                part_root.clone(),
+                date,
+                handle.name().to_string(),
+                handle.schema().to_vec(),
+            );
+            let vals = match part.column(&col.name)? {
+                crate::types::ColumnSlice::Timestamp(v) => v,
+                crate::types::ColumnSlice::Long(v) => v,
+                _ => continue,
+            };
+            let mut prev: Option<i64> = None;
+            for &v in vals {
+                if let Some(p) = prev {
+                    if v < p {
+                        return Err(unsorted(date));
+                    }
+                }
+                prev = Some(v);
+            }
+            continue;
+        }
         let path = storage.join(&col.name);
         if !path.exists() || col.is_variable_numeric() {
             continue;
@@ -3961,6 +4027,13 @@ pub(crate) fn repair_partitions_fs(
             }
         }
         let storage = resolve_storage_dir(&part_root);
+        // Compressed generation: never fill raw column files into it
+        // (encoded columns intentionally have none) and never rewrite
+        // its schema in place — ALTER roll-forward (which mirrors a
+        // decoded generation) owns compressed partitions.
+        if crate::compression::generation_is_compressed(&storage) {
+            continue;
+        }
         let existing_rows = rows_in_storage(&storage, &parsed.columns)?;
         let mut filled_any = false;
         for cdef in catalog_schema {
@@ -4077,7 +4150,7 @@ fn cleanup_alter_tmps(root: &Path) {
             for child in children.flatten() {
                 let name = child.file_name();
                 if let Some(name) = name.to_str() {
-                    if name.starts_with(".alter-tmp-") {
+                    if name.starts_with(".alter-tmp-") || name.starts_with(".alter-decoded-") {
                         let _ = fs::remove_dir_all(child.path());
                     }
                 }

@@ -780,6 +780,7 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::Insert(_)
                 | LogicalPlan::Delete { .. }
                 | LogicalPlan::Seal { .. }
+                | LogicalPlan::Compress { .. }
                 | LogicalPlan::Alter(_)
                 | LogicalPlan::RenameTable { .. }
         );
@@ -831,6 +832,13 @@ pub fn execute_plan<'a>(
                 repl_seal(engine, table, *date, stats.cancel_token())
             } else {
                 execute_seal(engine, table, *date)
+            }
+        }
+        LogicalPlan::Compress { table, date } => {
+            if repl_wal_ready(engine)? {
+                repl_compress(engine, table, *date, stats.cancel_token())
+            } else {
+                execute_compress(engine, table, *date)
             }
         }
         LogicalPlan::Drop { names, if_exists } => {
@@ -1418,6 +1426,143 @@ fn execute_seal(
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed,
+    })
+}
+
+/// Standalone (no WAL) `COMPRESS TABLE`: compress directly,
+/// synchronously. Encoding runs lock-free (INSERTs keep flowing);
+/// only the publish phase takes the commit lock.
+fn execute_compress(
+    engine: &crate::Engine,
+    table: &str,
+    date: Option<crate::types::Date>,
+) -> Result<QueryResult> {
+    let handle = engine.lookup_table(table)?;
+    if handle.is_in_memory() {
+        return Err(Error::Unsupported(
+            "COMPRESS TABLE requires a disk-backed table".into(),
+        ));
+    }
+    let dates = seal_dates(engine, table, date)?;
+    // Validate every date before compressing any (atomic preflight,
+    // mirroring execute_seal).
+    for d in &dates {
+        handle.validate_compressible(*d)?;
+    }
+    let affected = partitions_with_rows(engine, table, &dates)?;
+    let opts = crate::compression::CompressOptions {
+        suite: crate::compress::DEFAULT_SUITE,
+        require_closed: true,
+        publish_lock: Some(handle.commit_lock_arc()),
+    };
+    for d in &dates {
+        handle.compress_partition_date(*d, &opts)?;
+    }
+    Ok(QueryResult::Command {
+        tag: "COMPRESS TABLE".to_string(),
+        rows_affected: affected,
+    })
+}
+
+/// Build the `CompressPartition` log entries for `dates` (leader
+/// side): each carries the observed source descriptor and the
+/// expected post-event descriptor (epoch+1, deterministic codec_crc
+/// from an in-memory prediction encode).
+fn compress_entries(
+    engine: &crate::Engine,
+    table: &str,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) -> Result<Vec<crate::repl::RecordKind>> {
+    let handle = engine.lookup_table(table)?;
+    let mut entries = Vec::new();
+    for d in dates {
+        let source_desc = match handle.validate_compressible(*d)? {
+            Some(desc) => desc,
+            None => continue, // already compressed: nothing to log
+        };
+        let (root, schema) = handle.prepare_compress_date(*d)?;
+        let (_rows, codec_crc) = crate::compression::predict_compression(
+            &root,
+            &schema,
+            &crate::compress::DEFAULT_SUITE,
+        )?;
+        if codec_crc == 0 {
+            return Err(Error::CorruptColumnFile(
+                "compression predicted a zero codec_crc".into(),
+            ));
+        }
+        let mut expected_desc = source_desc;
+        expected_desc.epoch = expected_desc.epoch.saturating_add(1);
+        expected_desc.codec_crc = codec_crc;
+        entries.push(crate::repl::RecordKind::CompressPartition {
+            table: table_name.to_string(),
+            date: *d,
+            source_desc,
+            expected_desc,
+            suite: crate::compress::SUITE_VERSION,
+            plan_id: codec_crc,
+        });
+    }
+    Ok(entries)
+}
+
+/// Replicated `COMPRESS TABLE` (COMPRESSION §8): one
+/// `CompressPartition` log entry per closed, not-yet-compressed
+/// date, applied deterministically on every node with a
+/// descriptor/codec_crc fence.
+fn repl_compress(
+    engine: &crate::Engine,
+    table: &str,
+    date: Option<crate::types::Date>,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let handle = engine.lookup_table(table)?;
+    if handle.is_in_memory() {
+        return Err(Error::Unsupported(
+            "COMPRESS TABLE requires a disk-backed table".into(),
+        ));
+    }
+    let tname = handle.name().to_string();
+    let dates = seal_dates(engine, table, date)?;
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        let entries = compress_entries(engine, table, &tname, &dates)?;
+        if entries.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "COMPRESS TABLE".to_string(),
+                rows_affected: 0,
+            });
+        }
+        check_token(cancel)?;
+        let affected = partitions_with_rows(engine, table, &dates)?;
+        rt.propose_blocking(entries)?;
+        return Ok(QueryResult::Command {
+            tag: "COMPRESS TABLE".to_string(),
+            rows_affected: affected,
+        });
+    }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    let entries = compress_entries(engine, table, &tname, &dates)?;
+    if entries.is_empty() {
+        return Ok(QueryResult::Command {
+            tag: "COMPRESS TABLE".to_string(),
+            rows_affected: 0,
+        });
+    }
+    let affected = partitions_with_rows(engine, table, &dates)?;
+    let rec = engine.log_and_apply_batch_locked(entries)?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(QueryResult::Command {
+        tag: "COMPRESS TABLE".to_string(),
+        rows_affected: affected,
     })
 }
 
@@ -26055,7 +26200,13 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             return None;
         }
         for date in &dates {
-            let path = root.join(date.to_string()).join(name).join(&first.name);
+            let part_root = root.join(date.to_string()).join(name);
+            let storage = crate::partition::resolve_storage_dir(&part_root);
+            if crate::compression::generation_is_compressed(&storage) {
+                total += crate::partition::live_partition_rows(&part_root, handle.schema()) as u64;
+                continue;
+            }
+            let path = storage.join(&first.name);
             match std::fs::metadata(&path) {
                 Ok(m) => total += m.len() / width,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

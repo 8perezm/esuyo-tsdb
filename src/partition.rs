@@ -272,6 +272,12 @@ pub struct LayoutDesc {
     /// never on unrelated dictionary entries or raw symbol ids
     /// (0 for unsealed partitions).
     pub body_crc: u32,
+    /// CRC-32C over the `.compression` manifest + encoded containers
+    /// (COMPRESSION design §4.5/§8.4). `0` = raw generation (layout v1).
+    /// Non-zero only in layout v2, written by the compress flip writer;
+    /// a v2 descriptor whose `codec_crc` disagrees with the live
+    /// generation's manifest/containers is a hard error at recovery.
+    pub codec_crc: u32,
 }
 
 fn deleted_corrupt(what: String) -> Error {
@@ -295,28 +301,44 @@ fn parse_u64_field(field: &str, what: &str) -> Result<u64> {
 }
 
 impl LayoutDesc {
-    /// Canonical `.layout` line (design Appendix B).
+    /// Canonical `.layout` line (design Appendix B). Layout v2 adds
+    /// the trailing `codec_crc` hex field and is emitted exactly when
+    /// the descriptor describes a compressed generation
+    /// (`codec_crc != 0`); raw generations keep the v1 bytes.
     pub fn to_line(self) -> String {
-        format!(
-            "v1 {} {} {:08x} {:08x}\n",
-            self.epoch, self.body_rows, self.parted_crc, self.body_crc
-        )
+        if self.codec_crc != 0 {
+            format!(
+                "v2 {} {} {:08x} {:08x} {:08x}\n",
+                self.epoch, self.body_rows, self.parted_crc, self.body_crc, self.codec_crc
+            )
+        } else {
+            format!(
+                "v1 {} {} {:08x} {:08x}\n",
+                self.epoch, self.body_rows, self.parted_crc, self.body_crc
+            )
+        }
     }
 
-    /// Parse a `.layout` line. Malformed text is
-    /// [`Error::CorruptColumnFile`] (loud, never a guessed descriptor).
+    /// Parse a `.layout` line (v1, or v2 with `codec_crc`). Malformed
+    /// text is [`Error::CorruptColumnFile`] (loud, never a guessed
+    /// descriptor).
     pub fn parse_line(text: &str) -> Result<Self> {
         let mut it = text.split_whitespace();
         let version = it.next().unwrap_or_default();
-        if version != "v1" {
+        if version != "v1" && version != "v2" {
             return Err(deleted_corrupt(format!(
-                "bad .layout version {version:?} (expected v1)"
+                "bad .layout version {version:?} (expected v1 or v2)"
             )));
         }
         let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
         let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
         let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
         let body_crc = parse_hex_u32(it.next().unwrap_or_default(), "body_crc")?;
+        let codec_crc = if version == "v2" {
+            parse_hex_u32(it.next().unwrap_or_default(), "codec_crc")?
+        } else {
+            0
+        };
         if it.next().is_some() {
             return Err(deleted_corrupt(
                 ".layout line has trailing fields".to_string(),
@@ -327,6 +349,7 @@ impl LayoutDesc {
             body_rows,
             parted_crc,
             body_crc,
+            codec_crc,
         })
     }
 
@@ -358,6 +381,320 @@ impl LayoutDesc {
         sync_dir_best_effort(partition_root);
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------
+// Compression read path (COMPRESSION design §5, invariants R1/I2):
+// a generation containing a `.compression` manifest reads through
+// decoded column images; a generation without one takes exactly the
+// pre-compression raw path (no manifest stat beyond the open-time
+// probe, no behaviour change).
+
+/// Effective manifest width for one schema column. Variable-tier
+/// numeric columns stay RAW (offsets+blob pair); for manifest
+/// bookkeeping they carry placeholder width 8 so the foundation
+/// `rows × width` cross-check has a defined value, and the read path
+/// special-cases them (their real row count comes from the offsets
+/// file, verified against the plan).
+pub(crate) fn compression_width(def: &ColumnDef) -> usize {
+    if def.is_variable_numeric() {
+        8
+    } else {
+        def.width()
+    }
+}
+
+/// Manifest `col_id` per schema column (schema order): stable schema
+/// ids when they are all non-zero and unique, else positional ids
+/// (`1..=n`), mirroring the builder's convention.
+pub(crate) fn compression_col_ids(schema: &[ColumnDef]) -> Vec<u32> {
+    let ids: Vec<u32> = schema.iter().map(|c| c.id).collect();
+    let usable = ids.iter().all(|&id| id != 0) && {
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.len() == ids.len()
+    };
+    if usable {
+        ids
+    } else {
+        (0..schema.len()).map(|i| i as u32 + 1).collect()
+    }
+}
+
+/// Schema indexes in manifest-line order (lines are sorted by
+/// `col_id`, which the foundation validator requires to be strictly
+/// increasing; schema order after a REORDER need not be id order).
+pub(crate) fn compression_manifest_order(schema: &[ColumnDef]) -> Vec<usize> {
+    let ids = compression_col_ids(schema);
+    let mut order: Vec<usize> = (0..schema.len()).collect();
+    order.sort_by_key(|&i| ids[i]);
+    order
+}
+
+/// A validated `.compression` manifest bound to a schema: physical
+/// row count (R1 — never inferred from payload lengths) plus the
+/// per-column line for every schema column, in schema order.
+#[derive(Debug, Clone)]
+pub(crate) struct CompressionPlan {
+    pub rows: u64,
+    manifest: crate::compress::manifest::Manifest,
+    /// Line per schema index (`None` only if the schema grew a column
+    /// the manifest predates — treated as corruption at load).
+    lines_by_idx: Vec<Option<crate::compress::manifest::ColumnLine>>,
+}
+
+impl CompressionPlan {
+    /// Load `<storage_dir>/.compression` if present. `Ok(None)` is
+    /// the raw path (I2). A present-but-invalid manifest, a schema
+    /// mismatch, or unknown column ids are hard errors.
+    pub(crate) fn load(storage_dir: &Path, schema: &[ColumnDef]) -> Result<Option<Arc<Self>>> {
+        let Some(manifest) = crate::compress::manifest::Manifest::read_from(storage_dir)? else {
+            return Ok(None);
+        };
+        if manifest.columns.len() != schema.len() {
+            return Err(deleted_corrupt(format!(
+                "compression manifest has {} columns but schema has {}",
+                manifest.columns.len(),
+                schema.len()
+            )));
+        }
+        let ids = compression_col_ids(schema);
+        let order = compression_manifest_order(schema);
+        let widths_sorted: Vec<usize> = order
+            .iter()
+            .map(|&idx| compression_width(&schema[idx]))
+            .collect();
+        manifest.validate(&widths_sorted)?;
+        let mut lines_by_idx: Vec<Option<crate::compress::manifest::ColumnLine>> =
+            vec![None; schema.len()];
+        for (line, &idx) in manifest.columns.iter().zip(order.iter()) {
+            if line.col_id != ids[idx] {
+                return Err(deleted_corrupt(format!(
+                    "compression manifest col_id {} does not match schema column {:?} (id {})",
+                    line.col_id, schema[idx].name, ids[idx]
+                )));
+            }
+            lines_by_idx[idx] = Some(line.clone());
+        }
+        Ok(Some(Arc::new(CompressionPlan {
+            rows: manifest.rows,
+            manifest,
+            lines_by_idx,
+        })))
+    }
+
+    pub(crate) fn rows_usize(&self) -> usize {
+        usize::try_from(self.rows).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn line_for(&self, idx: usize) -> Option<&crate::compress::manifest::ColumnLine> {
+        self.lines_by_idx.get(idx).and_then(|l| l.as_ref())
+    }
+
+    /// Whether schema column `idx` is stored encoded (has a `.cz`).
+    pub(crate) fn is_encoded(&self, idx: usize) -> bool {
+        self.line_for(idx)
+            .is_some_and(|l| l.codec != crate::compress::CodecId::Raw)
+    }
+
+    /// `codec_crc` over the canonical manifest text and the encoded
+    /// containers in schema order (design §4.5). Reads and CRC-checks
+    /// every payload; callers use it for layout fencing, not per-query.
+    pub(crate) fn computed_codec_crc(
+        &self,
+        storage_dir: &Path,
+        schema: &[ColumnDef],
+    ) -> Result<u32> {
+        let mut containers: Vec<Vec<u8>> = Vec::new();
+        for (idx, def) in schema.iter().enumerate() {
+            let Some(line) = self.line_for(idx) else {
+                continue;
+            };
+            if line.codec == crate::compress::CodecId::Raw {
+                continue;
+            }
+            let path = storage_dir.join(crate::compress::cz_file_name(&def.name));
+            let bytes = fs::read(&path).map_err(|e| {
+                Error::CorruptColumnFile(format!(
+                    "encoded column {} unreadable: {e}",
+                    path.display()
+                ))
+            })?;
+            if bytes.len() as u64 != line.payload_len {
+                return Err(deleted_corrupt(format!(
+                    "encoded column {} length {} != manifest payload_len {}",
+                    path.display(),
+                    bytes.len(),
+                    line.payload_len
+                )));
+            }
+            if crc32c_fast(&bytes) != line.payload_crc32c {
+                return Err(deleted_corrupt(format!(
+                    "encoded column {} payload CRC mismatch",
+                    path.display()
+                )));
+            }
+            containers.push(bytes);
+        }
+        let refs: Vec<&[u8]> = containers.iter().map(|c| c.as_slice()).collect();
+        Ok(crate::compress::codec_crc(&self.manifest.to_text(), &refs))
+    }
+
+    /// Validate container framing/CRCs (no decode) for recovery.
+    pub(crate) fn validate_containers(
+        &self,
+        storage_dir: &Path,
+        schema: &[ColumnDef],
+    ) -> Result<()> {
+        for (idx, def) in schema.iter().enumerate() {
+            let Some(line) = self.line_for(idx) else {
+                continue;
+            };
+            if line.codec == crate::compress::CodecId::Raw {
+                continue;
+            }
+            let path = storage_dir.join(crate::compress::cz_file_name(&def.name));
+            let bytes = fs::read(&path).map_err(|e| {
+                Error::CorruptColumnFile(format!(
+                    "encoded column {} unreadable: {e}",
+                    path.display()
+                ))
+            })?;
+            if bytes.len() as u64 != line.payload_len {
+                return Err(deleted_corrupt(format!(
+                    "encoded column {} length {} != manifest payload_len {}",
+                    path.display(),
+                    bytes.len(),
+                    line.payload_len
+                )));
+            }
+            if crc32c_fast(&bytes) != line.payload_crc32c {
+                return Err(deleted_corrupt(format!(
+                    "encoded column {} payload CRC mismatch",
+                    path.display()
+                )));
+            }
+            let parsed = crate::compress::container::Container::parse(&bytes)?;
+            if parsed.codec() != line.codec || parsed.rows() != self.rows {
+                return Err(deleted_corrupt(format!(
+                    "encoded column {} codec/rows disagree with manifest",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Load state shared by a `Partition` and its snapshot clones. A
+/// load failure is stored (not panicked) because `Partition::new` is
+/// infallible; reads surface it loudly instead.
+#[derive(Debug, Clone)]
+pub(crate) struct CompressionState {
+    pub plan: Option<Arc<CompressionPlan>>,
+    pub error: Option<String>,
+}
+
+impl CompressionState {
+    fn load(storage_dir: &Path, schema: &[ColumnDef]) -> Self {
+        match CompressionPlan::load(storage_dir, schema) {
+            Ok(plan) => CompressionState { plan, error: None },
+            Err(e) => CompressionState {
+                plan: None,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+    fn error(&self) -> Option<Error> {
+        self.error
+            .as_ref()
+            .map(|m| Error::CorruptColumnFile(format!("compression manifest: {m}")))
+    }
+}
+
+// Process-wide decoded-column cache (design §5.4): keyed by container
+// path + payload length/CRC, LRU-evicted under a byte budget set from
+// `EngineOptions::decoded_cache_bytes` (default 512 MiB). Decoded
+// images live in `Vec<u128>` storage so every element type (including
+// i128/Uuid at 16-byte alignment) can borrow them through the same
+// `cast_slice` discipline as mmap bases.
+struct DecodedCache {
+    map: HashMap<String, Arc<Vec<u128>>>,
+    order: std::collections::VecDeque<String>,
+    bytes: usize,
+    limit: usize,
+}
+
+static DECODED_CACHE: OnceLock<Mutex<DecodedCache>> = OnceLock::new();
+
+fn decoded_cache() -> &'static Mutex<DecodedCache> {
+    DECODED_CACHE.get_or_init(|| {
+        Mutex::new(DecodedCache {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+            limit: 512 * 1024 * 1024,
+        })
+    })
+}
+
+/// Set the process-wide decoded-cache byte budget (called by engine
+/// construction; `0` disables caching — decodes still work, they are
+/// simply never retained). Lowering the limit evicts immediately.
+pub(crate) fn set_decoded_cache_limit(bytes: usize) {
+    let mut cache = crate::lock(decoded_cache());
+    cache.limit = bytes;
+    evict_decoded_cache_locked(&mut cache);
+}
+
+fn evict_decoded_cache_locked(cache: &mut DecodedCache) {
+    while cache.bytes > cache.limit {
+        let Some(victim) = cache.order.pop_front() else {
+            break;
+        };
+        if let Some(words) = cache.map.remove(&victim) {
+            cache.bytes = cache.bytes.saturating_sub(words.len() * 16);
+        }
+    }
+}
+
+fn decoded_cache_get(key: &str) -> Option<Arc<Vec<u128>>> {
+    let mut cache = crate::lock(decoded_cache());
+    let hit = cache.map.get(key).map(Arc::clone);
+    if hit.is_some() {
+        // Refresh recency.
+        cache.order.retain(|k| k != key);
+        cache.order.push_back(key.to_string());
+    }
+    hit
+}
+
+fn decoded_cache_put(key: String, words: Arc<Vec<u128>>) {
+    let mut cache = crate::lock(decoded_cache());
+    if cache.limit == 0 {
+        return;
+    }
+    let bytes = words.len() * 16;
+    if bytes > cache.limit {
+        return;
+    }
+    if let Some(old) = cache.map.insert(key.clone(), Arc::clone(&words)) {
+        cache.bytes = cache.bytes.saturating_sub(old.len() * 16);
+        cache.order.retain(|k| k != &key);
+    }
+    cache.bytes += bytes;
+    cache.order.push_back(key);
+    evict_decoded_cache_locked(&mut cache);
+}
+
+/// Test hook: drop every decoded image (cache-size assertions).
+#[cfg(test)]
+pub(crate) fn clear_decoded_cache_for_tests() {
+    let mut cache = crate::lock(decoded_cache());
+    cache.map.clear();
+    cache.order.clear();
+    cache.bytes = 0;
 }
 
 /// Byte length of a tombstone bitmap covering `snapshot_end` rows:
@@ -773,8 +1110,16 @@ impl DeletedPointer {
     /// Canonical pointer line (design Appendix B): CRCs as 8
     /// lowercase hex digits.
     pub fn to_line(&self) -> String {
+        // Optional trailing `codec_crc` (COMPRESSION design §4.5/§8.4):
+        // present exactly for compressed generations; old v1 lines
+        // without it parse as raw (`codec_crc == 0`).
+        let codec_suffix = if self.layout.codec_crc != 0 {
+            format!(" {:08x}", self.layout.codec_crc)
+        } else {
+            String::new()
+        };
         format!(
-            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}\n",
+            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}{}\n",
             self.txid,
             self.gen_name,
             self.layout.epoch,
@@ -784,7 +1129,8 @@ impl DeletedPointer {
             self.snapshot_end,
             self.deleted_count,
             self.bitmap_len,
-            self.crc32c
+            self.crc32c,
+            codec_suffix
         )
     }
 
@@ -815,6 +1161,10 @@ impl DeletedPointer {
         let deleted_count = parse_u64_field(it.next().unwrap_or_default(), "deleted_count")?;
         let bitmap_len = parse_u64_field(it.next().unwrap_or_default(), "bitmap_len")?;
         let crc32c = parse_hex_u32(it.next().unwrap_or_default(), "crc32c")?;
+        let codec_crc = match it.next() {
+            None => 0,
+            Some(field) => parse_hex_u32(field, "codec_crc")?,
+        };
         if it.next().is_some() {
             return Err(deleted_corrupt(
                 ".deleted line has trailing fields".to_string(),
@@ -828,6 +1178,7 @@ impl DeletedPointer {
                 body_rows,
                 parted_crc,
                 body_crc,
+                codec_crc,
             },
             snapshot_end,
             deleted_count,
@@ -1231,27 +1582,36 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
     if let Some(layout) = LayoutDesc::read_from(partition_root)? {
         return Ok(layout);
     }
-    let Some(cluster_col) = attributes::read_cluster(partition_root) else {
-        return Ok(LayoutDesc::default());
-    };
     let storage = resolve_storage_dir(partition_root);
-    let Some(parted) = PartedIndex::load(&storage, &cluster_col)? else {
-        return Ok(LayoutDesc::default());
-    };
-    let mut offset_bytes = Vec::with_capacity(parted.offsets().len() * 8);
-    for &offset in parted.offsets() {
-        offset_bytes.extend_from_slice(&offset.to_le_bytes());
+    let mut desc = LayoutDesc::default();
+    if let Some(cluster_col) = attributes::read_cluster(partition_root) {
+        if let Some(parted) = PartedIndex::load(&storage, &cluster_col)? {
+            let mut offset_bytes = Vec::with_capacity(parted.offsets().len() * 8);
+            for &offset in parted.offsets() {
+                offset_bytes.extend_from_slice(&offset.to_le_bytes());
+            }
+            desc = LayoutDesc {
+                epoch: 0,
+                body_rows: parted.body_rows() as u64,
+                parted_crc: crc32c_fast(&offset_bytes),
+                // Derived with the same computation the seal-time `.layout`
+                // write uses, over the CURRENT dictionary file: present-slot
+                // strings are append-only, so growth since the seal (or
+                // unreferenced entries) cannot change the result.
+                body_crc: body_crc(parted.offsets(), &dictionary_strings(partition_root)),
+                codec_crc: 0,
+            };
+        }
     }
-    Ok(LayoutDesc {
-        epoch: 0,
-        body_rows: parted.body_rows() as u64,
-        parted_crc: crc32c_fast(&offset_bytes),
-        // Derived with the same computation the seal-time `.layout`
-        // write uses, over the CURRENT dictionary file: present-slot
-        // strings are append-only, so growth since the seal (or
-        // unreferenced entries) cannot change the result.
-        body_crc: body_crc(parted.offsets(), &dictionary_strings(partition_root)),
-    })
+    // Derived descriptors over a compressed generation carry its
+    // codec_crc (COMPRESSION §8.4); the recovery heal persists the
+    // same value as layout v2 at epoch+1 after a flipped compress.
+    if let Ok(schema) = crate::types::read_schema_file(&partition_root.join(".schema")) {
+        if let Some(plan) = CompressionPlan::load(&storage, &schema)? {
+            desc.codec_crc = plan.computed_codec_crc(&storage, &schema)?;
+        }
+    }
+    Ok(desc)
 }
 
 /// Load and validate the live tombstone state of one partition
@@ -1341,6 +1701,12 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
         return 0;
     }
     let storage = resolve_storage_dir(partition_root);
+    // R1: a compressed live generation reports its manifest rows;
+    // encoded column files are absent, so file-length derivation
+    // would wrongly report 0.
+    if let Ok(Some(plan)) = CompressionPlan::load(&storage, schema) {
+        return plan.rows_usize();
+    }
     let mut min = usize::MAX;
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
@@ -1380,6 +1746,14 @@ pub fn truncate_partition_tail(
         return Ok(0);
     }
     let storage = resolve_storage_dir(partition_root);
+    // A compressed generation is immutable whole-file state: cutting
+    // a raw tail into it would corrupt encoded columns. Refuse loudly
+    // (COPY tail redo never legitimately targets a closed partition).
+    if CompressionPlan::load(&storage, schema)?.is_some() {
+        return Err(Error::Unsupported(
+            "cannot truncate the tail of a compressed partition generation".into(),
+        ));
+    }
     let mut actual = usize::MAX;
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
@@ -2571,6 +2945,7 @@ fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
                     body_rows,
                     parted_crc,
                     body_crc,
+                    codec_crc: 0,
                 },
                 snapshot_end,
                 deleted_count,
@@ -3067,6 +3442,33 @@ pub fn cleanup_partition_generations(
         if schema.is_empty() {
             return None;
         }
+        // Compressed generation: completeness is the manifest rows
+        // plus every RAW column file at exactly that length (encoded
+        // columns have no raw file by design). This lets orphan
+        // adoption recognise a flipped-then-crashed compress gen.
+        if let Ok(Some(plan)) = CompressionPlan::load(dir, schema) {
+            for (idx, def) in schema.iter().enumerate() {
+                if plan.is_encoded(idx) {
+                    let cz = dir.join(crate::compress::cz_file_name(&def.name));
+                    if !cz.is_file() {
+                        return None;
+                    }
+                    continue;
+                }
+                let meta = fs::metadata(dir.join(&def.name)).ok()?;
+                if def.is_variable_numeric() {
+                    if plan.rows > 0 && meta.len() != (plan.rows + 1) * 8 {
+                        return None;
+                    }
+                } else {
+                    let width = def.width() as u64;
+                    if width == 0 || meta.len() != plan.rows * width {
+                        return None;
+                    }
+                }
+            }
+            return Some(plan.rows_usize());
+        }
         let mut rows: Option<usize> = None;
         for def in schema {
             let meta = fs::metadata(dir.join(&def.name)).ok()?;
@@ -3104,7 +3506,11 @@ pub fn cleanup_partition_generations(
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        if name.starts_with(".seal-") {
+        if name.starts_with(".seal-")
+            || name.starts_with(".compress-tmp-")
+            || name.starts_with(".alter-decoded-")
+            || name.starts_with(".seal-decoded-")
+        {
             seal_tmps.push(path);
         } else if is_generation_name(&name) {
             if let Some(n) = gen_num(&name) {
@@ -3462,6 +3868,87 @@ fn recover_partition_dir_inner(
     // divide the file length by their fixed width. Both cases are
     // handled uniformly by `column_rows_and_partial`.
     let mut storage = resolve_storage_dir(path);
+    // Compressed generation (COMPRESSION §6.3): immutable whole-file
+    // state published by the CURRENT flip. Recovery must NEVER run
+    // torn-append truncation over it (encoded columns have no raw
+    // file; truncating RAW siblings would corrupt the generation).
+    // Instead: validate manifest + container CRCs, cross-check RAW
+    // siblings against the manifest row count, heal a stale/missing
+    // `.layout` to v2 (epoch+1), and hard-error on a v2 codec_crc
+    // mismatch. Normal raw recovery below is untouched (I2).
+    if let Some(plan) = CompressionPlan::load(&storage, schema)? {
+        plan.validate_containers(&storage, schema)?;
+        for (idx, column) in schema.iter().enumerate() {
+            if plan.is_encoded(idx) {
+                continue;
+            }
+            let file_path = storage.join(&column.name);
+            let olen = match fs::metadata(&file_path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && plan.rows == 0 => continue,
+                Err(e) => return Err(Error::Io(e)),
+            };
+            if column.is_variable_numeric() {
+                if plan.rows > 0 && olen != (plan.rows + 1) * 8 {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: numeric-var offsets length {olen} != manifest rows {} (+1 entry) in compressed generation",
+                        file_path.display(),
+                        plan.rows
+                    )));
+                }
+            } else {
+                let width = column.require_fixed_width()? as u64;
+                if olen != plan.rows * width {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: length {olen} != manifest rows {} × width {width} in compressed generation",
+                        file_path.display(),
+                        plan.rows
+                    )));
+                }
+            }
+        }
+        // Layout heal / fence: v2 must agree with the live payload;
+        // v1/missing (crash between CURRENT flip and `.layout` write
+        // in the compress writer) is healed forward deterministically.
+        let computed = plan.computed_codec_crc(&storage, schema)?;
+        match LayoutDesc::read_from(path)? {
+            Some(existing) if existing.codec_crc != 0 => {
+                if existing.codec_crc != computed {
+                    return Err(Error::CorruptColumnFile(format!(
+                        ".layout codec_crc {:08x} != compressed generation {:08x} in {}",
+                        existing.codec_crc,
+                        computed,
+                        path.display()
+                    )));
+                }
+            }
+            existing => {
+                let mut desc = match existing {
+                    Some(v1) => v1,
+                    None => current_layout_desc(path)?,
+                };
+                desc.epoch = desc.epoch.saturating_add(1);
+                desc.codec_crc = computed;
+                desc.write_atomic(path)?;
+            }
+        }
+        if cleanup_gens {
+            // Superseded-generation cleanup runs BEFORE the layout
+            // heal above would be wrong order — heal already wrote
+            // v2 for the pre-cleanup generation. If cleanup adopted
+            // a newer generation, CURRENT moved: re-enter recovery
+            // without cleanup (the adopted generation gets its own
+            // compressed-branch validation + heal, or the normal
+            // path if it is raw). One-shot: the recursive pass
+            // passes cleanup_gens=false.
+            let adopted = cleanup_partition_generations(path, Some(schema))?;
+            if adopted {
+                return recover_partition_dir_inner(path, schema, false);
+            }
+        }
+        report.row_count = plan.rows_usize();
+        return Ok(report);
+    }
     // Phase A (read-only): snapshot column metadata. The missing-file
     // check runs before ANY modification (including generation
     // cleanup) so a corrupt partition is left byte-for-byte intact.
@@ -3738,6 +4225,11 @@ fn recover_partition_dir_inner(
 /// cannot be memory-mapped.
 type VarPairMmap = (Arc<Mmap>, Option<Arc<Mmap>>);
 
+/// Per-schema-index decoded column cells for encoded columns
+/// (`None` cell = raw column). `Vec<u128>` storage guarantees the
+/// alignment the typed-slice casts rely on.
+type DecodedCells = Vec<OnceLock<Option<Arc<Vec<u128>>>>>;
+
 /// Read view over one partition directory, with lazy per-column mmap caching.
 #[derive(Debug)]
 pub struct Partition {
@@ -3780,12 +4272,21 @@ pub struct Partition {
     /// keeps the pre-publish state for its whole duration even if
     /// the template is later re-seeded (task 3) / published (task 5).
     deleted_state: Option<Arc<DeletedState>>,
+    /// Compression plan for the generation this handle opened
+    /// (shared with snapshot clones, like the mmap cells; `None` plan
+    /// on a raw generation = today's path exactly).
+    compression: Arc<CompressionState>,
+    /// Decoded column images per schema index (encoded columns only),
+    /// shared with snapshot clones so a pinned snapshot keeps its
+    /// decoded bytes after a later re-compression flip.
+    decoded: Arc<DecodedCells>,
 }
 
 impl Partition {
     pub(crate) fn new(path: PathBuf, date: Date, table: String, schema: Vec<ColumnDef>) -> Self {
         let column_count = schema.len();
         let storage_dir = resolve_storage_dir(&path);
+        let compression = Arc::new(CompressionState::load(&storage_dir, &schema));
         Partition {
             path,
             storage_dir,
@@ -3794,6 +4295,8 @@ impl Partition {
             schema,
             mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             var_mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
+            compression,
+            decoded: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             opened: Mutex::new(Vec::new()),
             attrs_cache: Arc::new(Mutex::new(None)),
             gidx_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -3919,6 +4422,8 @@ impl Partition {
             parted_cache: Arc::clone(&self.parted_cache),
             cluster_cache: Arc::clone(&self.cluster_cache),
             deleted_state: self.deleted_state.clone(),
+            compression: Arc::clone(&self.compression),
+            decoded: Arc::clone(&self.decoded),
         }
     }
 
@@ -3976,6 +4481,8 @@ impl Partition {
         let column_count = self.schema.len();
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.var_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.decoded = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.compression = Arc::new(CompressionState::load(&self.storage_dir, &self.schema));
         crate::lock(&self.opened).clear();
         crate::lock(&self.gidx_cache).clear();
         crate::lock(&self.parted_cache).clear();
@@ -4004,6 +4511,8 @@ impl Partition {
         let column_count = self.schema.len();
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.var_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.decoded = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.compression = Arc::new(CompressionState::load(&self.storage_dir, &self.schema));
         crate::lock(&self.opened).clear();
         crate::lock(&self.gidx_cache).clear();
         crate::lock(&self.parted_cache).clear();
@@ -4190,6 +4699,14 @@ impl Partition {
     /// visible-row map at open (after recovery) and to validate that
     /// physical rows never lag the published watermark.
     pub(crate) fn physical_min_row_count(&self) -> usize {
+        // R1: a compressed generation's row count is the manifest's
+        // declared count, never a `.cz` payload length.
+        if let Some(plan) = &self.compression.plan {
+            return plan.rows_usize();
+        }
+        if self.compression.error.is_some() {
+            return 0;
+        }
         let mut min_rows: Option<usize> = None;
         for column in &self.schema {
             let count = match fs::metadata(self.storage_dir.join(&column.name)) {
@@ -4235,6 +4752,51 @@ impl Partition {
     }
 
     fn metadata_row_count_once(&self) -> Result<usize> {
+        if let Some(e) = self.compression.error() {
+            return Err(e);
+        }
+        if let Some(plan) = &self.compression.plan {
+            // R1: manifest rows, cross-checked against the RAW columns
+            // of a mixed generation (encoded columns have no raw file
+            // to measure). A mismatch is corruption, not a torn append.
+            let want = plan.rows;
+            for (idx, column) in self.schema.iter().enumerate() {
+                if plan.is_encoded(idx) {
+                    continue;
+                }
+                let path = self.storage_dir.join(&column.name);
+                let olen = match fs::metadata(&path) {
+                    Ok(m) => m.len(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if want == 0 {
+                            continue;
+                        }
+                        return Err(Error::CorruptColumnFile(format!(
+                            "{}: raw column file missing beside compression manifest declaring {want} rows",
+                            path.display()
+                        )));
+                    }
+                    Err(e) => return Err(Error::Io(e)),
+                };
+                if column.is_variable_numeric() {
+                    if want > 0 && olen != (want + 1) * 8 {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "{}: numeric-var offsets length {olen} != manifest rows {want} (+1 entry)",
+                            path.display()
+                        )));
+                    }
+                } else {
+                    let width = column.require_fixed_width()? as u64;
+                    if olen != want * width {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "{}: length {olen} != manifest rows {want} × width {width}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            return Ok(plan.rows_usize());
+        }
         let mut rows: Option<usize> = None;
         for column in &self.schema {
             let path = self.storage_dir.join(&column.name);
@@ -4286,6 +4848,9 @@ impl Partition {
     /// Whether any present column file of this partition holds bytes
     /// (missing-file corruption check for lazy column access).
     fn partition_has_nonempty_column(&self) -> bool {
+        if let Some(plan) = &self.compression.plan {
+            return plan.rows > 0;
+        }
         self.schema.iter().any(|column| {
             fs::metadata(self.storage_dir.join(&column.name)).is_ok_and(|meta| meta.len() > 0)
         })
@@ -4310,6 +4875,17 @@ impl Partition {
     pub(crate) fn pin_snapshot_state(&self) {
         for (idx, column) in self.schema.iter().enumerate() {
             let _ = self.mmap_for_index(idx);
+            // Encoded columns pin their decoded image the same way:
+            // after this, a snapshot clone answers from shared cells
+            // even if a later flip removes the superseded generation.
+            if self
+                .compression
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.is_encoded(idx))
+            {
+                let _ = self.decoded_for_index(idx);
+            }
             // A variable numeric column is an (offsets, ~var blob)
             // pair. `mmap_for_index` cannot map it (no fixed width),
             // so pin the pair explicitly: both files are mapped here,
@@ -4485,7 +5061,131 @@ impl Partition {
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, bytes.len() / size) })
     }
 
+    /// Decoded image for an encoded column (process-cache first, then
+    /// `.cz` payload validated against the manifest line: length,
+    /// whole-payload CRC, container parse, then block decode bounded
+    /// by the manifest row count). `Ok(None)` for RAW columns.
+    fn decoded_for_index(&self, idx: usize) -> Result<Option<Arc<Vec<u128>>>> {
+        if let Some(e) = self.compression.error() {
+            return Err(e);
+        }
+        let Some(plan) = &self.compression.plan else {
+            return Ok(None);
+        };
+        if !plan.is_encoded(idx) {
+            return Ok(None);
+        }
+        let cell = self
+            .decoded
+            .get(idx)
+            .ok_or_else(|| Error::CorruptColumnFile(format!("internal: no decoded slot {idx}")))?;
+        if let Some(cached) = cell.get() {
+            if let Some(column) = self.schema.get(idx) {
+                self.record_opened(&column.name.clone());
+            }
+            return Ok(cached.clone());
+        }
+        let column = self
+            .schema
+            .get(idx)
+            .ok_or_else(|| Error::UnknownColumn(format!("#{idx}")))?;
+        let line = plan
+            .line_for(idx)
+            .ok_or_else(|| {
+                Error::CorruptColumnFile("compression manifest missing column line".into())
+            })?
+            .clone();
+        let cz_path = self
+            .storage_dir
+            .join(crate::compress::cz_file_name(&column.name));
+        let key = format!(
+            "{}:{}:{:08x}:{}:{}",
+            cz_path.display(),
+            line.payload_len,
+            line.payload_crc32c,
+            plan.rows,
+            column.width()
+        );
+        if let Some(words) = decoded_cache_get(&key) {
+            self.record_opened(&column.name.clone());
+            let stored = cell.get_or_init(|| Some(words));
+            return Ok(stored.clone());
+        }
+        let bytes = fs::read(&cz_path).map_err(|e| {
+            Error::CorruptColumnFile(format!(
+                "encoded column {} unreadable: {e}",
+                cz_path.display()
+            ))
+        })?;
+        if bytes.len() as u64 != line.payload_len {
+            return Err(Error::CorruptColumnFile(format!(
+                "encoded column {} length {} != manifest payload_len {}",
+                cz_path.display(),
+                bytes.len(),
+                line.payload_len
+            )));
+        }
+        if crc32c_fast(&bytes) != line.payload_crc32c {
+            return Err(Error::CorruptColumnFile(format!(
+                "encoded column {} payload CRC mismatch",
+                cz_path.display()
+            )));
+        }
+        let width = column.width();
+        let decoded = crate::compress::decode_column_parallel(line.codec, width, plan.rows, &bytes)
+            .map_err(|e| Error::CorruptColumnFile(format!("{}: {e}", cz_path.display())))?;
+        // Re-home into u128 storage for guaranteed 16-byte alignment.
+        let n_words = decoded.len().div_ceil(16);
+        let mut words = vec![0u128; n_words];
+        if !decoded.is_empty() {
+            // SAFETY: `words` has room for `decoded` (n_words*16 >= len)
+            // and both allocations outlive the copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    decoded.as_ptr(),
+                    words.as_mut_ptr() as *mut u8,
+                    decoded.len(),
+                );
+            }
+        }
+        let arc = Arc::new(words);
+        decoded_cache_put(key, Arc::clone(&arc));
+        self.record_opened(&column.name.clone());
+        let stored = cell.get_or_init(|| Some(arc));
+        Ok(stored.clone())
+    }
+
     fn typed_slice<'a, T>(&'a self, idx: usize) -> Result<&'a [T]> {
+        if let Some(e) = self.compression.error() {
+            return Err(e);
+        }
+        if self
+            .compression
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.is_encoded(idx))
+        {
+            let column_name = match self.schema.get(idx) {
+                Some(column) => column.name.as_str(),
+                None => return Err(Error::UnknownColumn(format!("#{idx}"))),
+            };
+            let width = self.schema[idx].width();
+            let nbytes = (self.compression.plan.as_ref().expect("plan").rows as usize)
+                .checked_mul(width)
+                .ok_or_else(|| Error::CorruptColumnFile("decoded length overflow".into()))?;
+            return match self.decoded_for_index(idx)? {
+                None => Ok(&[]),
+                Some(words) => {
+                    // SAFETY: the words' allocation holds `nbytes`
+                    // (rounded up to 16) and is cached inside `self`
+                    // for `'a` exactly like the mmap case below.
+                    let bytes: &[u8] =
+                        unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, nbytes) };
+                    let slice: &[T] = unsafe { Self::cast_slice(bytes, column_name)? };
+                    Ok(unsafe { std::mem::transmute::<&[T], &'a [T]>(slice) })
+                }
+            };
+        }
         match self.mmap_for_index(idx)? {
             None => Ok(&[]),
             Some(mmap) => {
@@ -5400,6 +6100,7 @@ mod tests {
             body_rows: 100,
             parted_crc: 0xDEAD_BEEF,
             body_crc: 0x1234_5678,
+            codec_crc: 0,
         }
     }
 
@@ -6179,5 +6880,324 @@ mod tests {
         assert!(load_deleted_state_cached(dir.path(), 10, Some(&flipped))
             .expect("absent")
             .is_none());
+    }
+
+    // ---- Compression read path (Step 1) ----
+
+    fn all_types_schema() -> Vec<ColumnDef> {
+        let mk = |name: &str, ty: ColumnType, id: u32| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id,
+            default: None,
+            typmod: -1,
+        };
+        let mut schema = vec![
+            mk("ts", ColumnType::Timestamp, 1),
+            mk("b", ColumnType::Bool, 2),
+            mk("sh", ColumnType::Short, 3),
+            mk("i", ColumnType::Int, 4),
+            mk("l", ColumnType::Long, 5),
+            mk("r", ColumnType::Real, 6),
+            mk("f", ColumnType::Float, 7),
+            mk("sym", ColumnType::Symbol, 8),
+            mk("n8", ColumnType::Numeric, 9),
+            mk("n16", ColumnType::Numeric, 10),
+            mk("u", ColumnType::Uuid, 11),
+        ];
+        for def in schema.iter_mut() {
+            if def.name == "n8" {
+                def.typmod = crate::types::encode_numeric_typmod(10, 2);
+            }
+            if def.name == "n16" {
+                def.typmod = crate::types::encode_numeric_typmod(30, 2);
+            }
+        }
+        schema
+    }
+
+    fn all_types_values() -> Vec<(String, Vec<u8>)> {
+        let rows = 3000usize;
+        let mut cols: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut bytes = |name: &str, width: usize, vals: Vec<u128>| {
+            let mut out = Vec::new();
+            for v in &vals {
+                out.extend_from_slice(&v.to_le_bytes()[..width]);
+            }
+            cols.push((name.to_string(), out));
+        };
+        let pat = |f: &dyn Fn(usize) -> u128| -> Vec<u128> { (0..rows).map(f).collect() };
+        bytes(
+            "ts",
+            8,
+            pat(&|i| match i {
+                0 => crate::types::TIMESTAMP_NULL as u64 as u128,
+                1 => i64::MIN as u64 as u128,
+                2 => i64::MAX as u64 as u128,
+                _ => (1_700_000_000_000_000_000u64 + i as u64 * 1000) as u128,
+            }),
+        );
+        bytes("b", 1, pat(&|i| (i % 2) as u128));
+        bytes(
+            "sh",
+            2,
+            pat(&|i| match i {
+                0 => i16::MIN as u16 as u128,
+                1 => i16::MAX as u128,
+                _ => (i % 300) as u128,
+            }),
+        );
+        bytes(
+            "i",
+            4,
+            pat(&|i| match i {
+                0 => i32::MIN as u32 as u128,
+                _ => (i * 7 % 100_000) as u128,
+            }),
+        );
+        bytes(
+            "l",
+            8,
+            pat(&|i| match i {
+                0 => i64::MIN as u64 as u128,
+                1 => i64::MAX as u64 as u128,
+                _ => (i * 12345) as u128,
+            }),
+        );
+        bytes(
+            "r",
+            4,
+            pat(&|i| match i {
+                0 => crate::types::REAL_NULL_BITS as u128,
+                1 => 0x7f80_0001,
+                _ => ((i % 100) as f32 * 0.5).to_bits() as u128,
+            }),
+        );
+        bytes(
+            "f",
+            8,
+            pat(&|i| match i {
+                0 => f64::NAN.to_bits() as u128,
+                1 => 0x7ff0_0000_0000_0001,
+                _ => ((i % 100) as f64 * 0.25).to_bits() as u128,
+            }),
+        );
+        bytes(
+            "sym",
+            4,
+            pat(&|i| match i {
+                0 => crate::types::SYMBOL_NULL as u128,
+                _ => (i % 50) as u128,
+            }),
+        );
+        bytes(
+            "n8",
+            8,
+            pat(&|i| match i {
+                0 => i64::MIN as u64 as u128,
+                _ => (i * 31) as u128,
+            }),
+        );
+        bytes(
+            "n16",
+            16,
+            pat(&|i| match i {
+                0 => i128::MIN as u128,
+                _ => (i * 999) as u128,
+            }),
+        );
+        bytes(
+            "u",
+            16,
+            pat(&|i| {
+                if i == 0 {
+                    0
+                } else {
+                    (i as u128) * 0x0000_0001_0000_0000_0000_0000_0001
+                }
+            }),
+        );
+        cols
+    }
+
+    /// Compressed generation must read byte-identically to its raw
+    /// twin for every fixed type incl. sentinels and NaN payloads;
+    /// a corrupt `.cz` payload is a hard error; decoded-cache limit
+    /// 0 still reads (decode without retention).
+    #[test]
+    fn compressed_generation_reads_identically_to_raw_twin() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        fs::create_dir_all(&root).expect("mkdir");
+        let schema = all_types_schema();
+        let values = all_types_values();
+        for (name, bytes) in &values {
+            fs::write(root.join(name), bytes).expect("write col");
+        }
+        fs::write(root.join(".closed"), b"").expect("closed marker");
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let mk_part = |schema: &[ColumnDef]| {
+            Partition::new(root.clone(), date, "trades".to_string(), schema.to_vec())
+        };
+        let raw = mk_part(&schema);
+        assert_eq!(raw.row_count().expect("raw rows"), 3000);
+        assert_eq!(raw.int_column("i").expect("raw i")[0], i32::MIN);
+        assert_eq!(
+            raw.symbol_column("sym").expect("raw sym")[0],
+            crate::types::SYMBOL_NULL
+        );
+
+        let suite = crate::compress::SuiteConfig {
+            min_bytes: 1024,
+            ..crate::compress::DEFAULT_SUITE
+        };
+        let outcome = crate::compression::compress_partition_dir(
+            &root,
+            &schema,
+            &crate::compression::CompressOptions {
+                suite,
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress");
+        assert!(!outcome.already_compressed);
+
+        let part = mk_part(&schema);
+        assert_eq!(part.row_count().expect("compressed rows"), 3000);
+        for (name, bytes) in &values {
+            let got: Vec<u8> = match name.as_str() {
+                "ts" => part
+                    .timestamp_column(name)
+                    .expect("ts")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "b" => part.bool_column(name).expect("b").to_vec(),
+                "sh" => part
+                    .short_column(name)
+                    .expect("sh")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "i" => part
+                    .int_column(name)
+                    .expect("i")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "l" => part
+                    .long_column(name)
+                    .expect("l")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "r" => part
+                    .real_column(name)
+                    .expect("r")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "f" => part
+                    .float_column(name)
+                    .expect("f")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "sym" => part
+                    .symbol_column(name)
+                    .expect("sym")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "n8" => part
+                    .numeric8_column(name)
+                    .expect("n8")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "n16" => part
+                    .numeric16_column(name)
+                    .expect("n16")
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                "u" => part
+                    .uuid_column(name)
+                    .expect("u")
+                    .iter()
+                    .flat_map(|v| v.as_bytes().to_vec())
+                    .collect(),
+                other => panic!("unexpected column {other}"),
+            };
+            assert_eq!(&got, bytes, "column {name} must be bit-identical");
+        }
+        assert_eq!(part.uuid_column("u").expect("u")[0].as_bytes(), &[0u8; 16]);
+        assert_eq!(part.numeric8_column("n8").expect("n8")[0], i64::MIN);
+        assert_eq!(part.numeric16_column("n16").expect("n16")[0], i128::MIN);
+
+        // Cache limit 0: re-reads still work (decode without retention).
+        set_decoded_cache_limit(0);
+        clear_decoded_cache_for_tests();
+        let cold = mk_part(&schema);
+        assert_eq!(cold.timestamp_column("ts").expect("cold ts").len(), 3000);
+        set_decoded_cache_limit(512 * 1024 * 1024);
+
+        // Corrupt one payload byte: that column errors loudly.
+        let storage = resolve_storage_dir(&root);
+        let cz = storage.join("i.cz");
+        assert!(cz.is_file(), "int column should be encoded: {storage:?}");
+        let mut payload = fs::read(&cz).expect("read cz");
+        let mid = payload.len() / 2;
+        payload[mid] ^= 0xff;
+        fs::write(&cz, &payload).expect("corrupt cz");
+        let corrupt_part = mk_part(&schema);
+        assert!(
+            matches!(
+                corrupt_part.int_column("i"),
+                Err(Error::CorruptColumnFile(_))
+            ),
+            "corrupt payload must error"
+        );
+    }
+
+    #[test]
+    fn compressed_snapshot_clone_pinned_survives_template_close() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        fs::create_dir_all(&root).expect("mkdir");
+        for (name, width) in [("ts", 8usize), ("sym", 4), ("px", 8)] {
+            let mut bytes = Vec::new();
+            for i in 0..3u128 {
+                bytes.extend_from_slice(&i.to_le_bytes()[..width]);
+            }
+            fs::write(root.join(name), bytes).expect("write col");
+        }
+        fs::write(root.join(".closed"), b"").expect("closed marker");
+        let schema = schema();
+        let suite = crate::compress::SuiteConfig {
+            min_bytes: 16,
+            ..crate::compress::DEFAULT_SUITE
+        };
+        crate::compression::compress_partition_dir(
+            &root,
+            &schema,
+            &crate::compression::CompressOptions {
+                suite,
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let mut template = Partition::new(root.clone(), date, "trades".to_string(), schema.clone());
+        template.pin_snapshot_state();
+        let snap = template.snapshot_clone(3);
+        template.close().expect("close template");
+        assert_eq!(snap.timestamp_column("ts").expect("snap ts").len(), 3);
+        assert_eq!(snap.row_count().expect("snap rows"), 3);
     }
 }

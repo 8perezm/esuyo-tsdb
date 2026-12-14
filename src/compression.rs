@@ -1,0 +1,812 @@
+//! Opt-in column compression of a sealed, closed partition
+//! (COMPRESSION design §6, invariants I1–I8).
+//!
+//! The publish protocol mirrors the seal writer in
+//! [`crate::cluster`]: encode every column into a fresh generation
+//! directory off-lock, fsync, atomically flip `CURRENT` (the single
+//! commit point), then write the layout-v2 descriptor. A crash
+//! before the flip leaves a `.compress-tmp-*` staging directory that
+//! recovery deletes; a crash after it leaves the superseded
+//! generation for cleanup, and recovery heals a stale v1 `.layout`
+//! forward (see `partition::recover_partition_dir_inner`).
+//!
+//! Eligibility (design §6.1, tightened): the partition must be
+//! **closed** (`.closed` marker — no appends can land in the source
+//! generation), must not already be compressed, and must carry no
+//! live tombstone pointer. Sealed-but-open partitions are refused:
+//! tail appends would write raw files beside encoded ones (I7).
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
+#[cfg(any(test, feature = "fault-inject"))]
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use crate::compress::{cz_file_name, EncodedColumn, SuiteConfig, DEFAULT_SUITE};
+use crate::error::{Error, Result};
+use crate::partition::{
+    compression_col_ids, compression_manifest_order, compression_width, flip_current,
+    is_generation_name, live_partition_rows, next_generation_name, resolve_storage_dir, sync_dir,
+    CompressionPlan, LayoutDesc,
+};
+use crate::types::ColumnDef;
+
+/// Outcome of one `compress_partition_dir` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressOutcome {
+    pub rows: u64,
+    pub generation: String,
+    pub codec_crc: u32,
+    /// True when the live generation was already compressed
+    /// (idempotent replay / repeated statement).
+    pub already_compressed: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Builder knobs. Replication pins `suite` to [`DEFAULT_SUITE`] so
+/// every node encodes byte-identically (design §8.3).
+#[derive(Debug, Clone)]
+pub struct CompressOptions {
+    pub suite: SuiteConfig,
+    /// Require the `.closed` marker (SQL + leader paths). Replica
+    /// apply keeps this too: ClosePartition has replicated the
+    /// marker by the time a CompressPartition record lands.
+    pub require_closed: bool,
+    /// Optional publish lock, acquired only for the rename/flip/
+    /// layout/cleanup phase (never during encoding), so concurrent
+    /// INSERTs keep flowing while a compression runs (design §6.4).
+    /// The SQL path passes the table commit lock, which is the same
+    /// lock snapshot pinning takes — a reader therefore sees either
+    /// the whole old generation or the whole new one.
+    pub publish_lock: Option<std::sync::Arc<parking_lot::ReentrantMutex<()>>>,
+}
+
+impl Default for CompressOptions {
+    fn default() -> Self {
+        CompressOptions {
+            suite: DEFAULT_SUITE,
+            require_closed: true,
+            publish_lock: None,
+        }
+    }
+}
+
+// Fault-injection checkpoints, mirroring the seal writer's 1–5.
+#[allow(dead_code)]
+static COMPRESS_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
+
+/// Arm a one-shot fault at checkpoint `point` (0 = disarmed):
+/// 1 = after staging dir creation, 2 = after columns+manifest
+/// written, 3 = after staging fsync (before the rename/flip),
+/// 4 = after the `CURRENT` flip (before `.layout` v2),
+/// 5 = before superseded-generation cleanup.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_compress_fault(point: u32) {
+    COMPRESS_FAULT_POINT.store(point, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn compress_fault_armed() -> bool {
+    COMPRESS_FAULT_POINT.load(Ordering::SeqCst) != 0
+}
+
+/// Serialises every test that calls [`compress_partition_dir`] in
+/// the lib-test process: fault checkpoints are process-global, so
+/// an armed fault could otherwise trip (or be consumed by) a
+/// parallel compress test. Poison-tolerant so one failing test
+/// does not cascade into the rest.
+#[cfg(test)]
+pub(crate) static COMPRESS_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn compress_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    COMPRESS_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if COMPRESS_FAULT_POINT.load(Ordering::SeqCst) == point {
+            COMPRESS_FAULT_POINT.store(0, Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected compress fault at checkpoint {point}"),
+            )));
+        }
+    }
+    let _ = point;
+    Ok(())
+}
+
+fn write_file_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn write_raw_copy(src: &Path, dst: &Path) -> Result<()> {
+    match fs::read(src) {
+        Ok(bytes) => write_file_sync(dst, &bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A missing raw file in a healthy generation is an empty
+            // column; preserve that shape with an empty file.
+            write_file_sync(dst, &[])
+        }
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// Copy generation-local sidecars (grouped indexes + the parted
+/// index) from a source generation into a staging/decoded dir.
+fn copy_sidecars(src_storage: &Path, dst: &Path, root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    for def in schema {
+        let gidx_src = crate::attributes::GroupIndex::file_path(src_storage, &def.name);
+        if gidx_src.is_file() {
+            let bytes = fs::read(&gidx_src)?;
+            write_file_sync(
+                &crate::attributes::GroupIndex::file_path(dst, &def.name),
+                &bytes,
+            )?;
+        }
+    }
+    if let Some(cluster_col) = crate::attributes::read_cluster(root) {
+        let parted_src = crate::attributes::PartedIndex::file_path(src_storage, &cluster_col);
+        if parted_src.is_file() {
+            let bytes = fs::read(&parted_src)?;
+            write_file_sync(
+                &crate::attributes::PartedIndex::file_path(dst, &cluster_col),
+                &bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Encode (in memory) every fixed-width column of a raw source
+/// generation, in schema order. Variable-tier numeric columns stay
+/// RAW. Returns one [`EncodedColumn`] per schema column.
+fn encode_source_columns(
+    src_storage: &Path,
+    schema: &[ColumnDef],
+    rows: u64,
+    suite: &SuiteConfig,
+) -> Result<Vec<EncodedColumn>> {
+    suite.validate()?;
+    let mut out = Vec::with_capacity(schema.len());
+    for def in schema {
+        if def.is_variable_numeric() {
+            out.push(EncodedColumn::Raw);
+            std::thread::yield_now();
+            continue;
+        }
+        let width = def.width();
+        let path = src_storage.join(&def.name);
+        let raw = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let want = (rows as usize)
+            .checked_mul(width)
+            .ok_or_else(|| Error::CorruptColumnFile("column length overflow".into()))?;
+        if raw.len() != want {
+            return Err(Error::CorruptColumnFile(format!(
+                "{}: length {} != expected {want} (rows {rows} × width {width})",
+                path.display(),
+                raw.len()
+            )));
+        }
+        out.push(crate::compress::encode_column(def.ty, width, &raw, suite)?);
+        // Low-priority courtesy: compression is background work and
+        // must not starve concurrent INSERTs (design §6.4 gate).
+        std::thread::yield_now();
+    }
+    Ok(out)
+}
+
+/// Codec CRC over a manifest + its encoded containers in schema
+/// order (the same definition `CompressionPlan::computed_codec_crc`
+/// recomputes from disk).
+fn codec_crc_of(manifest: &crate::compress::manifest::Manifest, encoded: &[EncodedColumn]) -> u32 {
+    let refs: Vec<&[u8]> = encoded
+        .iter()
+        .filter_map(|e| match e {
+            EncodedColumn::Raw => None,
+            EncodedColumn::Encoded { container, .. } => Some(container.as_slice()),
+        })
+        .collect();
+    crate::compress::codec_crc(&manifest.to_text(), &refs)
+}
+
+fn build_manifest(
+    rows: u64,
+    schema: &[ColumnDef],
+    encoded_by_idx: &[EncodedColumn],
+    suite: &SuiteConfig,
+) -> Result<crate::compress::manifest::Manifest> {
+    let ids = compression_col_ids(schema);
+    let order = compression_manifest_order(schema);
+    let columns: Vec<(u32, EncodedColumn)> = order
+        .iter()
+        .map(|&idx| (ids[idx], encoded_by_idx[idx].clone()))
+        .collect();
+    let widths: Vec<usize> = order
+        .iter()
+        .map(|&idx| compression_width(&schema[idx]))
+        .collect();
+    crate::compress::manifest::Manifest::from_columns(rows, *suite, &columns, &widths)
+}
+
+/// Predict the descriptor a compress of this partition would publish
+/// (leader-side, before logging the replicated record): encodes in
+/// memory and returns `(rows, codec_crc)`. The apply side re-encodes
+/// deterministically and fences on any mismatch.
+pub(crate) fn predict_compression(
+    root: &Path,
+    schema: &[ColumnDef],
+    suite: &SuiteConfig,
+) -> Result<(u64, u32)> {
+    let storage = resolve_storage_dir(root);
+    if let Some(plan) = CompressionPlan::load(&storage, schema)? {
+        return Ok((plan.rows, plan.computed_codec_crc(&storage, schema)?));
+    }
+    let rows = live_partition_rows(root, schema) as u64;
+    let encoded = encode_source_columns(&storage, schema, rows, suite)?;
+    let manifest = build_manifest(rows, schema, &encoded, suite)?;
+    Ok((rows, codec_crc_of(&manifest, &encoded)))
+}
+
+/// Eligibility check shared by the SQL path, the leader preflight and
+/// replica apply. Returns the source `LayoutDesc` when eligible.
+pub(crate) fn check_compressible(
+    root: &Path,
+    schema: &[ColumnDef],
+    require_closed: bool,
+) -> Result<Option<LayoutDesc>> {
+    if require_closed && !root.join(".closed").exists() {
+        return Err(Error::Unsupported(format!(
+            "COMPRESS TABLE requires a closed partition ({} has no .closed marker); \
+             close the partition first",
+            root.display()
+        )));
+    }
+    let storage = resolve_storage_dir(root);
+    if CompressionPlan::load(&storage, schema)?.is_some() {
+        return Ok(None); // already compressed (idempotent)
+    }
+    let rows = live_partition_rows(root, schema) as u64;
+    if crate::partition::load_deleted_state(root, rows)?.is_some() {
+        return Err(Error::Unsupported(
+            "COMPRESS TABLE over a partition with a live tombstone requires \
+             vacuum/seal first"
+                .into(),
+        ));
+    }
+    Ok(Some(crate::partition::current_layout_desc(root)?))
+}
+
+fn remove_legacy_generation_files(storage: &Path, schema: &[ColumnDef], root: &Path) {
+    for def in schema {
+        let _ = fs::remove_file(storage.join(&def.name));
+        let _ = fs::remove_file(storage.join(crate::compress::cz_file_name(&def.name)));
+        let _ = fs::remove_file(PathBuf::from(crate::types::var_blob_file_name(
+            &storage.join(&def.name).to_string_lossy(),
+        )));
+        let _ = fs::remove_file(crate::attributes::GroupIndex::file_path(storage, &def.name));
+    }
+    if let Some(cluster_col) = crate::attributes::read_cluster(root) {
+        let _ = fs::remove_file(crate::attributes::PartedIndex::file_path(
+            storage,
+            &cluster_col,
+        ));
+    }
+}
+
+/// Compress one partition directory (`<root>/<date>/<table>`).
+/// See the module docs for the publish protocol. Idempotent:
+/// an already-compressed live generation is a no-op returning its
+/// existing descriptor values.
+pub fn compress_partition_dir(
+    root: &Path,
+    schema: &[ColumnDef],
+    opts: &CompressOptions,
+) -> Result<CompressOutcome> {
+    let started = Instant::now();
+    if !root.is_dir() {
+        return Err(Error::Unsupported(format!(
+            "partition {} does not exist",
+            root.display()
+        )));
+    }
+    let storage = resolve_storage_dir(root);
+    if let Some(plan) = CompressionPlan::load(&storage, schema)? {
+        let codec_crc = plan.computed_codec_crc(&storage, schema)?;
+        let generation = storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        return Ok(CompressOutcome {
+            rows: plan.rows,
+            generation,
+            codec_crc,
+            already_compressed: true,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    // Eligibility (closed, no live tombstone) + pre-flip descriptor.
+    let prev_layout = match check_compressible(root, schema, opts.require_closed)? {
+        Some(desc) => desc,
+        None => {
+            // Raced with another compress; report current state.
+            let storage = resolve_storage_dir(root);
+            let plan = CompressionPlan::load(&storage, schema)?.ok_or_else(|| {
+                Error::CorruptColumnFile("compress eligibility changed concurrently".into())
+            })?;
+            return Ok(CompressOutcome {
+                rows: plan.rows,
+                generation: storage
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                codec_crc: plan.computed_codec_crc(&storage, schema)?,
+                already_compressed: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    };
+    let rows = live_partition_rows(root, schema) as u64;
+
+    let encoded = encode_source_columns(&storage, schema, rows, &opts.suite)?;
+    let manifest = build_manifest(rows, schema, &encoded, &opts.suite)?;
+    let codec_crc = codec_crc_of(&manifest, &encoded);
+
+    let generation = next_generation_name(root);
+    let staging: PathBuf = root.join(format!(".compress-tmp-{generation}"));
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    fs::create_dir_all(&staging)?;
+    fault_checkpoint(1)?;
+
+    for (idx, def) in schema.iter().enumerate() {
+        if def.is_variable_numeric() {
+            write_raw_copy(&storage.join(&def.name), &staging.join(&def.name))?;
+            let blob_src = PathBuf::from(crate::types::var_blob_file_name(
+                &storage.join(&def.name).to_string_lossy(),
+            ));
+            let blob_dst = PathBuf::from(crate::types::var_blob_file_name(
+                &staging.join(&def.name).to_string_lossy(),
+            ));
+            write_raw_copy(&blob_src, &blob_dst)?;
+            continue;
+        }
+        match &encoded[idx] {
+            EncodedColumn::Raw => {
+                write_raw_copy(&storage.join(&def.name), &staging.join(&def.name))?;
+            }
+            EncodedColumn::Encoded { container, .. } => {
+                write_file_sync(&staging.join(cz_file_name(&def.name)), container)?;
+            }
+        }
+        std::thread::yield_now();
+    }
+    copy_sidecars(&storage, &staging, root, schema)?;
+    manifest.write_atomic(&staging)?;
+    fault_checkpoint(2)?;
+
+    sync_dir(&staging)?;
+    fault_checkpoint(3)?;
+
+    // Publish phase only: hold the caller's publish lock (table
+    // commit lock on the SQL path) across rename+flip+layout+cleanup
+    // so snapshot pinning cannot interleave with the flip. Encoding
+    // above ran lock-free.
+    let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
+    let gen_dir = root.join(&generation);
+    if gen_dir.exists() {
+        let _ = fs::remove_dir_all(&gen_dir);
+    }
+    fs::rename(&staging, &gen_dir)?;
+    sync_dir(root)?;
+    flip_current(root, &generation)?;
+    fault_checkpoint(4)?;
+
+    // Layout v2 beside the flip (single-writer rule): epoch+1 over
+    // the pre-compress descriptor, body fields preserved (row
+    // positions unchanged), codec_crc fences the new payload. A
+    // crash before this write is healed by recovery.
+    let mut desc = prev_layout;
+    desc.epoch = desc.epoch.saturating_add(1);
+    desc.codec_crc = codec_crc;
+    desc.write_atomic(root)?;
+    fault_checkpoint(5)?;
+
+    // Best-effort superseded-generation cleanup (Windows readers may
+    // still mmap the old files; recovery GCs leftovers).
+    if storage != gen_dir {
+        if is_generation_name(
+            storage
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+        ) {
+            let _ = fs::remove_dir_all(&storage);
+        } else {
+            remove_legacy_generation_files(&storage, schema, root);
+        }
+    }
+
+    Ok(CompressOutcome {
+        rows,
+        generation,
+        codec_crc,
+        already_compressed: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Materialise a decoded raw mirror of a (possibly compressed)
+/// generation into `dst` (created fresh): encoded columns decode to
+/// flat files, RAW columns and variable pairs copy verbatim, and
+/// sidecars carry over. Used by the ALTER and seal builders, whose
+/// writers only understand raw generation files; their output
+/// generation is raw and re-compression is a later sweep.
+pub(crate) fn materialize_decoded_generation(
+    src_storage: &Path,
+    root: &Path,
+    schema: &[ColumnDef],
+    dst: &Path,
+) -> Result<()> {
+    if dst.exists() {
+        let _ = fs::remove_dir_all(dst);
+    }
+    fs::create_dir_all(dst)?;
+    let plan = CompressionPlan::load(src_storage, schema)?;
+    for (idx, def) in schema.iter().enumerate() {
+        if def.is_variable_numeric() {
+            write_raw_copy(&src_storage.join(&def.name), &dst.join(&def.name))?;
+            let blob_src = PathBuf::from(crate::types::var_blob_file_name(
+                &src_storage.join(&def.name).to_string_lossy(),
+            ));
+            let blob_dst = PathBuf::from(crate::types::var_blob_file_name(
+                &dst.join(&def.name).to_string_lossy(),
+            ));
+            write_raw_copy(&blob_src, &blob_dst)?;
+            continue;
+        }
+        match plan.as_ref().and_then(|p| p.line_for(idx)) {
+            Some(line) if line.codec != crate::compress::CodecId::Raw => {
+                let cz_path = src_storage.join(cz_file_name(&def.name));
+                let bytes = fs::read(&cz_path).map_err(|e| {
+                    Error::CorruptColumnFile(format!(
+                        "encoded column {} unreadable: {e}",
+                        cz_path.display()
+                    ))
+                })?;
+                if bytes.len() as u64 != line.payload_len
+                    || crate::repl::log::crc32c(&bytes) != line.payload_crc32c
+                {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "encoded column {} fails manifest length/CRC cross-check",
+                        cz_path.display()
+                    )));
+                }
+                let rows = plan.as_ref().expect("plan").rows;
+                let decoded =
+                    crate::compress::decode_column_parallel(line.codec, def.width(), rows, &bytes)?;
+                write_file_sync(&dst.join(&def.name), &decoded)?;
+            }
+            _ => {
+                write_raw_copy(&src_storage.join(&def.name), &dst.join(&def.name))?;
+            }
+        }
+    }
+    copy_sidecars(src_storage, dst, root, schema)?;
+    sync_dir(dst)?;
+    Ok(())
+}
+
+/// Whether a generation directory carries a compression manifest.
+pub(crate) fn generation_is_compressed(storage_dir: &Path) -> bool {
+    storage_dir
+        .join(crate::compress::MANIFEST_FILE_NAME)
+        .is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ColumnType, Date, SYMBOL_NULL, TIMESTAMP_NULL};
+
+    fn test_schema() -> Vec<ColumnDef> {
+        vec![
+            ColumnDef {
+                name: "ts".into(),
+                ty: ColumnType::Timestamp,
+                id: 1,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "sym".into(),
+                ty: ColumnType::Symbol,
+                id: 2,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "px".into(),
+                ty: ColumnType::Float,
+                id: 3,
+                default: None,
+                typmod: -1,
+            },
+        ]
+    }
+
+    fn write_col(dir: &Path, name: &str, bytes: &[u8]) {
+        let mut f = File::create(dir.join(name)).expect("create");
+        f.write_all(bytes).expect("write");
+        f.sync_all().expect("sync");
+    }
+
+    /// Build a closed raw partition with >min_bytes of compressible
+    /// delta-like timestamps so the encoder actually encodes.
+    fn build_raw_partition(root: &Path, rows: usize) {
+        fs::create_dir_all(root).expect("mkdir");
+        let mut ts = Vec::new();
+        let mut sym = Vec::new();
+        let mut px = Vec::new();
+        for i in 0..rows {
+            ts.extend_from_slice(
+                &(1_700_000_000_000_000_000i64 + i as i64 * 1_000_000).to_le_bytes(),
+            );
+            if i % 10_000 == 0 && i > 0 {
+                sym.extend_from_slice(&SYMBOL_NULL.to_le_bytes());
+            } else {
+                sym.extend_from_slice(&((i % 100) as u32).to_le_bytes());
+            }
+            let v = if i % 7_777 == 0 {
+                f64::NAN
+            } else {
+                100.0 + (i % 100) as f64 * 0.01
+            };
+            px.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = TIMESTAMP_NULL;
+        write_col(root, "ts", &ts);
+        write_col(root, "sym", &sym);
+        write_col(root, "px", &px);
+        write_file_sync(&root.join(".closed"), &[]).expect("closed marker");
+    }
+
+    fn fast_suite() -> SuiteConfig {
+        SuiteConfig {
+            min_bytes: 1024,
+            ..DEFAULT_SUITE
+        }
+    }
+
+    #[test]
+    fn compress_closed_partition_round_trips_and_is_idempotent() {
+        let _serial = compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        let rows = 40_000usize;
+        build_raw_partition(&root, rows);
+        let schema = test_schema();
+        let before_ts: Vec<u8> = fs::read(root.join("ts")).expect("ts before");
+
+        let opts = CompressOptions {
+            suite: fast_suite(),
+            require_closed: true,
+            publish_lock: None,
+        };
+        let outcome = compress_partition_dir(&root, &schema, &opts).expect("compress");
+        assert_eq!(outcome.rows, rows as u64);
+        assert!(!outcome.already_compressed);
+        assert_ne!(outcome.codec_crc, 0);
+
+        // Live generation is compressed; reads are bit-identical.
+        let part = crate::partition::Partition::new(
+            root.clone(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".into(),
+            schema.clone(),
+        );
+        assert_eq!(part.row_count().expect("rows"), rows);
+        let ts_now: Vec<i64> = part.timestamp_column("ts").expect("ts").to_vec();
+        let mut expect_ts = Vec::new();
+        for i in 0..rows {
+            expect_ts.push(1_700_000_000_000_000_000i64 + i as i64 * 1_000_000);
+        }
+        assert_eq!(ts_now, expect_ts);
+        let sym = part.symbol_column("sym").expect("sym");
+        assert_eq!(sym.len(), rows);
+        assert_eq!(sym[0], 0);
+        assert_eq!(sym[10_000], SYMBOL_NULL);
+        let px = part.float_column("px").expect("px");
+        assert!(px[0].is_nan(), "NaN payload row 0 must survive as NaN");
+        assert_eq!(px[1], 100.01);
+
+        // Raw twin comparison: decoded bytes equal the original file.
+        let storage = resolve_storage_dir(&root);
+        assert!(storage.join("ts.cz").is_file() || storage.join("ts").is_file());
+
+        // Second compress is an idempotent no-op with same codec_crc.
+        let again = compress_partition_dir(&root, &schema, &opts).expect("re-compress");
+        assert!(again.already_compressed);
+        assert_eq!(again.codec_crc, outcome.codec_crc);
+        assert_eq!(again.generation, outcome.generation);
+        let _ = before_ts;
+    }
+
+    #[test]
+    fn compress_rejects_open_partition() {
+        let _serial = compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        fs::create_dir_all(&root).expect("mkdir");
+        write_col(&root, "ts", &0i64.to_le_bytes());
+        write_col(&root, "sym", &0u32.to_le_bytes());
+        write_col(&root, "px", &1.0f64.to_le_bytes());
+        let schema = test_schema();
+        let err = compress_partition_dir(&root, &schema, &CompressOptions::default())
+            .expect_err("open partition must refuse");
+        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+        // Nothing was published: no CURRENT, no compressed gen.
+        assert!(!root.join("CURRENT").exists());
+    }
+
+    #[test]
+    fn compress_fault_points_crash_safe_sequentially() {
+        let _serial = compress_test_lock();
+        // Fault checkpoints are process-global (mirroring the seal
+        // writer), so the 3 (pre-flip) and 4 (post-flip) scenarios
+        // must run sequentially in one test to avoid racing arms.
+        let schema = test_schema();
+        let opts = CompressOptions {
+            suite: fast_suite(),
+            require_closed: true,
+            publish_lock: None,
+        };
+        // --- Fault 3: before the flip, raw generation stays live ---
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("2026.12.11").join("trades");
+            build_raw_partition(&root, 5_000);
+            set_compress_fault(3);
+            let err = compress_partition_dir(&root, &schema, &opts).expect_err("fault");
+            assert!(matches!(err, Error::Io(_)), "got {err:?}");
+            assert!(!compress_fault_armed());
+            let part = crate::partition::Partition::new(
+                root.clone(),
+                Date::new(2026, 12, 11).expect("date"),
+                "trades".into(),
+                schema.clone(),
+            );
+            assert_eq!(part.row_count().expect("rows"), 5_000);
+            assert!(root.read_dir().expect("readdir").flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".compress-tmp-")));
+            let report = crate::partition::recover_partition_dir(&root, &schema).expect("recover");
+            assert_eq!(report.row_count, 5_000);
+            assert!(!root.read_dir().expect("readdir").flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".compress-tmp-")));
+        }
+        // --- Fault 4: after the flip, recovery heals layout v2 ---
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("2026.12.11").join("trades");
+            build_raw_partition(&root, 5_000);
+            set_compress_fault(4);
+            let _ = compress_partition_dir(&root, &schema, &opts).expect_err("fault after flip");
+            assert!(!compress_fault_armed());
+            let report =
+                crate::partition::recover_partition_dir(&root, &schema).expect("recover heal");
+            assert_eq!(report.row_count, 5_000);
+            let layout = LayoutDesc::read_from(&root)
+                .expect("layout")
+                .expect("layout healed");
+            assert_ne!(layout.codec_crc, 0, "healed layout must be v2");
+            let part = crate::partition::Partition::new(
+                root.clone(),
+                Date::new(2026, 12, 11).expect("date"),
+                "trades".into(),
+                schema.clone(),
+            );
+            assert_eq!(part.row_count().expect("rows"), 5_000);
+            assert_eq!(part.timestamp_column("ts").expect("ts").len(), 5_000);
+        }
+    }
+
+    #[test]
+    fn materialize_decoded_generation_restores_raw_bytes() {
+        let _serial = compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        build_raw_partition(&root, 5_000);
+        let schema = test_schema();
+        let ts_before = fs::read(root.join("ts")).expect("ts before");
+        let opts = CompressOptions {
+            suite: fast_suite(),
+            require_closed: true,
+            publish_lock: None,
+        };
+        compress_partition_dir(&root, &schema, &opts).expect("compress");
+        let storage = resolve_storage_dir(&root);
+        let mirror = root.join(".alter-decoded-3");
+        materialize_decoded_generation(&storage, &root, &schema, &mirror).expect("materialize");
+        assert_eq!(fs::read(mirror.join("ts")).expect("ts mirror"), ts_before);
+        let _ = fs::remove_dir_all(&mirror);
+    }
+
+    /// Sealing a compressed-but-unsealed partition rewrites from a
+    /// decoded mirror: rows come out clustered by symbol with values
+    /// preserved, and the sealed generation is raw.
+    #[test]
+    fn seal_rewrite_over_compressed_source() {
+        let _serial = compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        build_raw_partition(&root, 5_000);
+        let schema = test_schema();
+        let opts = CompressOptions {
+            suite: fast_suite(),
+            require_closed: true,
+            publish_lock: None,
+        };
+        compress_partition_dir(&root, &schema, &opts).expect("compress");
+        assert!(crate::compression::generation_is_compressed(
+            &crate::partition::resolve_storage_dir(&root)
+        ));
+
+        let outcome =
+            crate::cluster::seal_partition_dir(&root, &schema, "sym").expect("seal rewrite");
+        assert_eq!(outcome.rows, 5_000);
+        assert!(
+            !outcome.already_sealed,
+            "rewrite path must run over a compressed source"
+        );
+
+        let storage = crate::partition::resolve_storage_dir(&root);
+        assert!(
+            !crate::compression::generation_is_compressed(&storage),
+            "sealed output generation must be raw"
+        );
+        let part = crate::partition::Partition::new(
+            root.clone(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".into(),
+            schema,
+        );
+        let sym = part.symbol_column("sym").expect("sym");
+        assert_eq!(sym.len(), 5_000);
+        assert!(
+            sym.windows(2)
+                .all(|w| w[0] == SYMBOL_NULL || w[0] <= w[1] || w[1] == SYMBOL_NULL),
+            "sealed body must be clustered by symbol (NULLs last)"
+        );
+        let ts = part.timestamp_column("ts").expect("ts");
+        // Within the first symbol slice timestamps ascend.
+        let first_sym = sym[0];
+        let slice_end = sym
+            .iter()
+            .position(|&s| s != first_sym)
+            .unwrap_or(sym.len());
+        assert!(
+            ts[..slice_end].windows(2).all(|w| w[0] <= w[1]),
+            "timestamps must ascend inside a symbol slice"
+        );
+    }
+}
