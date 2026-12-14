@@ -250,6 +250,9 @@ pub struct ReplState {
     snapshot_gate: RwLock<()>,
     /// Set once this node listens for replicas.
     serves_replicas: std::sync::atomic::AtomicBool,
+    /// Last wall-clock ms a retention sweep ran (throttle for
+    /// `maybe_apply_retention` on the leader write path).
+    last_retention_ms: std::sync::atomic::AtomicU64,
 }
 
 fn now_ms() -> u128 {
@@ -291,6 +294,7 @@ impl ReplState {
             changed: Condvar::new(),
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
+            last_retention_ms: std::sync::atomic::AtomicU64::new(0),
         });
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
@@ -963,6 +967,37 @@ impl ReplState {
     }
 
     // --- Retention -----------------------------------------------------
+    /// Throttled retention sweep for the leader write path. Startup replay
+    /// calls [`Self::apply_retention`] directly; during normal operation a
+    /// dead or slow follower must not let the WAL grow without bound, so
+    /// every leader write nudges retention. The throttle keeps the
+    /// directory scan off the hot path (at most one sweep per second).
+    pub fn maybe_apply_retention(&self) {
+        if self.config.wal_retain_bytes == 0 && self.config.wal_retain_segments == 0 {
+            return;
+        }
+        let now = now_ms() as u64;
+        let last = self
+            .last_retention_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) < 1000 {
+            return;
+        }
+        if self
+            .last_retention_ms
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.apply_retention();
+    }
+
     pub fn apply_retention(&self) -> Result<()> {
         let wal = match self.wal() {
             Some(w) => w,

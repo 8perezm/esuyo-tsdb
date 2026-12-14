@@ -3,7 +3,11 @@
 
 use esuyo_tsdb::repl::log::{crc32c, Wal, WalConfig, WalSync};
 use esuyo_tsdb::repl::record::RecordKind;
-use esuyo_tsdb::{ColumnData, ColumnDef, ColumnType, Date, Error};
+use esuyo_tsdb::{
+    ColumnData, ColumnDef, ColumnType, Date, Engine, EngineOptions, Error, ReplConfig, ReplState,
+    Role,
+};
+use std::sync::Arc;
 
 fn cfg(segment_bytes: u64, sync: WalSync) -> WalConfig {
     WalConfig {
@@ -405,4 +409,71 @@ fn wal_numeric_schema_and_data_roundtrip() {
         other => panic!("expected Append, got {other:?}"),
     }
     wal2.close().expect("close2");
+}
+
+/// Soak regression: WAL retention must run during normal leader writes,
+/// not just at startup. With a dead follower (no replica ever connects)
+/// and a byte/segment budget, the WAL must stay bounded across a steady
+/// stream of inserts. Before the write-path hook, retention ran only in
+/// `replay_wal` at open and the WAL grew without limit.
+#[test]
+fn wal_retention_bounds_growth_with_dead_follower() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 1024,
+        wal_retain_bytes: 2048,
+        wal_retain_segments: 2,
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg).expect("repl state");
+    state.set_role(Role::Leader).expect("leader");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open engine"),
+    );
+    engine
+        .execute("CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    // No follower is ever started. Write ~30 KB across several batches,
+    // pausing past the retention throttle so each batch sweeps once.
+    for batch in 0..6 {
+        let rows: Vec<String> = (0..60)
+            .map(|j| {
+                format!(
+                    "('2026-12-{:02} {:02}:00:00','AAPL',1.5)",
+                    1 + batch % 28,
+                    j % 24
+                )
+            })
+            .collect();
+        engine
+            .execute(&format!(
+                "INSERT INTO w (ts,sym,px) VALUES {}",
+                rows.join(",")
+            ))
+            .expect("insert batch");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    let wal_dir = root.join("wal");
+    let bytes = esuyo_tsdb::ops::wal_bytes_in(&wal_dir);
+    let segments = std::fs::read_dir(&wal_dir)
+        .expect("read wal dir")
+        .filter(|e| {
+            e.as_ref()
+                .map(|e| e.path().extension().is_some_and(|x| x == "seg"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert!(
+        bytes <= 8 * 1024,
+        "WAL not bounded with dead follower: {bytes} bytes across {segments} segments"
+    );
 }
