@@ -112,17 +112,23 @@ answered `N` (no TLS — see deviations).
 | engine type | wire OID (text format) | binary result |
 |---|---|---|
 | `bool` | 16 bool | 1 byte |
-| `long` | 20 int8 | i64 big-endian |
-| `float` | 701 float8 | f64 big-endian |
+| `smallint` | 21 int2 | i16 big-endian |
+| `integer` | 23 int4 | i32 big-endian |
+| `long` / `bigint` | 20 int8 | i64 big-endian |
+| `real` | 700 float4 | f32 big-endian |
+| `float` / `double` | 701 float8 | f64 big-endian |
+| `numeric(p,s)` | 1700 numeric (typmod reported) | PG numeric binary |
 | `symbol` / `varchar` / `text` | 1043 varchar / 25 text | UTF-8 bytes |
 | `timestamp` | 1114 timestamp | i64 µs since 2000-01-01 |
 
 NULL is length −1 in both formats. Timestamps render in text format as
 `YYYY-MM-DD HH:MM:SS.ffffff` (always six fractional digits, UTC;
 nanoseconds are truncated toward −∞ to microseconds). Binary results
-are offered for int8/float8/bool/text/varchar/timestamp; other types
-are always sent as text. Command tags: `SELECT n`, `INSERT 0 n`,
-`CREATE TABLE`, `DROP TABLE`, `SET`, `BEGIN`/`COMMIT`/`ROLLBACK`.
+are offered for int2/int4/int8/float4/float8/numeric/bool/text/varchar/
+timestamp; other types are always sent as text. Command tags: `SELECT n`,
+`INSERT 0 n`, `DELETE n` (even at zero rows), `CREATE TABLE`,
+`DROP TABLE`, `ALTER TABLE`, `SEAL TABLE`, `SET`,
+`BEGIN`/`COMMIT`/`ROLLBACK`.
 
 ### Catalog stubs
 
