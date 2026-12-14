@@ -106,6 +106,95 @@ available for operators who prefer lower RSS over parallel-scan throughput.
 The earlier claim of "no throughput cost" (small fixed dataset, no parallel
 scans) is **withdrawn**.
 
+### 4. Alternative global allocators: jemalloc / mimalloc (measured, rejected)
+
+Asked whether a modern global allocator could cut the retained-RSS high-water
+without the throughput cost of a glibc arena cap, I A/B-tested `tikv-jemallocator`
+0.6.1 (MIT) and `mimalloc` 0.1.52 (MIT) against the shipped glibc default. Both
+licences are Apache-2.0-compatible. This was an experiment only: the opt-in
+features and the `#[global_allocator]` declarations (server and gateway binaries
+only; the library kept the platform allocator) were **reverted** after the
+measurement, so no code change ships.
+
+**Method.** All three variants were built from the same worktree on `dev-02`
+with `CARGO_TARGET_DIR=~/bench/wt-allocator/target` under `flock -s bench.lock`,
+`CC=~/bench/run/ccwrap.sh` (zig cc) and `CARGO_BUILD_JOBS=4`. mimalloc builds
+with the `cc` crate alone; `tikv-jemalloc-sys` shells out to `configure` **and
+`make`**, and this host has no `make`, so a local stand-in script in
+`~/bench/wt-allocator/bin/make` reproduced only the static-library steps
+(private-namespace generation, per-source compile, `ar`). No system files were
+changed. Throughput used the same `arena_bench.py` matrix as the cap A/B:
+20M-row `trades` / 2M-row `quotes`, the same six shapes at 1 and 8 clients
+(8 iterations, one warm-up, median latency and aggregate throughput) and the
+32-client INSERT probe (20 s). Each case ran under `flock -x bench.lock`;
+three alternating repetitions per allocator, orders
+`glibc jemalloc mimalloc` / `mimalloc jemalloc glibc` / `jemalloc glibc mimalloc`,
+with medians across repetitions. All 117 cases returned rc=0.
+
+Median throughput (ops/s, or rows/s for `insert32`) and ratio vs glibc; medians
+are across the three repetitions:
+
+| shape / clients | glibc | jemalloc | vs glibc | mimalloc | vs glibc |
+|---|---:|---:|---:|---:|---:|
+| group-by / 1 | 28.8 | 27.8 | -3.4% | 27.6 | -4.0% |
+| group-by / 8 | 29.8 | 28.1 | -6.0% | 29.0 | -2.8% |
+| sample-by / 1 | 6.0 | 5.9 | -1.1% | 5.7 | -4.1% |
+| sample-by / 8 | 11.0 | 11.1 | +1.3% | 10.9 | -0.5% |
+| latest-on / 1 | 117.5 | 113.8 | -3.2% | 109.1 | -7.2% |
+| latest-on / 8 | 707.7 | 692.5 | -2.2% | 712.5 | +0.7% |
+| asof-join / 1 | 2.8 | 1.4 | **-49.2%** | 4.2 | +46.6% |
+| asof-join / 8 | 7.0 | 5.2 | **-25.5%** | 6.3 | **-9.4%** |
+| window / 1 | 23.0 | 28.6 | +24.2% | 38.3 | +66.6% |
+| window / 8 | 59.9 | 60.1 | +0.2% | 54.7 | -8.8% |
+| filtered / 1 | 589.4 | 1084.1 | +83.9% | 901.0 | +52.9% |
+| filtered / 8 | 2832.2 | 2985.8 | +5.4% | 3086.4 | +9.0% |
+| insert32 / 32 | 103781 | 109389 | +5.4% | 110136 | +6.1% |
+
+The host was contended by tenants that ignore the lock, so absolute numbers
+are noisy (e.g. `filtered / 1` and `window / 1` show large "faster" ratios that
+are order/cache artifacts). The decisive signal is consistent across all three
+repetitions: jemalloc's `asof-join` was 2.0/1.4/1.4 ops/s at 1 client and
+5.9/5.2/5.2 at 8 (glibc 2.7/2.8/2.9 and 6.6/7.0/7.1), and mimalloc's
+`asof-join` at 8 clients was 6.3/6.3/6.3 vs glibc 6.6/7.0/7.1. Both therefore
+violate the "no shape more than 3% slower" adoption gate.
+
+**RSS soak.** Same 8-worker `soak_load.py` mixed load as above, 8 minutes per
+config on a fresh data dir, then the server was left up with no clients and
+RSS sampled every 30 s for 3 minutes. Decay/purge settings were tried: jemalloc
+`MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true`,
+mimalloc `MIMALLOC_PURGE_DELAYS=1000`. Anonymous RSS (from `smaps_rollup`):
+
+| allocator | RSS min 4 | RSS min 8 | anon min 8 | after load +30 s | +180 s |
+|---|---:|---:|---:|---:|---:|
+| glibc | 182 MB | 267 MB | 249 MB | 267 MB | 267 MB |
+| jemalloc (default) | 134 MB | 237 MB | 216 MB | 86 MB | 86 MB |
+| jemalloc decay 1 s | 179 MB | 271 MB | 249 MB | 84 MB | 84 MB |
+| mimalloc (default) | 504 MB | 380 MB | 358 MB | 336 MB | 339 MB |
+| mimalloc purge 1 s | 474 MB | 263 MB | 241 MB | 240 MB | 244 MB |
+
+jemalloc returns ~65% of its end-of-load RSS within 30 s once load stops;
+glibc returns none, and mimalloc returns ~11% (or ~48% from its min-4 peak
+with `purge 1 s`). However, the 1 s jemalloc decay setting raised the
+end-of-load high-water above glibc's (271 MB vs 267 MB). These are single
+8-minute soaks, not three alternating reps; the data dir at min 8 was 13.8 MB
+for glibc vs 22-27 MB for the other configs (the harness does a fixed amount
+of work per unit time, so differing allocator/host speed changes how much data
+is present at a given minute). RSS tracks dataset size, so the steady-state
+columns are not a controlled like-for-like comparison; the after-load
+behaviour is the robust part of this result.
+
+**Decision: neither allocator is adopted; no code changes.** jemalloc fails
+the throughput gate outright (`asof-join` 49%/25% slower), and mimalloc also
+fails it (`asof-join / 8` 9% slower, `group-by / 1` 4% slower), so the RSS
+benefit is not enough to ship either. `MALLOC_ARENA_MAX` remains the operator
+override documented in §3. Raw results: `~/bench/wt-allocator/run/alloc_results.log`
+and `~/bench/wt-allocator/run/rss/<case>/` on `dev-02` (work dir, not committed).
+
+Gates on the final, reverted tree (Linux host, `flock -s bench.lock`):
+`cargo fmt --check` PASS (rc=0), `cargo clippy --all-features --all-targets --
+-D warnings` PASS (rc=0), `cargo test --all-features --no-fail-fast` rc=0 with
+**1157 passed, 0 failed, 18 ignored**.
+
 ### Harness issue (fixed)
 
 The first soak's cartesian join (`soak_hot a JOIN soak_hot b ON a.sym=b.sym`)
