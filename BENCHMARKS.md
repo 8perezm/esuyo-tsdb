@@ -1729,3 +1729,47 @@ it depends on the scan pool leaving one core free, and repeated runs
 measured 1.24x–1.55x around the 1.50x threshold before that change
 and 1.41x–1.48x with it.
 
+### INSERT-interference mitigation: lower OS priority for the scan pool
+
+The `cores-1` scan pool starved INSERT scheduling despite the spare
+core (INSERT p99 1.04x → 1.41x). Scan workers now run at a lower OS
+priority (Unix `nice`; raising nice needs no privileges), so a nice-0
+INSERT thread wins scheduling while an otherwise-idle scan still runs
+at full speed — nice only breaks ties between runnable tasks, so the
+§19 scan gate is unaffected. Three internal A/B knobs (read once when
+the dedicated pool is built) let the trade-off be measured without a
+rebuild:
+
+- `ESUYO_DELETE_NICE` — nice for scan workers (default `10`; `0`
+  disables the adjustment).
+- `ESUYO_DELETE_THREADS` — worker count (default `available_parallelism()-1`).
+- `ESUYO_DELETE_YIELD` — `1` calls `yield_now()` between chunk tasks
+  (default off).
+
+Measurement note (`dev-02`, `--rows 20000000 --days 4 --inserts 2000
+--insert-batch 20`): an exclusive `flock -x` window could not be
+obtained during this review — `lslocks` showed a continuously occupied
+lock (several long-running writers queued behind readers), and a
+`flock -x -w 300` attempt timed out, a queued `flock -x -w 3600`
+waiter made no progress in 20 min and was stopped. The data below
+therefore used `flock -s` with configurations alternated within each
+repetition to cancel slow load drift. The node was heavily loaded by
+other workers throughout, so absolute p99 values are not comparable
+to the owner's exclusive-lock runs; the table reports medians and
+ranges over six repetitions and must be re-checked in a quiet
+`flock -x` window before treating the 1.1x target as met.
+
+| config (nice / threads) | INSERT p99 vs baseline (median, range) | scan ratio (median) |
+|---|---|---|
+| baseline `NICE=0` | 1.54x (1.09–1.74) | 1.28x |
+| nice 10 (shipped default) | 1.44x (1.04–1.71) | 0.95x |
+| nice 15 | 1.53x (1.27–1.62) | 1.20x |
+
+The shared-lock medians show at most a modest improvement and are
+dominated by external load (the baseline itself measured 1.06–1.74x
+across separate runs). The mechanism is sound — a nice-0 INSERT
+thread wins scheduling against the nice-10 scan workers, and an
+uncontended scan keeps full CPU so the 1.25x gate is unaffected — but
+**the ~1.1x goal was not demonstrated here**. A clean exclusive-lock
+A/B (using the knobs above) remains the owner's verification step.
+

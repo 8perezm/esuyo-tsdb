@@ -622,6 +622,74 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                         }),
                     );
                 }
+                // Narrow/numeric variants added by the typed-kernel
+                // integration must pack the same keep set as
+                // `FusedPred::test` (NULL sentinels never keep, values
+                // widened to i64 for the narrow tiers). Missing these
+                // arms made the DELETE scan fail to compile after the
+                // merge; they also keep `DELETE … WHERE s < …` on the
+                // fused word-at-a-time path instead of silently
+                // dropping every match.
+                FusedPred::CmpI16(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != SHORT_NULL
+                                && c.is_some_and(|c| {
+                                    let (v, c) = (i64::from(v), i64::from(c));
+                                    match op {
+                                        BinaryOp::Eq => v == c,
+                                        BinaryOp::NotEq => v != c,
+                                        BinaryOp::Lt => v < c,
+                                        BinaryOp::LtEq => v <= c,
+                                        BinaryOp::Gt => v > c,
+                                        BinaryOp::GtEq => v >= c,
+                                        _ => false,
+                                    }
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpI32(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != INT_NULL
+                                && c.is_some_and(|c| {
+                                    let (v, c) = (i64::from(v), i64::from(c));
+                                    match op {
+                                        BinaryOp::Eq => v == c,
+                                        BinaryOp::NotEq => v != c,
+                                        BinaryOp::Lt => v < c,
+                                        BinaryOp::LtEq => v <= c,
+                                        BinaryOp::Gt => v > c,
+                                        BinaryOp::GtEq => v >= c,
+                                        _ => false,
+                                    }
+                                })
+                        }),
+                    );
+                }
+                FusedPred::CmpNum8(s, c, op) => {
+                    let (c, op) = (*c, *op);
+                    pack(
+                        &mut bytes,
+                        s.iter().take(len).map(move |&v| {
+                            v != NUMERIC8_NULL
+                                && c.is_some_and(|c| match op {
+                                    BinaryOp::Eq => v == c,
+                                    BinaryOp::NotEq => v != c,
+                                    BinaryOp::Lt => v < c,
+                                    BinaryOp::LtEq => v <= c,
+                                    BinaryOp::Gt => v > c,
+                                    BinaryOp::GtEq => v >= c,
+                                    _ => false,
+                                })
+                        }),
+                    );
+                }
                 FusedPred::CmpBool(s, c, op) => {
                     let (c, op) = (*c, *op);
                     pack(
@@ -1654,6 +1722,30 @@ impl Drop for DeleteHolds<'_> {
 /// — p99 latency spikes even though the scan itself is short.
 /// Built once per process; `None` on 1–2 core hosts (no spare core
 /// to protect) or if pool creation fails (global pool fallback).
+///
+/// The spare core alone was not enough: on a busy shared host the
+/// `cores-1` scan threads still competed with INSERTs for scheduling
+/// and pushed the during-DELETE INSERT p99 from 1.04x to ~1.41x of
+/// baseline. Scan workers therefore run at a lower OS priority
+/// (Unix `nice`; raising nice needs no privileges). CFS gives the
+/// nice-0 INSERT thread a large weight advantage, so inserts keep
+/// flowing, while an uncontended scan still gets full CPU (nice is
+/// only a scheduling tie-break, not a speed cap) — the §19 scan gate
+/// is unchanged.
+/// Default nice for DELETE scan workers (Unix only). A positive value
+/// lowers OS priority without privileges; `0` disables the adjustment
+/// (useful for A/B measurement). Overridable with `ESUYO_DELETE_NICE`.
+#[cfg(unix)]
+const DELETE_SCAN_NICE: i32 = 10;
+
+#[cfg(unix)]
+fn delete_scan_nice() -> i32 {
+    std::env::var("ESUYO_DELETE_NICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DELETE_SCAN_NICE)
+}
+
 fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -1663,8 +1755,29 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
         if cores <= 2 {
             return None;
         }
+        // Tuning hooks (documented in BENCHMARKS.md): allow A/B of the
+        // INSERT-interference mitigation without a rebuild. Defaults
+        // are the shipped choice; invalid values fall back to defaults.
+        let threads = std::env::var("ESUYO_DELETE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(cores - 1);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(cores - 1)
+            .num_threads(threads)
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: `PRIO_PROCESS`/`0` means the calling thread,
+                // and a positive nice (lower priority) never needs
+                // elevated privileges. The result is advisory: on a
+                // platform that ignores it the old behaviour remains.
+                unsafe {
+                    let nice = delete_scan_nice();
+                    if nice != 0 {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                    }
+                }
+            })
             .build()
             .ok()
     })
@@ -1859,6 +1972,11 @@ fn execute_delete(
             v
         };
         let schema_len = handle.schema().len();
+        // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
+        // yield the OS thread between chunk tasks so a concurrent
+        // INSERT can run. Default off; the shipped mitigation is the
+        // lower-priority scan pool above.
+        let yield_between_chunks = std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
         let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
             ranges
                 .par_iter()
@@ -1896,7 +2014,11 @@ fn execute_delete(
                     // comparison inline. `FusedPred::test` returns false for
                     // NULL/NaN, the same keep set as `eval_tri == 1` (§10.2).
                     let mask = where_mask_pred(where_expr, &chunk)?;
-                    Ok((range.start, delete_chunk_pred_bytes(&mask, chunk.len)))
+                    let bytes = delete_chunk_pred_bytes(&mask, chunk.len);
+                    if yield_between_chunks {
+                        std::thread::yield_now();
+                    }
+                    Ok((range.start, bytes))
                 })
                 .collect::<Result<Vec<(usize, Vec<u8>)>>>()
         };
@@ -9930,6 +10052,9 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
     match *pred {
         FusedPred::CmpF64(s, c, op) => FusedPred::CmpF64(window(s, start, len), c, op),
         FusedPred::CmpI64(s, c, op) => FusedPred::CmpI64(window(s, start, len), c, op),
+        FusedPred::CmpI16(s, c, op) => FusedPred::CmpI16(window(s, start, len), c, op),
+        FusedPred::CmpI32(s, c, op) => FusedPred::CmpI32(window(s, start, len), c, op),
+        FusedPred::CmpNum8(s, c, op) => FusedPred::CmpNum8(window(s, start, len), c, op),
         FusedPred::CmpBool(s, c, op) => FusedPred::CmpBool(window(s, start, len), c, op),
         FusedPred::SymCmp(s, kind, negated) => {
             FusedPred::SymCmp(window(s, start, len), kind, negated)
@@ -31014,6 +31139,318 @@ mod tests {
         }
         let engine = crate::Engine::open(&root).expect("reopen");
         assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+    }
+
+    #[test]
+    fn delete_chunk_pred_bytes_matches_row_model_all_variants() {
+        // The DELETE scan packs a fused predicate's keep set into raw
+        // bitmap bytes one row at a time. The typed-kernel integration
+        // added the narrow/numeric `FusedPred` variants; pin every
+        // variant (and NULL sentinels) against `FusedPred::test` at
+        // word and partial-word boundaries. A missing arm used to drop
+        // matching rows silently (and made the crate fail to compile).
+        fn check(mask: &MaskPred<'_>, len: usize, what: &str) {
+            let bytes = delete_chunk_pred_bytes(mask, len);
+            assert_eq!(bytes.len(), len.div_ceil(8), "{what} len {len}");
+            for i in 0..len {
+                let got = (bytes[i / 8] >> (i % 8)) & 1 == 1;
+                assert_eq!(got, mask.test(i), "{what} len {len} row {i}");
+            }
+            if !len.is_multiple_of(8) {
+                assert_eq!(
+                    bytes.last().copied().unwrap_or(0) >> (len % 8),
+                    0,
+                    "{what} len {len} trailing bits must be zero"
+                );
+            }
+        }
+        const CAP: usize = 300;
+        let f64s: Vec<f64> = (0..CAP)
+            .map(|i| {
+                if i % 11 == 0 {
+                    f64::NAN
+                } else {
+                    (i % 50) as f64
+                }
+            })
+            .collect();
+        let i64s: Vec<i64> = (0..CAP)
+            .map(|i| {
+                if i % 13 == 0 {
+                    LONG_NULL
+                } else {
+                    (i as i64 % 100) - 20
+                }
+            })
+            .collect();
+        let i16s: Vec<i16> = (0..CAP)
+            .map(|i| {
+                if i % 17 == 0 {
+                    SHORT_NULL
+                } else {
+                    (i % 60) as i16 - 30
+                }
+            })
+            .collect();
+        let i32s: Vec<i32> = (0..CAP)
+            .map(|i| {
+                if i % 19 == 0 {
+                    INT_NULL
+                } else {
+                    (i as i32 * 7 % 1000) - 500
+                }
+            })
+            .collect();
+        let num8: Vec<i64> = (0..CAP)
+            .map(|i| {
+                if i % 23 == 0 {
+                    NUMERIC8_NULL
+                } else {
+                    (i as i64 * 13 % 3000) - 1000
+                }
+            })
+            .collect();
+        let bools: Vec<u8> = (0..CAP).map(|i| (i % 2) as u8).collect();
+        let syms: Vec<u32> = (0..CAP)
+            .map(|i| {
+                if i % 29 == 0 {
+                    SYMBOL_NULL
+                } else {
+                    (i % 3) as u32
+                }
+            })
+            .collect();
+        let preds: Vec<(&str, MaskPred<'_>)> = vec![
+            (
+                "f64 lt",
+                MaskPred::Pred(FusedPred::CmpF64(&f64s, Some(20.0), BinaryOp::Lt)),
+            ),
+            (
+                "f64 null const",
+                MaskPred::Pred(FusedPred::CmpF64(&f64s, None, BinaryOp::Eq)),
+            ),
+            (
+                "i64 gte",
+                MaskPred::Pred(FusedPred::CmpI64(&i64s, Some(10), BinaryOp::GtEq)),
+            ),
+            (
+                "i16 lt",
+                MaskPred::Pred(FusedPred::CmpI16(&i16s, Some(-5), BinaryOp::Lt)),
+            ),
+            (
+                "i16 null const",
+                MaskPred::Pred(FusedPred::CmpI16(&i16s, None, BinaryOp::GtEq)),
+            ),
+            (
+                "i32 gt",
+                MaskPred::Pred(FusedPred::CmpI32(&i32s, Some(100), BinaryOp::Gt)),
+            ),
+            (
+                "num8 lt",
+                MaskPred::Pred(FusedPred::CmpNum8(&num8, Some(0), BinaryOp::Lt)),
+            ),
+            (
+                "num8 null const",
+                MaskPred::Pred(FusedPred::CmpNum8(&num8, None, BinaryOp::Eq)),
+            ),
+            (
+                "bool eq",
+                MaskPred::Pred(FusedPred::CmpBool(&bools, Some(true), BinaryOp::Eq)),
+            ),
+            (
+                "sym eq",
+                MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), false)),
+            ),
+            (
+                "sym not eq",
+                MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), true)),
+            ),
+        ];
+        for len in [
+            0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 130, 255, 256, 257, 299,
+        ] {
+            for (name, mask) in &preds {
+                check(mask, len, name);
+            }
+        }
+        // Compound predicates (OR / NOT / IS NULL) materialise a Tri
+        // mask; the no-predicate case is `All`. Both must pack exactly
+        // to their per-row model at the same boundaries.
+        let tri: Vec<i8> = (0..CAP)
+            .map(|i| {
+                if i % 5 == 0 {
+                    1
+                } else if i % 5 == 1 {
+                    -1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        for len in [0usize, 1, 8, 64, 65, 129, 257] {
+            check(&MaskPred::Tri(tri[..len].to_vec()), len, "tri");
+            check(&MaskPred::All, len, "all");
+        }
+    }
+
+    #[test]
+    fn delete_scan_narrow_numeric_and_compound_predicates_match_model() {
+        // End-to-end: DELETE predicates over narrow/numeric columns
+        // take the newly-added fused pack arms; OR / NOT / IS NULL
+        // take the Tri path. Compare each statement's newly-deleted
+        // count and the surviving id set against a plain Rust model.
+        // N crosses the 64/128/192/256-row word boundaries and ends
+        // on a partial word (rows 256..260).
+        #[derive(Clone)]
+        struct Row {
+            id: i64,
+            s: Option<i32>,
+            iv: Option<i32>,
+            amt_cents: Option<i64>,
+        }
+        type Case<'a> = (&'a str, fn(&Row) -> bool);
+        const N: usize = 260;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE m (ts TIMESTAMP, id INTEGER, s SMALLINT, iv INTEGER, \
+             amt NUMERIC(10,2))",
+        );
+        let mut values = String::new();
+        for i in 0..N {
+            let sec = i * 13;
+            let s = if i % 17 == 0 {
+                "NULL".to_string()
+            } else {
+                ((i % 60) as i64 - 30).to_string()
+            };
+            let iv = if i % 19 == 0 {
+                "NULL".to_string()
+            } else {
+                (i as i64 * 7 % 1000 - 500).to_string()
+            };
+            let cents = (i as i64 * 13 % 3000) - 1000;
+            let amt = format!(
+                "{}{}.{:02}",
+                if cents < 0 { "-" } else { "" },
+                cents.abs() / 100,
+                cents.abs() % 100
+            );
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', {}, {}, {}, {}),",
+                sec / 3600,
+                (sec / 60) % 60,
+                sec % 60,
+                i,
+                s,
+                iv,
+                amt
+            ));
+        }
+        values.pop();
+        tomb_ok(&engine, &format!("INSERT INTO m VALUES {values}"));
+
+        let mut live: Vec<Row> = (0..N)
+            .map(|i| Row {
+                id: i as i64,
+                s: if i % 17 == 0 {
+                    None
+                } else {
+                    Some((i % 60) as i32 - 30)
+                },
+                iv: if i % 19 == 0 {
+                    None
+                } else {
+                    Some((i as i32 * 7 % 1000) - 500)
+                },
+                amt_cents: Some((i as i64 * 13 % 3000) - 1000),
+            })
+            .collect();
+
+        let cases: Vec<Case<'_>> = vec![
+            ("DELETE FROM m WHERE s < -5", |r| {
+                r.s.is_some_and(|v| v < -5)
+            }),
+            ("DELETE FROM m WHERE iv >= 100", |r| {
+                r.iv.is_some_and(|v| v >= 100)
+            }),
+            ("DELETE FROM m WHERE amt > 10.00", |r| {
+                r.amt_cents.is_some_and(|v| v > 1000)
+            }),
+            ("DELETE FROM m WHERE s < 0 OR iv >= 200", |r| {
+                r.s.is_some_and(|v| v < 0) || r.iv.is_some_and(|v| v >= 200)
+            }),
+            ("DELETE FROM m WHERE NOT (iv = 0)", |r| {
+                r.iv.is_some_and(|v| v != 0)
+            }),
+            ("DELETE FROM m WHERE iv IS NULL", |r| r.iv.is_none()),
+        ];
+        for (sql, pred) in cases {
+            let expected = live.iter().filter(|r| pred(r)).count() as u64;
+            assert_eq!(del_tag(&engine, sql), expected, "DELETE count for {sql}");
+            live.retain(|r| !pred(r));
+            let ids: Vec<i64> = tomb_scan_nums(&engine, "SELECT id FROM m ORDER BY id");
+            let expected_ids: Vec<i64> = live.iter().map(|r| r.id).collect();
+            assert_eq!(ids, expected_ids, "survivors after {sql}");
+        }
+    }
+
+    #[test]
+    fn delete_scan_uuid_predicate_matches_model() {
+        // UUID has no fused predicate, so a DELETE on a UUID column
+        // takes the materialised Tri path; it must still honour the
+        // NULL sentinel and word boundaries against a simple model.
+        const A: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+        const B: &str = "00000000-0000-0000-0000-000000000002";
+        const C: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        const N: usize = 130; // crosses the 64/128-row words + partial tail
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE u (ts TIMESTAMP, id INTEGER, k UUID)");
+        let mut values = String::new();
+        for i in 0..N {
+            let sec = i * 11;
+            let k = match i % 4 {
+                0 => format!("'{A}'"),
+                1 => format!("'{B}'"),
+                2 => "NULL".to_string(),
+                _ => format!("'{C}'"),
+            };
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', {}, {k}),",
+                sec / 3600,
+                (sec / 60) % 60,
+                sec % 60,
+                i
+            ));
+        }
+        values.pop();
+        tomb_ok(&engine, &format!("INSERT INTO u VALUES {values}"));
+
+        let expected = (0..N).filter(|&i| i % 4 == 0).count() as u64;
+        assert_eq!(
+            del_tag(&engine, &format!("DELETE FROM u WHERE k = '{A}'")),
+            expected
+        );
+        let mut live: Vec<i64> = (0..N).filter(|&i| i % 4 != 0).map(|i| i as i64).collect();
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+            live
+        );
+
+        let expected_null = live.iter().filter(|&&id| id as usize % 4 == 2).count() as u64;
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM u WHERE k IS NULL"),
+            expected_null
+        );
+        live.retain(|&id| id as usize % 4 != 2);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+            live
+        );
     }
 
     #[test]
