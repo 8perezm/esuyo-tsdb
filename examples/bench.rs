@@ -379,6 +379,7 @@ fn main() {
                 use_attributes: false,
                 partition_cache_capacity: 128,
                 replication: None,
+                ..Default::default()
             },
         )
         .unwrap();

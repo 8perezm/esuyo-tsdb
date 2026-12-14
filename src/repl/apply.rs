@@ -997,6 +997,107 @@ impl crate::Engine {
                 }
                 // Missing table: idempotent no-op (seal of a dropped table).
             }
+            RecordKind::CompressPartition {
+                table,
+                date,
+                source_desc,
+                expected_desc,
+                suite,
+                plan_id,
+            } => {
+                // COMPRESSION §8.4 fence: verify the source layout,
+                // re-encode deterministically, and require the
+                // resulting codec_crc/epoch to equal the leader's
+                // expected descriptor — any divergence fences this
+                // replica for snapshot resync, never a silent apply.
+                // Missing table: poison-skip no-op (dropped table).
+                if let Ok(handle) = self.lookup_table(table) {
+                    if handle.is_in_memory() {
+                        eprintln!(
+                            "[repl] skipping CompressPartition for in-memory table {table:?} at {date}"
+                        );
+                    } else if *suite != crate::compress::SUITE_VERSION {
+                        return Err(self.layout_mismatch(
+                            record_seq,
+                            &format!(
+                                "CompressPartition for {table:?} at {date} names unknown codec suite {suite}"
+                            ),
+                        ));
+                    } else {
+                        match handle.validate_compressible(*date) {
+                            Ok(None) => {
+                                // Already compressed: idempotent replay
+                                // iff the live descriptor is exactly the
+                                // expected post-event descriptor.
+                                let cur = handle.current_layout_desc_for_date(*date)?;
+                                if cur != *expected_desc || cur.codec_crc != *plan_id {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "CompressPartition replay for {table:?} at {date}: live layout {cur:?} != expected {expected_desc:?}"
+                                        ),
+                                    ));
+                                }
+                            }
+                            Ok(Some(src)) => {
+                                if src != *source_desc {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "CompressPartition for {table:?} at {date}: source layout {src:?} != recorded {source_desc:?}"
+                                        ),
+                                    ));
+                                }
+                                let opts = crate::compression::CompressOptions {
+                                    suite: crate::compress::SuiteConfig {
+                                        suite: *suite,
+                                        ..crate::compress::DEFAULT_SUITE
+                                    },
+                                    require_closed: true,
+                                    publish_lock: Some(handle.commit_lock_arc()),
+                                };
+                                let outcome =
+                                    handle.compress_partition_date(*date, &opts).map_err(|e| {
+                                        self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "CompressPartition for {table:?} at {date} failed locally: {e}"
+                                            ),
+                                        )
+                                    })?;
+                                if outcome.codec_crc != expected_desc.codec_crc
+                                    || outcome.codec_crc != *plan_id
+                                {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "CompressPartition for {table:?} at {date}: codec_crc {:08x} != expected {:08x}",
+                                            outcome.codec_crc, expected_desc.codec_crc
+                                        ),
+                                    ));
+                                }
+                                let cur = handle.current_layout_desc_for_date(*date)?;
+                                if cur != *expected_desc {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "CompressPartition for {table:?} at {date}: published layout {cur:?} != expected {expected_desc:?}"
+                                        ),
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                return Err(self.layout_mismatch(
+                                    record_seq,
+                                    &format!(
+                                        "CompressPartition for {table:?} at {date} not compressible locally: {e}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             // Schema-change records (design §5.1, kinds 14–16):
             // build+publish in `crate::schema_alter` (task B4),
             // idempotent per §5.2 version/existence rules there.

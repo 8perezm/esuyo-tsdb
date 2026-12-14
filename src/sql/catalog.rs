@@ -1621,7 +1621,7 @@ pub struct TableHandle {
     /// allocation + journal + the apply-time merge (which re-takes
     /// it): INSERTs then wait only for that short commit window,
     /// never for streaming.
-    commit_lock: parking_lot::ReentrantMutex<()>,
+    commit_lock: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
     /// Serializes DELETE vs DELETE on this table (design §6.1/§12):
     /// held for the whole standalone DELETE statement (scan +
     /// commit). INSERT/COPY/SELECT never take it, so a long scan
@@ -2043,6 +2043,69 @@ impl TableHandle {
         }
     }
 
+    /// Validate that `date` can be compressed (closed, no live
+    /// tombstone) and return its source layout descriptor (`None`
+    /// when already compressed). Leader paths run this BEFORE
+    /// logging; in-memory tables are refused.
+    pub(crate) fn validate_compressible(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        match &self.kind {
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "COMPRESS TABLE requires a disk-backed table".into(),
+            )),
+            TableKind::Disk(disk) => disk.lock().compress_source_desc(date),
+        }
+    }
+
+    /// Flush `date` and return its `(root, schema)` for a lock-free
+    /// compression build/prediction (see `Table::prepare_compress`).
+    pub(crate) fn prepare_compress_date(
+        &self,
+        date: Date,
+    ) -> Result<(std::path::PathBuf, Vec<ColumnDef>)> {
+        match &self.kind {
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "COMPRESS TABLE requires a disk-backed table".into(),
+            )),
+            TableKind::Disk(disk) => disk.lock().prepare_compress(date),
+        }
+    }
+
+    /// Current layout descriptor of `date` (replication fence checks).
+    pub(crate) fn current_layout_desc_for_date(
+        &self,
+        date: Date,
+    ) -> Result<crate::partition::LayoutDesc> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(crate::partition::LayoutDesc::default()),
+            TableKind::Disk(disk) => disk.lock().layout_desc_for(date),
+        }
+    }
+
+    /// Compress one partition (standalone SQL path): flushes under
+    /// the table lock, encodes lock-free, publishes under the commit
+    /// lock (via `opts.publish_lock`), then invalidates the cached
+    /// partition handle so readers re-resolve the new generation.
+    pub fn compress_partition_date(
+        &self,
+        date: Date,
+        opts: &crate::compression::CompressOptions,
+    ) -> Result<crate::compression::CompressOutcome> {
+        match &self.kind {
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "COMPRESS TABLE requires a disk-backed table".into(),
+            )),
+            TableKind::Disk(disk) => {
+                let (root, schema) = self.prepare_compress_date(date)?;
+                let outcome = crate::compression::compress_partition_dir(&root, &schema, opts)?;
+                disk.invalidate_date(date);
+                Ok(outcome)
+            }
+        }
+    }
+
     /// Index of the designated timestamp column: the table's first
     /// `TIMESTAMP` column, which keys the daily partitions.
     pub fn designated_ts_index(&self) -> Option<usize> {
@@ -2091,6 +2154,12 @@ impl TableHandle {
     /// `commit_lock` field docs).
     pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         self.commit_lock.lock()
+    }
+
+    /// Owned handle to the commit lock, for builders that must hold
+    /// it only around their publish phase (compression flip).
+    pub(crate) fn commit_lock_arc(&self) -> std::sync::Arc<parking_lot::ReentrantMutex<()>> {
+        std::sync::Arc::clone(&self.commit_lock)
     }
 
     /// The per-table DELETE lock (design §6.1), acquired
@@ -2624,7 +2693,7 @@ impl TableHandle {
             cluster_by: None,
             schema_version: 1,
             table_id: 0,
-            commit_lock: parking_lot::ReentrantMutex::new(()),
+            commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
@@ -3798,7 +3867,7 @@ impl crate::Engine {
                     cluster_by,
                     schema_version,
                     table_id,
-                    commit_lock: parking_lot::ReentrantMutex::new(()),
+                    commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
                     delete_lock: parking_lot::Mutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
                     publish_gate: PublishGate::new(),
@@ -3960,7 +4029,7 @@ impl crate::Engine {
             cluster_by,
             schema_version,
             table_id,
-            commit_lock: parking_lot::ReentrantMutex::new(()),
+            commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),

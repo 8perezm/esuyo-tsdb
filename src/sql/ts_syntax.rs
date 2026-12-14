@@ -117,6 +117,15 @@ pub struct SealSpec {
     pub date: Option<crate::types::Date>,
 }
 
+/// One extracted `COMPRESS TABLE <t> [FOR DATE '<date>']` clause
+/// (COMPRESSION design §6): compress closed partition(s) into
+/// column-encoded generations. Mirrors [`SealSpec`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompressSpec {
+    pub table: String,
+    pub date: Option<crate::types::Date>,
+}
+
 /// One whole-statement custom `ALTER TABLE` extension form
 /// (design §4.2, task B3), extracted by [`preparse`] exactly like
 /// `SEAL TABLE`: the statement text is replaced by a dummy
@@ -162,6 +171,9 @@ pub struct TsExtras {
     /// `SEAL TABLE …` statement (Phase 7a); the statement text is
     /// replaced by a dummy `SELECT 1` for the sqlparser pass.
     pub seal: Option<SealSpec>,
+    /// `COMPRESS TABLE …` statement (COMPRESSION §6); likewise
+    /// replaced by a dummy `SELECT 1`.
+    pub compress: Option<CompressSpec>,
     /// Whole-statement custom `ALTER TABLE …` extension (design
     /// §4.2, task B3); likewise replaced by a dummy `SELECT 1`.
     pub alter: Option<AlterSpec>,
@@ -1725,6 +1737,68 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         .map(|t| t.end)
                         .unwrap_or(sql.len());
                     extras.seal = Some(SealSpec { table, date });
+                    edits.push(Edit {
+                        start: tok.start,
+                        end,
+                        replacement: "SELECT 1".to_string(),
+                    });
+                    i = j;
+                    continue;
+                }
+                // ---- COMPRESS TABLE <t> [FOR DATE '<date>'] (COMPRESSION §6) ----
+                if upper == "COMPRESS"
+                    && depth == 0
+                    && is_word(sql, toks.get(i + 1), "TABLE")
+                    && extras.compress.is_none()
+                {
+                    let mut j = i + 2;
+                    let take_name = |j: usize| -> Result<(String, usize)> {
+                        let name_tok = toks.get(j).copied().ok_or_else(|| {
+                            Error::Parse("COMPRESS TABLE expects a table name".to_string())
+                        })?;
+                        let part = ident_name(sql, &name_tok).ok_or_else(|| {
+                            Error::Parse("COMPRESS TABLE expects a table name".to_string())
+                        })?;
+                        Ok((part, j + 1))
+                    };
+                    let (mut table, next) = take_name(j)?;
+                    j = next;
+                    while is_sym(toks.get(j), b'.') {
+                        let (part, next) = take_name(j + 1)?;
+                        table = part;
+                        j = next;
+                    }
+                    let mut date = None;
+                    if is_word(sql, toks.get(j), "FOR") {
+                        if !is_word(sql, toks.get(j + 1), "DATE") {
+                            return Err(Error::Parse(
+                                "COMPRESS TABLE ... FOR must be followed by DATE".to_string(),
+                            ));
+                        }
+                        let date_tok = toks.get(j + 2).copied().ok_or_else(|| {
+                            Error::Parse("FOR DATE expects a date string literal".to_string())
+                        })?;
+                        if date_tok.kind != TokKind::Str {
+                            return Err(Error::Parse(
+                                "FOR DATE expects a date string literal like '2026-01-01'"
+                                    .to_string(),
+                            ));
+                        }
+                        let raw = unquote_string_token(tok_text(sql, &date_tok));
+                        let dotted = raw.replace('-', ".");
+                        let parsed = crate::types::Date::parse(&dotted).map_err(|_| {
+                            Error::Parse(format!(
+                                "invalid FOR DATE {raw:?} (expected 'YYYY-MM-DD')"
+                            ))
+                        })?;
+                        date = Some(parsed);
+                        j += 3;
+                    }
+                    let end = toks
+                        .get(j.saturating_sub(1))
+                        .map(|t| t.end)
+                        .unwrap_or(sql.len());
+                    extras.compress = Some(CompressSpec { table, date });
                     edits.push(Edit {
                         start: tok.start,
                         end,

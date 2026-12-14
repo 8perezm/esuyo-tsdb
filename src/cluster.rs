@@ -554,6 +554,7 @@ fn layout_desc_for_body(
         body_rows: body_rows as u64,
         parted_crc: crate::repl::log::crc32c(&offset_bytes),
         body_crc,
+        codec_crc: 0,
     }
 }
 
@@ -610,14 +611,10 @@ pub fn seal_partition_dir(
     let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
     let storage = resolve_storage_dir(root);
 
-    // Row count from the cluster column file (recovery equalised all
-    // columns; a missing file means an empty partition).
-    let sym_width = cluster_def.width();
-    let rows = match std::fs::metadata(storage.join(&cluster_def.name)) {
-        Ok(meta) => (meta.len() / sym_width as u64) as usize,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(Error::Io(e)),
-    };
+    // Row count (R1): the manifest count for a compressed source
+    // generation, otherwise the common column-file length (recovery
+    // equalised all columns; a missing file means an empty partition).
+    let rows = crate::partition::live_partition_rows(root, schema);
 
     // Vacuum-on-seal input (design §9.1): a live tombstone
     // pointer bound to the pre-seal generation. Loading validates
@@ -689,8 +686,29 @@ pub fn seal_partition_dir(
     // of the symbol column; the ts column is only touched when it
     // is not globally ascending. Peak memory is the permutation
     // itself plus one column mmap at a time.
-    let (perm, offsets, num_symbols) =
-        compute_perm_streaming(&storage, cluster_def, ts_def, rows, deleted.as_deref())?;
+    // A compressed source generation has no raw column files for the
+    // streaming permute to read: materialise a decoded raw mirror
+    // (cleaned up below; recovery GCs `.seal-decoded-*` leftovers)
+    // and permute from it. The sealed output generation is raw.
+    let decoded_mirror: Option<PathBuf> = if crate::compression::generation_is_compressed(&storage)
+    {
+        let mirror = root.join(format!(
+            ".seal-decoded-{}",
+            crate::partition::next_generation_name(root)
+        ));
+        crate::compression::materialize_decoded_generation(&storage, root, schema, &mirror)?;
+        Some(mirror)
+    } else {
+        None
+    };
+    let source_storage = decoded_mirror.clone().unwrap_or_else(|| storage.clone());
+    let (perm, offsets, num_symbols) = compute_perm_streaming(
+        &source_storage,
+        cluster_def,
+        ts_def,
+        rows,
+        deleted.as_deref(),
+    )?;
     let survivors = perm.len();
 
     let gen_n = next_generation(root);
@@ -707,10 +725,13 @@ pub fn seal_partition_dir(
     // rebuilt lazily by `Partition::group_index` when needed).
     for def in schema {
         if def.is_variable_numeric() {
-            write_permuted_var_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+            write_permuted_var_column(&source_storage, def, &perm, &tmp_dir.join(&def.name))?;
         } else {
-            write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+            write_permuted_column(&source_storage, def, &perm, &tmp_dir.join(&def.name))?;
         }
+    }
+    if let Some(mirror) = &decoded_mirror {
+        let _ = std::fs::remove_dir_all(mirror);
     }
     fault_checkpoint(2)?;
 

@@ -399,12 +399,6 @@ pub fn decode_column(
     if width == 0 || width > 16 {
         return Err(corrupt("invalid column width"));
     }
-    let expected_bytes = usize::try_from(
-        expected_rows
-            .checked_mul(width as u64)
-            .ok_or_else(|| corrupt("column byte length overflow"))?,
-    )
-    .map_err(|_| corrupt("column byte length does not fit usize"))?;
     let parsed = container::Container::parse(container)?;
     if parsed.codec() != codec {
         return Err(corrupt(format!(
@@ -413,7 +407,25 @@ pub fn decode_column(
             parsed.codec()
         )));
     }
-    let mut out = Vec::with_capacity(expected_bytes);
+    // Cross-check container rows against manifest rows BEFORE any
+    // allocation sized by the declared counts: a crafted manifest with a
+    // huge row count beside a small container must fail cheaply, never
+    // reserve `rows × width` first (allocation-order hardening).
+    if parsed.rows() != expected_rows {
+        return Err(corrupt(format!(
+            "container rows {} != manifest rows {expected_rows}",
+            parsed.rows()
+        )));
+    }
+    let expected_bytes = usize::try_from(
+        expected_rows
+            .checked_mul(width as u64)
+            .ok_or_else(|| corrupt("column byte length overflow"))?,
+    )
+    .map_err(|_| corrupt("column byte length does not fit usize"))?;
+    // Grow block-by-block inside `decode_into` (each block is independently
+    // bounded by MAX_BLOCK_ROWS) instead of pre-reserving the full column.
+    let mut out = Vec::new();
     parsed.decode_into(width, expected_rows, &mut out)?;
     if out.len() != expected_bytes {
         return Err(corrupt("decoded column length mismatch"));
@@ -433,16 +445,24 @@ pub fn decode_column_parallel(
     if width == 0 || width > 16 {
         return Err(corrupt("invalid column width"));
     }
+    let parsed = container::Container::parse(container)?;
+    if parsed.codec() != codec {
+        return Err(corrupt("manifest/container codec mismatch"));
+    }
+    // Cross-check before allocating (see `decode_column`): the parallel
+    // path pre-sizes its output, so the rows must agree first.
+    if parsed.rows() != expected_rows {
+        return Err(corrupt(format!(
+            "container rows {} != manifest rows {expected_rows}",
+            parsed.rows()
+        )));
+    }
     let expected_bytes = usize::try_from(
         expected_rows
             .checked_mul(width as u64)
             .ok_or_else(|| corrupt("column byte length overflow"))?,
     )
     .map_err(|_| corrupt("column byte length does not fit usize"))?;
-    let parsed = container::Container::parse(container)?;
-    if parsed.codec() != codec {
-        return Err(corrupt("manifest/container codec mismatch"));
-    }
     // Pre-size the output with zeroes; each block writes its own disjoint
     // slice (the final block may be shorter), so no two rayon workers touch
     // the same byte and a short tail cannot be silently skipped.

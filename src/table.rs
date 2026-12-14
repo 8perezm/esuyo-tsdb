@@ -812,6 +812,23 @@ impl Table {
         self.partition_path(date).join(".closed").exists()
     }
 
+    /// Whether the live generation for `date` is column-compressed
+    /// (carries a `.compression` manifest). Independent of `.closed`:
+    /// a compressed generation must refuse writers even if its
+    /// `.closed` marker was lost, because creating raw column files
+    /// beside `.cz` payloads would corrupt the generation (I7).
+    pub(crate) fn partition_generation_is_compressed(&self, date: Date) -> bool {
+        let storage = resolve_storage_dir(&self.partition_path(date));
+        crate::compression::generation_is_compressed(&storage)
+    }
+
+    fn refuse_if_compressed(&self, date: Date) -> Result<()> {
+        if self.partition_generation_is_compressed(date) {
+            return Err(Error::PartitionClosed(date));
+        }
+        Ok(())
+    }
+
     /// Dates that have a partition directory for this table, sorted ascending.
     pub fn partitions(&self) -> Result<Vec<Date>> {
         let mut dates = Vec::new();
@@ -978,6 +995,14 @@ impl Table {
         // Column files live in the live generation directory
         // (`CURRENT` target after a seal; the root itself before).
         let storage = resolve_storage_dir(path);
+        // Defence in depth (callers fence first): never create raw
+        // column files inside a compressed generation.
+        if crate::compression::generation_is_compressed(&storage) {
+            return Err(Error::CorruptColumnFile(format!(
+                "refusing to open a writer into compressed generation {}",
+                storage.display()
+            )));
+        }
         // F-09: remember what is newly created so its directory
         // entries can be journaled once, at creation (not per
         // append) — the first append acks rows against these
@@ -1126,6 +1151,11 @@ impl Table {
         if !storage.is_dir() {
             return Ok(());
         }
+        // Compressed generations are immutable and were fsynced at
+        // publish; never `create(true)` raw column files beside `.cz`.
+        if crate::compression::generation_is_compressed(&storage) {
+            return Ok(());
+        }
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
             if definition.is_variable_numeric() {
@@ -1203,6 +1233,7 @@ impl Table {
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
+        self.refuse_if_compressed(date)?;
         let mut writers = crate::lock(&self.writers);
         if writers.contains(date) {
             writers.touch(date);
@@ -1250,6 +1281,14 @@ impl Table {
             return Ok(());
         }
         let storage = resolve_storage_dir(&path);
+        // A compressed generation is immutable whole-file state:
+        // truncating its RAW siblings to a smaller row count would
+        // corrupt it. Refuse loudly (mirrors `truncate_partition_tail`).
+        if crate::compression::generation_is_compressed(&storage) {
+            return Err(Error::Unsupported(
+                "cannot truncate a compressed partition generation".into(),
+            ));
+        }
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
             let Ok(meta) = fs::metadata(&file_path) else {
@@ -1320,6 +1359,9 @@ impl Table {
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
+        // Even with `.closed` lost, a compressed live generation
+        // must never gain raw column files (I7).
+        self.refuse_if_compressed(date)?;
         let materialized = self.materialize(columns)?;
         let rows = materialized.first().map_or(0, ColumnData::len);
         // Phase 7a auto-seal trigger: the first batch landing in a
@@ -1598,6 +1640,58 @@ impl Table {
         let mut outcome = seal_partition_dir(&root, &self.schema, &col)?;
         outcome.date = Some(date);
         Ok(outcome)
+    }
+
+    /// Flush + drop `date`'s writer and return `(partition_root,
+    /// schema)` for a lock-free compression build (COMPRESSION §6):
+    /// the caller runs `compress_partition_dir` WITHOUT holding the
+    /// table lock, passing the commit lock as the publish lock so
+    /// INSERTs keep flowing during encoding.
+    pub(crate) fn prepare_compress(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
+        self.ensure_writable()?;
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        let was_dirty: bool;
+        {
+            let mut writers = crate::lock(&self.writers);
+            was_dirty = writers.take_dirty(date);
+            if let Some(mut writer) = writers.remove(date) {
+                writer.sync_all()?;
+            }
+        }
+        if was_dirty {
+            self.sync_partition_files(date)?;
+        }
+        Ok((root, self.schema.clone()))
+    }
+
+    /// Source layout descriptor for a compress of `date`, or `None`
+    /// when the live generation is already compressed. Eligibility
+    /// failures (open partition, live tombstone) are errors.
+    pub(crate) fn compress_source_desc(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        crate::compression::check_compressible(&root, &self.schema, true)
+    }
+
+    /// Current layout descriptor of `date`'s partition.
+    pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
+        crate::partition::current_layout_desc(&self.partition_path(date))
     }
 
     /// Convenience wrapper around [`Table::append`] taking raw column vectors.
@@ -2107,6 +2201,81 @@ mod tests {
             .expect("append after truncate");
         assert_eq!(table.row_count(date).expect("rc after re-append"), 2);
         table.flush().expect("flush");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A compressed live generation refuses writers even when its
+    /// `.closed` marker is lost (I7): appends and writer creation
+    /// fail with `PartitionClosed`, truncation fails loudly, and no
+    /// raw column file is created beside the `.cz` payloads.
+    #[test]
+    fn compressed_generation_fences_append_truncate_and_writer_creation() {
+        let _serial = crate::compression::compress_test_lock();
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        for i in 0..2_000i64 {
+            table
+                .append_columns(date, batch(base_ts + i, 100.0 + (i % 50) as f64))
+                .expect("append fixture row");
+        }
+        table.flush().expect("flush fixture");
+        let part_path = table.partition_path(date);
+        fs::write(part_path.join(".closed"), b"").expect("closed marker");
+        let suite = crate::compress::SuiteConfig {
+            min_bytes: 16,
+            ..crate::compress::DEFAULT_SUITE
+        };
+        let outcome = crate::compression::compress_partition_dir(
+            &part_path,
+            &table.schema,
+            &crate::compression::CompressOptions {
+                suite,
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress fixture");
+        assert!(!outcome.already_compressed);
+        assert_eq!(table.row_count(date).expect("compressed rc"), 2_000);
+
+        // Lose the marker: the fence must not depend on it.
+        fs::remove_file(part_path.join(".closed")).expect("remove closed marker");
+        assert!(
+            matches!(
+                table.append_columns(date, batch(base_ts + 9_999, 1.0)),
+                Err(Error::PartitionClosed(_))
+            ),
+            "append into a compressed generation must refuse"
+        );
+        assert!(
+            matches!(
+                table.ensure_partition_writer(date),
+                Err(Error::PartitionClosed(_))
+            ),
+            "writer creation into a compressed generation must refuse"
+        );
+        assert!(
+            matches!(
+                table.truncate_partition_to(date, 1),
+                Err(Error::Unsupported(_))
+            ),
+            "truncating a compressed generation must refuse loudly"
+        );
+        assert_eq!(table.row_count(date).expect("rc unchanged"), 2_000);
+        let storage = resolve_storage_dir(&part_path);
+        for def in &table.schema {
+            if storage
+                .join(crate::compress::cz_file_name(&def.name))
+                .is_file()
+            {
+                assert!(
+                    !storage.join(&def.name).exists(),
+                    "no raw file may be created beside {}",
+                    def.name
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

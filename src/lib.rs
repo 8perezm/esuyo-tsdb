@@ -50,6 +50,7 @@ mod attributes;
 pub mod bg_seal;
 pub mod cluster;
 pub mod compress;
+pub mod compression;
 mod database;
 pub(crate) mod decimal;
 mod error;

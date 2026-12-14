@@ -55,6 +55,13 @@ pub enum LogicalPlan {
         /// Partition date, or `None` for all partitions.
         date: Option<Date>,
     },
+    /// `COMPRESS TABLE <t> [FOR DATE '<date>']` (COMPRESSION §6).
+    Compress {
+        /// Table name (normalized).
+        table: String,
+        /// Partition date, or `None` for all partitions.
+        date: Option<Date>,
+    },
     /// `DROP TABLE`.
     Drop {
         /// Table names (normalized).

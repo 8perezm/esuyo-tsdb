@@ -92,6 +92,12 @@ pub struct EngineOptions {
     /// thrashing the LRU (Phase 7f E, Q3cold fixed-overhead hunt;
     /// the pre-7f default of 128 sat below one year of dailies).
     pub partition_cache_capacity: usize,
+    /// Byte budget for the process-wide decoded-column cache used by
+    /// compressed generations (COMPRESSION design §5.4). `0` disables
+    /// retention (decodes still work). Default 512 MiB. Engine
+    /// construction sets the process-global limit, so the last engine
+    /// opened wins when several engines share a process.
+    pub decoded_cache_bytes: usize,
     /// Replication state, when this engine is a replicated node.
     ///
     /// When present on a disk engine, opening replays the WAL after
@@ -105,6 +111,7 @@ impl Default for EngineOptions {
         EngineOptions {
             use_attributes: true,
             partition_cache_capacity: 1024,
+            decoded_cache_bytes: 512 * 1024 * 1024,
             replication: None,
         }
     }
@@ -161,6 +168,7 @@ impl Engine {
 
     /// An in-memory engine with explicit options.
     pub fn in_memory_with_options(options: EngineOptions) -> Self {
+        crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
         let sequences = Arc::new(sequences::SequenceAllocator::new(None));
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
@@ -191,6 +199,7 @@ impl Engine {
 
     /// Like [`Engine::open`], with explicit options.
     pub fn open_with_options(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
+        crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
         let root_buf = root.as_ref().to_path_buf();
         let db = Database::open(&root_buf)?;
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
@@ -957,6 +966,12 @@ impl Engine {
                 date: seal.date,
             });
         }
+        if let Some(compress) = extras.compress.take() {
+            return Ok(plan::LogicalPlan::Compress {
+                table: compress.table,
+                date: compress.date,
+            });
+        }
         if let Some(alter) = extras.alter.take() {
             return plan::plan_alter_spec(self, alter);
         }
@@ -1006,6 +1021,14 @@ impl Engine {
             let plan = plan::LogicalPlan::Seal {
                 table: seal.table,
                 date: seal.date,
+            };
+            let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+            return Ok((result, stats));
+        }
+        if let Some(compress) = extras.compress.take() {
+            let plan = plan::LogicalPlan::Compress {
+                table: compress.table,
+                date: compress.date,
             };
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));

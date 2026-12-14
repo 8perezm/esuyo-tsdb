@@ -845,6 +845,7 @@ fn phase3_batteries_all_backends_and_options() {
         use_attributes: false,
         partition_cache_capacity: 128,
         replication: None,
+        ..Default::default()
     });
     load_ticks(&mem_noattr, "trades", &trades);
     load_ticks(&mem_noattr, "quotes", &quotes);
@@ -1009,6 +1010,7 @@ fn attribute_stats_ts_window_and_symbol() {
         use_attributes: false,
         partition_cache_capacity: 128,
         replication: None,
+        ..Default::default()
     });
     load_uniform(&plain, rows, 100);
     let (_, stats_plain) = plain

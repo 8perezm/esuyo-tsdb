@@ -589,7 +589,7 @@ DELETE §18:
 |---|---|---|
 | During build | partial `gen-(n+1)` + `.cmp-tmp-*` | Old generation still `CURRENT`; orphan GC (§11). |
 | Manifest written, before flip | complete new gen, old `CURRENT` | Orphan GC; optional adoption if validated (v1: GC + retry). |
-| After rename of `CURRENT`, before `.layout`/dir fsync | new gen live, stale descriptor | `sync_dir` ordering makes this rare; recovery derives/validates descriptor; if `codec_crc`/epoch disagrees with the manifest ⇒ hard error, not a guess. |
+| After rename of `CURRENT`, before `.layout`/dir fsync | new gen live, stale descriptor | `sync_dir` ordering makes this rare; recovery heals a missing/v1 descriptor deterministically from the manifest (`epoch+1`, computed `codec_crc`) — the manifest is authoritative and the descriptor is derived state. An existing v2 `codec_crc` that disagrees with the live payload ⇒ hard error, not a guess. |
 | After flip, before old-gen cleanup | both generations present | Old gen GC'd at next open (Windows: deferred while mmaps live). |
 | Torn/flipped payload in a **live** generation | manifest/CRC/rows mismatch | Hard open error (I8); restore from replica/snapshot. |
 
@@ -799,7 +799,10 @@ counts must be trusted before manifest validation:
 2. For a compressed generation: **skip length-based truncation**; instead
    verify manifest header CRC, `rows` agreement via R1, per-column
    `payload_crc32c`, block CRCs for blocks actually read, and `codec_crc` in
-   `.layout` v2. Any mismatch on the live generation is a hard open error.
+   `.layout` v2. A missing/v1 `.layout` (crash between the `CURRENT` flip
+   and the descriptor write) is healed forward deterministically from the
+   manifest; an existing v2 `codec_crc` mismatch — like any other live
+   payload mismatch — is a hard open error.
 3. For raw generations: existing truncation/validation unchanged.
 4. Validate `.deleted` pointers against the (now correctly derived) row count
    and descriptor (DELETE §18 step 4). A pointer bound to a generation that a
