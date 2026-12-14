@@ -421,3 +421,44 @@ follower silently skipped new-kind records and diverged.
 `tests/upgrade_compat.rs` and the
 `undecodable_record_poisons_node_and_explains_upgrade` unit test
 guard the on-disk contract and the refusal behaviour.
+
+## 5. Allocator / RSS tuning
+
+`esuyo-server` does **not** set a glibc arena limit by default. A
+30-minute soak against the same workload showed that a startup
+`mallopt(M_ARENA_MAX, 2)` cut anonymous RSS about 4x (287 MB vs
+1.17 GB at 30 min, with the same ~59 MB dataset), so arena retention
+is real: glibc keeps a heap of freed pages per concurrently
+allocating thread. Column-file pages are file-backed (mmap), count
+in RSS but are reclaimable, and are not part of this effect.
+
+However, a cap is **not applied** because it costs throughput where
+it matters. Through the PG wire on a 20M-row `trades` / 2M-row
+`quotes` dataset, six query shapes at 1 and 8 clients plus 32-client
+INSERTs were measured for caps 2/4/8/16 and uncapped, three
+alternating repetitions, `flock -x`, medians relative to uncapped:
+
+| cap | worst shape | throughput vs uncapped |
+|---|---|---|
+| 2 | window, 8 clients | 0.18x |
+| 4 | window, 8 clients | 0.39x |
+| 8 | window, 8 clients | 0.64x |
+| 16 | SAMPLE BY, 1 client | 0.87x |
+
+No cap kept every shape within 3% of uncapped, so capping is not
+recommended: two arenas serialise allocation across the 8 client /
+32 insert threads. The earlier claim that the cap was free was based
+on a small fixed dataset without parallel scans and is withdrawn.
+
+**Operator override.** `MALLOC_ARENA_MAX` is still honoured natively
+by glibc, so an operator who prefers lower RSS over peak throughput
+can opt in, e.g.:
+
+```
+MALLOC_ARENA_MAX=2   esuyo-server ...   # lowest RSS, highest allocation contention
+MALLOC_ARENA_MAX=8   esuyo-server ...   # intermediate
+MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited (the shipped behaviour)
+```
+
+`malloc_trim(0)` reclaims only a small part of the retained heap and
+is not a substitute for the cap.
