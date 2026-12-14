@@ -3772,15 +3772,18 @@ fn in_subquery_clustered_no_duplicates() {
     }
 }
 
-/// `round(float8)` ties-to-even (PG `rint`), `round(long, neg)`
-/// ties-away (PG numeric), matching the float->int cast rule.
+/// `round(float8)` ties-to-even (PG `rint`), `round(numeric)` ties-away
+/// (PG numeric), and numeric->integer casts round half away from zero.
+/// N5 made bare decimal literals numeric, so float8 coverage below uses
+/// explicit `::double` casts.
 #[test]
 fn round_float_ties_even() {
     let engine = Engine::in_memory();
     let rows = run_query(
         &engine,
-        "SELECT round(0.5), round(1.5), round(2.5), round(3.5), round(-0.5), round(-2.5), \
-         round(125.0, -1), round(2.567, 2)",
+        "SELECT round(0.5::double), round(1.5::double), round(2.5::double), \
+         round(3.5::double), round(-0.5::double), round(-2.5::double), \
+         round(125.0::double, -1), round(2.567::double, 2)",
     )
     .expect("round floats");
     let expected = vec![vec![
@@ -3794,12 +3797,30 @@ fn round_float_ties_even() {
         Value::Float(2.57),
     ]];
     assert!(rows_eq(&rows, &expected), "round mismatch: {rows:?}");
+    // N5 (D4): bare decimals are numeric; PG round(numeric) is ties-away.
+    let rows = run_query(
+        &engine,
+        "SELECT round(0.5), round(1.5), round(2.5), round(-2.5)",
+    )
+    .expect("round numeric");
+    let expected = vec![vec![
+        Value::Numeric(Decimal::parse("1").unwrap()),
+        Value::Numeric(Decimal::parse("2").unwrap()),
+        Value::Numeric(Decimal::parse("3").unwrap()),
+        Value::Numeric(Decimal::parse("-3").unwrap()),
+    ]];
+    assert!(
+        rows_eq(&rows, &expected),
+        "numeric round mismatch: {rows:?}"
+    );
+    // N5 (D4): numeric->integer casts round half away from zero (a
+    // float8-derived value would round 2.5 to 2 instead).
     let rows = run_query(
         &engine,
         "SELECT round(1250, -2), CAST(2.5 AS LONG), CAST(-2.5 AS LONG)",
     )
     .expect("round long/cast");
-    let expected = vec![vec![Value::Long(1300), Value::Long(2), Value::Long(-2)]];
+    let expected = vec![vec![Value::Long(1300), Value::Long(3), Value::Long(-3)]];
     assert!(rows_eq(&rows, &expected), "long round mismatch: {rows:?}");
 }
 
@@ -3969,8 +3990,13 @@ fn arithmetic_overflow_divzero_errors() {
         ),
         "sum(bigint) mismatch: {rows:?}"
     );
-    let rows =
-        run_query(&engine, "SELECT 1.0/0.0, -1.0/0.0, 7/2, -7/2, 7%3, -7%3").expect("float div0");
+    // N5 (D4): bare `1.0` is numeric (numeric division by zero errors),
+    // so cast explicitly to keep covering float8's IEEE infinity.
+    let rows = run_query(
+        &engine,
+        "SELECT 1.0::double/0.0::double, -1.0::double/0.0::double, 7/2, -7/2, 7%3, -7%3",
+    )
+    .expect("float div0");
     // values_eq compares floats by tolerance (inf - inf is NaN), so
     // check the infinities by pattern and the rest by value.
     assert_eq!(rows.len(), 1, "div0 rows: {rows:?}");
@@ -3996,6 +4022,11 @@ fn arithmetic_overflow_divzero_errors() {
         rows_eq(&tail, &expected_tail),
         "div results mismatch: {rows:?}"
     );
+    // N5 (D4): numeric division by zero is an error, as in PostgreSQL.
+    for sql in ["SELECT 1.0 / 0.0", "SELECT 1.0::numeric / 0.0::numeric"] {
+        let err = run_query(&engine, sql).expect_err(sql);
+        assert!(err.contains("division by zero"), "{sql:?}: {err}");
+    }
 }
 
 /// INSERT INTO ... SELECT round-trips filtered rows (NULLs kept).

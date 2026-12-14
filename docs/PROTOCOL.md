@@ -64,9 +64,11 @@ answered `N` (no TLS — see deviations).
   RowDescription from a plan-only engine prepare and never executes.
 - Parameters `$1..$n` are substituted as typed AST literal nodes
   (never string concatenation). Text and binary formats are accepted
-  for int2/int4/int8, float4/float8, bool, text/varchar and
-  timestamp/timestamptz; OID 0 (unspecified) parameters are inferred
-  from their text (integer → float → bool → timestamp → text).
+  for int2/int4/int8, float4/float8, numeric (OID 1700), bool,
+  text/varchar and timestamp/timestamptz; OID 0 (unspecified)
+  parameters are inferred from their text (integer → numeric for
+  decimal-point/exponent text → bool → timestamp → text). Explicitly
+  typed float4/float8/numeric parameters keep their own decoders.
 - Session statements answered in the server layer: `SET` (any parameter;
   known ones are remembered per connection), `RESET`, `SHOW <param>`
   (unknown parameter → `42704`), `SHOW ALL`, `DISCARD ALL`,

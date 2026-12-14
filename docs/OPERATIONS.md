@@ -255,6 +255,38 @@ Limits, pinned by those tests:
 - A restored copy of a node that is still live in its cluster shares
   identity/state lineage with the original; see the cautions below.
 
+### DELETE lifecycle: space is reclaimed only by vacuum
+
+`DELETE FROM t WHERE …` **does not free disk space** (decision D3 in the
+DELETE design). It marks rows with a tombstones bitmap: a `.deleted`
+pointer file plus a `.del-<txid>.bm` bitmap in each affected partition
+root. Readers ignore marked rows immediately, but the column files keep
+every physical byte until a *vacuum* rewrites the generation with only
+the survivors:
+
+- **Seal / close:** the next `SEAL TABLE t` (or an automatic seal, or a
+  clustered `CLOSE`) rewrites sealed partitions without tombstones and
+  garbage-collects their pointer/bitmap. This is the normal reclamation
+  path in v1 — operators already run seals routinely, so deletes are
+  followed by the rewrite the storage engine has always done.
+- **Background sweep:** with the default thresholds (>20% waste **and**
+  >10 MB, sealed/closed partitions only), auto-vacuum reclaims the rest.
+  Open partitions are never swept in v1.
+- **No `VACUUM TABLE` statement** exists in v1: reclamation is driven by
+  seal/close and the background sweep, not by a SQL command.
+
+A partition can therefore be logically empty while its files stay large.
+That is expected; check logical size with `SELECT COUNT(*)`, not `du`.
+
+**Never hand-remove `.deleted` pointer files, `.del-*.bm` bitmaps, or
+`.layout` descriptors.** They are the committed delete state and the
+physical-layout identity of a generation, written under fsync + atomic
+rename discipline (design §4.6, §6.2, §18). Deleting them out of band
+resurrects rows, breaks the descriptor fence on replicas, and makes a
+cluster diverge silently until a full snapshot resync. Stop the server
+and use backup/restore if you need to move or replace a data directory;
+do not edit it in place.
+
 ### Raft / replication cautions
 
 The backup contains everything in the data dir except the `.lock`
@@ -320,6 +352,17 @@ reader accepting the older spellings of every file it opens.
    any new in-memory fields.
 4. Verify with `SELECT`/`COUNT` that every table's rows match the
    pre-upgrade snapshot before resuming writes.
+
+5. In a **replicated** cluster, all layout changes after the upgrade —
+   seals, close-seals and vacuum rewrites — must be issued as SQL
+   (`SEAL TABLE`, `CLOSE`, auto-vacuum) on the leader, never by editing
+   generation directories or `.layout` files on a node by hand. The
+   layout regime is leader-logged and descriptor-verified (design
+   §8.4.3 rule 5): a follower that seals locally and diverges from the
+   log is fenced and must be healed by a leader snapshot. Upgrade every
+   voter to the new binary and bootstrap the layout base before any
+   `DELETE` is accepted; mixed-version peers are refused at the
+   handshake.
 
 ### What is safe to keep from an older build
 

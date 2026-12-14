@@ -410,16 +410,20 @@ fn insert_float_into_long_rounds_pg() {
              ('2026-12-11 10:05:00', 'F', 1.0, -2.5 + 0.0, true), \
              ('2026-12-11 10:06:00', 'G', 1.0, 0.5 + 0.0, true)",
         );
+        // N5 (D4): decimal literals are `numeric` on both the fast
+        // template path and the AST path. PG rounds numeric->bigint
+        // ties away from zero (double precision would round to even),
+        // so B/F/G are 3/-3/1 rather than 2/-2/0.
         assert_eq!(
             text_rows(engine, "SELECT sym, qty FROM trades ORDER BY ts"),
             vec![
                 vec![some("A"), some("2")],
-                vec![some("B"), some("2")],
+                vec![some("B"), some("3")],
                 vec![some("C"), some("4")],
                 vec![some("D"), some("-2")],
                 vec![some("E"), some("2")],
-                vec![some("F"), some("-2")],
-                vec![some("G"), some("0")],
+                vec![some("F"), some("-3")],
+                vec![some("G"), some("1")],
             ]
         );
         // Non-finite / out-of-range floats error atomically on both paths.
@@ -439,6 +443,45 @@ fn insert_float_into_long_rounds_pg() {
         assert_eq!(
             text_rows(engine, "SELECT COUNT(*) FROM trades"),
             vec![vec![some("7")]]
+        );
+    });
+}
+
+/// Regression for the zero-clone fast-INSERT literal path: quoted
+/// text literals are borrowed from the parsed template straight into
+/// the typed builder, while bind parameters still arrive as owned
+/// `Value::Text`. Both spellings (including `::` casts and doubled
+/// quotes) must land identical, correctly typed rows on both backends.
+#[test]
+fn fast_insert_borrowed_literals_and_owned_params_match() {
+    both_backends(|engine| {
+        ok(engine, DDL);
+        ok(
+            engine,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAPL', '1.25'::double, '7'::bigint, true), \
+             ('2026-12-11 11:00:00', 'it''s', 2.5, 8, false)",
+        );
+        engine
+            .execute_params_typed(
+                "INSERT INTO trades VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    Value::Text("2026-12-11 12:00:00".into()),
+                    Value::Text("MSFT".into()),
+                    Value::Text("3.5".into()),
+                    Value::Text("9".into()),
+                    Value::Text("true".into()),
+                ],
+                &[Some(1114), None, Some(701), Some(20), Some(16)],
+            )
+            .expect("owned param insert");
+        assert_eq!(
+            text_rows(engine, "SELECT sym, px, qty, up FROM trades ORDER BY ts"),
+            vec![
+                vec![some("AAPL"), some("1.25"), some("7"), some("t")],
+                vec![some("it's"), some("2.5"), some("8"), some("f")],
+                vec![some("MSFT"), some("3.5"), some("9"), some("t")],
+            ]
         );
     });
 }

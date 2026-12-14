@@ -225,6 +225,14 @@ pub struct Database {
     /// skipped at open and writes fail with [`Error::ReadOnly`].
     /// Shared (`Arc`) with every [`Table`] this database creates.
     read_only: Arc<AtomicBool>,
+    /// Whether `Table::append` may auto-seal older partitions locally
+    /// (DELETE design §8.4.3 rule 1). Shared with every [`Table`] this
+    /// database creates. Replicated engines set it false: in cluster
+    /// mode layouts may change only through the log, so the leader
+    /// proposes `SealPartition` records instead and every node applies
+    /// them at the same log position. Standalone databases keep the
+    /// historical best-effort auto-seal behaviour.
+    auto_seal_allowed: Arc<AtomicBool>,
     /// The held writer lock (releasable/reacquirable around a
     /// snapshot-install root swap). `None` only transiently during
     /// that swap.
@@ -417,6 +425,7 @@ impl Database {
             root,
             symbols: Arc::new(Mutex::new(dictionary)),
             read_only: Arc::new(AtomicBool::new(read_only)),
+            auto_seal_allowed: Arc::new(AtomicBool::new(true)),
             lock_guard: Mutex::new(Some(guard)),
         };
         if !read_only {
@@ -440,6 +449,21 @@ impl Database {
     /// skipped; writes fail with [`Error::ReadOnly`]).
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Whether local `append`-triggered auto-seal is enabled (design
+    /// §8.4.3 rule 1). Replicated engines call
+    /// [`Self::set_auto_seal_allowed`]`(false)` at open so no node
+    /// changes a partition layout outside the log.
+    pub fn is_auto_seal_allowed(&self) -> bool {
+        self.auto_seal_allowed.load(Ordering::SeqCst)
+    }
+
+    /// Enable/disable local auto-seal for every [`Table`] created from
+    /// this database (the flag is `Arc`-shared, so already-open tables
+    /// observe the change too).
+    pub fn set_auto_seal_allowed(&self, allowed: bool) {
+        self.auto_seal_allowed.store(allowed, Ordering::SeqCst);
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -595,6 +619,7 @@ impl Database {
             schema,
             Arc::clone(&self.symbols),
             Arc::clone(&self.read_only),
+            Arc::clone(&self.auto_seal_allowed),
         ))
     }
 
@@ -624,6 +649,7 @@ impl Database {
             schema,
             Arc::clone(&self.symbols),
             Arc::clone(&self.read_only),
+            Arc::clone(&self.auto_seal_allowed),
         );
         table.set_cluster_by(cluster_by.clone())?;
         // Persist (or clear) the config. A plain file at the root:
@@ -715,6 +741,7 @@ impl Database {
                     parsed.columns,
                     Arc::clone(&self.symbols),
                     Arc::clone(&self.read_only),
+                    Arc::clone(&self.auto_seal_allowed),
                 );
                 // Adopt the on-disk header identity when present
                 // (v2); a v1 file leaves the name-derived id and

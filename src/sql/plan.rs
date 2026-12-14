@@ -2925,7 +2925,7 @@ fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> R
     let mut stack: Vec<&Expr> = vec![expr];
     while let Some(e) = stack.pop() {
         match e {
-            Expr::Literal(_) => {}
+            Expr::Literal(_) | Expr::Default => {}
             Expr::Column { .. } => {
                 if !allow_columns {
                     return unsupported(format!(
@@ -3075,25 +3075,43 @@ fn plan_insert(
         }
         target_columns = Some(cols);
     }
-    let source_ast = ins
-        .source
-        .as_ref()
-        .ok_or_else(|| Error::TypeError("INSERT without a VALUES or SELECT source".into()))?;
-    // `VALUES (...)` has its own shape; everything else is a query.
-    let values = extract_values(source_ast);
-    let source = match values {
-        Some(rows) => {
-            let mut planned_rows = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut planned = Vec::with_capacity(row.len());
-                for e in row {
-                    planned.push(plan_value_expr(engine, &e, base_ctx)?);
-                }
-                planned_rows.push(planned);
-            }
-            InsertSource::Values(planned_rows)
+    // sqlparser represents `INSERT INTO t DEFAULT VALUES` with no source
+    // query at all. It is the only INSERT shape without a source that gets
+    // past the checks above (SET/OVERWRITE/etc. are rejected earlier), so
+    // plan it as one row of DEFAULT cells in target-column order.
+    let source = match &ins.source {
+        None => {
+            let width = match &target_columns {
+                Some(cols) => cols.len(),
+                None => engine.lookup_table(&table)?.schema().len(),
+            };
+            InsertSource::Values(vec![vec![Expr::Default; width]])
         }
-        None => InsertSource::Query(Box::new(plan_query(engine, source_ast, base_ctx)?)),
+        Some(source_ast) => {
+            // `VALUES (...)` has its own shape; everything else is a query.
+            match extract_values(source_ast) {
+                Some(rows) => {
+                    let mut planned_rows = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut planned = Vec::with_capacity(row.len());
+                        for e in row {
+                            // The generic dialect parses a bare `DEFAULT`
+                            // in VALUES as an identifier. It is a keyword
+                            // only when unquoted (a quoted "default" remains
+                            // a column reference, and fails as usual).
+                            planned.push(if is_default_expr(&e) {
+                                Expr::Default
+                            } else {
+                                plan_value_expr(engine, &e, base_ctx)?
+                            });
+                        }
+                        planned_rows.push(planned);
+                    }
+                    InsertSource::Values(planned_rows)
+                }
+                None => InsertSource::Query(Box::new(plan_query(engine, source_ast, base_ctx)?)),
+            }
+        }
     };
     let returning = match &ins.returning {
         None => Vec::new(),
@@ -3201,6 +3219,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 return true;
             }
             Expr::Literal(_)
+            | Expr::Default
             | Expr::Column { .. }
             | Expr::Aggregate { .. }
             | Expr::Window { .. } => {}
@@ -3423,6 +3442,15 @@ fn extract_values(query: &sast::Query) -> Option<Vec<Vec<AstExpr>>> {
         sast::SetExpr::Query(inner) => extract_values(inner),
         _ => None,
     }
+}
+
+/// Whether an AST expression is the bare, unquoted `DEFAULT` keyword.
+/// sqlparser's generic dialect (used by this engine) parses it as an
+/// identifier; a quoted `"default"` is a real column reference and must
+/// keep resolving as one.
+fn is_default_expr(ast: &AstExpr) -> bool {
+    matches!(ast, AstExpr::Identifier(id)
+        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
 }
 
 /// Plan one `VALUES` expression: a constant expression with no columns,
@@ -5004,7 +5032,7 @@ fn validate_grouped(expr: &Expr, group_by: &[Expr]) -> Result<()> {
         }
     }
     match expr {
-        Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => Ok(()),
         Expr::Column { name, .. } => type_error(format!(
             "column {name:?} must appear in the GROUP BY clause or be used in an aggregate"
         )),
@@ -5192,6 +5220,488 @@ fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
         return Ok((left, right));
     }
     Ok((left, right))
+}
+
+/// N5 / decision D4 (design §8.2): PostgreSQL resolves a numeric-vs-float
+/// operator by implicitly casting the numeric operand to float8 (the
+/// numeric→float8 cast is implicit while float8→numeric is
+/// assignment-only). A *constant* numeric expression can therefore be
+/// evaluated once at planning time and stored as a float8 literal, so
+/// DOUBLE/REAL columns keep using the vectorised float-vs-constant
+/// kernels instead of materialising a `Decimal` per row.
+///
+/// This is a single recursive rewrite applied to every planned expression
+/// node (see [`fold_float_constants`]), covering comparisons, `IN`,
+/// `BETWEEN`, arithmetic, `COALESCE`/`CASE`/`NULLIF`/`GREATEST`/`LEAST`,
+/// scalar function arguments, join conditions and DELETE predicates.
+/// Non-constant numeric expressions (numeric *columns*) are left on the
+/// exact decimal path, and integer-vs-numeric stays exact.
+fn is_numeric_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Value::Numeric(_)) => true,
+        Expr::Unary { expr, .. } => is_numeric_constant(expr),
+        Expr::Binary {
+            left, right, ty, ..
+        } => {
+            matches!(ty, SqlType::Numeric(_))
+                && is_numeric_constant(left)
+                && is_numeric_constant(right)
+        }
+        Expr::Cast { expr, target } => {
+            matches!(target, SqlType::Numeric(_)) && is_numeric_constant(expr)
+        }
+        Expr::Function { args, ty, .. } => {
+            matches!(ty, SqlType::Numeric(_))
+                && !args.is_empty()
+                && args.iter().all(is_numeric_constant)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluate a numeric constant expression as a float8 expression. Only
+/// called on nodes accepted by [`is_numeric_constant`].
+fn fold_numeric_constant_to_float(expr: Expr) -> Expr {
+    match expr {
+        Expr::Literal(Value::Numeric(d)) => Expr::Literal(Value::Float(d.to_f64())),
+        Expr::Unary { op, expr, .. } => Expr::Unary {
+            op,
+            expr: Box::new(fold_numeric_constant_to_float(*expr)),
+            ty: SqlType::Float,
+        },
+        Expr::Binary {
+            op,
+            left,
+            right,
+            ty,
+        } => {
+            let left = fold_numeric_constant_to_float(*left);
+            let right = fold_numeric_constant_to_float(*right);
+            let ty = if ty == SqlType::Bool {
+                SqlType::Bool
+            } else {
+                arith_result(op, left.ty(), right.ty()).unwrap_or(SqlType::Float)
+            };
+            Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                ty,
+            }
+        }
+        // A cast around a numeric constant is just the constant itself
+        // once its value is known as f64.
+        Expr::Cast { expr, .. } => fold_numeric_constant_to_float(*expr),
+        Expr::Function { name, args, .. } => Expr::Function {
+            name,
+            args: args
+                .into_iter()
+                .map(fold_numeric_constant_to_float)
+                .collect(),
+            ty: SqlType::Float,
+        },
+        other => other,
+    }
+}
+
+fn is_float_ty(ty: SqlType) -> bool {
+    matches!(ty, SqlType::Float | SqlType::Real)
+}
+
+/// Fold a numeric constant to float when `floaty` says the surrounding
+/// node has a float operand.
+fn fold_if_floaty(expr: Expr, floaty: bool) -> Expr {
+    if floaty && is_numeric_constant(&expr) {
+        fold_numeric_constant_to_float(expr)
+    } else {
+        expr
+    }
+}
+
+/// Evaluate a numeric constant expression to a `Decimal` when possible
+/// (literals, unary minus and constant arithmetic). Used by the exact
+/// integer-threshold fold below; never touches numeric *columns*.
+fn const_decimal(expr: &Expr) -> Option<Decimal> {
+    use super::expr::UnaryOp;
+    match expr {
+        Expr::Literal(Value::Numeric(d)) => Some(d.clone()),
+        Expr::Unary {
+            op: UnaryOp::Minus,
+            expr,
+            ..
+        } => {
+            let d = const_decimal(expr)?;
+            Decimal::zero(0).sub(&d).ok()
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            let a = const_decimal(left)?;
+            let b = const_decimal(right)?;
+            match op {
+                BinaryOp::Plus => a.add(&b).ok(),
+                BinaryOp::Minus => a.sub(&b).ok(),
+                BinaryOp::Multiply => a.mul(&b).ok(),
+                BinaryOp::Divide => a.div(&b).ok(),
+                BinaryOp::Modulo => a.rem(&b).ok(),
+                _ => None,
+            }
+        }
+        Expr::Cast { expr, .. } => const_decimal(expr),
+        _ => None,
+    }
+}
+
+/// `(floor, ceil, integral)` bounds of a numeric constant as `i64`.
+/// `None` for specials or values outside the bigint range, where the
+/// fold must be skipped (the exact decimal path still handles them).
+fn numeric_int_bounds(d: &Decimal) -> Option<(i64, i64, bool)> {
+    use super::value::decimal_to_i64_round;
+    if d.is_special() {
+        return None;
+    }
+    let t = d.trunc(0);
+    let integral = d == &t;
+    let one = Decimal::from_i64(1);
+    let floor_d = if d.is_negative() && !integral {
+        t.sub(&one).ok()?
+    } else {
+        t.clone()
+    };
+    let ceil_d = if !d.is_negative() && !integral {
+        t.add(&one).ok()?
+    } else {
+        t
+    };
+    Some((
+        decimal_to_i64_round(&floor_d).ok()?,
+        decimal_to_i64_round(&ceil_d).ok()?,
+        integral,
+    ))
+}
+
+/// Rewrite a comparison of an *integer-typed* expression with a numeric
+/// constant into an exactly-equivalent comparison with an `i64` constant,
+/// so integer columns keep their vectorised integer kernel instead of
+/// materialising a `Decimal` per row. For integer `x` and decimal `d`:
+/// `x > d <=> x > floor(d)`, `x >= d <=> x >= ceil(d)`,
+/// `x < d <=> x < ceil(d)`, `x <= d <=> x <= floor(d)`; an integral `d`
+/// folds to its `i64` value. Non-integral `=`/`<>` become an AND/OR of
+/// the two adjacent integer comparisons, which is exact and preserves
+/// three-valued (NULL) semantics.
+fn fold_int_comparison(op: BinaryOp, int_expr: &Expr, const_expr: &Expr) -> Option<Expr> {
+    use BinaryOp::*;
+    let d = const_decimal(const_expr)?;
+    let (floor, ceil, integral) = numeric_int_bounds(&d)?;
+    let cmp = |op: BinaryOp, v: i64| Expr::Binary {
+        op,
+        left: Box::new(int_expr.clone()),
+        right: Box::new(Expr::Literal(Value::Long(v))),
+        ty: SqlType::Bool,
+    };
+    Some(match op {
+        Gt => cmp(Gt, floor),
+        GtEq => cmp(GtEq, ceil),
+        Lt => cmp(Lt, ceil),
+        LtEq => cmp(LtEq, floor),
+        Eq if integral => cmp(Eq, floor),
+        NotEq if integral => cmp(NotEq, floor),
+        Eq => Expr::Binary {
+            op: And,
+            left: Box::new(cmp(Eq, floor)),
+            right: Box::new(cmp(Eq, ceil)),
+            ty: SqlType::Bool,
+        },
+        NotEq => Expr::Binary {
+            op: Or,
+            left: Box::new(cmp(NotEq, floor)),
+            right: Box::new(cmp(NotEq, ceil)),
+            ty: SqlType::Bool,
+        },
+        _ => return None,
+    })
+}
+
+fn flip_comparison(op: BinaryOp) -> Option<BinaryOp> {
+    use BinaryOp::*;
+    Some(match op {
+        Gt => Lt,
+        GtEq => LtEq,
+        Lt => Gt,
+        LtEq => GtEq,
+        Eq => Eq,
+        NotEq => NotEq,
+        _ => return None,
+    })
+}
+
+/// Fold one binary node after its children are folded.
+fn fold_binary_node(op: BinaryOp, left: Expr, right: Expr, ty: SqlType) -> Expr {
+    let left = fold_if_floaty(left, is_float_ty(right.ty()));
+    let right = fold_if_floaty(right, is_float_ty(left.ty()));
+    // Integer-vs-numeric-constant: fold to an exact integer threshold.
+    if ty == SqlType::Bool {
+        if left.ty().is_integer() {
+            if let Some(rewritten) = fold_int_comparison(op, &left, &right) {
+                return rewritten;
+            }
+        } else if right.ty().is_integer() {
+            if let Some(flipped) = flip_comparison(op) {
+                if let Some(rewritten) = fold_int_comparison(flipped, &right, &left) {
+                    return rewritten;
+                }
+            }
+        }
+    }
+    let ty = if ty == SqlType::Bool {
+        ty
+    } else if is_float_ty(left.ty()) || is_float_ty(right.ty()) {
+        arith_result(op, left.ty(), right.ty()).unwrap_or(SqlType::Float)
+    } else {
+        ty
+    };
+    Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+        ty,
+    }
+}
+
+/// The general fold pass. Long AND/OR chains are produced iteratively by
+/// `plan_and_or` and would overflow the stack if folded recursively
+/// (Finding 8), so peel their left spine first and fold each shallow
+/// operand, then reassemble bottom-up.
+fn fold_float_constants(expr: Expr) -> Expr {
+    let mut spine: Vec<(BinaryOp, SqlType, Expr)> = Vec::new();
+    let mut cur = expr;
+    while let Expr::Binary {
+        op,
+        left,
+        right,
+        ty,
+    } = cur
+    {
+        spine.push((op, ty, *right));
+        cur = *left;
+    }
+    let mut acc = fold_float_node(cur);
+    for (op, ty, right) in spine.into_iter().rev() {
+        acc = fold_binary_node(op, acc, fold_float_node(right), ty);
+    }
+    acc
+}
+
+/// Recursive fold for a single (bounded-depth) node. Called on the base
+/// and operands peeled off a binary chain; expression nesting is capped
+/// at `MAX_EXPR_DEPTH`, so this recursion is bounded.
+fn fold_float_node(expr: Expr) -> Expr {
+    match expr {
+        Expr::Unary { op, expr, ty } => {
+            let inner = fold_float_constants(*expr);
+            // A numeric negation whose operand folded to float is float;
+            // otherwise keep the planner's original type (NOT stays bool).
+            let ty = if is_float_ty(inner.ty()) {
+                inner.ty()
+            } else {
+                ty
+            };
+            Expr::Unary {
+                op,
+                expr: Box::new(inner),
+                ty,
+            }
+        }
+        Expr::Binary {
+            op,
+            left,
+            right,
+            ty,
+        } => {
+            let left = fold_float_constants(*left);
+            let right = fold_float_constants(*right);
+            let left = fold_if_floaty(left, is_float_ty(right.ty()));
+            let right = fold_if_floaty(right, is_float_ty(left.ty()));
+            let ty = if ty == SqlType::Bool {
+                ty
+            } else if is_float_ty(left.ty()) || is_float_ty(right.ty()) {
+                arith_result(op, left.ty(), right.ty()).unwrap_or(SqlType::Float)
+            } else {
+                ty
+            };
+            Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                ty,
+            }
+        }
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => {
+            let left = fold_float_constants(*left);
+            let right = fold_float_constants(*right);
+            let left = fold_if_floaty(left, is_float_ty(right.ty()));
+            let right = fold_if_floaty(right, is_float_ty(left.ty()));
+            Expr::IsDistinctFrom {
+                left: Box::new(left),
+                right: Box::new(right),
+                negated,
+            }
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let expr = fold_float_constants(*expr);
+            let list: Vec<Expr> = list.into_iter().map(fold_float_constants).collect();
+            let expr_floaty = is_float_ty(expr.ty());
+            let list_floaty = list.iter().any(|v| is_float_ty(v.ty()));
+            let expr = fold_if_floaty(expr, list_floaty);
+            let mut list: Vec<Expr> = list
+                .into_iter()
+                .map(|v| fold_if_floaty(v, expr_floaty))
+                .collect();
+            // Integer expr + numeric constants: fold integral items to
+            // i64 and drop non-integral ones (no integer can equal them),
+            // keeping the fast integer IN kernel and exact semantics.
+            // Leave the list untouched when no item was a numeric constant
+            // (e.g. `qty IN (1, 2, 3)`): never empty it by draining.
+            if expr.ty().is_integer() {
+                let mut folded = Vec::with_capacity(list.len());
+                let mut saw_numeric = false;
+                for v in &list {
+                    match const_decimal(v).and_then(|d| numeric_int_bounds(&d)) {
+                        Some((floor, _, true)) => {
+                            folded.push(Expr::Literal(Value::Long(floor)));
+                            saw_numeric = true;
+                        }
+                        Some(_) => {
+                            // non-integral: impossible for an integer
+                            saw_numeric = true;
+                        }
+                        None => folded.push(v.clone()),
+                    }
+                }
+                if saw_numeric && !folded.is_empty() {
+                    list = folded;
+                }
+            }
+            Expr::InList {
+                expr: Box::new(expr),
+                list,
+                negated,
+            }
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let expr = fold_float_constants(*expr);
+            let low = fold_float_constants(*low);
+            let high = fold_float_constants(*high);
+            let expr_floaty = is_float_ty(expr.ty());
+            let bound_floaty = is_float_ty(low.ty()) || is_float_ty(high.ty());
+            let expr = fold_if_floaty(expr, bound_floaty);
+            let mut low = fold_if_floaty(low, expr_floaty);
+            let mut high = fold_if_floaty(high, expr_floaty);
+            // Integer expr with numeric bounds: `x >= low <=> x >= ceil(low)`
+            // and `x <= high <=> x <= floor(high)`, exactly.
+            if expr.ty().is_integer() {
+                if let Some((_, ceil, _)) = const_decimal(&low).and_then(|d| numeric_int_bounds(&d))
+                {
+                    low = Expr::Literal(Value::Long(ceil));
+                }
+                if let Some((floor, _, _)) =
+                    const_decimal(&high).and_then(|d| numeric_int_bounds(&d))
+                {
+                    high = Expr::Literal(Value::Long(floor));
+                }
+            }
+            Expr::Between {
+                expr: Box::new(expr),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated,
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ty,
+        } => {
+            let operand = operand.map(|o| Box::new(fold_float_constants(*o)));
+            let whens: Vec<(Expr, Expr)> = whens
+                .into_iter()
+                .map(|(c, r)| (fold_float_constants(c), fold_float_constants(r)))
+                .collect();
+            let else_result = else_result.map(|e| Box::new(fold_float_constants(*e)));
+            // Only result branches determine the CASE result type; a
+            // float WHEN condition does not make a numeric result float.
+            let floaty = whens.iter().any(|(_, r)| is_float_ty(r.ty()))
+                || else_result.as_ref().is_some_and(|e| is_float_ty(e.ty()));
+            let whens = whens
+                .into_iter()
+                .map(|(c, r)| (c, fold_if_floaty(r, floaty)))
+                .collect();
+            let else_result = else_result.map(|e| Box::new(fold_if_floaty(*e, floaty)));
+            let ty = if floaty && matches!(ty, SqlType::Numeric(_)) {
+                SqlType::Float
+            } else {
+                ty
+            };
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ty,
+            }
+        }
+        Expr::Cast { expr, target } => {
+            let expr = fold_float_constants(*expr);
+            let expr = fold_if_floaty(expr, is_float_ty(target));
+            Expr::Cast {
+                expr: Box::new(expr),
+                target,
+            }
+        }
+        Expr::Function { name, args, ty } => {
+            let args: Vec<Expr> = args.into_iter().map(fold_float_constants).collect();
+            let floaty = args.iter().any(|a| is_float_ty(a.ty()));
+            let args = args
+                .into_iter()
+                .map(|a| fold_if_floaty(a, floaty))
+                .collect();
+            let ty = if floaty && matches!(ty, SqlType::Numeric(_)) {
+                SqlType::Float
+            } else {
+                ty
+            };
+            Expr::Function { name, args, ty }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => Expr::Like {
+            expr: Box::new(fold_float_constants(*expr)),
+            pattern: Box::new(fold_float_constants(*pattern)),
+            negated,
+            case_insensitive,
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(fold_float_constants(*expr)),
+            negated,
+        },
+        other => other,
+    }
 }
 
 /// Unified type for `CASE` branches / `coalesce` arguments.
@@ -5385,20 +5895,24 @@ fn avg_result_ty(ty: SqlType) -> SqlType {
 
 fn number_literal(text: &str) -> Result<Value> {
     let text = text.trim();
+    // N5 / decision D4 (design §8.2): PostgreSQL presumes a numeric
+    // constant with a decimal point and/or an exponent to be type
+    // `numeric` (OID 1700), not float8. It also promotes an integer
+    // literal that does not fit in int8 to `numeric`. `Decimal::parse`
+    // accepts exactly this lexical form (including PG16 digit
+    // underscores and specials), so use it for both cases and keep
+    // the historical behaviour only for ordinary int8 literals.
+    let parse_decimal = || {
+        Decimal::parse(text)
+            .map(Value::Numeric)
+            .map_err(|_| Error::TypeError(format!("invalid numeric literal: {text:?}")))
+    };
     if text.contains('.') || text.contains('e') || text.contains('E') {
-        return text
-            .parse::<f64>()
-            .map(Value::Float)
-            .map_err(|_| Error::TypeError(format!("invalid numeric literal: {text:?}")));
+        return parse_decimal();
     }
     match text.parse::<i64>() {
         Ok(v) => Ok(Value::Long(v)),
-        Err(_) => match text.parse::<f64>() {
-            Ok(f) => Ok(Value::Float(f)),
-            Err(_) => Err(Error::TypeError(format!(
-                "invalid numeric literal: {text:?}"
-            ))),
-        },
+        Err(_) => parse_decimal(),
     }
 }
 
@@ -5411,7 +5925,7 @@ impl<'a> ExprPlanner<'a> {
             )));
         }
         self.depth += 1;
-        let result = self.plan_inner(ast, allow_agg);
+        let result = self.plan_inner(ast, allow_agg).map(fold_float_constants);
         self.depth -= 1;
         result
     }
@@ -6103,6 +6617,9 @@ impl<'a> ExprPlanner<'a> {
         } else {
             (left, right)
         };
+        // N5: the general `fold_float_constants` pass (applied by
+        // `plan` after this node is built) folds constant numeric
+        // operands of float/real operators to float8.
         let ty = match mapped {
             BinaryOp::And | BinaryOp::Or => {
                 require_bool(left.ty(), "AND/OR")?;
@@ -6226,10 +6743,12 @@ impl<'a> ExprPlanner<'a> {
         }
         let arg = self.plan(expr_ast, allow_agg)?;
         require_numeric(arg.ty(), name)?;
-        let ty = if arg.ty() == SqlType::Float {
-            SqlType::Float
-        } else {
-            SqlType::Long
+        let ty = match arg.ty() {
+            SqlType::Float | SqlType::Real => arg.ty(),
+            // N5: decimal literals are numeric; PG's floor/ceil(numeric)
+            // return numeric and the runtime keeps the exact value.
+            SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+            _ => SqlType::Long,
         };
         Ok(Expr::Function {
             name: name.to_string(),
@@ -6755,6 +7274,7 @@ impl<'a> ExprPlanner<'a> {
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
                     SqlType::Float | SqlType::Real => arg_tys[0],
+                    SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
                     _ => SqlType::Long,
                 }
             }
@@ -6837,6 +7357,7 @@ impl<'a> ExprPlanner<'a> {
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
                     SqlType::Float | SqlType::Real => arg_tys[0],
+                    SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
                     _ => SqlType::Long,
                 }
             }
@@ -6848,6 +7369,7 @@ impl<'a> ExprPlanner<'a> {
                 }
                 match arg_tys[0] {
                     SqlType::Float | SqlType::Real => arg_tys[0],
+                    SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
                     _ => SqlType::Long,
                 }
             }
@@ -7721,5 +8243,171 @@ mod tests {
             .expect("insert still works");
         e.execute("SELECT COUNT(*) FROM t")
             .expect("select still works");
+    }
+
+    // -------------------------------------------------------------------
+    // N5 (D4): decimal literals are `numeric`, but are folded to float at
+    // planning time only when paired with a DOUBLE/REAL operand, so the
+    // vectorised float kernels keep their fast path (design §8.2).
+    // -------------------------------------------------------------------
+
+    fn n5_select_plan(e: &crate::Engine, sql: &str) -> SelectPlan {
+        match plan_sql(e, sql).expect("plan") {
+            LogicalPlan::Select(qp) => match *qp {
+                QueryPlan::Select(sel) => *sel,
+                other => panic!("expected QueryPlan::Select for {sql:?}, got {other:?}"),
+            },
+            other => panic!("expected LogicalPlan::Select for {sql:?}, got {other:?}"),
+        }
+    }
+
+    /// A decimal literal compared with a float column must be folded to
+    /// float, or every row goes through decimal comparison.
+    #[test]
+    fn n5_float_predicates_hold_no_numeric_literal() {
+        let e = std_engine();
+        e.execute("CREATE TABLE f (ts TIMESTAMP, px DOUBLE, r REAL)")
+            .expect("create");
+        let mut slow = Vec::new();
+        for filter in [
+            "px > 1.5",
+            "px > -1.5",
+            "1.5 < px",
+            "r = 1.5",
+            "px BETWEEN -1.0 AND 2.0",
+            "px IN (1.5, 2.5)",
+            "px IN (-1.5, 2)",
+            "px > 1.5 + 1.0",
+            "px * 1.1 > 2",
+            "px > 1.5 AND r < -0.5",
+            "abs(px - 1.0) < 0.5",
+            "coalesce(px, 0.0) > 1.0",
+            "CASE WHEN px > 1.0 THEN px ELSE 0.0 END > 2.0",
+        ] {
+            let sql = format!("SELECT ts FROM f WHERE {filter}");
+            let plan = format!("{:?}", plan_sql(&e, &sql).expect(filter));
+            if plan.contains("Numeric(") {
+                slow.push(filter);
+            }
+        }
+        assert!(slow.is_empty(), "numeric left in: {slow:?}");
+    }
+
+    /// An integer column compared with a decimal constant folds to an
+    /// exactly-equivalent integer constant, so it keeps the vectorised
+    /// integer kernel without losing numeric exactness.
+    #[test]
+    fn n5_integer_predicates_fold_to_exact_integer_constants() {
+        let e = std_engine();
+        e.execute("CREATE TABLE q (ts TIMESTAMP, qty LONG)")
+            .expect("create");
+        for filter in [
+            "qty > 2.5",
+            "qty >= -1.5",
+            "qty < 2.5",
+            "qty <= -1.5",
+            "qty = 2.0",
+            "qty <> 2.5",
+            "qty IN (1.5, 2)",
+            "qty BETWEEN 0.5 AND 9.5",
+            "2.5 < qty",
+            "-1.5 <= qty",
+        ] {
+            let sql = format!("SELECT ts FROM q WHERE {filter}");
+            let plan = format!("{:?}", plan_sql(&e, &sql).expect(filter));
+            assert!(
+                !plan.contains("Numeric("),
+                "integer predicate left numeric: {filter} -> {plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn n5_decimal_literal_is_numeric_in_projection() {
+        let e = std_engine();
+        let sel = n5_select_plan(&e, "SELECT 1.5");
+        assert_eq!(
+            sel.projection[0].expr,
+            Expr::Literal(Value::Numeric(Decimal::parse("1.5").unwrap())),
+            "decimal literal must type as numeric, not float"
+        );
+        // Exponent form is numeric too.
+        let sel = n5_select_plan(&e, "SELECT 1e2");
+        assert!(matches!(
+            sel.projection[0].expr,
+            Expr::Literal(Value::Numeric(_))
+        ));
+        // In-range integer literals stay int8/Long.
+        let sel = n5_select_plan(&e, "SELECT 42");
+        assert_eq!(sel.projection[0].expr, Expr::Literal(Value::Long(42)));
+        // Integer literals beyond i64 promote to numeric.
+        let sel = n5_select_plan(&e, "SELECT 9223372036854775808");
+        assert!(matches!(
+            sel.projection[0].expr,
+            Expr::Literal(Value::Numeric(_))
+        ));
+    }
+
+    #[test]
+    fn n5_decimal_literals_stay_numeric_for_numeric_pair() {
+        let e = std_engine();
+        let sel = n5_select_plan(&e, "SELECT 0.1 + 0.2");
+        match &sel.projection[0].expr {
+            Expr::Binary { left, right, .. } => {
+                assert!(
+                    matches!(&**left, Expr::Literal(Value::Numeric(_))),
+                    "left must stay numeric: {left:?}"
+                );
+                assert!(
+                    matches!(&**right, Expr::Literal(Value::Numeric(_))),
+                    "right must stay numeric: {right:?}"
+                );
+            }
+            other => panic!("expected binary expr, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn n5_decimal_literal_folds_to_float_for_float_column() {
+        let e = engine_with(&["CREATE TABLE f (ts TIMESTAMP, px DOUBLE, r REAL)"]);
+        // Arithmetic: px + 1.5 -> right literal folded to Float.
+        let sel = n5_select_plan(&e, "SELECT px + 1.5 FROM f");
+        match &sel.projection[0].expr {
+            Expr::Binary { right, .. } => assert!(
+                matches!(&**right, Expr::Literal(Value::Float(_))),
+                "float column + decimal literal must fold to float: {right:?}"
+            ),
+            other => panic!("expected binary expr, got {other:?}"),
+        }
+        // Predicate: px > 1.5 -> comparison literal folded to Float.
+        let sel = n5_select_plan(&e, "SELECT px FROM f WHERE px > 1.5");
+        let where_expr = sel.where_expr.expect("where expr");
+        match where_expr {
+            Expr::Binary { right, .. } => assert!(
+                matches!(&*right, Expr::Literal(Value::Float(_))),
+                "float column predicate literal must fold to float: {right:?}"
+            ),
+            other => panic!("expected binary where expr, got {other:?}"),
+        }
+        // REAL column folds too (typed Real stays Real on the column side;
+        // the literal becomes Float as PG's implicit numeric->float8 cast).
+        let sel = n5_select_plan(&e, "SELECT r + 2.5 FROM f");
+        match &sel.projection[0].expr {
+            Expr::Binary { right, .. } => assert!(
+                matches!(&**right, Expr::Literal(Value::Float(_))),
+                "real column + decimal literal must fold to float: {right:?}"
+            ),
+            other => panic!("expected binary expr, got {other:?}"),
+        }
+        // A numeric column paired with a decimal literal stays exact: no fold.
+        let e2 = engine_with(&["CREATE TABLE n (ts TIMESTAMP, amt NUMERIC(10,2))"]);
+        let sel = n5_select_plan(&e2, "SELECT amt + 0.1 FROM n");
+        match &sel.projection[0].expr {
+            Expr::Binary { right, .. } => assert!(
+                matches!(&**right, Expr::Literal(Value::Numeric(_))),
+                "numeric column + decimal literal must stay numeric: {right:?}"
+            ),
+            other => panic!("expected binary expr, got {other:?}"),
+        }
     }
 }

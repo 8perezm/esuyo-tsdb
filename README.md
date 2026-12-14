@@ -111,18 +111,33 @@ altered. (`LINEAR` with a NULL endpoint in older versions carried
 the previous value, NULL included, which made it degrade to
 `PREV` whenever an endpoint was NULL.)
 
-`DELETE FROM t [WHERE ...]` is supported: it masks the rows that
-matched at statement start with a per-partition tombstone bitmap, so
-it is all-or-nothing and `INSERT`/`COPY`/`SELECT` keep running; the
-tag is `DELETE n` (`n` = rows newly deleted; a no-op prints
-`DELETE 0`). Rows appended after the scan began survive, so
-re-running the DELETE catches them. Deleted rows keep their disk
-space until the partition is sealed, which vacuum-filters them.
-Limits: in-memory tables are refused (`0A000`); in Raft mode
-`CLUSTER BY` tables are refused (unclustered tables work). `ALTER TABLE`
-is refused while a partition carries live tombstones until it is
-sealed. Sealing requires `CLUSTER BY` — see the guide for a known
-limitation on unclustered tables. Details and worked output are in
+**Literal types (PostgreSQL parity).** An integer literal that fits in
+`bigint` is typed `bigint`; integers that overflow `bigint` and any
+literal containing a decimal point or exponent (for example `1.5`
+or `2e3`) are typed `numeric` (PG OID 1700). So `SELECT 1.5` reports
+`numeric` to clients, `2.5::bigint` rounds half away from zero, and
+`0.1 + 0.2` is exactly `0.3` rather than `0.30000000000000004`.
+When a decimal literal is used with a `DOUBLE`/`REAL` column it is
+folded to a float at planning time, so float predicates, arithmetic,
+partition pruning and sorted/parted-column searches keep their
+existing vectorised fast path. Untyped (OID 0) text parameters with a
+decimal point or exponent follow the same rule; explicitly typed
+`float4`/`float8`/`numeric` parameters are decoded by their OID as
+before. `SAMPLE BY FILL(...)` and `ASOF`/`SAMPLE BY` literal syntax
+is unchanged.
+
+Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
+the wire): `UPDATE`, `MERGE`, `RIGHT`/`FULL` joins, correlated
+subqueries, recursive CTEs, and other statements outside the list above.
+Column options in `ALTER TABLE` such as `NOT NULL` are unsupported
+(`0A000`).
+
+`DELETE FROM t [WHERE ...]` is supported on disk and in-memory tables:
+it masks the rows that matched when the statement started, so it is
+all-or-nothing and `INSERT`/`COPY`/`SELECT` keep running; the tag is
+`DELETE n` (`n` = rows newly deleted). Rows appended after the scan
+began survive. Deleted rows keep their disk space until the partition
+is sealed. Details are in
 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md#deleting-rows).
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over

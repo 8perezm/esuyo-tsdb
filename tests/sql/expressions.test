@@ -15,10 +15,12 @@ SELECT 7 / 2
 ----
 3
 
+# N5 (D4): `7.0` is now `numeric`, so PG's select_div_scale gives the
+# division result 16 fractional digits (PG docs: 5.0 / 2 = 2.5000000000000000).
 query R
 SELECT 7.0 / 2
 ----
-3.5
+3.5000000000000000
 
 query I
 SELECT 7 % 3
@@ -150,40 +152,46 @@ SELECT CAST(-1.9 AS LONG)
 ----
 -2
 
+# N5 (D4): `2.5` is now numeric, and PG rounds numeric->integer ties
+# away from zero (double precision would round ties to even, giving 2).
 query I
 SELECT CAST(2.5 AS LONG)
 ----
-2
+3
 
 query I
 SELECT CAST(3.5 AS LONG)
 ----
 4
 
+# N5 (D4): numeric->integer ties away from zero (was -2 for float8).
 query I
 SELECT CAST(-2.5 AS LONG)
 ----
--2
+-3
 
+# N5 (D4): numeric->integer ties away from zero (was 0 for float8).
 query I
 SELECT CAST(0.5 AS LONG)
 ----
-0
+1
 
+# N5 (D4): numeric->integer ties away from zero (was 0 for float8).
 query I
 SELECT CAST(-0.5 AS LONG)
 ----
-0
+-1
 
 query I
 SELECT 1.9::bigint
 ----
 2
 
+# N5 (D4): `2.5` is numeric now; PG numeric->bigint rounds half away.
 query I
 SELECT 2.5::bigint
 ----
-2
+3
 
 query I
 SELECT CAST('42' AS LONG)

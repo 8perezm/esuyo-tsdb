@@ -255,7 +255,7 @@ pub const LEGACY_GEN_NAME: &str = "-";
 /// Per-partition layout identity (design §4.6): physical row
 /// positions in a tombstone bitmap are meaningful only under one
 /// descriptor. `epoch` advances per layout event (flip writer only);
-/// `body_rows`/`parted_crc`/`dict_crc` pin seal timing and the
+/// `body_rows`/`parted_crc`/`body_crc` pin seal timing and the
 /// sealed permutation. Descriptor equality is the replication fence
 /// check (§8.4.5); the generation name alone never fences cross-node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -266,9 +266,12 @@ pub struct LayoutDesc {
     pub body_rows: u64,
     /// CRC-32C over the `.parted` offsets table.
     pub parted_crc: u32,
-    /// CRC-32C over the dictionary contents frozen at seal time
+    /// CRC-32C over the sealed body's present runs (cluster-column
+    /// string + run length per non-empty slot, in body order; see
+    /// [`body_crc`]). Depends only on what determines row positions,
+    /// never on unrelated dictionary entries or raw symbol ids
     /// (0 for unsealed partitions).
-    pub dict_crc: u32,
+    pub body_crc: u32,
 }
 
 fn deleted_corrupt(what: String) -> Error {
@@ -296,7 +299,7 @@ impl LayoutDesc {
     pub fn to_line(self) -> String {
         format!(
             "v1 {} {} {:08x} {:08x}\n",
-            self.epoch, self.body_rows, self.parted_crc, self.dict_crc
+            self.epoch, self.body_rows, self.parted_crc, self.body_crc
         )
     }
 
@@ -313,7 +316,7 @@ impl LayoutDesc {
         let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
         let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
         let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
-        let dict_crc = parse_hex_u32(it.next().unwrap_or_default(), "dict_crc")?;
+        let body_crc = parse_hex_u32(it.next().unwrap_or_default(), "body_crc")?;
         if it.next().is_some() {
             return Err(deleted_corrupt(
                 ".layout line has trailing fields".to_string(),
@@ -323,7 +326,7 @@ impl LayoutDesc {
             epoch,
             body_rows,
             parted_crc,
-            dict_crc,
+            body_crc,
         })
     }
 
@@ -614,7 +617,7 @@ impl DeletedPointer {
             self.layout.epoch,
             self.layout.body_rows,
             self.layout.parted_crc,
-            self.layout.dict_crc,
+            self.layout.body_crc,
             self.snapshot_end,
             self.deleted_count,
             self.bitmap_len,
@@ -644,7 +647,7 @@ impl DeletedPointer {
         let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
         let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
         let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
-        let dict_crc = parse_hex_u32(it.next().unwrap_or_default(), "dict_crc")?;
+        let body_crc = parse_hex_u32(it.next().unwrap_or_default(), "body_crc")?;
         let snapshot_end = parse_u64_field(it.next().unwrap_or_default(), "snapshot_end")?;
         let deleted_count = parse_u64_field(it.next().unwrap_or_default(), "deleted_count")?;
         let bitmap_len = parse_u64_field(it.next().unwrap_or_default(), "bitmap_len")?;
@@ -661,7 +664,7 @@ impl DeletedPointer {
                 epoch,
                 body_rows,
                 parted_crc,
-                dict_crc,
+                body_crc,
             },
             snapshot_end,
             deleted_count,
@@ -935,6 +938,65 @@ impl DeletedState {
     }
 }
 
+/// CRC-32C over a sealed body's *present* runs: for every symbol
+/// slot with a non-empty run, in body (slot) order, a marker byte,
+/// the slot's dictionary string (length-prefixed), and the run
+/// length; the trailing NULL bucket contributes its own marker +
+/// run length. `offsets` is a `.parted` offsets table
+/// (`len == num_symbols + 2`); `symbols[i]` is the dictionary string
+/// for slot `i` (missing entries hash as the empty string).
+///
+/// The CRC depends only on what determines physical row positions —
+/// the strings actually present in the body and how many rows each
+/// occupies. Unrelated dictionary entries (present in the file but
+/// with an empty run, or appended after the seal) and the raw symbol
+/// id numbers never enter the hash, so nodes whose dictionaries
+/// differ in unreferenced entries — or that grew since the seal —
+/// still derive the identical descriptor for the same sealed body,
+/// while any real layout divergence (different string in a present
+/// slot, different run lengths) changes it. This is the single
+/// computation behind both the seal-time `.layout` write
+/// (`cluster::layout_desc_for_body`) and the no-`.layout` derivation
+/// in [`current_layout_desc`], so the two can never drift apart.
+pub(crate) fn body_crc(offsets: &[u64], symbols: &[String]) -> u32 {
+    let mut buf = Vec::new();
+    if offsets.len() < 2 {
+        return crate::repl::log::crc32c(&buf);
+    }
+    let num_symbols = offsets.len() - 2;
+    for slot in 0..num_symbols {
+        let run = offsets[slot + 1].saturating_sub(offsets[slot]);
+        if run == 0 {
+            continue;
+        }
+        let s = symbols.get(slot).map(|s| s.as_str()).unwrap_or("");
+        buf.push(0u8);
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.extend_from_slice(&run.to_le_bytes());
+    }
+    let null_run = offsets[num_symbols + 1].saturating_sub(offsets[num_symbols]);
+    if null_run > 0 {
+        buf.push(1u8);
+        buf.extend_from_slice(&null_run.to_le_bytes());
+    }
+    crate::repl::log::crc32c(&buf)
+}
+
+/// The on-disk dictionary strings for the database owning the
+/// partition at `partition_root` (`<data>/<date>/<table>` → the
+/// dictionary lives two levels up at `<data>/sym`), in index order.
+/// A missing/unreadable file yields an empty vec (see [`body_crc`]
+/// for how missing entries hash).
+pub(crate) fn dictionary_strings(partition_root: &Path) -> Vec<String> {
+    partition_root
+        .parent()
+        .and_then(|date_dir| date_dir.parent())
+        .and_then(|data_root| fs::read_to_string(data_root.join("sym")).ok())
+        .map(|text| text.lines().map(|l| l.to_string()).collect())
+        .unwrap_or_default()
+}
+
 /// Current layout descriptor for a partition (design §4.6): the
 /// persisted `.layout` when present, otherwise derived at epoch 0
 /// from the live generation's `.parted` index (absent/unsealed ⇒ the
@@ -963,7 +1025,11 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
         epoch: 0,
         body_rows: parted.body_rows() as u64,
         parted_crc: crate::repl::log::crc32c(&offset_bytes),
-        dict_crc: 0,
+        // Derived with the same computation the seal-time `.layout`
+        // write uses, over the CURRENT dictionary file: present-slot
+        // strings are append-only, so growth since the seal (or
+        // unreferenced entries) cannot change the result.
+        body_crc: body_crc(parted.offsets(), &dictionary_strings(partition_root)),
     })
 }
 
@@ -2207,7 +2273,7 @@ pub(crate) struct DeleteCommitRecord {
 /// Encode one DELETE COMMIT journal payload (kind `1`): header
 /// `(txid, table, schema_version, now_ns, partition_count)` then per
 /// partition `(date, gen_name, layout_epoch, body_rows, parted_crc,
-/// dict_crc, snapshot_end, deleted_count, bitmap_len, crc32c)`.
+/// body_crc, snapshot_end, deleted_count, bitmap_len, crc32c)`.
 /// The journal *writer* is driven by the task-5 executor; task 3
 /// lands the reader + this encoder for recovery tests.
 #[allow(dead_code)] // driven by the task-5 executor / recovery tests
@@ -2230,7 +2296,7 @@ pub(crate) fn journal_encode_delete_commit(
         jw_u64(&mut out, part.pointer.layout.epoch);
         jw_u64(&mut out, part.pointer.layout.body_rows);
         jw_u32(&mut out, part.pointer.layout.parted_crc);
-        jw_u32(&mut out, part.pointer.layout.dict_crc);
+        jw_u32(&mut out, part.pointer.layout.body_crc);
         jw_u64(&mut out, part.pointer.snapshot_end);
         jw_u64(&mut out, part.pointer.deleted_count);
         jw_u64(&mut out, part.pointer.bitmap_len);
@@ -2269,7 +2335,7 @@ fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
         let epoch = r.u64()?;
         let body_rows = r.u64()?;
         let parted_crc = r.u32()?;
-        let dict_crc = r.u32()?;
+        let body_crc = r.u32()?;
         let snapshot_end = r.u64()?;
         let deleted_count = r.u64()?;
         let bitmap_len = r.u64()?;
@@ -2283,7 +2349,7 @@ fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
                     epoch,
                     body_rows,
                     parted_crc,
-                    dict_crc,
+                    body_crc,
                 },
                 snapshot_end,
                 deleted_count,
@@ -5105,7 +5171,7 @@ mod tests {
             epoch: 3,
             body_rows: 100,
             parted_crc: 0xDEAD_BEEF,
-            dict_crc: 0x1234_5678,
+            body_crc: 0x1234_5678,
         }
     }
 
@@ -5541,13 +5607,44 @@ mod tests {
         assert_eq!(derived.epoch, 0);
         assert_eq!(derived.body_rows, 5);
         assert_eq!(derived.parted_crc, crate::repl::log::crc32c(&offset_bytes));
-        assert_eq!(derived.dict_crc, 0);
+        // No dictionary file two levels up in this fixture: present
+        // slots hash as empty strings, exactly as the seal-time
+        // computation would hash them with an empty dictionary.
+        assert_eq!(derived.body_crc, body_crc(&[0, 2, 5], &[]));
+        assert_ne!(derived.body_crc, 0);
         // A persisted .layout wins over derivation.
         test_layout().write_atomic(dir.path()).expect("layout");
         assert_eq!(
             current_layout_desc(dir.path()).expect("persisted"),
             test_layout()
         );
+    }
+
+    #[test]
+    fn body_crc_depends_only_on_present_strings_and_runs() {
+        let dict = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Slots: A x2, X x0, B x1, NULL x0. (offsets len = 3 + 2)
+        let with_unrelated = body_crc(&[0, 2, 2, 3, 3], &dict(&["A", "X", "B"]));
+        // Same present runs, but the unrelated entry X is gone and B
+        // sits at a different raw id: identical descriptor.
+        let without_unrelated = body_crc(&[0, 2, 3, 3], &dict(&["A", "B"]));
+        assert_eq!(with_unrelated, without_unrelated);
+        // Trailing append-only growth (new slots never present in the
+        // body) does not move it either.
+        let grown = body_crc(&[0, 2, 3, 3, 3], &dict(&["A", "B", "NEW", "NEWER"]));
+        assert_eq!(with_unrelated, grown);
+        // A different string in a PRESENT slot changes it.
+        let renamed = body_crc(&[0, 2, 3, 3], &dict(&["A", "C"]));
+        assert_ne!(with_unrelated, renamed);
+        // Different run lengths change it.
+        let longer = body_crc(&[0, 3, 4, 4], &dict(&["A", "B"]));
+        assert_ne!(without_unrelated, longer);
+        // The NULL bucket is part of the body identity and distinct
+        // from an empty-string symbol slot.
+        let nulls = body_crc(&[0, 2, 3, 4], &dict(&["A", "B"]));
+        assert_ne!(without_unrelated, nulls);
+        let empty_sym = body_crc(&[0, 2, 3, 3], &dict(&["A", ""]));
+        assert_ne!(with_unrelated, empty_sym);
     }
 
     #[test]
