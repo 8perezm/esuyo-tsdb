@@ -8,7 +8,7 @@
 //! samples the process's resident set on a background thread while a
 //! raw pgwire client reads a large SELECT, and reports the peak RSS
 //! during the query plus the time to the first DataRow.
-
+#![cfg(target_os = "linux")]
 #![cfg(feature = "server")]
 
 use std::net::SocketAddr;

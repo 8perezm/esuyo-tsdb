@@ -73,6 +73,7 @@ impl Node {
     }
     async fn start_pg_at(&mut self, listen: SocketAddr) {
         let cfg = PgConfig {
+            result_memory_limit_bytes: 0,
             listen,
             user: "esuyo".to_string(),
             password: None,

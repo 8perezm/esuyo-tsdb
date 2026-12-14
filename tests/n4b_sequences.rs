@@ -547,6 +547,7 @@ async fn pgwire_currval_is_per_connection() {
     let server = pg_start(
         Arc::clone(&engine),
         PgConfig {
+            result_memory_limit_bytes: 0,
             listen: "127.0.0.1:0".parse().expect("listen"),
             user: "esuyo".to_string(),
             password: None,
