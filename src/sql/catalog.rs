@@ -2864,6 +2864,11 @@ impl TableHandle {
         columns: Vec<ColumnData>,
         mem_symbols: Option<&MemSymbols>,
     ) -> Result<usize> {
+        // DELETE §11 adaptive scan: record that a per-statement INSERT is
+        // flowing so an in-flight DELETE can pick the gentle scan pool
+        // instead of starving this append.  Bulk seeds use `Table::append`
+        // directly and deliberately do not touch this signal.
+        crate::delete_sched::note_append();
         self.check_not_retired()?;
         if columns.is_empty() {
             return Err(Error::TypeError("append with no columns".into()));
