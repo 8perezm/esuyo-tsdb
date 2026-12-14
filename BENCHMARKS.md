@@ -1670,3 +1670,115 @@ The 1.25x / 1.20x thresholds are the design's promises (§19) and are
 reported as **FAIL**, not adjusted; D2 tuning of the vacuum thresholds
 is out of scope for this task.
 
+## Raft replication-path overhead removal (bench host dev-02, 2026-12-14)
+
+Three changes, all on the replication read/apply path; no change to
+quorum fsync-before-ack, commit-before-apply, or ack-after-apply
+semantics, and WAL bytes on disk are unchanged:
+
+1. `Wal::read_range_raw` (`src/repl/log.rs`): raw stored frames for a
+   seq range in one span read per segment run under the WAL lock
+   (instead of an open+seek+read per record in `read_at`). Returns
+   exactly the bytes the decode path would decode; stops at the first
+   missing seq, `LogGap` for a hole inside the retained range.
+2. Raft replication fetch (`fetch_range`/`raw_frame_to_entry` in
+   `src/repl/raft.rs`): entries sliced straight from stored frame
+   bytes — length and CRC32C validated exactly like `decode_frame`,
+   header seq must match the indexed seq — skipping the per-entry
+   payload decode + re-encode. Membership kinds and anything the
+   fast path does not prove equivalent fall back to
+   `read_at` + `record_to_entry` with identical results and errors.
+3. Manual-replication streamer (`src/repl/net.rs`): ships stored
+   frames verbatim via `read_range_raw`, capped by `applied_seq`,
+   instead of `read_from` + `encode_frame_bytes` per record.
+4. Raft SM apply (`RaftSM::apply`): one `spawn_blocking` for the
+   whole entry batch with entries moved in (no per-entry task spawn,
+   no deep record clone to cross the thread boundary);
+   `note_write`/membership-meta updates replayed in order after the
+   join, stopping at the same entry on failure.
+
+### Method
+
+`scripts/small_insert_bench.py` (real server processes, loopback)
+modes raft3/manual-replicas/standalone at 1/8/32 clients × 1/100-row
+statements, plus text COPY of 200k rows per mode (`copy_bench.py`),
+plus a raft3 stage-profile run (8/32 clients × 10 rows,
+`ESUYO_RAFT_PROFILE=1`). Baseline binary built from pristine sources;
+after binary from the patched tree. Three alternating before/after
+pairs back-to-back under one exclusive bench lock; table shows
+per-cell medians of the three runs. The host is shared with other
+workers (fsync-wait spikes to ~50 ms occur), so absolutes are noisy;
+standalone acts as a same-session noise control (it does not use any
+of the changed paths).
+
+### Results (rows/s, median of 3 alternating runs)
+
+| mode | clients | rows/stmt | before | after | ratio |
+|---|---:|---:|---:|---:|---:|
+| raft3 | 1 | 1 | 283 | 286 | 1.01x |
+| raft3 | 8 | 1 | 1,200 | 1,074 | 0.90x |
+| raft3 | 32 | 1 | 2,672 | 2,861 | 1.07x |
+| raft3 | 1 | 100 | 24,494 | 21,571 | 0.88x |
+| raft3 | 8 | 100 | 86,025 | 86,411 | 1.00x |
+| raft3 | 32 | 100 | 154,373 | 170,475 | 1.10x |
+| raft3 | COPY 200k | — | 277,549 | 367,775 | 1.33x |
+| manual-replicas | 1 | 1 | 550 | 565 | 1.03x |
+| manual-replicas | 8 | 1 | 2,072 | 2,452 | 1.18x |
+| manual-replicas | 32 | 1 | 3,330 | 4,502 | 1.35x |
+| manual-replicas | 1 | 100 | 39,008 | 39,949 | 1.02x |
+| manual-replicas | 8 | 100 | 160,406 | 183,866 | 1.15x |
+| manual-replicas | 32 | 100 | 262,329 | 339,485 | 1.29x |
+| manual-replicas | COPY 200k | — | 499,720 | 492,716 | 0.99x |
+| standalone | 1 | 1 | 671 | 634 | 0.94x |
+| standalone | 8 | 1 | 3,611 | 3,786 | 1.05x |
+| standalone | 32 | 1 | 6,250 | 6,420 | 1.03x |
+| standalone | 1 | 100 | 43,053 | 55,108 | 1.28x |
+| standalone | 8 | 100 | 252,851 | 278,218 | 1.10x |
+| standalone | 32 | 100 | 455,903 | 470,570 | 1.03x |
+| standalone | COPY 200k | — | 969,449 | 1,064,655 | 1.10x |
+
+Final row counts matched expectations in every mode/run
+(886,010 matrix rows; 200,000 COPY rows).
+
+### Stage profile (raft3 leader, 8+32 clients × 10 rows, median of 3 runs)
+
+| stage | before avg µs | after avg µs | note |
+|---|---:|---:|---|
+| leader_fetch_entries | 93.6 | 52.7 | the raw-frame fetch (−44%) |
+| bridge_collect | 802 | 798 | unchanged; window-bound by design (0.5 ms/0.1 ms), ~5–6 writes/batch both sides |
+| log_append_syncwait | 1,891 | 1,939 | unchanged; quorum fsync on this host dominates the write round |
+| sm_apply_entry | ~230 | ~240 | pure apply work unchanged (spawn/clone savings land in reply wait, not here) |
+
+### Reading
+
+- Manual replication improves consistently at concurrency (every
+  after run beats every before run at 8 clients/100-row and
+  32 clients/anysize): +15…35% medians, well above the standalone
+  noise-control drift (+3…10% in most cells).
+- Raft3 end-to-end is mostly within noise except 32 clients ×
+  100 rows (+10%) and COPY (+33% median, short runs), because the
+  remaining round cost is quorum fsync waiting (~1.9 ms avg) plus
+  the intentional bridge-collection window (~0.8 ms), both
+  untouched. The targeted CPU work itself is measurably gone:
+  `leader_fetch_entries` drops ~44% reproducibly across all three
+  pairs, and the SM apply no longer spawns a task or deep-clones a
+  record per entry.
+- Bridge-window retuning was evaluated against the profile and not
+  changed: at 32 clients the window coalesces ~5–6 writes per batch,
+  so shrinking it would trade batch size (more, smaller fsync
+  groups at ~1.9 ms each) for collect latency; the profile shows
+  collect is not the throughput limiter. Revisit only with a
+  latency-focused (not throughput) measurement.
+
+### Gates
+
+`cargo fmt --check` PASS; `cargo clippy --all-features
+--all-targets -- -D warnings` PASS; `cargo test --all-features
+--no-fail-fast`: **1205 passed, 0 failed, 19 ignored**. New unit
+tests: `read_range_raw_matches_read_at_across_segments` (byte
+equality with the decode path across segment rotation, sub-range/
+tail/empty ranges) and `raw_frame_to_entry_matches_decode_path`
+(entry equality vs `record_to_entry` for Noop/Append/Batch/
+TermStart; membership, CRC damage, and seq mismatch refuse the
+fast path).
+

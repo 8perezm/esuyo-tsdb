@@ -954,6 +954,83 @@ impl Wal {
         decode_frame(&buf)
     }
 
+    /// Raw stored frame bytes for seqs in `from_seq..=to_seq_inclusive`,
+    /// present seqs only: stops at the first missing seq (like
+    /// [`Self::read_from`]), and is empty when `from_seq` is outside the
+    /// retained range. One file open per segment run and one span read
+    /// per run (frames of a run are contiguous on disk, in seq order),
+    /// instead of an open+seek+read per record in [`Self::read_at`].
+    /// The WAL lock is held across the reads for the same
+    /// truncate-race protection as `read_at`, so the bytes returned are
+    /// exactly the frames the decode path would have decoded — callers
+    /// that only need the payload bytes (Raft replication fetch, the
+    /// manual streamer shipping frames verbatim) skip the
+    /// decode+re-encode round trip entirely. Frame-level validation
+    /// (length/CRC) stays with the caller; see `decode_frame`.
+    pub fn read_range_raw(&self, from_seq: u64, to_seq_inclusive: u64) -> Result<Vec<Vec<u8>>> {
+        let g = self.lock();
+        if from_seq > to_seq_inclusive {
+            return Ok(Vec::new());
+        }
+        match g.index.get(&from_seq) {
+            Some(_) => {}
+            None => {
+                if from_seq < g.first_seq || from_seq > g.last_seq {
+                    return Ok(Vec::new());
+                }
+                return Err(Error::LogGap(format!(
+                    "seq {from_seq} missing from wal index"
+                )));
+            }
+        }
+        // Collect the contiguous present prefix, grouped into runs of
+        // one segment in file order.
+        let mut runs: Vec<(u64, Vec<(u64, usize)>)> = Vec::new();
+        let mut seq = from_seq;
+        loop {
+            let Some(e) = g.index.get(&seq) else {
+                // Past the last seq is a normal stop; a hole inside the
+                // retained range is the same LogGap `read_at` raises.
+                if seq <= g.last_seq {
+                    return Err(Error::LogGap(format!("seq {seq} missing from wal index")));
+                }
+                break;
+            };
+            let total_len = usize::try_from(e.total_len)
+                .map_err(|_| corrupt(format!("seq {seq} frame length overflow")))?;
+            match runs.last_mut() {
+                Some((seg, items)) if *seg == e.segment_first => {
+                    items.push((e.offset, total_len));
+                }
+                _ => runs.push((e.segment_first, vec![(e.offset, total_len)])),
+            }
+            if seq == to_seq_inclusive {
+                break;
+            }
+            seq += 1;
+        }
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for (seg_first, items) in &runs {
+            // Span from the first frame's offset to the last frame's
+            // end (frames are appended contiguously, so this is also
+            // the sum of the run's frame lengths).
+            let first_off = items[0].0;
+            let (last_off, last_len) = items[items.len() - 1];
+            let span_len = usize::try_from(last_off + last_len as u64 - first_off)
+                .map_err(|_| corrupt("wal raw read span overflow"))?;
+            let path = g.dir.join(segment_name(*seg_first));
+            let mut file = File::open(&path)?;
+            file.seek(SeekFrom::Start(first_off))?;
+            let mut buf = vec![0u8; span_len];
+            file.read_exact(&mut buf)?;
+            for &(offset, len) in items {
+                let rel = (offset - first_off) as usize;
+                out.push(buf[rel..rel + len].to_vec());
+            }
+        }
+        Ok(out)
+    }
+
     /// Records with seq in `(after, ..]` up to `max`, stopping at the first
     /// missing seq. `after = 0` reads from the first retained seq if the
     /// caller asks with `from_first` semantics handled by caller choice:
@@ -1595,5 +1672,65 @@ mod tests {
             checked_frame_len(u32::MAX as usize - 3).is_err(),
             "one past the u32 frame length must error"
         );
+    }
+
+    /// `read_range_raw` returns exactly the stored frame bytes (the
+    /// same bytes `read_at` decodes), across a segment rotation,
+    /// stops at the first missing seq, and is empty outside the
+    /// retained range — the replication fetch/streamer fast path
+    /// relies on byte-equality with the decode path.
+    #[test]
+    fn read_range_raw_matches_read_at_across_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 64,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for i in 0..6 {
+            let rec = wal
+                .append(RecordKind::Noop, 1)
+                .unwrap_or_else(|_| panic!("append {i}"));
+            expected.push(encode_frame_bytes(&rec).expect("encode"));
+        }
+        assert!(wal.segment_infos().len() > 1, "rotation must have occurred");
+
+        let raw = wal.read_range_raw(1, 6).expect("raw range");
+        assert_eq!(raw, expected, "raw frames must equal encoded frames");
+        for (i, frame) in raw.iter().enumerate() {
+            let decoded = wal
+                .read_at(i as u64 + 1)
+                .expect("read_at")
+                .expect("present");
+            assert_eq!(decoded.seq, i as u64 + 1);
+            let raw_decoded = decode_frame_bytes(frame)
+                .expect("decode raw")
+                .expect("some");
+            assert_eq!(
+                (raw_decoded.seq, raw_decoded.term),
+                (decoded.seq, decoded.term)
+            );
+            assert_eq!(
+                encode_frame_bytes(&raw_decoded).expect("re-encode raw"),
+                *frame,
+                "raw frame must decode to the read_at record"
+            );
+        }
+        // Sub-range, past-the-end stop, and empty ranges.
+        assert_eq!(
+            wal.read_range_raw(3, 4).expect("sub"),
+            expected[2..4].to_vec()
+        );
+        assert_eq!(
+            wal.read_range_raw(5, 99).expect("tail"),
+            expected[4..].to_vec()
+        );
+        assert!(wal.read_range_raw(7, 9).expect("past end").is_empty());
+        assert!(wal.read_range_raw(4, 3).expect("inverted").is_empty());
+        wal.close().expect("close");
     }
 }

@@ -182,7 +182,7 @@ impl RaftProfileTimer {
 use super::log::Wal;
 use super::net;
 use super::record::{
-    decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind, KIND_BATCH,
+    decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind, KIND_BATCH, KIND_NOOP,
     KIND_RAFT_MEMBERSHIP,
 };
 use super::state::{RaftStatusInfo, ReplState, Role};
@@ -735,6 +735,51 @@ fn record_to_entry(
     Ok(RaftEntry { log_id, payload })
 }
 
+/// Build a log entry directly from a stored WAL frame's bytes
+/// (`[len u32][crc u32][term u64][seq u64][kind u8|flag][payload]`),
+/// skipping the decode-payload → re-encode-payload round trip of
+/// [`record_to_entry`]: for `Normal` kinds the Raft entry payload is
+/// `[kind u8][payload]`, which is exactly the frame's kind+payload
+/// slice with the version flag masked off. Returns `None` for
+/// anything the fast path does not prove equivalent to the decode
+/// path (short/mismatched length, CRC mismatch, header seq != the
+/// indexed seq the caller asked for, `Noop` is handled, membership
+/// kinds need the parsed [`Membership`] the decode path produces) —
+/// the caller then falls back to `read_at` + `record_to_entry` for
+/// that seq, preserving the old semantics (including its errors)
+/// byte-for-byte. Length and CRC are validated exactly as
+/// `decode_frame` does, so a corrupt frame never takes the fast path.
+fn raw_frame_to_entry(frame: &[u8], expected_seq: u64, meta: &RaftMeta) -> Option<RaftEntry> {
+    if frame.len() < 25 {
+        return None;
+    }
+    let len = u32::from_le_bytes(frame[0..4].try_into().ok()?) as usize;
+    if frame.len() != 4 + len || len < 21 {
+        return None;
+    }
+    let crc_stored = u32::from_le_bytes(frame[4..8].try_into().ok()?);
+    if super::log::crc32c(&frame[8..]) != crc_stored {
+        return None;
+    }
+    let term = u64::from_le_bytes(frame[8..16].try_into().ok()?);
+    let seq = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    if seq != expected_seq {
+        return None;
+    }
+    let kind_byte = frame[24] & 0x7F;
+    let log_id = make_log_id(term, meta.leader_node(term), seq.saturating_sub(1));
+    let payload = match kind_byte {
+        KIND_NOOP => EntryPayload::Blank,
+        KIND_RAFT_MEMBERSHIP => return None,
+        _ => {
+            let mut data = frame[24..].to_vec();
+            data[0] = kind_byte;
+            EntryPayload::Normal(RaftData(data))
+        }
+    };
+    Some(RaftEntry { log_id, payload })
+}
+
 fn io_subject(
     subject: openraft::ErrorSubject<u64>,
     verb: openraft::ErrorVerb,
@@ -923,21 +968,42 @@ impl RaftLogReaderImpl {
         let to = end_exclusive
             .saturating_add(1)
             .min(wal.last_seq().saturating_add(1));
-        let mut out = Vec::new();
-        let mut seq = from;
-        while seq < to {
-            match wal.read_at(seq) {
-                Ok(Some(rec)) => out.push(record_to_entry(&rec, &meta)?),
-                Ok(None) => break,
-                Err(e) => {
-                    return Err(map_storage_err(
-                        e,
-                        openraft::ErrorSubject::LogIndex(seq),
-                        openraft::ErrorVerb::Read,
-                    ))
-                }
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        // One span read for the whole range (one file open per
+        // segment) instead of an open+seek+decode per entry, and
+        // entries are sliced straight from the stored frame bytes
+        // (see `raw_frame_to_entry`): this fetch runs on the leader
+        // for every follower stream on every replication round, so
+        // the old per-entry open + payload decode + re-encode sat
+        // directly on the commit path. Anything the fast path does
+        // not prove equivalent falls back to the per-entry decode
+        // path below, with identical results and errors.
+        let frames = wal.read_range_raw(from, to - 1).map_err(|e| {
+            map_storage_err(
+                e,
+                openraft::ErrorSubject::LogIndex(from),
+                openraft::ErrorVerb::Read,
+            )
+        })?;
+        let mut out = Vec::with_capacity(frames.len());
+        for (i, frame) in frames.iter().enumerate() {
+            let seq = from + i as u64;
+            match raw_frame_to_entry(frame, seq, &meta) {
+                Some(entry) => out.push(entry),
+                None => match wal.read_at(seq) {
+                    Ok(Some(rec)) => out.push(record_to_entry(&rec, &meta)?),
+                    Ok(None) => break,
+                    Err(e) => {
+                        return Err(map_storage_err(
+                            e,
+                            openraft::ErrorSubject::LogIndex(seq),
+                            openraft::ErrorVerb::Read,
+                        ))
+                    }
+                },
             }
-            seq += 1;
         }
         Ok(out)
     }
@@ -1474,54 +1540,93 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         while self.faults.apply_paused() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // One blocking task for the whole apply batch: column-store
+        // apply is synchronous (file appends, fsyncs, publish locks),
+        // so it runs on a blocking thread instead of parking an async
+        // worker, mirroring install_snapshot — but per entry it used
+        // to spawn a task AND deep-clone the decoded record (every
+        // column vector of a coalesced Batch) just to move it across.
+        // Entries now move into a single closure in order; awaiting
+        // the join preserves entry order and the
+        // commit-before-apply reply semantics, and a failure stops
+        // the batch at the same entry the per-entry loop stopped at
+        // (prior entries are still noted below, in the same order).
+        let entries: Vec<RaftEntry> = entries.into_iter().collect();
+        let log_ids: Vec<LogId<u64>> = entries.iter().map(|e| e.log_id).collect();
+        let memberships: Vec<Option<Membership<u64, BasicNode>>> = entries
+            .iter()
+            .map(|e| match &e.payload {
+                EntryPayload::Membership(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
         let mut responses = Vec::new();
-        for entry in entries {
-            let log_id = entry.log_id;
-            let rec = entry_to_record(&entry)?;
-            // Column-store apply is synchronous (file appends, fsyncs,
-            // publish locks): run it on a blocking thread instead of
-            // parking an async worker, mirroring install_snapshot.
-            // Awaiting the join preserves entry order and the
-            // commit-before-apply reply semantics.
+        if !entries.is_empty() {
             let engine = Arc::clone(&self.engine);
-            let rec_c = rec.clone();
             // Timer inside the blocking closure: measures pure apply
             // work, not spawn_blocking queue delay (which is part of
             // bridge reply wait, already accounted there).
             let joined = tokio::task::spawn_blocking(move || {
-                let prof_apply = RaftProfileTimer::new();
-                let res = engine.apply_log_record(&rec_c);
-                prof_apply.record(RAFT_PROFILE_SM_APPLY);
-                res
+                let mut outcomes: Vec<std::result::Result<u64, StorageError<u64>>> =
+                    Vec::with_capacity(entries.len());
+                for entry in &entries {
+                    let log_id = entry.log_id;
+                    let rec = match entry_to_record(entry) {
+                        Ok(r) => r,
+                        Err(se) => {
+                            outcomes.push(Err(se));
+                            break;
+                        }
+                    };
+                    let prof_apply = RaftProfileTimer::new();
+                    let res = engine.apply_log_record(&rec);
+                    prof_apply.record(RAFT_PROFILE_SM_APPLY);
+                    match res {
+                        Ok(()) => outcomes.push(Ok(rec.seq)),
+                        Err(e) => {
+                            outcomes.push(Err(map_storage_err(
+                                e,
+                                openraft::ErrorSubject::Apply(log_id),
+                                openraft::ErrorVerb::Write,
+                            )));
+                            break;
+                        }
+                    }
+                }
+                outcomes
             })
             .await;
-            let apply_res = match joined {
-                Ok(r) => r,
-                Err(join_err) => Err(Error::Io(std::io::Error::other(format!(
-                    "raft sm apply task panicked: {join_err}"
-                )))),
+            let outcomes = match joined {
+                Ok(o) => o,
+                Err(join_err) => {
+                    let log_id = log_ids[0];
+                    return Err(map_storage_err(
+                        Error::Io(std::io::Error::other(format!(
+                            "raft sm apply task panicked: {join_err}"
+                        ))),
+                        openraft::ErrorSubject::Apply(log_id),
+                        openraft::ErrorVerb::Write,
+                    ));
+                }
             };
-            apply_res.map_err(|e| {
-                map_storage_err(
-                    e,
-                    openraft::ErrorSubject::Apply(log_id),
-                    openraft::ErrorVerb::Write,
-                )
-            })?;
-            let _ = self.state.note_write(rec.seq);
-            if let EntryPayload::Membership(m) = &entry.payload {
-                let sm = StoredMembership::new(Some(log_id), m.clone());
-                self.meta
-                    .update(|meta| meta.membership = Some(sm))
-                    .map_err(|e| {
-                        StorageError::from_io_error(
-                            openraft::ErrorSubject::Apply(log_id),
-                            openraft::ErrorVerb::Write,
-                            e,
-                        )
-                    })?;
+            for (i, outcome) in outcomes.into_iter().enumerate() {
+                let seq = outcome?;
+                let log_id = log_ids[i];
+                let _ = self.state.note_write(seq);
+                if let Some(m) = &memberships[i] {
+                    let sm = StoredMembership::new(Some(log_id), m.clone());
+                    self.meta
+                        .update(|meta| meta.membership = Some(sm))
+                        .map_err(|e| {
+                            StorageError::from_io_error(
+                                openraft::ErrorSubject::Apply(log_id),
+                                openraft::ErrorVerb::Write,
+                                e,
+                            )
+                        })?;
+                }
+                responses.push(log_id.index);
             }
-            responses.push(log_id.index);
         }
         if self.faults.take_fail_next_apply() {
             return Err(io_subject(
@@ -4414,5 +4519,64 @@ mod tests {
         assert!(combine_write_datas([&single, &membership]).is_none());
         // A single write never combines.
         assert!(combine_write_datas([&single]).is_none());
+    }
+
+    /// The replication-fetch fast path (`raw_frame_to_entry`) must
+    /// produce exactly the entries the decode path
+    /// (`record_to_entry`) produces for the same stored frames, and
+    /// must refuse (fall back) on membership kinds, CRC damage, and
+    /// header/index seq disagreement.
+    #[test]
+    fn raw_frame_to_entry_matches_decode_path() {
+        let mut meta = RaftMeta::default();
+        meta.term_leaders.insert(7, 3);
+
+        let append = RecordKind::Append {
+            table: "t".to_string(),
+            date: Date::parse("2026.12.11").expect("date"),
+            start_row: 5,
+            columns: vec![
+                crate::ColumnData::Long(vec![1, 2, 3]),
+                crate::ColumnData::SymbolStr(vec![
+                    Some("AAPL".to_string()),
+                    None,
+                    Some("MSFT".to_string()),
+                ]),
+            ],
+        };
+        let batch = RecordKind::Batch {
+            entries: vec![RecordKind::Noop, RecordKind::TermStart { term: 7 }],
+        };
+        for (seq, kind) in [
+            (1u64, RecordKind::Noop),
+            (2u64, append.clone()),
+            (3u64, batch),
+            (4u64, RecordKind::TermStart { term: 7 }),
+        ] {
+            let rec = LogRecord::new(seq, 7, kind);
+            let frame = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
+            let fast = raw_frame_to_entry(&frame, seq, &meta)
+                .unwrap_or_else(|| panic!("fast path must accept kind at seq {seq}"));
+            let slow = record_to_entry(&rec, &meta).expect("decode path");
+            assert_eq!(fast, slow, "seq {seq}: fast entry must equal decode entry");
+        }
+
+        // Membership entries stay on the decode path (parsed Membership).
+        let mrec = LogRecord::new(9, 7, RecordKind::RaftMembership { bytes: vec![1, 2] });
+        let mframe = crate::repl::log::encode_frame_bytes(&mrec).expect("encode membership frame");
+        assert!(
+            raw_frame_to_entry(&mframe, 9, &meta).is_none(),
+            "membership must fall back to the decode path"
+        );
+
+        // CRC damage and seq disagreement refuse the fast path.
+        let rec = LogRecord::new(2, 7, append);
+        let mut damaged = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xFF;
+        assert!(raw_frame_to_entry(&damaged, 2, &meta).is_none());
+        let good = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
+        assert!(raw_frame_to_entry(&good, 3, &meta).is_none());
+        assert!(raw_frame_to_entry(&good[..10], 2, &meta).is_none());
     }
 }
