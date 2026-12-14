@@ -46,8 +46,6 @@ import os
 import pathlib
 import random
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -57,6 +55,7 @@ import psycopg
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from raft_nemesis import Nemesis  # noqa: E402
+import chaos_util as cu  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASE = datetime.datetime(2026, 12, 11, 0, 0, 0)
@@ -82,11 +81,7 @@ def fail(msg):
 
 
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    return cu.free_port()
 
 
 def row(ts_id, sym, px):
@@ -126,12 +121,12 @@ class Node:
 
 
 class Cluster:
-    def __init__(self, mode, seed, work, bindir):
+    def __init__(self, mode, seed, work, exe):
         self.mode = mode
         self.seed = seed
         self.rng = random.Random(seed)
         self.work = work
-        self.exe = str(bindir / "esuyo-server")
+        self.exe = exe
         self.sec = work / "secret.txt"
         self.sec.write_text(f"failover-chaos-secret-{seed}\n")
         self.nodes = {}
@@ -169,9 +164,10 @@ class Cluster:
 
     # -- process management ------------------------------------------------
     def _popen(self, args, name):
-        logf = open(self.work / f"{name}.log", "ab")
-        proc = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
-        return proc, logf
+        # Own session (POSIX) so kill() can terminate exactly this process
+        # group; the returned Popen is the only handle we ever kill.
+        proc = cu.spawn(args, self.work / f"{name}.log")
+        return proc, getattr(proc, "_chaos_log", None)
 
     def _args(self, n):
         args = [
@@ -264,20 +260,19 @@ class Cluster:
     def kill(self, n):
         if n.proc is None or n.proc.poll() is not None:
             return
-        os.killpg(os.getpgid(n.proc.pid), signal.SIGKILL)
-        n.proc.wait()
+        cu.terminate(n.proc)
         log(f"  killed {n.name}")
 
     def hang(self, n):
         if not self.alive(n):
             return
-        os.kill(n.proc.pid, signal.SIGSTOP)
+        cu.hang(n.proc)
         n.stopped = True
         log(f"  hung (SIGSTOP) {n.name}")
 
     def unhang(self, n):
         if n.stopped and n.proc is not None and n.proc.poll() is None:
-            os.kill(n.proc.pid, signal.SIGCONT)
+            cu.unhang(n.proc)
             n.stopped = False
             log(f"  unhung (SIGCONT) {n.name}")
 
@@ -792,12 +787,12 @@ def verify(cl):
     ref = snaps[names[0]]
 
     # 1. all nodes identical (excluding the volatile status block, which
-    #    is checked separately for the consensus fields)
-    for name in names[1:]:
-        for key in ("ins", "del", "cp", "seq", "ddl_cols", "dropme", "rn"):
-            if snaps[name][key] != ref[key]:
-                fail(f"DIVERGENCE {key}: node{names[0]} vs {name}: "
-                     f"{len(ref[key])} vs {len(snaps[name][key])} entries")
+    #    is checked separately for the consensus fields).  The shared
+    #    detector is fault-injected in scripts/test_chaos_harness.py.
+    for msg in cu.check_divergence(
+            snaps, ("ins", "del", "cp", "seq", "ddl_cols", "dropme", "rn"),
+            tag=f"seed{cl.seed}"):
+        fail(msg)
 
     # 2. consensus state
     for name, s in snaps.items():
@@ -816,60 +811,11 @@ def verify(cl):
         if len(set(commits)) != 1:
             fail(f"commit_index differs across nodes: {commits}")
 
-    # 3. client history checks, applied against EVERY node
+    # 3. client history checks, applied against EVERY node.  The checker is
+    #    shared with the fault-injection tests, so acked/rejected effects
+    #    cannot be silently skipped.
     for name in names:
-        s = snaps[name]
-        ins_ids = {r[0] for r in s["ins"] if r and isinstance(r[0], int)}
-        cp_ids = {r[0] for r in s["cp"] if r and isinstance(r[0], int)}
-        del_ids = {r[0] for r in s["del"] if r and isinstance(r[0], int)}
-        cols = {r[0] for r in s["ddl_cols"]}
-        tables = {r[0] for r in s["dropme"] + s["rn"]}
-        seq_rows = [r for r in s["seq"] if r and isinstance(r[0], int)]
-        seq_ids = [r[0] for r in seq_rows]
-        if len(seq_ids) != len(set(seq_ids)):
-            fail(f"DUPLICATE SERIAL VALUES on {name}")
-        for h in ALL:
-            op, d, outcome = h["op"], h["detail"], h["outcome"]
-            if op == "insert":
-                ids = set(d["ids"])
-                if outcome == "acked" and not ids <= ins_ids:
-                    fail(f"LOST ACKED insert {d['ids']} on {name}")
-                if outcome == "rejected" and ids & ins_ids:
-                    fail(f"REJECTED insert present {d['ids']} on {name}")
-            elif op == "copy":
-                ids = set(d["ids"])
-                if outcome == "acked" and not ids <= cp_ids:
-                    fail(f"LOST ACKED copy {d['ids']} on {name}")
-                if outcome == "rejected" and ids & cp_ids:
-                    fail(f"REJECTED copy present {d['ids']} on {name}")
-            elif op == "delete" and not d.get("noop"):
-                x = d["id"]
-                if outcome == "acked" and x in del_ids:
-                    fail(f"RESURRECTED ROW: acked DELETE {x} still present on {name}")
-                if outcome == "rejected" and x not in del_ids:
-                    fail(f"REJECTED delete removed row {x} on {name}")
-            elif op == "serial" and outcome == "acked":
-                ids = set(d.get("ids", []))
-                if ids and not ids <= set(seq_ids):
-                    fail(f"LOST ACKED serial {ids} on {name}")
-            elif op == "alter":
-                col = d["col"]
-                if outcome == "acked" and col not in cols:
-                    fail(f"LOST ACKED ALTER column {col} on {name}")
-                if outcome == "rejected" and col in cols:
-                    fail(f"REJECTED ALTER column {col} present on {name}")
-            elif op == "drop":
-                t = d["table"]
-                if outcome == "acked" and t in tables:
-                    fail(f"REJECTED? acked DROP {t} still present on {name}")
-                if outcome == "rejected" and t not in tables:
-                    fail(f"REJECTED DROP {t} absent on {name}")
-            elif op == "rename":
-                old, new = d["old"], d["new"]
-                if outcome == "acked" and (new not in tables or old in tables):
-                    fail(f"LOST ACKED RENAME {old}->{new} on {name}")
-                if outcome == "rejected" and (old not in tables or new in tables):
-                    fail(f"REJECTED RENAME {old}->{new} applied on {name}")
+        cu.check_client_history(name, snaps[name], ALL, fail)
 
     # 4. CLUSTER BY observations (report only, never fail)
     ref_cl = ref["cl"]
@@ -881,7 +827,7 @@ def verify(cl):
             CL_OBS.append(f"CLUSTER BY insert outcome-unknown at stmt {h['i']}")
 
 
-def run_seed(mode, seed, steps, ops, bindir, keep):
+def run_seed(mode, seed, steps, ops, exe, keep):
     ALL.clear()
     ANOMALIES.clear()
     CL_OBS.clear()
@@ -889,7 +835,7 @@ def run_seed(mode, seed, steps, ops, bindir, keep):
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    cl = Cluster(mode, seed, work, bindir)
+    cl = Cluster(mode, seed, work, exe)
     cl.alloc()
     wl = Workload(cl, ops)
     ch = Chaos(cl, steps)
@@ -960,14 +906,17 @@ def main():
     ap.add_argument("--seeds", default="", help="comma list or a..b range")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--ops", type=int, default=60)
-    ap.add_argument("--bindir", default=os.environ.get(
-        "ESUYO_BIN", str(pathlib.Path.home() / "bench" / "wt-failover" / "target" / "release")))
+    ap.add_argument("--bindir", default=os.environ.get("ESUYO_BIN", ""))
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--self-test", action="store_true",
+                    help="inject the guarded faults and verify every detector fires; "
+                         "exits non-zero if any invariant can pass vacuously")
     args = ap.parse_args()
-    bindir = pathlib.Path(args.bindir)
-    for exe in ("esuyo-server",):
-        if not (bindir / exe).exists():
-            raise SystemExit(f"missing binary {bindir / exe}")
+    if args.self_test:
+        return cu.self_test()
+    # Resolve once: directory or full path, extensionless on Linux and a
+    # .exe fallback on Windows.
+    exe = cu.find_binary("server", args.bindir)
 
     seeds = []
     if args.seeds:
@@ -982,7 +931,7 @@ def main():
 
     failed = []
     for s in seeds:
-        rc = run_seed(args.mode, s, args.steps, args.ops, bindir, args.keep)
+        rc = run_seed(args.mode, s, args.steps, args.ops, exe, args.keep)
         if rc:
             failed.append(s)
     log(f"\nSUMMARY mode={args.mode} seeds={seeds} failed={failed}")
