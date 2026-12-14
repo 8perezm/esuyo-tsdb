@@ -598,9 +598,9 @@ impl Engine {
             ));
         }
         let (mut stmt, extras) = self.parse_one(sql)?;
-        pg_compat::maybe_refresh(self, sql)?;
+        let overlay = pg_compat::maybe_refresh(self, sql)?;
         pg_compat::rewrite_statement(self, &mut stmt)?;
-        self.execute_parsed(&stmt, extras, token)
+        self.execute_parsed(&stmt, extras, token, overlay)
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
@@ -916,6 +916,7 @@ impl Engine {
         stmt: &sqlparser::ast::Statement,
         extras: ts_syntax::TsExtras,
         token: Option<Arc<CancelToken>>,
+        dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
         // Parameter-substituted path (PG extended protocol) reaches here
         // directly; intercept esuyo_wait_for_seq. Detect it by scanning
@@ -929,7 +930,11 @@ impl Engine {
                 return Ok((r, ExecStats::default()));
             }
         }
-        let dict = self.symbol_snapshot();
+        // A catalog-refreshing caller passes its merged snapshot
+        // (database + virtual-catalog overlay) so literals and
+        // virtual-table ids resolve in one id space; everyone else
+        // takes a fresh database snapshot.
+        let dict = dict_override.unwrap_or_else(|| self.symbol_snapshot());
         let now_ns = value::now_ns();
         let mut stats = ExecStats {
             cancel_token: token,

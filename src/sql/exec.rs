@@ -784,16 +784,24 @@ fn auto_seal_preflight_targets(
 /// date roll triggers, under the repl write lock the caller already
 /// holds, before the Append batch is logged. `wait_ack_mode` keeps the
 /// seal durable before any row lands so even a leader crash between a
-/// write and its seal cannot lose the layout event.
+/// write and its seal cannot lose the layout event. `exclude` dates
+/// are dropped from the round (COPY preflight excludes the dates the
+/// in-flight transaction itself is landing — those seal at commit,
+/// once their rows are live, not over segment-only dirs mid-stream).
 fn repl_auto_seal_preflight(
     engine: &crate::Engine,
     handle: &TableHandle,
     dates: &[crate::types::Date],
+    exclude: &[crate::types::Date],
     cancel: Option<&CancelToken>,
 ) -> Result<()> {
     let Some((_, targets)) = auto_seal_preflight_targets(handle, dates, 0)? else {
         return Ok(());
     };
+    let targets: Vec<Date> = targets
+        .into_iter()
+        .filter(|d| !exclude.contains(d))
+        .collect();
     if targets.is_empty() {
         return Ok(());
     }
@@ -801,6 +809,136 @@ fn repl_auto_seal_preflight(
     let rec = engine.log_and_apply_batch_locked(seal_entries(handle.name(), &targets))?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
+}
+
+/// Whether `dates` spans more than one distinct day.
+fn spans_multiple_dates(dates: &[Date]) -> bool {
+    let mut sorted = dates.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    sorted.len() > 1
+}
+
+/// Manual-WAL post-append auto-seal: a batch that itself created the
+/// older partition(s) it spans (single multi-date INSERT, fast
+/// INSERT, coalesced executemany batch) could not seal them in the
+/// preflight — they did not exist yet. Recompute targets AFTER the
+/// append (the caller holds the repl write lock and the rows are
+/// already logged+applied+acked) and log the seals. A failure here
+/// is outcome-unknown (the rows landed); callers map the error.
+fn manual_post_append_auto_seal(
+    engine: &crate::Engine,
+    table_name: &str,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let newest = *touched.iter().max().expect("non-empty touched");
+    let fresh = engine.lookup_table(table_name)?;
+    let targets = fresh.auto_seal_targets(newest);
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    check_token(cancel)?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(())
+}
+
+/// Raft seal round with the write gate + pipeline barrier already
+/// held by the caller: re-derive targets from the post-barrier
+/// catalog (excluding `exclude`), validate, and propose the
+/// `SealPartition` records blocking until applied.
+#[cfg(feature = "server")]
+fn raft_seal_targets_now(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    before: Date,
+    exclude: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let rt = engine
+        .raft_runtime()
+        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+    let fresh = engine.lookup_table(handle.name())?;
+    let targets: Vec<Date> = fresh
+        .auto_seal_targets(before)
+        .into_iter()
+        .filter(|d| !exclude.contains(d))
+        .collect();
+    for d in &targets {
+        fresh.validate_sealable(*d)?;
+    }
+    if !targets.is_empty() {
+        check_token(cancel)?;
+        rt.propose_blocking(seal_entries(fresh.name(), &targets))?;
+    }
+    Ok(())
+}
+
+/// Raft leader auto-seal preflight (the `append_partitioned` INSERT
+/// path and the COPY `land` path share it): if `touched` contains a
+/// first-for-date roll, take the write gate + pipeline barrier, wait
+/// for apply, and log the seals for pre-existing older partitions
+/// BEFORE any of this statement's rows land. `exclude` drops dates
+/// the in-flight COPY itself is landing (see
+/// `repl_auto_seal_preflight`).
+#[cfg(feature = "server")]
+fn raft_auto_seal_preflight(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    touched: &[Date],
+    exclude: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let rt = engine
+        .raft_runtime()
+        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+    rt.ensure_leader_for_write()?;
+    check_token(cancel)?;
+    let Some((before, _)) = auto_seal_preflight_targets(handle, touched, state.term())? else {
+        return Ok(());
+    };
+    let _gate = rt.lock_write_gate();
+    let _barrier = rt.pipeline_barrier_begin(&state)?;
+    rt.wait_applied_through_log(&state)?;
+    raft_seal_targets_now(engine, handle, before, exclude, cancel)
+}
+
+/// Raft post-append auto-seal: the multi-date counterpart of
+/// `manual_post_append_auto_seal`. Runs after the append returned
+/// (rows committed + applied on the leader); seals the older
+/// partitions the same batch created, through the log.
+#[cfg(feature = "server")]
+fn raft_post_append_auto_seal(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    touched: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if !spans_multiple_dates(touched) {
+        return Ok(());
+    }
+    let newest = *touched.iter().max().expect("non-empty touched");
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let rt = engine
+        .raft_runtime()
+        .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+    rt.ensure_leader_for_write()?;
+    let _gate = rt.lock_write_gate();
+    let _barrier = rt.pipeline_barrier_begin(&state)?;
+    rt.wait_applied_through_log(&state)?;
+    raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
 /// Standalone (no WAL) `SEAL TABLE`: seal directly, synchronously.
@@ -2868,28 +3006,23 @@ pub(crate) fn append_partitioned(
             rt.ensure_leader_for_write()?;
             check_token(cancel)?;
             let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
-            if let Some((before, _)) = auto_seal_preflight_targets(handle, &touched, state.term())?
-            {
-                let _gate = rt.lock_write_gate();
-                let _barrier = rt.pipeline_barrier_begin(&state)?;
-                rt.wait_applied_through_log(&state)?;
-                // Re-derive targets from the post-barrier catalog so a
-                // seal/ALTER that landed during the wait is respected.
-                let fresh = engine.lookup_table(handle.name())?;
-                let targets = fresh.auto_seal_targets(before);
-                for d in &targets {
-                    fresh.validate_sealable(*d)?;
-                }
-                if !targets.is_empty() {
-                    check_token(cancel)?;
-                    rt.propose_blocking(seal_entries(fresh.name(), &targets))?;
-                }
-            }
+            raft_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
             // Pre-proposal gate (again inside `raft_append_partitioned`):
             // after `pipeline_submit` the write is committed to the
             // Raft log and no longer cancellable.
-            return raft_append_partitioned(engine, &rt, &state, handle, partitions, cancel)
-                .map(|_| total_rows);
+            raft_append_partitioned(engine, &rt, &state, handle, partitions, cancel)?;
+            // Post-append seal round: a batch spanning several dates
+            // may have created its own older partition(s), which the
+            // preflight (computed before the append) cannot have
+            // sealed. The rows are committed now, so a seal failure
+            // is outcome-unknown, never a silent success.
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "append of {total_rows} rows committed but the multi-date \
+                     auto-seal of older partitions failed: {e}"
+                ))
+            })?;
+            return Ok(total_rows);
         }
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
@@ -2920,9 +3053,9 @@ pub(crate) fn append_partitioned(
         // Leader auto-seal (design §8.4.3 rule 2): log the seals this
         // date roll triggers before the Append batch, so followers and
         // replay apply the same layout events at the same log positions.
+        let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
         if handle.cluster_by().is_some() {
-            let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
-            repl_auto_seal_preflight(engine, handle, &touched, cancel)?;
+            repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
         }
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
@@ -2940,7 +3073,24 @@ pub(crate) fn append_partitioned(
         }
         if !entries.is_empty() {
             let rec = engine.log_and_apply_batch_locked(entries)?;
-            engine.wait_ack_mode(rec.seq)?;
+            let seq = rec.seq;
+            engine.wait_ack_mode(seq)?;
+            // Post-append seal round (still under the repl write
+            // lock): a multi-date batch may have created its own
+            // older partition(s) that the preflight could not seal.
+            // The rows are logged+acked now, so a seal failure is
+            // outcome-unknown, never a silent success.
+            if handle.cluster_by().is_some() {
+                let table_name = handle.name().to_string();
+                manual_post_append_auto_seal(engine, &table_name, &touched, cancel).map_err(
+                    |e| {
+                        Error::OutcomeUnknown(format!(
+                            "append batch at seq {seq} committed but the multi-date \
+                             auto-seal of older partitions failed: {e}"
+                        ))
+                    },
+                )?;
+            }
         }
         return Ok(total_rows);
     }
@@ -3419,6 +3569,48 @@ impl CopyTxState {
         }
     }
 
+    /// Logged auto-seal preflight for one landed flush (design
+    /// §8.4.3 rule 2): a COPY rolling the date seals PRE-EXISTING
+    /// older partitions before `TxBegin`, exactly like
+    /// `append_partitioned`. Dates this transaction is itself
+    /// landing (this flush plus everything tracked so far) are
+    /// excluded — their partition dirs may hold only segment files
+    /// at this point; they seal in the post-commit round once their
+    /// rows are live. Standalone COPYs keep the local Table-level
+    /// auto-seal at merge time.
+    fn copy_auto_seal_preflight(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        partitions: &[(Date, Vec<ColumnData>)],
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        if handle.cluster_by().is_none() {
+            return Ok(());
+        }
+        let batch_dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
+        let mut exclude = batch_dates.clone();
+        exclude.extend(self.tracks.keys().copied());
+        match self.mode {
+            CopyTxMode::Standalone => Ok(()),
+            CopyTxMode::Manual => {
+                let _lock = lock_repl_write_cancellable(engine, cancel)?;
+                repl_auto_seal_preflight(engine, handle, &batch_dates, &exclude, cancel)
+            }
+            CopyTxMode::Raft => {
+                #[cfg(feature = "server")]
+                {
+                    raft_auto_seal_preflight(engine, handle, &batch_dates, &exclude, cancel)
+                }
+                #[cfg(not(feature = "server"))]
+                {
+                    let _ = (engine, handle, &batch_dates, &exclude, cancel);
+                    Err(Error::Repl("raft mode unavailable".into()))
+                }
+            }
+        }
+    }
+
     /// Land one builder flush invisibly, splitting into `TX_CHUNK`
     /// payloads within `TX_CHUNK_MAX_PAYLOAD`. Returns rows landed.
     pub(crate) fn land(
@@ -3455,6 +3647,10 @@ impl CopyTxState {
                 }
             }
         }
+        // Seal pre-existing older partitions this flush's date roll
+        // triggers, before the transaction begins (same order as an
+        // INSERT's preflight-before-Append).
+        self.copy_auto_seal_preflight(engine, handle, &partitions, cancel)?;
         self.ensure_begun(engine, handle, cancel)?;
         let mut queue: std::collections::VecDeque<CopyLandWork> = partitions
             .into_iter()
@@ -4060,6 +4256,16 @@ impl CopyTxState {
         if let Some(journal) = self.journal.take() {
             let _ = journal.discard();
         }
+        // Standalone multi-date COPY: seal the older partition(s)
+        // this transaction created (best-effort local seal, exactly
+        // like the standalone append tail in `append_partitioned`).
+        // The merge-time Table-level trigger usually beat us to it;
+        // `auto_seal_older` then finds only sealed partitions.
+        if self.tracks.len() > 1 {
+            if let Some(newest) = self.tracks.keys().max() {
+                handle.auto_seal_older(*newest);
+            }
+        }
         self.resolved = true;
         Ok(())
     }
@@ -4119,7 +4325,22 @@ impl CopyTxState {
         let outcome = engine.take_tx_outcome(self.txid);
         self.resolved = true;
         ack?;
-        Self::map_outcome(outcome)
+        Self::map_outcome(outcome)?;
+        // Post-commit seal round (still under the repl write lock):
+        // a multi-date COPY created its own older partition(s) only
+        // segments ago — seal them now that their rows are live, so
+        // every node's layout changes through the log at a known
+        // position. The transaction already committed, so a seal
+        // failure is outcome-unknown.
+        let touched: Vec<Date> = self.tracks.keys().copied().collect();
+        manual_post_append_auto_seal(engine, &self.table, &touched, cancel).map_err(|e| {
+            Error::OutcomeUnknown(format!(
+                "COPY tx {} committed but the multi-date auto-seal of older \
+                 partitions failed: {e}",
+                self.txid
+            ))
+        })?;
+        Ok(())
     }
 
     fn commit_raft(
@@ -4130,7 +4351,6 @@ impl CopyTxState {
     ) -> Result<()> {
         #[cfg(feature = "server")]
         {
-            let _ = handle;
             check_token(cancel)?;
             let state = engine
                 .replication()
@@ -4180,7 +4400,26 @@ impl CopyTxState {
             }
             let outcome = engine.take_tx_outcome(self.txid);
             self.resolved = true;
-            Self::map_outcome(outcome)
+            Self::map_outcome(outcome)?;
+            // Post-commit seal round, still under the write gate +
+            // pipeline barrier that serialised the commit: a
+            // multi-date COPY created its own older partition(s) —
+            // seal them now that their rows are live, through the
+            // log, before the gate releases. The transaction
+            // already committed, so a seal failure is
+            // outcome-unknown.
+            let touched: Vec<Date> = self.tracks.keys().copied().collect();
+            if spans_multiple_dates(&touched) {
+                let newest = *touched.iter().max().expect("non-empty touched");
+                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
+                    Error::OutcomeUnknown(format!(
+                        "COPY tx {} committed but the multi-date auto-seal of \
+                         older partitions failed: {e}",
+                        self.txid
+                    ))
+                })?;
+            }
+            Ok(())
         }
         #[cfg(not(feature = "server"))]
         {

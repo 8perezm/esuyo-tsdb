@@ -446,12 +446,17 @@ fn next_generation(root: &Path) -> u64 {
 
 /// Layout descriptor for a freshly sealed body (design §4.6): the
 /// `.parted` offsets CRC (computed exactly as
-/// `current_layout_desc` derives it), the body size, and a CRC over
-/// the symbol dictionary file frozen at seal time. `root` is the
-/// partition root (`<data>/<date>/<table>`), so the dictionary lives
-/// two levels up at `<data>/sym` — the same `<root>/sym` the
-/// [`crate::SymbolDictionary`] persists. A missing/unreadable
-/// dictionary yields 0 (the fence then leans on epoch/body/parted).
+/// `current_layout_desc` derives it), the body size, and the body
+/// CRC over the sealed body's present runs (see
+/// [`crate::partition::body_crc`]). The CRC hashes only the strings
+/// in slots the body actually occupies plus their run lengths — NOT
+/// the whole dictionary file — so unreferenced dictionary entries
+/// (or their absence) can never make two nodes sealing the same
+/// logical body record different descriptors. `root` is the
+/// partition root (`<data>/<date>/<table>`); the dictionary lives
+/// two levels up at `<data>/sym`. A missing/unreadable dictionary
+/// hashes present slots as empty strings, exactly as the derived
+/// descriptor does.
 fn layout_desc_for_body(
     root: &Path,
     epoch: u64,
@@ -462,17 +467,13 @@ fn layout_desc_for_body(
     for &offset in offsets {
         offset_bytes.extend_from_slice(&offset.to_le_bytes());
     }
-    let dict_crc = root
-        .parent()
-        .and_then(|date_dir| date_dir.parent())
-        .and_then(|data_root| std::fs::read(data_root.join("sym")).ok())
-        .map(|bytes| crate::repl::log::crc32c(&bytes))
-        .unwrap_or(0);
+    let symbols = crate::partition::dictionary_strings(root);
+    let body_crc = crate::partition::body_crc(offsets, &symbols);
     crate::partition::LayoutDesc {
         epoch,
         body_rows: body_rows as u64,
         parted_crc: crate::repl::log::crc32c(&offset_bytes),
-        dict_crc,
+        body_crc,
     }
 }
 
@@ -570,10 +571,11 @@ pub fn seal_partition_dir(
             // Descriptor heal (design §4.6/§8.4.7): a partition sealed
             // before `.layout` existed (or by a crash between flip and
             // descriptor write) gets its derived descriptor persisted
-            // — epoch 0, never bumped here, so replay stays idempotent
-            // — including the dictionary CRC the derivation omits, so
-            // the DELETE fence can see dictionary divergence (§1.7.3).
-            // A present `.layout` is never touched on this path.
+            // — epoch 0, never bumped here, so replay stays idempotent.
+            // The body CRC is the derivation's own computation, so the
+            // persisted descriptor and a later derivation agree even
+            // as the dictionary grows (§1.7.3). A present `.layout`
+            // is never touched on this path.
             if crate::partition::LayoutDesc::read_from(root)?.is_none() {
                 let desc = layout_desc_for_body(root, 0, existing.offsets(), existing.body_rows());
                 desc.write_atomic(root)?;

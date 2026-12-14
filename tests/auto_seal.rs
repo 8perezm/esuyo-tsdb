@@ -67,9 +67,12 @@ fn a_newer_day_seals_the_older_ones() {
             .expect("two days");
         assert!(sealed(root, "2026.12.11"), "replicated={replicated}");
         assert!(!sealed(root, "2026.12.13"), "replicated={replicated}");
-        // A replicated node logs its seals ahead of the statement that
-        // rolls the date, so the earlier day of that one comes now.
-        assert_eq!(sealed(root, "2026.12.12"), !replicated);
+        // The earlier day of a multi-date statement seals within the
+        // same statement in both modes: replicated nodes log a
+        // post-append seal round for partitions the batch itself
+        // created, instead of waiting for the next statement's
+        // preflight.
+        assert!(sealed(root, "2026.12.12"), "replicated={replicated}");
         engine.execute(&day(14)).expect("next day");
         assert!(sealed(root, "2026.12.12"), "replicated={replicated}");
         assert!(sealed(root, "2026.12.13"), "replicated={replicated}");
