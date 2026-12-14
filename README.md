@@ -184,13 +184,16 @@ mode and cannot be added with `ALTER TABLE`.
 
 **`COMPRESS TABLE`** encodes a partition's columns into an immutable
 compressed generation (`docs/design/COMPRESSION.md`). It requires a
-*closed* partition: `SEAL TABLE` is not enough, and only the Rust library
-API `Table::close_partition` writes the `.closed` marker — there is no
-`CLOSE TABLE` SQL statement. A SQL-only client therefore cannot currently
-compress its own data; the statement fails with `0A000` ("COMPRESS TABLE
-requires a closed partition …; close the partition first"). Compressed
-reads are transparent and survive a restart; repeated `COMPRESS TABLE` is
-a no-op.
+*closed* partition (`SEAL TABLE` is not enough), and the statement closes
+older-than-newest open partitions itself as part of the command (a logged
+`ClosePartition` on a leader, ahead of the `CompressPartition` record),
+while the newest open day is refused/skipped — it may still receive rows.
+Unqualified `COMPRESS TABLE t` compresses every eligible older day and
+reports the newly-compressed count. Late rows for a closed/compressed
+date are refused (`55000`, “late rows for a closed/compressed date are
+refused”; send them to a newer date/a separate table, or restore a
+pre-close backup and re-apply there). Compressed reads are transparent
+and survive a restart; repeated `COMPRESS TABLE` is a no-op.
 
 The first `TIMESTAMP` column is the designated time column:
 rows are routed to daily partitions by its date, and a `NULL` there is
