@@ -380,9 +380,11 @@ the fixture set.
 - A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
-- **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`. `DELETE ... RETURNING`
-  and sequence calls (`nextval`/`setval`) in a `FROM`-producing query
-  are also `0A000`; `INSERT ... RETURNING` is supported.
+- **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`. Sequence calls
+  (`nextval`/`setval`) in a `FROM`-producing query are also `0A000`;
+  `INSERT ... RETURNING` and `DELETE ... RETURNING` are both supported
+  (column lists, `*`, expressions and aliases) over the simple and
+  extended protocols, each keeping its DML command tag.
 - **Transactions are fake (autocommit underneath)**: writes apply
   immediately; `ROLLBACK` does not undo them (a WARNING notice is sent
   when rolling back after a write in the transaction, and the
@@ -399,8 +401,9 @@ the fixture set.
   share state.
 - **`::timestamptz` is treated as UTC**; numeric timezone offsets in
   timestamp literals (`+00:00`, `+0000`, `Z`, …) are converted to UTC.
-  `interval` arithmetic (e.g. `ts + interval '1 day'`) is not supported
-  by the engine.
+  timestamp ± interval arithmetic (e.g. `ts + interval '1 day'`) **is**
+  supported (literal intervals only, folded to ns; no interval column
+  type). A bare `INTERVAL '1 day'` expression is `0A000`.
 - **Statement timeout / CancelRequest (cooperative `57014`)**: both
   cancel the statement for real. Each statement runs under a
   per-statement token (atomic flag + deadline) that the engine

@@ -1,7 +1,16 @@
-# PostgreSQL-style `DELETE FROM t [WHERE ...]`
+# PostgreSQL-style `DELETE FROM t [WHERE ...] [RETURNING ...]`
 
-Status: **DESIGN ONLY.** This document specifies a feature to implement
-later. It changes no behaviour by itself and adds no code.
+Status: **IMPLEMENTED.** The design below is the contract the code
+follows; it is no longer design-only. `DELETE` works in standalone,
+manual-WAL, Raft and in-memory modes. `DELETE ... RETURNING` (column
+lists, `*`, expressions and aliases) is supported over both the simple
+and extended query protocols with the projected expressions' result
+types; the returned rows are exactly the rows the statement removed,
+captured from its statement snapshot before the commit marker. To bound
+memory, a RETURNING result above `1,000,000` rows (override with
+`ESUYO_DELETE_RETURNING_MAX_ROWS`) is rejected with SQLSTATE `53200`
+*before* any row is deleted — plain `DELETE` is not limited and its
+performance is unchanged. Measured gates are in §19.
 
 It builds directly on `docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`
 (cited below as **ATOMIC**). That document's shared mechanism — bytes
@@ -43,13 +52,14 @@ snapshot resync (§8.4).
 
 ---
 
-## 1. Grounding: what the code does today
+## 1. Grounding: the pre-implementation baseline (historical)
 
-All references are to this branch unless marked. Line numbers are
-anchors for implementers, not contracts; function names are the
-contract.
+This section records the code state the design was written against;
+DELETE has since landed, so statements here describing it as absent are
+intentionally historical. Line numbers are anchors, not contracts;
+function names are the contract.
 
-### 1.1 There is no DELETE today — anywhere
+### 1.1 There was no DELETE before this feature — anywhere
 
 - `LogicalPlan` (`src/sql/plan.rs:31`) has `Create`/`Seal`/`Drop`/
   `Insert`/`Select` variants only, and `plan_statement`
@@ -338,7 +348,7 @@ or fence each, and task 5b owns the fixes):
 Supported, exactly:
 
 ```sql
-DELETE FROM <table> [AS <alias>] [WHERE <condition>]
+DELETE FROM <table> [AS <alias>] [WHERE <condition>] [RETURNING <select-items>]
 ```
 
 - `DELETE FROM t`, `DELETE FROM ONLY t` is **rejected** (no inheritance
@@ -354,8 +364,18 @@ DELETE FROM <table> [AS <alias>] [WHERE <condition>]
   functions, subqueries over other tables are `Error::Unsupported` at
   plan time, exactly as in `plan_query`). No `JOIN`/`USING`, no
   multi-table delete (`Delete.tables` non-empty → unsupported).
+- `RETURNING` projects over the deleted rows with the same surface as
+  `INSERT ... RETURNING`: column lists, `*`, `t.*`, arbitrary expressions
+  and aliases. It is planned against the target table's (possibly
+  aliased) columns, and result types come from the planned expressions.
+  Aggregates/windows in RETURNING are `Error::Unsupported` (no per-row
+  meaning). The rows returned are the rows this statement newly deleted
+  — never rows inserted after the statement snapshot, never rows a
+  previous DELETE had already tombstoned (§2.4).
+  A result above the documented memory cap is rejected before the commit
+  marker (§19), so nothing is deleted.
 - **Rejected in v1** (`Error::Unsupported`, never a silent no-op):
-  `RETURNING`, `USING`, `ORDER BY`/`LIMIT` (MySQL forms), `OUTPUT`,
+  `USING`, `ORDER BY`/`LIMIT` (MySQL forms), `OUTPUT`,
   hints. These are owner decision D10 (§23) — the recommendation is to
   reject loudly rather than approximate.
 - One target table only. `DELETE FROM t AS x WHERE x.col = …` works:
@@ -1800,7 +1820,9 @@ opens — documented, not upgraded.
 - **Classification:** no change (§1.1).
 - **Command tag:** `command_tag` gains DELETE in the always-count
   branch (§1.1): `DELETE 0`, `DELETE 17`, … `INSERT`'s existing
-  three-field form is untouched.
+  three-field form is untouched. `DELETE ... RETURNING` produces rows
+  but keeps the `DELETE n` tag over both the simple and extended
+  protocols, exactly as `INSERT ... RETURNING` keeps `INSERT 0 n`.
 - **Extended query protocol:** a parameterised
   `DELETE FROM t WHERE ts < $1` plans and executes through the same
   binding path as SELECT (§2.1).

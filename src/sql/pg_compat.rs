@@ -259,6 +259,18 @@ impl crate::Engine {
                     ty: item.expr.ty(),
                 })
                 .collect(),
+            // `DELETE ... RETURNING` also produces rows. Describe (the
+            // extended protocol's portal/statement description) derives
+            // its RowDescription from these columns; without them a
+            // parameterized DELETE RETURNING sends DataRow without a
+            // prior RowDescription and libpq/psycopg rejects the stream.
+            LogicalPlan::Delete { returning, .. } => returning
+                .iter()
+                .map(|item| ResultColumnDesc {
+                    name: item.name.clone(),
+                    ty: item.expr.ty(),
+                })
+                .collect(),
             _ => Vec::new(),
         };
         Ok(Prepared {
@@ -6828,6 +6840,58 @@ mod tests {
             .prepare("SELECT x FROM t LIMIT $1")
             .expect("limit prepare");
         assert_eq!(p2.param_count, 1);
+    }
+
+    #[test]
+    fn delete_returning_describes_projected_columns() {
+        // Describe (extended protocol) derives RowDescription from
+        // `prepare_typed`'s result columns. A DELETE RETURNING must
+        // describe the projected expressions (not the table, and not
+        // NoData), otherwise the following DataRow is rejected by
+        // psycopg/libpq with "data without prior row description".
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x LONG, amt NUMERIC(10,2))")
+            .expect("create");
+
+        let p = e
+            .prepare("DELETE FROM t WHERE x = $1 RETURNING ts, x, x * 2 AS dbl, amt")
+            .expect("prepare delete returning");
+        assert_eq!(p.param_count, 1);
+        let cols: Vec<(String, SqlType)> = p
+            .result_columns
+            .iter()
+            .map(|c| (c.name.clone(), c.ty))
+            .collect();
+        assert_eq!(
+            cols,
+            vec![
+                ("ts".to_string(), SqlType::Timestamp),
+                ("x".to_string(), SqlType::Long),
+                ("dbl".to_string(), SqlType::Long),
+                (
+                    "amt".to_string(),
+                    SqlType::Numeric(crate::types::encode_numeric_typmod(10, 2)),
+                ),
+            ]
+        );
+
+        // `RETURNING *` reports the whole schema in column order.
+        let star = e
+            .prepare("DELETE FROM t RETURNING *")
+            .expect("prepare delete returning star");
+        assert_eq!(
+            star.result_columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ts", "sym", "x", "amt"]
+        );
+
+        // A plain DELETE has no rows in its description.
+        let plain = e
+            .prepare("DELETE FROM t WHERE x = $1")
+            .expect("prepare delete");
+        assert!(plain.result_columns.is_empty());
     }
 
     #[test]
