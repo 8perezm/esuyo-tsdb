@@ -3017,6 +3017,213 @@ fn deleted_positions(
 // borrows; grouping them into a struct would add indirection to the hot
 // path for a single call site. The optional `returning` slice keeps the
 // no-RETURNING hot path allocation-free.
+// ---------------------------------------------------------------------------
+// Index-driven mutation scan (shared by UPDATE and DELETE)
+// ---------------------------------------------------------------------------
+//
+// A one-row correction must not read a billion rows. The SELECT executor
+// already turns a WHERE into a `SourceSelection` (`attr_selection`): a
+// sorted-ts binary-search span, exact parted-symbol slices, or group-index
+// positions. UPDATE/DELETE used to ignore it and scan `[0, snapshot_end)`.
+// They now reuse the very same selection as a *candidate superset*, then
+// re-evaluate the full predicate on every candidate row. Keeping the full
+// re-evaluation is what makes this safe: even if an index is stale or
+// partially selective, no row the predicate accepts can be missed (the
+// indexes are consulted only to skip rows it would reject).
+
+/// A CHUNK_ROWS-sized unit of candidate physical rows for a mutation.
+/// Ranges come from ts narrowing / parted slices; Positions from the
+/// group index. Both stay in ascending physical order.
+enum MutationTaskKind<'a> {
+    Range(std::ops::Range<usize>),
+    Positions(&'a [u32]),
+}
+
+/// Expand one range into ordered chunk tasks.
+fn push_range_tasks<'a>(out: &mut Vec<MutationTask<'a>>, r: &std::ops::Range<usize>, rows: usize) {
+    let mut start = r.start.min(rows);
+    let end = r.end.min(rows);
+    while start < end {
+        let stop = (start + CHUNK_ROWS).min(end);
+        out.push(MutationTask {
+            kind: MutationTaskKind::Range(start..stop),
+        });
+        start = stop;
+    }
+}
+
+struct MutationTask<'a> {
+    kind: MutationTaskKind<'a>,
+}
+
+/// One chunk's predicate hits for DELETE. Contiguous ranges keep the
+/// compact bitmap-bytes form (a whole-table DELETE must not materialise
+/// a u32 per row); indexed position lists are small by construction.
+enum DeleteChunkHits {
+    Bytes(usize, Vec<u8>),
+    Positions(Vec<u32>),
+}
+
+/// Expand a selection into CHUNK_ROWS-sized tasks, in scan order.
+fn mutation_tasks(sel: &SourceSelection, rows: usize) -> Vec<MutationTask<'_>> {
+    let mut tasks = Vec::new();
+    match sel {
+        SourceSelection::Range(r) => push_range_tasks(&mut tasks, r, rows),
+        SourceSelection::Ranges(rs) => {
+            for r in rs {
+                push_range_tasks(&mut tasks, r, rows);
+            }
+        }
+        SourceSelection::Positions(ps) => {
+            for chunk in ps.chunks(CHUNK_ROWS) {
+                tasks.push(MutationTask {
+                    kind: MutationTaskKind::Positions(chunk),
+                });
+            }
+        }
+    }
+    tasks
+}
+
+/// `ESUYO_MUTATION_LEGACY_SCAN=1` forces the pre-index, sequential full
+/// scan for UPDATE/DELETE. It exists only for differential tests and
+/// before/after measurement; correctness never depends on it being set.
+fn mutation_legacy_scan() -> bool {
+    std::env::var("ESUYO_MUTATION_LEGACY_SCAN").is_ok_and(|v| v == "1")
+}
+
+/// Whether an expression can allocate a serial value. Such expressions
+/// are order-sensitive: a parallel scan would allocate values in
+/// nondeterministic order, so mutations containing one keep the original
+/// sequential evaluation path (identical results, no surprises).
+fn expr_uses_sequence(expr: &Expr) -> bool {
+    match expr {
+        Expr::Default => true,
+        Expr::Function { name, args, .. } => {
+            matches!(name.as_str(), "nextval" | "currval" | "setval" | "lastval")
+                || args.iter().any(expr_uses_sequence)
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Extract { expr, .. } => {
+            expr_uses_sequence(expr)
+        }
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_uses_sequence(left) || expr_uses_sequence(right)
+        }
+        Expr::IsNull { expr, .. } | Expr::InList { expr, .. } | Expr::Like { expr, .. } => {
+            expr_uses_sequence(expr) || {
+                match &**expr {
+                    Expr::InList { list, .. } => list.iter().any(expr_uses_sequence),
+                    Expr::Like { pattern, .. } => expr_uses_sequence(pattern),
+                    _ => false,
+                }
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_uses_sequence(expr) || expr_uses_sequence(low) || expr_uses_sequence(high),
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_uses_sequence)
+                || whens
+                    .iter()
+                    .any(|(a, b)| expr_uses_sequence(a) || expr_uses_sequence(b))
+                || else_result.as_deref().is_some_and(expr_uses_sequence)
+        }
+        // Literals, columns and aggregates cannot allocate a serial.
+        _ => false,
+    }
+}
+
+/// Top-level AND conjuncts of a WHERE, cloned to owned form so they can
+/// be shared with rayon tasks (there are only a handful).
+fn mutation_conjuncts(where_expr: Option<&Expr>) -> Vec<Expr> {
+    let mut refs = Vec::new();
+    if let Some(e) = where_expr {
+        collect_conjuncts(e, &mut refs);
+    }
+    refs.into_iter().cloned().collect()
+}
+
+/// Build a `SourceSelection` for one mutation partition. With `use_index`
+/// false (the legacy path, or `EngineOptions::use_attributes == false`)
+/// this is the full `[0, rows)` range.
+#[allow(clippy::too_many_arguments)]
+fn mutation_selection(
+    handle: &TableHandle,
+    date: Date,
+    schema: &[ColumnDef],
+    source: &PartitionSource<'_>,
+    designated: Option<usize>,
+    pruning: &Pruning,
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+    use_index: bool,
+) -> SourceSelection {
+    if !use_index {
+        return SourceSelection::Range(0..source.row_count());
+    }
+    attr_selection(
+        handle, date, schema, source, designated, pruning, conjuncts, dict, now_ns, true,
+    )
+    .0
+}
+
+/// Build one chunk's column views and physical positions, then call
+/// `eval` with them. Range tasks use zero-copy sub-slices; Positions
+/// tasks gather only the referenced columns at the indexed positions.
+#[allow(clippy::too_many_arguments)]
+fn with_mutation_chunk<T, F>(
+    source: &PartitionSource<'_>,
+    schema: &[ColumnDef],
+    referenced_cols: &BTreeSet<usize>,
+    task: &MutationTaskKind<'_>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    eval: F,
+) -> Result<T>
+where
+    F: FnOnce(&ChunkView<'_>, &[u32]) -> Result<T>,
+{
+    let mut gathered: Vec<Option<GatheredCol>> = (0..schema.len()).map(|_| None).collect();
+    let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+    let phys: Vec<u32> = match task {
+        MutationTaskKind::Range(r) => (r.start..r.end).map(|p| p as u32).collect(),
+        MutationTaskKind::Positions(ps) => ps.to_vec(),
+    };
+    for &idx in referenced_cols {
+        let slice = source.column_slice(schema, idx)?;
+        match task {
+            MutationTaskKind::Range(r) => {
+                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, r.clone())));
+            }
+            MutationTaskKind::Positions(ps) => {
+                gathered[idx] = Some(gather_probe_slice(&slice, ps));
+            }
+        }
+    }
+    // `slices` borrows `gathered`; it is declared after it so it drops
+    // first. Range tasks leave `gathered` empty and keep Storage slices.
+    for (idx, g) in gathered.iter().enumerate() {
+        if let Some(g) = g {
+            slices[idx] = Some(g.chunk_col());
+        }
+    }
+    let chunk = ChunkView {
+        slices,
+        len: phys.len(),
+        deleted: None,
+        base_row: 0,
+        dict,
+        now_ns,
+    };
+    eval(&chunk, &phys)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_delete(
     engine: &crate::Engine,
@@ -3026,7 +3233,7 @@ fn execute_delete(
     returning: &[ProjectionItem],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
-    stats: &ExecStats,
+    stats: &mut ExecStats,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
@@ -3068,7 +3275,10 @@ fn execute_delete(
             stats,
         );
     }
-    let cancel = stats.cancel_token();
+    // Own the token so `stats` can be updated with pruning counters
+    // after the scan without fighting a borrow of `stats`.
+    let cancel_owned = stats.cancel_token.clone();
+    let cancel = cancel_owned.as_deref();
     // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
     // COPY and SELECT never take this lock.
     let _delete_lock = handle.delete_guard(cancel)?;
@@ -3200,37 +3410,29 @@ fn execute_delete(
             }
         }
 
-        // Raw chunk scan (§5.3): the ChunkView carries NO
-        // tombstone state, so the predicate sees every row in
-        // [0, snapshot_end); already-tombstoned rows are ANDed
-        // out of the newly count by hand below (and are already
-        // set in the successor bitmap).
+        // Index-driven chunk scan (§5.3 + UPDATE/DELETE fast path):
+        // `attr_selection` narrows the candidate rows through the same
+        // parted/group symbol indexes and sorted-ts search SELECT uses.
+        // The full predicate is still evaluated on every candidate, so
+        // the selection is only a superset hint — never a correctness
+        // input. The ChunkView carries NO tombstone state; already-
+        // tombstoned rows are excluded by the merge below (their bits
+        // are already set in the successor bitmap).
         let source = PartitionSource::Disk {
             partition: &snap.partition,
             row_count: snapshot_end,
             deleted: None,
         };
-        // Parallel chunk scan (design section 5.3/19): chunk tasks
-        // run on the DELETE scan pool (all cores but one — see
-        // `delete_scan_pool`) and each returns its predicate hits
-        // as raw bitmap bytes (built a 64-row word at a time),
-        // collected in chunk order. The serial merge ORs each
-        // chunk's bytes into the successor bitmap —
-        // already-tombstoned rows are already set there, so
-        // `or_chunk_bytes`' newly count excludes them exactly
-        // like the old hand-ANDed per-row loop (§2.4). Results are
-        // positionally deterministic regardless of scheduling.
-        let ranges: Vec<std::ops::Range<usize>> = {
-            let mut v = Vec::new();
-            let mut s = 0usize;
-            while s < snapshot_end {
-                let e = (s + CHUNK_ROWS).min(snapshot_end);
-                v.push(s..e);
-                s = e;
-            }
-            v
-        };
-        let schema_len = handle.schema().len();
+        let conjuncts = mutation_conjuncts(where_expr);
+        let use_index = !mutation_legacy_scan() && engine.use_attributes();
+        let sel = mutation_selection(
+            &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict, now_ns,
+            use_index,
+        );
+        let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
+        stats.rows_skipped_by_ts_search += skipped_ts;
+        stats.rows_skipped_by_group_index += skipped_index;
+        let tasks = mutation_tasks(&sel, snapshot_end);
         // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
         // yield the OS thread between chunk tasks so a concurrent
         // INSERT can run. Always on for the gentle pool (live INSERT
@@ -3238,58 +3440,91 @@ fn execute_delete(
         let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
         let yield_between_chunks =
             gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
-        let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
-            ranges
+        let scan_chunks = || -> Result<Vec<DeleteChunkHits>> {
+            tasks
                 .par_iter()
-                .map(|range| -> Result<(usize, Vec<u8>)> {
+                .map(|task| -> Result<DeleteChunkHits> {
                     check_token(cancel)?;
-                    let mut slices: Vec<Option<ChunkCol<'_>>> =
-                        (0..schema_len).map(|_| None).collect();
-                    for &idx in referenced_cols {
+                    // `or_chunk_bytes` needs byte-aligned starts. Only
+                    // full-scan chunks are guaranteed aligned; an index
+                    // slice may start mid-byte, so it takes the safe
+                    // per-position path instead.
+                    let byte_range = match &task.kind {
+                        MutationTaskKind::Range(r) => r.start % 8 == 0,
+                        MutationTaskKind::Positions(_) => false,
+                    };
+                    with_mutation_chunk(
+                        &source,
+                        schema,
+                        referenced_cols,
+                        &task.kind,
+                        dict,
+                        now_ns,
+                        |chunk, phys| {
+                            // The fused single-comparison predicate is the
+                            // SELECT kernel's: `FusedPred::test` is false
+                            // for NULL/NaN, the same keep set as
+                            // `eval_tri == 1` (§10.2).
+                            let mask = where_mask_pred(where_expr, chunk)?;
+                            if byte_range {
+                                Ok(DeleteChunkHits::Bytes(
+                                    phys[0] as usize,
+                                    delete_chunk_pred_bytes(&mask, chunk.len),
+                                ))
+                            } else {
+                                let mut out = Vec::new();
+                                for (i, &p) in phys.iter().enumerate() {
+                                    // `bm` was seeded from the predecessor
+                                    // tombstone state, so the merge below
+                                    // excludes already-deleted rows.
+                                    if mask.test(i) {
+                                        out.push(p);
+                                    }
+                                }
+                                Ok(DeleteChunkHits::Positions(out))
+                            }
+                        },
+                    )
+                    .map_err(|e| {
                         // A seal also removes the files of the generation it
                         // replaced, if this column was not mapped yet.
-                        let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
-                            if live_generation_name(&part_root) == snap.partition.generation_name()
-                            {
-                                return e;
-                            }
+                        if live_generation_name(&part_root) == snap.partition.generation_name() {
+                            e
+                        } else {
                             Error::SchemaChanged(format!(
                                 "table {table:?} partition {date} changed layout during DELETE \
                              (a seal raced the scan); retry the statement"
                             ))
-                        })?;
-                        slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
-                    }
-                    let chunk = ChunkView {
-                        slices,
-                        len: range.end - range.start,
-                        deleted: None,
-                        base_row: range.start,
-                        dict,
-                        now_ns,
-                    };
-                    // Use the same fused single-comparison predicate the SELECT
-                    // kernel uses (section 19 scan budget): `eval_tri` would
-                    // materialise a Vec<i8> per chunk and evaluate through the
-                    // generic tri path, while `where_mask_pred` keeps a simple
-                    // comparison inline. `FusedPred::test` returns false for
-                    // NULL/NaN, the same keep set as `eval_tri == 1` (§10.2).
-                    let mask = where_mask_pred(where_expr, &chunk)?;
-                    let bytes = delete_chunk_pred_bytes(&mask, chunk.len);
-                    if yield_between_chunks {
-                        std::thread::yield_now();
-                    }
-                    Ok((range.start, bytes))
+                        }
+                    })
+                    .inspect(|_hits| {
+                        if yield_between_chunks {
+                            std::thread::yield_now();
+                        }
+                    })
                 })
-                .collect::<Result<Vec<(usize, Vec<u8>)>>>()
+                .collect::<Result<Vec<DeleteChunkHits>>>()
         };
-        let chunk_bytes = match scan_pool {
+        let chunk_hits = match scan_pool {
             Some(pool) => pool.install(scan_chunks)?,
             None => scan_chunks()?,
         };
         let mut newly: u64 = 0;
-        for (start, bytes) in &chunk_bytes {
-            newly += bm.or_chunk_bytes(*start, bytes) as u64;
+        for hits in &chunk_hits {
+            match hits {
+                DeleteChunkHits::Bytes(start, bytes) => {
+                    newly += bm.or_chunk_bytes(*start, bytes) as u64;
+                }
+                DeleteChunkHits::Positions(positions) => {
+                    for &p in positions {
+                        let row = p as usize;
+                        if row < snapshot_end && !bm.is_set(row) {
+                            bm.set(row);
+                            newly += 1;
+                        }
+                    }
+                }
+            }
         }
         if newly == 0 {
             continue;
@@ -4426,6 +4661,169 @@ fn eval_update_assignments(
 /// `(date, positions, col_idx -> row -> new value)`.
 type UpdateMatchedByDate = Vec<(Date, Vec<u32>, BTreeMap<usize, BTreeMap<u32, Value>>)>;
 
+/// One UPDATE chunk task's matched physical rows and, per assignment,
+/// their new values (aligned with the positions).
+type UpdateTaskHits = Option<(Vec<u32>, Vec<Vec<Value>>)>;
+
+/// Per-partition output of an UPDATE scan, before commit staging.
+struct UpdatePartitionScan {
+    date: Date,
+    part_root: std::path::PathBuf,
+    gen_name: String,
+    layout: crate::partition::LayoutDesc,
+    snapshot_end: usize,
+    successor: Vec<(usize, Vec<u32>, ColumnData)>,
+    prev_txid: Option<u64>,
+    new_values: BTreeMap<usize, BTreeMap<u32, Value>>,
+    matched: Vec<u32>,
+    skipped_ts: u64,
+    skipped_index: u64,
+}
+
+/// Scan one partition for UPDATE. Partitions are independent (each owns
+/// its snapshot, layout fence and predecessor overlay), so the caller
+/// runs several of these in parallel and merges in date order.
+#[allow(clippy::too_many_arguments)]
+fn scan_update_partition(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    table: &str,
+    date: Date,
+    snap: &super::catalog::DiskSnapshot,
+    schema: &[ColumnDef],
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+    designated: Option<usize>,
+    pruning: &Pruning,
+    conjuncts: &[Expr],
+) -> Result<Option<UpdatePartitionScan>> {
+    use crate::partition::{current_layout_desc, live_generation_name};
+
+    let snapshot_end = snap.row_count;
+    if snapshot_end == 0 {
+        return Ok(None);
+    }
+    check_token(cancel)?;
+    let part_root = snap.partition.path().to_path_buf();
+    let gen_name = snap.partition.generation_name();
+    let layout = current_layout_desc(&part_root)?;
+    let prev_updated = snap.updated.clone();
+    let prev_txid = prev_updated.as_ref().map(|s| s.txid);
+    let deleted = snap.deleted.clone();
+
+    // Successor merge map seeded from the predecessor overlay.
+    let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match &prev_updated {
+        Some(prev) => prev_patch_values(schema, prev, dict)?,
+        None => BTreeMap::new(),
+    };
+    let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+    let mut matched: Vec<u32> = Vec::new();
+
+    let source = PartitionSource::Disk {
+        partition: &snap.partition,
+        row_count: snapshot_end,
+        deleted: None,
+    };
+    // Serial allocation (`DEFAULT` / `nextval`) is order-sensitive:
+    // keep the original sequential evaluation so results are identical
+    // to the pre-parallel executor. The legacy knob forces the same.
+    let legacy = mutation_legacy_scan() || assignments.iter().any(|(_, e)| expr_uses_sequence(e));
+    let use_index = !legacy && engine.use_attributes();
+    let sel = mutation_selection(
+        handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns, use_index,
+    );
+    let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
+    let tasks = mutation_tasks(&sel, snapshot_end);
+
+    let scan_task = |task: &MutationTask<'_>| -> Result<UpdateTaskHits> {
+        check_token(cancel)?;
+        with_mutation_chunk(
+            &source,
+            schema,
+            referenced_cols,
+            &task.kind,
+            dict,
+            now_ns,
+            |chunk, phys| {
+                let tri = match where_expr {
+                    None => vec![1i8; chunk.len],
+                    Some(expr) => eval_tri(expr, chunk)?,
+                };
+                let matched_local: Vec<usize> = tri
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| {
+                        **t == 1
+                            && !deleted
+                                .as_ref()
+                                .is_some_and(|d| d.is_deleted(phys[*i] as usize))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if matched_local.is_empty() {
+                    return Ok(None);
+                }
+                let per_assignment = eval_update_assignments(
+                    engine,
+                    schema,
+                    assignments,
+                    chunk,
+                    &matched_local,
+                    dict,
+                )?;
+                let phys_matched: Vec<u32> = matched_local.iter().map(|&i| phys[i]).collect();
+                Ok(Some((phys_matched, per_assignment)))
+            },
+        )
+        .map_err(|e| {
+            if live_generation_name(&part_root) == gen_name {
+                e
+            } else {
+                Error::SchemaChanged(format!(
+                    "table {table:?} partition {date} changed layout during UPDATE \
+                     (a seal raced the scan); retry the statement"
+                ))
+            }
+        })
+    };
+    let hits: Vec<UpdateTaskHits> = tasks.iter().map(scan_task).collect::<Result<Vec<_>>>()?;
+    for (phys_matched, per_assignment) in hits.into_iter().flatten() {
+        for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
+            let col_idx = assignment.0;
+            let col_new = new_values.entry(col_idx).or_default();
+            let col_merged = merged.entry(col_idx).or_default();
+            for (&pos, v) in phys_matched.iter().zip(values.iter()) {
+                col_new.insert(pos, v.clone());
+                col_merged.insert(pos, v.clone());
+            }
+        }
+        matched.extend(phys_matched);
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    // Successor build validates every new value (push_typed) here,
+    // pre-marker: a type/overflow error aborts the whole statement.
+    let successor = successor_columns(schema, &merged, schema.len())?;
+    Ok(Some(UpdatePartitionScan {
+        date,
+        part_root,
+        gen_name,
+        layout,
+        snapshot_end,
+        successor,
+        prev_txid,
+        new_values,
+        matched,
+        skipped_ts,
+        skipped_index,
+    }))
+}
+
 /// Execute `UPDATE` on a disk table (UPDATE design §§4-7). Mirrors
 /// `execute_delete`: `delete_guard` serialises UPDATE vs UPDATE/DELETE,
 /// the grouped snapshot pins `(row_count, deleted, updated)` per
@@ -4446,7 +4844,7 @@ fn execute_update(
     returning: &[ProjectionItem],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
-    stats: &ExecStats,
+    stats: &mut ExecStats,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, encode_updated_patches, live_generation_name, updated_patch_file_name,
@@ -4470,7 +4868,9 @@ fn execute_update(
         );
     }
     let schema = handle.schema();
-    let cancel = stats.cancel_token();
+    // Own the token so pruning counters can be recorded after the scan.
+    let cancel_owned = stats.cancel_token.clone();
+    let cancel = cancel_owned.as_deref();
     // Serialize UPDATE vs UPDATE/DELETE (§5.1); INSERT/COPY/SELECT never take it.
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
@@ -4519,110 +4919,57 @@ fn execute_update(
     let mut matched_by_date: UpdateMatchedByDate = Vec::new();
     let mut total_matched: u64 = 0;
 
-    for (date, snap) in &parts {
-        let snapshot_end = snap.row_count;
-        if snapshot_end == 0 {
+    // Partitions are independent (own snapshot, layout fence and
+    // predecessor overlay), so scan them in parallel and merge the
+    // per-partition results in date order. `ESUYO_MUTATION_LEGACY_SCAN`
+    // keeps the old sequential full scan for differential tests.
+    let conjuncts = mutation_conjuncts(where_expr);
+    let parallel_parts = !mutation_legacy_scan() && parts.len() > 1;
+    let scan_part = |(date, snap): &(Date, super::catalog::DiskSnapshot)| {
+        scan_update_partition(
+            engine,
+            &handle,
+            table,
+            *date,
+            snap,
+            schema,
+            assignments,
+            where_expr,
+            referenced_cols,
+            dict,
+            now_ns,
+            cancel,
+            designated,
+            &pruning,
+            &conjuncts,
+        )
+    };
+    let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
+        let run = || parts.par_iter().map(scan_part).collect::<Vec<_>>();
+        match delete_scan_pool_for_statement().0 {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }
+    } else {
+        parts.iter().map(scan_part).collect()
+    };
+    for scan in scans {
+        let Some(scan) = scan? else {
             continue;
-        }
-        check_token(cancel)?;
-        let part_root = snap.partition.path().to_path_buf();
-        let gen_name = snap.partition.generation_name();
-        let layout = current_layout_desc(&part_root)?;
-        let prev_updated = snap.updated.clone();
-        let prev_txid = prev_updated.as_ref().map(|s| s.txid);
-        let deleted = snap.deleted.clone();
-
-        // Successor merge map seeded from the predecessor overlay.
-        let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match &prev_updated {
-            Some(prev) => prev_patch_values(schema, prev, dict)?,
-            None => BTreeMap::new(),
         };
-        let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
-        let mut matched: Vec<u32> = Vec::new();
-
-        let source = PartitionSource::Disk {
-            partition: &snap.partition,
-            row_count: snapshot_end,
-            deleted: None,
-        };
-        let schema_len = schema.len();
-        let mut start = 0usize;
-        while start < snapshot_end {
-            check_token(cancel)?;
-            let end = (start + CHUNK_ROWS).min(snapshot_end);
-            let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema_len).map(|_| None).collect();
-            for &idx in referenced_cols {
-                let slice = source.column_slice(schema, idx).map_err(|e| {
-                    if live_generation_name(&part_root) == gen_name {
-                        return e;
-                    }
-                    Error::SchemaChanged(format!(
-                        "table {table:?} partition {date} changed layout during UPDATE \
-                         (a seal raced the scan); retry the statement"
-                    ))
-                })?;
-                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
-            }
-            let chunk = ChunkView {
-                slices,
-                len: end - start,
-                deleted: None,
-                base_row: start,
-                dict,
-                now_ns,
-            };
-            let tri = match where_expr {
-                None => vec![1i8; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
-            };
-            let matched_local: Vec<usize> = tri
-                .iter()
-                .enumerate()
-                .filter(|(i, t)| {
-                    **t == 1 && !deleted.as_ref().is_some_and(|d| d.is_deleted(start + i))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if !matched_local.is_empty() {
-                let per_assignment = eval_update_assignments(
-                    engine,
-                    schema,
-                    assignments,
-                    &chunk,
-                    &matched_local,
-                    dict,
-                )?;
-                for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
-                    let col_idx = assignment.0;
-                    let col_new = new_values.entry(col_idx).or_default();
-                    let col_merged = merged.entry(col_idx).or_default();
-                    for (li, v) in matched_local.iter().zip(values.iter()) {
-                        let pos = (start + li) as u32;
-                        col_new.insert(pos, v.clone());
-                        col_merged.insert(pos, v.clone());
-                    }
-                }
-                matched.extend(matched_local.iter().map(|li| (start + li) as u32));
-            }
-            start = end;
-        }
-        if matched.is_empty() {
-            continue;
-        }
-        total_matched += matched.len() as u64;
-        // Successor build validates every new value (push_typed) here,
-        // pre-marker: a type/overflow error aborts the whole statement.
-        let successor = successor_columns(schema, &merged, schema_len)?;
+        stats.rows_skipped_by_ts_search += scan.skipped_ts;
+        stats.rows_skipped_by_group_index += scan.skipped_index;
+        total_matched += scan.matched.len() as u64;
         staged.push(StagedUpdate {
-            date: *date,
-            part_root,
-            gen_name,
-            layout,
-            snapshot_end,
-            successor,
-            prev_txid,
+            date: scan.date,
+            part_root: scan.part_root,
+            gen_name: scan.gen_name,
+            layout: scan.layout,
+            snapshot_end: scan.snapshot_end,
+            successor: scan.successor,
+            prev_txid: scan.prev_txid,
         });
-        matched_by_date.push((*date, matched, new_values));
+        matched_by_date.push((scan.date, scan.matched, scan.new_values));
     }
 
     check_update_returning_limit(returning, total_matched)?;
@@ -11000,19 +11347,24 @@ fn attr_selection(
     }
 }
 
-/// Fold one selection into the scan statistics.
-fn attr_stats_add(stats: &mut ExecStats, rows: usize, sel: &SourceSelection) {
+/// Rows a selection skips, split by mechanism: `(ts search, index)`.
+/// Shared with mutation scans so `execute_with_stats` reports the same
+/// pruning signal UPDATE/DELETE get from SELECT's attribute machinery.
+fn selection_skipped(rows: usize, sel: &SourceSelection) -> (u64, u64) {
     let kept = sel.len();
     match sel {
-        SourceSelection::Range(_) => {
-            if kept < rows {
-                stats.rows_skipped_by_ts_search += (rows - kept) as u64;
-            }
-        }
+        SourceSelection::Range(_) => ((rows.saturating_sub(kept)) as u64, 0),
         SourceSelection::Positions(_) | SourceSelection::Ranges(_) => {
-            stats.rows_skipped_by_group_index += rows.saturating_sub(kept) as u64;
+            (0, (rows.saturating_sub(kept)) as u64)
         }
     }
+}
+
+/// Fold one selection into the scan statistics.
+fn attr_stats_add(stats: &mut ExecStats, rows: usize, sel: &SourceSelection) {
+    let (ts, index) = selection_skipped(rows, sel);
+    stats.rows_skipped_by_ts_search += ts;
+    stats.rows_skipped_by_group_index += index;
 }
 
 // ---------------------------------------------------------------------------
@@ -35563,6 +35915,67 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn mutation_tasks_expand_every_selection_variant_in_order() {
+        // A contiguous range splits into CHUNK_ROWS tasks in scan order.
+        let rows = CHUNK_ROWS * 2 + 7;
+        let range_sel = SourceSelection::Range(0..rows);
+        let tasks = mutation_tasks(&range_sel, rows);
+        assert_eq!(tasks.len(), 3);
+        let mut at = 0usize;
+        for task in &tasks {
+            let MutationTaskKind::Range(r) = &task.kind else {
+                panic!("range selection produced a positions task");
+            };
+            assert_eq!(r.start, at);
+            assert_eq!(r.end, (at + CHUNK_ROWS).min(rows));
+            at = r.end;
+        }
+        assert_eq!(at, rows);
+
+        // Several disjoint ranges keep their order and never overlap.
+        let sel = SourceSelection::Ranges(vec![3..9, 40..44]);
+        let tasks = mutation_tasks(&sel, 100);
+        let got: Vec<(usize, usize)> = tasks
+            .iter()
+            .map(|t| match &t.kind {
+                MutationTaskKind::Range(r) => (r.start, r.end),
+                MutationTaskKind::Positions(_) => panic!("unexpected positions"),
+            })
+            .collect();
+        assert_eq!(got, vec![(3, 9), (40, 44)]);
+
+        // Index positions are chunked, deduped order preserved.
+        let positions: Vec<u32> = (0..(CHUNK_ROWS + 5) as u32).collect();
+        let pos_sel = SourceSelection::Positions(positions.clone());
+        let tasks = mutation_tasks(&pos_sel, positions.len());
+        assert_eq!(tasks.len(), 2);
+        let first = match &tasks[0].kind {
+            MutationTaskKind::Positions(p) => p,
+            _ => panic!("positions selection produced a range"),
+        };
+        assert_eq!(first.len(), CHUNK_ROWS);
+        assert_eq!(first[0], 0);
+    }
+
+    #[test]
+    fn sequence_expressions_force_sequential_update_scan() {
+        let seq = Expr::Default;
+        assert!(expr_uses_sequence(&seq));
+        let lit = Expr::Literal(Value::Long(1));
+        assert!(!expr_uses_sequence(&lit));
+        let nested = Expr::Binary {
+            op: BinaryOp::Plus,
+            left: Box::new(lit),
+            right: Box::new(Expr::Cast {
+                expr: Box::new(seq),
+                target: SqlType::Long,
+            }),
+            ty: SqlType::Long,
+        };
+        assert!(expr_uses_sequence(&nested));
+    }
 
     #[test]
     fn delete_returning_limit_rejects_only_oversized_returning() {
