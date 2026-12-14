@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, ColumnData, ColumnDef, ColumnDefault, ColumnSlice,
     ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL,
-    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -2712,6 +2712,8 @@ pub(crate) enum RawScalar<'a> {
     OwnedText(String),
     /// Exact decimal (owned; expression/COPY-decoded values).
     Numeric(Decimal),
+    /// UUID/GUID (owned copy; 16 bytes).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl<'a> RawScalar<'a> {
@@ -2724,6 +2726,7 @@ impl<'a> RawScalar<'a> {
             Value::Text(s) => RawScalar::Text(s.as_str()),
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
+            Value::Uuid(u) => RawScalar::Uuid(*u),
         }
     }
 
@@ -2737,6 +2740,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Text(_) | RawScalar::OwnedText(_) => "text",
             RawScalar::Timestamp(_) => "timestamp",
             RawScalar::Numeric(_) => "numeric",
+            RawScalar::Uuid(_) => "uuid",
         }
     }
 
@@ -2760,6 +2764,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Text(s) => (*s).to_string(),
             RawScalar::OwnedText(s) => s.clone(),
             RawScalar::Numeric(d) => d.to_display_string(),
+            RawScalar::Uuid(u) => u.to_string(),
         }
     }
 }
@@ -2777,6 +2782,7 @@ fn default_raw_scalar(default: &ColumnDefault) -> RawScalar<'static> {
         ColumnDefault::Timestamp(ns) => RawScalar::Timestamp(*ns),
         ColumnDefault::Symbol(s) => RawScalar::OwnedText(s.clone()),
         ColumnDefault::Numeric(d) => RawScalar::Numeric(d.clone()),
+        ColumnDefault::Uuid(u) => RawScalar::Uuid(*u),
         // Serial defaults are allocated by `PartitionedColumns::push_row`
         // with the leader's sequence allocator; this fallback is never
         // used for a serial column (it could become a timestamp only if a
@@ -2826,6 +2832,7 @@ pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
         // definition use `empty_column_for_def`. This placeholder is
         // only reached for non-schema scratch columns.
         ColumnType::Numeric => ColumnData::Numeric8(Vec::new()),
+        ColumnType::Uuid => ColumnData::Uuid(Vec::new()),
     }
 }
 
@@ -2868,6 +2875,11 @@ fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
         RawScalar::Timestamp(_) => {
             return Err(Error::TypeError(
                 "cannot insert timestamp into NUMERIC column".into(),
+            ))
+        }
+        RawScalar::Uuid(_) => {
+            return Err(Error::TypeError(
+                "cannot insert uuid into NUMERIC column".into(),
             ))
         }
     })
@@ -3085,6 +3097,21 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
                 }
             }
         },
+        (ColumnType::Uuid, ColumnData::Uuid(out)) => match v {
+            RawScalar::Null => out.push(UUID_NULL),
+            RawScalar::Uuid(u) => out.push(u.checked()?),
+            RawScalar::Text(_) | RawScalar::OwnedText(_) => {
+                let t = v.as_str().unwrap_or_default().trim();
+                out.push(crate::uuid::Uuid::parse(t)?.checked()?);
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot insert {} into UUID column {:?}",
+                    other.kind(),
+                    def.name
+                )))
+            }
+        },
         _ => {
             return Err(Error::TypeError(format!(
                 "internal: column {:?} type mismatch in typed ingest",
@@ -3109,6 +3136,7 @@ fn column_len(col: &ColumnData) -> usize {
         ColumnData::Numeric8(v) => v.len(),
         ColumnData::Numeric16(v) => v.len(),
         ColumnData::NumericVar(v) => v.len(),
+        ColumnData::Uuid(v) => v.len(),
     }
 }
 
@@ -3126,6 +3154,7 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
         ColumnData::Numeric8(v) => v.truncate(len),
         ColumnData::Numeric16(v) => v.truncate(len),
         ColumnData::NumericVar(v) => v.truncate(len),
+        ColumnData::Uuid(v) => v.truncate(len),
     }
 }
 
@@ -3972,6 +4001,7 @@ fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
                 Some(Some(s)) => 5 + s.len(),
                 _ => 1,
             },
+            ColumnData::Uuid(_) => 16,
         };
     }
     total
@@ -4003,6 +4033,7 @@ fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<
             ColumnData::NumericVar(v) => {
                 ColumnData::NumericVar(v.get(start..end).unwrap_or(&[]).to_vec())
             }
+            ColumnData::Uuid(v) => ColumnData::Uuid(v.get(start..end).unwrap_or(&[]).to_vec()),
         })
         .collect()
 }
@@ -5222,6 +5253,7 @@ fn insert_returning_result(
                 scale: i32::from(def.scale()),
             }),
             ColumnData::NumericVar(v) => ChunkCol::Numeric(v),
+            ColumnData::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
         }));
     }
     let chunk = ChunkView {
@@ -6180,6 +6212,8 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
                 })?)
             } else if hint == Some(1700) {
                 RawScalar::Numeric(Decimal::parse(s.trim())?)
+            } else if hint == Some(2950) {
+                RawScalar::Uuid(crate::uuid::Uuid::parse(s.trim())?.checked()?)
             } else if hint == Some(OID_BOOL) {
                 match parse_bool_text(s) {
                     Some(b) => RawScalar::Bool(b),
@@ -6196,6 +6230,7 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
+        Value::Uuid(u) => RawScalar::Uuid(*u),
     })
 }
 
@@ -7763,6 +7798,8 @@ enum KeyVal {
     /// Canonical decimal key (`Decimal::canonical_key`): equal iff
     /// the values are equal (`1.0` and `1.00` share a key).
     Numeric(String),
+    /// 16-byte UUID key (GROUP BY / DISTINCT / joins).
+    Uuid(crate::uuid::Uuid),
 }
 
 impl KeyVal {
@@ -7779,6 +7816,7 @@ impl KeyVal {
             Value::Text(s) => KeyVal::Text(s.clone()),
             Value::Timestamp(ns) => KeyVal::Timestamp(*ns),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
+            Value::Uuid(u) => KeyVal::Uuid(*u),
         }
     }
 }
@@ -10386,8 +10424,11 @@ impl KeyCol<'_> {
                     }
                 }
                 ScalarRef::Text(_) => None,
-                // Numeric keys decline the packed-gid fast path.
-                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => None,
+                // Numeric/UUID keys decline the packed-gid fast path.
+                ScalarRef::Numeric8(..)
+                | ScalarRef::Numeric16(..)
+                | ScalarRef::Decimal(_)
+                | ScalarRef::Uuid(_) => None,
             },
         }
     }
@@ -10815,7 +10856,7 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan
         .group_by
         .iter()
-        .any(|e| matches!(e.ty(), SqlType::Numeric(_)))
+        .any(|e| matches!(e.ty(), SqlType::Numeric(_) | SqlType::Uuid))
     {
         return AggMode::Generic;
     }
@@ -12232,6 +12273,11 @@ fn vector_to_result_column(
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
+        Vector::UuidSlice(s) => {
+            ResultColumn::Uuid(s.iter().map(|&u| (!u.is_null()).then_some(u)).collect())
+        }
+        Vector::UuidVec(s) => ResultColumn::Uuid(s.clone()),
+        Vector::UuidOptSlice(s) => ResultColumn::Uuid(s.to_vec()),
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
@@ -12242,6 +12288,7 @@ fn vector_to_result_column(
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Numeric(_), SqlType::Numeric(_)) => true,
+        (ResultColumn::Uuid(_), SqlType::Uuid) => true,
         (ResultColumn::Text(_), _) => expected_text,
         (ResultColumn::Symbol { .. }, _) => expected_text,
         _ => false,
@@ -12350,6 +12397,15 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             for (i, x) in v.iter().enumerate() {
                 if mask.get(i).copied().unwrap_or(false) {
                     out.push(x.clone());
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Uuid(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, &x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(x);
                 }
             }
             *v = out;
@@ -12569,6 +12625,11 @@ fn gather_result_columns(
                     .map(|&p| b.get(p as usize).cloned().flatten())
                     .collect(),
             ),
+            ResultColumn::Uuid(b) => ResultColumn::Uuid(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
             ResultColumn::Symbol { ids, symbols, len } => ResultColumn::Symbol {
                 ids: perm
                     .iter()
@@ -12601,6 +12662,7 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
             RC::Float(v) => RC::Float(v[start..end].to_vec()),
             RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
             RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
+            RC::Uuid(v) => RC::Uuid(v[start..end].to_vec()),
             RC::Text(v) => RC::Text(v[start..end].to_vec()),
             RC::Symbol { ids, symbols, len } => RC::Symbol {
                 ids: ids[start..end].to_vec(),
@@ -12693,6 +12755,14 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                 }
             }
             ResultColumn::Numeric(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Uuid(v) => {
                 if offset > 0 {
                     v.drain(0..offset.min(v.len()));
                 }
@@ -13978,6 +14048,7 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
                 SqlType::Symbol | SqlType::Text | SqlType::Null
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
+            | (RelCol::Uuid(_), SqlType::Uuid)
     )
 }
 
@@ -14052,6 +14123,7 @@ fn relcol_to_result_column(
         (RelCol::Numeric(v), SqlType::Numeric(_)) => {
             ResultColumn::Numeric(v[..n.min(v.len())].to_vec())
         }
+        (RelCol::Uuid(v), SqlType::Uuid) => ResultColumn::Uuid(v[..n.min(v.len())].to_vec()),
         _ => return None,
     })
 }
@@ -14121,6 +14193,11 @@ fn relcol_key_cmp(
                 _ => Ordering::Equal,
             };
             (va.is_none(), vb.is_none(), ord)
+        }
+        RelCol::Uuid(v) => {
+            let va = v.get(a).copied().flatten();
+            let vb = v.get(b).copied().flatten();
+            (va.is_none(), vb.is_none(), va.cmp(&vb))
         }
     };
     let nulls_first = item.nulls_first.unwrap_or(item.desc);
@@ -14686,6 +14763,14 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
+        SqlType::Uuid => RelCol::Uuid(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Uuid(u) => Some(*u),
+                    _ => None,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -14806,6 +14891,11 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 };
             }
         }
+        RelCol::Uuid(o) => {
+            if let Some(slot) = o.get_mut(row) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -14839,6 +14929,7 @@ impl WinCol<'_> {
             RelCol::Bool(v) => Some(WinCol::B(v)),
             RelCol::Text(_) => None,
             RelCol::Numeric(_) => None,
+            RelCol::Uuid(_) => None,
         }
     }
 
@@ -16955,6 +17046,15 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<String>>>>()
             .map(ResultColumn::Text),
+        SqlType::Uuid => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Uuid(u)) => Some(Some(*u)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<crate::uuid::Uuid>>>>()
+            .map(ResultColumn::Uuid),
     }
 }
 
@@ -17255,7 +17355,8 @@ fn parted_direct_agg(
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
         Some(ColumnSlice::Numeric8 { .. })
         | Some(ColumnSlice::Numeric16 { .. })
-        | Some(ColumnSlice::NumericVar { .. }) => RunView::None,
+        | Some(ColumnSlice::NumericVar { .. })
+        | Some(ColumnSlice::Uuid(_)) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -19034,6 +19135,7 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
         ),
         // No zero-copy stride: prefetch is a no-op for the var tier.
         ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
+        ColumnSlice::Uuid(v) => (v.len(), v.as_ptr().cast::<u8>(), 16),
     };
     if pos < len {
         // SAFETY: `pos` is in bounds for the borrowed slice, so
@@ -19972,6 +20074,7 @@ enum RelCol {
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
 impl RelCol {
@@ -19990,6 +20093,7 @@ impl RelCol {
             SqlType::Timestamp => RelCol::Timestamp(Vec::new()),
             SqlType::Text => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
+            SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
     }
 
@@ -20003,6 +20107,7 @@ impl RelCol {
             RelCol::Timestamp(v) => v.resize(v.len() + count, i64::MIN),
             RelCol::Text(v) => v.resize(v.len() + count, None),
             RelCol::Numeric(v) => v.resize(v.len() + count, None),
+            RelCol::Uuid(v) => v.resize(v.len() + count, None),
         }
     }
 
@@ -20042,6 +20147,11 @@ impl RelCol {
             RelCol::Numeric(v) => RelCol::Numeric(
                 idxs.iter()
                     .map(|o| o.and_then(|i| v.get(i).cloned().flatten()))
+                    .collect(),
+            ),
+            RelCol::Uuid(v) => RelCol::Uuid(
+                idxs.iter()
+                    .map(|o| o.and_then(|i| v.get(i).copied().flatten()))
                     .collect(),
             ),
         }
@@ -20096,6 +20206,8 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Numeric(v), Value::Long(x)) => v.push(Some(Decimal::from_i64(x))),
                 (RelCol::Numeric(v), Value::Float(f)) => v.push(Some(Decimal::from_f64(f))),
                 (RelCol::Numeric(v), _) => v.push(None),
+                (RelCol::Uuid(v), Value::Uuid(u)) => v.push(Some(u)),
+                (RelCol::Uuid(v), _) => v.push(None),
             }
         }
     }
@@ -20142,6 +20254,7 @@ fn relation_chunk<'a>(
             RelCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(clamp(v, &range))),
             RelCol::Text(v) => ChunkCol::Text(clamp(v, &range)),
             RelCol::Numeric(v) => ChunkCol::Numeric(clamp(v, &range)),
+            RelCol::Uuid(v) => ChunkCol::Uuid(clamp(v, &range)),
         }));
     }
     ChunkView {
@@ -20297,6 +20410,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
         ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+        ColumnSlice::Uuid(v) => v.len(),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
     match (&mut *col, slice) {
@@ -20408,6 +20522,14 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
                     }
+                }
+            }
+        }
+        (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => {
+            let m = mask.unwrap_or(&[]);
+            for (i, &u) in v.iter().enumerate() {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push((!u.is_null()).then_some(u));
                 }
             }
         }
@@ -20686,6 +20808,7 @@ fn materialize_table(
                         ColumnSlice::NumericVar { offsets, blob } => {
                             ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
+                        ColumnSlice::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
                     });
                 }
                 let chunk = ChunkView {
@@ -21131,6 +21254,8 @@ enum JoinKey {
     S(u32),
     /// Resolved text (cross-dictionary symbol/text joins).
     T(String),
+    /// UUID/GUID (16 bytes; hashed to a word for join probing).
+    Uuid(crate::uuid::Uuid),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21140,6 +21265,7 @@ enum KeyMode {
     BoolK,
     SymRaw,
     Str,
+    Uuid,
 }
 
 fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
@@ -21147,6 +21273,7 @@ fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
         (RelCol::Symbol(_), RelCol::Symbol(_)) => KeyMode::SymRaw,
         (RelCol::Bool(_), RelCol::Bool(_)) => KeyMode::BoolK,
         (RelCol::Float(_), _) | (_, RelCol::Float(_)) => KeyMode::F64,
+        (RelCol::Uuid(_), RelCol::Uuid(_)) => KeyMode::Uuid,
         (RelCol::Long(_), RelCol::Long(_))
         | (RelCol::Timestamp(_), RelCol::Timestamp(_))
         | (RelCol::Long(_), RelCol::Timestamp(_))
@@ -21161,6 +21288,8 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::F64
     } else if l == SqlType::Bool && r == SqlType::Bool {
         KeyMode::BoolK
+    } else if l == SqlType::Uuid && r == SqlType::Uuid {
+        KeyMode::Uuid
     } else if (l == SqlType::Symbol || l == SqlType::Text)
         && (r == SqlType::Symbol || r == SqlType::Text)
     {
@@ -21270,6 +21399,11 @@ fn extract_col_keys(
                         .map(|o| o.as_ref().map(|s| JoinKey::T(s.clone())))
                         .collect(),
                 ),
+                (RelCol::Uuid(v), KeyMode::Uuid) => Some(
+                    v.iter()
+                        .map(|o| (*o).and_then(|u| (!u.is_null()).then_some(JoinKey::Uuid(u))))
+                        .collect(),
+                ),
                 _ => None,
             };
             if let Some(v) = fast {
@@ -21305,6 +21439,7 @@ fn extract_col_keys(
                 (KeyMode::SymRaw, super::expr::ScalarRef::Symbol(idx)) => {
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
+                (KeyMode::Uuid, super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
                 (KeyMode::Str, super::expr::ScalarRef::Text(s)) => Some(JoinKey::T(s.to_string())),
                 (KeyMode::Str, super::expr::ScalarRef::Symbol(idx)) => {
                     if idx == SYMBOL_NULL {
@@ -21714,6 +21849,7 @@ fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
         }
         (SqlType::Long | SqlType::Timestamp, RelCol::Float(_)) => KeyMode::F64,
         (SqlType::Float, RelCol::Long(_) | RelCol::Timestamp(_)) => KeyMode::F64,
+        (SqlType::Uuid, RelCol::Uuid(_)) => KeyMode::Uuid,
         _ => return None,
     })
 }
@@ -21723,6 +21859,13 @@ fn stream_hash_bytes(s: &str) -> u64 {
     let mut h = FxHasher::default();
     h.write(s.as_bytes());
     h.add(s.len() as u64);
+    h.finish()
+}
+
+fn stream_hash_raw(bytes: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(bytes);
+    h.add(bytes.len() as u64);
     h.finish()
 }
 
@@ -21772,6 +21915,10 @@ fn rel_key_word(col: &RelCol, row: usize, mode: KeyMode, dict: &SymSnapshot) -> 
             f64_key_word(x)
         }
         (RelCol::Bool(v), KeyMode::BoolK) => u64::from(v.get(row).copied().flatten()?),
+        (RelCol::Uuid(v), KeyMode::Uuid) => {
+            let u = v.get(row).copied().flatten()?;
+            stream_hash_raw(u.as_bytes())
+        }
         (RelCol::Symbol(v), KeyMode::SymRaw) => {
             let x = *v.get(row)?;
             if x == SYMBOL_NULL {
@@ -21973,6 +22120,7 @@ enum GatheredCol {
     Timestamp(Vec<i64>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
 impl GatheredCol {
@@ -21984,6 +22132,7 @@ impl GatheredCol {
             SqlType::Timestamp => GatheredCol::Timestamp(vec![i64::MIN; n]),
             SqlType::Text => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
+            SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
             SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null => {
                 GatheredCol::Long(vec![LONG_NULL; n])
@@ -22001,6 +22150,7 @@ impl GatheredCol {
             GatheredCol::Timestamp(v) => ChunkCol::Storage(ColumnSlice::Timestamp(v)),
             GatheredCol::Text(v) => ChunkCol::Text(v),
             GatheredCol::Numeric(v) => ChunkCol::Numeric(v),
+            GatheredCol::Uuid(v) => ChunkCol::Uuid(v),
         }
     }
 }
@@ -22091,6 +22241,16 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| var_decimal_at(offsets, blob, i as usize))
                 .collect(),
         ),
+        ColumnSlice::Uuid(v) => GatheredCol::Uuid(
+            positions
+                .iter()
+                .map(|&i| {
+                    v.get(i as usize)
+                        .copied()
+                        .and_then(|u| (!u.is_null()).then_some(u))
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -22138,6 +22298,11 @@ fn gather_build_col(col: &RelCol, rows: &[u32]) -> GatheredCol {
                 .map(|&i| at(i).and_then(|r| v.get(r).cloned().flatten()))
                 .collect(),
         ),
+        RelCol::Uuid(v) => GatheredCol::Uuid(
+            rows.iter()
+                .map(|&i| at(i).and_then(|r| v.get(r).copied().flatten()))
+                .collect(),
+        ),
     }
 }
 
@@ -22177,6 +22342,12 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
             (0..n.min(offsets.len().saturating_sub(1)))
                 .map(|i| var_decimal_at(offsets, blob, i))
+                .collect(),
+        ),
+        ColumnSlice::Uuid(v) => GatheredCol::Uuid(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&u| (!u.is_null()).then_some(u))
                 .collect(),
         ),
     }
@@ -22277,6 +22448,8 @@ enum ProbeCol<'a> {
     ShortF(&'a [i16]),
     IntF(&'a [i32]),
     RealF(&'a [f32]),
+    /// UUID/GUID storage (hashed from the 16 raw bytes).
+    Uuid(&'a [crate::uuid::Uuid]),
     None,
 }
 
@@ -22355,6 +22528,13 @@ impl ProbeCol<'_> {
                 }
                 f64_key_word(x as f64)
             }
+            ProbeCol::Uuid(v) => {
+                let u = *v.get(pos)?;
+                if u.is_null() {
+                    return None;
+                }
+                stream_hash_raw(u.as_bytes())
+            }
             ProbeCol::None => return None,
         })
     }
@@ -22398,6 +22578,7 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
         (ColumnSlice::Short(v), KeyMode::F64) => ProbeCol::ShortF(v),
         (ColumnSlice::Int(v), KeyMode::F64) => ProbeCol::IntF(v),
         (ColumnSlice::Real(v), KeyMode::F64) => ProbeCol::RealF(v),
+        (ColumnSlice::Uuid(v), KeyMode::Uuid) => ProbeCol::Uuid(v),
         _ => ProbeCol::None,
     }
 }
@@ -22778,6 +22959,12 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
             .flatten()
             .map(Value::Numeric)
             .unwrap_or(Value::Null),
+        RelCol::Uuid(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(Value::Uuid)
+            .unwrap_or(Value::Null),
     }
 }
 
@@ -22818,6 +23005,11 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
+            v.get(pos)
+                .copied()
+                .and_then(|u| (!u.is_null()).then_some(u)),
+        ),
         _ => col.extend_nulls(1),
     }
 }
@@ -22841,6 +23033,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
+        (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
         _ => {
             let n = match g {
                 GatheredCol::Bool(v) => v.len(),
@@ -22851,6 +23044,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
                 GatheredCol::Timestamp(v) => v.len(),
                 GatheredCol::Text(v) => v.len(),
                 GatheredCol::Numeric(v) => v.len(),
+                GatheredCol::Uuid(v) => v.len(),
             };
             col.extend_nulls(n);
         }
@@ -22877,6 +23071,7 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
+        (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
     }
 }
@@ -24663,6 +24858,10 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
             _ => out.push(i64::MIN),
         },
         GatheredCol::Text(out) => out.push(None),
+        GatheredCol::Uuid(out) => match slice {
+            Some(ColumnSlice::Uuid(v)) => out.push(v.get(pos).copied().filter(|u| !u.is_null())),
+            _ => out.push(None),
+        },
         GatheredCol::Numeric(out) => {
             let v = match slice {
                 Some(ColumnSlice::Numeric8 { coeff, scale }) => coeff

@@ -329,8 +329,9 @@ representation for `p > 38` and unconstrained columns), `.repl_state`
 fields such as `synced_seq` and `needs_snapshot`, `.seq` sequence
 high-water files, `.deleted` pointers / bitmaps and `.layout`
 descriptors, new WAL record kinds (DELETE commit 17, sequence
-allocation 18, explicit `setval` 19) and numeric data tags (8–10),
-cluster generations, and Raft state. A data directory is
+allocation 18, explicit `setval` 19), numeric data tags (8–10) and
+the UUID column data tag 12 (replication protocol v4; older peers are
+refused at handshake), cluster generations, and Raft state. A data directory is
 **not** version-stamped as a whole; the rules below come from each
 reader accepting the older spellings of every file it opens.
 
@@ -348,10 +349,11 @@ reader accepting the older spellings of every file it opens.
 1. Stop **every** node and gateway (and any admin client). Live
    mixed-version replication is not supported: v2 peers silently
    skipped WAL records they could not decode and drifted apart while
-   still ACKing progress, so the transport now bumps to protocol v3
-   and refuses a v2 peer at the handshake with an error naming the
-   expected version. A refusal is deliberate — do not "work around"
-   it by running mixed versions.
+   still ACKing progress, and v3 peers cannot decode the UUID column
+   data tag 12 or default schema tag 11, so the transport now bumps to
+   protocol v4 and refuses an older peer at the handshake with an error
+   naming the expected version. A refusal is deliberate — do not
+   "work around" it by running mixed versions.
 2. Upgrade all binaries to the same build.
 3. Start the nodes. Each node opens its existing data directory as-is;
    there is no migration step, no format conversion and no data copy.

@@ -229,6 +229,7 @@ spellings stay as aliases for the 8-byte types:
 | `DOUBLE` (`DOUBLE PRECISION`, `FLOAT`, `FLOAT8`) | 8 B IEEE float | NaN |
 | `NUMERIC(p,s)` / `DECIMAL(p,s)` | 8 B for `p ≤ 18`, 16 B for `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained | NULL is a zero-length blob |
 | `TIMESTAMP` | 8 B ns | least `i64` |
+| `UUID` (`GUID`) | 16 B | all-zero GUID |
 | `SYMBOL` / `VARCHAR` / `TEXT` | 4 B dictionary index | `u32::MAX` |
 
 Writing a type's minimum value into a column is a `22003` overflow
@@ -375,6 +376,30 @@ PostgreSQL-compatible details and deviations:
   semantics. A failed statement therefore leaves a gap, not a reusable id.
   `setval` is replayed in log order (an explicit operator action may lower
   the high-water).
+
+## UUID / GUID
+
+`UUID` (also spelled `GUID`) is a fixed 16-byte column, useful for order
+and trade IDs. It uses PostgreSQL OID 2950 on the wire, so psycopg and
+psql decode it as a native `uuid`. Text values use the canonical
+`8-4-4-4-12` lowercase form (other PostgreSQL spellings are accepted on
+input); generated values are version-4 UUIDs:
+
+```sql
+CREATE TABLE orders (ts TIMESTAMP, id UUID DEFAULT gen_random_uuid(), note SYMBOL);
+INSERT INTO orders (ts, note) VALUES
+  ('2026-12-11 10:00:00', 'a'),
+  ('2026-12-11 10:01:00', NULL);
+SELECT id IS NULL AS is_null, note FROM orders ORDER BY ts;
+```
+
+In keeping with the project's in-band-sentinel convention (and kdb+),
+the **all-zero GUID** is the NULL sentinel: SQL `NULL` is stored as all
+zeros and reads back as `NULL`. This is a deliberate deviation from
+PostgreSQL, where all zeros is an ordinary valid UUID; a genuine all-zero
+value on any write path is rejected with `22003` rather than silently
+turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
+full rationale, the replication protocol v4 bump, and the executor notes.
 
 ## Altering a table
 
@@ -892,8 +917,8 @@ WAL/transport formats, snapshots, ack modes — are in
 [`docs/REPLICATION.md`](REPLICATION.md).
 
 All nodes share one long random cluster secret (mutual HMAC
-authentication, protocol v3; every node, gateway and admin client must
-speak protocol v3 — there is no rolling upgrade from v2 or v1):
+authentication, protocol v4; every node, gateway and admin client must
+speak protocol v4 — there is no rolling upgrade from v3, v2 or v1):
 
 ```sh
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
@@ -1164,7 +1189,7 @@ each verified against the code/tests on this branch:
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
-- **Replication/Raft specifics:** protocol v3 is a stop-all upgrade
+- **Replication/Raft specifics:** protocol v4 is a stop-all upgrade
   (no rolling compatibility); without a cluster secret, replication is
   loopback-only corruption detection, not authentication. Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and

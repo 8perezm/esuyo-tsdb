@@ -1320,6 +1320,7 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Numeric(_) => Type::NUMERIC,
+        SqlType::Uuid => Type::UUID,
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -1336,6 +1337,7 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Float => 8,
         SqlType::Symbol | SqlType::Text | SqlType::Null | SqlType::Numeric(_) => -1,
         SqlType::Timestamp => 8,
+        SqlType::Uuid => 16,
     }
 }
 
@@ -1370,6 +1372,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
                 crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
                 crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
+                crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
             };
             let name = rs
                 .column_names
@@ -1603,6 +1606,7 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
                 buf.put_i64(us);
             }
             Value::Numeric(d) => buf.put_slice(&d.to_pg_binary()),
+            Value::Uuid(u) => buf.put_slice(u.as_bytes()),
         }
     } else {
         // Byte-identical to the old `value.to_text()` route (NaN float
@@ -1616,6 +1620,8 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns),
             Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
+            Value::Uuid(u) if u.is_null() => is_null = true,
+            Value::Uuid(u) => buf.put_slice(u.to_string().as_bytes()),
         }
     }
     if !is_null {
@@ -1795,6 +1801,10 @@ fn encode_field_from_column(
                     _ => is_null = true,
                 }
             }
+            crate::ResultColumn::Uuid(v) => match v.get(row_idx).copied().flatten() {
+                Some(u) => buf.put_slice(u.as_bytes()),
+                None => is_null = true,
+            },
         }
     } else {
         match col {
@@ -1838,6 +1848,10 @@ fn encode_field_from_column(
             crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
                 Some(Some(d)) => buf.put_slice(d.to_display_string().as_bytes()),
                 _ => is_null = true,
+            },
+            crate::ResultColumn::Uuid(v) => match v.get(row_idx).copied().flatten() {
+                Some(u) => buf.put_slice(u.to_string().as_bytes()),
+                None => is_null = true,
             },
         }
     }
@@ -2048,6 +2062,11 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
         1700 => Ok(Value::Numeric(
             crate::Decimal::from_pg_binary(bytes).map_err(|e| param_error(e.to_string()))?,
         )),
+        2950 => Ok(Value::Uuid(
+            crate::uuid::Uuid::from_binary(bytes)
+                .and_then(|u| u.checked())
+                .map_err(|e| param_error(e.to_string()))?,
+        )),
         _ => {
             let text = String::from_utf8(bytes.to_vec())
                 .map_err(|_| param_error("invalid UTF-8 in text parameter".to_string()))?;
@@ -2092,6 +2111,11 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
         ),
         Some(1700) => Value::Numeric(
             crate::Decimal::parse(text.trim()).map_err(|e| err_info("22P02", e.to_string()))?,
+        ),
+        Some(2950) => Value::Uuid(
+            crate::uuid::Uuid::parse(text.trim())
+                .and_then(|u| u.checked())
+                .map_err(|e| err_info("22P02", e.to_string()))?,
         ),
         Some(1114) | Some(1184) | Some(1082) => Value::Timestamp(
             crate::sql::value::parse_timestamp_ns(text).map_err(|_| bad("timestamp"))?,
@@ -2511,6 +2535,7 @@ fn estimate_result_set_bytes(rs: &ResultSet) -> u64 {
                 })
                 .sum(),
             RC::Symbol { ids, .. } => ids.len() as u64 * std::mem::size_of::<Option<u32>>() as u64,
+            RC::Uuid(_) => n * std::mem::size_of::<Option<crate::uuid::Uuid>>() as u64,
         };
     }
     bytes
@@ -2537,6 +2562,7 @@ fn fields_from_select_plan(
                 SqlType::Numeric(_) => (Type::NUMERIC, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
+                SqlType::Uuid => (Type::UUID, 16),
             };
             let typmod = match ty {
                 SqlType::Numeric(tm) => tm,
@@ -3717,6 +3743,7 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
                 SqlType::Timestamp => (ColumnType::Timestamp, -1),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
+                SqlType::Uuid => (ColumnType::Uuid, -1),
             };
             ColumnDef {
                 name,
@@ -6404,6 +6431,10 @@ mod tests {
                     Some(Some(d)) => buf.put_slice(&d.to_pg_binary()),
                     _ => is_null = true,
                 },
+                crate::ResultColumn::Uuid(v) => match v.get(row_idx) {
+                    Some(Some(u)) => buf.put_slice(u.as_bytes()),
+                    _ => is_null = true,
+                },
             }
         } else if let crate::ResultColumn::Real(v) = col {
             match v.get(row_idx).copied().flatten() {
@@ -6444,6 +6475,7 @@ mod tests {
                     let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                     buf.put_i64(us);
                 }
+                Value::Uuid(u) => buf.put_slice(u.as_bytes()),
             }
         } else {
             match value.to_text() {
