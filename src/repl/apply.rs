@@ -247,7 +247,40 @@ impl crate::Engine {
             }
         }
         for (handle, targets) in &groups {
-            handle.publish_visible_batch(targets);
+            handle.publish_visible_batch_at(targets, record.seq);
+        }
+        // Subscription cursor horizon for non-data records: a LIVE
+        // subscriber starts at the handle's publish_seq, so schema/meta
+        // records must advance it to their own seq — otherwise a
+        // resubscribe after ALTER/RENAME/CREATE replays the WAL from
+        // seq 0 (duplicated rows, then a spurious invalidation when
+        // the producer reaches the alter record that is already
+        // behind it). Advancing is coherence-safe: every data commit
+        // at seq <= record.seq has already been published above.
+        {
+            fn meta_tables<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
+                match kind {
+                    RecordKind::CreateTable { name, .. } => out.push(name),
+                    RecordKind::AlterTable { table, .. }
+                    | RecordKind::RepairPartitions { table, .. }
+                    | RecordKind::SealPartition { table, .. }
+                    | RecordKind::ClosePartition { table, .. } => out.push(table),
+                    RecordKind::RenameTable { new_name, .. } => out.push(new_name),
+                    RecordKind::Batch { entries } => {
+                        for e in entries {
+                            meta_tables(e, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut meta: Vec<&str> = Vec::new();
+            meta_tables(&record.kind, &mut meta);
+            for name in meta {
+                if let Ok(handle) = self.lookup_table(name) {
+                    handle.advance_publish_seq(record.seq);
+                }
+            }
         }
         if let Some(s) = &state {
             s.set_term(record.term).ok();
@@ -1005,7 +1038,7 @@ impl crate::Engine {
             crate::sql::exec::DELETE_FAULT_BEFORE_APPLY_PUBLISH,
         )?;
         if !targets.is_empty() {
-            handle.publish_deleted_batch(&targets);
+            handle.publish_deleted_batch_at(&targets, record_seq);
             for (part_root, prev_txid) in superseded {
                 let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
             }
@@ -1120,7 +1153,8 @@ impl crate::Engine {
                 | ColumnData::Numeric8(_)
                 | ColumnData::Numeric16(_)
                 | ColumnData::NumericVar(_)
-                | ColumnData::Timestamp(_) => {}
+                | ColumnData::Timestamp(_)
+                | ColumnData::Uuid(_) => {}
                 ColumnData::Symbol(_) => {
                     return Err(Error::CorruptLog(
                         "Append carries raw symbol indexes; refusing".into(),
@@ -2625,6 +2659,8 @@ enum CellKey {
     /// Variable-tier numeric value, canonicalised to a value-key
     /// string (unbounded coefficients do not fit `i128`).
     NumericBig(Option<String>),
+    /// UUID raw bytes (`None` = the all-zero NULL sentinel).
+    Uuid(Option<crate::uuid::Uuid>),
 }
 
 /// Canonical bits for a float cell: all NaNs (the float NULL) collapse
@@ -2740,6 +2776,10 @@ fn record_row_keys(
                         .ok_or_else(|| missing_cell(ci, r))?;
                     sym_cell_key(*idx)
                 }
+                ColumnData::Uuid(v) => v
+                    .get(r)
+                    .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u)))
+                    .ok_or_else(|| missing_cell(ci, r))?,
             };
             row.push(key);
         }
@@ -2772,6 +2812,9 @@ fn mem_cell_key(col: &MemColumn, row: usize) -> Result<CellKey> {
         MemColumn::NumericVar { values, .. } => values
             .get(row)
             .map(|d| CellKey::NumericBig(d.as_ref().map(|x| x.canonical_key()))),
+        MemColumn::Uuid(v) => v
+            .get(row)
+            .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }
@@ -2811,6 +2854,9 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
             };
             Some(CellKey::NumericBig(d.map(|x| x.canonical_key())))
         }
+        ColumnSlice::Uuid(v) => v
+            .get(row)
+            .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u))),
     };
     key.ok_or_else(|| missing_cell(0, row))
 }

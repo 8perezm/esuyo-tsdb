@@ -384,3 +384,90 @@ fn varnum_column_background_build_and_late_tail() {
         "late varnum row must be visible as tail"
     );
 }
+
+/// ASOF JOIN and WINDOW JOIN reading a clustered table while its
+/// background seal build is parked before publish: the joins acquire
+/// grouped snapshots against the pre-publish generation (plus the
+/// visible rollover tail), and the results must match the oracle
+/// exactly — and match again after the publish lands. A torn
+/// snapshot (mixed generation/watermark) would show up as a wrong
+/// or missing row on one side of the pause.
+#[test]
+fn asof_and_window_join_across_paused_seal_publish() {
+    let _g = hook_lock();
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = open(dir.path());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create t");
+    engine
+        .execute("CREATE TABLE q (ts TIMESTAMP, sym SYMBOL, bid DOUBLE)")
+        .expect("create q");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-10 10:00:00', 'AAA', 1.0), \
+             ('2026-12-10 10:00:00', 'BBB', 3.0), \
+             ('2026-12-10 10:05:00', 'AAA', 2.0)",
+        )
+        .expect("seed t day 10");
+    engine
+        .execute(
+            "INSERT INTO q VALUES ('2026-12-10 09:59:00', 'AAA', 10.0), \
+             ('2026-12-10 09:59:00', 'BBB', 30.0), \
+             ('2026-12-10 10:04:00', 'AAA', 20.0)",
+        )
+        .expect("seed q");
+    let asof_sql = "SELECT t.sym, q.bid FROM t ASOF JOIN q \
+                    ON (t.sym = q.sym) ORDER BY t.ts, t.sym";
+    let wj_sql = "SELECT t.sym, count(q.bid) FROM t WINDOW JOIN q \
+                  ON (t.sym = q.sym) \
+                  RANGE BETWEEN 1h PRECEDING AND 1h FOLLOWING WJ ORDER BY t.sym";
+    let text = |sql: &str| match engine.execute(sql).expect("join query") {
+        esuyo_tsdb::QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    // Day-10-only oracle (before the rollover tail exists).
+    let asof_day10 = text(asof_sql);
+    assert_eq!(
+        asof_day10,
+        vec![
+            vec![Some("AAA".into()), Some("10".into())],
+            vec![Some("BBB".into()), Some("30".into())],
+            vec![Some("AAA".into()), Some("20".into())],
+        ]
+    );
+    let wj_day10 = text(wj_sql);
+
+    bg_seal::set_pause(2);
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'CCC', 4.0)")
+        .expect("rollover insert");
+    assert!(
+        bg_seal::wait_pause(2, Duration::from_secs(10)),
+        "worker must park after the day-10 build, before publish"
+    );
+    // Publish pending: joins see the pre-seal generation plus the
+    // visible day-11 tail row (CCC has no quote -> None bid).
+    let asof_during = text(asof_sql);
+    let wj_during = text(wj_sql);
+    bg_seal::release_pause();
+    wait(dir.path(), "2026.12.10");
+    let asof_after = text(asof_sql);
+    let wj_after = text(wj_sql);
+
+    let mut expected = asof_day10;
+    expected.push(vec![Some("CCC".into()), None]);
+    assert_eq!(
+        asof_during, expected,
+        "ASOF during parked publish must read a coherent generation"
+    );
+    assert_eq!(asof_after, expected, "ASOF after publish must match");
+    assert_eq!(
+        wj_during, wj_after,
+        "WINDOW JOIN must not change across the generation swap"
+    );
+    assert_ne!(
+        wj_during, wj_day10,
+        "WINDOW JOIN must see the visible rollover tail row"
+    );
+}

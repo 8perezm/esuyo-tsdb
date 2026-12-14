@@ -95,9 +95,12 @@ sanitised to `[a-z0-9_-]` before rendering.
   frontend layer. `COPY FROM` is recorded at `CopyDone` with the
   committed row count and the time since `COPY` started. Simple
   single-table `SELECT`s over disk tables and streamable `COPY TO`
-  bypass the engine `execute` path and are **not** currently added to
-  `esuyo_statements_total`; non-streamable `COPY TO` still runs an
-  engine `SELECT` and is counted as one. Pipelined `executemany`
+  do bypass the engine `execute` path, but their response stream
+  records one statement when it finishes — as a success, or as an
+  error when it surfaces a cancel/timeout — so they are counted in
+  `esuyo_statements_total` and the latency histogram exactly like
+  the materialised routes. Non-streamable `COPY TO` still runs an
+  engine `SELECT` and is counted as one there. Pipelined `executemany`
   batches coalesced by the frontend's deferred-insert fast path also
   bypass the per-statement recorder and are under-counted. Replication
   follower-apply work is not counted as client statements.
@@ -329,8 +332,9 @@ representation for `p > 38` and unconstrained columns), `.repl_state`
 fields such as `synced_seq` and `needs_snapshot`, `.seq` sequence
 high-water files, `.deleted` pointers / bitmaps and `.layout`
 descriptors, new WAL record kinds (DELETE commit 17, sequence
-allocation 18, explicit `setval` 19) and numeric data tags (8–10),
-cluster generations, and Raft state. A data directory is
+allocation 18, explicit `setval` 19), numeric data tags (8–10) and
+the UUID column data tag 12 (replication protocol v4; older peers are
+refused at handshake), cluster generations, and Raft state. A data directory is
 **not** version-stamped as a whole; the rules below come from each
 reader accepting the older spellings of every file it opens.
 
@@ -348,10 +352,11 @@ reader accepting the older spellings of every file it opens.
 1. Stop **every** node and gateway (and any admin client). Live
    mixed-version replication is not supported: v2 peers silently
    skipped WAL records they could not decode and drifted apart while
-   still ACKing progress, so the transport now bumps to protocol v3
-   and refuses a v2 peer at the handshake with an error naming the
-   expected version. A refusal is deliberate — do not "work around"
-   it by running mixed versions.
+   still ACKing progress, and v3 peers cannot decode the UUID column
+   data tag 12 or default schema tag 11, so the transport now bumps to
+   protocol v4 and refuses an older peer at the handshake with an error
+   naming the expected version. A refusal is deliberate — do not
+   "work around" it by running mixed versions.
 2. Upgrade all binaries to the same build.
 3. Start the nodes. Each node opens its existing data directory as-is;
    there is no migration step, no format conversion and no data copy.
@@ -402,6 +407,40 @@ Backups taken by a new build restore only into a new build. When
 replicating, upgrade the whole cluster at once; a single old peer
 will be refused until it is upgraded.
 
+### Serial sequences: gaps are normal (no gapless mode)
+
+A `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` column is backed by an owned
+sequence whose durable high-water lives in `<data-root>/.seq` (design
+`NUMERIC-TYPES.md` §10, decision D7). The leader allocates in blocks of
+**1024**: reserving a block advances the persisted high-water and fsyncs
+`.seq` (temp file + fsync + rename + parent-dir sync) **before** any value
+from that block is handed to a client. WAL `SeqAlloc` records then apply
+with absolute max-set semantics. Consequences for operators:
+
+- **Gaps are expected, not corruption.** An aborted statement, a crash, a
+  restart, a promoted follower, or simply reaching the end of a 1024-value
+  block discards that block's unused tail. PostgreSQL also permits gaps;
+  because our block size is fixed, a small insert wastes up to 1023 ids on
+  the first write, which is a larger gap than PG's default per-session
+  sequence cache. There is no gapless mode.
+- **Ids are never reused.** On restart the leader resumes from the
+  persisted high-water and discards its live in-memory block; no table scan
+  reconstructs `MAX(id)+1`. The high-water is authoritative, so do not
+  expect contiguous ids or derive the next id from stored rows.
+- `setval` is the only way to move the high-water backwards. It is an
+  explicit operator action replayed in WAL log order (absolute set, not
+  max-set); issue it on the leader in a replicated cluster so every node
+  observes the same value.
+- **Exhaustion errors**: `SMALLSERIAL` stops at 32767, `SERIAL` at
+  2147483647, `BIGSERIAL` at `i64::MAX`, each with `22003`
+  ("nextval: reached maximum value…"). There is no `CYCLE` in v1.
+- `.seq` is carried by both backup mechanisms and by snapshots (§2). A
+  restored or snapshot-bootstrapped node continues the sequence from the
+  captured high-water; replaying WAL after the snapshot can only advance it.
+  A backup taken by a newer build restores **only** into a newer build
+  (§4): an older binary cannot decode the numeric typmods, the newer WAL
+  record kinds, or the `.seq` state.
+
 ### Verification performed
 
 The matrix above was exercised on the Linux test node against
@@ -418,3 +457,44 @@ follower silently skipped new-kind records and diverged.
 `tests/upgrade_compat.rs` and the
 `undecodable_record_poisons_node_and_explains_upgrade` unit test
 guard the on-disk contract and the refusal behaviour.
+
+## 5. Allocator / RSS tuning
+
+`esuyo-server` does **not** set a glibc arena limit by default. A
+30-minute soak against the same workload showed that a startup
+`mallopt(M_ARENA_MAX, 2)` cut anonymous RSS about 4x (287 MB vs
+1.17 GB at 30 min, with the same ~59 MB dataset), so arena retention
+is real: glibc keeps a heap of freed pages per concurrently
+allocating thread. Column-file pages are file-backed (mmap), count
+in RSS but are reclaimable, and are not part of this effect.
+
+However, a cap is **not applied** because it costs throughput where
+it matters. Through the PG wire on a 20M-row `trades` / 2M-row
+`quotes` dataset, six query shapes at 1 and 8 clients plus 32-client
+INSERTs were measured for caps 2/4/8/16 and uncapped, three
+alternating repetitions, `flock -x`, medians relative to uncapped:
+
+| cap | worst shape | throughput vs uncapped |
+|---|---|---|
+| 2 | window, 8 clients | 0.18x |
+| 4 | window, 8 clients | 0.39x |
+| 8 | window, 8 clients | 0.64x |
+| 16 | SAMPLE BY, 1 client | 0.87x |
+
+No cap kept every shape within 3% of uncapped, so capping is not
+recommended: two arenas serialise allocation across the 8 client /
+32 insert threads. The earlier claim that the cap was free was based
+on a small fixed dataset without parallel scans and is withdrawn.
+
+**Operator override.** `MALLOC_ARENA_MAX` is still honoured natively
+by glibc, so an operator who prefers lower RSS over peak throughput
+can opt in, e.g.:
+
+```
+MALLOC_ARENA_MAX=2   esuyo-server ...   # lowest RSS, highest allocation contention
+MALLOC_ARENA_MAX=8   esuyo-server ...   # intermediate
+MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited (the shipped behaviour)
+```
+
+`malloc_trim(0)` reclaims only a small part of the retained heap and
+is not a substitute for the cap.

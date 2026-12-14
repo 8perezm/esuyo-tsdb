@@ -4,6 +4,8 @@
 //! * `SAMPLE BY <interval> [FILL(...)] [ALIGN TO CALENDAR|FIRST OBSERVATION]`
 //! * `LATEST ON <ts> [PARTITION BY <col>[, ...]]`
 //! * `ASOF JOIN` / `LT JOIN ... [ON (...)] [TOLERANCE <interval>]`
+//! * `WINDOW JOIN ... [ON (...)] [TIME (l, r)] RANGE BETWEEN <bound>
+//!   AND <bound> [WJ | WJ1]` (see `docs/design/WINDOW-JOIN.md`)
 //!
 //! The SQL text is lexed respectfully — string literals (`''` escapes),
 //! quoted identifiers (`""` escapes), `--` line comments and `/* */`
@@ -81,6 +83,31 @@ pub struct AsofSpec {
     pub strict: bool,
 }
 
+/// One extracted `WINDOW JOIN` occurrence (design `WINDOW-JOIN.md`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowJoinSpec {
+    /// Window-start offset from the left time in ns (`None` = −∞).
+    pub lo_offset_ns: Option<i64>,
+    /// Window-end offset from the left time in ns (`None` = +∞).
+    pub hi_offset_ns: Option<i64>,
+    /// `true` = `WJ` (prevailing row included, the default);
+    /// `false` = `WJ1` (window rows only).
+    pub prevailing: bool,
+    /// `TIME (<left>, <right>)` expression texts, when given.
+    pub left_time_text: Option<String>,
+    pub right_time_text: Option<String>,
+}
+
+/// The spec carried by one ASOF-shaped join after pre-parsing: either a
+/// plain ASOF/LT tolerance spec or a WINDOW JOIN spec. Both share one
+/// ordinal space per SELECT scope (textual order), because the planner
+/// meets them interleaved as `JoinOperator::AsOf` nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AsOfOrWindowSpec {
+    Asof(AsofSpec),
+    Window(WindowJoinSpec),
+}
+
 /// One extracted `SEAL TABLE <t> [FOR DATE '<date>']` clause
 /// (Phase 7a): seal partition(s) clustered by the table's
 /// `CLUSTER BY` column.
@@ -128,6 +155,8 @@ pub struct TsExtras {
     pub samples: HashMap<usize, SampleSpec>,
     pub latests: HashMap<usize, LatestSpec>,
     pub asofs: HashMap<(usize, usize), AsofSpec>,
+    /// `WINDOW JOIN` specs, keyed like `asofs` in the same ordinal space.
+    pub window_joins: HashMap<(usize, usize), WindowJoinSpec>,
     /// `CLUSTER BY (<col>)` from a `CREATE TABLE` (Phase 7a).
     pub cluster_by: Option<String>,
     /// `SEAL TABLE …` statement (Phase 7a); the statement text is
@@ -161,6 +190,7 @@ pub struct TsCursor {
     samples: HashMap<usize, SampleSpec>,
     latests: HashMap<usize, LatestSpec>,
     asofs: HashMap<(usize, usize), AsofSpec>,
+    window_joins: HashMap<(usize, usize), WindowJoinSpec>,
     cluster_by: Option<String>,
     alter_usings: Vec<String>,
     scope_map: HashMap<usize, usize>,
@@ -174,6 +204,7 @@ impl TsCursor {
             samples: extras.samples,
             latests: extras.latests,
             asofs: extras.asofs,
+            window_joins: extras.window_joins,
             cluster_by: extras.cluster_by,
             alter_usings: extras.alter_usings,
             scope_map: HashMap::new(),
@@ -233,12 +264,22 @@ impl TsCursor {
         }
     }
 
-    pub fn pop_asof(&mut self) -> Option<AsofSpec> {
+    /// Take the spec for the next ASOF-shaped join in this scope, in
+    /// textual order. ASOF/LT and WINDOW JOIN specs share the ordinal
+    /// space (both reach the planner as `JoinOperator::AsOf`), so the
+    /// planner calls this once per such join and learns which kind it
+    /// is. `None` = a natively written `ASOF JOIN … MATCH_CONDITION`
+    /// with no pre-parser spec.
+    pub fn pop_asof_or_window(&mut self) -> Option<AsOfOrWindowSpec> {
         let scope = self.current_scope?;
         let ord_entry = self.asof_next.entry(scope).or_insert(0);
         let ord = *ord_entry;
         *ord_entry = ord + 1;
-        self.asofs.remove(&(scope, ord))
+        if let Some(w) = self.window_joins.remove(&(scope, ord)) {
+            Some(AsOfOrWindowSpec::Window(w))
+        } else {
+            self.asofs.remove(&(scope, ord)).map(AsOfOrWindowSpec::Asof)
+        }
     }
 
     /// Error if any extracted clause was never consumed by the planner.
@@ -258,6 +299,11 @@ impl TsCursor {
         if !self.asofs.is_empty() {
             return Err(Error::Unsupported(
                 "misplaced ASOF JOIN clause with no enclosing FROM to apply it to".to_string(),
+            ));
+        }
+        if !self.window_joins.is_empty() {
+            return Err(Error::Unsupported(
+                "misplaced WINDOW JOIN clause with no enclosing FROM to apply it to".to_string(),
             ));
         }
         if let Some(col) = &self.cluster_by {
@@ -645,6 +691,11 @@ fn is_relation_stop_word(word_upper: &str) -> bool {
             | "CROSS"
             | "NATURAL"
             | "ASOF"
+            | "RANGE"
+            | "TIME"
+            | "WJ"
+            | "WJ1"
+            | "PREVAILING"
             | "LT"
             | "SEMI"
             | "ANTI"
@@ -883,6 +934,387 @@ fn scan_asof(
         on_span,
         tol_span,
         tolerance_ns,
+        native,
+    })
+}
+
+/// One `RANGE BETWEEN` bound, before position (start/end) checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RangeBound {
+    Offset(i64),
+    UnboundedPreceding,
+    UnboundedFollowing,
+}
+
+/// Parse one range bound starting at token `j`: `UNBOUNDED PRECEDING`,
+/// `UNBOUNDED FOLLOWING`, `CURRENT ROW`, or `<interval> PRECEDING` /
+/// `<interval> FOLLOWING`. Returns the bound and the next token index.
+fn parse_range_bound(
+    input: &str,
+    toks: &[Tok],
+    j: usize,
+) -> std::result::Result<(RangeBound, usize), Error> {
+    let bad = || {
+        Error::Parse(
+            "WINDOW JOIN RANGE bound must be <interval> PRECEDING, <interval> FOLLOWING, \
+             CURRENT ROW, UNBOUNDED PRECEDING or UNBOUNDED FOLLOWING"
+                .to_string(),
+        )
+    };
+    if is_word(input, toks.get(j), "UNBOUNDED") {
+        if is_word(input, toks.get(j + 1), "PRECEDING") {
+            return Ok((RangeBound::UnboundedPreceding, j + 2));
+        }
+        if is_word(input, toks.get(j + 1), "FOLLOWING") {
+            return Ok((RangeBound::UnboundedFollowing, j + 2));
+        }
+        return Err(bad());
+    }
+    if is_word(input, toks.get(j), "CURRENT") && is_word(input, toks.get(j + 1), "ROW") {
+        return Ok((RangeBound::Offset(0), j + 2));
+    }
+    // `<interval> PRECEDING|FOLLOWING` (also possibly negative-signed:
+    // reject the sign with the generic message).
+    if is_sym(toks.get(j), b'-') || is_sym(toks.get(j), b'+') {
+        return Err(bad());
+    }
+    let (ns, next) = parse_interval(input, toks, j).map_err(|_| bad())?;
+    if is_word(input, toks.get(next), "PRECEDING") {
+        return Ok((RangeBound::Offset(-ns), next + 1));
+    }
+    if is_word(input, toks.get(next), "FOLLOWING") {
+        return Ok((RangeBound::Offset(ns), next + 1));
+    }
+    Err(bad())
+}
+
+struct WindowScan {
+    insert_at: usize,
+    cond: String,
+    on_span: Option<(usize, usize)>,
+    /// TIME / RANGE / mode-word token spans to delete.
+    delete_spans: Vec<(usize, usize)>,
+    spec: WindowJoinSpec,
+    native: bool,
+}
+
+/// Analyze the tokens after a `WINDOW JOIN` (starting just after the
+/// JOIN keyword) without consuming them. Grammar (design
+/// `WINDOW-JOIN.md` §2): relation `[AS] alias`, then in any order
+/// before the statement boundary: `[WJ|WJ1]`, `ON (<keys>)` or a bare
+/// ON expression, `TIME (<l>, <r>)`, `RANGE BETWEEN <b> AND <b>`, and a
+/// trailing mode word.
+fn scan_window_join(
+    input: &str,
+    toks: &[Tok],
+    join_kw_idx: usize,
+) -> std::result::Result<WindowScan, Error> {
+    let rel_end = relation_end(input, toks, join_kw_idx + 1);
+    let insert_at = toks
+        .get(rel_end.saturating_sub(1))
+        .map(|t| t.end)
+        .unwrap_or_else(|| input.len());
+    let mut j = rel_end;
+    let mut depth = 0i32;
+    let mut on_span: Option<(usize, usize)> = None;
+    let mut delete_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cond: Option<String> = None;
+    let mut native = false;
+    let mut prevailing: Option<bool> = None;
+    let mut lo: Option<Option<i64>> = None;
+    let mut hi: Option<Option<i64>> = None;
+    let mut left_time_text: Option<String> = None;
+    let mut right_time_text: Option<String> = None;
+    let range_err = || {
+        Error::Parse(
+            "WINDOW JOIN requires RANGE BETWEEN <bound> AND <bound> \
+             (e.g. RANGE BETWEEN 30s PRECEDING AND 30s FOLLOWING)"
+                .to_string(),
+        )
+    };
+    while j < toks.len() {
+        let t = toks[j];
+        match t.kind {
+            TokKind::Sym(b'(') => depth += 1,
+            TokKind::Sym(b')') => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            TokKind::Sym(b';') => {
+                if depth == 0 {
+                    break;
+                }
+            }
+            TokKind::Sym(b',') => {
+                if depth == 0 {
+                    break;
+                }
+            }
+            TokKind::Word if depth == 0 => {
+                let upper = tok_text(input, &t).to_ascii_uppercase();
+                match upper.as_str() {
+                    // Mode words (before ON or after RANGE).
+                    "WJ" | "PREVAILING" => {
+                        if prevailing.replace(true).is_some() {
+                            return Err(Error::Parse(
+                                "WINDOW JOIN has more than one mode word (WJ / WJ1)".to_string(),
+                            ));
+                        }
+                        delete_spans.push((j, j + 1));
+                        j += 1;
+                        continue;
+                    }
+                    "WJ1" => {
+                        if prevailing.replace(false).is_some() {
+                            return Err(Error::Parse(
+                                "WINDOW JOIN has more than one mode word (WJ / WJ1)".to_string(),
+                            ));
+                        }
+                        delete_spans.push((j, j + 1));
+                        j += 1;
+                        continue;
+                    }
+                    "MATCH_CONDITION" if on_span.is_none() && is_sym(toks.get(j + 1), b'(') => {
+                        let group_end = skip_balanced(toks, j + 1);
+                        let open = toks[j + 1];
+                        let close_idx = group_end.saturating_sub(1);
+                        let close_start =
+                            toks.get(close_idx).map(|x| x.start).unwrap_or(input.len());
+                        let inner = input
+                            .get(open.end..close_start)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        cond = Some(if inner.is_empty() {
+                            "TRUE".to_string()
+                        } else {
+                            inner
+                        });
+                        native = true;
+                        on_span = Some((j, group_end));
+                        j = group_end;
+                        continue;
+                    }
+                    "ON" if on_span.is_none() => {
+                        let on_start = j;
+                        j += 1;
+                        if is_sym(toks.get(j), b'(') {
+                            let group_end = skip_balanced(toks, j);
+                            let open = toks[j];
+                            let close_idx = group_end.saturating_sub(1);
+                            let close_start =
+                                toks.get(close_idx).map(|x| x.start).unwrap_or(input.len());
+                            let inner = input
+                                .get(open.end..close_start)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            cond = Some(if inner.is_empty() {
+                                "TRUE".to_string()
+                            } else {
+                                inner
+                            });
+                            on_span = Some((on_start, group_end));
+                            j = group_end;
+                            continue;
+                        }
+                        // Bare ON expression until a boundary.
+                        let expr_start = toks.get(j).map(|x| x.start).unwrap_or(input.len());
+                        let mut d = 0i32;
+                        let mut k = j;
+                        while k < toks.len() {
+                            let tk = toks[k];
+                            if tk.kind == TokKind::Sym(b'(') {
+                                d += 1;
+                            } else if tk.kind == TokKind::Sym(b')') {
+                                if d == 0 {
+                                    break;
+                                }
+                                d -= 1;
+                            } else if d == 0 {
+                                match tk.kind {
+                                    TokKind::Sym(b';') | TokKind::Sym(b',') => break,
+                                    TokKind::Word => {
+                                        let w = tok_text(input, &tk).to_ascii_uppercase();
+                                        if matches!(
+                                            w.as_str(),
+                                            "RANGE"
+                                                | "TIME"
+                                                | "WJ"
+                                                | "WJ1"
+                                                | "PREVAILING"
+                                                | "WHERE"
+                                                | "GROUP"
+                                                | "ORDER"
+                                                | "LIMIT"
+                                                | "HAVING"
+                                                | "WINDOW"
+                                                | "UNION"
+                                                | "EXCEPT"
+                                                | "INTERSECT"
+                                                | "JOIN"
+                                                | "INNER"
+                                                | "LEFT"
+                                                | "RIGHT"
+                                                | "FULL"
+                                                | "CROSS"
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            k += 1;
+                        }
+                        let expr_end = toks
+                            .get(k.saturating_sub(1))
+                            .map(|x| x.end)
+                            .unwrap_or(input.len());
+                        let text = input
+                            .get(expr_start..expr_end)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        cond = Some(if text.is_empty() {
+                            "TRUE".to_string()
+                        } else {
+                            text
+                        });
+                        on_span = Some((on_start, k));
+                        j = k;
+                        continue;
+                    }
+                    "TIME" if left_time_text.is_none() => {
+                        if !is_sym(toks.get(j + 1), b'(') {
+                            return Err(Error::Parse(
+                                "WINDOW JOIN TIME must be TIME (<left time expr>, <right time expr>)"
+                                    .to_string(),
+                            ));
+                        }
+                        let time_start = j;
+                        let group_end = skip_balanced(toks, j + 1);
+                        // Split the parenthesised group at its single
+                        // top-level comma.
+                        let mut commas: Vec<usize> = Vec::new();
+                        let mut d = 0i32;
+                        for (k, tok) in toks
+                            .iter()
+                            .enumerate()
+                            .take(group_end.saturating_sub(1))
+                            .skip(j + 2)
+                        {
+                            match tok.kind {
+                                TokKind::Sym(b'(') => d += 1,
+                                TokKind::Sym(b')') => d -= 1,
+                                TokKind::Sym(b',') if d == 0 => commas.push(k),
+                                _ => {}
+                            }
+                        }
+                        if commas.len() != 1 {
+                            return Err(Error::Parse(
+                                "WINDOW JOIN TIME must be TIME (<left time expr>, <right time expr>)"
+                                    .to_string(),
+                            ));
+                        }
+                        let comma = commas[0];
+                        let text_of = |from: usize, to: usize| -> String {
+                            let s = toks.get(from).map(|x| x.start).unwrap_or(input.len());
+                            let e = toks
+                                .get(to.saturating_sub(1))
+                                .map(|x| x.end)
+                                .unwrap_or(input.len());
+                            input.get(s..e).unwrap_or("").trim().to_string()
+                        };
+                        let ltext = text_of(j + 2, comma);
+                        let rtext = text_of(comma + 1, group_end.saturating_sub(1));
+                        if ltext.is_empty() || rtext.is_empty() {
+                            return Err(Error::Parse(
+                                "WINDOW JOIN TIME must be TIME (<left time expr>, <right time expr>)"
+                                    .to_string(),
+                            ));
+                        }
+                        left_time_text = Some(ltext);
+                        right_time_text = Some(rtext);
+                        delete_spans.push((time_start, group_end));
+                        j = group_end;
+                        continue;
+                    }
+                    "RANGE" => {
+                        if lo.is_some() {
+                            return Err(Error::Parse(
+                                "WINDOW JOIN has more than one RANGE clause".to_string(),
+                            ));
+                        }
+                        if !is_word(input, toks.get(j + 1), "BETWEEN") {
+                            return Err(range_err());
+                        }
+                        let range_start = j;
+                        let (start_bound, next1) = parse_range_bound(input, toks, j + 2)?;
+                        if !is_word(input, toks.get(next1), "AND") {
+                            return Err(range_err());
+                        }
+                        let (end_bound, next2) = parse_range_bound(input, toks, next1 + 1)?;
+                        lo = Some(match start_bound {
+                            RangeBound::Offset(v) => Some(v),
+                            RangeBound::UnboundedPreceding => None,
+                            RangeBound::UnboundedFollowing => {
+                                return Err(Error::Parse(
+                                    "WINDOW JOIN RANGE cannot start with UNBOUNDED FOLLOWING"
+                                        .to_string(),
+                                ))
+                            }
+                        });
+                        hi = Some(match end_bound {
+                            RangeBound::Offset(v) => Some(v),
+                            RangeBound::UnboundedFollowing => None,
+                            RangeBound::UnboundedPreceding => {
+                                return Err(Error::Parse(
+                                    "WINDOW JOIN RANGE cannot end with UNBOUNDED PRECEDING"
+                                        .to_string(),
+                                ))
+                            }
+                        });
+                        if let (Some(l), Some(h)) = (lo.unwrap_or(None), hi.unwrap_or(None)) {
+                            if l > h {
+                                return Err(Error::Parse(
+                                    "WINDOW JOIN RANGE start is after its end \
+                                     (start offset must be <= end offset)"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        delete_spans.push((range_start, next2));
+                        j = next2;
+                        continue;
+                    }
+                    "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "WINDOW" | "UNION"
+                    | "EXCEPT" | "INTERSECT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL"
+                    | "CROSS" | "ASOF" => break,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return Err(range_err());
+    };
+    Ok(WindowScan {
+        insert_at,
+        cond: cond.unwrap_or_else(|| "TRUE".to_string()),
+        on_span: if native { None } else { on_span },
+        delete_spans,
+        spec: WindowJoinSpec {
+            lo_offset_ns: lo,
+            hi_offset_ns: hi,
+            prevailing: prevailing.unwrap_or(true),
+            left_time_text,
+            right_time_text,
+        },
         native,
     })
 }
@@ -1444,6 +1876,58 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     i = j;
                     continue;
                 }
+                // ---- WINDOW JOIN ----
+                if upper == "WINDOW" && is_word(sql, toks.get(i + 1), "JOIN") {
+                    let Some(scope_id) = cur_scope else {
+                        return Err(Error::Unsupported(
+                            "WINDOW JOIN is only allowed in a FROM clause inside a SELECT"
+                                .to_string(),
+                        ));
+                    };
+                    let scan = scan_window_join(sql, &toks, i + 1)?;
+                    let ord_entry = asof_ordinals.entry(scope_id).or_insert(0);
+                    let ord = *ord_entry;
+                    *ord_entry = ord + 1;
+                    extras.window_joins.insert((scope_id, ord), scan.spec);
+                    edits.push(Edit {
+                        start: tok.start,
+                        end: tok.end,
+                        replacement: "ASOF".to_string(),
+                    });
+                    if !scan.native {
+                        edits.push(Edit {
+                            start: scan.insert_at,
+                            end: scan.insert_at,
+                            replacement: format!(" MATCH_CONDITION ({})", scan.cond),
+                        });
+                    }
+                    if let Some((on_from, on_to)) = scan.on_span {
+                        let start = toks.get(on_from).map(|t| t.start).unwrap_or(sql.len());
+                        let end = toks
+                            .get(on_to.saturating_sub(1))
+                            .map(|t| t.end)
+                            .unwrap_or(sql.len());
+                        edits.push(Edit {
+                            start,
+                            end,
+                            replacement: " ".to_string(),
+                        });
+                    }
+                    for (ds, de) in scan.delete_spans {
+                        let start = toks.get(ds).map(|t| t.start).unwrap_or(sql.len());
+                        let end = toks
+                            .get(de.saturating_sub(1))
+                            .map(|t| t.end)
+                            .unwrap_or(sql.len());
+                        edits.push(Edit {
+                            start,
+                            end,
+                            replacement: " ".to_string(),
+                        });
+                    }
+                    i += 1;
+                    continue;
+                }
                 // ---- ASOF JOIN / LT JOIN ----
                 let is_asof = upper == "ASOF" && is_word(sql, toks.get(i + 1), "JOIN");
                 let is_lt = upper == "LT" && is_word(sql, toks.get(i + 1), "JOIN");
@@ -1598,6 +2082,105 @@ mod tests {
         let p = preparse("SELECT * FROM t LT JOIN q ON (t.sym = q.sym)").expect("preparse");
         assert!(p.extras.asofs.values().next().expect("one asof").strict);
         assert!(p.sql.contains("ASOF JOIN q MATCH_CONDITION"));
+    }
+
+    #[test]
+    fn window_join_rewritten_to_asof_match_condition() {
+        let p = preparse(
+            "SELECT t.ts, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+             RANGE BETWEEN 30s PRECEDING AND 1m FOLLOWING WJ WHERE t.px > 1",
+        )
+        .expect("preparse");
+        assert_eq!(p.extras.window_joins.len(), 1);
+        let w = p
+            .extras
+            .window_joins
+            .values()
+            .next()
+            .expect("one window join");
+        assert_eq!(w.lo_offset_ns, Some(-30 * 1_000_000_000));
+        assert_eq!(w.hi_offset_ns, Some(60 * 1_000_000_000));
+        assert!(w.prevailing);
+        assert_eq!(w.left_time_text, None);
+        assert!(
+            p.sql
+                .contains("ASOF JOIN quotes q MATCH_CONDITION (t.sym = q.sym)"),
+            "{}",
+            p.sql
+        );
+        assert!(!p.sql.contains("WINDOW"), "{}", p.sql);
+        assert!(!p.sql.contains("RANGE BETWEEN"), "{}", p.sql);
+        assert!(!p.sql.contains(" WJ"), "{}", p.sql);
+    }
+
+    #[test]
+    fn window_join_wj1_and_unbounded_bounds() {
+        let p = preparse(
+            "SELECT * FROM t WINDOW JOIN q RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW WJ1",
+        )
+        .expect("preparse");
+        let w = p
+            .extras
+            .window_joins
+            .values()
+            .next()
+            .expect("one window join");
+        assert_eq!(w.lo_offset_ns, None);
+        assert_eq!(w.hi_offset_ns, Some(0));
+        assert!(!w.prevailing);
+        assert!(p.sql.contains("MATCH_CONDITION (TRUE)"), "{}", p.sql);
+    }
+
+    #[test]
+    fn window_join_time_texts_split() {
+        let p = preparse(
+            "SELECT * FROM t WINDOW JOIN q ON (t.sym = q.sym) \
+             TIME (t.ts + INTERVAL '1' SECOND, q.ts) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING",
+        )
+        .expect("preparse");
+        let w = p
+            .extras
+            .window_joins
+            .values()
+            .next()
+            .expect("one window join");
+        assert_eq!(
+            w.left_time_text.as_deref(),
+            Some("t.ts + INTERVAL '1' SECOND")
+        );
+        assert_eq!(w.right_time_text.as_deref(), Some("q.ts"));
+        assert!(w.prevailing, "WJ is the default mode");
+    }
+
+    #[test]
+    fn window_join_malformed_range_rejected() {
+        // lo > hi
+        assert!(preparse(
+            "SELECT * FROM t WINDOW JOIN q RANGE BETWEEN 1m FOLLOWING AND 30s PRECEDING"
+        )
+        .is_err());
+        // missing RANGE entirely
+        assert!(preparse("SELECT * FROM t WINDOW JOIN q ON (t.sym = q.sym)").is_err());
+        // bad bound shape
+        assert!(
+            preparse("SELECT * FROM t WINDOW JOIN q RANGE BETWEEN 30s AND 1m FOLLOWING").is_err()
+        );
+        // duplicate mode words
+        assert!(preparse(
+            "SELECT * FROM t WINDOW JOIN q RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ WJ1"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn window_join_keywords_in_strings_ignored() {
+        let p = preparse("SELECT 'WINDOW JOIN q RANGE BETWEEN' FROM t WHERE x = 'WJ1'")
+            .expect("preparse");
+        assert!(
+            p.extras.window_joins.is_empty(),
+            "{:?}",
+            p.extras.window_joins
+        );
     }
 
     #[test]

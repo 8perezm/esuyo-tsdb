@@ -393,6 +393,8 @@ enum TypedChunk {
         offsets: Vec<u64>,
         blob: Vec<u8>,
     },
+    /// UUID values (`UUID_NULL` marks NULL).
+    Uuid(Vec<crate::uuid::Uuid>),
 }
 
 /// Fixed width of a column ALTER may materialise values for: the
@@ -422,6 +424,7 @@ impl TypedChunk {
             TypedChunk::Numeric8 { coeff, .. } => coeff.len(),
             TypedChunk::Numeric16 { coeff, .. } => coeff.len(),
             TypedChunk::NumericVar { values, .. } => values.len(),
+            TypedChunk::Uuid(v) => v.len(),
         }
     }
 
@@ -446,6 +449,7 @@ impl TypedChunk {
             TypedChunk::NumericVar { offsets, blob, .. } => {
                 ColumnSlice::NumericVar { offsets, blob }
             }
+            TypedChunk::Uuid(v) => ColumnSlice::Uuid(v),
         }
     }
 
@@ -481,6 +485,7 @@ impl TypedChunk {
                     }
                 }
             }
+            ColumnType::Uuid => TypedChunk::Uuid(vec![crate::types::UUID_NULL; n]),
         })
     }
 }
@@ -597,6 +602,14 @@ fn read_typed_range(
                 }
             }
         }
+        ColumnType::Uuid => TypedChunk::Uuid(
+            bytes[..rows * 16]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|c| crate::uuid::Uuid::from_bytes(*c))
+                .collect(),
+        ),
     };
     if rows < count {
         let pad = count - rows;
@@ -617,6 +630,7 @@ fn read_typed_range(
             }
             // Variable source ranges are padded inside `read_var_range`.
             TypedChunk::NumericVar { .. } => unreachable!("variable range read"),
+            TypedChunk::Uuid(v) => v.extend(std::iter::repeat_n(crate::types::UUID_NULL, pad)),
         }
     }
     Ok(tc)
@@ -777,6 +791,8 @@ enum Scalar {
     Timestamp(i64),
     /// Exact-decimal value (`None` = NULL sentinel coefficient).
     Numeric(Option<Decimal>),
+    /// UUID value (the all-zero UUID is the NULL sentinel).
+    Uuid(crate::uuid::Uuid),
 }
 
 fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
@@ -800,6 +816,7 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
         TypedChunk::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
+        TypedChunk::Uuid(v) => Scalar::Uuid(v.get(i).copied().unwrap_or(crate::types::UUID_NULL)),
     }
 }
 
@@ -824,6 +841,7 @@ fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
         MemColumn::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
+        MemColumn::Uuid(v) => Scalar::Uuid(v.get(i).copied().unwrap_or(crate::types::UUID_NULL)),
     }
 }
 
@@ -883,7 +901,7 @@ fn round_checked_long(f: f64) -> Result<i64> {
 /// sources require USING (the §4.4 implicit matrix).
 fn scalar_to_decimal_opt(s: &Scalar) -> Result<Option<Decimal>> {
     Ok(match s {
-        Scalar::Bool(_) | Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+        Scalar::Bool(_) | Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to NUMERIC from {} requires USING",
                 scalar_kind(s)
@@ -909,7 +927,7 @@ fn scalar_to_bool(s: &Scalar) -> Result<u8> {
         Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
         Scalar::Real(f) => u8::from(!f.is_nan() && *f != 0.0),
         Scalar::Float(f) => u8::from(!f.is_nan() && *f != 0.0),
-        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Numeric(_) => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Numeric(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to BOOLEAN from {} requires USING",
                 scalar_kind(s)
@@ -942,7 +960,7 @@ fn scalar_to_short(s: &Scalar) -> Result<i16> {
         Scalar::Float(f) => round_checked_short(*f)?,
         Scalar::Numeric(None) => SHORT_NULL,
         Scalar::Numeric(Some(d)) => checked_short(decimal_to_i64_round(d)?)?,
-        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to SMALLINT from {} requires USING",
                 scalar_kind(s)
@@ -974,7 +992,7 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
         Scalar::Float(f) => round_checked_int(*f)?,
         Scalar::Numeric(None) => INT_NULL,
         Scalar::Numeric(Some(d)) => checked_int(decimal_to_i64_round(d)?)?,
-        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to INTEGER from {} requires USING",
                 scalar_kind(s)
@@ -1010,7 +1028,7 @@ fn scalar_to_long(s: &Scalar) -> Result<i64> {
         Scalar::Numeric(None) => LONG_NULL,
         Scalar::Numeric(Some(d)) => checked_long(decimal_to_i64_round(d)?)?,
         Scalar::Timestamp(n) => *n,
-        Scalar::Symbol(_) => {
+        Scalar::Symbol(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to LONG from {} requires USING",
                 scalar_kind(s)
@@ -1062,7 +1080,7 @@ fn scalar_to_real(s: &Scalar) -> Result<f32> {
                 f
             }
         }
-        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to REAL from {} requires USING",
                 scalar_kind(s)
@@ -1107,7 +1125,7 @@ fn scalar_to_float(s: &Scalar) -> Result<f64> {
         Scalar::Float(f) => *f,
         Scalar::Numeric(None) => FLOAT_NULL,
         Scalar::Numeric(Some(d)) => d.to_f64(),
-        Scalar::Symbol(_) | Scalar::Timestamp(_) => {
+        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to DOUBLE from {} requires USING",
                 scalar_kind(s)
@@ -1127,13 +1145,26 @@ fn scalar_to_timestamp(s: &Scalar) -> Result<i64> {
         | Scalar::Real(_)
         | Scalar::Float(_)
         | Scalar::Numeric(_)
-        | Scalar::Symbol(_) => {
+        | Scalar::Symbol(_)
+        | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to TIMESTAMP from {} requires USING",
                 scalar_kind(s)
             )))
         }
     })
+}
+
+/// To UUID: only a UUID source converts implicitly; every other
+/// scalar requires an explicit `USING` expression (v1 restriction).
+fn scalar_to_uuid(s: &Scalar) -> Result<crate::uuid::Uuid> {
+    match s {
+        Scalar::Uuid(u) => Ok(*u),
+        other => Err(type_err(format!(
+            "implicit conversion to UUID from {} requires USING",
+            scalar_kind(other)
+        ))),
+    }
 }
 
 fn scalar_kind(s: &Scalar) -> &'static str {
@@ -1147,6 +1178,7 @@ fn scalar_kind(s: &Scalar) -> &'static str {
         Scalar::Symbol(_) => "SYMBOL",
         Scalar::Timestamp(_) => "TIMESTAMP",
         Scalar::Numeric(_) => "NUMERIC",
+        Scalar::Uuid(_) => "UUID",
     }
 }
 
@@ -1172,6 +1204,7 @@ fn emit_scalar(def: &ColumnDef, s: &Scalar, out: &mut Vec<u8>) -> Result<()> {
                 FixedCoeff::F16(c) => out.extend_from_slice(&c.to_le_bytes()),
             },
         },
+        ColumnType::Uuid => out.extend_from_slice(scalar_to_uuid(s)?.as_bytes()),
     }
     Ok(())
 }
@@ -1273,6 +1306,12 @@ fn mem_column_from_scalars(def: &ColumnDef, scalars: &[Scalar]) -> Result<MemCol
                 MemColumn::Numeric8 { coeff, scale }
             }
         }
+        ColumnType::Uuid => MemColumn::Uuid(
+            scalars
+                .iter()
+                .map(scalar_to_uuid)
+                .collect::<Result<Vec<_>>>()?,
+        ),
     })
 }
 
@@ -1294,6 +1333,7 @@ fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
                 NUMERIC8_NULL.to_le_bytes().to_vec()
             }
         }
+        ColumnType::Uuid => vec![0u8; 16],
     })
 }
 
@@ -1348,12 +1388,18 @@ fn default_row_bytes(
             return Err(Error::Overflow("bigint out of range".to_string()));
         }
         ColumnDefault::Long(_) => {}
+        ColumnDefault::Uuid(u) if u.is_null() => {
+            return Err(Error::Overflow(
+                "uuid all-zero value is reserved for NULL".to_string(),
+            ));
+        }
         ColumnDefault::Bool(_)
         | ColumnDefault::Real(_)
         | ColumnDefault::Float(_)
         | ColumnDefault::Symbol(_)
         | ColumnDefault::Numeric(_)
-        | ColumnDefault::Timestamp(_) => {}
+        | ColumnDefault::Timestamp(_)
+        | ColumnDefault::Uuid(_) => {}
         ColumnDefault::NextVal(_) => {
             // Serial ADD COLUMN / generation fill is rejected in v1
             // (design §10.7); a serial default is never materialised here.
@@ -1375,6 +1421,7 @@ fn default_row_bytes(
             FixedCoeff::F8(c) => c.to_le_bytes().to_vec(),
             FixedCoeff::F16(c) => c.to_le_bytes().to_vec(),
         },
+        ColumnDefault::Uuid(u) => u.as_bytes().to_vec(),
         ColumnDefault::NextVal(_) => {
             return Err(Error::Unsupported(
                 "ADD COLUMN with a serial default is not supported".to_string(),
@@ -1469,6 +1516,11 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
             return Err(Error::Unsupported(
                 "numeric-var pair reached the single-stream ALTER writer".into(),
             ));
+        }
+        ColumnData::Uuid(v) => {
+            for u in v {
+                out.extend_from_slice(u.as_bytes());
+            }
         }
     }
     Ok(out)
@@ -1603,9 +1655,8 @@ fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
         | TypedChunk::Timestamp(_)
         | TypedChunk::Numeric8 { .. }
         | TypedChunk::Numeric16 { .. }
-        | TypedChunk::NumericVar { .. } => {
-            Err(Error::TypeError("expected symbol-typed read".to_string()))
-        }
+        | TypedChunk::NumericVar { .. }
+        | TypedChunk::Uuid(_) => Err(Error::TypeError("expected symbol-typed read".to_string())),
     }
 }
 
@@ -3264,7 +3315,8 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
                 | TypedChunk::Symbol(_)
                 | TypedChunk::Numeric8 { .. }
                 | TypedChunk::Numeric16 { .. }
-                | TypedChunk::NumericVar { .. } => {
+                | TypedChunk::NumericVar { .. }
+                | TypedChunk::Uuid(_) => {
                     return Err(Error::Unsupported(format!(
                         "SET SORTED validation is only supported on the designated timestamp column, not {:?}",
                         col.name
@@ -3355,6 +3407,14 @@ fn mem_fill(
                 ColumnDefault::Float(v) => MemColumn::Float(vec![*v; n]),
                 ColumnDefault::Symbol(s) => MemColumn::Symbol(vec![interner.intern(s)?; n]),
                 ColumnDefault::Timestamp(v) => MemColumn::Timestamp(vec![*v; n]),
+                ColumnDefault::Uuid(v) => {
+                    if v.is_null() {
+                        return Err(Error::Overflow(
+                            "uuid all-zero value is reserved for NULL".to_string(),
+                        ));
+                    }
+                    MemColumn::Uuid(vec![*v; n])
+                }
                 ColumnDefault::Numeric(d) => {
                     let scale = i32::from(def.scale());
                     match d.to_fixed_coeff(def.typmod)? {
@@ -3627,6 +3687,10 @@ pub(crate) fn apply_rename_table_record(
                 )?
             };
             new_handle.seed_visible_map(oh.visible_map_snapshot());
+            // Subscription cursor horizon carries over the rename
+            // (see `swap_table_handle`): without this a LIVE
+            // resubscribe on the new name replays from seq 0.
+            new_handle.advance_publish_seq(oh.publish_seq());
             if let Some(retired) = engine.remove_table(old_name) {
                 retired.mark_retired();
             }
@@ -3672,9 +3736,21 @@ pub(crate) fn apply_rename_table_record(
             }
             Ok(())
         }
-        (None, None) => Err(Error::LogGap(format!(
-            "RENAME_TABLE {old_name:?}->{new_name:?}: neither name exists"
-        ))),
+        (None, None) => {
+            // Idempotent replay: neither name exists because the table was
+            // already dropped (or this record is being re-applied after a
+            // DROP). The post-rename state the record describes — no old
+            // name, no new name — already holds, so there is nothing to do.
+            // The other two replay cases ((None, Some) and (Some, Some))
+            // are already no-ops; treating this one as a fatal LogGap
+            // fail-stopped the Raft core of a healthy follower during the
+            // Raft soak (node3, `RENAME_TABLE ... neither name exists`),
+            // leaving it in ServerState::Shutdown with its process and
+            // listeners alive and destroying quorum. A forward SQL rename
+            // of a missing table is rejected by preflight in exec.rs, so
+            // this arm is only reached when applying a committed record.
+            Ok(())
+        }
     }
 }
 

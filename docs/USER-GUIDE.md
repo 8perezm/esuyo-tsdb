@@ -157,7 +157,8 @@ stored rows, so serial ids can be read back in one statement;
 subqueries, CTEs, set operations, expressions, scalar functions,
 aggregates) is in [`README.md`](../README.md#sql).
 
-**Decimal literals are `numeric`, not `double precision`.** A literal
+**Release note (N5, breaking): decimal literals are `numeric`, not
+`double precision`.** A literal
 with a decimal point or exponent (`1.5`, `2e3`) has PostgreSQL's
 `numeric` type (OID 1700), so `SELECT 1.5` is reported as `numeric`
 and arithmetic such as `0.1 + 0.2` is exact. Integers that fit in
@@ -229,6 +230,7 @@ spellings stay as aliases for the 8-byte types:
 | `DOUBLE` (`DOUBLE PRECISION`, `FLOAT`, `FLOAT8`) | 8 B IEEE float | NaN |
 | `NUMERIC(p,s)` / `DECIMAL(p,s)` | 8 B for `p ≤ 18`, 16 B for `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained | NULL is a zero-length blob |
 | `TIMESTAMP` | 8 B ns | least `i64` |
+| `UUID` (`GUID`) | 16 B | all-zero GUID |
 | `SYMBOL` / `VARCHAR` / `TEXT` | 4 B dictionary index | `u32::MAX` |
 
 Writing a type's minimum value into a column is a `22003` overflow
@@ -375,6 +377,30 @@ PostgreSQL-compatible details and deviations:
   semantics. A failed statement therefore leaves a gap, not a reusable id.
   `setval` is replayed in log order (an explicit operator action may lower
   the high-water).
+
+## UUID / GUID
+
+`UUID` (also spelled `GUID`) is a fixed 16-byte column, useful for order
+and trade IDs. It uses PostgreSQL OID 2950 on the wire, so psycopg and
+psql decode it as a native `uuid`. Text values use the canonical
+`8-4-4-4-12` lowercase form (other PostgreSQL spellings are accepted on
+input); generated values are version-4 UUIDs:
+
+```sql
+CREATE TABLE orders (ts TIMESTAMP, id UUID DEFAULT gen_random_uuid(), note SYMBOL);
+INSERT INTO orders (ts, note) VALUES
+  ('2026-12-11 10:00:00', 'a'),
+  ('2026-12-11 10:01:00', NULL);
+SELECT id IS NULL AS is_null, note FROM orders ORDER BY ts;
+```
+
+In keeping with the project's in-band-sentinel convention (and kdb+),
+the **all-zero GUID** is the NULL sentinel: SQL `NULL` is stored as all
+zeros and reads back as `NULL`. This is a deliberate deviation from
+PostgreSQL, where all zeros is an ordinary valid UUID; a genuine all-zero
+value on any write path is rejected with `22003` rather than silently
+turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
+full rationale, the replication protocol v4 bump, and the executor notes.
 
 ## Altering a table
 
@@ -736,6 +762,83 @@ With `TOLERANCE 1m` added to the ASOF query, the MSFT `09:45` trade,
 both `10:05` trades and the next-day trade match nothing (their latest
 quotes are more than a minute old) and their `px` comes back NULL.
 
+### WINDOW JOIN — aggregates over a time window around each trade
+
+`WINDOW JOIN` (kdb+ `wj`/`wj1`) keeps every left row, like `ASOF JOIN`,
+but instead of attaching one right row it aggregates the right rows in a
+time window around the left row. For a trade at time `ts` the window is
+`[ts + lo, ts + hi]` (both ends inclusive); the contributing set is the
+right rows with equal join keys and time inside the window — plus, in
+the default `WJ` mode, the single *prevailing* row: the last right row
+with the same keys strictly before the window start (a row exactly at
+the window start is inside the window, never double-counted). `WJ1`
+drops the prevailing row. Bounds are `<interval> PRECEDING`,
+`<interval> FOLLOWING`, `CURRENT ROW`, or `UNBOUNDED PRECEDING/FOLLOWING`
+with the usual interval units.
+
+```sql
+SELECT t.sym, t.ts, COUNT(*) AS n, AVG(q.px) AS avg_px
+FROM trades t
+WINDOW JOIN quotes q ON (t.sym = q.sym)
+  RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING
+ORDER BY t.ts, t.sym;
+```
+
+```text
+ sym  |        ts        | n | avg_px
+------+------------------+---+--------
+ AAPL | 2026-12-11 09:30:00.000000 | 3 | 100.7
+ MSFT | 2026-12-11 09:30:00.000000 | 1 | 199
+ AAPL | 2026-12-11 09:31:00.000000 | 3 | 100.7
+ AAPL | 2026-12-11 09:32:00.000000 | 3 | 100.7
+ MSFT | 2026-12-11 09:45:00.000000 | 1 | 199
+ AAPL | 2026-12-11 10:05:00.000000 | 1 | 109
+ MSFT | 2026-12-11 10:05:00.000000 | 1 | 215
+ AAPL | 2026-12-12 09:30:00.000000 | 1 | 109
+(8 rows)
+```
+
+The MSFT `09:45` trade has no quote inside its window, so `WJ` reports
+just the prevailing `09:30` quote; with `WJ1` instead, that row would be
+`n = 0`, `avg_px = NULL` (empty windows keep the left row: counts are 0,
+every other aggregate NULL).
+
+Rules worth knowing:
+
+* `ON (...)` holds equality keys only (`t.sym = q.sym AND ...`); omitting
+  it (or `ON (TRUE)`) makes one global group. Non-equality conditions
+  there are rejected — they cannot be evaluated before a right row
+  exists.
+* Aggregate arguments may reference **right-side columns only** (plus
+  literals), e.g. `SUM(q.px * q.qty) / SUM(q.qty)` for a window VWAP.
+  Bare right columns outside an aggregate are an error (there are many
+  right rows per left row); left columns may appear anywhere outside
+  aggregates. `HAVING` filters per left row over the window aggregates.
+* `WHERE` conjuncts are split by side: left-only conjuncts filter trades,
+  right-only conjuncts filter quotes *before* grouping — including
+  before prevailing-row selection. A conjunct mixing both sides is an
+  error; use an aggregate argument such as
+  `SUM(CASE WHEN q.qty > 0 THEN q.px END)` instead.
+* Times default to each side's designated timestamp column; override
+  with `TIME (<left expr>, <right expr>)`, each side referencing only
+  its own columns.
+* One `WINDOW JOIN` per `SELECT`, as the outermost join; it cannot be
+  combined with `GROUP BY`, window functions, `SAMPLE BY`, or
+  `LATEST ON` in the same `SELECT` — wrap it in a derived table for
+  those. Windows and prevailing rows cross midnight freely (the right
+  side is scanned across partitions), NULL keys/times never match, and
+  ties inside the window are all included (`first`/`last` order by
+  `(time, storage order)`; the prevailing tie goes to the later-stored
+  row alone).
+* Execution is a per-key sliding window over the sorted right rows, so
+  `count`/`sum`/`avg`/`min`/`max`/`first`/`last` cost linear time in the
+  input sizes rather than left-rows × window-size. `median`,
+  `stddev_*`/`var_*`, `array_agg`, `string_agg`, and `DISTINCT`
+  aggregates are evaluated by rescanning each window (correct, but
+  proportional to left × window). Integer and decimal sums are exact
+  under the sliding add/subtract; float sums can differ from a naive
+  re-summing in the last bits.
+
 ### Window functions
 
 Standard `OVER (PARTITION BY ... ORDER BY ...)` with `row_number()`,
@@ -769,6 +872,95 @@ FROM trades ORDER BY sym, ts;
  MSFT | 2026-12-11 10:05:00.000000 | 220 |   210 |  3 |    215
 (8 rows)
 ```
+
+### Financial aggregates: percentiles, VWAP and weighted sums
+
+Ordered-set percentiles use PostgreSQL's `WITHIN GROUP (ORDER BY ...)`
+syntax; the fraction may be any numeric expression (a literal in nearly
+every query), and NULL order values are skipped:
+
+```sql
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY px) AS cont,
+       percentile_disc(0.3) WITHIN GROUP (ORDER BY px) AS disc
+FROM trades;
+```
+
+`percentile_cont` interpolates linearly at `p * (N-1)` in the sorted
+non-NULL values and returns `double precision` (or `numeric` for a
+`NUMERIC` input). `percentile_disc` returns the first sorted value whose
+cumulative distribution reaches `p` — an actual input value, with the
+input's type. Both return NULL when there are no non-NULL values, and a
+fraction outside `[0,1]` is a type error. `WITHIN GROUP (ORDER BY ...
+DESC)` and combining an ordered-set aggregate with `OVER` are not
+supported.
+
+`wavg(weight, value)` and `weighted_sum(weight, value)` compute
+`sum(weight*value)/sum(weight)` and `sum(weight*value)`; `wsum` is an
+alias for `weighted_sum`. `vwap(price, size)` follows the finance
+convention `sum(price*size)/sum(size)` — its **second** operand is the
+weight. Pairs where either operand is NULL are skipped, a zero total
+weight gives NULL for the averages, and `NUMERIC` operands use exact
+decimal accumulators. They can appear in plain selects, `GROUP BY`,
+`WHERE`-filtered queries, `SAMPLE BY` buckets, and `HAVING`, just like
+`sum`/`avg`:
+
+```sql
+SELECT sym, wavg(qty, px), vwap(px, qty), weighted_sum(qty, px)
+FROM trades GROUP BY sym ORDER BY sym;
+```
+
+When both operands are plain columns of an eligible type (double,
+real, integer family, or fixed-tier `NUMERIC(p,s)`), these aggregates
+run typed columnar kernels: float/real/integer pairs accumulate in f64,
+NUMERIC pairs in exact `Decimal`. They cover ungrouped, grouped,
+filtered, tombstoned and `SAMPLE BY` queries (the parted/streaming
+SAMPLE BY routes defer to the typed materialised kernel). Other shapes
+fall back to the generic collecting kernel. In both cases partial
+states merge in deterministic task order, so results are byte-identical
+at any rayon thread count. Ordered-set percentiles likewise use
+introselect on large groups instead of a full sort.
+
+### Moving and row-to-row window functions
+
+In addition to the standard window functions above, kdb-style moving
+and tick-cleaning functions are available. Each takes the value column
+and, for moving aggregates, a positive row count `n`; the window is the
+`n` rows ending at the current row **within the partition**, in `OVER
+(ORDER BY ...)` order. NULL values are skipped by moving aggregates
+(`mcount` counts non-NULLs, `mdev` uses the sample denominator `n-1` and
+needs at least two values), while `deltas`, `ratios` and `fills` look at
+the immediately preceding row (NULL in, NULL out; `ratios` also returns
+NULL on a zero denominator). `fills` carries the last non-NULL value
+forward and leaves leading NULLs as NULL. Without a second argument a
+moving aggregate reads the size from `ROWS BETWEEN (n-1) PRECEDING AND
+CURRENT ROW`; `mcount(*)` counts all rows in that frame.
+
+| Function | Result |
+|---|---|
+| `mavg(x, n)` | mean of non-NULL `x` over the trailing `n` rows |
+| `msum(x, n)` | sum of non-NULL `x` (`bigint` input → `numeric`) |
+| `mmin(x, n)` / `mmax(x, n)` | min / max of non-NULL `x` |
+| `mcount(x, n)` | count of non-NULL `x` |
+| `mdev(x, n)` | sample standard deviation of non-NULL `x` |
+| `deltas(x)` | `x - lag(x)` within the partition |
+| `ratios(x)` | `x / lag(x)` within the partition |
+| `fills(x)` | forward-filled `x` within the partition |
+
+```sql
+SELECT sym, ts, px,
+       mavg(px, 2) OVER (PARTITION BY sym ORDER BY ts) AS ma2,
+       msum(qty, 2) OVER (PARTITION BY sym ORDER BY ts) AS qty2,
+       deltas(px) OVER (PARTITION BY sym ORDER BY ts) AS dpx,
+       ratios(px) OVER (PARTITION BY sym ORDER BY ts) AS rpx,
+       fills(px) OVER (PARTITION BY sym ORDER BY ts) AS fpx
+FROM trades ORDER BY sym, ts;
+```
+
+These windows use typed slice kernels over the partition permutation
+(no per-row `Value` for numeric arguments); expressions that are not
+plain columns fall back to the generic path. Like all window functions,
+they cannot be combined with `GROUP BY`/aggregates in the same SELECT
+— put the aggregate in a derived table and window over that.
 
 ## CLUSTER BY, sealing and closing partitions
 
@@ -892,8 +1084,8 @@ WAL/transport formats, snapshots, ack modes — are in
 [`docs/REPLICATION.md`](REPLICATION.md).
 
 All nodes share one long random cluster secret (mutual HMAC
-authentication, protocol v3; every node, gateway and admin client must
-speak protocol v3 — there is no rolling upgrade from v2 or v1):
+authentication, protocol v4; every node, gateway and admin client must
+speak protocol v4 — there is no rolling upgrade from v3, v2 or v1):
 
 ```sh
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
@@ -1164,7 +1356,7 @@ each verified against the code/tests on this branch:
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
-- **Replication/Raft specifics:** protocol v3 is a stop-all upgrade
+- **Replication/Raft specifics:** protocol v4 is a stop-all upgrade
   (no rolling compatibility); without a cluster secret, replication is
   loopback-only corruption detection, not authentication. Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
@@ -1172,6 +1364,34 @@ each verified against the code/tests on this branch:
   in its own view but never acks (see
   [`docs/RAFT.md`](RAFT.md#known-gaps)); both are safe, both are worth
   knowing before you page anyone.
+
+### Numeric and serial deviations from PostgreSQL
+
+The integer/numeric families follow PostgreSQL's visible semantics except
+for the following deliberate, documented deviations (the consolidated list
+is in [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md#16-deviations-from-postgresql-consolidated),
+§16). Most are already described in
+[Integer, numeric and serial types](#integer-numeric-and-serial-types) and
+[Sequence functions](#sequence-functions-nextval-currval-setval); they are
+collected here so an application porting from PostgreSQL can see them in
+one place.
+
+| # | Deviation | Consequence |
+|---|---|---|
+| 1 | A signed integer type's minimum (`-32768`, `-2147483648`, `i64::MIN`) is the on-disk NULL sentinel | Writing it fails with `22003`; reading such a byte pattern yields NULL |
+| 2 | Float `NaN` stored to a column becomes NULL | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
+| 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** since N6 (variable offset/blob tier, §5.4); the earlier `0A000` rejection is gone |
+| 4 | `sum(real)` accumulates in `f64` and rounds at finalize | Last-bit differences from PG's float4 accumulation |
+| 5 | `stddev`/`variance` over `numeric` compute in `f64`, return `double precision` | PG returns exact `numeric` |
+| 6 | Serial sequences reserve blocks of 1024 and fsync `<data-root>/.seq` per reserve | Larger gaps than PG's default per-session cache on crash/restart; no `CACHE`/`INCREMENT` DDL, no gapless mode; `ADD COLUMN … SERIAL` unsupported |
+| 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
+| 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
+| 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
+
+The fixed-tier scan path (§9.3) compares and sums same-scale
+`NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this
+against `bigint`); cross-scale and variable-tier work materialises an exact
+`Decimal` and is slower.
 
 ## Where to go next
 

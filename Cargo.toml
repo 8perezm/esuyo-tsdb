@@ -16,6 +16,10 @@ file-id = "0.2"
 parking_lot = "0.12"
 memmap2 = "0.9"
 rayon = "1.12.0"
+# Pure-Rust LZ4 block codec for src/compress/ (design D2). MIT-licensed,
+# Apache-2.0 compatible; frame/twox-hash features are disabled to keep the
+# dependency surface minimal. Pinned in Cargo.lock as required by D13.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 sqlparser = "0.64.0"
 thiserror = "2"
 regex = "1"
@@ -46,6 +50,7 @@ libc = "0.2"
 # (WAL fsync fault hook) without production binaries carrying it.
 esuyo-tsdb = { path = ".", features = ["fault-inject"] }
 tempfile = "3"
+rayon = "1.12.0"
 # Test-only: pgwire's ClientInfo (server-api-ring) names this type in
 # client_certificates(); the fake client in src/pg/mod.rs tests must
 # name it too. Already in Cargo.lock transitively via pgwire.

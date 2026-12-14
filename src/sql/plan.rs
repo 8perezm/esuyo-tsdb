@@ -343,12 +343,38 @@ pub enum JoinType {
     /// timestamp among rows with equal join keys; NULL-extended when
     /// there is none.
     Asof,
+    /// `WINDOW JOIN`: per left row, aggregates over the right rows in
+    /// a time window around the left row (plus optionally the single
+    /// prevailing row before the window). Executed by a dedicated
+    /// executor, never by the generic join paths.
+    Window,
+}
+
+/// Resolved `WINDOW JOIN` parameters (design `WINDOW-JOIN.md`).
+/// Time expressions are planned over the join's combined
+/// `left ++ right` column space (right-side indexes already shifted
+/// past `left_width`), matching the `ON` expression convention.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowJoinPlan {
+    /// Window-start offset from the left time in ns (`None` = −∞).
+    pub lo_offset_ns: Option<i64>,
+    /// Window-end offset from the left time in ns (`None` = +∞).
+    pub hi_offset_ns: Option<i64>,
+    /// `true` = `WJ` (prevailing row included); `false` = `WJ1`.
+    pub prevailing: bool,
+    /// Left time expression (left-side columns only).
+    pub left_time: Expr,
+    /// Right time expression (right-side columns only, shifted).
+    pub right_time: Expr,
+    /// Width of the left side's output schema.
+    pub left_width: usize,
 }
 
 /// A `FROM` source tree (Phase 2b). Leaf tables keep the legacy
 /// fast path in the executor; anything involving a derived table,
 /// CTE reference or join is materialised by the relation executor.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SourcePlan {
     /// A base table (possibly aliased).
     Table {
@@ -399,6 +425,10 @@ pub enum SourcePlan {
         output: Vec<CombinedColumn>,
         /// ASOF/LT tolerance in nanoseconds, when given.
         tolerance_ns: Option<i64>,
+        /// `Some` iff this is a `WINDOW JOIN` node (design
+        /// `WINDOW-JOIN.md`): window bounds, mode and time expressions
+        /// (planned over the combined `left ++ right` columns).
+        window: Option<WindowJoinPlan>,
         /// `true` for `LT JOIN` (strictly earlier match).
         strict: bool,
     },
@@ -433,8 +463,12 @@ pub enum InsertSource {
 pub struct AggregateDef {
     /// Aggregate function.
     pub func: AggFunc,
-    /// Argument expression (`None` for `count(*)`).
+    /// Argument expression (`None` for `count(*)`). For ordered-set
+    /// aggregates this is the `WITHIN GROUP (ORDER BY ...)` expression.
     pub arg: Option<Expr>,
+    /// Extra arguments: the fraction for `percentile_*`, the second
+    /// operand (`value` / `size`) for `wavg`/`vwap`/`weighted_sum`.
+    pub extra_args: Vec<Expr>,
     /// `string_agg` literal delimiter (`None` = NULL delimiter, or n/a).
     pub delim: Option<String>,
     /// `DISTINCT` was specified.
@@ -509,6 +543,15 @@ pub enum WindowFunc {
     LastValue,
     /// `sum/avg/min/max/count(x)` over the frame.
     Agg(AggFunc),
+    /// `mavg/mavg/msum/mmin/mmax/mcount/mdev(x, n)` over the trailing
+    /// `n` rows of the current partition. `offset` carries `n`.
+    Moving(AggFunc),
+    /// `deltas(x)` — the difference from the previous row in-partition.
+    Deltas,
+    /// `ratios(x)` — `x / previous x` in-partition.
+    Ratios,
+    /// `fills(x)` — forward-fill NULLs in-partition.
+    Fills,
 }
 
 /// One frame bound (`ROWS` offsets or default `RANGE` peers).
@@ -837,7 +880,9 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
         }
         "CHAR" | "CHARACTER" | "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR"
         | "TEXT" | "STRING" | "SYMBOL" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" | "NAME"
-        | "BPCHAR" | "JSON" | "JSONB" | "UUID" => SqlType::Text,
+        | "BPCHAR" | "JSON" | "JSONB" => SqlType::Text,
+        // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
+        "UUID" | "GUID" => SqlType::Uuid,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
         | "REGROLE" | "REGNAMESPACE" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" | "DATE" => {
             // regclass/oid values behave as Long in catalog queries;
@@ -2284,6 +2329,9 @@ fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
         | (Symbol, Bool | Short | Int | Long | Real | Float | Symbol | Timestamp | Numeric)
         | (Timestamp, Bool | Short | Int | Real | Float | Symbol | Timestamp | Numeric)
         | (Numeric, Bool | Symbol | Timestamp | Numeric) => false,
+        // UUID has no implicit conversion to or from any other type in
+        // v1 (identity is handled above); such retypes require USING.
+        (Uuid, _) | (_, Uuid) => false,
     }
 }
 
@@ -2824,6 +2872,7 @@ fn eval_alter_default(
             i32::from(numeric_scale(typmod)),
         ))),
         ColumnData::NumericVar(v) => v[0].as_ref().cloned().map(ColumnDefault::Numeric),
+        ColumnData::Uuid(v) => (!v[0].is_null()).then_some(ColumnDefault::Uuid(v[0])),
     })
 }
 
@@ -2907,6 +2956,7 @@ fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
                 | SqlType::Text
                 | SqlType::Null
         ),
+        Uuid => matches!(result, SqlType::Uuid | SqlType::Text | SqlType::Null),
     };
     strict
         || result
@@ -3848,6 +3898,9 @@ fn refresh_referenced(plan: &mut SelectPlan) {
         if let Some(arg) = &def.arg {
             arg.collect_columns(&mut columns);
         }
+        for arg in &def.extra_args {
+            arg.collect_columns(&mut columns);
+        }
     }
     if let Some(sample) = &plan.sample_by {
         columns.insert(sample.ts_idx);
@@ -4041,6 +4094,354 @@ fn join_output_columns(
 /// AST itself stores joins in a flat Vec and is not the hazard.
 const MAX_JOIN_CHAIN: usize = 256;
 
+/// Flatten top-level `AND` conjuncts (iterative, left-to-right).
+fn top_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let mut stack: Vec<&'a Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+                ..
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+fn expr_col_set(expr: &Expr) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    expr.collect_columns(&mut out);
+    out
+}
+
+/// `WINDOW JOIN ON (...)` holds equality keys between the two sides
+/// (or `TRUE` for a global group); anything else is rejected.
+fn validate_window_on_keys(on: Option<&Expr>, lwidth: usize) -> Result<()> {
+    let Some(on_expr) = on else {
+        return Ok(());
+    };
+    let bad = || {
+        Error::Unsupported(
+            "WINDOW JOIN ON (...) supports only equality keys between the left and right \
+             sides (e.g. ON (t.sym = q.sym)); use TIME (...)/RANGE BETWEEN for the time \
+             condition and express other filters as aggregate arguments"
+                .to_string(),
+        )
+    };
+    let mut conjuncts: Vec<&Expr> = Vec::new();
+    top_conjuncts(on_expr, &mut conjuncts);
+    for conj in conjuncts {
+        if matches!(conj, Expr::Literal(Value::Bool(true))) {
+            continue;
+        }
+        match conj {
+            Expr::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+                ..
+            } => {
+                let a = expr_col_set(left);
+                let b = expr_col_set(right);
+                if a.is_empty() || b.is_empty() {
+                    return Err(bad());
+                }
+                let a_left = a.iter().all(|&c| c < lwidth);
+                let a_right = a.iter().all(|&c| c >= lwidth);
+                let b_left = b.iter().all(|&c| c < lwidth);
+                let b_right = b.iter().all(|&c| c >= lwidth);
+                if (a_left && b_right) || (a_right && b_left) {
+                    continue;
+                }
+                return Err(bad());
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(())
+}
+
+/// Resolve one side's WINDOW JOIN time expression: the explicit
+/// `TIME (...)` text planned against that side alone, or the side's
+/// first TIMESTAMP (designated) column.
+fn plan_window_time(
+    engine: &crate::Engine,
+    ctx: &PlanCtx,
+    text: Option<&str>,
+    cols: &[CombinedColumn],
+    side: &str,
+) -> Result<Expr> {
+    if let Some(text) = text {
+        let ast = parse_alter_using_text(text)?;
+        let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+        let mut dummy_windows: Vec<WindowDef> = Vec::new();
+        let mut planner = ExprPlanner {
+            depth: 0,
+            columns: cols,
+            engine,
+            ctx,
+            aliases: &HashMap::new(),
+            alias_mode: false,
+            aggregates: &mut dummy_aggs,
+            windows: &mut dummy_windows,
+            allow_window: false,
+        };
+        let planned = planner.plan(&ast, false)?;
+        match planned.ty() {
+            SqlType::Timestamp | SqlType::Long | SqlType::Null => {}
+            other => {
+                return type_error(format!(
+                    "WINDOW JOIN TIME {side} expression must be a timestamp, got {other}"
+                ))
+            }
+        }
+        Ok(planned)
+    } else {
+        cols.iter()
+            .position(|c| c.ty == SqlType::Timestamp)
+            .map(|idx| Expr::Column {
+                idx,
+                name: cols[idx].name.clone(),
+                ty: cols[idx].ty,
+            })
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "WINDOW JOIN requires a designated timestamp column on the {side} side, \
+                     or an explicit TIME (<left>, <right>) clause"
+                ))
+            })
+    }
+}
+
+/// Add `offset` to every column index in `expr` (subquery interiors keep
+/// their own schema and are cloned unchanged).
+fn shift_expr_columns(expr: &Expr, offset: usize) -> Expr {
+    let shift = |e: &Expr| shift_expr_columns(e, offset);
+    match expr {
+        Expr::Column { idx, name, ty } => Expr::Column {
+            idx: idx + offset,
+            name: name.clone(),
+            ty: *ty,
+        },
+        Expr::Unary {
+            op,
+            expr: inner,
+            ty,
+        } => Expr::Unary {
+            op: *op,
+            expr: Box::new(shift(inner)),
+            ty: *ty,
+        },
+        Expr::Binary {
+            op,
+            left,
+            right,
+            ty,
+        } => Expr::Binary {
+            op: *op,
+            left: Box::new(shift(left)),
+            right: Box::new(shift(right)),
+            ty: *ty,
+        },
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => Expr::IsNull {
+            expr: Box::new(shift(inner)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(shift(inner)),
+            list: list.iter().map(&shift).collect(),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(shift(inner)),
+            low: Box::new(shift(low)),
+            high: Box::new(shift(high)),
+            negated: *negated,
+        },
+        Expr::Like {
+            expr: inner,
+            pattern,
+            negated,
+            case_insensitive,
+        } => Expr::Like {
+            expr: Box::new(shift(inner)),
+            pattern: Box::new(shift(pattern)),
+            negated: *negated,
+            case_insensitive: *case_insensitive,
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ty,
+        } => Expr::Case {
+            operand: operand.as_ref().map(|o| Box::new(shift(o))),
+            whens: whens.iter().map(|(c, r)| (shift(c), shift(r))).collect(),
+            else_result: else_result.as_ref().map(|e| Box::new(shift(e))),
+            ty: *ty,
+        },
+        Expr::Cast {
+            expr: inner,
+            target,
+        } => Expr::Cast {
+            expr: Box::new(shift(inner)),
+            target: *target,
+        },
+        Expr::Function { name, args, ty } => Expr::Function {
+            name: name.clone(),
+            args: args.iter().map(&shift).collect(),
+            ty: *ty,
+        },
+        Expr::Extract { field, expr: inner } => Expr::Extract {
+            field: field.clone(),
+            expr: Box::new(shift(inner)),
+        },
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => Expr::IsDistinctFrom {
+            left: Box::new(shift(left)),
+            right: Box::new(shift(right)),
+            negated: *negated,
+        },
+        Expr::InSubquery {
+            expr: inner,
+            plan,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(shift(inner)),
+            plan: plan.clone(),
+            negated: *negated,
+        },
+        other => other.clone(),
+    }
+}
+
+/// Whether a source tree contains a WINDOW JOIN node anywhere.
+fn source_contains_window(source: &SourcePlan) -> bool {
+    match source {
+        SourcePlan::Join {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            *join_type == JoinType::Window
+                || source_contains_window(left)
+                || source_contains_window(right)
+        }
+        // A WINDOW JOIN inside a derived table / CTE body belongs to
+        // that inner SELECT (checked when it is planned); it does not
+        // make this SELECT a window join.
+        SourcePlan::Derived { .. } | SourcePlan::CteRef { .. } | SourcePlan::Table { .. } => false,
+    }
+}
+
+/// The window plan (and ON expression) when `source`'s root is a
+/// WINDOW JOIN node.
+fn window_root_plan(source: &SourcePlan) -> Option<(WindowJoinPlan, Option<Expr>)> {
+    match source {
+        SourcePlan::Join {
+            join_type,
+            on,
+            window,
+            ..
+        } if *join_type == JoinType::Window => window.clone().map(|w| (w, on.clone())),
+        _ => None,
+    }
+}
+
+/// Reject bare right-side columns outside aggregates in a WINDOW JOIN
+/// projection / HAVING / ORDER BY expression.
+fn check_no_bare_right_columns(expr: &Expr, lwidth: usize) -> Result<()> {
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Column { idx, name, .. } => {
+                if *idx >= lwidth {
+                    return type_error(format!(
+                        "WINDOW JOIN select list: right-side column {name:?} may only appear \
+                         inside an aggregate (there is no single right-side value per left row)"
+                    ));
+                }
+            }
+            Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::IsNull { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for x in list {
+                    stack.push(x);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, res) in whens {
+                    stack.push(cond);
+                    stack.push(res);
+                }
+                if let Some(x) = else_result {
+                    stack.push(x);
+                }
+            }
+            Expr::Cast { expr, .. } => stack.push(expr),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+            Expr::InSubquery { expr, .. } => stack.push(expr),
+        }
+    }
+    Ok(())
+}
+
 /// Plan a relation plus its join chain into a source tree.
 fn plan_table_with_joins(
     engine: &crate::Engine,
@@ -4059,6 +4460,7 @@ fn plan_table_with_joins(
         }
         let mut tolerance_ns: Option<i64> = None;
         let mut strict = false;
+        let mut window_spec: Option<super::ts_syntax::WindowJoinSpec> = None;
         let (join_type, constraint, match_ast) = match &join.join_operator {
             sast::JoinOperator::Join(c) | sast::JoinOperator::Inner(c) => {
                 (JoinType::Inner, c, None)
@@ -4073,11 +4475,33 @@ fn plan_table_with_joins(
             } => (JoinType::Asof, constraint, Some(match_condition)),
             other => return unsupported(format!("join operator {other:?}")),
         };
+        let mut join_type = join_type;
         if join_type == JoinType::Asof {
-            if let Some(spec) = super::ts_syntax::lock_cursor(&ctx.ts).pop_asof() {
-                tolerance_ns = spec.tolerance_ns;
-                strict = spec.strict;
+            // ASOF/LT and WINDOW JOIN specs share one ordinal space
+            // (both reach the planner as `JoinOperator::AsOf`).
+            match super::ts_syntax::lock_cursor(&ctx.ts).pop_asof_or_window() {
+                Some(super::ts_syntax::AsOfOrWindowSpec::Asof(spec)) => {
+                    tolerance_ns = spec.tolerance_ns;
+                    strict = spec.strict;
+                }
+                Some(super::ts_syntax::AsOfOrWindowSpec::Window(spec)) => {
+                    join_type = JoinType::Window;
+                    window_spec = Some(spec);
+                }
+                None => {}
             }
+        }
+        if join_type == JoinType::Window
+            && matches!(
+                constraint,
+                sast::JoinConstraint::Using(_)
+                    | sast::JoinConstraint::UsingAlias(..)
+                    | sast::JoinConstraint::Natural
+            )
+        {
+            return unsupported(
+                "WINDOW JOIN takes no USING/NATURAL constraint (use ON (<left> = <right>, ...))",
+            );
         }
         let (right_source, right_cols) = plan_table_factor(engine, &join.relation, ctx)?;
         let mut on: Option<Expr> = None;
@@ -4150,6 +4574,35 @@ fn plan_table_with_joins(
         if join_type == JoinType::Asof && !using.is_empty() {
             return unsupported("ASOF JOIN ... USING");
         }
+        let mut window_plan: Option<WindowJoinPlan> = None;
+        if join_type == JoinType::Window {
+            if !using.is_empty() {
+                return unsupported(
+                    "WINDOW JOIN ... USING is not supported (use ON (<left> = <right>, ...))",
+                );
+            }
+            validate_window_on_keys(on.as_ref(), cols.len())?;
+            let spec = window_spec.take().ok_or_else(|| {
+                Error::Unsupported("WINDOW JOIN missing its pre-parsed spec (internal)".into())
+            })?;
+            let left_time =
+                plan_window_time(engine, ctx, spec.left_time_text.as_deref(), &cols, "left")?;
+            let right_time_local = plan_window_time(
+                engine,
+                ctx,
+                spec.right_time_text.as_deref(),
+                &right_cols,
+                "right",
+            )?;
+            window_plan = Some(WindowJoinPlan {
+                lo_offset_ns: spec.lo_offset_ns,
+                hi_offset_ns: spec.hi_offset_ns,
+                prevailing: spec.prevailing,
+                left_time,
+                right_time: shift_expr_columns(&right_time_local, cols.len()),
+                left_width: cols.len(),
+            });
+        }
         let output = join_output_columns(&cols, &right_cols, &using);
         source = SourcePlan::Join {
             left: Box::new(source),
@@ -4160,6 +4613,7 @@ fn plan_table_with_joins(
             output: output.clone(),
             tolerance_ns,
             strict,
+            window: window_plan,
         };
         cols = output;
     }
@@ -4237,6 +4691,7 @@ fn plan_from_clause(
             output: output.clone(),
             tolerance_ns: None,
             strict: false,
+            window: None,
         };
         cols = output;
     }
@@ -4315,6 +4770,22 @@ fn plan_select_inner(
     let columns = from_plan.columns.clone();
     let source = from_plan.source.clone();
 
+    // --- WINDOW JOIN shape ----------------------------------------------------
+    // The window join must be this SELECT's outermost (root) join;
+    // wrapping it in a derived table is the way to join/group further.
+    let window_root: Option<(WindowJoinPlan, Option<Expr>)> = match &source {
+        Some(src) => {
+            if source_contains_window(src) && window_root_plan(src).is_none() {
+                return unsupported(
+                    "WINDOW JOIN must be the outermost join in its SELECT \
+                     (wrap it in a derived table to join or group its result further)",
+                );
+            }
+            window_root_plan(src)
+        }
+        None => None,
+    };
+
     // --- LATEST ON (extracted by the pre-parser) --------------------------
     let latest_spec = super::ts_syntax::lock_cursor(&ctx.ts).pop_latest();
     let latest_on: Option<LatestPlan> = match latest_spec {
@@ -4370,6 +4841,28 @@ fn plan_select_inner(
         }
         None => None,
     };
+
+    // WINDOW JOIN WHERE conjuncts must be single-sided (design §4):
+    // left-only filters the left side, right-only filters the right
+    // side before grouping, constants ride with the left side.
+    if let Some((wplan, _)) = &window_root {
+        if let Some(w) = &where_expr {
+            let mut conjuncts: Vec<&Expr> = Vec::new();
+            top_conjuncts(w, &mut conjuncts);
+            for conj in conjuncts {
+                let cols = expr_col_set(conj);
+                let any_left = cols.iter().any(|&c| c < wplan.left_width);
+                let any_right = cols.iter().any(|&c| c >= wplan.left_width);
+                if any_left && any_right {
+                    return unsupported(
+                        "WINDOW JOIN WHERE conjuncts must reference only one side \
+                         (split mixed conditions, or express them as aggregate arguments \
+                         such as SUM(CASE WHEN q.qty > 0 THEN q.px END))",
+                    );
+                }
+            }
+        }
+    }
 
     // --- projection -----------------------------------------------------------
     let mut projection: Vec<ProjectionItem> = Vec::new();
@@ -4593,8 +5086,60 @@ fn plan_select_inner(
     if sample_by.is_some() && latest_on.is_some() {
         return unsupported("SAMPLE BY combined with LATEST ON");
     }
+    if let Some((wplan, _)) = &window_root {
+        if !group_by.is_empty() {
+            return unsupported(
+                "WINDOW JOIN cannot be combined with GROUP BY in the same SELECT \
+                 (wrap the window join in a derived table and group there)",
+            );
+        }
+        if sample_by.is_some() {
+            return unsupported("WINDOW JOIN combined with SAMPLE BY");
+        }
+        if latest_on.is_some() {
+            return unsupported("WINDOW JOIN combined with LATEST ON");
+        }
+        if has_windows {
+            return unsupported("WINDOW JOIN combined with window functions");
+        }
+        // Aggregate arguments reference right-side columns only, and
+        // bare right-side columns outside aggregates are meaningless
+        // (many right rows per left row).
+        for def in &aggregates {
+            if let Some(arg) = &def.arg {
+                let cols = expr_col_set(arg);
+                if cols.iter().any(|&c| c < wplan.left_width) {
+                    return unsupported(
+                        "WINDOW JOIN aggregate arguments may reference only right-side \
+                         columns (left-side values belong outside the aggregate)",
+                    );
+                }
+            }
+            // Second operands (financial aggregates, percentile
+            // fractions) are per-right-row values too: a left-side
+            // reference there has no window-join meaning.
+            for extra in &def.extra_args {
+                let cols = expr_col_set(extra);
+                if cols.iter().any(|&c| c < wplan.left_width) {
+                    return unsupported(
+                        "WINDOW JOIN aggregate arguments may reference only right-side \
+                         columns (left-side values belong outside the aggregate)",
+                    );
+                }
+            }
+        }
+        for item in &projection {
+            check_no_bare_right_columns(&item.expr, wplan.left_width)?;
+        }
+        if let Some(h) = &having {
+            check_no_bare_right_columns(h, wplan.left_width)?;
+        }
+        for item in &order_by {
+            check_no_bare_right_columns(&item.expr, wplan.left_width)?;
+        }
+    }
 
-    if is_aggregate && sample_by.is_none() {
+    if is_aggregate && sample_by.is_none() && window_root.is_none() {
         for item in &projection {
             validate_grouped(&item.expr, &group_by)?;
         }
@@ -4626,6 +5171,9 @@ fn plan_select_inner(
         if let Some(arg) = &def.arg {
             arg.collect_columns(&mut referenced_columns);
         }
+        for arg in &def.extra_args {
+            arg.collect_columns(&mut referenced_columns);
+        }
     }
     if let Some(sample) = &sample_by {
         referenced_columns.insert(sample.ts_idx);
@@ -4634,6 +5182,13 @@ fn plan_select_inner(
     if let Some(latest) = &latest_on {
         referenced_columns.insert(latest.ts_idx);
         referenced_columns.extend(latest.key_cols.iter().copied());
+    }
+    if let Some((wplan, won)) = &window_root {
+        if let Some(on) = won {
+            on.collect_columns(&mut referenced_columns);
+        }
+        wplan.left_time.collect_columns(&mut referenced_columns);
+        wplan.right_time.collect_columns(&mut referenced_columns);
     }
     for def in &windows {
         if let Some(arg) = &def.arg {
@@ -4854,6 +5409,26 @@ fn parse_window_frame(f: &sast::WindowFrame) -> Result<WindowFrame> {
         }
     }
     Ok(WindowFrame { rows, start, end })
+}
+
+/// Window size for a moving aggregate given without an explicit second
+/// argument: `ROWS BETWEEN (n-1) PRECEDING AND CURRENT ROW`.
+fn moving_window_size(name: &str, frame: Option<WindowFrame>) -> Result<u64> {
+    match frame {
+        Some(fr)
+            if fr.rows
+                && matches!(fr.end, FrameBound::CurrentRow)
+                && matches!(fr.start, FrameBound::Preceding(_)) =>
+        {
+            let FrameBound::Preceding(k) = fr.start else {
+                unreachable!()
+            };
+            Ok(k.saturating_add(1))
+        }
+        _ => Err(Error::TypeError(format!(
+            "{name} requires a row-count argument, e.g. {name}(x, 3), or a ROWS n PRECEDING frame"
+        ))),
+    }
 }
 
 /// Plan a `GROUP BY` / `ORDER BY` item: ordinals and output aliases clone
@@ -5145,6 +5720,11 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
         || (a == SqlType::Text && b == SqlType::Timestamp)
         || (a == SqlType::Timestamp && b == SqlType::Timestamp)
         || (a == SqlType::Bool && b == SqlType::Bool)
+        || (a == SqlType::Uuid && b == SqlType::Uuid)
+        // PostgreSQL coerces an unknown text literal to uuid in
+        // comparisons (`uuid_col = '...'`).
+        || (a == SqlType::Uuid && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::Uuid)
 }
 
 /// Coerce a text *literal* (an untyped literal in PostgreSQL) to a
@@ -5198,6 +5778,7 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
         // Unknown-typed literal: parsed as unconstrained numeric
         // (the comparison itself is exact; no typmod rounding).
         SqlType::Numeric(_) => Value::Numeric(Decimal::parse(t)?),
+        SqlType::Uuid => Value::Uuid(crate::uuid::Uuid::parse(t)?.checked()?),
         _ => return Ok(expr),
     };
     Ok(Expr::Literal(v))
@@ -5206,6 +5787,15 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
 /// Coerce whichever side of a comparison is a text literal to the
 /// other side's numeric/bool type (see [`coerce_text_literal`]).
 fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
+    // PG coerces an unknown text literal to uuid (and back) in
+    // comparisons; do it at plan time so the executor only ever sees
+    // two uuid values.
+    if left.ty() == SqlType::Uuid && right.ty() == SqlType::Text {
+        return Ok((left, coerce_text_literal(right, SqlType::Uuid)?));
+    }
+    if right.ty() == SqlType::Uuid && left.ty() == SqlType::Text {
+        return Ok((coerce_text_literal(left, SqlType::Uuid)?, right));
+    }
     if comparable(left.ty(), right.ty()) {
         return Ok((left, right));
     }
@@ -6818,9 +7408,6 @@ impl<'a> ExprPlanner<'a> {
         if f.filter.is_some() {
             return unsupported("aggregate FILTER clauses");
         }
-        if !f.within_group.is_empty() {
-            return unsupported("WITHIN GROUP");
-        }
         if f.null_treatment.is_some() {
             return unsupported("NULL treatment clauses");
         }
@@ -6849,6 +7436,9 @@ impl<'a> ExprPlanner<'a> {
         };
 
         if let Some(over) = &f.over {
+            if !f.within_group.is_empty() {
+                return unsupported("WITHIN GROUP combined with OVER");
+            }
             return self.plan_window(&name, &arg_asts, distinct, over);
         }
 
@@ -6856,7 +7446,22 @@ impl<'a> ExprPlanner<'a> {
             if !allow_agg {
                 return type_error(format!("aggregate function {name} is not allowed here"));
             }
+            if !f.within_group.is_empty() {
+                if !agg.is_ordered_set() {
+                    return unsupported(format!("WITHIN GROUP with {name}"));
+                }
+                if distinct {
+                    return unsupported(format!("DISTINCT with {name}"));
+                }
+                return self.plan_financial_aggregate(agg, &arg_asts, &f.within_group);
+            }
+            if agg.is_financial() {
+                return self.plan_financial_aggregate(agg, &arg_asts, &[]);
+            }
             return self.plan_aggregate(agg, &arg_asts, distinct);
+        }
+        if !f.within_group.is_empty() {
+            return unsupported("WITHIN GROUP with a non-aggregate function");
         }
         if distinct {
             return unsupported(format!("DISTINCT in scalar function {name}"));
@@ -7032,6 +7637,106 @@ impl<'a> ExprPlanner<'a> {
                 let ty = a.ty();
                 (WindowFunc::LastValue, Some(a), false, 0, None, ty)
             }
+            "mavg" | "msum" | "mmin" | "mmax" | "mcount" | "mdev" => {
+                if distinct {
+                    return unsupported(format!("DISTINCT in {name}"));
+                }
+                let star = arg_asts.len() == 1
+                    && matches!(
+                        arg_asts[0],
+                        sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
+                    );
+                if star && name != "mcount" {
+                    return type_error(format!("{name}(*) is not supported"));
+                }
+                let (arg, n) = if star {
+                    (None, moving_window_size(name, frame)?)
+                } else {
+                    if arg_asts.is_empty() || arg_asts.len() > 2 {
+                        return type_error(format!("{name} expects (value, n) arguments"));
+                    }
+                    let a = arg_expr(self, 0)?;
+                    require_numeric(a.ty(), name)?;
+                    let n = match arg_asts.get(1) {
+                        Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                            let n = const_u64_literal(e).ok_or_else(|| {
+                                Error::TypeError(format!(
+                                    "{name} window size must be a positive integer constant"
+                                ))
+                            })?;
+                            // A frame, when present, must agree with the
+                            // argument so there is one unambiguous window.
+                            if let Some(fr) = frame {
+                                if moving_window_size(name, Some(fr))? != n {
+                                    return type_error(format!(
+                                        "{name} window size disagrees with the OVER frame"
+                                    ));
+                                }
+                            }
+                            n
+                        }
+                        None => moving_window_size(name, frame)?,
+                        _ => {
+                            return type_error(format!(
+                                "{name} window size must be a non-negative integer constant"
+                            ))
+                        }
+                    };
+                    (Some(a), n)
+                };
+                if n == 0 {
+                    return type_error(format!("{name} window size must be positive"));
+                }
+                let func = match name {
+                    "mavg" => WindowFunc::Moving(AggFunc::Avg),
+                    "msum" => WindowFunc::Moving(AggFunc::Sum),
+                    "mmin" => WindowFunc::Moving(AggFunc::Min),
+                    "mmax" => WindowFunc::Moving(AggFunc::Max),
+                    "mcount" => WindowFunc::Moving(AggFunc::Count),
+                    _ => WindowFunc::Moving(AggFunc::StddevSamp), // mdev
+                };
+                let ty = match name {
+                    "mcount" => SqlType::Long,
+                    "mavg" | "mdev" => SqlType::Float,
+                    "msum" => {
+                        numeric_result_ty(arg.as_ref().map(|a| a.ty()).unwrap_or(SqlType::Long))
+                    }
+                    _ => arg.as_ref().map(|a| a.ty()).unwrap_or(SqlType::Long),
+                };
+                (func, arg, star, n, None, ty)
+            }
+            "deltas" | "ratios" => {
+                if distinct {
+                    return unsupported(format!("DISTINCT in {name}"));
+                }
+                if arg_asts.len() != 1 {
+                    return type_error(format!("{name} expects exactly one argument"));
+                }
+                let a = arg_expr(self, 0)?;
+                require_numeric(a.ty(), name)?;
+                let ty = if name == "ratios" {
+                    SqlType::Float
+                } else {
+                    a.ty()
+                };
+                let func = if name == "ratios" {
+                    WindowFunc::Ratios
+                } else {
+                    WindowFunc::Deltas
+                };
+                (func, Some(a), false, 0, None, ty)
+            }
+            "fills" => {
+                if distinct {
+                    return unsupported("DISTINCT in fills");
+                }
+                if arg_asts.len() != 1 {
+                    return type_error("fills expects exactly one argument");
+                }
+                let a = arg_expr(self, 0)?;
+                let ty = a.ty();
+                (WindowFunc::Fills, Some(a), false, 0, None, ty)
+            }
             _ => {
                 let agg = AggFunc::from_name(name)
                     .ok_or_else(|| Error::Unsupported(format!("window function {name}")))?;
@@ -7102,6 +7807,121 @@ impl<'a> ExprPlanner<'a> {
         }))
     }
 
+    /// Plan the ordered-set (`percentile_* ... WITHIN GROUP`) and
+    /// two-operand weighted aggregates. Both keep their extra operands
+    /// on the `AggregateDef` so the executor can evaluate them beside
+    /// the primary argument.
+    fn plan_financial_aggregate(
+        &mut self,
+        func: AggFunc,
+        arg_asts: &[sast::FunctionArg],
+        within: &[sast::OrderByExpr],
+    ) -> Result<Expr> {
+        let expr_arg = |planner: &mut Self, ast: &sast::FunctionArg| -> Result<Expr> {
+            match ast {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                    planner.plan(e, false)
+                }
+                _ => type_error(format!("{} expects expression arguments", func.as_str())),
+            }
+        };
+        if func.is_ordered_set() {
+            if arg_asts.len() != 1 {
+                return type_error(format!("{} expects exactly one argument", func.as_str()));
+            }
+            if within.len() != 1 {
+                return unsupported(format!(
+                    "{} requires exactly one WITHIN GROUP (ORDER BY ...) expression",
+                    func.as_str()
+                ));
+            }
+            let ob = &within[0];
+            if !matches!(ob.options.sort, None | Some(sast::OrderBySort::Asc)) {
+                return unsupported(format!(
+                    "{} WITHIN GROUP (ORDER BY ... DESC)",
+                    func.as_str()
+                ));
+            }
+            if ob.with_fill.is_some() {
+                return unsupported("WITHIN GROUP ORDER BY ... WITH FILL");
+            }
+            let fraction = expr_arg(self, &arg_asts[0])?;
+            require_numeric(fraction.ty(), "percentile fraction")?;
+            // Reject an out-of-range literal at planning time; a
+            // column-valued fraction is checked per group at finalize.
+            if let Expr::Literal(v) = &fraction {
+                let p = match v {
+                    Value::Float(x) => Some(*x),
+                    Value::Long(x) => Some(*x as f64),
+                    Value::Numeric(d) => Some(d.to_f64()),
+                    _ => None,
+                };
+                if p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+                    return Err(Error::TypeError(
+                        "percentile fraction must be between 0 and 1".into(),
+                    ));
+                }
+            }
+            let value = self.plan(&ob.expr, false)?;
+            let ty = match func {
+                AggFunc::PercentileCont => {
+                    if matches!(value.ty(), SqlType::Numeric(_)) {
+                        SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                    } else {
+                        SqlType::Float
+                    }
+                }
+                _ => value.ty(),
+            };
+            return Ok(self.register_aggregate(AggregateDef {
+                func,
+                arg: Some(value),
+                extra_args: vec![fraction],
+                delim: None,
+                distinct: false,
+                star: false,
+                ty,
+            }));
+        }
+        if !within.is_empty() {
+            return unsupported(format!("WITHIN GROUP with {}", func.as_str()));
+        }
+        if arg_asts.len() != 2 {
+            return type_error(format!("{} expects exactly two arguments", func.as_str()));
+        }
+        let first = expr_arg(self, &arg_asts[0])?;
+        let second = expr_arg(self, &arg_asts[1])?;
+        require_numeric(first.ty(), func.as_str())?;
+        require_numeric(second.ty(), func.as_str())?;
+        let ty = if matches!(first.ty(), SqlType::Numeric(_))
+            || matches!(second.ty(), SqlType::Numeric(_))
+        {
+            SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+        } else {
+            SqlType::Float
+        };
+        // `wavg(weight, value)` and `weighted_sum(weight, value)` keep the
+        // first operand as the weight. `vwap(price, size)` is the finance
+        // convention `sum(price*size)/sum(size)`, so the *second* operand
+        // is the weight: swap them into the accumulator's (weight, value)
+        // argument order. This makes vwap(px, qty) equal
+        // sum(px*qty)/sum(qty) exactly.
+        let (weight, value) = if func == AggFunc::VWap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        Ok(self.register_aggregate(AggregateDef {
+            func,
+            arg: Some(weight),
+            extra_args: vec![value],
+            delim: None,
+            distinct: false,
+            star: false,
+            ty,
+        }))
+    }
+
     fn plan_aggregate(
         &mut self,
         func: AggFunc,
@@ -7123,6 +7943,7 @@ impl<'a> ExprPlanner<'a> {
             let def = AggregateDef {
                 func,
                 arg: None,
+                extra_args: Vec::new(),
                 delim: None,
                 distinct: false,
                 star: true,
@@ -7195,10 +8016,21 @@ impl<'a> ExprPlanner<'a> {
             }
             AggFunc::Min | AggFunc::Max | AggFunc::First | AggFunc::Last => arg.ty(),
             AggFunc::ArrayAgg | AggFunc::StringAgg => SqlType::Text,
+            // Routed to `plan_financial_aggregate` before reaching here.
+            AggFunc::PercentileCont
+            | AggFunc::PercentileDisc
+            | AggFunc::WAvg
+            | AggFunc::VWap
+            | AggFunc::WeightedSum => {
+                return Err(Error::Unsupported(
+                    "financial aggregate reached the generic planner".into(),
+                ))
+            }
         };
         let def = AggregateDef {
             func,
             arg: Some(arg),
+            extra_args: Vec::new(),
             delim: agg_delim,
             distinct,
             star: false,
@@ -7255,6 +8087,10 @@ impl<'a> ExprPlanner<'a> {
             "now" => {
                 arity((0, 0))?;
                 SqlType::Timestamp
+            }
+            "gen_random_uuid" | "gen_random_guid" => {
+                arity((0, 0))?;
+                SqlType::Uuid
             }
             "abs" => {
                 arity((1, 1))?;

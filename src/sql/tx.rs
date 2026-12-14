@@ -684,6 +684,11 @@ impl crate::Engine {
                     "uninterned symbol strings reached a staging write".into(),
                 ));
             }
+            ColumnData::Uuid(v) => {
+                for u in v {
+                    bytes.extend_from_slice(u.as_bytes());
+                }
+            }
         }
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         f.write_all(&bytes)?;
@@ -722,6 +727,7 @@ impl crate::Engine {
                 ColumnData::Numeric8(v) => v.truncate(to),
                 ColumnData::Numeric16(v) => v.truncate(to),
                 ColumnData::NumericVar(v) => v.truncate(to),
+                ColumnData::Uuid(v) => v.truncate(to),
             }
         }
     }
@@ -749,6 +755,7 @@ impl crate::Engine {
                         Some(p) if p >= 19 => ColumnData::Numeric16(Vec::new()),
                         _ => ColumnData::Numeric8(Vec::new()),
                     },
+                    ColumnType::Uuid => ColumnData::Uuid(Vec::new()),
                 })
                 .collect();
         }
@@ -773,6 +780,7 @@ impl crate::Engine {
                 (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a.extend_from_slice(b),
                 (ColumnData::Numeric8(a), ColumnData::Numeric8(b)) => a.extend_from_slice(b),
                 (ColumnData::Numeric16(a), ColumnData::Numeric16(b)) => a.extend_from_slice(b),
+                (ColumnData::Uuid(a), ColumnData::Uuid(b)) => a.extend_from_slice(b),
                 _ => {
                     return Err(Error::CorruptLog(
                         "TxChunk mem staging column type mismatch".into(),

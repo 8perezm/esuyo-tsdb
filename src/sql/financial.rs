@@ -1,0 +1,615 @@
+//! Financial aggregates: ordered-set percentiles and weighted aggregates.
+//!
+//! These are "collecting" aggregates (like `median`): the executor's
+//! generic path feeds them one typed `Value` per argument per row and
+//! merges per-chunk states in task order. The state itself is scalar
+//! (`f64` / [`Decimal`] accumulators, plus an ordered value list for
+//! percentiles) — no per-row allocation beyond the list required by
+//! exact percentile semantics — and both the weighted accumulators and
+//! the percentile collector are associative/order-independent, so the
+//! result is unchanged at any rayon thread count.
+//!
+//! PostgreSQL semantics followed here:
+//! * `percentile_cont(p) WITHIN GROUP (ORDER BY x)` interpolates
+//!   linearly at `p * (N-1)` over the non-NULL `x` values;
+//! * `percentile_disc(p)` returns the first sorted value whose cumulative
+//!   distribution reaches `p` (`ceil(p*N)-1`, clamped);
+//! * `wavg`/`vwap` skip pairs where either operand is NULL and return
+//!   NULL when the total weight is zero; `weighted_sum` is `sum(w*v)`.
+
+use crate::decimal::Decimal;
+use crate::error::{Error, Result};
+
+use super::cancel::check_token;
+use super::cancel::CancelToken;
+use super::catalog::SymSnapshot;
+use super::expr::{compare_values, AggFunc};
+use super::plan::{AggregateDef, WindowDef, WindowFunc};
+use super::value::{SqlType, Value};
+
+/// Mutable per-group state shared by the generic aggregate executor.
+#[derive(Clone)]
+pub(crate) enum FinAggState {
+    /// Float accumulators for `wavg`/`vwap`/`weighted_sum`.
+    Weighted {
+        sum_wv: f64,
+        sum_w: f64,
+        n: u64,
+        sum_only: bool,
+    },
+    /// Exact decimal accumulators when either operand is `NUMERIC`.
+    WeightedDec {
+        sum_wv: Decimal,
+        sum_w: Decimal,
+        n: u64,
+        sum_only: bool,
+    },
+    /// Collected fraction + non-NULL order values for `percentile_*`.
+    Percentile {
+        fraction: Option<Value>,
+        values: Vec<Value>,
+        discrete: bool,
+        numeric: bool,
+    },
+}
+
+/// Small helper for percentile finalisation. For small groups a full
+/// stable sort is cheapest; for large groups we only ever need the one or
+/// two order statistics at the fraction's positions, so we keep the
+/// values unsorted and use std's introselect (`select_nth_unstable_by`,
+/// O(n) average) per requested index instead of an O(n log n) full sort.
+enum ValueOrder {
+    Sorted(Vec<Value>),
+    Selected(Vec<Value>),
+}
+
+impl ValueOrder {
+    const SELECT_THRESHOLD: usize = 128;
+
+    fn new(values: &[Value], dict: &SymSnapshot) -> Self {
+        if values.len() <= Self::SELECT_THRESHOLD {
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| compare_values(a, b, dict));
+            ValueOrder::Sorted(sorted)
+        } else {
+            ValueOrder::Selected(values.to_vec())
+        }
+    }
+
+    fn at(&mut self, k: usize, dict: &SymSnapshot) -> Value {
+        match self {
+            ValueOrder::Sorted(sorted) => sorted[k].clone(),
+            ValueOrder::Selected(values) => {
+                let (_, mid, _) =
+                    values.select_nth_unstable_by(k, |a, b| compare_values(a, b, dict));
+                mid.clone()
+            }
+        }
+    }
+}
+
+impl FinAggState {
+    /// Build a fresh state from the planned aggregate definition.
+    pub(crate) fn new(def: &AggregateDef) -> Self {
+        if def.func.is_weighted() {
+            let sum_only = def.func == AggFunc::WeightedSum;
+            if matches!(def.ty, SqlType::Numeric(_)) {
+                FinAggState::WeightedDec {
+                    sum_wv: Decimal::zero(0),
+                    sum_w: Decimal::zero(0),
+                    n: 0,
+                    sum_only,
+                }
+            } else {
+                FinAggState::Weighted {
+                    sum_wv: 0.0,
+                    sum_w: 0.0,
+                    n: 0,
+                    sum_only,
+                }
+            }
+        } else {
+            FinAggState::Percentile {
+                fraction: None,
+                values: Vec::new(),
+                discrete: def.func == AggFunc::PercentileDisc,
+                numeric: matches!(def.ty, SqlType::Numeric(_)),
+            }
+        }
+    }
+
+    /// Add one input row. `args[0]` is the primary argument (weight or
+    /// `ORDER BY` value), `args[1]` the extra argument (value / fraction).
+    pub(crate) fn update(&mut self, args: &[Option<&Value>]) -> Result<()> {
+        let first = args.first().copied().flatten();
+        let second = args.get(1).copied().flatten();
+        match self {
+            FinAggState::Weighted {
+                sum_wv, sum_w, n, ..
+            } => {
+                let (Some(a), Some(b)) = (first, second) else {
+                    return Ok(());
+                };
+                if a.is_null() || b.is_null() {
+                    return Ok(());
+                }
+                let a = as_f64(a)?;
+                let b = as_f64(b)?;
+                if a.is_nan() || b.is_nan() {
+                    return Ok(());
+                }
+                *sum_wv += a * b;
+                *sum_w += a;
+                *n += 1;
+            }
+            FinAggState::WeightedDec {
+                sum_wv, sum_w, n, ..
+            } => {
+                let (Some(a), Some(b)) = (first, second) else {
+                    return Ok(());
+                };
+                if a.is_null() || b.is_null() {
+                    return Ok(());
+                }
+                let da = as_decimal(a)?;
+                let db = as_decimal(b)?;
+                if da.is_special() || db.is_special() {
+                    return Ok(());
+                }
+                *sum_wv = sum_wv.add(&da.mul(&db)?)?;
+                *sum_w = sum_w.add(&da)?;
+                *n += 1;
+            }
+            FinAggState::Percentile {
+                fraction, values, ..
+            } => {
+                if let Some(v) = first {
+                    if !v.is_null() {
+                        values.push(v.clone());
+                    }
+                }
+                if fraction.is_none() {
+                    if let Some(f) = second {
+                        if !f.is_null() {
+                            *fraction = Some(f.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Merge another per-chunk state into this one.
+    pub(crate) fn merge(&mut self, mut other: FinAggState) -> Result<()> {
+        match (self, &mut other) {
+            (
+                FinAggState::Weighted {
+                    sum_wv, sum_w, n, ..
+                },
+                FinAggState::Weighted {
+                    sum_wv: owv,
+                    sum_w: ow,
+                    n: on,
+                    ..
+                },
+            ) => {
+                *sum_wv += *owv;
+                *sum_w += *ow;
+                *n += *on;
+            }
+            (
+                FinAggState::WeightedDec {
+                    sum_wv, sum_w, n, ..
+                },
+                FinAggState::WeightedDec {
+                    sum_wv: owv,
+                    sum_w: ow,
+                    n: on,
+                    ..
+                },
+            ) => {
+                *sum_wv = sum_wv.add(owv)?;
+                *sum_w = sum_w.add(ow)?;
+                *n += *on;
+            }
+            (
+                FinAggState::Percentile {
+                    fraction, values, ..
+                },
+                FinAggState::Percentile {
+                    fraction: of,
+                    values: ov,
+                    ..
+                },
+            ) => {
+                if fraction.is_none() {
+                    *fraction = of.take();
+                }
+                values.append(ov);
+            }
+            _ => {
+                return Err(Error::TypeError(
+                    "financial aggregate state kind mismatch while merging".into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    /// Produce the final SQL value for a group.
+    pub(crate) fn finalize(&self, dict: &SymSnapshot) -> Result<Value> {
+        match self {
+            FinAggState::Weighted {
+                sum_wv, sum_w, n, ..
+            } => {
+                if *n == 0 {
+                    return Ok(Value::Null);
+                }
+                let sum_only = matches!(self, FinAggState::Weighted { sum_only: true, .. });
+                let value = if sum_only {
+                    *sum_wv
+                } else if *sum_w == 0.0 {
+                    return Ok(Value::Null);
+                } else {
+                    *sum_wv / *sum_w
+                };
+                Ok(float_value(value))
+            }
+            FinAggState::WeightedDec {
+                sum_wv, sum_w, n, ..
+            } => {
+                if *n == 0 {
+                    return Ok(Value::Null);
+                }
+                let sum_only = matches!(self, FinAggState::WeightedDec { sum_only: true, .. });
+                if sum_only {
+                    Ok(Value::Numeric(sum_wv.clone()))
+                } else if sum_w.is_zero() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Numeric(sum_wv.div(sum_w)?))
+                }
+            }
+            FinAggState::Percentile {
+                fraction,
+                values,
+                discrete,
+                numeric,
+            } => {
+                let Some(fraction) = fraction else {
+                    return Ok(Value::Null);
+                };
+                let p = fraction_to_f64(fraction)?;
+                if !(0.0..=1.0).contains(&p) {
+                    return Err(Error::TypeError(
+                        "percentile fraction must be between 0 and 1".into(),
+                    ));
+                }
+                if values.is_empty() || fraction.is_null() {
+                    return Ok(Value::Null);
+                }
+                let n = values.len();
+                let mut ord = ValueOrder::new(values, dict);
+                if *discrete {
+                    let idx = ((p * n as f64).ceil() as i64 - 1).clamp(0, n as i64 - 1);
+                    return Ok(ord.at(idx as usize, dict));
+                }
+                if *numeric {
+                    let frac = if let Value::Numeric(d) = fraction {
+                        d.clone()
+                    } else {
+                        Decimal::from_f64(p)
+                    };
+                    if n == 1 {
+                        return Ok(ord.at(0, dict));
+                    }
+                    let pos = frac.mul(&Decimal::from_i64(n as i64 - 1))?;
+                    let lo_dec = pos.trunc(0);
+                    let lo = lo_dec.to_f64() as usize;
+                    let weight = pos.sub(&lo_dec)?;
+                    let a = as_decimal(&ord.at(lo, dict))?;
+                    if lo + 1 >= n || weight.is_zero() {
+                        return Ok(Value::Numeric(a));
+                    }
+                    let b = as_decimal(&ord.at(lo + 1, dict))?;
+                    let interpolated = a.add(&weight.mul(&b.sub(&a)?)?)?;
+                    Ok(Value::Numeric(interpolated))
+                } else {
+                    if n == 1 {
+                        return Ok(float_value(as_f64(&ord.at(0, dict))?));
+                    }
+                    let pos = p * (n - 1) as f64;
+                    let lo = pos.floor() as usize;
+                    let frac = pos - lo as f64;
+                    let a = as_f64(&ord.at(lo, dict))?;
+                    if lo + 1 >= n || frac == 0.0 {
+                        return Ok(float_value(a));
+                    }
+                    let b = as_f64(&ord.at(lo + 1, dict))?;
+                    Ok(float_value(a + frac * (b - a)))
+                }
+            }
+        }
+    }
+}
+
+fn float_value(f: f64) -> Value {
+    if f.is_nan() {
+        Value::Null
+    } else {
+        Value::Float(f)
+    }
+}
+
+fn as_f64(value: &Value) -> Result<f64> {
+    match value {
+        Value::Long(x) => Ok(*x as f64),
+        Value::Float(x) => Ok(*x),
+        Value::Numeric(d) => Ok(d.to_f64()),
+        Value::Timestamp(ns) => Ok(*ns as f64),
+        _ => Err(Error::TypeError("expected a numeric value".into())),
+    }
+}
+
+fn as_decimal(value: &Value) -> Result<Decimal> {
+    Ok(match value {
+        Value::Long(x) => Decimal::from_i64(*x),
+        Value::Float(x) => Decimal::from_f64(*x),
+        Value::Numeric(d) => d.clone(),
+        _ => return Err(Error::TypeError("expected a numeric value".into())),
+    })
+}
+
+fn fraction_to_f64(value: &Value) -> Result<f64> {
+    match value {
+        Value::Float(x) => Ok(*x),
+        Value::Long(x) => Ok(*x as f64),
+        Value::Numeric(d) => Ok(d.to_f64()),
+        _ => Err(Error::TypeError(
+            "percentile fraction must be numeric".into(),
+        )),
+    }
+}
+
+/// Generic (Value-based) implementation of the financial window
+/// functions for one partition segment. `sorted` holds row indexes in
+/// window order; results are written back to their original row positions.
+pub(crate) fn compute_window_generic(
+    def: &WindowDef,
+    arg_vals: &[Value],
+    sorted: &[usize],
+    result: &mut [Value],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+    base: usize,
+) -> Result<()> {
+    check_token(cancel)?;
+    let m = sorted.len();
+    if m == 0 {
+        return Ok(());
+    }
+    let win = (def.offset as usize).min(m).max(1);
+    let checked = |p: usize| -> Result<()> {
+        if p & 255 == 0 {
+            check_token(cancel)?;
+        }
+        Ok(())
+    };
+    let value_at = |p: usize| -> &Value { &arg_vals[sorted[p]] };
+    let num = |v: &Value| -> Option<f64> {
+        match v {
+            Value::Long(x) => Some(*x as f64),
+            Value::Float(x) if !x.is_nan() => Some(*x),
+            Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
+            Value::Timestamp(ns) => Some(*ns as f64),
+            _ => None,
+        }
+    };
+
+    match &def.func {
+        WindowFunc::Moving(func) => match func {
+            AggFunc::Sum | AggFunc::Avg => {
+                let is_avg = *func == AggFunc::Avg;
+                if matches!(def.ty, SqlType::Numeric(_)) {
+                    let mut pref = vec![Decimal::zero(0); m + 1];
+                    let mut cnt = vec![0u64; m + 1];
+                    for i in 0..m {
+                        checked(base + i)?;
+                        pref[i + 1] = pref[i].clone();
+                        cnt[i + 1] = cnt[i];
+                        if matches!(
+                            value_at(i),
+                            Value::Long(_) | Value::Float(_) | Value::Numeric(_)
+                        ) {
+                            let d = as_decimal(value_at(i))?;
+                            if !d.is_special() {
+                                pref[i + 1] = pref[i].add(&d)?;
+                                cnt[i + 1] += 1;
+                            }
+                        }
+                    }
+                    for pos in 0..m {
+                        checked(base + pos)?;
+                        let l = pos.saturating_sub(win - 1);
+                        let c = cnt[pos + 1] - cnt[l];
+                        let v = if c == 0 {
+                            Value::Null
+                        } else {
+                            let s = pref[pos + 1].sub(&pref[l])?;
+                            if is_avg {
+                                Value::Numeric(s.div(&Decimal::from_i64(c as i64))?)
+                            } else {
+                                Value::Numeric(s)
+                            }
+                        };
+                        result[sorted[pos]] = v;
+                    }
+                } else {
+                    let mut pref = vec![0f64; m + 1];
+                    let mut cnt = vec![0u64; m + 1];
+                    for i in 0..m {
+                        checked(base + i)?;
+                        let (v, c) = num(value_at(i)).map_or((0.0, 0), |x| (x, 1));
+                        pref[i + 1] = pref[i] + v;
+                        cnt[i + 1] = cnt[i] + c;
+                    }
+                    for pos in 0..m {
+                        checked(base + pos)?;
+                        let l = pos.saturating_sub(win - 1);
+                        let c = cnt[pos + 1] - cnt[l];
+                        let v = if c == 0 {
+                            Value::Null
+                        } else {
+                            let s = pref[pos + 1] - pref[l];
+                            if is_avg {
+                                Value::Float(s / c as f64)
+                            } else if matches!(
+                                def.ty,
+                                SqlType::Long | SqlType::Int | SqlType::Short
+                            ) {
+                                Value::Long(s.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+                            } else {
+                                Value::Float(s)
+                            }
+                        };
+                        result[sorted[pos]] = v;
+                    }
+                }
+            }
+            AggFunc::Count => {
+                let mut pref = vec![0u64; m + 1];
+                for i in 0..m {
+                    checked(base + i)?;
+                    let keep = def.star || !value_at(i).is_null();
+                    pref[i + 1] = pref[i] + u64::from(keep);
+                }
+                for pos in 0..m {
+                    checked(base + pos)?;
+                    let l = pos.saturating_sub(win - 1);
+                    result[sorted[pos]] = Value::Long((pref[pos + 1] - pref[l]) as i64);
+                }
+            }
+            AggFunc::Min | AggFunc::Max => {
+                let want_min = *func == AggFunc::Min;
+                let mut deque: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+                let mut inserted = 0usize;
+                for pos in 0..m {
+                    checked(base + pos)?;
+                    while inserted <= pos {
+                        let p = inserted;
+                        if !value_at(p).is_null() {
+                            let v = value_at(p);
+                            while let Some(&back) = deque.back() {
+                                let ord = compare_values(value_at(back), v, dict);
+                                let worse = if want_min {
+                                    ord == std::cmp::Ordering::Greater
+                                } else {
+                                    ord == std::cmp::Ordering::Less
+                                };
+                                if worse {
+                                    deque.pop_back();
+                                } else {
+                                    break;
+                                }
+                            }
+                            deque.push_back(p);
+                        }
+                        inserted += 1;
+                    }
+                    let l = pos.saturating_sub(win - 1);
+                    while matches!(deque.front(), Some(&f) if f < l) {
+                        deque.pop_front();
+                    }
+                    result[sorted[pos]] = match deque.front() {
+                        Some(&f) if f >= l => value_at(f).clone(),
+                        _ => Value::Null,
+                    };
+                }
+            }
+            AggFunc::StddevSamp => {
+                let shift = (0..m).find_map(|i| num(value_at(i))).unwrap_or(0.0);
+                let mut s1 = vec![0f64; m + 1];
+                let mut s2 = vec![0f64; m + 1];
+                let mut cnt = vec![0u64; m + 1];
+                for i in 0..m {
+                    checked(base + i)?;
+                    let (v, c) = num(value_at(i)).map_or((0.0, 0), |x| (x - shift, 1));
+                    s1[i + 1] = s1[i] + v;
+                    s2[i + 1] = s2[i] + v * v;
+                    cnt[i + 1] = cnt[i] + c;
+                }
+                for pos in 0..m {
+                    checked(base + pos)?;
+                    let l = pos.saturating_sub(win - 1);
+                    let c = cnt[pos + 1] - cnt[l];
+                    result[sorted[pos]] = if c < 2 {
+                        Value::Null
+                    } else {
+                        let a = s1[pos + 1] - s1[l];
+                        let b = s2[pos + 1] - s2[l];
+                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        Value::Float(var.sqrt())
+                    };
+                }
+            }
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "moving window aggregate {}",
+                    func.as_str()
+                )))
+            }
+        },
+        WindowFunc::Deltas => {
+            let mut prev: Option<&Value> = None;
+            for (pos, &row) in sorted.iter().enumerate() {
+                checked(base + pos)?;
+                let cur = &arg_vals[row];
+                result[row] = match prev {
+                    Some(p) if !p.is_null() && !cur.is_null() => {
+                        if matches!(def.ty, SqlType::Long | SqlType::Int | SqlType::Short) {
+                            let a = as_decimal(p)?.to_f64();
+                            let b = as_decimal(cur)?.to_f64();
+                            Value::Long((b - a).clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+                        } else {
+                            match (num(p), num(cur)) {
+                                (Some(a), Some(b)) => Value::Float(b - a),
+                                _ => Value::Null,
+                            }
+                        }
+                    }
+                    _ => Value::Null,
+                };
+                prev = Some(cur);
+            }
+        }
+        WindowFunc::Ratios => {
+            let mut prev: Option<&Value> = None;
+            for (pos, &row) in sorted.iter().enumerate() {
+                checked(base + pos)?;
+                let cur = &arg_vals[row];
+                result[row] = match prev.and_then(num).zip(num(cur)) {
+                    Some((d, x)) if d != 0.0 => Value::Float(x / d),
+                    _ => Value::Null,
+                };
+                prev = Some(cur);
+            }
+        }
+        WindowFunc::Fills => {
+            let mut last = Value::Null;
+            for &pos in sorted {
+                checked(base + pos)?;
+                let cur = &arg_vals[pos];
+                if !cur.is_null() {
+                    last = cur.clone();
+                }
+                result[pos] = last.clone();
+            }
+        }
+        _ => {
+            return Err(Error::Unsupported("financial window function".into()));
+        }
+    }
+    Ok(())
+}

@@ -227,23 +227,31 @@ and 10 M fills are likewise within noise before/after in all three modes.
 All commands run on the Linux bench host (shared target dir, `flock` on the
 bench lock for every build/test run).
 
-- Gates: `cargo fmt --check` ✅, `cargo clippy --all-features --all-targets --
-  -D warnings` ✅, full `cargo test --all-features --no-fail-fast` ✅
-  (**1154 passed, 0 failed, 18 ignored**). Focused suites: `bg_seal` 6/6,
-  `bg_debug` 1/1, `auto_seal` 1/1, `group_commit` 18/18, `backup_snapshot`
-  7/7, `replica_consistency` 11/11, `raft_cluster` 61 passed / 3 ignored,
-  `cluster_storage` 7/7, `diskfull_paths` 7/7, `delete_equivalence` 18/18
-  (three consecutive runs after the publish-gate fix in §2).
-- `scripts/raft_chaos.py --seed 1|2|3`: all **PASSED** — leader kill, network
-  partition, rolling kill, and full-cluster cold restart; final data dirs
-  byte-identical across all three nodes at 4 350 / 5 050 / 4 500 rows.
-- `scripts/crash_torture.py --mode standalone --seed 7` completed all five
-  kill/restart cycles and all three `SEAL TABLE` + kill phases with acked
-  counts intact (trades 4 550, single 4 550, ct 215 000). Its 25 284 reported
-  failures are **all** in the `.schema` audit, which only accepts `name:type`
-  lines while the codebase writes design-§4.1 `#table`/`#version` header
-  lines — zero non-schema failures. This is a stale harness, not a regression
-  (see §6).
+- Gates (group-commit tree, §4): `cargo fmt --check` ✅,
+  `cargo clippy --all-features --all-targets -- -D warnings` ✅, full
+  `cargo test --all-features --no-fail-fast` ✅ (**1154 passed, 0 failed,
+  18 ignored**). Focused suites: `bg_seal` 6/6, `bg_debug` 1/1, `auto_seal`
+  1/1, `group_commit` 18/18, `backup_snapshot` 7/7, `replica_consistency`
+  11/11, `raft_cluster` 61 passed / 3 ignored, `cluster_storage` 7/7,
+  `diskfull_paths` 7/7, `delete_equivalence` 18/18 (three consecutive runs
+  after the publish-gate fix in §2).
+- Gates (pub/sub-integration merge tree, §6): fmt ✅, clippy ✅, full suite
+  ✅ (**1293 passed, 0 failed, 19 ignored**). Focused: `pubsub_replay` 21/21,
+  `pubsub_wire` 6/6, `pubsub_throughput` 3/3, `bg_seal` 7/7, `group_commit`
+  18/18, `backup_snapshot` 7/7, `diskfull_paths` 7/7, `replica_consistency`
+  11/11, `auto_seal` 1/1, `cluster_storage` 7/7, `window_join` 10/10,
+  `delete_equivalence` 18/18, `raft_cluster` 63 passed / 3 ignored. One
+  10 M rollover re-check post-merge (`flock -x`): standalone max INSERT
+  **0 ms**, Raft **1 ms** (builds/publishes confirmed, retries 0).
+- `scripts/raft_chaos.py --seed 1|2|3`: all **PASSED** on both trees —
+  leader kill, network partition, rolling kill, and full-cluster cold
+  restart; final data dirs byte-identical across all three nodes.
+- `scripts/crash_torture.py --mode standalone --seed 7`: on the
+  group-commit tree it completed all five kill/restart cycles and all
+  three `SEAL TABLE` + kill phases with acked counts intact; its 25 284
+  reported failures were **all** in the then-stale `.schema` audit (zero
+  non-schema failures). On the pub/sub-merge tree the harness audit was
+  updated upstream and seeds 7 and 11 both report **PASSED** outright.
 
 ## 6. Limitations / follow-ups
 
@@ -256,8 +264,28 @@ bench lock for every build/test run).
   `stalled_stream_statement_timeout_frees_blocking_thread` — stall-timing
   races), while the final full-suite run was clean (1154/0). They do not
   touch the seal paths.
-- `scripts/crash_torture.py`'s `.schema` audit should be updated for the
-  `#table`/`#version` header format before it can gate future changes.
+- **Publish/subscribe interaction (fixed in the pub/sub merge).** A
+  background seal is not a data commit: it advances no subscription
+  cursor and feeds no hub entries, and the WAL-seq feed is unaffected
+  by generation flips (incl. vacuum) — covered by
+  `seal_rollover_and_delete_during_subscription`. Three merge bugs
+  were found and fixed: (1) handle swaps (ALTER/RENAME) and restarts
+  at the checkpoint head left the new handle's `publish_seq` at 0, so
+  a LIVE resubscribe replayed retained WAL history and then hit the
+  already-passed alter record (duplicates + spurious end) — the
+  horizon now seeds from the old handle, advances to each meta
+  record's seq in the apply path, and floors at `applied_seq` for
+  LIVE starts; (2) in-memory subscriptions never noticed
+  ALTER/DROP/RENAME (no WAL invalidation records exist there) and
+  hung forever — the producer now checks handle identity after
+  draining the ring and ends with the usual X control row;
+  (3) a disk table on a WAL-less embedded engine hung silently —
+  `SUBSCRIBE` now fails fast with `0A000`. ASOF/WINDOW JOIN across a
+  parked seal publish read coherent generations
+  (`asof_and_window_join_across_paused_seal_publish`).
+- `scripts/crash_torture.py`'s `.schema` audit was updated upstream
+  for the `#table`/`#version` header format in the pub/sub merge;
+  seeds 7/11 pass outright there.
 - A single global worker serialises all background seals. That bounds memory
   and disk (one temp generation at a time) but means many simultaneous day
   rolls queue; this was not a bottleneck at the measured loads.
