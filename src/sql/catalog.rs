@@ -243,6 +243,14 @@ pub enum MemColumn {
     Numeric8 { coeff: Vec<i64>, scale: i32 },
     /// Fixed-tier numeric coefficients (p<=38), scale from typmod.
     Numeric16 { coeff: Vec<i128>, scale: i32 },
+    /// Variable-tier numeric values (unbounded; owned exact decimals).
+    /// `pair` lazily materialises the `(offsets, blob)` pair backing
+    /// `as_slice()` — in-memory tables have no file constraint, but the
+    /// query engine consumes [`ColumnSlice::NumericVar`].
+    NumericVar {
+        values: Vec<Option<crate::decimal::Decimal>>,
+        pair: std::sync::OnceLock<(Vec<u64>, Vec<u8>)>,
+    },
 }
 
 impl MemColumn {
@@ -259,6 +267,38 @@ impl MemColumn {
             MemColumn::Timestamp(v) => v.len(),
             MemColumn::Numeric8 { coeff, .. } => coeff.len(),
             MemColumn::Numeric16 { coeff, .. } => coeff.len(),
+            MemColumn::NumericVar { values, .. } => values.len(),
+        }
+    }
+
+    /// Lazily build the `(offsets, blob)` pair for a variable numeric
+    /// column. NULL values contribute a zero-length span (equal
+    /// offsets), the on-disk convention (design §5.4, task N6).
+    fn var_pair(&self) -> Option<(&[u64], &[u8])> {
+        let MemColumn::NumericVar { values, pair } = self else {
+            return None;
+        };
+        let built = pair.get_or_init(|| {
+            let mut offsets = Vec::with_capacity(values.len() + 1);
+            let mut blob = Vec::new();
+            offsets.push(0u64);
+            for value in values {
+                if let Some(d) = value {
+                    blob.extend_from_slice(&d.to_var_blob());
+                }
+                offsets.push(blob.len() as u64);
+            }
+            (offsets, blob)
+        });
+        Some((&built.0, &built.1))
+    }
+
+    fn invalidate_var_pair(&mut self) {
+        if let MemColumn::NumericVar { values, pair } = self {
+            if pair.get().is_some() {
+                *pair = std::sync::OnceLock::new();
+                let _ = values;
+            }
         }
     }
 
@@ -281,6 +321,10 @@ impl MemColumn {
                 coeff,
                 scale: *scale,
             },
+            MemColumn::NumericVar { .. } => {
+                let (offsets, blob) = self.var_pair().expect("numeric-var pair");
+                ColumnSlice::NumericVar { offsets, blob }
+            }
         }
     }
 
@@ -307,11 +351,15 @@ impl MemColumn {
                 coeff: perm.iter().map(|&i| coeff[i as usize]).collect(),
                 scale: *scale,
             },
+            MemColumn::NumericVar { values, .. } => MemColumn::NumericVar {
+                values: perm.iter().map(|&i| values[i as usize].clone()).collect(),
+                pair: std::sync::OnceLock::new(),
+            },
         }
     }
 
     fn extend_from(&mut self, other: MemColumn) {
-        match (self, other) {
+        match (&mut *self, other) {
             (MemColumn::Bool(a), MemColumn::Bool(b)) => a.extend(b),
             (MemColumn::Short(a), MemColumn::Short(b)) => a.extend(b),
             (MemColumn::Int(a), MemColumn::Int(b)) => a.extend(b),
@@ -326,12 +374,22 @@ impl MemColumn {
             (MemColumn::Numeric16 { coeff: a, .. }, MemColumn::Numeric16 { coeff: b, .. }) => {
                 a.extend(b)
             }
+            (MemColumn::NumericVar { values: a, .. }, MemColumn::NumericVar { values: b, .. }) => {
+                a.extend(b)
+            }
             _ => {}
         }
+        self.invalidate_var_pair();
     }
 
     fn empty_for_def(def: &ColumnDef) -> Self {
         if def.ty == ColumnType::Numeric {
+            if def.is_variable_numeric() {
+                return MemColumn::NumericVar {
+                    values: Vec::new(),
+                    pair: std::sync::OnceLock::new(),
+                };
+            }
             let scale = i32::from(def.scale());
             return match def.precision() {
                 Some(p) if p >= 19 => MemColumn::Numeric16 {
@@ -382,6 +440,12 @@ impl MemColumn {
             }
             ColumnType::Timestamp => MemColumn::Timestamp(vec![crate::types::TIMESTAMP_NULL; n]),
             ColumnType::Numeric => {
+                if def.is_variable_numeric() {
+                    return MemColumn::NumericVar {
+                        values: vec![None; n],
+                        pair: std::sync::OnceLock::new(),
+                    };
+                }
                 let scale = i32::from(def.scale());
                 match def.precision() {
                     Some(p) if p >= 19 => MemColumn::Numeric16 {
@@ -742,6 +806,7 @@ impl MemTable {
                     MemColumn::Timestamp(v) => v.truncate(keep_rows),
                     MemColumn::Numeric8 { coeff, .. } => coeff.truncate(keep_rows),
                     MemColumn::Numeric16 { coeff, .. } => coeff.truncate(keep_rows),
+                    MemColumn::NumericVar { values, .. } => values.truncate(keep_rows),
                 }
             }
             let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
@@ -2789,6 +2854,10 @@ pub(crate) fn data_to_mem_columns(
                 coeff: v,
                 scale: i32::from(def.scale()),
             },
+            (ColumnType::Numeric, ColumnData::NumericVar(v)) => MemColumn::NumericVar {
+                values: v,
+                pair: std::sync::OnceLock::new(),
+            },
             (ColumnType::Symbol, ColumnData::SymbolStr(v)) => {
                 // Per-batch repeat cache (Phase 7b): ingest batches
                 // repeat a small symbol set heavily; a capped linear
@@ -2952,33 +3021,40 @@ pub(crate) fn build_disk_columns(
                         other => Ok(Some(value_to_decimal(other)?)),
                     })
                     .collect::<Result<Vec<Option<Decimal>>>>()?;
-                match def.precision() {
-                    Some(p) if p >= 19 => ColumnData::Numeric16(
-                        decimals
-                            .iter()
-                            .map(|d| match d {
-                                None => Ok(NUMERIC16_NULL),
-                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
-                                    FixedCoeff::F16(c) => Ok(c),
-                                    FixedCoeff::F8(c) => Ok(i128::from(c)),
-                                },
-                            })
-                            .collect::<Result<Vec<i128>>>()?,
-                    ),
-                    _ => ColumnData::Numeric8(
-                        decimals
-                            .iter()
-                            .map(|d| match d {
-                                None => Ok(NUMERIC8_NULL),
-                                Some(d) => match d.to_fixed_coeff(def.typmod)? {
-                                    FixedCoeff::F8(c) => Ok(c),
-                                    FixedCoeff::F16(_) => {
-                                        Err(Error::Overflow("numeric field overflow".into()))
-                                    }
-                                },
-                            })
-                            .collect::<Result<Vec<i64>>>()?,
-                    ),
+                if def.is_variable_numeric() {
+                    // Variable tier keeps exact decimals; rounding through
+                    // `to_fixed_coeff` would error for unconstrained / p>38
+                    // typmods (and silently lose digits otherwise).
+                    ColumnData::NumericVar(decimals)
+                } else {
+                    match def.precision() {
+                        Some(p) if p >= 19 => ColumnData::Numeric16(
+                            decimals
+                                .iter()
+                                .map(|d| match d {
+                                    None => Ok(NUMERIC16_NULL),
+                                    Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                        FixedCoeff::F16(c) => Ok(c),
+                                        FixedCoeff::F8(c) => Ok(i128::from(c)),
+                                    },
+                                })
+                                .collect::<Result<Vec<i128>>>()?,
+                        ),
+                        _ => ColumnData::Numeric8(
+                            decimals
+                                .iter()
+                                .map(|d| match d {
+                                    None => Ok(NUMERIC8_NULL),
+                                    Some(d) => match d.to_fixed_coeff(def.typmod)? {
+                                        FixedCoeff::F8(c) => Ok(c),
+                                        FixedCoeff::F16(_) => {
+                                            Err(Error::Overflow("numeric field overflow".into()))
+                                        }
+                                    },
+                                })
+                                .collect::<Result<Vec<i64>>>()?,
+                        ),
+                    }
                 }
             }
         };
@@ -3292,6 +3368,10 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
             coeff: &coeff[..n.min(coeff.len())],
             scale,
         },
+        ColumnSlice::NumericVar { offsets, blob } => ColumnSlice::NumericVar {
+            offsets: &offsets[..(n + 1).min(offsets.len())],
+            blob,
+        },
     }
 }
 
@@ -3604,6 +3684,48 @@ mod tests {
     use super::*;
     use crate::Engine;
     use std::io::Write as _;
+
+    /// `build_disk_columns` must keep variable-tier decimals exact for both
+    /// unconstrained NUMERIC and precision > 38. Forcing these through
+    /// `to_fixed_coeff` either errors ("numeric field overflow") or silently
+    /// truncates digits — both are data loss on the `append_rows` path.
+    #[test]
+    fn build_disk_columns_preserves_variable_numeric() {
+        let wide = "1234567890123456789012345678901234567890.01";
+        let mut wide_typmod = ColumnDef::new("w", ColumnType::Numeric).expect("w");
+        wide_typmod.typmod = crate::types::encode_numeric_typmod(100, 2);
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("v", ColumnType::Numeric).expect("v"),
+            wide_typmod,
+        ];
+        let rows = vec![
+            vec![Value::Timestamp(1), Value::Text(wide.into()), Value::Null],
+            vec![Value::Timestamp(2), Value::Null, Value::Text(wide.into())],
+        ];
+        let cols = build_disk_columns(&schema, &rows).expect("var columns");
+        let ColumnData::NumericVar(v) = &cols[1] else {
+            panic!(
+                "unconstrained NUMERIC must build NumericVar, got {:?}",
+                cols[1]
+            );
+        };
+        assert_eq!(
+            v[0].as_ref().map(ToString::to_string).as_deref(),
+            Some(wide),
+            "unconstrained var value lost digits"
+        );
+        assert!(v[1].is_none());
+        let ColumnData::NumericVar(w) = &cols[2] else {
+            panic!("p>38 NUMERIC must build NumericVar, got {:?}", cols[2]);
+        };
+        assert!(w[0].is_none());
+        assert_eq!(
+            w[1].as_ref().map(ToString::to_string).as_deref(),
+            Some(wide),
+            "p>38 var value lost digits"
+        );
+    }
 
     /// Merged (database + overlay) snapshot semantics: database
     /// strings keep database ids, overlay-only strings resolve above

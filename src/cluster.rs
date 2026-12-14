@@ -366,6 +366,71 @@ fn compute_perm_streaming(
     Ok((perm, offsets, num_symbols))
 }
 
+/// Write one variable numeric column permuted as an `(offsets, blob)`
+/// pair (design §5.4). Out-of-range source rows read as NULL, matching
+/// the fixed-tier zero-row behaviour of [`write_permuted_column`].
+fn write_permuted_var_column(
+    storage: &Path,
+    def: &ColumnDef,
+    perm: &[u32],
+    out_path: &Path,
+) -> Result<()> {
+    let offsets_path = storage.join(&def.name);
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+        &offsets_path.to_string_lossy(),
+    ));
+    let raw = std::fs::read(&offsets_path).unwrap_or_default();
+    if !raw.len().is_multiple_of(8) {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var offsets length {} is not a multiple of 8",
+            offsets_path.display(),
+            raw.len()
+        )));
+    }
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let blob = std::fs::read(&blob_path).unwrap_or_default();
+
+    let mut out_offsets = Vec::with_capacity((perm.len() + 1) * 8);
+    let mut out_blob = Vec::with_capacity(blob.len());
+    out_offsets.extend_from_slice(&0u64.to_le_bytes());
+    for &old in perm {
+        let old = old as usize;
+        let Some(&lo) = offsets.get(old) else {
+            // Short/missing source row -> NULL (equal offsets).
+            out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
+            continue;
+        };
+        let hi = offsets.get(old + 1).copied().unwrap_or(lo);
+        if hi > lo {
+            let chunk = blob.get(lo as usize..hi as usize).ok_or_else(|| {
+                Error::CorruptColumnFile(format!(
+                    "{}: numeric-var span {lo}..{hi} exceeds blob length {}",
+                    offsets_path.display(),
+                    blob.len()
+                ))
+            })?;
+            out_blob.extend_from_slice(chunk);
+        }
+        out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
+    }
+
+    // Blob first: offsets become readable only once their records are
+    // durable in the new generation.
+    let out_blob_path = PathBuf::from(crate::types::var_blob_file_name(
+        &out_path.to_string_lossy(),
+    ));
+    std::fs::write(&out_blob_path, &out_blob)?;
+    std::fs::File::open(&out_blob_path)?.sync_all()?;
+    std::fs::write(out_path, &out_offsets)?;
+    std::fs::File::open(out_path)?.sync_all()?;
+    Ok(())
+}
+
 /// Write one column permuted, streaming through an mmap of the
 /// source (dropped on return). Missing/short source rows read as
 /// zero bytes, matching the old whole-file behaviour.
@@ -481,6 +546,9 @@ fn layout_desc_for_body(
 fn remove_generation_files(root: &Path, schema: &[ColumnDef], cluster_col: &str) {
     for def in schema {
         let _ = std::fs::remove_file(root.join(&def.name));
+        let _ = std::fs::remove_file(PathBuf::from(crate::types::var_blob_file_name(
+            &root.join(&def.name).to_string_lossy(),
+        )));
         let _ = std::fs::remove_file(crate::attributes::GroupIndex::file_path(root, &def.name));
     }
     let _ = std::fs::remove_file(PartedIndex::file_path(root, cluster_col));
@@ -618,7 +686,11 @@ pub fn seal_partition_dir(
     // (executor uses slices on clustered partitions; a `.gidx` is
     // rebuilt lazily by `Partition::group_index` when needed).
     for def in schema {
-        write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+        if def.is_variable_numeric() {
+            write_permuted_var_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+        } else {
+            write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+        }
     }
     fault_checkpoint(2)?;
 
@@ -956,5 +1028,78 @@ mod tests {
         // Idempotent third seal is a no-op.
         let out = seal_partition_dir(&part, &schema, "sym").expect("re-seal again");
         assert!(out.already_sealed);
+    }
+
+    /// A clustered seal must permute the offsets/blob pair together so
+    /// every row keeps its numeric value and NULL stays NULL (§5.4).
+    #[test]
+    fn seal_permutes_numeric_var_pair() {
+        let schema = [
+            ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+            ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+            ColumnDef::new("n", ColumnType::Numeric).unwrap(),
+        ];
+        let root = tempfile::tempdir().expect("tempdir");
+        let part = root.path().join("2026.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+
+        let syms: Vec<u32> = vec![2, 0, 1, 2, 0];
+        let tss: Vec<i64> = vec![5000, 1000, 3000, 2000, 4000];
+        let values: Vec<Option<i64>> = vec![Some(11), None, Some(33), Some(44), Some(55)];
+        write_col(&part, "ts", &le_i64(&tss));
+        write_col(&part, "sym", &le_u32(&syms));
+
+        let mut offsets = vec![0u64];
+        let mut blob = Vec::new();
+        for v in &values {
+            if let Some(x) = v {
+                blob.extend_from_slice(&crate::Decimal::from_i64(*x).to_var_blob());
+            }
+            offsets.push(blob.len() as u64);
+        }
+        let off_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        write_col(&part, "n", &off_bytes);
+        write_col(&part, &crate::types::var_blob_file_name("n"), &blob);
+
+        let out = seal_partition_dir(&part, &schema, "sym").expect("seal");
+        assert!(!out.already_sealed);
+        assert_eq!(out.rows, values.len());
+
+        let (perm, _, _) = compute_perm(&syms, &tss).expect("perm");
+        let storage = resolve_storage_dir(&part);
+        let raw_offsets = std::fs::read(storage.join("n")).expect("sealed offsets");
+        let new_offsets: Vec<u64> = raw_offsets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        let new_blob = std::fs::read(storage.join(crate::types::var_blob_file_name("n")))
+            .expect("sealed blob");
+        assert_eq!(new_offsets.len(), values.len() + 1);
+        assert_eq!(new_offsets[0], 0);
+        let got: Vec<Option<String>> = (0..values.len())
+            .map(|i| {
+                let lo = new_offsets[i] as usize;
+                let hi = new_offsets[i + 1] as usize;
+                if lo == hi {
+                    None
+                } else {
+                    Some(
+                        crate::Decimal::from_var_blob(&new_blob[lo..hi])
+                            .expect("decode")
+                            .to_display_string(),
+                    )
+                }
+            })
+            .collect();
+        let want: Vec<Option<String>> = perm
+            .iter()
+            .map(|&old| values[old as usize].map(|v| v.to_string()))
+            .collect();
+        assert_eq!(
+            got, want,
+            "numeric-var values must follow the seal permutation"
+        );
     }
 }

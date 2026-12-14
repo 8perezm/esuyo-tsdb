@@ -655,6 +655,7 @@ fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
                 .get(i)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        MemColumn::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
     }
 }
 
@@ -1111,6 +1112,20 @@ fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
     })
 }
 
+/// Materialise an all-NULL variable numeric pair of `rows` values:
+/// `rows + 1` zero offsets (every span is zero-length = NULL) plus an
+/// empty blob. Used when an ALTER needs a fresh variable column and
+/// when a missing source pair falls back to NULLs.
+fn write_empty_var_pair(path: &Path, rows: usize) -> Result<()> {
+    let mut f = File::create(path)?;
+    let offsets = vec![0u8; (rows.saturating_add(1)).saturating_mul(8)];
+    f.write_all(&offsets)?;
+    f.sync_all()?;
+    let blob = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    File::create(&blob)?.sync_all()?;
+    Ok(())
+}
+
 /// File bytes of one default value (interning symbol defaults).
 /// A default whose type does not match the column, or that equals
 /// the type's NULL sentinel (a genuine minimum value, `22003`
@@ -1261,6 +1276,16 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
                 out.extend_from_slice(&n.to_le_bytes());
             }
         }
+        ColumnData::NumericVar(_) => {
+            // An ALTER USING rewrite into a variable numeric column
+            // needs to emit a two-file offset/blob pair; the single
+            // output stream here cannot carry that. Task N7 integrates
+            // variable targets into the generation build; refuse here
+            // rather than silently writing an offsets-only file.
+            return Err(Error::Unsupported(
+                "ALTER ... USING into a variable numeric column is not supported yet".into(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -1319,8 +1344,23 @@ fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
                 min = 0;
                 continue;
             }
-            let width = def.require_fixed_width()? as u64;
-            min = min.min((meta.len() / width) as usize);
+            if def.is_variable_numeric() {
+                // Offsets hold `rows + 1` u64 entries, not `rows ×
+                // width`. Dividing by a fixed width here made ALTER of
+                // an unrelated column fail on any table with a
+                // variable numeric column.
+                if !meta.len().is_multiple_of(8) {
+                    return Err(crate::Error::CorruptColumnFile(format!(
+                        "{}: numeric-var offsets length {} is not a multiple of 8",
+                        dir.join(&def.name).display(),
+                        meta.len()
+                    )));
+                }
+                min = min.min((meta.len() / 8).saturating_sub(1) as usize);
+            } else {
+                let width = def.require_fixed_width()? as u64;
+                min = min.min((meta.len() / width) as usize);
+            }
         }
     }
     Ok(if min == usize::MAX { 0 } else { min })
@@ -1759,6 +1799,40 @@ fn build_partition(
     let mut linked = vec![false; final_schema.len()];
     for (i, (fdef, action)) in final_schema.iter().zip(actions).enumerate() {
         let dst = tmp.join(&fdef.name);
+        if fdef.is_variable_numeric() {
+            // A variable column is a file pair: a `Link` that copies
+            // only the offsets file loses every value. Materialising
+            // a NEW/Copy/Convert variable target needs two output
+            // streams, which the single-file path below cannot do —
+            // refuse rather than write an offsets-only file.
+            match action {
+                ColAction::Link { old_idx } => {
+                    let src = live_dir.join(&basis_schema[*old_idx].name);
+                    if src.exists() {
+                        link_or_copy(&src, &dst)?;
+                        let src_blob =
+                            PathBuf::from(crate::types::var_blob_file_name(&src.to_string_lossy()));
+                        let dst_blob =
+                            PathBuf::from(crate::types::var_blob_file_name(&dst.to_string_lossy()));
+                        if src_blob.exists() {
+                            link_or_copy(&src_blob, &dst_blob)?;
+                        }
+                        linked[i] = true;
+                    } else {
+                        write_empty_var_pair(&dst, rows0)?;
+                    }
+                }
+                ColAction::Fill { default: None } => write_empty_var_pair(&dst, rows0)?,
+                _ => {
+                    return Err(crate::Error::Unsupported(
+                        "ALTER INTO a variable numeric column requires USING and \
+                         is not supported yet"
+                            .into(),
+                    ))
+                }
+            }
+            continue;
+        }
         match action {
             ColAction::Link { old_idx } => {
                 let src = live_dir.join(&basis_schema[*old_idx].name);
@@ -2115,6 +2189,17 @@ fn publish_partition(
             if built.linked[i] {
                 continue; // shared inode already carries the delta
             }
+            if fdef.is_variable_numeric() {
+                // The pair materialised in the build is all-NULL:
+                // append one zero offset per delta row (zero-length
+                // span), leaving the blob empty.
+                let mut f = OpenOptions::new()
+                    .append(true)
+                    .open(built.tmp.join(&fdef.name))?;
+                f.write_all(&vec![0u8; count.saturating_mul(8)])?;
+                f.sync_all()?;
+                continue;
+            }
             let mut f = OpenOptions::new()
                 .append(true)
                 .open(built.tmp.join(&fdef.name))?;
@@ -2187,7 +2272,15 @@ fn publish_partition(
             if built.linked[i] {
                 let path = built.tmp.join(&fdef.name);
                 if path.exists() {
-                    entries.push(path);
+                    entries.push(path.clone());
+                    if fdef.is_variable_numeric() {
+                        let blob = PathBuf::from(crate::types::var_blob_file_name(
+                            &path.to_string_lossy(),
+                        ));
+                        if blob.exists() {
+                            entries.push(blob);
+                        }
+                    }
                 }
             }
         }
@@ -2737,13 +2830,10 @@ pub(crate) fn leader_prebuild_alter(
     }
 
     let actions = classify(handle.schema(), final_schema, ops);
-    // A variable-tier numeric column in the final schema must
-    // fail here, before any WAL/journal marker, even for a
-    // metadata-only ALTER whose build would otherwise be skipped
-    // (and even on a table with no partitions yet).
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // Variable-tier numeric columns are file pairs: altering an
+    // UNRELATED column must keep them (the build links both files).
+    // A variable column that is itself the target of a rewrite is
+    // rejected by the build/memory paths, never by a width-0 division.
     if handle.is_in_memory() {
         // Dry transform: USING/conversion errors surface here.
         let mem = handle.mem_table_arc().expect("mem handle");
@@ -2837,7 +2927,7 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
     for (date, part_root) in scan_partitions(root, handle.name()) {
         let storage = resolve_storage_dir(&part_root);
         let path = storage.join(&col.name);
-        if !path.exists() {
+        if !path.exists() || col.is_variable_numeric() {
             continue;
         }
         let width = col.require_fixed_width()? as u64;
@@ -2887,8 +2977,22 @@ fn mem_fill(
     interner: &Interner,
     n: usize,
 ) -> Result<MemColumn> {
+    // A variable numeric column is an owned `(offsets, blob)` pair:
+    // an ADD with no default is an all-NULL pair, exactly like the
+    // disk path's `write_empty_var_pair`. Materialising a default
+    // needs the two-stream path the single-column fill cannot do,
+    // so it stays Unsupported (matching the disk build).
+    if def.is_variable_numeric() {
+        return match default {
+            None => Ok(MemColumn::filled(def, n, None)),
+            Some(_) => Err(Error::Unsupported(format!(
+                "ADD COLUMN with a default on variable numeric column {:?} is not supported",
+                def.name
+            ))),
+        };
+    }
     // Fixed-tier numeric fills materialise at the column scale;
-    // the variable tier fails in `require_fixed_width` first.
+    // the variable tier was handled above.
     require_materialisable_width(def)?;
     Ok(match default {
         None => MemColumn::filled(def, n, None),
@@ -2959,12 +3063,11 @@ fn transform_mem_partitions(
     partitions: &BTreeMap<Date, Vec<MemColumn>>,
     mem_symbols: &MemSymbols,
 ) -> Result<BTreeMap<Date, Vec<MemColumn>>> {
-    // Variable-tier numeric anywhere in the final schema fails
-    // cleanly here (never a width-0 path); fixed-tier numeric
-    // columns materialise at their coefficient widths.
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // Variable-tier numeric columns are owned `MemColumn::NumericVar`
+    // values and need no fixed width: `mem_fill` / `mem_column_from_scalars`
+    // / `push_typed` all handle them. A variable REWRITE target still
+    // fails cleanly in `mem_column_from_scalars` rather than dividing
+    // by a width of 0.
     let actions = classify(old_schema, final_schema, ops);
     let using_plans = build_using_plans(ctx.planner, old_schema, ops)?;
     let mut out: BTreeMap<Date, Vec<MemColumn>> = BTreeMap::new();
@@ -2987,6 +3090,15 @@ fn transform_mem_partitions(
                     cols[*src_old_idx].clone()
                 }
                 ColAction::Convert { old_idx, using_sql } => {
+                    // Rewriting an existing column INTO the variable tier
+                    // is unsupported (no fixed width to materialise
+                    // through); adding/linking a variable column is fine.
+                    if fdef.is_variable_numeric() {
+                        return Err(Error::Unsupported(format!(
+                            "ALTER rewrite target column {:?} uses the variable numeric tier",
+                            fdef.name
+                        )));
+                    }
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
                         let mut accumulated = empty_column_for_def(fdef);
                         let mut pos = 0usize;
@@ -3104,12 +3216,10 @@ pub(crate) fn apply_alter_table_record(
             "ALTER_TABLE for {table:?} expected version {expected_version}, catalog is at {cur}"
         )));
     }
-    // cur == expected_version: build + publish. A variable-tier
-    // numeric column in the final schema fails cleanly here
-    // (`Unsupported`, never a width-0 division downstream).
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // cur == expected_version: build + publish. Variable-tier
+    // numeric columns are file pairs and are carried through the
+    // generation build; a variable rewrite target still fails
+    // cleanly in the build rather than dividing by a width of 0.
     let spec = AlterSpec {
         txid: _txid,
         table: table.to_string(),
