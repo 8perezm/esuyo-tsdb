@@ -55,6 +55,16 @@ struct Fence {
     layout: LayoutDesc,
     deleted: Option<Arc<DeletedState>>,
     schema_version: u64,
+    /// Log-fenced body size from the `SealPartition` record (replicated
+    /// jobs only): the build targets exactly this many physical rows
+    /// even when the live files already hold later tail rows (restart
+    /// replay past an uncheckpointed publish). `rows` is clamped to
+    /// it at schedule/refresh time. `None` on standalone/legacy jobs.
+    target_rows: Option<usize>,
+    /// Layout epoch this record's publish must produce (replicated
+    /// jobs only). A publish already at/after it is a no-op, never a
+    /// second publish past it.
+    expected_epoch: Option<u64>,
 }
 
 /// Where the publish should take its short guard and refresh catalog
@@ -334,7 +344,20 @@ fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
         layout,
         deleted,
         schema_version,
+        target_rows: None,
+        expected_epoch: None,
     })
+}
+
+/// Clamp a fence's build row count to the record's fenced target
+/// (see `Fence::target_rows`): rows past the target that happen to
+/// be on disk already (late appends replayed before this seal in a
+/// restart, or appended after the seal logged) must stay post-seal
+/// tail, exactly as on the leader that fenced the count.
+fn apply_target(fence: &mut Fence) {
+    if let Some(target) = fence.target_rows {
+        fence.rows = fence.rows.min(target);
+    }
 }
 
 /// Tombstones in `fence` at or below the fenced row count: the number
@@ -382,6 +405,20 @@ fn schedule(
     // layout epoch past every peer. The slot's existing done
     // signal remains the one waiters observe.
     if !fail_fast && record_seq > 0 && record_seq <= slot.last_record_seq {
+        // Duplicate delivery of a record whose job already ran in
+        // this process: normally a no-op (its publish is on disk and
+        // the epoch fence in `process_job` guards replays). The one
+        // exception is a TORN publish — CURRENT flipped but the
+        // `.layout` write failed/was interrupted — where no new job
+        // will ever run to complete it (and a restart is the only
+        // other healer, via a fresh coordinator). Complete the
+        // interrupted layout write here instead of publishing a
+        // second generation past every peer on some later record.
+        let expected = fence.expected_epoch;
+        drop(state);
+        if let Some(expected) = expected {
+            heal_torn_publish_at(&root, &cluster_col, &fence, expected);
+        }
         return;
     }
     if record_seq > slot.last_record_seq {
@@ -483,7 +520,7 @@ pub(crate) fn schedule_handle(
     date: Date,
     explicit: bool,
 ) -> Result<()> {
-    schedule_handle_at(handle, date, explicit, 0)
+    schedule_handle_at(handle, date, explicit, 0, None, None)
 }
 
 /// [`schedule_handle`] with the applying record's log seq, for
@@ -493,6 +530,8 @@ pub(crate) fn schedule_handle_at(
     date: Date,
     explicit: bool,
     record_seq: u64,
+    target_rows: Option<u64>,
+    expected_epoch: Option<u64>,
 ) -> Result<()> {
     if handle.is_in_memory() {
         // In-memory seals are pure in-place work (no generation files);
@@ -508,7 +547,10 @@ pub(crate) fn schedule_handle_at(
         return Ok(());
     };
     let root = table.partition_path_bg(date);
-    let fence = fence_of(&root, &table, handle.schema_version())?;
+    let mut fence = fence_of(&root, &table, handle.schema_version())?;
+    fence.target_rows = target_rows.map(|n| n as usize);
+    fence.expected_epoch = expected_epoch;
+    apply_target(&mut fence);
     schedule(
         Target::Handle(Arc::clone(&handle), table),
         root,
@@ -616,6 +658,35 @@ pub fn wait_partitions(root: &Path, targets: &[(String, Date)], timeout: Duratio
         }
     }
     true
+}
+
+/// Wait until every in-flight seal on the specific `(table, date)`
+/// partitions in `targets` has settled (published or failed),
+/// including jobs scheduled while waiting. The leader's seal-capture
+/// barrier: `target_rows`/`expected_epoch` are computed from the
+/// settled layout, so no publish may land between the capture and
+/// the log write. `root` is the engine data root; partition keys are
+/// `root/<date>/<table>` (same as [`wait_partitions`]).
+pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-seal state");
+            targets
+                .iter()
+                .filter_map(|(table, date)| {
+                    let part = root.join(date.to_string()).join(table);
+                    state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
+                })
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return;
+        }
+        for signal in &signals {
+            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+        }
+    }
 }
 
 fn signal_done(signal: &DoneSignal) -> bool {
@@ -783,6 +854,79 @@ fn worker(rx: Receiver<Job>) {
     }
 }
 
+/// Complete a torn publish for a record-fenced seal, if that is what
+/// the live state shows. A publish flips `CURRENT` to the new
+/// generation before writing `.layout`; a kill landing between the
+/// two leaves the new generation live under the previous epoch's
+/// descriptor. The epoch fence alone cannot tell that from "not yet
+/// published" (both sit at `expected - 1`), and republishing would
+/// bump the generation past every peer (gen-000003 vs gen-000002,
+/// identical epoch/body — the silent physical divergence the strict
+/// byte comparison exists to catch). The torn state is recognised
+/// by the live generation itself: its number is already past the
+/// live epoch, or its parted/body CRCs no longer match the persisted
+/// descriptor (which still describes the previous generation), while
+/// its body row count is exactly this seal's survivor count. Healing
+/// only completes the interrupted `.layout` write (epoch =
+/// `expected`, descriptor derived from the live generation); no new
+/// generation is published. Returns true when healed.
+fn heal_torn_publish_at(root: &Path, cluster_col: &str, fence: &Fence, expected: u64) -> bool {
+    let Ok(live) = crate::partition::current_layout_desc(root) else {
+        return false;
+    };
+    if live.epoch + 1 != expected {
+        return false;
+    }
+    let storage = crate::partition::resolve_storage_dir(root);
+    let Some(gen_number) = storage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("gen-"))
+        .and_then(|d| d.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    let Ok(Some(parted)) = crate::attributes::PartedIndex::load(&storage, cluster_col) else {
+        return false;
+    };
+    let deleted_below = fence
+        .deleted
+        .as_ref()
+        .map(|d| d.deleted_below(fence.rows))
+        .unwrap_or(0);
+    if parted.body_rows() != fence.rows - deleted_below {
+        return false;
+    }
+    let Ok(mut derived) = crate::partition::derive_layout_desc(root) else {
+        return false;
+    };
+    let torn = gen_number == live.epoch + 1
+        || derived.body_crc != live.body_crc
+        || derived.parted_crc != live.parted_crc;
+    if !torn {
+        return false;
+    }
+    let _guard = crate::cluster::seal_publish_guard();
+    derived.epoch = expected;
+    match derived.write_atomic(root) {
+        Ok(()) => {
+            eprintln!(
+                "[repl] healed torn seal publish at {}: completed .layout \
+                 epoch {expected} for generation {gen_number}",
+                root.display()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "[repl] torn seal publish heal failed at {}: {e}",
+                root.display()
+            );
+            false
+        }
+    }
+}
+
 fn process_job(job: &mut Job) {
     // This job is no longer queued (duplicate-trigger coalescing).
     {
@@ -797,6 +941,29 @@ fn process_job(job: &mut Job) {
         if target_retired(job) {
             mark_done(&job.done, None);
             return;
+        }
+        // Record-fenced job whose publish already landed (restart
+        // replay past an uncheckpointed publish, or a duplicate
+        // trigger after the flip): the live epoch reaching
+        // `expected_epoch` means this log record's one publish is
+        // already on disk. Publishing again would bump the
+        // generation/epoch past every peer and sort late tail rows
+        // into the body on this node only.
+        if let Some(expected) = job.fence.expected_epoch {
+            if let Ok(desc) = crate::partition::current_layout_desc(&job.root) {
+                if desc.epoch >= expected {
+                    mark_done(&job.done, None);
+                    return;
+                }
+            }
+            // Torn publish (CURRENT flipped, `.layout` not yet
+            // written when the node was killed): complete the layout
+            // write instead of publishing a second generation past
+            // every peer. See `heal_torn_publish_at`.
+            if heal_torn_publish_at(&job.root, &job.cluster_col, &job.fence, expected) {
+                mark_done(&job.done, None);
+                return;
+            }
         }
         pause(1);
         #[cfg(any(test, feature = "fault-inject"))]
@@ -932,7 +1099,15 @@ fn refresh_fence(job: &mut Job) -> bool {
         return false;
     }
     match fence_of(&job.root, table, schema_version) {
-        Ok(f) => {
+        Ok(mut f) => {
+            // Preserve the record fence across rebuilds: the redo
+            // still targets the log's row count/epoch, never the
+            // (possibly larger) live tail — otherwise a rebuild
+            // loop chasing late appends would sort fresh tail rows
+            // into the body on this node only.
+            f.target_rows = job.fence.target_rows;
+            f.expected_epoch = job.fence.expected_epoch;
+            apply_target(&mut f);
             // Keep the slot's vacuum count describing the fence the
             // rebuild will publish against.
             let vacuum = fence_vacuum(&f);

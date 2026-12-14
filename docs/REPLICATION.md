@@ -46,12 +46,34 @@ replay across disconnect and listener restart (`tests/pubsub_replay.rs`). See
 Manual failover:
 
 - `promote` — bump the persisted term, write a `TermStart` record and
-  become `Leader` (the follower loop pauses while leader).
-- `demote` — become `Replica` and start following the configured leader.
-- A node whose log diverges (its term at an overlapping seq differs from
-  the leader's, or it is behind a compacted prefix) force-resubscribes,
-  installs a snapshot, and keeps its old data directory aside as
-  `<root>.diverged-<timestamp>` for manual inspection.
+  become `Leader` (the follower loop pauses while leader). Promotion
+  always bumps the term, so records the new leader writes afterwards
+  carry a term no divergent ex-leader record can share.
+- `demote <leader-addr>` — become `Replica`, persist the leader
+  address, and start following it (the follower loop re-resolves the
+  persisted leader address every round, so this also works on a node
+  restarted without `--follow`; equivalently, restart the ex-leader
+  with `--role replica --follow <new-leader>`).
+- A node whose log diverges force-resubscribes, installs a snapshot,
+  and keeps its old data directory aside as
+  `<root>.diverged-<timestamp>` for manual inspection. Detection on
+  rejoin is active, not passive: when the leader's term has advanced
+  past the follower's, the follower re-requests its last applied
+  record and fences + snapshot-resyncs if that seq carries a
+  different term in the leader's log; if the leader's log is shorter
+  than the follower's applied seq (the ex-leader applied local writes
+  the new leader never had), it forces a snapshot immediately. An
+  overlapping `Append` whose rows do not match the stored rows at
+  its `start_row` is likewise rejected (`CorruptLog`, never applied,
+  `applied_seq` never advances past it) and fences the follower for
+  snapshot resync. The diverged node therefore never silently
+  applies the new leader's positions to its own rows: it either
+  converges by snapshot or stays fenced/stale and refuses promotion
+  until resynced. Operators rejoining an ex-leader that accepted
+  writes while partitioned should expect the snapshot resync (and
+  the preserved `.diverged-*` directory) and verify convergence
+  (`applied_seq` equal to the leader's, fence reason cleared)
+  before returning the node to service.
 
 ## Write-ahead log
 
@@ -89,8 +111,9 @@ Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
 (6), `Batch{entries}` (7), `RaftMembership{bytes}` (8, Phase 6; an
 Openraft membership log entry — `[u32 len][serde_json(Membership)
 bytes]`, applying it to the column store is a no-op), and
-`SealPartition{table,date}` (9, Phase 7a; payload shape mirrors
-`ClosePartition`). Later kinds: `TxBegin`/`TxChunk`/`TxCommit`/
+`SealPartition{table,date,target_rows?,expected_epoch?}` (9, Phase
+7a; payload shape mirrors `ClosePartition`, plus the trailing
+optional seal fence below). Later kinds: `TxBegin`/`TxChunk`/`TxCommit`/
 `TxAbort` (10–13, invisible COPY transaction framing), `AlterTable`
 (14), `RenameTable` (15), `RepairPartitions` (16), `DeleteCommit`
 (17, one record per committed DELETE), `SeqAlloc` (18, sequence
@@ -111,6 +134,22 @@ high-water advance) and `SeqSetVal` (19, explicit `setval`). Two Phase
   older builds that is still invalid applies as a warned no-op, so
   replay can no longer wedge on it. `SEAL TABLE t` without `FOR DATE` is logged as one
   `SealPartition` entry per partition date present on the leader.
+  The leader also fences the seal in the record (trailing flag byte
+  + `target_rows u64` + `expected_epoch u64`; absent on legacy logs,
+  which decode as an unfenced seal): after waiting for in-flight
+  seals of the target partitions to settle, it records the physical
+  row count and the next layout epoch (`live epoch + 1`) at log
+  time. Apply then builds the body over exactly `target_rows` rows
+  on every node — late rows already on disk past that count (e.g.
+  a restart replaying the seal after its publish but before a
+  checkpoint, with tail rows interleaved) stay post-seal tail
+  instead of being sorted into the body on one node only — and
+  skips the publish entirely when the live epoch already reaches
+  `expected_epoch`. A live epoch that is neither `expected_epoch`
+  nor its predecessor is a layout divergence: apply fences
+  (`CorruptLog` + durable layout fence) for snapshot resync rather
+  than guessing. Seals deferred behind an open in-place transaction
+  carry the same record fence into the background build.
   Apply is synchronous: the rewrite cost (~6.5–7.8M rows/s measured
   on the development laptop) is paid on each node's apply path. A `Batch` payload is
 `[u32 count][kind u8][len u32][payload]*…` with raw (unflagged) sub-kind

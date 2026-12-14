@@ -272,11 +272,12 @@ pub struct LayoutDesc {
     pub body_rows: u64,
     /// CRC-32C over the `.parted` offsets table.
     pub parted_crc: u32,
-    /// CRC-32C over the sealed body's present runs (cluster-column
-    /// string + run length per non-empty slot, in body order; see
-    /// [`body_crc`]). Depends only on what determines row positions,
-    /// never on unrelated dictionary entries or raw symbol ids
-    /// (0 for unsealed partitions).
+    /// CRC-32C over the sealed body's content: all column bytes
+    /// for the body rows in schema order (see [`body_content_crc`];
+    /// the run-based [`body_crc`] survives only as the
+    /// compressed-generation derivation fallback). Pins values at
+    /// every body position, so any byte-level layout divergence
+    /// fences positional operations. (0 for unsealed partitions.)
     pub body_crc: u32,
     /// CRC-32C over the `.compression` manifest + encoded containers
     /// (COMPRESSION design §4.5/§8.4). `0` = raw generation (layout v1).
@@ -730,8 +731,13 @@ fn crc32c_fast(data: &[u8]) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    crc32c_sse42_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42_update(mut crc: u32, data: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64, _mm_crc32_u8};
-    let mut crc: u32 = 0xFFFF_FFFF;
     let (chunks, rem) = data.as_chunks::<8>();
     for c in chunks {
         crc = _mm_crc32_u64(u64::from(crc), u64::from_le_bytes(*c)) as u32;
@@ -747,7 +753,67 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
             crc = _mm_crc32_u8(crc, b);
         }
     }
-    crc ^ 0xFFFF_FFFF
+    crc
+}
+
+/// CRC32C (Castagnoli, reflected poly 0x82F63B78) byte table for the
+/// software streaming update; bit-identical to the SSE4.2 path and
+/// to [`crate::repl::log::crc32c`].
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0x82F6_3B78 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Continue a CRC32C state (internal, pre-final-xor convention:
+/// start from `0xFFFF_FFFF`) over `data`.
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("sse4.2") {
+            // SAFETY: guarded by runtime detection above.
+            return unsafe { crc32c_sse42_update(crc, data) };
+        }
+    }
+    for &b in data {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = CRC32C_TABLE[idx] ^ (crc >> 8);
+    }
+    crc
+}
+
+/// Streaming CRC32C hasher (same values as [`crc32c_fast`] over the
+/// concatenation of all `update` inputs, in order).
+pub(crate) struct Crc32cStream {
+    state: u32,
+}
+
+impl Crc32cStream {
+    pub(crate) fn new() -> Self {
+        Crc32cStream { state: 0xFFFF_FFFF }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.state = crc32c_update(self.state, data);
+    }
+
+    pub(crate) fn finish(&self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
 }
 
 /// In-memory tombstone bitmap (design §4.2): physical row `i` is
@@ -1532,10 +1598,16 @@ impl DeletedState {
 /// differ in unreferenced entries — or that grew since the seal —
 /// still derive the identical descriptor for the same sealed body,
 /// while any real layout divergence (different string in a present
-/// slot, different run lengths) changes it. This is the single
-/// computation behind both the seal-time `.layout` write
-/// (`cluster::layout_desc_for_body`) and the no-`.layout` derivation
-/// in [`current_layout_desc`], so the two can never drift apart.
+/// slot, different run lengths) changes it.
+///
+/// This run-based CRC is retained ONLY as the derivation fallback
+/// for compressed generations (whose raw column bytes are not
+/// directly hashable) and schema-less legacy fixtures. New seal
+/// writers persist the stronger full-body content CRC
+/// ([`body_content_crc`]), which also pins within-slice row order
+/// and every non-cluster column value; seal-time writes and the
+/// raw-generation derivation both use it, so they cannot drift
+/// apart.
 pub(crate) fn body_crc(offsets: &[u64], symbols: &[String]) -> u32 {
     let mut buf = Vec::new();
     if offsets.len() < 2 {
@@ -1559,6 +1631,96 @@ pub(crate) fn body_crc(offsets: &[u64], symbols: &[String]) -> u32 {
         buf.extend_from_slice(&null_run.to_le_bytes());
     }
     crc32c_fast(&buf)
+}
+
+/// Full-body content CRC of a sealed generation (the `body_crc`
+/// field new seal writers persist): CRC32C over every column's
+/// bytes for the first `body_rows` rows, in schema order. Framing
+/// per column is a `u64` segment length followed by the segment
+/// bytes — fixed columns contribute `body_rows * width` bytes
+/// (zero-padded when the file is short/missing, matching the
+/// permuted writers' zero-row semantics); variable-numeric columns
+/// contribute their offsets entries `0..=body_rows` followed by
+/// the blob prefix they delimit. Post-seal tail rows past
+/// `body_rows` never enter the hash.
+///
+/// Unlike the run-based [`body_crc`], this pins the actual values
+/// at every body position: two nodes whose sealed bodies differ
+/// in any byte — including a within-slice permutation the runs
+/// and offsets cannot see — record different descriptors, so a
+/// positional DELETE fences instead of deleting the wrong rows.
+/// The permuted seal writers accumulate this same CRC while
+/// writing (`crate::cluster`); this function recomputes it from a
+/// finished generation for the `.layout`-absent derivation and
+/// the seal heal paths, and both must agree byte-for-byte.
+pub(crate) fn body_content_crc(
+    storage: &Path,
+    schema: &[ColumnDef],
+    body_rows: u64,
+) -> Result<u32> {
+    use std::io::Read;
+    fn hash_prefix(stream: &mut Crc32cStream, path: &Path, len: u64) -> Result<()> {
+        let mut hashed: u64 = 0;
+        if len > 0 {
+            if let Ok(mut file) = File::open(path) {
+                let mut buf = vec![0u8; 64 * 1024];
+                while hashed < len {
+                    let want = ((len - hashed) as usize).min(buf.len());
+                    match file.read(&mut buf[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            stream.update(&buf[..n]);
+                            hashed += n as u64;
+                        }
+                        Err(e) => return Err(Error::Io(e)),
+                    }
+                }
+            }
+        }
+        // Missing/short file bytes hash as zeros (writer semantics).
+        const ZEROS: [u8; 8192] = [0u8; 8192];
+        while hashed < len {
+            let n = (((len - hashed) as usize).min(ZEROS.len())) as u64;
+            stream.update(&ZEROS[..n as usize]);
+            hashed += n;
+        }
+        Ok(())
+    }
+    let mut stream = Crc32cStream::new();
+    for def in schema {
+        if def.is_variable_numeric() {
+            let offsets_path = storage.join(&def.name);
+            let entry_bytes = (body_rows.saturating_add(1)).saturating_mul(8);
+            // Blob prefix length = offsets[body_rows] (0 when the
+            // offsets file is missing/short).
+            let mut blob_len: u64 = 0;
+            if let Ok(mut file) = File::open(&offsets_path) {
+                use std::io::{Seek, SeekFrom};
+                if file
+                    .seek(SeekFrom::Start(body_rows.saturating_mul(8)))
+                    .is_ok()
+                {
+                    let mut raw = [0u8; 8];
+                    if file.read_exact(&mut raw).is_ok() {
+                        blob_len = u64::from_le_bytes(raw);
+                    }
+                }
+            }
+            let seg_len = entry_bytes.saturating_add(blob_len);
+            stream.update(&seg_len.to_le_bytes());
+            hash_prefix(&mut stream, &offsets_path, entry_bytes)?;
+            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                &offsets_path.to_string_lossy(),
+            ));
+            hash_prefix(&mut stream, &blob_path, blob_len)?;
+        } else {
+            let width = def.width() as u64;
+            let seg_len = body_rows.saturating_mul(width);
+            stream.update(&seg_len.to_le_bytes());
+            hash_prefix(&mut stream, &storage.join(&def.name), seg_len)?;
+        }
+    }
+    Ok(stream.finish())
 }
 
 /// The on-disk dictionary strings for the database owning the
@@ -1588,7 +1750,28 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
     if let Some(layout) = LayoutDesc::read_from(partition_root)? {
         return Ok(layout);
     }
+    derive_layout_desc(partition_root)
+}
+
+/// Derive the layout descriptor from the live generation's files
+/// alone (epoch 0), ignoring any persisted `.layout`. Used when no
+/// `.layout` exists and by the background-seal torn-publish heal,
+/// which must compare the live generation against the persisted
+/// descriptor to tell "publish landed, layout write was torn by a
+/// kill" from "publish has not happened yet".
+pub(crate) fn derive_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
     let storage = resolve_storage_dir(partition_root);
+    // Schema + compression plan drive the body-CRC choice below:
+    // raw generations derive the full-body content CRC (the same
+    // computation seal writers persist); compressed generations
+    // have no directly hashable raw bytes, so they keep the
+    // run-based `body_crc` fallback. A missing/unreadable schema
+    // (legacy fixtures) also falls back to the run-based CRC.
+    let schema = crate::types::read_schema_file(&partition_root.join(".schema")).ok();
+    let plan = match &schema {
+        Some(s) => CompressionPlan::load(&storage, s)?,
+        None => None,
+    };
     let mut desc = LayoutDesc::default();
     if let Some(cluster_col) = attributes::read_cluster(partition_root) {
         if let Some(parted) = PartedIndex::load(&storage, &cluster_col)? {
@@ -1596,15 +1779,17 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
             for &offset in parted.offsets() {
                 offset_bytes.extend_from_slice(&offset.to_le_bytes());
             }
+            let body_crc = match &schema {
+                Some(s) if plan.is_none() => {
+                    body_content_crc(&storage, s, parted.body_rows() as u64)?
+                }
+                _ => body_crc(parted.offsets(), &dictionary_strings(partition_root)),
+            };
             desc = LayoutDesc {
                 epoch: 0,
                 body_rows: parted.body_rows() as u64,
                 parted_crc: crc32c_fast(&offset_bytes),
-                // Derived with the same computation the seal-time `.layout`
-                // write uses, over the CURRENT dictionary file: present-slot
-                // strings are append-only, so growth since the seal (or
-                // unreferenced entries) cannot change the result.
-                body_crc: body_crc(parted.offsets(), &dictionary_strings(partition_root)),
+                body_crc,
                 codec_crc: 0,
             };
         }
@@ -1612,10 +1797,8 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
     // Derived descriptors over a compressed generation carry its
     // codec_crc (COMPRESSION §8.4); the recovery heal persists the
     // same value as layout v2 at epoch+1 after a flipped compress.
-    if let Ok(schema) = crate::types::read_schema_file(&partition_root.join(".schema")) {
-        if let Some(plan) = CompressionPlan::load(&storage, &schema)? {
-            desc.codec_crc = plan.computed_codec_crc(&storage, &schema)?;
-        }
+    if let (Some(schema), Some(plan)) = (&schema, &plan) {
+        desc.codec_crc = plan.computed_codec_crc(&storage, schema)?;
     }
     Ok(desc)
 }
@@ -6819,6 +7002,80 @@ mod tests {
         assert_ne!(without_unrelated, nulls);
         let empty_sym = body_crc(&[0, 2, 3, 3], &dict(&["A", ""]));
         assert_ne!(with_unrelated, empty_sym);
+    }
+
+    #[test]
+    fn crc32c_stream_matches_one_shot() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let mut stream = Crc32cStream::new();
+        let mut pos = 0;
+        for chunk in [1usize, 7, 64, 3, 1024, 13, 4096, 5, 2048, 511, 17] {
+            let end = (pos + chunk).min(data.len());
+            stream.update(&data[pos..end]);
+            pos = end;
+        }
+        stream.update(&data[pos..]);
+        assert_eq!(stream.finish(), crc32c_fast(&data));
+        assert_eq!(Crc32cStream::new().finish(), crc32c_fast(&[]));
+    }
+
+    #[test]
+    fn body_content_crc_pins_values_order_and_body_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let write_col = |name: &str, bytes: &[u8]| {
+            fs::write(root.join(name), bytes).expect("col");
+        };
+        let ts: Vec<u8> = [10i64, 20, 30]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let sym: Vec<u8> = [7u32, 7, 9].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let px: Vec<u8> = [1.5f64, 2.5, 3.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        write_col("ts", &ts);
+        write_col("sym", &sym);
+        write_col("px", &px);
+        let before = body_content_crc(root, &schema(), 3).expect("crc");
+        // Within-slice swap (rows 0/1 share symbol 7): the run-based
+        // CRC cannot see it, the content CRC must change.
+        let swapped: Vec<u8> = [2.5f64, 1.5, 3.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        write_col("px", &swapped);
+        let after = body_content_crc(root, &schema(), 3).expect("crc swapped");
+        assert_ne!(before, after);
+        let dict: Vec<String> = vec!["A".to_string(), "B".to_string()];
+        assert_eq!(
+            body_crc(&[0, 2, 3, 3], &dict),
+            body_crc(&[0, 2, 3, 3], &dict),
+            "run CRC is unchanged by the swap (documented blind spot)"
+        );
+        // Tail rows past body_rows do not enter the hash: appending a
+        // fourth row to every column leaves the body CRC unchanged.
+        write_col("px", &swapped);
+        for (name, extra) in [
+            ("ts", 40i64.to_le_bytes().to_vec()),
+            ("sym", 9u32.to_le_bytes().to_vec()),
+            ("px", 4.5f64.to_le_bytes().to_vec()),
+        ] {
+            let mut cur = fs::read(root.join(name)).expect("read col");
+            cur.extend_from_slice(&extra);
+            write_col(name, &cur);
+        }
+        assert_eq!(
+            body_content_crc(root, &schema(), 3).expect("crc tail"),
+            after
+        );
+        // A short/missing column hashes zero-padded, deterministically.
+        write_col("px", &[0u8; 8]);
+        let short1 = body_content_crc(root, &schema(), 3).expect("crc short");
+        let short2 = body_content_crc(root, &schema(), 3).expect("crc short again");
+        assert_eq!(short1, short2);
+        assert_ne!(short1, after);
     }
 
     #[test]

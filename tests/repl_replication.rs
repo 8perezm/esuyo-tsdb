@@ -640,6 +640,18 @@ async fn seal_replicates_byte_identical() {
         "replica did not apply seal seq {seq}"
     );
     assert_eq!(count(&pair.replica, "trades"), 4);
+    // Seal apply schedules the background build and `applied_seq`
+    // advances at schedule time; the leader's explicit SEAL waited
+    // for its publish, but the replica's publish is still in flight.
+    // Join it before reading CURRENT.
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(
+            &pair._rdir.path().join("2026.12.11").join("trades"),
+            esuyo_tsdb::Date::new(2026, 12, 11).expect("date"),
+            Duration::from_secs(10),
+        ),
+        "replica seal never published"
+    );
     // Byte-identical clustered files on both roots.
     let read_gen_files = |root: &std::path::Path| -> Vec<u8> {
         let part_root = root.join("2026.12.11").join("trades");

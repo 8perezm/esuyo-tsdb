@@ -288,6 +288,159 @@ fn kill_restart_replays_create_or_replace_with_stale_persisted_applied() {
 }
 
 #[test]
+fn torn_seal_publish_replay_heals_layout_without_new_generation() {
+    // A seal publish flips CURRENT to the new generation before
+    // writing `.layout`; a kill in between leaves gen-000002 live
+    // under epoch 1's descriptor. The epoch fence alone reads that
+    // as "not yet published" and a replay would publish gen-000003
+    // (epoch 2) — silently diverging generation numbering from
+    // peers that finished the first publish in one step. The
+    // replay must instead complete the torn `.layout` write.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-torn-publish");
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: Some("sym".to_string()),
+        },
+    );
+    engine.apply_log_record(&create).expect("create clustered");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    let part = dir.path().join("2026.12.11").join("trades");
+    let layout_epoch = |part: &std::path::Path| -> String {
+        let text = std::fs::read_to_string(part.join(".layout")).expect(".layout");
+        text.split_whitespace()
+            .nth(1)
+            .expect("epoch field")
+            .to_string()
+    };
+    let wait_sealed = |part: &std::path::Path| {
+        assert!(
+            esuyo_tsdb::bg_seal::wait_for_seal(part, d11(), std::time::Duration::from_secs(10)),
+            "seal never published"
+        );
+    };
+    let seal1 = LogRecord::new(
+        3,
+        1,
+        RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date: d11(),
+            target_rows: Some(2),
+            expected_epoch: Some(1),
+        },
+    );
+    engine.apply_log_record(&seal1).expect("seal 1");
+    wait_sealed(&part);
+    assert_eq!(
+        std::fs::read_to_string(part.join("CURRENT"))
+            .expect("current")
+            .trim(),
+        "gen-000001"
+    );
+    assert_eq!(layout_epoch(&part), "1");
+
+    engine
+        .apply_log_record(&append_record(
+            4,
+            2,
+            &[(ts(2), "NVDA", 3.0), (ts(3), "AAPL", 4.0)],
+        ))
+        .expect("append tail");
+    let seal2 = LogRecord::new(
+        5,
+        1,
+        RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date: d11(),
+            target_rows: Some(4),
+            expected_epoch: Some(2),
+        },
+    );
+    engine.apply_log_record(&seal2).expect("seal 2");
+    wait_sealed(&part);
+    assert_eq!(
+        std::fs::read_to_string(part.join("CURRENT"))
+            .expect("current")
+            .trim(),
+        "gen-000002"
+    );
+    assert_eq!(layout_epoch(&part), "2");
+    assert_eq!(count(&engine, "trades"), 4);
+
+    // Simulate the kill landing after the CURRENT flip to gen-000002
+    // but before the `.layout` epoch-2 write.
+    let layout_text = std::fs::read_to_string(part.join(".layout")).expect(".layout");
+    let mut fields: Vec<&str> = layout_text.split_whitespace().collect();
+    fields[1] = "1";
+    std::fs::write(part.join(".layout"), format!("{}\n", fields.join(" "))).expect("tear layout");
+    assert_eq!(layout_epoch(&part), "1");
+
+    // Replay/duplicate delivery of the same seal record: heal the
+    // layout, do NOT publish a gen-000003.
+    engine.apply_log_record(&seal2).expect("seal 2 replay");
+    wait_sealed(&part);
+    assert_eq!(
+        std::fs::read_to_string(part.join("CURRENT"))
+            .expect("current")
+            .trim(),
+        "gen-000002",
+        "torn publish must heal in place, not republish"
+    );
+    assert!(
+        !part.join("gen-000003").exists(),
+        "replay must not create a third generation"
+    );
+    assert_eq!(layout_epoch(&part), "2", "heal completes the .layout write");
+    assert_eq!(count(&engine, "trades"), 4);
+}
+
+#[test]
+fn torn_create_replay_recreates_missing_epoch_column_files() {
+    // SIGKILL between the `.schema` write and empty column-file
+    // creation in `open_writer` leaves an epoch partition with
+    // `.schema` only. Discovery registers the table (the date is
+    // present), so the replay heal must not gate on "no dates
+    // yet": a replayed same-schema CreateTable recreates the
+    // empty column files, or this node stays physically divergent
+    // from peers that finished the create (missing vs empty
+    // files, identical query answers) — exactly the silent
+    // physical divergence the strict byte comparison catches.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+        },
+    );
+    {
+        let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-torn-create");
+        engine.apply_log_record(&create).expect("create");
+    }
+    let epoch = dir.path().join("1970.01.01").join("trades");
+    for col in ["ts", "sym", "px"] {
+        std::fs::remove_file(epoch.join(col)).expect("remove torn column");
+    }
+    assert!(epoch.join(".schema").is_file(), "torn epoch keeps .schema");
+    let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-torn-create");
+    assert_eq!(count(&engine, "trades"), 0, "schema-only table opens empty");
+    engine
+        .apply_log_record(&create)
+        .expect("create replay heals torn epoch");
+    for col in ["ts", "sym", "px"] {
+        let meta = std::fs::metadata(epoch.join(col)).expect("column file recreated");
+        assert_eq!(meta.len(), 0, "{col} recreated empty");
+    }
+    assert_eq!(count(&engine, "trades"), 0);
+}
+
+#[test]
 fn create_table_reapply_same_schema_noop_mismatch_replaces() {
     // Direct-apply pin for the replay-reconciliation semantics: a
     // same-schema/cluster re-delivery is a no-op that keeps rows
@@ -1070,6 +1223,8 @@ fn tx_seal_deferred_while_inplace_open_then_drained_on_abort() {
         RecordKind::SealPartition {
             table: "trades".to_string(),
             date: d11(),
+            target_rows: None,
+            expected_epoch: None,
         },
     );
     engine.apply_log_record(&seal).expect("seal record defers");
@@ -1086,6 +1241,17 @@ fn tx_seal_deferred_while_inplace_open_then_drained_on_abort() {
     );
 
     engine.apply_log_record(&tx_abort(6, 107)).expect("abort");
+    // The drained seal runs through the background-seal pipeline
+    // (like a non-deferred SealPartition apply), so its publish lands
+    // asynchronously — wait for it instead of assuming inline sealing.
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(
+            &root.join("2026.12.11").join("trades"),
+            d11(),
+            std::time::Duration::from_secs(10),
+        ),
+        "deferred seal never published"
+    );
     assert!(current.exists(), "deferred seal drains after abort");
     assert_eq!(
         count(&engine, "trades"),

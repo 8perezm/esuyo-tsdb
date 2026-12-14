@@ -642,11 +642,19 @@ pub async fn start_node(
             serve_listener(listener, eng, st, secret, conn_registry).await;
         }));
     }
-    if let Some(leader) = &config.follow_addr {
+    // Manual mode: always spawn the follower loop — it pauses while
+    // this node is Leader, so an admin `demote <addr>` on a node
+    // started without `--follow` (the manual-failover rejoin path)
+    // starts following instead of idling as a stale replica.
+    // Raft mode NEVER runs the manual loop: Raft followers receive
+    // entries over AppendEntries, and a manual Subscribe session
+    // applying the same WAL records positionally would corrupt the
+    // Raft log/applied state (the server binary relies on this).
+    if !state.is_raft_mode() {
         let eng = Arc::clone(&engine);
         let st = Arc::clone(&state);
         let secret = config.secret.clone();
-        let leader = leader.clone();
+        let leader = config.follow_addr.clone();
         tasks.push(tokio::spawn(async move {
             follower_loop(eng, st, secret, leader).await;
         }));
@@ -1231,6 +1239,9 @@ pub(crate) struct ClientSession {
     pub(crate) write: tokio::net::tcp::OwnedWriteHalf,
     pub(crate) welcome_term: u64,
     pub(crate) welcome_node_id: String,
+    /// Leader WAL last seq from the Welcome fields (manual-failover
+    /// divergence probe in `follower_session`).
+    pub(crate) welcome_last_seq: u64,
     tx: TxState,
     rx: RxState,
 }
@@ -1334,7 +1345,7 @@ pub(crate) async fn connect_client_on_stream(
     let welcome_term = rr.u64()?;
     let _applied = rr.u64()?;
     let _first = rr.u64()?;
-    let _last = rr.u64()?;
+    let welcome_last_seq = rr.u64()?;
     let welcome_node_id = rr.string()?;
     let proof_server = rr.bytes()?;
     // Mutual authentication: a secret-configured client verifies the
@@ -1365,6 +1376,7 @@ pub(crate) async fn connect_client_on_stream(
         write,
         welcome_term,
         welcome_node_id,
+        welcome_last_seq,
         tx: TxState::new(key_c2s),
         rx: RxState::new(key_s2c),
     })
@@ -1439,9 +1451,41 @@ async fn follower_loop(
     engine: Arc<crate::Engine>,
     state: Arc<ReplState>,
     secret: Option<Vec<u8>>,
-    leader_addr: String,
+    initial_leader: Option<String>,
 ) {
+    // The leader address is re-resolved from persisted state when it
+    // *changes*: `demote <addr>` updates it, and a node started
+    // without `--follow` must begin following after a demote (manual
+    // failover rejoin), not just nodes whose loop captured an address
+    // at startup. An explicit `--follow` address captured at startup
+    // wins over the value persisted before start (e.g. a pausable
+    // proxy fronting the real leader: the pre-start persisted value
+    // names the leader directly and adopting it on round one would
+    // bypass the proxy entirely); only a later persisted *change*
+    // (demote) overrides the captured address, and a session's own
+    // persist of the address it followed is a no-op here.
+    let mut leader_addr = initial_leader;
+    let mut persisted_seen = state.leader_addr();
+    if leader_addr.is_none() {
+        leader_addr = persisted_seen.clone();
+    }
     loop {
+        // Defense in depth (see `start_node`): never run manual
+        // follower sessions in Raft mode.
+        if state.is_raft_mode() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        }
+        let persisted = state.leader_addr();
+        if persisted != persisted_seen {
+            if let Some(a) = &persisted {
+                leader_addr = Some(a.clone());
+            }
+            persisted_seen = persisted;
+        }
+        if leader_addr.is_none() {
+            leader_addr = persisted_seen.clone();
+        }
         match state.role() {
             Role::Leader | Role::Standalone | Role::Fenced => {
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1449,6 +1493,10 @@ async fn follower_loop(
             }
             Role::Replica => {}
         }
+        let Some(leader_addr) = leader_addr.clone() else {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        };
         match follower_session(&engine, &state, &secret, &leader_addr).await {
             Ok(()) => {}
             Err(e) => {
@@ -1468,10 +1516,55 @@ async fn follower_session(
     leader_addr: &str,
 ) -> Result<()> {
     let mut session = connect_client(leader_addr, secret, &state.node_id(), state.term()).await?;
+    let local_term = state.term();
+    let local_applied = state.applied_seq();
     let _ = state.set_term(session.welcome_term);
     let _ = state.set_leader_addr(Some(leader_addr.to_string()));
-    let from = state.applied_seq() + 1;
-    let force_snapshot_now = state.needs_snapshot();
+    // Manual-failover divergence probe. A demoted ex-leader that
+    // accepted local writes while partitioned subscribes from
+    // `applied_seq + 1` trusting its own history: if the new
+    // leader's log is no longer than that, it sends only heartbeats
+    // and the divergent rows sit undetected forever (the overlap
+    // checks below never see a record). Two cheap catches at
+    // session start, manual mode only:
+    // * leader log shorter than our applied seq — we applied
+    //   records this leader does not have: force a snapshot.
+    // * leader term advanced (a promotion happened) — resubscribe
+    //   from our last applied seq so the leader resends that one
+    //   record; the overlap term check below fences + resyncs when
+    //   its term differs from ours for the same seq. A merely
+    //   lagging follower's probe record is a shared-prefix record
+    //   (term equal) and streaming continues normally.
+    let manual_probe = !state.is_raft_mode() && local_applied > 0;
+    let leader_behind = manual_probe && session.welcome_last_seq < local_applied;
+    let probe_last = manual_probe && !leader_behind && session.welcome_term != local_term;
+    let from = if probe_last {
+        local_applied
+    } else {
+        local_applied + 1
+    };
+    let force_snapshot_now = state.needs_snapshot() || leader_behind;
+    if std::env::var_os("ESUYO_REPL_DEBUG").is_some() {
+        eprintln!(
+            "[repl] follower session to {leader_addr}: welcome_term={} \
+             welcome_last={} local_term={} local_applied={} probe_last={} \
+             leader_behind={} from={}",
+            session.welcome_term,
+            session.welcome_last_seq,
+            local_term,
+            local_applied,
+            probe_last,
+            leader_behind,
+            from
+        );
+    }
+    if leader_behind {
+        eprintln!(
+            "[repl] leader last_seq {} is behind local applied_seq {}; \
+             forcing snapshot resync (divergent local history)",
+            session.welcome_last_seq, local_applied
+        );
+    }
     session
         .send_frame(
             MSG_SUBSCRIBE,
@@ -1537,6 +1630,14 @@ async fn follower_session(
                     };
                     // Divergence: overlapping seq with a different term.
                     if record.seq <= state.applied_seq() {
+                        if std::env::var_os("ESUYO_REPL_DEBUG").is_some() {
+                            eprintln!(
+                                "[repl] overlap record seq={} term={} applied={}",
+                                record.seq,
+                                record.term,
+                                state.applied_seq()
+                            );
+                        }
                         if let Some(wal) = state.wal() {
                             if let Some(t) = wal.term_at(record.seq) {
                                 if t != record.term {
@@ -1579,6 +1680,33 @@ async fn follower_session(
                             // so stop applying and resync from a snapshot.
                             // Do NOT end the session — that would retry the
                             // same record forever and wedge the replica.
+                            diverged = true;
+                            break;
+                        }
+                        Err(Error::CorruptLog(reason))
+                            if !state.is_raft_mode() && state.role() == Role::Replica =>
+                        {
+                            // Apply rejected the record against local
+                            // state (e.g. a manual-failover ex-leader
+                            // whose divergent local rows occupy the
+                            // positions this record addresses) without
+                            // recording a fence. Ending the session here
+                            // would retry the same record forever and
+                            // wedge the node — safe, but never healing,
+                            // and invisible at default log level. The
+                            // leader's record is well-formed (it
+                            // applied there); local history diverged,
+                            // so fence durably and resync by snapshot
+                            // like the layout-mismatch path above.
+                            let _ = state.note_layout_fence(
+                                record.seq,
+                                format!("divergent record rejected at apply: {reason}"),
+                            );
+                            eprintln!(
+                                "[repl] layout fence at seq {}: {reason}; \
+                                 resyncing from leader snapshot",
+                                record.seq
+                            );
                             diverged = true;
                             break;
                         }

@@ -388,6 +388,7 @@ fn write_permuted_var_column(
     def: &ColumnDef,
     perm: &[u32],
     out_path: &Path,
+    crc: &mut crate::partition::Crc32cStream,
 ) -> Result<()> {
     let offsets_path = storage.join(&def.name);
     let blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -433,6 +434,13 @@ fn write_permuted_var_column(
         out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
     }
 
+    // Body-content CRC segment (see `partition::body_content_crc`):
+    // segment length, then offsets bytes, then blob bytes.
+    let seg_len = (out_offsets.len() + out_blob.len()) as u64;
+    crc.update(&seg_len.to_le_bytes());
+    crc.update(&out_offsets);
+    crc.update(&out_blob);
+
     // Blob first: offsets become readable only once their records are
     // durable in the new generation.
     let out_blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -453,8 +461,12 @@ fn write_permuted_column(
     def: &ColumnDef,
     perm: &[u32],
     out_path: &Path,
+    crc: &mut crate::partition::Crc32cStream,
 ) -> Result<()> {
     let width = def.require_fixed_width()?;
+    // Body-content CRC segment header (see
+    // `partition::body_content_crc`); row bytes hash as written below.
+    crc.update(&((perm.len() * width) as u64).to_le_bytes());
     let mmap = map_column(storage, &def.name, width)?;
     let file = std::fs::File::create(out_path)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file.try_clone()?);
@@ -472,6 +484,7 @@ fn write_permuted_column(
                         None => buf.extend_from_slice(&zero_row),
                     }
                 }
+                crc.update(&buf);
                 writer.write_all(&buf)?;
             }
         }
@@ -481,6 +494,7 @@ fn write_permuted_column(
             let mut remaining = perm.len();
             while remaining > 0 {
                 let n = remaining.min(CHUNK_ROWS);
+                crc.update(&buf[..n * width]);
                 writer.write_all(&buf[..n * width])?;
                 remaining -= n;
             }
@@ -526,29 +540,25 @@ fn next_generation(root: &Path) -> u64 {
 
 /// Layout descriptor for a freshly sealed body (design §4.6): the
 /// `.parted` offsets CRC (computed exactly as
-/// `current_layout_desc` derives it), the body size, and the body
-/// CRC over the sealed body's present runs (see
-/// [`crate::partition::body_crc`]). The CRC hashes only the strings
-/// in slots the body actually occupies plus their run lengths — NOT
-/// the whole dictionary file — so unreferenced dictionary entries
-/// (or their absence) can never make two nodes sealing the same
-/// logical body record different descriptors. `root` is the
-/// partition root (`<data>/<date>/<table>`); the dictionary lives
-/// two levels up at `<data>/sym`. A missing/unreadable dictionary
-/// hashes present slots as empty strings, exactly as the derived
-/// descriptor does.
+/// `current_layout_desc` derives it), the body size, and the
+/// full-body content CRC accumulated by the permuted writers while
+/// they wrote this body (see [`crate::partition::body_content_crc`]
+/// for the framing; the `.layout`-absent derivation recomputes the
+/// identical value from the finished generation). Hashing every
+/// body byte means any content or within-slice order divergence
+/// between nodes records a different descriptor and fences
+/// positional operations instead of silently mis-applying them.
 fn layout_desc_for_body(
-    root: &Path,
+    _root: &Path,
     epoch: u64,
     offsets: &[u64],
     body_rows: usize,
+    body_crc: u32,
 ) -> crate::partition::LayoutDesc {
     let mut offset_bytes = Vec::with_capacity(offsets.len() * 8);
     for &offset in offsets {
         offset_bytes.extend_from_slice(&offset.to_le_bytes());
     }
-    let symbols = crate::partition::dictionary_strings(root);
-    let body_crc = crate::partition::body_crc(offsets, &symbols);
     crate::partition::LayoutDesc {
         epoch,
         body_rows: body_rows as u64,
@@ -663,7 +673,30 @@ pub fn seal_partition_dir(
             // as the dictionary grows (§1.7.3). A present `.layout`
             // is never touched on this path.
             if crate::partition::LayoutDesc::read_from(root)?.is_none() {
-                let desc = layout_desc_for_body(root, 0, existing.offsets(), existing.body_rows());
+                // Heal with the derivation's own computation over the
+                // live generation, so persisted and later-derived
+                // descriptors agree (§1.7.3). Compressed generations
+                // keep the run-based fallback, exactly as the
+                // derivation does.
+                let healed_crc = if crate::compression::generation_is_compressed(&storage) {
+                    crate::partition::body_crc(
+                        existing.offsets(),
+                        &crate::partition::dictionary_strings(root),
+                    )
+                } else {
+                    crate::partition::body_content_crc(
+                        &storage,
+                        schema,
+                        existing.body_rows() as u64,
+                    )?
+                };
+                let desc = layout_desc_for_body(
+                    root,
+                    0,
+                    existing.offsets(),
+                    existing.body_rows(),
+                    healed_crc,
+                );
                 desc.write_atomic(root)?;
             }
             let generation = storage
@@ -722,12 +755,26 @@ pub fn seal_partition_dir(
 
     // Rewrite every column permuted; drop stale grouped indexes
     // (executor uses slices on clustered partitions; a `.gidx` is
-    // rebuilt lazily by `Partition::group_index` when needed).
+    // rebuilt lazily by `Partition::group_index` when needed). The
+    // writers accumulate the body-content CRC in schema order.
+    let mut body_crc_stream = crate::partition::Crc32cStream::new();
     for def in schema {
         if def.is_variable_numeric() {
-            write_permuted_var_column(&source_storage, def, &perm, &tmp_dir.join(&def.name))?;
+            write_permuted_var_column(
+                &source_storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+            )?;
         } else {
-            write_permuted_column(&source_storage, def, &perm, &tmp_dir.join(&def.name))?;
+            write_permuted_column(
+                &source_storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+            )?;
         }
     }
     if let Some(mirror) = &decoded_mirror {
@@ -795,7 +842,14 @@ pub fn seal_partition_dir(
     // the DELETE fence instead of silently mis-applying positions.
     // Written after the flip: a crash before it leaves the previous
     // descriptor (mismatch ⇒ fence/resync, never wrong rows).
-    layout_desc_for_body(root, prev_layout.epoch + 1, &offsets, survivors).write_atomic(root)?;
+    layout_desc_for_body(
+        root,
+        prev_layout.epoch + 1,
+        &offsets,
+        survivors,
+        body_crc_stream.finish(),
+    )
+    .write_atomic(root)?;
     fault_checkpoint(5)?;
 
     // Best-effort cleanup of the superseded generation. On Windows
@@ -862,6 +916,9 @@ pub(crate) struct BuiltGeneration {
     pub num_symbols: usize,
     pub prev_epoch: u64,
     pub deleted: Option<std::sync::Arc<crate::partition::DeletedState>>,
+    /// Full-body content CRC accumulated by the permuted writers
+    /// over the built body rows (see `partition::body_content_crc`).
+    pub body_crc: u32,
 }
 
 /// Build the sealed generation for the first `target_rows` rows of a
@@ -911,15 +968,29 @@ pub(crate) fn build_sealed_generation(
     if honor_fault {
         fault_checkpoint(1)?;
     }
+    // The writers accumulate the body-content CRC in schema order.
+    let mut body_crc_stream = crate::partition::Crc32cStream::new();
     for def in schema {
         // Variable numeric columns are an (offsets, blob) pair with no
         // fixed width: dispatch exactly like `seal_partition_dir`, or
         // the background build fails deterministically on any table
         // carrying one (`require_fixed_width`).
         if def.is_variable_numeric() {
-            write_permuted_var_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+            write_permuted_var_column(
+                &storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+            )?;
         } else {
-            write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+            write_permuted_column(
+                &storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+            )?;
         }
     }
     if honor_fault {
@@ -942,6 +1013,7 @@ pub(crate) fn build_sealed_generation(
         num_symbols,
         prev_epoch: prev_layout.epoch,
         deleted,
+        body_crc: body_crc_stream.finish(),
     })
 }
 
@@ -1131,8 +1203,14 @@ pub(crate) fn publish_built_generation(
         flags.insert(def.name.clone(), non_empty_slices <= 1);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
-    layout_desc_for_body(root, built.prev_epoch + 1, &built.offsets, built.body_rows)
-        .write_atomic(root)?;
+    layout_desc_for_body(
+        root,
+        built.prev_epoch + 1,
+        &built.offsets,
+        built.body_rows,
+        built.body_crc,
+    )
+    .write_atomic(root)?;
     if honor_fault {
         fault_checkpoint(5)?;
     }

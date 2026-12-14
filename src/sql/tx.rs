@@ -169,13 +169,25 @@ pub(crate) struct StagingTx {
     partitions: BTreeMap<Date, TxPartitionState>,
 }
 
+/// A `SealPartition` record deferred while an in-place tx is open,
+/// carrying the record's fence: the drained build must reproduce
+/// the log-position build, not seal whatever rows are live when
+/// the tx resolves.
+struct PendingSeal {
+    table: String,
+    date: Date,
+    target_rows: Option<u64>,
+    expected_epoch: Option<u64>,
+    record_seq: u64,
+}
+
 /// Open-transaction registry plus seals/closes deferred while an
 /// in-place tx is open on their partition (see
 /// `Engine::tx_drain_pending`).
 #[derive(Default)]
 pub(crate) struct TxRegistry {
     txs: HashMap<u64, StagingTx>,
-    pending_seals: Vec<(String, Date)>,
+    pending_seals: Vec<PendingSeal>,
     pending_closes: Vec<(String, Date)>,
     /// Txids with a live COPY frontend on this node (registered by
     /// `CopyTxState::new`, removed on resolve/drop). The Raft
@@ -1836,10 +1848,21 @@ impl crate::Engine {
         !handle.is_in_memory() && self.tx_registry_lock().inplace_open_on(handle.name(), date)
     }
 
-    pub(crate) fn tx_defer_seal(&self, table: &str, date: Date) {
-        self.tx_registry_lock()
-            .pending_seals
-            .push((table.to_string(), date));
+    pub(crate) fn tx_defer_seal(
+        &self,
+        table: &str,
+        date: Date,
+        target_rows: Option<u64>,
+        expected_epoch: Option<u64>,
+        record_seq: u64,
+    ) {
+        self.tx_registry_lock().pending_seals.push(PendingSeal {
+            table: table.to_string(),
+            date,
+            target_rows,
+            expected_epoch,
+            record_seq,
+        });
     }
 
     pub(crate) fn tx_defer_close(&self, table: &str, date: Date) {
@@ -1852,22 +1875,37 @@ impl crate::Engine {
     /// an open in-place tx. Seals run first (a close may itself
     /// seal), then closes, repeating until no progress. Errors
     /// propagate (fail-stop: a seal IO error mid-drain is damage,
-    /// and the records are durable in the log for redo).
+    /// and the records are durable in the log for redo). Deferred
+    /// seals drain through the background-seal path carrying the
+    /// record's fence — never an inline seal over whatever rows
+    /// are live now, which would sort a later tail into the body
+    /// on this node only.
     pub(crate) fn tx_drain_pending(&self) -> Result<()> {
         loop {
+            // (is_seal, table, date, target_rows, expected_epoch, seq)
             let next = {
                 let mut reg = self.tx_registry_lock();
-                let seal = reg.pending_seals.iter().position(|(t, d)| {
+                let seal = reg.pending_seals.iter().position(|s| {
                     !reg.txs.values().any(|tx| {
-                        tx.table == *t
+                        tx.table == s.table
                             && tx
                                 .partitions
-                                .get(d)
+                                .get(&s.date)
                                 .is_some_and(|p| p.placement == TxPlacement::InPlace)
                     })
                 });
                 match seal {
-                    Some(i) => Some((true, reg.pending_seals.remove(i))),
+                    Some(i) => {
+                        let s = reg.pending_seals.remove(i);
+                        Some((
+                            true,
+                            s.table,
+                            s.date,
+                            s.target_rows,
+                            s.expected_epoch,
+                            s.record_seq,
+                        ))
+                    }
                     None => {
                         let close =
                             reg.pending_closes
@@ -1880,12 +1918,15 @@ impl crate::Engine {
                                             })
                                     })
                                 })
-                                .map(|i| (false, reg.pending_closes.remove(i)));
+                                .map(|i| {
+                                    let (t, d) = reg.pending_closes.remove(i);
+                                    (false, t, d, None, None, 0)
+                                });
                         close
                     }
                 }
             };
-            let Some((is_seal, (table, date))) = next else {
+            let Some((is_seal, table, date, target_rows, expected_epoch, record_seq)) = next else {
                 return Ok(());
             };
             let Ok(handle) = self.lookup_table(&table) else {
@@ -1894,7 +1935,14 @@ impl crate::Engine {
             if is_seal {
                 match handle.validate_sealable(date) {
                     Ok(()) => {
-                        handle.seal_partition_date(date)?;
+                        crate::bg_seal::schedule_handle_at(
+                            std::sync::Arc::clone(&handle),
+                            date,
+                            false,
+                            record_seq,
+                            target_rows,
+                            expected_epoch,
+                        )?;
                     }
                     Err(e) => eprintln!(
                         "[repl] skipping deferred SealPartition for {table:?} at {date}: {e}"

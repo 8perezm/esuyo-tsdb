@@ -98,16 +98,52 @@ class GrowthTests(unittest.TestCase):
 
 
 class DigestTests(unittest.TestCase):
-    def test_wal_and_volatile_files_excluded(self):
+    def test_wal_and_staging_excluded_layout_files_included(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            (root / "2026.12.01" / "t").mkdir(parents=True)
-            (root / "2026.12.01" / "t" / "px").write_bytes(b"abc")
-            (root / "2026.12.01" / "t" / ".attrs").write_bytes(b"noise")
+            part = root / "2026.12.01" / "t"
+            part.mkdir(parents=True)
+            (part / "px").write_bytes(b"abc")
+            # Physical-layout files are part of the convergent set.
+            for name in (".attrs", ".layout", ".schema", ".deleted",
+                         ".closed", ".del-7.bm"):
+                (part / name).write_bytes(b"layout")
+            (part / "px.parted").write_bytes(b"parted")
+            (part / "CURRENT").write_bytes(b"gen-000001\n")
+            # Excluded: WAL, top-level dotfiles, staging segments,
+            # tmp files, derived .gidx caches, snapshot manifests.
             (root / "wal").mkdir()
             (root / "wal" / "0001").write_bytes(b"noise")
+            (root / ".repl_state").write_bytes(b"node-local")
+            (part / ".seal-tmp-gen-000002").mkdir()
+            (part / ".seal-tmp-gen-000002" / "px").write_bytes(b"noise")
+            (root / ".snapshots").mkdir()
+            (root / ".snapshots" / "snapshot.manifest").write_bytes(b"noise")
+            (part / "px.gidx").write_bytes(b"cache")
+            (part / ".layout.tmp").write_bytes(b"tmp")
             d = cc.files_digest(root)
-            self.assertEqual(list(d), ["2026.12.01/t/px"])
+            self.assertEqual(
+                sorted(d),
+                sorted(["2026.12.01/t/px", "2026.12.01/t/.attrs",
+                        "2026.12.01/t/.layout", "2026.12.01/t/.schema",
+                        "2026.12.01/t/.deleted", "2026.12.01/t/.closed",
+                        "2026.12.01/t/.del-7.bm", "2026.12.01/t/px.parted",
+                        "2026.12.01/t/CURRENT"]))
+
+    def test_generation_names_and_current_bytes_exact(self):
+        # Different generation numbering must produce different
+        # digests (no normalisation): that is exactly the physical
+        # divergence the byte comparison exists to catch.
+        with tempfile.TemporaryDirectory() as td:
+            digests = []
+            for gen in ("gen-000001", "gen-000002"):
+                root = pathlib.Path(td) / gen
+                part = root / "2026.12.01" / "t"
+                (part / gen).mkdir(parents=True)
+                (part / gen / "px").write_bytes(b"same")
+                (part / "CURRENT").write_bytes((gen + "\n").encode())
+                digests.append(cc.files_digest(root))
+            self.assertNotEqual(digests[0], digests[1])
 
     def test_same_files_same_digest(self):
         with tempfile.TemporaryDirectory() as td:

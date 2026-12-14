@@ -307,7 +307,7 @@ impl crate::Engine {
         // vacuum. Probing on every append would stat column files
         // on the hot path.
         match kind {
-            RecordKind::SealPartition { table, date }
+            RecordKind::SealPartition { table, date, .. }
             | RecordKind::ClosePartition { table, date } => watch(table, *date),
             _ => {}
         }
@@ -832,19 +832,24 @@ impl crate::Engine {
                         self.remove_table(name);
                         drop(handle);
                         needs_create = true;
-                    } else if !mismatch
-                        && !handle.is_in_memory()
-                        && handle
-                            .list_dates()
-                            .map(|dates| dates.is_empty())
-                            .unwrap_or(false)
-                    {
+                    } else if !mismatch && !handle.is_in_memory() {
                         // Idempotent re-apply of a CREATE whose table
-                        // is registered (e.g. discovered in-memory or
-                        // restored without partitions) but has no
-                        // on-disk partition yet: materialise the
-                        // epoch partition so the acknowledged CREATE
-                        // stays discoverable after reopen.
+                        // is registered: materialise/heal the epoch
+                        // partition so the acknowledged CREATE stays
+                        // discoverable after reopen. This must not gate
+                        // on "no dates": a SIGKILL landing between the
+                        // `.schema` write and the empty column files in
+                        // `open_writer` leaves a torn epoch partition
+                        // (date present, `.schema` only) that discovery
+                        // registers happily — gating on empty dates
+                        // would skip the heal forever and leave this
+                        // node physically divergent from peers that
+                        // finished the create (missing column files vs
+                        // empty ones, identical query answers).
+                        // `ensure_epoch_partition` is safe to re-run:
+                        // an existing writer is touched, a sealed epoch
+                        // partition is a no-op, and a torn one is
+                        // recovered by `open_writer` as on any append.
                         handle.ensure_epoch_partition()?;
                     }
                     // Same schema/cluster: idempotent re-apply, no-op.
@@ -956,7 +961,12 @@ impl crate::Engine {
                 }
                 // Missing table: idempotent no-op (close of a dropped table).
             }
-            RecordKind::SealPartition { table, date } => {
+            RecordKind::SealPartition {
+                table,
+                date,
+                target_rows,
+                expected_epoch,
+            } => {
                 if let Ok(handle) = self.lookup_table(table) {
                     // Defer while an in-place tx tail is open here:
                     // sealing permutes all physical rows, and a
@@ -964,9 +974,13 @@ impl crate::Engine {
                     // the wrong rows. Drained at tx resolution
                     // (tx.rs); a crash loses the deferral but the
                     // logical state is identical (seal is physical
-                    // only), and the WAL record replays first.
+                    // only), and the WAL record replays first. The
+                    // deferral carries the record's fence
+                    // (target rows/epoch/seq): the drained build must
+                    // target the log position, not whatever tail is
+                    // live when the tx resolves.
                     if self.tx_must_defer_seal(&handle, *date) {
-                        self.tx_defer_seal(table, *date);
+                        self.tx_defer_seal(table, *date, *target_rows, *expected_epoch, record_seq);
                         return Ok(Vec::new());
                     }
                     // Deterministic + idempotent: every node rewrites
@@ -980,16 +994,51 @@ impl crate::Engine {
                     // machines advance past it.
                     match handle.validate_sealable(*date) {
                         Ok(()) => {
-                            // Background build: applying the log record is
-                            // short on every node; the streaming rewrite
-                            // runs off the apply path (bg-seal module).
-                            // Replicas still seal only through the log.
-                            crate::bg_seal::schedule_handle_at(
-                                Arc::clone(&handle),
-                                *date,
-                                false,
-                                record_seq,
-                            )?;
+                            // Record-fence epoch check (disk tables):
+                            // the live epoch reaching `expected_epoch`
+                            // means this seal already published (e.g.
+                            // a restart replaying past a publish whose
+                            // checkpoint lagged) — scheduling again
+                            // would bump generation/epoch and sort the
+                            // live tail into the body on this node
+                            // only. An epoch that is neither the
+                            // expected one nor its predecessor means
+                            // local layout history diverged from the
+                            // leader's: fence for snapshot resync,
+                            // never guess.
+                            let mut already_published = false;
+                            if !handle.is_in_memory() {
+                                if let Some(expected) = expected_epoch {
+                                    let live_epoch =
+                                        handle.current_layout_desc_for_date(*date)?.epoch;
+                                    if live_epoch >= *expected {
+                                        already_published = true;
+                                    } else if live_epoch + 1 != *expected {
+                                        return Err(self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "SealPartition for {table:?} at {date} expects \
+                                                 layout epoch {expected}, live epoch is \
+                                                 {live_epoch}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            if !already_published {
+                                // Background build: applying the log record is
+                                // short on every node; the streaming rewrite
+                                // runs off the apply path (bg-seal module).
+                                // Replicas still seal only through the log.
+                                crate::bg_seal::schedule_handle_at(
+                                    Arc::clone(&handle),
+                                    *date,
+                                    false,
+                                    record_seq,
+                                    *target_rows,
+                                    *expected_epoch,
+                                )?;
+                            }
                         }
                         Err(e) => eprintln!(
                             "[repl] skipping invalid SealPartition for {table:?} at {date}: {e}"
