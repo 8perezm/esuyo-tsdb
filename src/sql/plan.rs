@@ -5115,6 +5115,18 @@ fn plan_select_inner(
                     );
                 }
             }
+            // Second operands (financial aggregates, percentile
+            // fractions) are per-right-row values too: a left-side
+            // reference there has no window-join meaning.
+            for extra in &def.extra_args {
+                let cols = expr_col_set(extra);
+                if cols.iter().any(|&c| c < wplan.left_width) {
+                    return unsupported(
+                        "WINDOW JOIN aggregate arguments may reference only right-side \
+                         columns (left-side values belong outside the aggregate)",
+                    );
+                }
+            }
         }
         for item in &projection {
             check_no_bare_right_columns(&item.expr, wplan.left_width)?;

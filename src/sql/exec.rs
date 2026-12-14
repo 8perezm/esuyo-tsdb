@@ -27153,6 +27153,7 @@ fn wstate_finalize(
     st: &WState,
     def: &AggregateDef,
     arg: &WArg,
+    extras: &[WArg],
     seg: &[usize],
     dict: &SymSnapshot,
 ) -> Result<Value> {
@@ -27209,7 +27210,18 @@ fn wstate_finalize(
             let mut state = fresh_agg_state(def);
             for &r in seg {
                 let v = arg.value(r, dict);
-                update_agg(&mut state, def, Some(&v), dict)?;
+                // Financial aggregates carry a second operand (the
+                // weight/value or the percentile fraction) in
+                // `extra_args`; feed every operand, exactly like the
+                // GROUP BY path (`run_agg_chunk`). Passing only the
+                // primary argument would silently skip every row
+                // (`wavg`/`vwap`/`weighted_sum`) or lose the fraction
+                // (`percentile_*` -> always NULL).
+                let extra_vals: Vec<Value> = extras.iter().map(|e| e.value(r, dict)).collect();
+                let mut args: Vec<Option<&Value>> = Vec::with_capacity(1 + extra_vals.len());
+                args.push(Some(&v));
+                args.extend(extra_vals.iter().map(Some));
+                update_agg(&mut state, def, &args, dict)?;
             }
             return finalize_agg(&state, def, dict);
         }
@@ -27234,6 +27246,7 @@ fn sweep_window_group(
     w: &WindowJoinPlan,
     defs: &[AggregateDef],
     wargs: &[WArg],
+    warg_extras: &[Vec<WArg>],
     dict: &SymSnapshot,
     cancel: Option<&CancelToken>,
 ) -> Result<Vec<(usize, Vec<Value>)>> {
@@ -27274,8 +27287,9 @@ fn sweep_window_group(
         }
         let seg = &g.rows[cur_l..cur_r];
         let mut vals: Vec<Value> = Vec::with_capacity(defs.len());
-        for (st, (def, arg)) in states.iter().zip(defs.iter().zip(wargs.iter())) {
-            vals.push(wstate_finalize(st, def, arg, seg, dict)?);
+        for (i, (st, (def, arg))) in states.iter().zip(defs.iter().zip(wargs.iter())).enumerate() {
+            let extras: &[WArg] = warg_extras.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            vals.push(wstate_finalize(st, def, arg, extras, seg, dict)?);
         }
         out.push((lidx, vals));
     }
@@ -27638,6 +27652,13 @@ fn execute_window_join(
 
     // Typed aggregate arguments over the right relation.
     let mut wargs: Vec<WArg> = Vec::with_capacity(plan.aggregates.len());
+    // Second operands (financial aggregates / percentile fractions),
+    // evaluated over the right relation the same way. An extra
+    // argument referencing the left side cannot be evaluated per
+    // right row (the planner rejects it for `arg` already; mirror
+    // that here so a hand-built plan cannot slip different semantics
+    // in through `extra_args`).
+    let mut warg_extras: Vec<Vec<WArg>> = Vec::with_capacity(plan.aggregates.len());
     for def in &plan.aggregates {
         match &def.arg {
             None => wargs.push(WArg::None),
@@ -27653,6 +27674,26 @@ fn execute_window_join(
                 )?);
             }
         }
+        let mut extras: Vec<WArg> = Vec::with_capacity(def.extra_args.len());
+        for extra in &def.extra_args {
+            if expr_column_set(extra).iter().any(|&c| c < lwidth) {
+                return Err(Error::Unsupported(
+                    "WINDOW JOIN aggregate arguments may reference only right-side \
+                     columns (left-side values belong outside the aggregate)"
+                        .to_string(),
+                ));
+            }
+            let local = remap_expr_columns(extra, &right_map);
+            extras.push(eval_warg(
+                &right_rel,
+                &local,
+                extra.ty(),
+                dict_ref,
+                now_ns,
+                stats.cancel_token(),
+            )?);
+        }
+        warg_extras.push(extras);
     }
 
     // Group right rows by key (NULL time/key rows are in no set and
@@ -27723,7 +27764,17 @@ fn execute_window_join(
         .into_values()
         .collect::<Vec<WGroup>>()
         .into_par_iter()
-        .map(|g| sweep_window_group(&g, w, defs, &wargs, dict_ref, cancel_token.as_deref()))
+        .map(|g| {
+            sweep_window_group(
+                &g,
+                w,
+                defs,
+                &wargs,
+                &warg_extras,
+                dict_ref,
+                cancel_token.as_deref(),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     for res in per_group {
         for (i, vals) in res {
@@ -27966,7 +28017,7 @@ fn finish_window_join(
     let empty_vals: Vec<Value> = plan
         .aggregates
         .iter()
-        .map(|def| wstate_finalize(&wstate_new(def), def, &WArg::None, &[], dict_ref))
+        .map(|def| wstate_finalize(&wstate_new(def), def, &WArg::None, &[], &[], dict_ref))
         .collect::<Result<Vec<Value>>>()?;
     let bare_cols = collect_bare_left_columns(plan, lwidth)?;
     if let Some(result) = try_build_window_join_columns(
@@ -28382,10 +28433,15 @@ fn wj_val_cmp(a: WjVal, b: WjVal) -> std::cmp::Ordering {
     }
 }
 
-fn wj_value(v: WjVal) -> Value {
+fn wj_value(v: WjVal) -> Result<Value> {
     match v {
-        WjVal::I(x) => Value::Long(i64::try_from(x).unwrap_or(i64::MAX)),
-        WjVal::F(x) => float_value(x),
+        // Integer slots only ever widen i16/i32/i64 storage, so this
+        // conversion cannot fail today; error rather than clamp if a
+        // future slot kind ever violates that (no silent truncation).
+        WjVal::I(x) => i64::try_from(x)
+            .map(Value::Long)
+            .map_err(|_| Error::Overflow("window join integer value overflowed i64".into())),
+        WjVal::F(x) => Ok(float_value(x)),
     }
 }
 
@@ -28676,16 +28732,16 @@ impl WjKernel {
             WjKernel::AvgI { sum, n, .. } => AggKind::AvgLong(*sum, *n),
             WjKernel::AvgF { sum, n, .. } => AggKind::AvgFloat(*sum, *n),
             WjKernel::MinI { dq, .. } | WjKernel::MinF { dq, .. } => {
-                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)), false)
+                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)).transpose()?, false)
             }
             WjKernel::MaxI { dq, .. } | WjKernel::MaxF { dq, .. } => {
-                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)), true)
+                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)).transpose()?, true)
             }
             WjKernel::FirstI { q, .. } | WjKernel::FirstF { q, .. } => {
-                AggKind::First(q.front().map(|&(_, v)| wj_value(v)))
+                AggKind::First(q.front().map(|&(_, v)| wj_value(v)).transpose()?)
             }
             WjKernel::LastI { q, .. } | WjKernel::LastF { q, .. } => {
-                AggKind::Last(q.back().map(|&(_, v)| wj_value(v)))
+                AggKind::Last(q.back().map(|&(_, v)| wj_value(v)).transpose()?)
             }
         };
         finalize_agg(&AggState { kind, seen: None }, def, dict)
@@ -28729,6 +28785,9 @@ fn sweep_wj_key(
         while let Some(ts) = add_cur.peek_ts(parts) {
             if ts > hi_bound {
                 break;
+            }
+            if add_n & 8191 == 0 {
+                check_token(cancel)?;
             }
             let (part, pos) = add_cur.next_loc().expect("peeked element");
             for (slot, slice) in parts[part].args.iter().enumerate() {
@@ -28977,7 +29036,21 @@ fn try_window_join_direct(
             return None;
         }
     }
-    if dict.len() > (1 << 22) || left_rel.len > u32::MAX as usize {
+    // Cancellation must win even when no left row ends up keyed (the
+    // counting/sweep loops below would otherwise never observe it and
+    // the query would return rows after its deadline).
+    if let Err(e) = stats.check_cancel() {
+        return Some(Err(e));
+    }
+    // The symbol-id scatter allocates O(dict) vectors; with a huge
+    // shared dictionary but a tiny left side that is pure waste (the
+    // materialised path groups by hash map instead). Decline rather
+    // than allocate tens of MB for a handful of rows. The absolute
+    // cap additionally bounds the scatter to ~80 MB worst case.
+    if dict.len() > (1 << 22)
+        || left_rel.len > u32::MAX as usize
+        || (dict.len() > (1 << 20) && dict.len() > left_rel.len.saturating_mul(8))
+    {
         return None;
     }
 
@@ -29009,20 +29082,38 @@ fn try_window_join_direct(
     };
     let mem_guard;
     let mut parts: Vec<WjPart> = Vec::new();
+    // Total right rows across partitions: the per-key sweep sequence
+    // numbers rows with a `u32`, so decline rather than wrap them.
+    let mut total_right_rows: usize = 0;
     if handle.is_in_memory() {
         mem_guard = handle.mem_guard();
         let guard = mem_guard.as_ref()?;
         for date in &dates {
-            let Some(columns) = guard.get(date) else {
-                continue;
-            };
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+            // A listed date missing under the guard means the
+            // snapshot moved under us; decline instead of silently
+            // dropping that partition's right rows.
+            let columns = guard.get(date)?;
             let ts_vec = match columns.get(rt) {
                 Some(super::catalog::MemColumn::Timestamp(v)) => v,
                 _ => return None,
             };
             let rows = ts_vec.len();
+            total_right_rows = match total_right_rows.checked_add(rows) {
+                Some(t) if t <= u32::MAX as usize => t,
+                _ => return None,
+            };
             if ts_vec.contains(&TIMESTAMP_NULL) {
                 return None;
+            }
+            // Group-index positions are bounded by the symbol column;
+            // it must agree with the timestamp column's row count or
+            // positions could walk off the ts/argument slices.
+            match columns.get(rk) {
+                Some(super::catalog::MemColumn::Symbol(symbols)) if symbols.len() == rows => {}
+                _ => return None,
             }
             let sorted_whole = handle.mem_sorted_flag(*date);
             let pi = if !sorted_whole {
@@ -29069,6 +29160,9 @@ fn try_window_join_direct(
     } else {
         mem_guard = None;
         for snap in handle.disk_snapshots_grouped(&dates) {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
             let snap = match snap {
                 Ok(s) => s,
                 Err(_) => return None,
@@ -29086,6 +29180,10 @@ fn try_window_join_direct(
             let rows = match part.row_count() {
                 Ok(n) => n,
                 Err(_) => return None,
+            };
+            total_right_rows = match total_right_rows.checked_add(rows) {
+                Some(t) if t <= u32::MAX as usize => t,
+                _ => return None,
             };
             let sorted_whole = match part.sorted_attr(&time_name) {
                 Ok(b) => b,
@@ -29147,6 +29245,11 @@ fn try_window_join_direct(
     let n = left_rel.len;
     let mut counts: Vec<u32> = vec![0; dict_len];
     for (i, &sid) in key_col.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+        }
         if sid == SYMBOL_NULL {
             continue;
         }
@@ -29166,6 +29269,11 @@ fn try_window_join_direct(
     let mut flat: Vec<(i64, u32)> = vec![(0, 0); total];
     let mut cursor: Vec<usize> = offsets[..dict_len].to_vec();
     for (i, &sid) in key_col.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            if let Err(e) = stats.check_cancel() {
+                return Some(Err(e));
+            }
+        }
         if sid == SYMBOL_NULL {
             continue;
         }

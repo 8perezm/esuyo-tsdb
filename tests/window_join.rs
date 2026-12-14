@@ -19,8 +19,9 @@
 mod common;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use esuyo_tsdb::{Decimal, Engine, QueryResult, Value};
+use esuyo_tsdb::{CancelToken, Decimal, Engine, Error, QueryResult, Value};
 
 use common::ticks::{fmt_ts, XorShift64, BASE_NS, NS_PER_DAY, NS_PER_SEC};
 
@@ -861,6 +862,10 @@ fn window_join_rejections() {
         "SELECT COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m FOLLOWING AND 1m PRECEDING",
         // Window function in the same SELECT.
         "SELECT COUNT(*) OVER () FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING",
+        // Financial-aggregate second operands may not reference the
+        // left side either (they are per-right-row values).
+        "SELECT WAvg(q.qty, t.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING",
+        "SELECT VWap(t.px, q.qty) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING",
     ];
     for sql in cases {
         assert!(engine.execute(sql).is_err(), "expected rejection: {sql}");
@@ -869,5 +874,1200 @@ fn window_join_rejections() {
     ok(
         &engine,
         "SELECT COUNT(*) FROM (SELECT t.sym AS s, COUNT(*) AS n FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING)", // inner has GROUP BY-free shape; outer aggregates
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Direct-vs-generic differential helpers
+//
+// The oracle for these tests is A/B equality on the same engine and
+// the same stored data: the query as written (which the direct typed
+// executor may serve) versus the same query with a right-side
+// tautology conjunct appended to WHERE. A non-empty right-side
+// predicate list makes `try_window_join_direct` decline, so the
+// second run always takes the generic materialised path. Both paths
+// use sliding add/subtract accumulation in segment order, so results
+// must be bit-identical (rows() equality) and textually identical
+// (to_text_rows() equality, which also catches -0.0 / REAL rendering
+// differences). Float cases therefore deliberately do NOT compare
+// against a from-scratch naive sum, whose last-bit result
+// legitimately differs from any sliding implementation.
+// ---------------------------------------------------------------------------
+
+type Outcome = std::result::Result<(Vec<Vec<Value>>, Vec<Vec<Option<String>>>), Error>;
+
+fn run_outcome(engine: &Engine, sql: &str) -> Outcome {
+    match engine.execute(sql) {
+        Ok(QueryResult::Rows(rs)) => Ok((rs.rows(), rs.to_text_rows())),
+        Ok(other) => panic!("expected rows for {sql}, got {other:?}"),
+        Err(e) => Err(e),
+    }
+}
+
+fn texts(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+    match ok(engine, sql) {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("expected rows for {sql}, got {other:?}"),
+    }
+}
+
+/// Force the generic materialised path: a right-side tautology
+/// conjunct (`q.src IS NULL OR q.src IS NOT NULL`, true for every
+/// right row including NULL-src rows) makes the direct executor
+/// decline. Merged into an existing WHERE when there is one,
+/// otherwise inserted as a new WHERE before HAVING/ORDER/LIMIT.
+fn force_generic(sql: &str) -> String {
+    let taut = "(q.src IS NULL OR q.src IS NOT NULL)";
+    if let Some(pos) = sql.find(" WHERE ") {
+        let mut s = sql.to_string();
+        s.insert_str(pos + " WHERE ".len(), &format!("{taut} AND "));
+        return s;
+    }
+    let mut cut = sql.len();
+    for kw in [" HAVING", " ORDER BY", " LIMIT", " OFFSET"] {
+        if let Some(p) = sql.find(kw) {
+            cut = cut.min(p);
+        }
+    }
+    let mut s = sql.to_string();
+    s.insert_str(cut, &format!(" WHERE {taut}"));
+    s
+}
+
+fn ab_compare(label: &str, engine: &Engine, sql: &str, failures: &mut Vec<String>) {
+    let direct = run_outcome(engine, sql);
+    let generic_sql = force_generic(sql);
+    let generic = run_outcome(engine, &generic_sql);
+    match (direct, generic) {
+        (Ok((dr, dt)), Ok((gr, gt))) => {
+            compare(label, sql, &dr, &gr, failures);
+            for (i, (d, g)) in dt.iter().zip(gt.iter()).enumerate() {
+                if d != g {
+                    failures.push(format!(
+                        "{label}: text mismatch row {i} for {sql}\n  direct  {d:?}\n  generic {g:?}"
+                    ));
+                    break;
+                }
+            }
+        }
+        (Err(de), Err(ge)) => {
+            if de.to_string() != ge.to_string() {
+                failures.push(format!(
+                    "{label}: error mismatch for {sql}\n  direct:  {de}\n  generic: {ge}"
+                ));
+            }
+        }
+        (Ok(_), Err(ge)) => {
+            failures.push(format!(
+                "{label}: direct succeeded but generic failed ({ge}) for {sql}"
+            ));
+        }
+        (Err(de), Ok(_)) => {
+            failures.push(format!(
+                "{label}: direct failed ({de}) but generic succeeded for {sql}"
+            ));
+        }
+    }
+}
+
+fn ab_expect_both_err(label: &str, engine: &Engine, sql: &str, failures: &mut Vec<String>) {
+    let direct = engine.execute(sql);
+    let generic = engine.execute(&force_generic(sql));
+    if !direct.is_err() || !generic.is_err() {
+        failures.push(format!(
+            "{label}: expected both paths to error for {sql}\n  direct:  {direct:?}\n  generic: {generic:?}"
+        ));
+    }
+}
+
+fn pick<'a>(rng: &mut XorShift64, pool: &'a [&'a str]) -> &'a str {
+    pool[rng.below(pool.len() as u64) as usize]
+}
+
+// ---------------------------------------------------------------------------
+// Type-matrix differential test: every column type the direct path
+// accepts (SMALLINT/INTEGER/LONG/REAL/DOUBLE plain-column aggregates)
+// plus every neighbouring type it must decline (NUMERIC, UUID,
+// BOOLEAN, TEXT, non-designated TIMESTAMP), over extreme values,
+// NULLs, NaN (the float NULL sentinel) and -0.0. Run on memory,
+// disk-plain, and sealed CLUSTER BY layouts (the clustered layouts
+// insert in (sym, ts) order so sealing builds the parted index the
+// direct path's contiguous-segment route needs).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Q2Row {
+    ts: i64,
+    sym: Option<String>,
+    tuple: String,
+}
+
+fn gen_matrix() -> (Vec<String>, Vec<Q2Row>) {
+    let mut rng = XorShift64::new(0xC0FF_EE12_3456_789A);
+    // Note: the integer type minima are the storage NULL sentinels
+    // (checked_long/checked_short reject them on insert), so the
+    // pools use -(max) / MIN+1 style extremes instead.
+    let s_pool = ["NULL", "-32767", "-1", "0", "1", "7", "32767", "12345"];
+    let i_pool = [
+        "NULL",
+        "-2147483647",
+        "-100000",
+        "0",
+        "1",
+        "999",
+        "2147483647",
+    ];
+    let l_pool = [
+        "NULL",
+        "-9223372036854775807",
+        "-1000000000000",
+        "-1",
+        "0",
+        "1",
+        "9007199254740993", // 2^53+1: exact int, rounds as f64
+        "9223372036854775807",
+    ];
+    let r_pool = [
+        "NULL",
+        "-0.0",
+        "0.0",
+        "1.5",
+        "-2.25",
+        "3.4028235e38",
+        "1e-30",
+        "123456.0",
+        "'NaN'::REAL",
+    ];
+    let f_pool = [
+        "NULL",
+        "-0.0",
+        "0.0",
+        "1.0",
+        "-1.0",
+        "1e308",
+        "-1e308",
+        "2.5",
+        "1e-308",
+        "5e-324",
+        "'NaN'::DOUBLE",
+    ];
+    let n_pool = [
+        "NULL",
+        "0.00",
+        "-1.25",
+        "9999999999.99",
+        "0.01",
+        "123456789.12",
+    ];
+    let u_pool = [
+        "NULL",
+        "'00000000-0000-0000-0000-000000000001'",
+        "'ffffffff-ffff-ffff-ffff-ffffffffffff'",
+        "'123e4567-e89b-12d3-a456-426614174000'",
+    ];
+    // BOOLEAN columns reject NULL inserts in this engine, so the
+    // pool is TRUE/FALSE only (COUNT(q.b) then equals COUNT(*)).
+    let b_pool = ["TRUE", "FALSE"];
+    let txt_pool = ["NULL", "''", "'a'", "'hello world'", "'quote''s'"];
+    let srcs = ["X", "Y"];
+
+    let mut quotes: Vec<Q2Row> = Vec::new();
+    let mut qid = 0i64;
+    for day in 0..3i64 {
+        for slot in 0..140i64 {
+            let ts = BASE + day * NS_PER_DAY + (slot * 300 + (slot % 3) * 7) * NS_PER_SEC;
+            // 1-3 quotes per slot; slots share timestamps when the
+            // count exceeds one (duplicate-timestamp coverage).
+            let n = 1 + (slot % 3 == 0) as usize + (slot % 11 == 0) as usize;
+            for _ in 0..n {
+                qid += 1;
+                let sym = if rng.chance(0.04) {
+                    None
+                } else {
+                    Some(pick(&mut rng, &["A", "A", "B", "B", "C", "D"]).to_string())
+                };
+                let src = if rng.chance(0.10) {
+                    "NULL".to_string()
+                } else {
+                    format!("'{}'", pick(&mut rng, &srcs))
+                };
+                let ts2 = if rng.chance(0.2) {
+                    "NULL".to_string()
+                } else {
+                    format!("'{}'", fmt_ts(ts + 30 * NS_PER_SEC))
+                };
+                let sym_lit = sym
+                    .as_ref()
+                    .map_or("NULL".to_string(), |s| format!("'{s}'"));
+                let tuple = format!(
+                    "({qid}, '{}', {sym_lit}, {src}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {ts2})",
+                    fmt_ts(ts),
+                    pick(&mut rng, &s_pool),
+                    pick(&mut rng, &i_pool),
+                    pick(&mut rng, &l_pool),
+                    pick(&mut rng, &r_pool),
+                    pick(&mut rng, &f_pool),
+                    pick(&mut rng, &n_pool),
+                    pick(&mut rng, &u_pool),
+                    pick(&mut rng, &b_pool),
+                    pick(&mut rng, &txt_pool),
+                );
+                quotes.push(Q2Row { ts, sym, tuple });
+            }
+        }
+    }
+
+    let mut trades: Vec<String> = Vec::new();
+    for k in 0..90i64 {
+        let day = k / 30;
+        let slot = k % 30;
+        let ts = BASE + day * NS_PER_DAY + (slot * 780 + (slot % 4) * 53) * NS_PER_SEC;
+        let sym = if rng.chance(0.05) {
+            "NULL".to_string()
+        } else {
+            format!("'{}'", pick(&mut rng, &["A", "B", "C", "E"]))
+        };
+        let src = if rng.chance(0.10) {
+            "NULL".to_string()
+        } else {
+            format!("'{}'", pick(&mut rng, &srcs))
+        };
+        // LONG left time: usually the ns timestamp, sometimes NULL
+        // (empty set), saturating extremes, or plain 0 (1970).
+        let lts = if rng.chance(0.10) {
+            "NULL".to_string()
+        } else if k % 37 == 0 {
+            "9223372036854775807".to_string()
+        } else if k % 29 == 0 {
+            "0".to_string()
+        } else {
+            ts.to_string()
+        };
+        trades.push(format!(
+            "({}, '{}', {sym}, {src}, {lts})",
+            k + 1,
+            fmt_ts(ts)
+        ));
+    }
+    (trades, quotes)
+}
+
+fn create2(engine: &Engine, cluster: bool) {
+    let suffix = if cluster { " CLUSTER BY (sym)" } else { "" };
+    ok(
+        engine,
+        &format!("CREATE TABLE trades2 (id LONG, ts TIMESTAMP, sym SYMBOL, src SYMBOL, lts LONG){suffix}"),
+    );
+    ok(
+        engine,
+        &format!(
+            "CREATE TABLE quotes2 (id LONG, ts TIMESTAMP, sym SYMBOL, src SYMBOL, \
+             s SMALLINT, i INTEGER, l LONG, r REAL, f DOUBLE, n NUMERIC(12,2), \
+             u UUID, b BOOLEAN, txt TEXT, ts2 TIMESTAMP){suffix}"
+        ),
+    );
+}
+
+fn insert_t2(engine: &Engine, trades: &[String]) {
+    for chunk in trades.chunks(120) {
+        ok(
+            engine,
+            &format!("INSERT INTO trades2 VALUES {}", chunk.join(", ")),
+        );
+    }
+}
+
+fn insert_q2(engine: &Engine, quotes: &[Q2Row], by_sym_ts: bool) {
+    let mut v: Vec<&Q2Row> = quotes.iter().collect();
+    if by_sym_ts {
+        v.sort_by(|a, b| a.sym.cmp(&b.sym).then_with(|| a.ts.cmp(&b.ts)));
+    } else {
+        v.sort_by_key(|r| r.ts);
+    }
+    for chunk in v.chunks(120) {
+        let tuples: Vec<&str> = chunk.iter().map(|r| r.tuple.as_str()).collect();
+        ok(
+            engine,
+            &format!("INSERT INTO quotes2 VALUES {}", tuples.join(", ")),
+        );
+    }
+}
+
+fn run_matrix_battery(label: &str, engine: &Engine, failures: &mut Vec<String>) {
+    // Every direct-eligible plain-column aggregate over all five
+    // accepted storage types, in one query per window shape.
+    let mut num_cols = String::from("COUNT(*)");
+    for c in ["s", "i", "l", "r", "f"] {
+        num_cols.push_str(&format!(
+            ", COUNT(q.{c}), SUM(q.{c}), AVG(q.{c}), MIN(q.{c}), MAX(q.{c}), FIRST(q.{c}), LAST(q.{c})"
+        ));
+    }
+    let ranges = [
+        "5m PRECEDING AND 5m FOLLOWING WJ",
+        "CURRENT ROW AND 1h FOLLOWING WJ1",
+        "UNBOUNDED PRECEDING AND 10m FOLLOWING WJ",
+        "10m PRECEDING AND UNBOUNDED FOLLOWING WJ1",
+        "UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING WJ1",
+        "100000d PRECEDING AND 100000d FOLLOWING WJ",
+        "1s PRECEDING AND 90s FOLLOWING WJ",
+        "90s PRECEDING AND 1s FOLLOWING WJ1",
+    ];
+    for range in ranges {
+        let sql = format!(
+            "SELECT t.id, {num_cols} FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+             RANGE BETWEEN {range} ORDER BY t.id"
+        );
+        ab_compare(&format!("{label} [{range}]"), engine, &sql, failures);
+    }
+
+    let queries: Vec<String> = vec![
+        // Types the direct path must decline (NUMERIC/UUID/BOOL/TEXT/
+        // second TIMESTAMP): A/B equality proves the decline is clean.
+        "SELECT t.id, COUNT(q.n), SUM(q.n), AVG(q.n), MIN(q.n), MAX(q.n), \
+         COUNT(q.u), MIN(q.u), MAX(q.u), FIRST(q.u), LAST(q.u), \
+         COUNT(q.b), MIN(q.b), MAX(q.b), \
+         COUNT(q.txt), MIN(q.txt), MAX(q.txt), \
+         COUNT(q.ts2), MIN(q.ts2), MAX(q.ts2), FIRST(q.ts2), LAST(q.ts2) \
+         FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        // Global (no ON): direct requires exactly one key.
+        "SELECT t.id, COUNT(*), SUM(q.f), MIN(q.f), MAX(q.f) FROM trades2 t \
+         WINDOW JOIN quotes2 q RANGE BETWEEN 2m PRECEDING AND 2m FOLLOWING WJ1 ORDER BY t.id"
+            .to_string(),
+        // Multi-key: direct requires a single symbol key.
+        "SELECT t.id, COUNT(*), SUM(q.f), AVG(q.l), MIN(q.s) FROM trades2 t \
+         WINDOW JOIN quotes2 q ON (t.sym = q.sym AND t.src = q.src) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        // Explicit designated times (direct-eligible shape).
+        "SELECT t.id, COUNT(*), SUM(q.l), MIN(q.f), MAX(q.r) FROM trades2 t \
+         WINDOW JOIN quotes2 q ON (t.sym = q.sym) TIME (t.ts, q.ts) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        // LONG left time (direct TimeCol::Long route; NULL/extreme lts rows).
+        "SELECT t.id, COUNT(*), SUM(q.l), MIN(q.f), MAX(q.f), FIRST(q.l), LAST(q.l) FROM trades2 t \
+         WINDOW JOIN quotes2 q ON (t.sym = q.sym) TIME (t.lts, q.ts) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        "SELECT t.id, COUNT(*), SUM(q.f) FROM trades2 t \
+         WINDOW JOIN quotes2 q ON (t.sym = q.sym) TIME (t.lts, q.ts) \
+         RANGE BETWEEN CURRENT ROW AND 1h FOLLOWING WJ1 ORDER BY t.id"
+            .to_string(),
+        // Non-designated right time: direct must decline.
+        "SELECT t.id, COUNT(*), SUM(q.f), FIRST(q.s), LAST(q.s) FROM trades2 t \
+         WINDOW JOIN quotes2 q ON (t.sym = q.sym) TIME (t.ts, q.ts2) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        // Left-only WHERE.
+        "SELECT t.id, COUNT(*), SUM(q.f) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ WHERE t.sym = 'A' AND t.id > 3 ORDER BY t.id"
+            .to_string(),
+        // Separate left and right WHERE conjuncts.
+        "SELECT t.id, COUNT(*), SUM(q.f), SUM(q.l) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ \
+         WHERE q.s >= 0 AND t.id > 3 AND q.txt IS NOT NULL ORDER BY t.id"
+            .to_string(),
+        // HAVING over the window aggregates.
+        "SELECT t.id, COUNT(*), MAX(q.l) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ \
+         HAVING COUNT(*) >= 2 AND MAX(q.l) IS NOT NULL ORDER BY t.id"
+            .to_string(),
+        // ORDER BY an aggregate, with LIMIT/OFFSET.
+        "SELECT t.id, COUNT(*), SUM(q.f) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ \
+         ORDER BY SUM(q.f) DESC, t.id LIMIT 17 OFFSET 5"
+            .to_string(),
+        "SELECT t.id, COUNT(*), SUM(q.l) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ1 ORDER BY t.id DESC LIMIT 23 OFFSET 7"
+            .to_string(),
+        // LIMIT/OFFSET without ORDER BY (typed finish must keep the
+        // same row order as the generic Entry path on this layout).
+        "SELECT t.id, COUNT(*), SUM(q.f) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ LIMIT 19 OFFSET 3"
+            .to_string(),
+        // DISTINCT over per-left rows.
+        "SELECT DISTINCT t.sym, COUNT(*) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.sym"
+            .to_string(),
+        // No aggregates at all: bare left columns + literals.
+        "SELECT t.id, t.sym, t.lts, 42, 'wj' FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        // Expression and cast arguments (direct declines; generic only).
+        "SELECT t.id, SUM(q.f * q.l), SUM(CAST(q.r AS DOUBLE)), SUM(q.s + q.i), AVG(q.f + 1.0) \
+         FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+        // Fallback aggregates (per-window rescan in the generic path).
+        "SELECT t.id, MEDIAN(q.f), STDDEV_POP(q.f), MEDIAN(q.l), \
+         COUNT(DISTINCT q.i), ARRAY_AGG(q.s), STRING_AGG(q.txt, ';') \
+         FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            .to_string(),
+    ];
+    for sql in &queries {
+        ab_compare(label, engine, sql, failures);
+    }
+
+    // Errors must match in kind: inverted bounds are rejected before
+    // either executor runs; a mixed WHERE conjunct is rejected by the
+    // generic executor after the direct path has declined on the
+    // inverted/mixed shape.
+    ab_expect_both_err(
+        &format!("{label} [inverted-range]"),
+        engine,
+        "SELECT t.id, COUNT(*) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 1m FOLLOWING AND 1m PRECEDING ORDER BY t.id",
+        failures,
+    );
+    ab_compare(
+        &format!("{label} [mixed-where]"),
+        engine,
+        "SELECT t.id, COUNT(*) FROM trades2 t WINDOW JOIN quotes2 q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ WHERE t.sym = q.sym ORDER BY t.id",
+        failures,
+    );
+}
+
+#[test]
+fn window_join_type_matrix_direct_vs_generic() {
+    let (trades_sql, quotes) = gen_matrix();
+    let mut failures: Vec<String> = Vec::new();
+    for (label, disk, cluster, by_sym_ts) in [
+        ("mem", false, false, false),
+        ("mem-cluster-sealed", false, true, true),
+        ("disk", true, false, false),
+        ("disk-cluster-sealed", true, true, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = if disk {
+            Engine::open(dir.path()).expect("open disk engine")
+        } else {
+            Engine::in_memory()
+        };
+        create2(&engine, cluster);
+        insert_t2(&engine, &trades_sql);
+        insert_q2(&engine, &quotes, by_sym_ts);
+        if cluster {
+            seal_all(&engine, "trades2");
+            seal_all(&engine, "quotes2");
+        }
+        run_matrix_battery(label, &engine, &mut failures);
+    }
+    assert!(
+        failures.is_empty(),
+        "{} type-matrix direct/generic mismatches:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Handcrafted extremes: sliding float cancellation (1e308, 1.0,
+// -1e308), f32-max REAL sums, i64::MAX integer sums, -0.0 min/max
+// ordering, NaN-as-NULL, duplicate timestamps, a max-range left row
+// (2262, the largest representable timestamp; saturating bound
+// arithmetic), LONG left times at i64::MAX / i64::MIN+1 / NULL,
+// NUMERIC(38,0) big sums (Decimal is arbitrary-precision: 2*9e37
+// fits), and exact SUM(LONG) past i64 (two i64::MAX rows). A/B
+// equality is the
+// oracle for the float cases (both paths slide in segment order).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn window_join_extremes_direct_vs_generic() {
+    let mut failures: Vec<String> = Vec::new();
+    for disk in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = if disk {
+            Engine::open(dir.path()).expect("open disk engine")
+        } else {
+            Engine::in_memory()
+        };
+        let label = if disk {
+            "extremes-disk"
+        } else {
+            "extremes-mem"
+        };
+        ok(
+            &engine,
+            "CREATE TABLE t_e (id LONG, ts TIMESTAMP, sym SYMBOL, lts LONG)",
+        );
+        ok(
+            &engine,
+            "CREATE TABLE q_e (id LONG, ts TIMESTAMP, sym SYMBOL, src SYMBOL, f DOUBLE, r REAL, l LONG)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO q_e VALUES \
+             (1, '2026-12-11 00:00:00', 'A', 'X', 1e308, 3.4028235e38, 9223372036854775807), \
+             (2, '2026-12-11 00:03:20', 'A', 'X', 1.0, 1.5, 1), \
+             (3, '2026-12-11 00:06:40', 'A', 'X', -1e308, -3.4028235e38, -1), \
+             (4, '2026-12-11 00:10:00', 'A', NULL, -0.0, -0.0, NULL), \
+             (5, '2026-12-11 00:13:20', 'A', 'X', 0.0, 0.0, 9223372036854775807), \
+             (6, '2026-12-11 00:16:40', 'A', 'X', 'NaN'::DOUBLE, 'NaN'::REAL, 7), \
+             (7, '2026-12-11 00:20:00', 'A', 'X', 2.5, 2.5, 8), \
+             (8, '2026-12-11 00:20:00', 'A', 'X', -2.5, -2.5, 9), \
+             (9, '2026-12-11 00:23:20', NULL, 'X', 100.0, 100.0, 100), \
+             (10, '2026-12-11 00:26:40', 'B', 'X', 5.0, 5.0, 5)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO t_e VALUES \
+             (1, '2026-12-11 00:05:00', 'A', NULL), \
+             (2, '2026-12-11 00:10:00', 'A', 9223372036854775807), \
+             (3, '2026-12-11 00:21:40', 'A', 0), \
+             (4, '2262-04-11 23:47:16', 'A', 1796947200000000000), \
+             (5, '2026-12-11 00:10:00', NULL, 1796947200000000000), \
+             (6, '2026-12-11 00:10:00', 'ZZZ', 1796947200000000000), \
+             (7, '2026-12-11 00:16:40', 'A', -9223372036854775807)",
+        );
+        let cols =
+            "COUNT(*), COUNT(q.f), SUM(q.f), AVG(q.f), MIN(q.f), MAX(q.f), FIRST(q.f), LAST(q.f), \
+                    SUM(q.r), AVG(q.r), MIN(q.r), MAX(q.r), \
+                    SUM(q.l), AVG(q.l), MIN(q.l), MAX(q.l), FIRST(q.l), LAST(q.l)";
+        for range in [
+            "5m PRECEDING AND 5m FOLLOWING WJ",
+            "5m PRECEDING AND 5m FOLLOWING WJ1",
+            "CURRENT ROW AND CURRENT ROW WJ1",
+            "250s PRECEDING AND CURRENT ROW WJ1",
+            "CURRENT ROW AND 250s FOLLOWING WJ",
+            "100000d PRECEDING AND 100000d FOLLOWING WJ",
+        ] {
+            let sql = format!(
+                "SELECT t.id, {cols} FROM t_e t WINDOW JOIN q_e q ON (t.sym = q.sym) \
+                 RANGE BETWEEN {range} ORDER BY t.id"
+            );
+            ab_compare(&format!("{label} [{range}]"), &engine, &sql, &mut failures);
+        }
+        // LONG left times at the extremes (saturating bound math).
+        let sql = "SELECT t.id, COUNT(*), SUM(q.l), SUM(q.f), MIN(q.f), MAX(q.f) FROM t_e t \
+                   WINDOW JOIN q_e q ON (t.sym = q.sym) TIME (t.lts, q.ts) \
+                   RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id";
+        ab_compare(&format!("{label} [long-time]"), &engine, sql, &mut failures);
+
+        // NUMERIC(38,0): two 9e37 rows in one window sum to 1.8e38.
+        // Decimal coefficients are arbitrary-precision, so this is
+        // representable — both paths must return it identically. A
+        // CURRENT ROW window sees one row at a time.
+        ok(
+            &engine,
+            "CREATE TABLE t_n (id LONG, ts TIMESTAMP, sym SYMBOL)",
+        );
+        ok(
+            &engine,
+            "CREATE TABLE q_n (id LONG, ts TIMESTAMP, sym SYMBOL, src SYMBOL, v NUMERIC(38,0))",
+        );
+        let big = format!("9{}", "0".repeat(37));
+        ok(
+            &engine,
+            &format!(
+                "INSERT INTO q_n VALUES \
+                 (1, '2026-12-11 00:00:00', 'A', 'X', {big}), \
+                 (2, '2026-12-11 00:00:10', 'A', 'X', {big}), \
+                 (3, '2026-12-11 01:00:00', 'A', 'X', {big})"
+            ),
+        );
+        ok(
+            &engine,
+            "INSERT INTO t_n VALUES \
+             (1, '2026-12-11 00:00:00', 'A'), \
+             (2, '2026-12-11 01:00:00', 'A')",
+        );
+        ab_compare(
+            &format!("{label} [numeric38-bigsum]"),
+            &engine,
+            "SELECT t.id, SUM(q.v) FROM t_n t WINDOW JOIN q_n q ON (t.sym = q.sym) \
+             RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id",
+            &mut failures,
+        );
+        // Exactness past i64: SUM(LONG) finalizes to NUMERIC (PG
+        // sum(bigint) -> numeric) with i128 accumulation, so a
+        // window holding two i64::MAX rows (trade 2: the prevailing
+        // row 1 plus row 5, plus 1 and -1 inside) must return the
+        // exact value on both paths, never wrap negative. (A
+        // Long-typed sum overflow would need >4e9 INTEGER rows —
+        // infeasible; the i128 kernels checked_add in the direct
+        // path guard the same invariant.)
+        ab_compare(
+            &format!("{label} [cast-long-exact]"),
+            &engine,
+            "SELECT t.id, SUM(CAST(q.l AS LONG)), SUM(q.l) FROM t_e t WINDOW JOIN q_e q ON (t.sym = q.sym) \
+             RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id",
+            &mut failures,
+        );
+        ab_compare(
+            &format!("{label} [numeric38-single]"),
+            &engine,
+            "SELECT t.id, SUM(q.v), AVG(q.v), MIN(q.v), MAX(q.v) FROM t_n t \
+             WINDOW JOIN q_n q ON (t.sym = q.sym) \
+             RANGE BETWEEN CURRENT ROW AND CURRENT ROW WJ1 ORDER BY t.id",
+            &mut failures,
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} extremes direct/generic mismatches:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// Financial aggregates in a WINDOW JOIN take their second operand
+/// from `extra_args`. The generic materialised path once fed only
+/// the primary argument to the aggregate state machine, so `wavg`/
+/// `vwap`/`weighted_sum` skipped every row and `percentile_*` lost
+/// its fraction — every such column came back NULL. This test pins
+/// hand-computed values (not just A/B equality, which cannot catch a
+/// bug shared through the same fallback code path).
+#[test]
+fn window_join_financial_aggregates_use_extra_args() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE ft (id LONG, ts TIMESTAMP, sym SYMBOL)",
+    );
+    ok(
+        &engine,
+        "CREATE TABLE fq (id LONG, ts TIMESTAMP, sym SYMBOL, src SYMBOL, px DOUBLE, qty LONG)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO fq VALUES \
+         (1, '2026-12-11 09:00:00', 'A', 'X', 10.0, 2), \
+         (2, '2026-12-11 09:01:00', 'A', 'X', 20.0, 3), \
+         (3, '2026-12-11 10:00:00', 'A', 'X', 99.0, 5)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO ft VALUES \
+         (1, '2026-12-11 09:00:30', 'A'), \
+         (2, '2026-12-11 12:00:00', 'A'), \
+         (3, '2026-12-11 08:00:00', 'B')",
+    );
+    let sql = "SELECT t.id, COUNT(*), wavg(q.qty, q.px), vwap(q.px, q.qty), \
+               weighted_sum(q.qty, q.px), \
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY q.px), \
+               percentile_disc(0.5) WITHIN GROUP (ORDER BY q.px), \
+               median(q.px), stddev_pop(q.px), var_pop(q.px) \
+               FROM ft t WINDOW JOIN fq q ON (t.sym = q.sym) \
+               RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id";
+    let cell = |s: &str| Some(s.to_string());
+    let expected: Vec<Vec<Option<String>>> = vec![
+        // Window = rows 1-2: weighted avg (2*10+3*20)/5 = 16,
+        // weighted sum 80, cont median 15, disc(0.5) = 10.
+        vec![
+            cell("1"),
+            cell("2"),
+            cell("16"),
+            cell("16"),
+            cell("80"),
+            cell("15"),
+            cell("10"),
+            cell("15"),
+            cell("5"),
+            cell("25"),
+        ],
+        // WJ prevailing row only (row 3: px 99, qty 5).
+        vec![
+            cell("2"),
+            cell("1"),
+            cell("99"),
+            cell("99"),
+            cell("495"),
+            cell("99"),
+            cell("99"),
+            cell("99"),
+            cell("0"),
+            cell("0"),
+        ],
+        // Empty window: counts 0, everything else NULL.
+        vec![
+            cell("3"),
+            cell("0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    ];
+    assert_eq!(texts(&engine, sql), expected, "financial WJ values");
+    // The forced-generic run must agree too.
+    assert_eq!(texts(&engine, &force_generic(sql)), expected);
+}
+
+/// Staged mutations over direct-eligible (time-sorted) data: late
+/// rows appended out of order, DELETE (disk tombstones / mem
+/// physical filter), ALTER ADD COLUMN, and ALTER COLUMN retype.
+/// The naive reference guards the stages whose semantics it models
+/// (px/qty unchanged); after the retype only A/B equality is
+/// meaningful, since SUM(qty) changes type with the column.
+#[test]
+fn window_join_staged_mutations() {
+    let mut failures: Vec<String> = Vec::new();
+    for disk in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = if disk {
+            Engine::open(dir.path()).expect("open disk engine")
+        } else {
+            Engine::in_memory()
+        };
+        let label = if disk { "staged-disk" } else { "staged-mem" };
+        let sorted = |mut v: Vec<Row>| -> Vec<Row> {
+            v.sort_by_key(|r| r.ts.unwrap_or(i64::MIN));
+            v
+        };
+        let mut trades = sorted(gen(301, true, 70));
+        let mut quotes = sorted(gen(302, false, 55));
+        create(&engine, "trades", false);
+        create(&engine, "quotes", false);
+        insert(&engine, "trades", &trades);
+        insert(&engine, "quotes", &quotes);
+        run_plain_battery(
+            &format!("{label}-baseline"),
+            &engine,
+            &trades,
+            &quotes,
+            &mut failures,
+        );
+
+        // Late rows: appended at the end of storage with timestamps
+        // in the middle of the existing range. Partitions stop
+        // being whole-sorted, so the direct path must decline (or
+        // stay correct) — the naive reference (storage = vector
+        // order) still models the semantics exactly.
+        let late_trades = vec![
+            Row {
+                id: 10001,
+                ts: Some(BASE + 3600 * NS_PER_SEC),
+                sym: Some("A".into()),
+                src: None,
+                px: Some(5.0),
+                qty: Some(3),
+            },
+            Row {
+                id: 10002,
+                ts: Some(BASE + 7200 * NS_PER_SEC),
+                sym: Some("B".into()),
+                src: Some("X".into()),
+                px: None,
+                qty: None,
+            },
+        ];
+        let late_quotes = vec![
+            Row {
+                id: 20001,
+                ts: Some(BASE + 1800 * NS_PER_SEC),
+                sym: Some("A".into()),
+                src: None,
+                px: Some(7.5),
+                qty: Some(4),
+            },
+            Row {
+                id: 20002,
+                ts: Some(BASE + 9000 * NS_PER_SEC),
+                sym: Some("C".into()),
+                src: None,
+                px: Some(9.5),
+                qty: Some(2),
+            },
+            Row {
+                id: 20003,
+                ts: Some(BASE + 1800 * NS_PER_SEC),
+                sym: Some("A".into()),
+                src: None,
+                px: Some(8.5),
+                qty: Some(6),
+            },
+        ];
+        insert(&engine, "trades", &late_trades);
+        trades.extend(late_trades);
+        insert(&engine, "quotes", &late_quotes);
+        quotes.extend(late_quotes);
+        run_plain_battery(
+            &format!("{label}-late"),
+            &engine,
+            &trades,
+            &quotes,
+            &mut failures,
+        );
+
+        // DELETE stage (disk tombstones must decline the direct
+        // path; mem filters physically).
+        delete_qty_ge(&engine, "trades", &mut trades);
+        delete_qty_ge(&engine, "quotes", &mut quotes);
+        run_plain_battery(
+            &format!("{label}-delete"),
+            &engine,
+            &trades,
+            &quotes,
+            &mut failures,
+        );
+
+        // ADD COLUMN stage: the new column is in no plain-battery
+        // query, plus one direct A/B query over it (old disk
+        // partitions lack the column entirely).
+        ok(&engine, "ALTER TABLE trades ADD COLUMN note LONG DEFAULT 9");
+        ok(&engine, "ALTER TABLE quotes ADD COLUMN note LONG DEFAULT 9");
+        run_plain_battery(
+            &format!("{label}-addcol"),
+            &engine,
+            &trades,
+            &quotes,
+            &mut failures,
+        );
+        ab_compare(
+            &format!("{label}-addcol-note"),
+            &engine,
+            "SELECT t.id, COUNT(*), SUM(q.note), AVG(q.note), MIN(q.note), MAX(q.note), FIRST(q.note), LAST(q.note) \
+             FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+             RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id",
+            &mut failures,
+        );
+
+        // Retype stage: qty LONG -> DOUBLE (x10). SUM(qty) changes
+        // result type, so only A/B equality is checked from here.
+        ok(
+            &engine,
+            "ALTER TABLE quotes ALTER COLUMN qty SET DATA TYPE DOUBLE USING qty * 10",
+        );
+        ab_compare(
+            &format!("{label}-retype"),
+            &engine,
+            &format!(
+                "SELECT t.id, {PLAIN_AGG_COLS} FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+                 RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+            ),
+            &mut failures,
+        );
+        ab_compare(
+            &format!("{label}-retype-expr"),
+            &engine,
+            "SELECT t.id, SUM(q.px * q.qty) / SUM(q.qty) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+             RANGE BETWEEN CURRENT ROW AND 1h FOLLOWING WJ1 ORDER BY t.id",
+            &mut failures,
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} staged-mutation mismatches:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// Many distinct symbols: the direct path's symbol-id counting
+/// scatter is sized by the dictionary; at 2,000 symbols it must
+/// stay eligible and agree with the generic hash-grouped path
+/// (including left-only symbols, NULL keys, and rayon 1/4 pools).
+#[test]
+fn window_join_many_symbols_direct_vs_generic() {
+    let engine = Engine::in_memory();
+    create(&engine, "trades", false);
+    create(&engine, "quotes", false);
+    // 40k quotes over 2,000 symbols, inserted in ts order so the
+    // memory partitions are time-sorted (direct-eligible).
+    let mut tuples: Vec<String> = Vec::with_capacity(500);
+    for i in 0..40_000i64 {
+        let ts = BASE + i * 1000 * NS_PER_SEC / 20; // 50ms apart, ~33 min span
+        tuples.push(format!(
+            "({}, '{}', 'S{:04}', 'X', {}, {})",
+            i + 1,
+            fmt_ts(ts),
+            i % 2000,
+            (i % 97) as f64 * 0.5,
+            i % 9 + 1
+        ));
+        if tuples.len() == 500 {
+            ok(
+                &engine,
+                &format!("INSERT INTO quotes VALUES {}", tuples.join(", ")),
+            );
+            tuples.clear();
+        }
+    }
+    if !tuples.is_empty() {
+        ok(
+            &engine,
+            &format!("INSERT INTO quotes VALUES {}", tuples.join(", ")),
+        );
+    }
+    let mut trades: Vec<String> = Vec::new();
+    for s in 0..2000i64 {
+        let ts = BASE + (s * 20 + 10) * NS_PER_SEC;
+        trades.push(format!(
+            "({}, '{}', 'S{:04}', 'X', 1.0, 1)",
+            s + 1,
+            fmt_ts(ts),
+            s
+        ));
+    }
+    for k in 0..5i64 {
+        trades.push(format!(
+            "({}, '{}', NULL, 'X', 1.0, 1)",
+            2001 + k,
+            fmt_ts(BASE + k * NS_PER_SEC)
+        ));
+        trades.push(format!(
+            "({}, '{}', 'ONLYLEFT', 'X', 1.0, 1)",
+            2101 + k,
+            fmt_ts(BASE + k * NS_PER_SEC)
+        ));
+    }
+    for chunk in trades.chunks(500) {
+        ok(
+            &engine,
+            &format!("INSERT INTO trades VALUES {}", chunk.join(", ")),
+        );
+    }
+
+    let sql = format!(
+        "SELECT t.id, {PLAIN_AGG_COLS} FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+    );
+    let mut failures: Vec<String> = Vec::new();
+    ab_compare("many-symbols", &engine, &sql, &mut failures);
+    let (base_rows, base_text) = match run_outcome(&engine, &sql) {
+        Ok(v) => v,
+        Err(e) => panic!("many-symbols query failed: {e}"),
+    };
+    for threads in [1usize, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("rayon pool");
+        match pool.install(|| run_outcome(&engine, &sql)) {
+            Ok((r, t)) => {
+                assert_eq!(
+                    r, base_rows,
+                    "many-symbols rows differ at {threads} threads"
+                );
+                assert_eq!(
+                    t, base_text,
+                    "many-symbols text differs at {threads} threads"
+                );
+            }
+            Err(e) => panic!("many-symbols query failed at {threads} threads: {e}"),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// One hot key with a 200k-row window: exercises the direct MIN/MAX
+/// and FIRST/LAST deque compaction paths (head drain past 65,536
+/// entries) against both the generic path and a from-scratch oracle
+/// computed from the generated series. Decreasing qty makes MIN
+/// churn the deque back on every add while MAX/FIRST/LAST queues
+/// grow to window size.
+#[test]
+fn window_join_big_window_deque_stress() {
+    let engine = Engine::in_memory();
+    create(&engine, "trades", false);
+    create(&engine, "quotes", false);
+    let n: i64 = 300_000;
+    let mut tuples: Vec<String> = Vec::with_capacity(1000);
+    for i in 0..n {
+        tuples.push(format!(
+            "({}, '{}', 'A', 'X', {}, {})",
+            i + 1,
+            fmt_ts(BASE + i * 1_000_000), // 1ms apart
+            i % 13,
+            n - i // decreasing: 300000 .. 1
+        ));
+        if tuples.len() == 1000 {
+            ok(
+                &engine,
+                &format!("INSERT INTO quotes VALUES {}", tuples.join(", ")),
+            );
+            tuples.clear();
+        }
+    }
+    if !tuples.is_empty() {
+        ok(
+            &engine,
+            &format!("INSERT INTO quotes VALUES {}", tuples.join(", ")),
+        );
+    }
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES \
+         (1, '2026-12-11 00:01:40', 'A', 'X', 0.0, 1), \
+         (2, '2026-12-11 00:02:30', 'A', 'X', 0.0, 1), \
+         (3, '2026-12-11 00:03:20', 'A', 'X', 0.0, 1), \
+         (4, '2026-12-11 00:04:10', 'A', 'X', 0.0, 1)",
+    );
+    let sql = "SELECT t.id, COUNT(*), SUM(q.qty), AVG(q.qty), MIN(q.qty), MAX(q.qty), \
+               FIRST(q.qty), LAST(q.qty), SUM(q.px) \
+               FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+               RANGE BETWEEN 100s PRECEDING AND 100s FOLLOWING WJ ORDER BY t.id";
+    let mut failures: Vec<String> = Vec::new();
+    ab_compare("big-window", &engine, sql, &mut failures);
+
+    // From-scratch oracle for trade 2 (t = 150_000ms): the ±100s
+    // window covers quote indexes 50_000..=250_000 inclusive, plus
+    // the WJ prevailing row at 49_999 (one extra, at the segment
+    // front: it is both FIRST and MAX for the decreasing series).
+    let (rows, text_rows) = match run_outcome(&engine, sql) {
+        Ok(v) => v,
+        Err(e) => panic!("big-window query failed: {e}"),
+    };
+    let lo: i64 = 50_000;
+    let hi: i64 = 250_000;
+    let seg_lo: i64 = lo - 1; // prevailing row
+    let sum_qty: i128 = (seg_lo..=hi).map(|i| i128::from(n - i)).sum();
+    let sum_px: f64 = (seg_lo..=hi).map(|i| (i % 13) as f64).sum();
+    let row = &rows[1];
+    assert_eq!(row[0], Value::Long(2));
+    assert_eq!(row[1], Value::Long(hi - seg_lo + 1), "count");
+    assert_eq!(
+        text_rows[1][2].as_deref(),
+        Some(sum_qty.to_string().as_str()),
+        "sum qty"
+    );
+    assert_eq!(row[4], Value::Long(n - hi), "min qty");
+    assert_eq!(row[5], Value::Long(n - seg_lo), "max qty");
+    assert_eq!(row[6], Value::Long(n - seg_lo), "first qty");
+    assert_eq!(row[7], Value::Long(n - hi), "last qty");
+    assert_eq!(
+        text_rows[1][8].as_deref(),
+        Some(format!("{sum_px}").as_str()),
+        "sum px"
+    );
+
+    // Rayon thread count must not change results.
+    for threads in [1usize, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("rayon pool");
+        match pool.install(|| run_outcome(&engine, sql)) {
+            Ok((r, t)) => {
+                assert_eq!(r, rows, "big-window rows differ at {threads} threads");
+                assert_eq!(t, text_rows, "big-window text differs at {threads} threads");
+            }
+            Err(e) => panic!("big-window query failed at {threads} threads: {e}"),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Prepared statements (parameters in WHERE / HAVING / LIMIT) and
+/// cancellation must behave identically on the direct and generic
+/// paths. The pre-cancelled case is the sharp edge: with no keyed
+/// left rows the direct counting/sweep loops might never observe
+/// the token, so cancellation is also checked at direct-path entry
+/// (and, in fact, at execute_query entry and again after the SELECT
+/// returns — this test pins the contract end to end).
+#[test]
+fn window_join_prepared_and_cancellation() {
+    let sorted = |mut v: Vec<Row>| -> Vec<Row> {
+        v.sort_by_key(|r| r.ts.unwrap_or(i64::MIN));
+        v
+    };
+    let engine = Engine::in_memory();
+    create(&engine, "trades", false);
+    create(&engine, "quotes", false);
+    insert(&engine, "trades", &sorted(gen(401, true, 30)));
+    insert(&engine, "quotes", &sorted(gen(402, false, 30)));
+
+    let with_params = |engine: &Engine, sql: &str, params: &[Value]| -> Vec<Vec<Option<String>>> {
+        match engine.execute_params(sql, params) {
+            Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+            other => panic!("prepared query failed for {sql}: {other:?}"),
+        }
+    };
+
+    // $1 in a left-side WHERE predicate.
+    let sql_p =
+        "SELECT t.id, COUNT(*), SUM(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+                 RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ WHERE t.qty >= $1 ORDER BY t.id";
+    let prep = engine.prepare(sql_p).expect("prepare WJ with $1");
+    assert_eq!(prep.param_count, 1);
+    let via_params = with_params(&engine, sql_p, &[Value::Long(4)]);
+    let via_literal = texts(
+        &engine,
+        "SELECT t.id, COUNT(*), SUM(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ WHERE t.qty >= 4 ORDER BY t.id",
+    );
+    assert_eq!(via_params, via_literal, "prepared WHERE param vs literal");
+    let via_generic = with_params(&engine, &force_generic(sql_p), &[Value::Long(4)]);
+    assert_eq!(via_params, via_generic, "prepared direct vs generic");
+
+    // $1 in HAVING.
+    let sql_h = "SELECT t.id, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+                 RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ HAVING COUNT(*) >= $1 ORDER BY t.id";
+    let via_params = with_params(&engine, sql_h, &[Value::Long(3)]);
+    let via_literal = texts(
+        &engine,
+        "SELECT t.id, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ HAVING COUNT(*) >= 3 ORDER BY t.id",
+    );
+    assert_eq!(via_params, via_literal, "prepared HAVING param vs literal");
+
+    // $1 in LIMIT.
+    let sql_l = "SELECT t.id, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+                 RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id LIMIT $1";
+    let via_params = with_params(&engine, sql_l, &[Value::Long(7)]);
+    let via_literal = texts(
+        &engine,
+        "SELECT t.id, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id LIMIT 7",
+    );
+    assert_eq!(via_params, via_literal, "prepared LIMIT param vs literal");
+
+    // Pre-cancelled token: direct-eligible query on sorted data.
+    let direct_sql =
+        "SELECT t.id, COUNT(*), SUM(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+                      RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id";
+    let token = Arc::new(CancelToken::new());
+    token.cancel();
+    let res = engine.execute_with_cancel(direct_sql, token);
+    assert!(
+        matches!(res, Err(Error::Cancelled("user request"))),
+        "pre-cancelled direct WJ must be Cancelled, got {res:?}"
+    );
+
+    // All-NULL left keys: no left row is keyed, so no sweep runs;
+    // cancellation must still win over returning rows.
+    let null_engine = Engine::in_memory();
+    create(&null_engine, "trades", false);
+    create(&null_engine, "quotes", false);
+    let null_trades: Vec<Row> = (0..3)
+        .map(|k| Row {
+            id: k + 1,
+            ts: Some(BASE + k * 60 * NS_PER_SEC),
+            sym: None,
+            src: None,
+            px: Some(1.0),
+            qty: Some(1),
+        })
+        .collect();
+    insert(&null_engine, "trades", &null_trades);
+    insert(&null_engine, "quotes", &sorted(gen(403, false, 5)));
+    let token = Arc::new(CancelToken::new());
+    token.cancel();
+    let res = null_engine.execute_with_cancel(direct_sql, token);
+    assert!(
+        matches!(res, Err(Error::Cancelled("user request"))),
+        "pre-cancelled all-null-keys WJ must be Cancelled, got {res:?}"
+    );
+    // And uncancelled, the same query returns empty-set aggregates.
+    let rows = rows(
+        &null_engine,
+        "SELECT t.id, COUNT(*), SUM(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Long(0), Value::Null],
+            vec![Value::Long(2), Value::Long(0), Value::Null],
+            vec![Value::Long(3), Value::Long(0), Value::Null],
+        ]
     );
 }
