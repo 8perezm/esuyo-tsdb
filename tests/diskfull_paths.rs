@@ -181,6 +181,7 @@ fn alter_enospc_rolls_back_and_keeps_serving() {
 /// best-effort, and a retry after the fault clears must still work.
 #[test]
 fn alter_dir_sync_enospc_fails_loudly() {
+    let _g = fault_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let engine = open(&root);
@@ -316,6 +317,7 @@ fn auto_seal_enospc_never_blocks_ingest_or_hides_rows() {
 /// destination succeeds once the fault clears.
 #[test]
 fn backup_enospc_is_never_a_valid_backup() {
+    let _g = fault_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("data");
     let good = dir.path().join("good");
@@ -354,6 +356,7 @@ fn backup_enospc_is_never_a_valid_backup() {
 /// `Database::open` + recovery is never bricked by ENOSPC bookkeeping.
 #[test]
 fn startup_after_enospc_never_fails_to_open() {
+    let _g = fault_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     {
