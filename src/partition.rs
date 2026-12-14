@@ -3146,6 +3146,16 @@ impl Partition {
         &self.storage_dir
     }
 
+    /// Name of the generation this snapshot reads, as
+    /// [`live_generation_name`] would have reported it when the snapshot
+    /// opened. A later seal does not change it.
+    pub(crate) fn generation_name(&self) -> String {
+        match self.storage_dir.file_name().and_then(|n| n.to_str()) {
+            Some(name) if is_generation_name(name) => name.to_string(),
+            _ => LEGACY_GEN_NAME.to_string(),
+        }
+    }
+
     /// Cluster column recorded in `.attrs` (`cluster <col>` line), if
     /// this partition's body was sealed symbol-clustered.
     pub fn cluster_column(&self) -> Option<String> {

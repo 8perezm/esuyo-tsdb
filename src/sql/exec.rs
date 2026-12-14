@@ -1160,7 +1160,10 @@ fn execute_delete(
         }
         check_token(cancel)?;
         let part_root = snap.partition.path().to_path_buf();
-        let gen_name = live_generation_name(&part_root);
+        // Row positions belong to the generation the snapshot reads,
+        // which a seal may already have replaced. The commit recheck
+        // compares it with the live one.
+        let gen_name = snap.partition.generation_name();
         let layout = current_layout_desc(&part_root)?;
         let prev = snap.deleted.clone();
         let prev_txid = prev.as_ref().map(|s| s.txid);
@@ -1225,7 +1228,17 @@ fn execute_delete(
             let mut slices: Vec<Option<ChunkCol<'_>>> =
                 (0..handle.schema().len()).map(|_| None).collect();
             for &idx in referenced_cols {
-                let slice = source.column_slice(handle.schema(), idx)?;
+                // A seal also removes the files of the generation it
+                // replaced, if this column was not mapped yet.
+                let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
+                    if live_generation_name(&part_root) == snap.partition.generation_name() {
+                        return e;
+                    }
+                    Error::SchemaChanged(format!(
+                        "table {table:?} partition {date} changed layout during DELETE \
+                         (a seal raced the scan); retry the statement"
+                    ))
+                })?;
                 slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
             }
             let chunk = ChunkView {
