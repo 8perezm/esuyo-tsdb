@@ -44,6 +44,15 @@ use crate::pg::AuthMode;
 /// connection permits indefinitely.
 const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 
+/// Maximum frame size accepted during authentication. `GatewayConfig`'s
+/// `max_frame_bytes` (64 MiB by default) is a *post*-auth limit for large
+/// COPY/Bind payloads; password and SCRAM messages are a few hundred
+/// bytes at most, so letting an unauthenticated peer announce a 64 MiB
+/// frame there would let it force a large allocation before it proves
+/// who it is. The startup packet is capped at 1 MiB in the negotiation
+/// loop; this covers the messages that follow it.
+const AUTH_FRAME_BYTES: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------
 // Wire-level batch representation
 // ---------------------------------------------------------------------
@@ -651,7 +660,7 @@ pub async fn handle_connection(
             proto::write_raw(&mut stream, &proto::msg_authentication_cleartext())
                 .await
                 .map_err(|_| GwError::Closed)?;
-            match read_password(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
+            match read_password(&mut stream, AUTH_FRAME_BYTES, auth_deadline).await {
                 Some(got) if crate::rng::constant_time_eq(got.as_bytes(), password.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
@@ -691,7 +700,7 @@ pub async fn handle_connection(
                 .await
                 .map_err(|_| GwError::Closed)?;
             let expected = md5_password_response(&cfg.user, &password, &salt);
-            match read_password(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
+            match read_password(&mut stream, AUTH_FRAME_BYTES, auth_deadline).await {
                 Some(got) if crate::rng::constant_time_eq(got.as_bytes(), expected.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
@@ -726,7 +735,7 @@ pub async fn handle_connection(
                 .await
                 .map_err(|_| GwError::Closed)?;
             let (mech, initial) =
-                match read_frame_payload(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
+                match read_frame_payload(&mut stream, AUTH_FRAME_BYTES, auth_deadline).await {
                     Some(p) => {
                         let mut pos = 0;
                         let mech = read_cstr(&p, &mut pos).unwrap_or_default();
@@ -802,7 +811,7 @@ pub async fn handle_connection(
             .await
             .map_err(|_| GwError::Closed)?;
             let final_msg =
-                match read_frame_payload(&mut stream, cfg.max_frame_bytes, auth_deadline).await {
+                match read_frame_payload(&mut stream, AUTH_FRAME_BYTES, auth_deadline).await {
                     Some(p) => p,
                     None => return Ok(()),
                 };
@@ -2716,6 +2725,34 @@ mod tests {
         .expect("password read timed out")
         .expect("password present");
         assert_eq!(got, "hunter2");
+    }
+
+    #[tokio::test]
+    async fn auth_frame_reads_use_the_small_auth_bound() {
+        // Regression: the password/SCRAM reads used to pass the 64 MiB
+        // post-auth `max_frame_bytes`, so an unauthenticated client
+        // could announce a huge frame and force a large allocation
+        // before authenticating. The auth path must use a small bound.
+        const { assert!(AUTH_FRAME_BYTES <= 128 * 1024) };
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let len = (AUTH_FRAME_BYTES + 1024) as i32 + 4;
+        let mut frame = vec![b'p'];
+        frame.extend_from_slice(&len.to_be_bytes());
+        client
+            .write_all(&frame)
+            .await
+            .expect("write oversized auth header");
+        let got = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_frame_payload(
+                &mut server,
+                AUTH_FRAME_BYTES,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("auth frame read hung on an oversized header");
+        assert!(got.is_none(), "oversized pre-auth frame was accepted");
     }
 
     #[test]
