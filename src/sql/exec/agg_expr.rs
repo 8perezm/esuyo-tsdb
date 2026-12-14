@@ -1,0 +1,1453 @@
+//! Streaming typed arithmetic over aggregate arguments.
+//!
+//! `SUM(price*size)` used to evaluate the whole `price*size` expression into
+//! a full-length `Vector::FloatVec` before the sum kernel read it back. This
+//! module compiles the small arithmetic trees the planner produces for
+//! aggregate arguments (`+ - * / unary -` over double/real/integer/fixed
+//! numeric columns and constants) into a tree of typed, zero-copy column
+//! views, and folds the per-row value straight into the accumulator. There
+//! is no per-row `Value` and no full-length temporary column.
+//!
+//! The evaluator mirrors `super::expr::typed_arith` / `eval_binary` and
+//! `apply_binary_scalar` exactly (NULL propagation, checked integer ops and
+//! division-by-zero, IEEE floats with NaN -> NULL, f32 rounding for REAL,
+//! exact `Decimal` scale rules and typmod application). Differential tests
+//! in `tests/expr_agg_differential.rs` compare its output against the
+//! unchanged generic path on the same data.
+
+use super::super::expr::{AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
+use super::super::plan::AggregateDef;
+use super::super::value::{SqlType, Value};
+use super::{
+    acc_at, gid_at, internal_err, kept, kern_sum_long, kern_sum_num_cand, num_minmax_push_cand,
+    Acc, MaskPred, NumCand,
+};
+use crate::decimal::Decimal;
+use crate::error::{Error, Result};
+use crate::types::{INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, SHORT_NULL};
+
+// ---------------------------------------------------------------------------
+// Per-row value (no `Value` allocation; Decimal is owned only on the exact
+// numeric path, which is not the performance-critical one).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum Val {
+    Long(i64),
+    Float(f64),
+    Dec(Decimal),
+    Timestamp(i64),
+}
+
+// ---------------------------------------------------------------------------
+// Typed leaf views
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Leaf<'a> {
+    F64(&'a [f64]),
+    Real(&'a [f32]),
+    Long(&'a [i64]),
+    Timestamp(&'a [i64]),
+    Int(&'a [i32]),
+    Short(&'a [i16]),
+    Num8(&'a [i64], i32),
+    Num16(&'a [i128], i32),
+}
+
+#[inline(always)]
+fn leaf_at(leaf: Leaf<'_>, i: usize) -> Option<Val> {
+    match leaf {
+        Leaf::F64(s) => match s.get(i) {
+            Some(v) if !v.is_nan() => Some(Val::Float(*v)),
+            _ => None,
+        },
+        Leaf::Real(s) => match s.get(i) {
+            Some(v) if !v.is_nan() => Some(Val::Float(f64::from(*v))),
+            _ => None,
+        },
+        Leaf::Long(s) => match s.get(i) {
+            Some(v) if *v != LONG_NULL => Some(Val::Long(*v)),
+            _ => None,
+        },
+        Leaf::Timestamp(s) => match s.get(i) {
+            Some(v) if *v != crate::types::TIMESTAMP_NULL => Some(Val::Timestamp(*v)),
+            _ => None,
+        },
+        Leaf::Int(s) => match s.get(i) {
+            Some(v) if *v != INT_NULL => Some(Val::Long(i64::from(*v))),
+            _ => None,
+        },
+        Leaf::Short(s) => match s.get(i) {
+            Some(v) if *v != SHORT_NULL => Some(Val::Long(i64::from(*v))),
+            _ => None,
+        },
+        Leaf::Num8(s, scale) => match s.get(i) {
+            Some(v) if *v != NUMERIC8_NULL => Some(Val::Dec(Decimal::from_coeff8(*v, scale))),
+            _ => None,
+        },
+        Leaf::Num16(s, scale) => match s.get(i) {
+            Some(v) if *v != NUMERIC16_NULL => Some(Val::Dec(Decimal::from_coeff16(*v, scale))),
+            _ => None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiled expression tree
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum Node<'a> {
+    Col(Leaf<'a>),
+    Const(Val),
+    NullConst,
+    Unary {
+        op: UnaryOp,
+        arg: Box<Node<'a>>,
+        ty: SqlType,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Node<'a>>,
+        right: Box<Node<'a>>,
+        left_ty: SqlType,
+        right_ty: SqlType,
+        ty: SqlType,
+    },
+}
+
+/// A compiled arithmetic argument with its planned result type.
+#[derive(Clone)]
+pub(crate) struct Compiled<'a> {
+    root: Node<'a>,
+    ty: SqlType,
+}
+
+impl Compiled<'_> {
+    #[inline(always)]
+    fn eval(&self, i: usize) -> Result<Option<Val>> {
+        self.root.eval(i)
+    }
+
+    /// Whether evaluating a row can fail (checked integer op, numeric
+    /// decimal op, or timestamp op). Used to decide whether a filtered fast
+    /// path must pre-evaluate rejected rows to match the generic path's
+    /// whole-chunk materialisation error behaviour.
+    fn can_error(&self) -> bool {
+        self.root.can_error()
+    }
+}
+
+/// Static shape check used by `agg_mode` (no chunk available). Deliberately
+/// permissive: `compile` declines anything it cannot build and the caller
+/// falls back to `eval_expr`.
+pub(crate) fn shape_ok(e: &Expr) -> bool {
+    match e {
+        Expr::Column { ty, .. } => matches!(
+            ty,
+            SqlType::Float
+                | SqlType::Real
+                | SqlType::Long
+                | SqlType::Int
+                | SqlType::Short
+                | SqlType::Timestamp
+                | SqlType::Numeric(_)
+        ),
+        Expr::Literal(v) => matches!(
+            v,
+            Value::Null
+                | Value::Long(_)
+                | Value::Float(_)
+                | Value::Timestamp(_)
+                | Value::Numeric(_)
+        ),
+        Expr::Unary { op, expr, ty } => {
+            matches!(op, UnaryOp::Minus | UnaryOp::Plus) && numeric_ish(*ty) && shape_ok(expr)
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            matches!(
+                op,
+                BinaryOp::Plus
+                    | BinaryOp::Minus
+                    | BinaryOp::Multiply
+                    | BinaryOp::Divide
+                    | BinaryOp::Modulo
+            ) && shape_ok(left)
+                && shape_ok(right)
+        }
+        _ => false,
+    }
+}
+
+fn numeric_ish(ty: SqlType) -> bool {
+    matches!(
+        ty,
+        SqlType::Float
+            | SqlType::Real
+            | SqlType::Long
+            | SqlType::Int
+            | SqlType::Short
+            | SqlType::Timestamp
+            | SqlType::Numeric(_)
+    )
+}
+
+/// Compile `e` into typed column views over `chunk`. Returns `Ok(None)` for
+/// a shape the streaming evaluator does not support (the caller then uses
+/// the ordinary `eval_expr` path).
+pub(crate) fn compile<'a>(e: &Expr, chunk: &ChunkView<'a>) -> Result<Option<Compiled<'a>>> {
+    fn node<'a>(e: &Expr, chunk: &ChunkView<'a>) -> Result<Option<Node<'a>>> {
+        Ok(match e {
+            Expr::Literal(v) => match v {
+                Value::Null => Some(Node::NullConst),
+                Value::Long(x) => Some(Node::Const(Val::Long(*x))),
+                Value::Float(f) => Some(Node::Const(Val::Float(*f))),
+                Value::Timestamp(x) => Some(Node::Const(Val::Timestamp(*x))),
+                Value::Numeric(d) => Some(Node::Const(Val::Dec(d.clone()))),
+                _ => None,
+            },
+            Expr::Column { idx, .. } => {
+                let vec = chunk.column_vector(*idx)?;
+                let leaf = match &vec {
+                    Vector::FloatSlice(s) => Leaf::F64(s),
+                    Vector::RealSlice(s) => Leaf::Real(s),
+                    Vector::LongSlice(s) => Leaf::Long(s),
+                    Vector::TimestampSlice(s) => Leaf::Timestamp(s),
+                    Vector::IntSlice(s) => Leaf::Int(s),
+                    Vector::ShortSlice(s) => Leaf::Short(s),
+                    Vector::Numeric8Slice { coeff, scale } => Leaf::Num8(coeff, *scale),
+                    Vector::Numeric16Slice { coeff, scale } => Leaf::Num16(coeff, *scale),
+                    _ => return Ok(None),
+                };
+                Some(Node::Col(leaf))
+            }
+            Expr::Unary { op, expr, ty } => {
+                if !matches!(op, UnaryOp::Minus | UnaryOp::Plus) || !numeric_ish(*ty) {
+                    return Ok(None);
+                }
+                node(expr, chunk)?.map(|arg| Node::Unary {
+                    op: *op,
+                    arg: Box::new(arg),
+                    ty: *ty,
+                })
+            }
+            Expr::Binary {
+                op,
+                left,
+                right,
+                ty,
+            } => {
+                if !matches!(
+                    op,
+                    BinaryOp::Plus
+                        | BinaryOp::Minus
+                        | BinaryOp::Multiply
+                        | BinaryOp::Divide
+                        | BinaryOp::Modulo
+                ) || !numeric_ish(*ty)
+                {
+                    return Ok(None);
+                }
+                let (Some(l), Some(r)) = (node(left, chunk)?, node(right, chunk)?) else {
+                    return Ok(None);
+                };
+                Some(Node::Binary {
+                    op: *op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                    left_ty: left.ty(),
+                    right_ty: right.ty(),
+                    ty: *ty,
+                })
+            }
+            _ => None,
+        })
+    }
+    let ty = e.ty();
+    Ok(node(e, chunk)?.map(|root| Compiled { root, ty }))
+}
+
+// ---------------------------------------------------------------------------
+// Per-row evaluation (mirrors typed_arith / apply_binary_scalar)
+// ---------------------------------------------------------------------------
+
+impl Node<'_> {
+    fn can_error(&self) -> bool {
+        match self {
+            Node::Col(_) | Node::Const(_) | Node::NullConst => false,
+            Node::Unary { op, arg, ty } => {
+                *op == UnaryOp::Not
+                    || matches!(
+                        ty,
+                        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Timestamp
+                    )
+                    || arg.can_error()
+            }
+            Node::Binary {
+                left, right, ty, ..
+            } => match ty {
+                // Float/Real arithmetic itself is infallible (NaN -> NULL),
+                // but a nested checked integer/decimal child can still fail.
+                SqlType::Float | SqlType::Real => left.can_error() || right.can_error(),
+                _ => true,
+            },
+        }
+    }
+
+    #[inline]
+    fn eval(&self, i: usize) -> Result<Option<Val>> {
+        match self {
+            Node::Col(leaf) => Ok(leaf_at(*leaf, i)),
+            Node::NullConst => Ok(None),
+            Node::Const(v) => Ok(Some(v.clone())),
+            Node::Unary { op, arg, ty } => {
+                let Some(v) = arg.eval(i)? else {
+                    return Ok(None);
+                };
+                unary(*op, v, *ty)
+            }
+            Node::Binary {
+                op,
+                left,
+                right,
+                left_ty,
+                right_ty,
+                ty,
+            } => {
+                let (Some(a), Some(b)) = (left.eval(i)?, right.eval(i)?) else {
+                    return Ok(None);
+                };
+                binary(*op, a, b, *left_ty, *right_ty, *ty)
+            }
+        }
+    }
+}
+
+#[inline]
+fn unary(op: UnaryOp, v: Val, ty: SqlType) -> Result<Option<Val>> {
+    Ok(Some(match op {
+        UnaryOp::Not => return Err(Error::TypeError("NOT over arithmetic expression".into())),
+        UnaryOp::Plus => match v {
+            Val::Long(x) => Val::Long(x),
+            Val::Float(f) => Val::Float(f),
+            Val::Dec(d) => Val::Dec(d),
+            Val::Timestamp(x) => Val::Timestamp(x),
+        },
+        UnaryOp::Minus => match v {
+            Val::Long(x) => {
+                let n = x.checked_neg().ok_or_else(|| {
+                    Error::Overflow("negation of the minimum long overflowed".into())
+                })?;
+                match ty {
+                    SqlType::Short => Val::Long(i64::from(crate::types::checked_short(n)?)),
+                    SqlType::Int => Val::Long(i64::from(crate::types::checked_int(n)?)),
+                    _ => Val::Long(n),
+                }
+            }
+            Val::Float(f) => {
+                let f = if ty == SqlType::Real {
+                    f64::from((-f) as f32)
+                } else {
+                    -f
+                };
+                if f.is_nan() {
+                    return Ok(None);
+                }
+                Val::Float(f)
+            }
+            Val::Dec(d) => Val::Dec(d.negated()),
+            Val::Timestamp(_) => return Err(Error::TypeError("cannot negate a timestamp".into())),
+        },
+    }))
+}
+
+#[inline]
+fn as_f64(v: Val, _src: SqlType) -> Option<f64> {
+    match v {
+        Val::Long(x) => Some(x as f64),
+        Val::Float(f) => Some(f),
+        Val::Dec(d) => Some(d.to_f64()),
+        Val::Timestamp(_) => None,
+    }
+}
+
+#[inline]
+fn as_i64(v: Val) -> Option<i64> {
+    match v {
+        Val::Long(x) => Some(x),
+        _ => None,
+    }
+}
+
+#[inline]
+fn as_dec(v: Val) -> Result<Decimal> {
+    match v {
+        Val::Long(x) => Ok(Decimal::from_i64(x)),
+        Val::Float(f) => Ok(Decimal::from_f64(f)),
+        Val::Dec(d) => Ok(d),
+        Val::Timestamp(_) => Err(Error::TypeError("expected a numeric operand".into())),
+    }
+}
+
+#[inline]
+fn arith(op: BinaryOp, a: f64, b: f64) -> Option<f64> {
+    Some(match op {
+        BinaryOp::Plus => a + b,
+        BinaryOp::Minus => a - b,
+        BinaryOp::Multiply => a * b,
+        BinaryOp::Divide => a / b,
+        BinaryOp::Modulo => a % b,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn int_arith(op: BinaryOp, a: i64, b: i64) -> Result<i64> {
+    let v = match op {
+        BinaryOp::Plus => a.checked_add(b),
+        BinaryOp::Minus => a.checked_sub(b),
+        BinaryOp::Multiply => a.checked_mul(b),
+        BinaryOp::Divide => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_div(b)
+        }
+        BinaryOp::Modulo => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_rem(b)
+        }
+        _ => return Err(Error::TypeError("non-arithmetic operator".into())),
+    };
+    v.ok_or_else(|| Error::Overflow("integer arithmetic overflowed".into()))
+}
+
+#[inline]
+fn dec_arith(op: BinaryOp, a: &Decimal, b: &Decimal) -> Result<Decimal> {
+    match op {
+        BinaryOp::Plus => a.add(b),
+        BinaryOp::Minus => a.sub(b),
+        BinaryOp::Multiply => a.mul(b),
+        BinaryOp::Divide => a.div(b),
+        BinaryOp::Modulo => a.rem(b),
+        _ => Err(Error::TypeError("non-arithmetic operator".into())),
+    }
+}
+
+#[inline]
+fn binary(
+    op: BinaryOp,
+    a: Val,
+    b: Val,
+    left_ty: SqlType,
+    right_ty: SqlType,
+    ty: SqlType,
+) -> Result<Option<Val>> {
+    // Timestamp arithmetic (ts +/- integer; ts - ts -> long nanoseconds).
+    if ty == SqlType::Timestamp || (left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp)
+    {
+        if left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp && op == BinaryOp::Minus
+        {
+            let x = match a {
+                Val::Timestamp(v) => v,
+                _ => return Err(Error::TypeError("expected a timestamp".into())),
+            };
+            let y = match b {
+                Val::Timestamp(v) => v,
+                _ => return Err(Error::TypeError("expected a timestamp".into())),
+            };
+            return x
+                .checked_sub(y)
+                .map(|v| Some(Val::Long(v)))
+                .ok_or_else(|| Error::Overflow("timestamp difference overflowed".into()));
+        }
+        let (x, y, plus) = match (a, b) {
+            (Val::Timestamp(x), Val::Long(y)) => (x, y, op == BinaryOp::Plus),
+            (Val::Long(x), Val::Timestamp(y)) => (x, y, op == BinaryOp::Plus),
+            _ => {
+                return Err(Error::TypeError(
+                    "operator not defined for timestamp operands".into(),
+                ))
+            }
+        };
+        if op != BinaryOp::Plus && op != BinaryOp::Minus {
+            return Err(Error::TypeError(
+                "operator not defined for timestamp operands".into(),
+            ));
+        }
+        let v = if plus {
+            x.checked_add(y)
+        } else {
+            x.checked_sub(y)
+        };
+        return v
+            .filter(|v| *v != crate::types::TIMESTAMP_NULL)
+            .map(|v| Some(Val::Timestamp(v)))
+            .ok_or_else(|| Error::Overflow("timestamp arithmetic overflowed".into()));
+    }
+    if let SqlType::Numeric(tm) = ty {
+        let a = as_dec(a)?;
+        let b = as_dec(b)?;
+        let out = dec_arith(op, &a, &b)?;
+        return Ok(Some(Val::Dec(out.apply_precision_scale(
+            crate::types::numeric_precision(tm),
+            crate::types::numeric_scale(tm),
+        )?)));
+    }
+    if ty == SqlType::Real {
+        let a = as_f64(a, left_ty)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let b = as_f64(b, right_ty)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let out =
+            arith(op, a, b).ok_or_else(|| Error::TypeError("non-arithmetic operator".into()))?;
+        return Ok((!out.is_nan()).then(|| Val::Float(f64::from(out as f32))));
+    }
+    if ty == SqlType::Float {
+        let a = as_f64(a, left_ty)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let b = as_f64(b, right_ty)
+            .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        let out =
+            arith(op, a, b).ok_or_else(|| Error::TypeError("non-arithmetic operator".into()))?;
+        return Ok((!out.is_nan()).then_some(Val::Float(out)));
+    }
+    // Integer arithmetic.
+    let a = as_i64(a).ok_or_else(|| Error::TypeError("expected a long operand".into()))?;
+    let b = as_i64(b).ok_or_else(|| Error::TypeError("expected a long operand".into()))?;
+    let v = int_arith(op, a, b)?;
+    let v = match ty {
+        SqlType::Short => i64::from(crate::types::checked_short(v)?),
+        SqlType::Int => i64::from(crate::types::checked_int(v)?),
+        _ => v,
+    };
+    Ok(Some(Val::Long(v)))
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate kernels (fold the compiled expression straight into `Acc`)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn minmax_loop_f(
+    c: &Compiled<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let Some(v) = c.eval(i)? else {
+            continue;
+        };
+        let Some(v) = as_f64(v, c.ty) else {
+            continue;
+        };
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::MinMaxF(best, is_max) => {
+                if best.is_none()
+                    || (if *is_max {
+                        v > best.unwrap()
+                    } else {
+                        v < best.unwrap()
+                    })
+                {
+                    *best = Some(v);
+                }
+            }
+            _ => return Err(internal_err("expression min/max accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn minmax_loop_i(
+    c: &Compiled<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let Some(v) = c.eval(i)? else {
+            continue;
+        };
+        let Some(v) = as_i64(v) else {
+            continue;
+        };
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::MinMaxI(best, is_max) | Acc::MinMaxTS(best, is_max) => {
+                if best.is_none()
+                    || (if *is_max {
+                        v > best.unwrap()
+                    } else {
+                        v < best.unwrap()
+                    })
+                {
+                    *best = Some(v);
+                }
+            }
+            _ => return Err(internal_err("expression min/max accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn minmax_loop_num(
+    c: &Compiled<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let Some(v) = c.eval(i)? else {
+            continue;
+        };
+        let cand = NumCand::Dec(as_dec(v)?);
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::MinMaxNum {
+                scale,
+                locked,
+                best,
+                is_max,
+            } => num_minmax_push_cand(scale, locked, best, *is_max, &cand)?,
+            _ => {
+                return Err(internal_err(
+                    "expression numeric min/max accumulator mismatch",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_loop(
+    c: &Compiled<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    for i in 0..len {
+        if !kept(mask, i) || c.eval(i)?.is_none() {
+            continue;
+        }
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::Count(n) => *n += 1,
+            _ => return Err(internal_err("expression count accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+// --- Float sum/avg fallback ------------------------------------------------
+
+/// Sum/avg a float-domain compiled expression with the *exact* reduction
+/// order the generic path uses for the `FloatVec` its `eval_expr` would
+/// materialise (`kern_sum_float_opt` in `exec.rs`): four independent lanes
+/// for an ungrouped/unmasked scan, a single accumulator when a filter or
+/// grouping is present. Any divergence here is observable as a ULP-level
+/// mismatch against the identity-CAST differential tests, so this must stay
+/// in lockstep with that kernel.
+///
+/// Every row is evaluated (even when the mask rejects it) because the
+/// generic path materialises the whole expression vector before the kernel
+/// applies the mask: a checked sub-expression (integer overflow, division
+/// by zero) on a filtered-out row still fails on the generic path, so the
+/// fast path must fail too.
+#[allow(clippy::too_many_arguments)]
+fn sum_float_expr(
+    compiled: &Compiled<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    let val = |i: usize| -> Result<Option<f64>> {
+        match compiled.eval(i)? {
+            Some(v) => Ok(as_f64(v, compiled.ty).filter(|v| !v.is_nan())),
+            None => Ok(None),
+        }
+    };
+    let store = |accs: &mut [Acc], slot: usize, v: f64, n: u64| -> Result<()> {
+        match acc_at(accs, slot)? {
+            Acc::SumFloat(s, c) | Acc::AvgFloat(s, c) => {
+                *s += v;
+                *c += n;
+                Ok(())
+            }
+            _ => Err(internal_err("float expression sum accumulator mismatch")),
+        }
+    };
+
+    if gids.is_none() && mask.is_all() {
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+        let mut i = 0usize;
+        while i + 4 <= len {
+            if let Some(v) = val(i)? {
+                s0 += v;
+                n0 += 1;
+            }
+            if let Some(v) = val(i + 1)? {
+                s1 += v;
+                n1 += 1;
+            }
+            if let Some(v) = val(i + 2)? {
+                s2 += v;
+                n2 += 1;
+            }
+            if let Some(v) = val(i + 3)? {
+                s3 += v;
+                n3 += 1;
+            }
+            i += 4;
+        }
+        while i < len {
+            if let Some(v) = val(i)? {
+                s0 += v;
+                n0 += 1;
+            }
+            i += 1;
+        }
+        return store(accs, di, (s0 + s1) + (s2 + s3), n0 + n1 + n2 + n3);
+    }
+
+    if gids.is_none() && !mask.is_all() {
+        // Filtered ungrouped: local accumulator, +0.0 for rejected rows,
+        // exactly like the generic filtered slice/opt kernels.
+        let mut sum: f64 = 0.0;
+        let mut count: u64 = 0;
+        for i in 0..len {
+            let v = val(i)?;
+            let valid = mask.test(i) && v.is_some();
+            sum += if valid { v.unwrap_or(0.0) } else { 0.0 };
+            count += u64::from(valid);
+        }
+        return store(accs, di, sum, count);
+    }
+
+    // Grouped: row order into the group's accumulator. Evaluate first so
+    // filtered-out rows still propagate expression errors.
+    for i in 0..len {
+        let v = val(i)?;
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some(v) = v {
+            store(accs, gid_at(gids, i) * stride + di, v, 1)?;
+        }
+    }
+    Ok(())
+}
+
+// --- f64 pair fast path ----------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum FGet<'a> {
+    F64(&'a [f64]),
+    Real(&'a [f32]),
+    Long(&'a [i64]),
+    Int(&'a [i32]),
+    Short(&'a [i16]),
+    Const(Option<f64>),
+    Num8(&'a [i64], i32),
+    Num16(&'a [i128], i32),
+}
+
+#[inline(always)]
+fn fget_at(g: FGet<'_>, i: usize) -> Option<f64> {
+    match g {
+        FGet::F64(s) => match s.get(i) {
+            Some(v) if !v.is_nan() => Some(*v),
+            _ => None,
+        },
+        FGet::Real(s) => match s.get(i) {
+            Some(v) if !v.is_nan() => Some(f64::from(*v)),
+            _ => None,
+        },
+        FGet::Long(s) => match s.get(i) {
+            Some(v) if *v != LONG_NULL => Some(*v as f64),
+            _ => None,
+        },
+        FGet::Int(s) => match s.get(i) {
+            Some(v) if *v != INT_NULL => Some(f64::from(*v)),
+            _ => None,
+        },
+        FGet::Short(s) => match s.get(i) {
+            Some(v) if *v != SHORT_NULL => Some(f64::from(*v)),
+            _ => None,
+        },
+        FGet::Const(c) => c,
+        FGet::Num8(s, scale) => match s.get(i) {
+            Some(v) if *v != NUMERIC8_NULL => Some(Decimal::from_coeff8(*v, scale).to_f64()),
+            _ => None,
+        },
+        FGet::Num16(s, scale) => match s.get(i) {
+            Some(v) if *v != NUMERIC16_NULL => Some(Decimal::from_coeff16(*v, scale).to_f64()),
+            _ => None,
+        },
+    }
+}
+
+fn fget_of<'a>(node: &'a Node<'a>) -> Option<FGet<'a>> {
+    match node {
+        Node::Col(Leaf::F64(s)) => Some(FGet::F64(s)),
+        Node::Col(Leaf::Real(s)) => Some(FGet::Real(s)),
+        Node::Col(Leaf::Long(s)) => Some(FGet::Long(s)),
+        Node::Col(Leaf::Int(s)) => Some(FGet::Int(s)),
+        Node::Col(Leaf::Short(s)) => Some(FGet::Short(s)),
+        Node::Col(Leaf::Num8(s, scale)) => Some(FGet::Num8(s, *scale)),
+        Node::Col(Leaf::Num16(s, scale)) => Some(FGet::Num16(s, *scale)),
+        Node::NullConst => Some(FGet::Const(None)),
+        Node::Const(Val::Float(f)) => Some(FGet::Const(Some(*f))),
+        Node::Const(Val::Long(x)) => Some(FGet::Const(Some(*x as f64))),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sum_f64_pair_unrolled<A, B, FOP, POST>(
+    ga: A,
+    gb: B,
+    fop: FOP,
+    post: POST,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()>
+where
+    A: Fn(usize) -> Option<f64>,
+    B: Fn(usize) -> Option<f64>,
+    FOP: Fn(f64, f64) -> f64,
+    POST: Fn(f64) -> Option<f64>,
+{
+    if gids.is_none() && mask.is_all() {
+        // Four independent accumulators so the loop has no serial
+        // dependency; mirrors `kern_sum_float_mul_slice`.
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+        let mut i = 0usize;
+        while i + 4 <= len {
+            if let (Some(a), Some(b)) = (ga(i), gb(i)) {
+                if let Some(v) = post(fop(a, b)) {
+                    s0 += v;
+                    n0 += 1;
+                }
+            }
+            if let (Some(a), Some(b)) = (ga(i + 1), gb(i + 1)) {
+                if let Some(v) = post(fop(a, b)) {
+                    s1 += v;
+                    n1 += 1;
+                }
+            }
+            if let (Some(a), Some(b)) = (ga(i + 2), gb(i + 2)) {
+                if let Some(v) = post(fop(a, b)) {
+                    s2 += v;
+                    n2 += 1;
+                }
+            }
+            if let (Some(a), Some(b)) = (ga(i + 3), gb(i + 3)) {
+                if let Some(v) = post(fop(a, b)) {
+                    s3 += v;
+                    n3 += 1;
+                }
+            }
+            i += 4;
+        }
+        while i < len {
+            if let (Some(a), Some(b)) = (ga(i), gb(i)) {
+                if let Some(v) = post(fop(a, b)) {
+                    s0 += v;
+                    n0 += 1;
+                }
+            }
+            i += 1;
+        }
+        match acc_at(accs, di)? {
+            Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                *s += (s0 + s1) + (s2 + s3);
+                *n += n0 + n1 + n2 + n3;
+            }
+            _ => return Err(internal_err("float expression sum accumulator mismatch")),
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        if !kept(mask, i) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (ga(i), gb(i)) else {
+            continue;
+        };
+        let Some(v) = post(fop(a, b)) else {
+            continue;
+        };
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+                *s += v;
+                *n += 1;
+            }
+            _ => return Err(internal_err("float expression sum accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+/// Tight fused `SUM/AVG(double * long)` kernel for the ungrouped, unmasked
+/// Multiply case — the dominant arithmetic-aggregate shape. Mirrors the
+/// dedicated `kern_sum_float_mul_slice` in `exec.rs`: four independent
+/// accumulators and `as_chunks::<4>()` iteration, so the hot loop has no
+/// per-row bounds checks or closure indirection. Every other shape keeps
+/// the generic `sum_f64_pair_unrolled` path.
+#[inline(always)]
+fn sum_f64_long_mul_slice(
+    xs: &[f64],
+    ys: &[i64],
+    accs: &mut [Acc],
+    di: usize,
+    len: usize,
+) -> Result<()> {
+    #[inline(always)]
+    fn prod(p: f64, q: i64) -> Option<f64> {
+        if p.is_nan() || q == LONG_NULL {
+            return None;
+        }
+        let v = p * (q as f64);
+        (!v.is_nan()).then_some(v)
+    }
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+    let lim = len.min(xs.len()).min(ys.len());
+    let (xc, xr) = xs[..lim].as_chunks::<4>();
+    let (yc, _) = ys[..lim].as_chunks::<4>();
+    for (x, y) in xc.iter().zip(yc.iter()) {
+        if let Some(v) = prod(x[0], y[0]) {
+            s0 += v;
+            n0 += 1;
+        }
+        if let Some(v) = prod(x[1], y[1]) {
+            s1 += v;
+            n1 += 1;
+        }
+        if let Some(v) = prod(x[2], y[2]) {
+            s2 += v;
+            n2 += 1;
+        }
+        if let Some(v) = prod(x[3], y[3]) {
+            s3 += v;
+            n3 += 1;
+        }
+    }
+    for (&p, &q) in xr.iter().zip(ys[lim - xr.len()..lim].iter()) {
+        if let Some(v) = prod(p, q) {
+            s0 += v;
+            n0 += 1;
+        }
+    }
+    match acc_at(accs, di)? {
+        Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
+            *s += (s0 + s1) + (s2 + s3);
+            *n += n0 + n1 + n2 + n3;
+        }
+        _ => return Err(internal_err("float expression sum accumulator mismatch")),
+    }
+    Ok(())
+}
+
+/// Dispatch the two-leaf f64 sum/avg kernel with monomorphized leaf getters.
+/// Returns `None` when the pair shape is not one of the specialized ones.
+#[allow(clippy::too_many_arguments)]
+fn sum_f64_pair_dispatch(
+    ga: FGet<'_>,
+    gb: FGet<'_>,
+    op: BinaryOp,
+    round: bool,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Option<Result<()>> {
+    // Dominant shape: ungrouped, unmasked `SUM/AVG(double * long)`.
+    // Use the bounds-check-free chunked kernel (multiplication commutes,
+    // so the operand order is normalized here).
+    if !round && gids.is_none() && mask.is_all() && matches!(op, BinaryOp::Multiply) {
+        match (ga, gb) {
+            (FGet::F64(x), FGet::Long(y)) => {
+                return Some(sum_f64_long_mul_slice(x, y, accs, di, len))
+            }
+            (FGet::Long(x), FGet::F64(y)) => {
+                return Some(sum_f64_long_mul_slice(y, x, accs, di, len))
+            }
+            _ => {}
+        }
+    }
+    // Select the operator and the (optional) f32 rounding once, outside
+    // the row loop: both are monomorphized into the hot kernel so no
+    // per-row enum match or branch survives.
+    macro_rules! go {
+        ($a:expr, $b:expr) => {{
+            let ga = $a;
+            let gb = $b;
+            if round {
+                match op {
+                    BinaryOp::Plus => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x + y,
+                        |v| {
+                            let v = f64::from(v as f32);
+                            (!v.is_nan()).then_some(v)
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Minus => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x - y,
+                        |v| {
+                            let v = f64::from(v as f32);
+                            (!v.is_nan()).then_some(v)
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Multiply => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x * y,
+                        |v| {
+                            let v = f64::from(v as f32);
+                            (!v.is_nan()).then_some(v)
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Divide => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x / y,
+                        |v| {
+                            let v = f64::from(v as f32);
+                            (!v.is_nan()).then_some(v)
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Modulo => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x % y,
+                        |v| {
+                            let v = f64::from(v as f32);
+                            (!v.is_nan()).then_some(v)
+                        },
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    _ => None,
+                }
+            } else {
+                let keep = |v: f64| (!v.is_nan()).then_some(v);
+                match op {
+                    BinaryOp::Plus => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x + y,
+                        keep,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Minus => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x - y,
+                        keep,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Multiply => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x * y,
+                        keep,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Divide => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x / y,
+                        keep,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    BinaryOp::Modulo => Some(sum_f64_pair_unrolled(
+                        ga,
+                        gb,
+                        |x, y| x % y,
+                        keep,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                    )),
+                    _ => None,
+                }
+            }
+        }};
+    }
+    match (ga, gb) {
+        (FGet::F64(x), FGet::F64(y)) => {
+            go!(|i: usize| fget_at(FGet::F64(x), i), |i: usize| fget_at(
+                FGet::F64(y),
+                i
+            ))
+        }
+        (FGet::F64(x), FGet::Long(y)) => {
+            go!(|i: usize| fget_at(FGet::F64(x), i), |i: usize| fget_at(
+                FGet::Long(y),
+                i
+            ))
+        }
+        (FGet::Long(x), FGet::F64(y)) => {
+            go!(|i: usize| fget_at(FGet::Long(x), i), |i: usize| fget_at(
+                FGet::F64(y),
+                i
+            ))
+        }
+        (FGet::F64(x), FGet::Real(y)) => {
+            go!(|i: usize| fget_at(FGet::F64(x), i), |i: usize| fget_at(
+                FGet::Real(y),
+                i
+            ))
+        }
+        (FGet::Real(x), FGet::F64(y)) => {
+            go!(|i: usize| fget_at(FGet::Real(x), i), |i: usize| fget_at(
+                FGet::F64(y),
+                i
+            ))
+        }
+        (FGet::F64(x), FGet::Int(y)) => {
+            go!(|i: usize| fget_at(FGet::F64(x), i), |i: usize| fget_at(
+                FGet::Int(y),
+                i
+            ))
+        }
+        (FGet::F64(x), FGet::Short(y)) => {
+            go!(|i: usize| fget_at(FGet::F64(x), i), |i: usize| fget_at(
+                FGet::Short(y),
+                i
+            ))
+        }
+        (FGet::F64(x), FGet::Const(c)) => {
+            go!(|i: usize| fget_at(FGet::F64(x), i), move |_: usize| c)
+        }
+        (FGet::Const(c), FGet::F64(y)) => {
+            go!(move |_: usize| c, |i: usize| fget_at(FGet::F64(y), i))
+        }
+        (FGet::Long(x), FGet::Const(c)) => {
+            go!(|i: usize| fget_at(FGet::Long(x), i), move |_: usize| c)
+        }
+        (FGet::Const(c), FGet::Long(y)) => {
+            go!(move |_: usize| c, |i: usize| fget_at(FGet::Long(y), i))
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused `WHERE (arith expr) <cmp> const` predicate
+// ---------------------------------------------------------------------------
+
+/// A comparison against a constant over a compiled float-domain expression.
+/// Only built for expressions whose every arithmetic node has a Float/Real
+/// result type, so `eval` cannot fail (no checked integer ops, no division
+/// by zero, no exact-decimal errors) and `test` stays infallible like the
+/// other `FusedPred` variants.
+#[derive(Clone)]
+pub(crate) struct ArithPred<'a> {
+    expr: Compiled<'a>,
+    op: BinaryOp,
+    rhs: Option<f64>,
+    /// Row-index offset for word-at-a-time sub-slice kernels. `test(i)`
+    /// evaluates expression row `base + i`; normally 0.
+    base: usize,
+}
+
+impl ArithPred<'_> {
+    #[inline]
+    pub(crate) fn test(&self, i: usize) -> bool {
+        let (Ok(Some(Val::Float(f))), Some(rhs)) = (self.expr.eval(self.base + i), self.rhs) else {
+            return false;
+        };
+        match self.op {
+            BinaryOp::Eq => f == rhs,
+            BinaryOp::NotEq => f != rhs,
+            BinaryOp::Lt => f < rhs,
+            BinaryOp::LtEq => f <= rhs,
+            BinaryOp::Gt => f > rhs,
+            BinaryOp::GtEq => f >= rhs,
+            _ => false,
+        }
+    }
+
+    /// Rebase row indices by `start` so `rebase(start).test(j)` equals
+    /// `test(start + j)`, for the `PredDeleted` word-at-a-time kernels.
+    pub(crate) fn rebase(&self, start: usize) -> Self {
+        Self {
+            base: self.base.saturating_add(start),
+            ..self.clone()
+        }
+    }
+}
+
+fn pred_safe(e: &Expr) -> bool {
+    match e {
+        Expr::Column { ty, .. } => {
+            matches!(
+                ty,
+                SqlType::Float | SqlType::Real | SqlType::Long | SqlType::Int | SqlType::Short
+            )
+        }
+        Expr::Literal(v) => matches!(v, Value::Null | Value::Long(_) | Value::Float(_)),
+        Expr::Unary { expr, ty, .. } => {
+            matches!(ty, SqlType::Float | SqlType::Real) && pred_safe(expr)
+        }
+        Expr::Binary {
+            left, right, ty, ..
+        } => matches!(ty, SqlType::Float | SqlType::Real) && pred_safe(left) && pred_safe(right),
+        _ => false,
+    }
+}
+
+/// Compile `e <op> const` into a fused predicate when `e` is a supported
+/// float-domain arithmetic expression. The constant orientation is already
+/// normalised by the caller.
+pub(crate) fn pred_compile<'a>(
+    e: &Expr,
+    chunk: &ChunkView<'a>,
+    op: BinaryOp,
+    rhs: Option<f64>,
+) -> Result<Option<ArithPred<'a>>> {
+    // Only compound expressions: a plain column already has a tighter
+    // slice comparison kernel (`FusedPred::CmpF64` / `CmpI64`).
+    if rhs.is_none() || !matches!(e, Expr::Binary { .. } | Expr::Unary { .. }) || !pred_safe(e) {
+        return Ok(None);
+    }
+    Ok(compile(e, chunk)?.map(|expr| ArithPred {
+        expr,
+        op,
+        rhs,
+        base: 0,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point used by `run_agg_chunk_typed`
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply(
+    compiled: &Compiled<'_>,
+    def: &AggregateDef,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    // The generic path materialises the expression vector over the whole
+    // chunk before the kernel applies the mask, so an error (overflow,
+    // division by zero) on a filtered-out row still fails there. Pre-evaluate
+    // rejected rows for error-capable expressions to match that behaviour;
+    // infallible float pair shapes skip this pass entirely.
+    if !mask.is_all() && compiled.can_error() {
+        for i in 0..len {
+            let _ = compiled.eval(i)?;
+        }
+    }
+
+    // Fast path: one binary arithmetic op over two typed leaves, float sum.
+    if matches!(def.func, AggFunc::Sum | AggFunc::Avg)
+        && matches!(compiled.ty, SqlType::Float | SqlType::Real)
+    {
+        if let Node::Binary {
+            op, left, right, ..
+        } = &compiled.root
+        {
+            if let (Some(ga), Some(gb)) = (fget_of(left), fget_of(right)) {
+                if let Some(res) = sum_f64_pair_dispatch(
+                    ga,
+                    gb,
+                    *op,
+                    compiled.ty == SqlType::Real,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                ) {
+                    return res;
+                }
+            }
+        }
+    }
+    match def.func {
+        AggFunc::Sum | AggFunc::Avg => match compiled.ty {
+            SqlType::Float | SqlType::Real => {
+                sum_float_expr(compiled, accs, di, stride, gids, mask, len)
+            }
+            SqlType::Numeric(_) => kern_sum_num_cand(
+                |i| match compiled.eval(i) {
+                    Ok(Some(v)) => Some(as_dec(v).map(NumCand::Dec)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                },
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
+            _ => kern_sum_long(
+                |i| match compiled.eval(i) {
+                    Ok(Some(v)) => as_i64(v).map(|v| Ok(i128::from(v))),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                },
+                matches!(def.func, AggFunc::Avg),
+                accs,
+                di,
+                stride,
+                gids,
+                mask,
+                len,
+            ),
+        },
+        AggFunc::Min | AggFunc::Max => match compiled.ty {
+            SqlType::Float | SqlType::Real => {
+                minmax_loop_f(compiled, accs, di, stride, gids, mask, len)
+            }
+            SqlType::Numeric(_) => minmax_loop_num(compiled, accs, di, stride, gids, mask, len),
+            _ => minmax_loop_i(compiled, accs, di, stride, gids, mask, len),
+        },
+        AggFunc::Count => count_loop(compiled, accs, di, stride, gids, mask, len),
+        _ => Err(internal_err(
+            "unsupported aggregate over arithmetic expression",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The differential tests force the generic path with an identity CAST.
+    /// That only disables the fast path if `shape_ok` rejects the cast node
+    /// (and the planner preserves it, which it does). Verify the switch here
+    /// so a future simplification that folds identity casts cannot silently
+    /// make the differential tests compare the fast path against itself.
+    #[test]
+    fn identity_cast_disables_fast_path() {
+        let col = || Expr::Column {
+            idx: 0,
+            name: "px".into(),
+            ty: SqlType::Float,
+        };
+        let arith = Expr::Binary {
+            op: BinaryOp::Multiply,
+            left: Box::new(col()),
+            right: Box::new(Expr::Literal(Value::Long(2))),
+            ty: SqlType::Float,
+        };
+        assert!(
+            shape_ok(&arith),
+            "bare arithmetic must be fast-path eligible"
+        );
+        let identity = Expr::Cast {
+            expr: Box::new(arith),
+            target: SqlType::Float,
+        };
+        assert!(
+            !shape_ok(&identity),
+            "identity CAST must force the generic path"
+        );
+    }
+}

@@ -6,9 +6,10 @@
 //!
 //! Dataset size is configurable with `FIN_PERF_DAYS` / `FIN_PERF_ROWS`
 //! (defaults: 4 days x 5,000,000 rows = 20M rows). The gate asserts
-//! `vwap(px, qty)` is within 1.2x of `sum(px*qty)/sum(qty)`, and prints
-//! that expression's time relative to `sum(px)` plus the timings of the
-//! pre-existing aggregate kernels so a >3% regression is visible.
+//! `vwap(px, qty)` is within 1.2x of `sum(px*qty)/sum(qty)`, and that
+//! `sum(px*qty)` (streaming typed arithmetic) is within 2x of `sum(px)`.
+//! It prints every pre-existing aggregate kernel's timing so a >3%
+//! regression is visible.
 
 #![allow(dead_code)]
 
@@ -76,6 +77,7 @@ fn vwap_typed_kernel_perf_gate() {
     let queries = [
         ("vwap", "SELECT vwap(px, qty) FROM trades"),
         ("expr", "SELECT sum(px*qty)/sum(qty) FROM trades"),
+        ("expr_sum", "SELECT sum(px*qty) FROM trades"),
         ("sum_px", "SELECT sum(px) FROM trades"),
         ("sum_qty", "SELECT sum(qty) FROM trades"),
         ("avg_px", "SELECT avg(px) FROM trades"),
@@ -104,14 +106,17 @@ fn vwap_typed_kernel_perf_gate() {
     let t_vwap = get("vwap");
     let t_expr = get("expr");
     let t_sum_px = get("sum_px");
+    let t_expr_sum = get("expr_sum");
     let ratio = t_vwap / t_expr;
     let expr_vs_sum = t_expr / t_sum_px;
+    let expr_sum_vs_sum = t_expr_sum / t_sum_px;
     println!(
-        "FIN_PERF_DETAIL rows={} gen_secs={:.3} vwap/expr={:.4} expr/sum_px={:.4}",
+        "FIN_PERF_DETAIL rows={} gen_secs={:.3} vwap/expr={:.4} expr/sum_px={:.4} sum_expr/sum_px={:.4}",
         days * rows,
         gen_secs,
         ratio,
-        expr_vs_sum
+        expr_vs_sum,
+        expr_sum_vs_sum
     );
 
     // The typed kernel must not be more than 20% slower than the
@@ -119,6 +124,13 @@ fn vwap_typed_kernel_perf_gate() {
     assert!(
         ratio <= 1.2,
         "vwap {t_vwap:.6}s vs expression {t_expr:.6}s (ratio {ratio:.3} > 1.2)"
+    );
+    // Gate: SUM(px*qty) (the streaming typed-arithmetic kernel) stays
+    // within 2x of SUM(px). Everything else is reported so a >3%
+    // regression in the pre-existing kernels is visible.
+    assert!(
+        expr_sum_vs_sum <= 2.0,
+        "sum(px*qty) {t_expr_sum:.6}s vs sum(px) {t_sum_px:.6}s (ratio {expr_sum_vs_sum:.3} > 2.0)"
     );
     // Sanity: the expression itself is reported relative to sum(px).
     assert!(expr_vs_sum.is_finite() && expr_vs_sum > 0.0);
