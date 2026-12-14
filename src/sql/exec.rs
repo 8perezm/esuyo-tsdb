@@ -23592,6 +23592,160 @@ fn execute_union(
     ResultSet::from_rows(names, &types, out_rows)
 }
 
+// ---------------------------------------------------------------------------
+// COPY TO STDOUT streaming scan (bounded memory)
+// ---------------------------------------------------------------------------
+
+/// Bounded-memory, partition-by-partition scanner for the simple
+/// single-table SELECT shape used by `COPY ... TO STDOUT`.
+///
+/// The constructor acquires one consistent snapshot of every scanned
+/// partition (published watermark + tombstone bitmap) under a single
+/// publish-read hold, exactly like the normal SELECT path. The returned
+/// `Arc<Partition>`s are immutable generations: they pin the *view*
+/// without holding a publish lock, so a slow COPY consumer never blocks
+/// INSERT/DELETE/SEAL/ALTER. `next_chunk` runs the same projection and
+/// filter kernels as `run_select` over one bounded row range and returns
+/// an owned `ResultSet` for just that range.
+pub struct CopyOutScanner {
+    plan: SelectPlan,
+    dict: Arc<SymSnapshot>,
+    now_ns: i64,
+    token: Option<Arc<CancelToken>>,
+    chunk_rows: usize,
+    /// Disk snapshots, all acquired up front (one consistent view).
+    snapshots: Vec<super::catalog::DiskSnapshot>,
+    part_idx: usize,
+    row_start: usize,
+}
+
+impl CopyOutScanner {
+    /// Only the simple single-table, projection + WHERE shape can be
+    /// streamed. Everything that needs the whole relation (ORDER BY,
+    /// GROUP BY, DISTINCT, LIMIT/OFFSET, aggregates, joins, windows,
+    /// SAMPLE BY, LATEST ON) goes through the existing materialised
+    /// SELECT path instead.
+    pub fn supports(plan: &SelectPlan) -> bool {
+        plan.source.is_none()
+            && plan.table.is_some()
+            && !plan.is_aggregate
+            && plan.group_by.is_empty()
+            && plan.having.is_none()
+            && plan.aggregates.is_empty()
+            && !plan.distinct
+            && plan.order_by.is_empty()
+            && plan.limit.is_none()
+            && plan.offset == 0
+            && plan.windows.is_empty()
+            && plan.sample_by.is_none()
+            && plan.latest_on.is_none()
+    }
+
+    pub fn new(
+        engine: Arc<crate::Engine>,
+        plan: SelectPlan,
+        dict: Arc<SymSnapshot>,
+        now_ns: i64,
+        token: Option<Arc<CancelToken>>,
+        chunk_rows: usize,
+    ) -> Result<Self> {
+        if !Self::supports(&plan) {
+            return Err(Error::Unsupported(
+                "COPY TO STDOUT cannot stream this query".to_string(),
+            ));
+        }
+        let handle = engine.lookup_table(plan.table.as_deref().unwrap_or(""))?;
+        let all_dates = handle.list_dates()?;
+        let pruning = prune_partitions(&plan, handle.designated_ts_index(), dict.as_ref(), now_ns);
+        let scanned_dates: Vec<Date> = if pruning.unknown_symbol {
+            Vec::new()
+        } else {
+            all_dates
+                .iter()
+                .copied()
+                .filter(|date| date_in_pruning(*date, &pruning))
+                .collect()
+        };
+        // An in-memory table has no snapshot that could be held across
+        // network waits, and materialising it is consistent.
+        if handle.is_in_memory() {
+            return Err(Error::Unsupported(
+                "COPY TO STDOUT cannot stream an in-memory table".to_string(),
+            ));
+        }
+        let mut snapshots = Vec::with_capacity(scanned_dates.len());
+        for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+            let snap = snap?;
+            // Map the columns now: ALTER, SEAL or DROP may remove a
+            // partition's files before the scan reaches it.
+            for &idx in &plan.referenced_columns {
+                if let Some(column) = plan.schema.get(idx) {
+                    snap.partition.column(&column.name)?;
+                }
+            }
+            snapshots.push(snap);
+        }
+        Ok(Self {
+            plan,
+            dict,
+            now_ns,
+            token,
+            chunk_rows: chunk_rows.max(1),
+            snapshots,
+            part_idx: 0,
+            row_start: 0,
+        })
+    }
+
+    /// Next bounded result chunk, or `None` when the scan is complete.
+    /// Statement timeout / CancelRequest is checked between chunks.
+    pub fn next_chunk(&mut self) -> Result<Option<ResultSet>> {
+        check_token(self.token.as_deref())?;
+        loop {
+            if self.part_idx >= self.snapshots.len() {
+                return Ok(None);
+            }
+            let (next_row, rs) = {
+                let mut stats = ExecStats {
+                    cancel_token: self.token.clone(),
+                    ..ExecStats::default()
+                };
+                stats.check_cancel()?;
+                let snap = &self.snapshots[self.part_idx];
+                let rc = snap.row_count;
+                if self.row_start >= rc {
+                    self.part_idx += 1;
+                    self.row_start = 0;
+                    continue;
+                }
+                let end = (self.row_start + self.chunk_rows).min(rc);
+                let source = PartitionSource::Disk {
+                    partition: snap.partition.as_ref(),
+                    row_count: rc,
+                    deleted: snap.deleted.clone(),
+                };
+                let sources = [source];
+                let sels = [SourceSelection::Range(self.row_start..end)];
+                let rs = run_select(
+                    &self.plan,
+                    &sources,
+                    Some(&sels),
+                    &self.dict,
+                    self.now_ns,
+                    &mut stats,
+                )?;
+                (end, rs)
+            };
+            self.row_start = next_row;
+            if rs.row_count() == 0 {
+                // WHERE filtered every row of this range; try the next.
+                continue;
+            }
+            return Ok(Some(rs));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
