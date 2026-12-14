@@ -6,6 +6,11 @@
 //! 3. Enforced-filter mask honoured in the simple scan path
 //!    (`where_expr` dropped only when every conjunct is enforced).
 //! 4. Fused per-column stats in the direct parted SAMPLE BY path.
+//! 5. Dense slot-indexed single-symbol typed merge across many
+//!    chunks, parallel bucket-aligned streaming SAMPLE BY segments,
+//!    and the direct sorted-rows SAMPLE BY finish (default order,
+//!    explicit/descending order, HAVING, LIMIT/OFFSET, FILL gate,
+//!    NULL-ts insert rejection + bucket boundaries).
 //!
 //! Every expectation is an independent brute-force computation from
 //! the generated rows (exact `.5` px multiples, so float sums are
@@ -711,5 +716,490 @@ fn all_null_column_aggregates() {
             &format!("SELECT sym, {AGG_COLS} FROM w GROUP BY sym"),
         );
         assert_eq!(rs.columns[0].len(), 2, "{layout:?} all-null groups");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// perf-queries: dense single-symbol merge, streaming SAMPLE BY
+// segments, and the direct SAMPLE BY finish.
+// ---------------------------------------------------------------------------
+
+/// Days-from-civil (Howard Hinnant) for epoch-ns expectations.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn bucket_ts_ns(day: u32, bucket_secs: i64) -> i64 {
+    (days_from_civil(2026, 1, i64::from(day)) * 86_400 + bucket_secs) * 1_000_000_000
+}
+
+/// Rows in nondecreasing ts order per day (streaming-eligible on
+/// plain layouts): 30 one-minute buckets/day, bucket sizes cycle
+/// 10/20/30 so (bucket, sym) group counts vary (2/4/6), symbols
+/// cycle incl. NULL, NULL px/qty sprinkled.
+fn sorted_sample_rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for day in [1u32, 2] {
+        for b in 0..30i64 {
+            let n = 10 + (b % 3) * 10;
+            for w in 0..n {
+                let idx = b * 30 + w;
+                let sym = match w % 5 {
+                    0 => Some(0),
+                    1 => Some(1),
+                    2 => Some(2),
+                    3 => Some(3),
+                    _ => None,
+                };
+                let px_half = match idx % 7 {
+                    0 => None,
+                    1 => Some(-3),
+                    2 => Some(0),
+                    3 => Some(5),
+                    4 => Some(21),
+                    5 => Some(-40),
+                    _ => Some(9),
+                };
+                let qty = match idx % 6 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(-4),
+                    3 => Some(7),
+                    _ => Some(13),
+                };
+                rows.push(Row {
+                    day,
+                    secs: b * 60 + (w * 2) % 55,
+                    sym,
+                    px_half,
+                    qty,
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// Brute (bucket_ts_ns, sym, grows) groups for `rows`.
+fn sample_groups(rows: &[Row]) -> Vec<(i64, Option<String>, Vec<Row>)> {
+    let mut by: BTreeMap<(i64, Option<String>), Vec<Row>> = BTreeMap::new();
+    for r in rows {
+        let bucket_secs = r.secs - r.secs % 60;
+        by.entry((bucket_ts_ns(r.day, bucket_secs), r.sym_text()))
+            .or_default()
+            .push(*r);
+    }
+    by.into_iter().map(|((ts, sym), g)| (ts, sym, g)).collect()
+}
+
+const SAMPLE_QUERY: &str = "SELECT ts, sym, avg(px) AS ap, min(px) AS mi, max(px) AS ma, \
+     sum(px) AS sp, count(px) AS cp, sum(qty) AS sq, count(*) AS c FROM w";
+
+fn check_sample_row(rs: &ResultSet, i: usize, exp: &Agg, ctx: &str) {
+    assert_eq!(float_col(rs, 2)[i], exp.avg_px, "avg {ctx}");
+    assert_eq!(float_col(rs, 3)[i], exp.min_px, "min {ctx}");
+    assert_eq!(float_col(rs, 4)[i], exp.max_px, "max {ctx}");
+    assert_eq!(float_col(rs, 5)[i], exp.sum_px, "sum(px) {ctx}");
+    assert_eq!(long_col(rs, 6)[i], Some(exp.count_px), "count(px) {ctx}");
+    assert_eq!(long_col(rs, 7)[i], exp.sum_qty, "sum(qty) {ctx}");
+    assert_eq!(long_col(rs, 8)[i], Some(exp.n_star), "count(*) {ctx}");
+}
+
+#[test]
+fn sample_by_streaming_segments_and_finish_shapes() {
+    let rows = sorted_sample_rows();
+    let groups = sample_groups(&rows);
+    // Expected ts-asc, sym-asc (NULL sym last) sequence.
+    let mut exp_asc: Vec<(i64, Option<String>)> = groups
+        .iter()
+        .map(|(ts, sym, _)| (*ts, sym.clone()))
+        .collect();
+    exp_asc.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.is_none().cmp(&b.1.is_none()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let lookup = |ts: i64, sym: &Option<String>| -> Agg {
+        let g = groups
+            .iter()
+            .find(|(t, s, _)| *t == ts && s == sym)
+            .expect("brute group present");
+        brute(&g.2)
+    };
+    for layout in ALL_LAYOUTS {
+        let te = setup(layout, &rows);
+        // (a) Explicit ORDER BY ts, sym: exact sequence + aggregates.
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} SAMPLE BY 1m ORDER BY ts, sym"),
+        );
+        assert_eq!(rs.columns[0].len(), exp_asc.len(), "{layout:?} rows");
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (i, (ts, sym)) in exp_asc.iter().enumerate() {
+            assert_eq!(got_ts[i], Some(*ts), "{layout:?} ts at {i}");
+            assert_eq!(&got_syms[i], sym, "{layout:?} sym at {i}");
+            check_sample_row(&rs, i, &lookup(*ts, sym), &format!("{layout:?} asc {i}"));
+        }
+        // (b) No ORDER BY: default bucket-then-key order is the same.
+        let rs = ok(&te.engine, &format!("{SAMPLE_QUERY} SAMPLE BY 1m"));
+        assert_eq!(
+            rs.columns[0].len(),
+            exp_asc.len(),
+            "{layout:?} default rows"
+        );
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (i, (ts, sym)) in exp_asc.iter().enumerate() {
+            assert_eq!(got_ts[i], Some(*ts), "{layout:?} default ts at {i}");
+            assert_eq!(&got_syms[i], sym, "{layout:?} default sym at {i}");
+            check_sample_row(
+                &rs,
+                i,
+                &lookup(*ts, sym),
+                &format!("{layout:?} default {i}"),
+            );
+        }
+        // (c) ORDER BY sym DESC (NULLs first), ts: exact sequence.
+        let mut exp_desc = exp_asc.clone();
+        exp_desc.sort_by(|a, b| {
+            let by_sym = match (&a.1, &b.1) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(x), Some(y)) => y.cmp(x),
+            };
+            by_sym.then_with(|| a.0.cmp(&b.0))
+        });
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} SAMPLE BY 1m ORDER BY sym DESC, ts"),
+        );
+        assert_eq!(rs.columns[0].len(), exp_desc.len(), "{layout:?} desc rows");
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (i, (ts, sym)) in exp_desc.iter().enumerate() {
+            assert_eq!(got_ts[i], Some(*ts), "{layout:?} desc ts at {i}");
+            assert_eq!(&got_syms[i], sym, "{layout:?} desc sym at {i}");
+            check_sample_row(&rs, i, &lookup(*ts, sym), &format!("{layout:?} desc {i}"));
+        }
+        // (d) HAVING filters groups before output.
+        let exp_having: Vec<(i64, Option<String>)> = exp_asc
+            .iter()
+            .filter(|(ts, sym)| lookup(*ts, sym).n_star >= 4)
+            .cloned()
+            .collect();
+        assert!(!exp_having.is_empty() && exp_having.len() < exp_asc.len());
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} SAMPLE BY 1m HAVING count(*) >= 4 ORDER BY ts, sym"),
+        );
+        assert_eq!(
+            rs.columns[0].len(),
+            exp_having.len(),
+            "{layout:?} having rows"
+        );
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (i, (ts, sym)) in exp_having.iter().enumerate() {
+            assert_eq!(got_ts[i], Some(*ts), "{layout:?} having ts at {i}");
+            assert_eq!(&got_syms[i], sym, "{layout:?} having sym at {i}");
+        }
+        // (e) LIMIT/OFFSET over the explicit order.
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} SAMPLE BY 1m ORDER BY ts, sym LIMIT 7 OFFSET 3"),
+        );
+        assert_eq!(rs.columns[0].len(), 7, "{layout:?} limit rows");
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (k, (ts, sym)) in exp_asc[3..10].iter().enumerate() {
+            assert_eq!(got_ts[k], Some(*ts), "{layout:?} limit ts at {k}");
+            assert_eq!(&got_syms[k], sym, "{layout:?} limit sym at {k}");
+            check_sample_row(&rs, k, &lookup(*ts, sym), &format!("{layout:?} limit {k}"));
+        }
+        // (f) Filter selecting nothing (streaming empty edge).
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} WHERE px > 1000000 SAMPLE BY 1m ORDER BY ts, sym"),
+        );
+        assert_eq!(rs.columns[0].len(), 0, "{layout:?} empty sample");
+        // (g) FILL(NULL) gate: every observed filtered group is
+        // present with correct aggregates (fill rows may appear).
+        let sel: Vec<Row> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.qty.is_some_and(|q| q >= 0))
+            .collect();
+        let sel_groups = sample_groups(&sel);
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} WHERE qty >= 0 SAMPLE BY 1m FILL(NULL) ORDER BY ts, sym"),
+        );
+        assert!(
+            rs.columns[0].len() >= sel_groups.len(),
+            "{layout:?} fill rows {} < observed {}",
+            rs.columns[0].len(),
+            sel_groups.len()
+        );
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (ts, sym, grows) in &sel_groups {
+            let pos = (0..got_ts.len())
+                .find(|&i| got_ts[i] == Some(*ts) && &got_syms[i] == sym)
+                .unwrap_or_else(|| panic!("{layout:?} fill missing group {ts} {sym:?}"));
+            check_sample_row(&rs, pos, &brute(grows), &format!("{layout:?} fill"));
+        }
+    }
+}
+
+#[test]
+fn sample_by_null_ts_insert_rejected_and_bucket_boundaries() {
+    // A NULL designated-ts bucket is unreachable through ingest
+    // (the engine rejects NULL ts inserts), so the streaming
+    // i64::MIN bucket handling is defensive only. What must hold:
+    // the rejection itself, and rows landing exactly on bucket
+    // boundaries belonging to the bucket they start.
+    let rows = sorted_sample_rows();
+    for layout in ALL_LAYOUTS {
+        let te = setup(layout, &rows);
+        let res = te
+            .engine
+            .execute("INSERT INTO w VALUES (NULL, 'AAA', 2.5, 4)");
+        let err = res.expect_err("NULL ts insert must be rejected");
+        assert!(
+            err.to_string().contains("designated timestamp"),
+            "{layout:?} unexpected NULL-ts error: {err}"
+        );
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} SAMPLE BY 1m ORDER BY ts, sym"),
+        );
+        let groups = sample_groups(&rows);
+        let (bts, bsym, grows) = groups
+            .iter()
+            .find(|(ts, sym, _)| *ts == bucket_ts_ns(1, 60) && sym.as_deref() == Some("AAA"))
+            .expect("boundary group in brute force");
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        let pos = (0..got_ts.len())
+            .find(|&i| got_ts[i] == Some(*bts) && &got_syms[i] == bsym)
+            .expect("boundary group present in result");
+        check_sample_row(&rs, pos, &brute(grows), &format!("{layout:?} boundary"));
+    }
+}
+
+/// The specialised kernels (dense single-symbol merge, parallel
+/// streaming SAMPLE BY, direct finish) must agree with brute force
+/// when rows are deleted, a whole partition becomes empty, and a
+/// float column carries NaN (the engine's float NULL sentinel).
+#[test]
+fn specialised_kernels_deleted_rows_nan_and_empty_partitions() {
+    let base = sorted_sample_rows();
+    // DELETE (tombstones) is only supported on disk tables.
+    for layout in [Layout::DiskPlain, Layout::DiskClustered] {
+        let te = setup(layout, &base);
+        // NaN prices are NULL for every aggregate; two extra rows
+        // (one with a NULL symbol) exercise the NULL group too.
+        ok(
+            &te.engine,
+            "INSERT INTO w VALUES ('2026-01-01 00:00:30','AAA','NaN'::DOUBLE,5), \
+             ('2026-01-02 00:01:30',NULL,'NaN'::DOUBLE,9)",
+        );
+        let mut rows = base.clone();
+        rows.push(Row {
+            day: 1,
+            secs: 30,
+            sym: Some(0),
+            px_half: None,
+            qty: Some(5),
+        });
+        rows.push(Row {
+            day: 2,
+            secs: 90,
+            sym: None,
+            px_half: None,
+            qty: Some(9),
+        });
+        // Delete every day-1 row (leaving an empty partition) plus
+        // some day-2 rows; tombstones must be invisible to both paths.
+        ok(&te.engine, "DELETE FROM w WHERE ts < '2026-01-02 00:00:00'");
+        ok(&te.engine, "DELETE FROM w WHERE qty = -4");
+        let kept: Vec<Row> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.day == 2 && r.qty != Some(-4))
+            .collect();
+        assert!(!kept.is_empty());
+
+        // Dense single-symbol GROUP BY merge.
+        let rs = ok(
+            &te.engine,
+            &format!("SELECT sym, {AGG_COLS} FROM w GROUP BY sym ORDER BY sym"),
+        );
+        let mut by: BTreeMap<Option<String>, Vec<Row>> = BTreeMap::new();
+        for r in &kept {
+            by.entry(r.sym_text()).or_default().push(*r);
+        }
+        assert_eq!(rs.columns[0].len(), by.len(), "{layout:?} dense ngroups");
+        let got_syms = text_col(&rs, 0);
+        for (sym, grows) in &by {
+            let pos = got_syms
+                .iter()
+                .position(|s| s == sym)
+                .expect("group present");
+            check_agg_at(
+                &rs,
+                pos,
+                1,
+                &brute(grows),
+                &format!("{layout:?} deleted/Nan group {sym:?}"),
+            );
+        }
+
+        // Streaming SAMPLE BY over the surviving rows only.
+        let rs = ok(
+            &te.engine,
+            &format!("{SAMPLE_QUERY} SAMPLE BY 1m ORDER BY ts, sym"),
+        );
+        let groups = sample_groups(&kept);
+        assert_eq!(rs.columns[0].len(), groups.len(), "{layout:?} sample rows");
+        let got_ts = ts_col(&rs, 0);
+        let got_syms = text_col(&rs, 1);
+        for (ts, sym, grows) in &groups {
+            let pos = (0..got_ts.len())
+                .find(|&i| got_ts[i] == Some(*ts) && &got_syms[i] == sym)
+                .unwrap_or_else(|| panic!("{layout:?} missing sample {ts} {sym:?}"));
+            check_sample_row(
+                &rs,
+                pos,
+                &brute(grows),
+                &format!("{layout:?} deleted/NaN sample {ts} {sym:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_dense_merge_many_chunks() {
+    // One row per day partition x 20000 days: 20000 chunk partials
+    // over 5 symbol slots exercise the dense slot-indexed merge
+    // (serial and, where threads allow, the parallel band fold).
+    let te = make_engine(Layout::MemPlain);
+    ok(
+        &te.engine,
+        "CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+    );
+    let mut brute_rows: Vec<Row> = Vec::new();
+    let mut batch: Vec<String> = Vec::new();
+    let (mut y, mut m, mut d) = (2026i64, 1i64, 1i64);
+    let month_len = |y: i64, m: i64| -> i64 {
+        match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 31,
+        }
+    };
+    for i in 0..20_000i64 {
+        let sym = match i % 5 {
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
+            3 => Some(3),
+            _ => None,
+        };
+        let px_half = match i % 7 {
+            0 => None,
+            1 => Some(-3),
+            2 => Some(0),
+            3 => Some(5),
+            4 => Some(21),
+            5 => Some(-40),
+            _ => Some(9),
+        };
+        let qty = match i % 6 {
+            0 => None,
+            1 => Some(0),
+            2 => Some(-4),
+            3 => Some(7),
+            _ => Some(13),
+        };
+        brute_rows.push(Row {
+            day: 1,
+            secs: 0,
+            sym,
+            px_half,
+            qty,
+        });
+        let sym_sql = match sym {
+            Some(s) => format!("'{}'", SYMBOLS[s]),
+            None => "NULL".to_string(),
+        };
+        let px_sql = match px_half {
+            Some(h) => format!("{:.1}", h as f64 / 2.0),
+            None => "NULL".to_string(),
+        };
+        let qty_sql = match qty {
+            Some(q) => q.to_string(),
+            None => "NULL".to_string(),
+        };
+        batch.push(format!(
+            "('{y}-{m:02}-{d:02} {:02}:{:02}:{:02}', {sym_sql}, {px_sql}, {qty_sql})",
+            i % 3,
+            (i * 7) % 60,
+            (i * 11) % 60
+        ));
+        d += 1;
+        if d > month_len(y, m) {
+            d = 1;
+            m += 1;
+            if m > 12 {
+                m = 1;
+                y += 1;
+            }
+        }
+        if batch.len() == 2000 {
+            ok(
+                &te.engine,
+                &format!("INSERT INTO w VALUES {}", batch.join(", ")),
+            );
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        ok(
+            &te.engine,
+            &format!("INSERT INTO w VALUES {}", batch.join(", ")),
+        );
+    }
+    let rs = ok(
+        &te.engine,
+        &format!("SELECT sym, {AGG_COLS} FROM w GROUP BY sym ORDER BY sym"),
+    );
+    let mut by: BTreeMap<Option<String>, Vec<Row>> = BTreeMap::new();
+    for r in &brute_rows {
+        by.entry(r.sym_text()).or_default().push(*r);
+    }
+    assert_eq!(rs.columns[0].len(), by.len(), "many-chunk ngroups");
+    let got_syms = text_col(&rs, 0);
+    for (sym, grows) in &by {
+        let pos = got_syms
+            .iter()
+            .position(|s| s == sym)
+            .expect("many-chunk group present");
+        check_agg_at(&rs, pos, 1, &brute(grows), "many-chunk group");
     }
 }

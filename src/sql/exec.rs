@@ -9575,14 +9575,66 @@ fn materialise_first_last(
     }
 }
 
-struct TypedGroup {
+/// One group of a [`TypedChunk`]: identity plus (except for the
+/// single-symbol placeholder case below) its materialised key values.
+/// For a single symbol key the producer deliberately leaves
+/// `key_values` empty: the dictionary text is reconstructed from
+/// `rep` once per *final* group at merge time instead of paying a
+/// dictionary lookup + string clone per group per chunk.
+struct TypedGroupMeta {
     rep: GroupKey,
     key_values: Vec<Value>,
-    accs: Vec<Acc>,
 }
 
+/// Per-chunk typed aggregate partials: group metadata plus one flat
+/// accumulator array (`accs[gid * stride + di]`, stride = number of
+/// aggregate defs). When `dense_slots` is `Some(nslots)` the array is
+/// indexed directly by dictionary slot (raw symbol id, slot
+/// `nslots - 1` = the NULL group) instead of by compact group id, and
+/// `metas[i]` describes the slot at its first-seen position `i`.
 struct TypedChunk {
-    groups: Vec<TypedGroup>,
+    metas: Vec<TypedGroupMeta>,
+    accs: Vec<Acc>,
+    dense_slots: Option<usize>,
+}
+
+/// Caps for the dense slot-indexed typed paths (perf-queries Q6):
+/// accumulator budget per chunk, and dictionary slots the dense
+/// finalize merge will index directly.
+const DENSE_AGG_ACC_CAP: usize = 262_144;
+const DENSE_FINALIZE_SLOT_LIMIT: usize = 262_144;
+
+/// Dictionary slot for a single-symbol group rep (`SYMBOL_NULL`
+/// canonicalises to the trailing NULL slot `dict_len`).
+fn sym_rep_slot(rep: &GroupKey, dict_len: usize) -> Option<usize> {
+    match rep {
+        GroupKey::Sym(id) if *id == SYMBOL_NULL => Some(dict_len),
+        GroupKey::Sym(id) if (*id as usize) < dict_len => Some(*id as usize),
+        _ => None,
+    }
+}
+
+/// Key values for a merged single-symbol group, reconstructed from
+/// its rep (the producer leaves `key_values` empty for these).
+fn sym_group_key_values(rep: &GroupKey, dict: &SymSnapshot) -> Vec<Value> {
+    match rep {
+        GroupKey::Sym(id) if *id != SYMBOL_NULL => {
+            vec![dict
+                .get_str(*id)
+                .map_or(Value::Null, |s| Value::Text(s.to_string()))]
+        }
+        _ => vec![Value::Null],
+    }
+}
+
+fn sym_slot_key_values(slot: usize, dict_len: usize, dict: &SymSnapshot) -> Vec<Value> {
+    if slot == dict_len {
+        vec![Value::Null]
+    } else {
+        vec![dict
+            .get_str(slot as u32)
+            .map_or(Value::Null, |s| Value::Text(s.to_string()))]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10557,17 +10609,83 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         }
         materialise_first_last(&mut accs, stride, 1, &arg_vecs, dict);
         return Ok(TypedChunk {
-            groups: vec![TypedGroup {
+            metas: vec![TypedGroupMeta {
                 rep: GroupKey::Empty,
                 key_values: Vec::new(),
-                accs,
             }],
+            accs,
+            dense_slots: None,
         });
     }
 
     let keycols: Vec<KeyCol<'_>> = group_vecs.iter().map(key_col).collect();
-    let GidResult { gids, reps } = compute_gids(plan, &keycols, mask_ref, len, dict)?;
-    let ngroups = reps.len();
+    // Dense slot-indexed single-symbol grouping (perf-queries Q6):
+    // when the dictionary is small enough that a slot-indexed
+    // accumulator array fits the budget, group ids *are* dictionary
+    // slots (raw id, trailing slot = NULL group) instead of compact
+    // first-seen ids. The kernels/run detection are unchanged (they
+    // index accumulators by gid), but the chunk partial needs no
+    // per-group key materialisation at all: present slots in
+    // first-seen order plus the slot-indexed flat accumulators are
+    // the whole output, and the finalize merge is a direct-index
+    // fold instead of a hash merge over per-group allocations.
+    let dict_len = dict.len();
+    let sym_slice: Option<&[u32]> = if keycols.len() == 1 {
+        match &keycols[0] {
+            KeyCol::Sym(s) => Some(s),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let dense_nslots: Option<usize> = sym_slice.and_then(|_| {
+        let nslots = dict_len + 1;
+        if dict_len <= DENSE_SYMBOL_LIMIT
+            && dict_len <= len.saturating_mul(4).saturating_add(8192)
+            && nslots.saturating_mul(stride) <= DENSE_AGG_ACC_CAP
+        {
+            Some(nslots)
+        } else {
+            None
+        }
+    });
+    // (gids for the kernels, accumulator group count, dense slot
+    // count, present slots in first-seen order for the dense path,
+    // representative rows for the compact path)
+    let (gids, acc_groups, dense_slots, present_slots, reps): (
+        Vec<u32>,
+        usize,
+        Option<usize>,
+        Vec<u32>,
+        Vec<usize>,
+    ) = if let Some(nslots) = dense_nslots {
+        let slice = sym_slice.unwrap_or(&[]);
+        let mut gids = vec![0u32; len];
+        let mut seen = vec![false; nslots];
+        let mut present: Vec<u32> = Vec::new();
+        for (i, gid_slot) in gids.iter_mut().enumerate().take(len) {
+            if !kept(mask_ref, i) {
+                continue;
+            }
+            let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
+            let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                raw as usize
+            } else {
+                dict_len
+            };
+            *gid_slot = slot as u32;
+            if !seen[slot] {
+                seen[slot] = true;
+                present.push(slot as u32);
+            }
+        }
+        (gids, nslots, Some(nslots), present, Vec::new())
+    } else {
+        let GidResult { gids, reps } = compute_gids(plan, &keycols, mask_ref, len, dict)?;
+        let n = reps.len();
+        (gids, n, None, Vec::new(), reps)
+    };
+    let ngroups = acc_groups;
 
     let mut accs: Vec<Acc> = Vec::with_capacity(ngroups * stride);
     for _ in 0..ngroups {
@@ -10618,31 +10736,58 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     }
     materialise_first_last(&mut accs, stride, ngroups, &arg_vecs, dict);
 
-    let mut groups: Vec<TypedGroup> = Vec::with_capacity(ngroups);
-    let mut acc_iter = accs.into_iter();
-    for &rep_row in &reps {
-        let key_values: Vec<Value> = group_vecs
-            .iter()
-            .map(|v| v.get_value(rep_row, dict))
-            .collect();
-        let rep_key = if keycols.len() == 1 {
-            if let KeyCol::Sym(slice) = &keycols[0] {
-                let raw = slice.get(rep_row).copied().unwrap_or(SYMBOL_NULL);
-                GroupKey::Sym(canon_symbol(raw, dict.len()))
+    // Metadata only: accumulators stay in the one flat array (the
+    // old per-group `Vec<Acc>` segment collect allocated once per
+    // group per chunk). For a single symbol key, `key_values` stays
+    // empty — finalize reconstructs it from `rep` per final group.
+    let single_sym = sym_slice.is_some();
+    let mut metas: Vec<TypedGroupMeta> = Vec::with_capacity(if dense_slots.is_some() {
+        present_slots.len()
+    } else {
+        reps.len()
+    });
+    if dense_slots.is_some() {
+        for &slot in &present_slots {
+            metas.push(TypedGroupMeta {
+                rep: GroupKey::Sym(if slot as usize == dict_len {
+                    SYMBOL_NULL
+                } else {
+                    slot
+                }),
+                key_values: Vec::new(),
+            });
+        }
+    } else {
+        for &rep_row in &reps {
+            let key_values: Vec<Value> = if single_sym {
+                Vec::new()
+            } else {
+                group_vecs
+                    .iter()
+                    .map(|v| v.get_value(rep_row, dict))
+                    .collect()
+            };
+            let rep_key = if keycols.len() == 1 {
+                if let KeyCol::Sym(slice) = &keycols[0] {
+                    let raw = slice.get(rep_row).copied().unwrap_or(SYMBOL_NULL);
+                    GroupKey::Sym(canon_symbol(raw, dict.len()))
+                } else {
+                    GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
+                }
             } else {
                 GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
-            }
-        } else {
-            GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
-        };
-        let seg: Vec<Acc> = acc_iter.by_ref().take(stride).collect();
-        groups.push(TypedGroup {
-            rep: rep_key,
-            key_values,
-            accs: seg,
-        });
+            };
+            metas.push(TypedGroupMeta {
+                rep: rep_key,
+                key_values,
+            });
+        }
     }
-    Ok(TypedChunk { groups })
+    Ok(TypedChunk {
+        metas,
+        accs,
+        dense_slots,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -12095,6 +12240,134 @@ fn run_select<'a>(
     finalize_task_outputs(plan, outputs, mode, dict_ref, now_ns, stats.cancel_token())
 }
 
+/// Dense single-symbol typed merge (perf-queries Q6): every chunk's
+/// groups are dictionary slots, so merging is a direct-index fold
+/// over slot accumulators instead of a hash merge over per-chunk
+/// group allocations. Groups come out in first-seen order (chunk
+/// order, then meta order within the chunk) exactly like the hash
+/// merge. The parallel form transposes (chunk, base) references
+/// into per-slot lists band-by-band and merges each slot's list in
+/// chunk order, so every accumulator sees the identical sequence of
+/// `merge_acc` calls as the serial fold — float sums are
+/// bit-identical, only the interleaving across groups changes.
+fn merge_typed_dense_sym(
+    defs: &[AggregateDef],
+    chunks: &[TypedChunk],
+    dict_ref: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<(Vec<Value>, Vec<Acc>)>> {
+    let stride = defs.len();
+    let dict_len = dict_ref.len();
+    let nslots = dict_len + 1;
+    let slot_and_base =
+        |chunk: &TypedChunk, mi: usize, meta: &TypedGroupMeta| -> Result<(usize, usize)> {
+            let slot = sym_rep_slot(&meta.rep, dict_len)
+                .ok_or_else(|| internal_err("dense typed group rep out of range"))?;
+            let base = if chunk.dense_slots.is_some() {
+                slot
+            } else {
+                mi
+            };
+            Ok((slot, base))
+        };
+    // First-seen slot order (cheap: metas only, no accumulator touch).
+    let mut seen = vec![false; nslots];
+    let mut order: Vec<u32> = Vec::new();
+    for chunk in chunks {
+        for (mi, meta) in chunk.metas.iter().enumerate() {
+            let (slot, _) = slot_and_base(chunk, mi, meta)?;
+            if !seen[slot] {
+                seen[slot] = true;
+                order.push(slot as u32);
+            }
+        }
+    }
+    let total_metas: usize = chunks.iter().map(|c| c.metas.len()).sum();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let use_parallel = total_metas > 16_384 && threads > 1 && nslots <= (1 << 18);
+    let merged_accs: Vec<(u32, Vec<Acc>)> = if use_parallel {
+        // Collect chunk-ordered (chunk, base) refs per slot in a
+        // single serial pass (integer pushes only), then fold each
+        // slot in parallel. Each slot sees its partials in exactly
+        // chunk order, so merges are bit-identical to the serial
+        // path. This avoids the band transpose's O(threads * slots)
+        // Vec allocations, which regressed the already-fast
+        // clustered Q6 path.
+        let mut slot_refs: Vec<Vec<u64>> = (0..nslots).map(|_| Vec::new()).collect();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            if ci & 15 == 0 {
+                check_token(cancel)?;
+            }
+            for (mi, meta) in chunk.metas.iter().enumerate() {
+                let (slot, base) = slot_and_base(chunk, mi, meta)?;
+                slot_refs[slot].push(((ci as u64) << 32) | base as u64);
+            }
+        }
+        order
+            .par_iter()
+            .map(|&slot| -> Result<(u32, Vec<Acc>)> {
+                let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
+                for &packed in &slot_refs[slot as usize] {
+                    let ci = (packed >> 32) as usize;
+                    let base = (packed & 0xffff_ffff) as usize;
+                    let chunk = &chunks[ci];
+                    let seg = chunk
+                        .accs
+                        .get(base * stride..base * stride + stride)
+                        .ok_or_else(|| {
+                            internal_err("typed chunk accumulator segment out of range")
+                        })?;
+                    for (def, (dacc, sacc)) in
+                        defs.iter().zip(accs.iter_mut().zip(seg.iter().cloned()))
+                    {
+                        merge_acc(dacc, sacc, def, dict_ref)?;
+                    }
+                }
+                Ok((slot, accs))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let mut slots: Vec<Option<Vec<Acc>>> = (0..nslots).map(|_| None).collect();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            if ci & 15 == 0 {
+                check_token(cancel)?;
+            }
+            for (mi, meta) in chunk.metas.iter().enumerate() {
+                let (slot, base) = slot_and_base(chunk, mi, meta)?;
+                let seg = chunk
+                    .accs
+                    .get(base * stride..base * stride + stride)
+                    .ok_or_else(|| internal_err("typed chunk accumulator segment out of range"))?;
+                match slots[slot].as_mut() {
+                    None => slots[slot] = Some(seg.to_vec()),
+                    Some(dst) => {
+                        for (def, (dacc, sacc)) in
+                            defs.iter().zip(dst.iter_mut().zip(seg.iter().cloned()))
+                        {
+                            merge_acc(dacc, sacc, def, dict_ref)?;
+                        }
+                    }
+                }
+            }
+        }
+        order
+            .iter()
+            .map(|&slot| {
+                let accs = slots[slot as usize]
+                    .take()
+                    .ok_or_else(|| internal_err("dense typed merged group missing"))?;
+                Ok((slot, accs))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    Ok(merged_accs
+        .into_iter()
+        .map(|(slot, accs)| (sym_slot_key_values(slot as usize, dict_len, dict_ref), accs))
+        .collect())
+}
+
 fn finalize_task_outputs(
     plan: &SelectPlan,
     outputs: Vec<TaskOutput>,
@@ -12112,45 +12385,93 @@ fn finalize_task_outputs(
         let mut merged: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
         match mode {
             AggMode::Typed => {
-                let mut tgroups: Vec<TypedGroup> = Vec::new();
-                let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
+                // Collect the typed chunks first so the dense
+                // single-symbol merge (direct slot indexing, optional
+                // parallel per-slot fold) can index them; the hash
+                // merge below is the general fallback.
+                let mut chunks: Vec<TypedChunk> = Vec::with_capacity(outputs.len());
                 for output in outputs {
                     check_token(cancel)?;
-                    let chunk_result = match output {
-                        TaskOutput::Typed(chunk_result) => chunk_result,
+                    match output {
+                        TaskOutput::Typed(chunk_result) => chunks.push(chunk_result),
                         _ => {
                             return Err(Error::TypeError(
                                 "internal: non-typed task in a typed aggregate query".into(),
                             ))
                         }
-                    };
-                    for tg in chunk_result.groups {
-                        match index.get(&tg.rep) {
-                            None => {
-                                index.insert(tg.rep.clone(), tgroups.len());
-                                tgroups.push(tg);
-                            }
-                            Some(&gi) => {
-                                let dst = tgroups.get_mut(gi).ok_or_else(|| {
-                                    internal_err("merged typed group index out of range")
+                    }
+                }
+                let dict_len = dict_ref.len();
+                let dense_ok = !chunks.is_empty()
+                    && dict_len < DENSE_FINALIZE_SLOT_LIMIT
+                    && chunks
+                        .iter()
+                        .all(|c| c.metas.iter().all(|m| matches!(m.rep, GroupKey::Sym(_))));
+                if dense_ok {
+                    for (key_values, accs) in
+                        merge_typed_dense_sym(&plan.aggregates, &chunks, dict_ref, cancel)?
+                    {
+                        let agg_values = accs
+                            .iter()
+                            .zip(plan.aggregates.iter())
+                            .map(|(a, d)| finalize_acc(a, d))
+                            .collect::<Result<Vec<Value>>>()?;
+                        merged.push((key_values, agg_values));
+                    }
+                } else {
+                    let stride = plan.aggregates.len();
+                    let mut tgroups: Vec<(Vec<Value>, Vec<Acc>)> = Vec::new();
+                    let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
+                    for chunk in &chunks {
+                        for (mi, meta) in chunk.metas.iter().enumerate() {
+                            let base = if chunk.dense_slots.is_some() {
+                                sym_rep_slot(&meta.rep, dict_len).ok_or_else(|| {
+                                    internal_err("dense typed group rep out of range")
+                                })?
+                            } else {
+                                mi
+                            };
+                            let seg = chunk
+                                .accs
+                                .get(base * stride..base * stride + stride)
+                                .ok_or_else(|| {
+                                    internal_err("typed chunk accumulator segment out of range")
                                 })?;
-                                for (def, (dacc, sacc)) in
-                                    plan.aggregates.iter().zip(dst.accs.iter_mut().zip(tg.accs))
-                                {
-                                    merge_acc(dacc, sacc, def, dict_ref)?;
+                            match index.get(&meta.rep) {
+                                None => {
+                                    index.insert(meta.rep.clone(), tgroups.len());
+                                    let key_values = if meta.key_values.is_empty()
+                                        && matches!(meta.rep, GroupKey::Sym(_))
+                                    {
+                                        sym_group_key_values(&meta.rep, dict_ref)
+                                    } else {
+                                        meta.key_values.clone()
+                                    };
+                                    tgroups.push((key_values, seg.to_vec()));
+                                }
+                                Some(&gi) => {
+                                    let dst = tgroups.get_mut(gi).ok_or_else(|| {
+                                        internal_err("merged typed group index out of range")
+                                    })?;
+                                    for (def, (dacc, sacc)) in plan
+                                        .aggregates
+                                        .iter()
+                                        .zip(dst.1.iter_mut().zip(seg.iter().cloned()))
+                                    {
+                                        merge_acc(dacc, sacc, def, dict_ref)?;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for tg in tgroups {
-                    let agg_values = tg
-                        .accs
-                        .iter()
-                        .zip(plan.aggregates.iter())
-                        .map(|(a, d)| finalize_acc(a, d))
-                        .collect::<Result<Vec<Value>>>()?;
-                    merged.push((tg.key_values, agg_values));
+                    for (key_values, accs) in tgroups {
+                        let agg_values = accs
+                            .iter()
+                            .zip(plan.aggregates.iter())
+                            .map(|(a, d)| finalize_acc(a, d))
+                            .collect::<Result<Vec<Value>>>()?;
+                        merged.push((key_values, agg_values));
+                    }
                 }
             }
             AggMode::Generic => {
@@ -15307,6 +15628,102 @@ fn sample_synthetic_parts(
     (ts_name, bucket_expr, group_by, out_plan)
 }
 
+/// Build one output column directly from sorted SAMPLE BY rows at
+/// `pos` (perf-queries Q9all finish): exact-type arms mirror
+/// `column_append` (sentinel/NaN → NULL, `Long` widening into
+/// numeric columns); any other value kind returns `None` so the
+/// caller falls back to the generic Entry path, which then handles
+/// (or errors on) the conversion exactly as before.
+fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<ResultColumn> {
+    match ty {
+        SqlType::Bool => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Bool(b)) => Some(Some(*b)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<bool>>>>()
+            .map(ResultColumn::Bool),
+        SqlType::Short => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Long(x)) => checked_short(*x).ok().map(Some),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i16>>>>()
+            .map(ResultColumn::Short),
+        SqlType::Int => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Long(x)) => checked_int(*x).ok().map(Some),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i32>>>>()
+            .map(ResultColumn::Int),
+        SqlType::Long => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Long(x)) => Some(Some(*x)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::Long),
+        SqlType::Real => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f as f32) }),
+                Some(Value::Long(x)) => Some(Some(*x as f32)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<f32>>>>()
+            .map(ResultColumn::Real),
+        SqlType::Float => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f) }),
+                Some(Value::Long(x)) => Some(Some(*x as f64)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<f64>>>>()
+            .map(ResultColumn::Float),
+        SqlType::Numeric(_) => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Numeric(d)) => Some(Some(d.clone())),
+                Some(Value::Long(x)) => Some(Some(Decimal::from_i64(*x))),
+                Some(Value::Float(f)) => Some(Some(Decimal::from_f64(*f))),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<Decimal>>>>()
+            .map(ResultColumn::Numeric),
+        SqlType::Timestamp => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Timestamp(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::Timestamp),
+        SqlType::Symbol | SqlType::Text | SqlType::Null => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Text(s)) => Some(Some(s.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<String>>>>()
+            .map(ResultColumn::Text),
+    }
+}
+
 /// Shared SAMPLE BY tail: HAVING filter (observed groups, before
 /// FILL), FILL expansion, default bucket/key ordering, projection and
 /// ORDER BY/LIMIT evaluation. `rows` are synthetic
@@ -15324,12 +15741,17 @@ fn finish_sample_by(
 ) -> Result<ResultSet> {
     check_token(cancel)?;
     let nkey = group_by.len();
-    let mut observed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for (ri, row) in rows.into_iter().enumerate() {
-        if ri & (CHUNK_ROWS - 1) == 0 {
-            check_token(cancel)?;
-        }
-        if let Some(having) = &out_plan.having {
+    // No HAVING: rows pass through untouched (the loop below would
+    // only move them into a second Vec).
+    let observed: Vec<Vec<Value>> = if out_plan.having.is_none() {
+        rows
+    } else {
+        let mut observed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        for (ri, row) in rows.into_iter().enumerate() {
+            if ri & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
+            let having = out_plan.having.as_ref().unwrap_or_else(|| unreachable!());
             // Borrow segments instead of cloning both per row.
             let klen = nkey.min(row.len());
             let agg_values: &[Value] = if row.len() >= nkey { &row[nkey..] } else { &[] };
@@ -15338,11 +15760,138 @@ fn finish_sample_by(
             if !matches!(verdict, Value::Bool(true)) {
                 continue;
             }
+            observed.push(row);
         }
-        observed.push(row);
-    }
+        observed
+    };
     let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref)?;
     let mut filled_rows = rows;
+    // Direct resolvers, computed once: when every projection /
+    // ORDER BY item resolves to a group key or aggregate slot,
+    // `eval_group_expr`'s per-row re-search of `group_by` (and the
+    // Entry build/clone/sort/resolve chain) can be skipped entirely.
+    #[derive(Clone, Copy)]
+    enum GroupRef {
+        Key(usize),
+        Agg(usize),
+    }
+    fn resolve_group_ref(expr: &Expr, group_by: &[Expr]) -> Option<GroupRef> {
+        if let Some(pos) = group_by.iter().position(|g| g == expr) {
+            return Some(GroupRef::Key(pos));
+        }
+        match expr {
+            Expr::Aggregate { id, .. } => Some(GroupRef::Agg(*id)),
+            _ => None,
+        }
+    }
+    let proj_refs: Option<Vec<GroupRef>> = out_plan
+        .projection
+        .iter()
+        .map(|item| resolve_group_ref(&item.expr, group_by))
+        .collect();
+    let order_refs: Option<Vec<GroupRef>> = out_plan
+        .order_by
+        .iter()
+        .map(|item| resolve_group_ref(&item.expr, group_by))
+        .collect();
+    // Fast path (perf-queries Q9all finish): no FILL, no DISTINCT, no
+    // cancel token, and every projection/ORDER BY item resolves
+    // directly. Rows are sorted in place with the exact generic
+    // comparators (stable parallel sort == stable serial sort), then
+    // columns are built straight from the sorted rows. Any value kind
+    // `build_sample_column` cannot mirror exactly bails to the
+    // generic Entry path below (re-sorting is then a stable no-op).
+    if cancel.is_none()
+        && matches!(sample.fill, FillSpec::None)
+        && !out_plan.distinct
+        && plan.order_by.is_empty() == out_plan.order_by.is_empty()
+    {
+        if let (Some(prefs), Some(orefs)) = (&proj_refs, &order_refs) {
+            let pos_of = |r: GroupRef| -> usize {
+                match r {
+                    GroupRef::Key(i) => i,
+                    GroupRef::Agg(id) => nkey + id,
+                }
+            };
+            if filled_rows.len() >= 2 {
+                if plan.order_by.is_empty() {
+                    let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
+                        for pos in 0..nkey {
+                            let ord = compare_values(
+                                a.get(pos).unwrap_or(&Value::Null),
+                                b.get(pos).unwrap_or(&Value::Null),
+                                dict_ref,
+                            );
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    };
+                    let already = filled_rows
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater);
+                    if !already {
+                        if filled_rows.len() >= 16_384 {
+                            filled_rows.par_sort_by(cmp);
+                        } else {
+                            filled_rows.sort_by(cmp);
+                        }
+                    }
+                } else {
+                    let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
+                        for (idx, item) in out_plan.order_by.iter().enumerate() {
+                            let ord = compare_key(
+                                a.get(pos_of(orefs[idx])).unwrap_or(&Value::Null),
+                                b.get(pos_of(orefs[idx])).unwrap_or(&Value::Null),
+                                item,
+                                dict_ref,
+                            );
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    };
+                    let already = filled_rows
+                        .windows(2)
+                        .all(|w| cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater);
+                    if !already {
+                        if filled_rows.len() >= 16_384 {
+                            filled_rows.par_sort_by(cmp);
+                        } else {
+                            filled_rows.sort_by(cmp);
+                        }
+                    }
+                }
+            }
+            let start = out_plan.offset.min(filled_rows.len());
+            let end = out_plan.limit.map_or(filled_rows.len(), |l| {
+                start.saturating_add(l).min(filled_rows.len())
+            });
+            let slice = &filled_rows[start..end];
+            let tys = out_plan.output_types();
+            let cols: Option<Vec<ResultColumn>> = if slice.len() >= 16_384 {
+                (0..prefs.len())
+                    .into_par_iter()
+                    .map(|i| build_sample_column(slice, pos_of(prefs[i]), tys[i]))
+                    .collect()
+            } else {
+                prefs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| build_sample_column(slice, pos_of(r), tys[i]))
+                    .collect()
+            };
+            if let Some(columns) = cols {
+                return Ok(ResultSet {
+                    column_names: out_plan.output_names(),
+                    columns,
+                    column_types: tys,
+                });
+            }
+        }
+    }
     if plan.order_by.is_empty() {
         // SAMPLE BY default order: bucket, then group keys. With a
         // token, cancellable merge sort over a row permutation.
@@ -15378,36 +15927,6 @@ fn finish_sample_by(
             filled_rows.sort_by(|a, b| cmp_filled(a, b));
         }
     }
-    // Fast path (Phase 7c Q9all): when every projection / ORDER BY
-    // item resolves directly to a group key or aggregate slot,
-    // precompute the resolvers once — `eval_group_expr` otherwise
-    // re-searches `group_by` by Expr equality for every item of
-    // every row (millions at 1B scale) — and move the row segments
-    // instead of cloning them.
-    #[derive(Clone, Copy)]
-    enum GroupRef {
-        Key(usize),
-        Agg(usize),
-    }
-    fn resolve_group_ref(expr: &Expr, group_by: &[Expr]) -> Option<GroupRef> {
-        if let Some(pos) = group_by.iter().position(|g| g == expr) {
-            return Some(GroupRef::Key(pos));
-        }
-        match expr {
-            Expr::Aggregate { id, .. } => Some(GroupRef::Agg(*id)),
-            _ => None,
-        }
-    }
-    let proj_refs: Option<Vec<GroupRef>> = out_plan
-        .projection
-        .iter()
-        .map(|item| resolve_group_ref(&item.expr, group_by))
-        .collect();
-    let order_refs: Option<Vec<GroupRef>> = out_plan
-        .order_by
-        .iter()
-        .map(|item| resolve_group_ref(&item.expr, group_by))
-        .collect();
     let mut entries: Vec<Entry> = Vec::with_capacity(filled_rows.len());
     for (ri, row) in filled_rows.into_iter().enumerate() {
         if ri & (CHUNK_ROWS - 1) == 0 {
@@ -16582,6 +17101,15 @@ fn try_sample_by_streaming(
     if sample.align_first || plan.source.is_some() || !plan.windows.is_empty() {
         return None;
     }
+    // Parallel segments are per-partition ranges: a bucket must be
+    // contained in one day partition for groups to stay whole inside
+    // a segment. Intervals that do not divide a day (e.g. 1w) can
+    // span partitions — the serial scan merged those via carried
+    // bucket state, segments cannot — so decline to the generic
+    // path (same gate as the parted path).
+    if sample.interval_ns <= 0 || crate::sql::value::NS_PER_DAY % sample.interval_ns != 0 {
+        return None;
+    }
     let table_name = plan.table.as_ref()?;
     let handle = match engine.lookup_table(table_name) {
         Ok(h) => h,
@@ -16698,66 +17226,72 @@ fn try_sample_by_streaming(
         Some(_) => dict_ref.len() + 1,
         None => 1,
     };
-    let mut states: Vec<Option<Vec<AggState>>> = (0..num_slots).map(|_| None).collect();
-    let mut touched: Vec<usize> = Vec::new();
-    let mut rows_out: Vec<Vec<Value>> = Vec::new();
-    let mut cur_bucket: Option<i64> = None;
-    let mut cur_next: i64 = i64::MIN;
     let interval = sample.interval_ns;
+    let cancel_token_stream = stats.cancel_token.clone();
 
-    // Flush helper as a macro-free closure over mutable state is awkward
-    // with the scan loop; inline the flush via a small fn.
+    // Emit one finished row per touched slot for `bucket`. Slot state
+    // reset is deferred to next activation (stamp-based, see the
+    // segment loop), so flushing only reads.
     #[allow(clippy::too_many_arguments)]
     fn flush_bucket(
         rows_out: &mut Vec<Vec<Value>>,
-        states: &mut [Option<Vec<AggState>>],
-        touched: &mut Vec<usize>,
+        states: &[Option<Vec<AggState>>],
+        touched: &[usize],
         bucket: i64,
         has_key: bool,
         null_slot: usize,
         dict: &SymSnapshot,
         defs: &[AggregateDef],
     ) -> Result<()> {
-        {
-            for &slot in touched.iter() {
-                let Some(slot_states) = states.get(slot).and_then(|s| s.as_ref()) else {
-                    continue;
-                };
-                let mut row: Vec<Value> = Vec::with_capacity(1 + slot_states.len() + 1);
-                row.push(if bucket == i64::MIN {
-                    Value::Null
-                } else {
-                    Value::Timestamp(bucket)
-                });
-                if has_key {
-                    if slot == null_slot {
-                        row.push(Value::Null);
-                    } else {
-                        row.push(match dict.get_str(slot as u32) {
-                            Some(s) => Value::Text(s.to_string()),
-                            None => Value::Null,
-                        });
-                    }
-                }
-                for (st, def) in slot_states.iter().zip(defs.iter()) {
-                    row.push(finalize_agg(st, def, dict)?);
-                }
-                rows_out.push(row);
-            }
-        }
         for &slot in touched.iter() {
-            if let Some(s) = states.get_mut(slot) {
-                *s = None;
+            let Some(slot_states) = states.get(slot).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let mut row: Vec<Value> = Vec::with_capacity(1 + slot_states.len() + 1);
+            row.push(if bucket == i64::MIN {
+                Value::Null
+            } else {
+                Value::Timestamp(bucket)
+            });
+            if has_key {
+                if slot == null_slot {
+                    row.push(Value::Null);
+                } else {
+                    row.push(match dict.get_str(slot as u32) {
+                        Some(s) => Value::Text(s.to_string()),
+                        None => Value::Null,
+                    });
+                }
             }
+            for (st, def) in slot_states.iter().zip(defs.iter()) {
+                row.push(finalize_agg(st, def, dict)?);
+            }
+            rows_out.push(row);
         }
-        touched.clear();
         Ok(())
     }
 
-    for source in &sources {
-        if let Err(e) = stats.check_cancel() {
-            return Some(Err(e));
+    #[inline]
+    fn bucket_of_ts(ts: i64, interval: i64) -> i64 {
+        if ts == i64::MIN {
+            i64::MIN
+        } else {
+            bucket_start_ns(ts, interval, 0)
         }
+    }
+
+    // Pre-pass (serial, stats exactly as the old scan): per-source
+    // ts/key slices and the pruned row range. Bail-outs restore stats.
+    if let Err(e) = stats.check_cancel() {
+        return Some(Err(e));
+    }
+    struct SourceInfo<'a> {
+        ts_all: &'a [i64],
+        key_all: Option<&'a [u32]>,
+        range: std::ops::Range<usize>,
+    }
+    let mut infos: Vec<SourceInfo<'_>> = Vec::with_capacity(sources.len());
+    for source in &sources {
         let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
             Ok(ColumnSlice::Timestamp(v)) => v,
             _ => {
@@ -16790,124 +17324,225 @@ fn try_sample_by_streaming(
             },
             None => None,
         };
-        let mut start = range.start;
-        while start < range.end {
-            if let Err(e) = stats.check_cancel() {
-                return Some(Err(e));
+        infos.push(SourceInfo {
+            ts_all,
+            key_all,
+            range,
+        });
+    }
+
+    // Segment planning (perf-queries Q9all plain-layout parallelism):
+    // each source range is cut into pieces whose interior boundaries
+    // snap forward to the end of the boundary row's bucket, so every
+    // (bucket, symbol) group lies wholly inside one segment and sees
+    // its rows in exactly the serial scan order (bit-identical float
+    // and first/last semantics). A huge dictionary keeps one segment
+    // per source, bounding per-segment slot-state allocation.
+    struct Segment {
+        source_idx: usize,
+        range: std::ops::Range<usize>,
+    }
+    let total_rows: usize = infos.iter().map(|i| i.range.len()).sum();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let target_total: usize = (total_rows / CHUNK_ROWS).clamp(1, 96).max(threads.min(96));
+    let single_per_source = num_slots > 65_536;
+    let mut segments: Vec<Segment> = Vec::new();
+    for (si, info) in infos.iter().enumerate() {
+        let src_len = info.range.len();
+        if src_len == 0 {
+            continue;
+        }
+        let pieces = if single_per_source {
+            1
+        } else {
+            (target_total.saturating_mul(src_len) / total_rows.max(1))
+                .max(1)
+                .min(src_len)
+        };
+        let mut bounds: Vec<usize> = vec![info.range.start];
+        if pieces > 1 {
+            let approx = src_len.div_ceil(pieces);
+            let mut b = info.range.start + approx;
+            while b < info.range.end {
+                let prev_bucket = bucket_of_ts(info.ts_all[b - 1], interval);
+                let mut nb = b;
+                while nb < info.range.end && bucket_of_ts(info.ts_all[nb], interval) == prev_bucket
+                {
+                    nb += 1;
+                }
+                if nb < info.range.end {
+                    bounds.push(nb);
+                }
+                if nb >= info.range.end {
+                    break;
+                }
+                b = nb + approx;
             }
-            let end = (start + CHUNK_ROWS).min(range.end);
-            let chunk = match make_chunk(plan, source, start..end, dict_ref, now_ns) {
-                Ok(c) => c,
-                Err(e) => return Some(Err(e)),
-            };
-            let mask = match where_mask(plan.where_expr.as_ref(), &chunk) {
-                Ok(m) => m,
-                Err(e) => return Some(Err(e)),
-            };
-            let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(plan.aggregates.len());
-            for def in &plan.aggregates {
-                match &def.arg {
-                    Some(a) => match eval_expr(a, &chunk) {
-                        Ok(v) => arg_vecs.push(Some(v)),
-                        Err(e) => return Some(Err(e)),
-                    },
-                    None => arg_vecs.push(None),
-                }
+        }
+        bounds.push(info.range.end);
+        for w in bounds.windows(2) {
+            if w[1] > w[0] {
+                segments.push(Segment {
+                    source_idx: si,
+                    range: w[0]..w[1],
+                });
             }
-            let ts_sub = ts_all.get(start..end).unwrap_or(&[]);
-            let key_sub: &[u32] = match key_all {
-                Some(v) => v.get(start..end).unwrap_or(&[]),
-                None => &[],
-            };
-            for (i, &keep) in mask.iter().enumerate().take(chunk.len) {
-                if !keep {
-                    continue;
-                }
-                let ts = ts_sub.get(i).copied().unwrap_or(i64::MIN);
-                let bucket = if ts == i64::MIN {
-                    i64::MIN
-                } else if let Some(cb) = cur_bucket {
-                    if ts >= cb && ts < cur_next {
-                        cb
-                    } else {
-                        bucket_start_ns(ts, interval, 0)
-                    }
-                } else {
-                    bucket_start_ns(ts, interval, 0)
-                };
-                if Some(bucket) != cur_bucket {
-                    if let Some(cb) = cur_bucket {
-                        if bucket < cb {
-                            *stats = saved_stats;
-                            return None;
-                        }
-                        if let Err(e) = flush_bucket(
-                            &mut rows_out,
-                            &mut states,
-                            &mut touched,
-                            cb,
-                            key_idx.is_some(),
-                            num_slots - 1,
-                            dict_ref,
-                            &plan.aggregates,
-                        ) {
-                            return Some(Err(e));
-                        }
-                    }
-                    cur_bucket = Some(bucket);
-                    cur_next = bucket.saturating_add(interval);
-                }
-                let slot = match key_idx {
-                    None => 0,
-                    Some(_) => {
-                        let id = key_sub.get(i).copied().unwrap_or(SYMBOL_NULL);
-                        if id == SYMBOL_NULL {
-                            num_slots - 1
-                        } else if (id as usize) < num_slots - 1 {
-                            id as usize
-                        } else {
-                            *stats = saved_stats;
-                            return None;
-                        }
-                    }
-                };
-                if states[slot].is_none() {
-                    states[slot] = Some(plan.aggregates.iter().map(fresh_agg_state).collect());
-                    touched.push(slot);
-                }
-                if let Some(slot_states) = states[slot].as_mut() {
-                    for (j, def) in plan.aggregates.iter().enumerate() {
-                        let arg_value;
-                        let arg_ref = match arg_vecs.get(j).and_then(|v| v.as_ref()) {
-                            Some(vec) => {
-                                arg_value = vec.get_value(i, dict_ref);
-                                Some(&arg_value)
-                            }
-                            None => None,
-                        };
-                        if let Some(state) = slot_states.get_mut(j) {
-                            if let Err(e) = update_agg(state, def, arg_ref, dict_ref) {
-                                return Some(Err(e));
-                            }
-                        }
-                    }
-                }
-            }
-            start = end;
         }
     }
-    if let Some(cb) = cur_bucket {
-        if let Err(e) = flush_bucket(
-            &mut rows_out,
-            &mut states,
-            &mut touched,
-            cb,
-            key_idx.is_some(),
-            num_slots - 1,
-            dict_ref,
-            &plan.aggregates,
-        ) {
-            return Some(Err(e));
+
+    // Parallel segment scan. Each segment runs the old serial loop
+    // verbatim over its range (chunking, mask, arg evaluation, bucket
+    // caching, decline conditions); outcomes are collected in segment
+    // order, so the first decline/error in scan order decides the
+    // result exactly as the serial loop did, and concatenated rows
+    // are byte-identical to the serial emission order. Slot states
+    // are stamp-activated and reset in place on activation, avoiding
+    // a Vec<AggState> alloc/drop per (bucket, symbol).
+    let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
+        .par_iter()
+        .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
+            check_token(cancel_token_stream.as_deref())?;
+            let source = &sources[seg.source_idx];
+            let info = &infos[seg.source_idx];
+            let ts_all = info.ts_all;
+            let key_all = info.key_all;
+            let defs = &plan.aggregates;
+            let mut slots: Vec<Option<Vec<AggState>>> = (0..num_slots).map(|_| None).collect();
+            let mut stamps: Vec<u32> = vec![0; num_slots];
+            let mut cur_stamp: u32 = 1;
+            let mut touched: Vec<usize> = Vec::new();
+            let mut rows_out: Vec<Vec<Value>> = Vec::new();
+            let mut cur_bucket: Option<i64> = None;
+            let mut cur_next: i64 = i64::MIN;
+            let mut start = seg.range.start;
+            while start < seg.range.end {
+                check_token(cancel_token_stream.as_deref())?;
+                let end = (start + CHUNK_ROWS).min(seg.range.end);
+                let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
+                let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
+                let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(defs.len());
+                for def in defs.iter() {
+                    match &def.arg {
+                        Some(a) => arg_vecs.push(Some(eval_expr(a, &chunk)?)),
+                        None => arg_vecs.push(None),
+                    }
+                }
+                let ts_sub = ts_all.get(start..end).unwrap_or(&[]);
+                let key_sub: &[u32] = match key_all {
+                    Some(v) => v.get(start..end).unwrap_or(&[]),
+                    None => &[],
+                };
+                for (i, &keep) in mask.iter().enumerate().take(chunk.len) {
+                    if !keep {
+                        continue;
+                    }
+                    let ts = ts_sub.get(i).copied().unwrap_or(i64::MIN);
+                    let bucket = if ts == i64::MIN {
+                        i64::MIN
+                    } else if let Some(cb) = cur_bucket {
+                        if ts >= cb && ts < cur_next {
+                            cb
+                        } else {
+                            bucket_start_ns(ts, interval, 0)
+                        }
+                    } else {
+                        bucket_start_ns(ts, interval, 0)
+                    };
+                    if Some(bucket) != cur_bucket {
+                        if let Some(cb) = cur_bucket {
+                            if bucket < cb {
+                                return Ok(None);
+                            }
+                            flush_bucket(
+                                &mut rows_out,
+                                &slots,
+                                &touched,
+                                cb,
+                                key_idx.is_some(),
+                                num_slots - 1,
+                                dict_ref,
+                                defs,
+                            )?;
+                            touched.clear();
+                            cur_stamp += 1;
+                            if cur_stamp == u32::MAX {
+                                for s in stamps.iter_mut() {
+                                    *s = 0;
+                                }
+                                cur_stamp = 1;
+                            }
+                        }
+                        cur_bucket = Some(bucket);
+                        cur_next = bucket.saturating_add(interval);
+                    }
+                    let slot = match key_idx {
+                        None => 0,
+                        Some(_) => {
+                            let id = key_sub.get(i).copied().unwrap_or(SYMBOL_NULL);
+                            if id == SYMBOL_NULL {
+                                num_slots - 1
+                            } else if (id as usize) < num_slots - 1 {
+                                id as usize
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                    };
+                    if stamps[slot] != cur_stamp {
+                        stamps[slot] = cur_stamp;
+                        if slots[slot].is_none() {
+                            slots[slot] = Some(defs.iter().map(fresh_agg_state).collect());
+                        } else if let Some(existing) = slots[slot].as_mut() {
+                            for (st, def) in existing.iter_mut().zip(defs.iter()) {
+                                *st = fresh_agg_state(def);
+                            }
+                        }
+                        touched.push(slot);
+                    }
+                    if let Some(slot_states) = slots[slot].as_mut() {
+                        for (j, def) in defs.iter().enumerate() {
+                            let arg_value;
+                            let arg_ref = match arg_vecs.get(j).and_then(|v| v.as_ref()) {
+                                Some(vec) => {
+                                    arg_value = vec.get_value(i, dict_ref);
+                                    Some(&arg_value)
+                                }
+                                None => None,
+                            };
+                            if let Some(state) = slot_states.get_mut(j) {
+                                update_agg(state, def, arg_ref, dict_ref)?;
+                            }
+                        }
+                    }
+                }
+                start = end;
+            }
+            if let Some(cb) = cur_bucket {
+                flush_bucket(
+                    &mut rows_out,
+                    &slots,
+                    &touched,
+                    cb,
+                    key_idx.is_some(),
+                    num_slots - 1,
+                    dict_ref,
+                    defs,
+                )?;
+            }
+            Ok(Some(rows_out))
+        })
+        .collect();
+    let mut rows_out: Vec<Vec<Value>> = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Err(e) => return Some(Err(e)),
+            Ok(None) => {
+                *stats = saved_stats;
+                return None;
+            }
+            Ok(Some(mut seg_rows)) => rows_out.append(&mut seg_rows),
         }
     }
 
@@ -20686,14 +21321,19 @@ fn stream_join_task(
             (true, AggMode::Typed) => {
                 if plan.group_by.is_empty() {
                     TaskOutput::Typed(TypedChunk {
-                        groups: vec![TypedGroup {
+                        metas: vec![TypedGroupMeta {
                             rep: GroupKey::Empty,
                             key_values: Vec::new(),
-                            accs: plan.aggregates.iter().map(fresh_acc).collect(),
                         }],
+                        accs: plan.aggregates.iter().map(fresh_acc).collect(),
+                        dense_slots: None,
                     })
                 } else {
-                    TaskOutput::Typed(TypedChunk { groups: Vec::new() })
+                    TaskOutput::Typed(TypedChunk {
+                        metas: Vec::new(),
+                        accs: Vec::new(),
+                        dense_slots: None,
+                    })
                 }
             }
             (true, AggMode::Generic) => TaskOutput::Agg(AggChunk::default()),
@@ -23764,6 +24404,65 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Dense single-symbol merge (perf-queries Q6): groups come out in
+    /// first-seen slot order, per-slot accumulators merge in chunk
+    /// order, and `merge_acc` errors (e.g. integer overflow) propagate
+    /// instead of being swallowed by the direct-index fold.
+    #[test]
+    fn dense_typed_merge_order_and_overflow() {
+        let dict = Arc::new(SymSnapshot::from_shared(
+            Arc::new(crate::symbol::SharedSymbols::new()),
+            1,
+        ));
+        let def = AggregateDef {
+            func: AggFunc::Sum,
+            arg: None,
+            delim: None,
+            distinct: false,
+            star: false,
+            ty: SqlType::Long,
+        };
+        let chunk = |slot: u32, v: i128| TypedChunk {
+            metas: vec![TypedGroupMeta {
+                rep: GroupKey::Sym(slot),
+                key_values: Vec::new(),
+            }],
+            // nslots = dict_len + 1 = 2, one accumulator per slot.
+            accs: if slot == SYMBOL_NULL {
+                vec![Acc::SumLong(0, 0), Acc::SumLong(v, 1)]
+            } else {
+                vec![Acc::SumLong(v, 1), Acc::SumLong(0, 0)]
+            },
+            dense_slots: Some(2),
+        };
+        let merged = merge_typed_dense_sym(
+            std::slice::from_ref(&def),
+            &[chunk(0, 10), chunk(SYMBOL_NULL, 7)],
+            &dict,
+            None,
+        )
+        .expect("dense merge");
+        assert_eq!(merged.len(), 2, "both slots present");
+        match (merged[0].1.as_slice(), merged[1].1.as_slice()) {
+            ([Acc::SumLong(v0, n0)], [Acc::SumLong(v1, n1)]) => {
+                assert_eq!((*v0, *n0), (10, 1));
+                assert_eq!((*v1, *n1), (7, 1));
+            }
+            _ => panic!("unexpected dense merge accumulators"),
+        }
+
+        let overflow = match merge_typed_dense_sym(
+            std::slice::from_ref(&def),
+            &[chunk(0, i128::MAX - 1), chunk(0, 10)],
+            &dict,
+            None,
+        ) {
+            Ok(_) => panic!("overflowed sum must propagate"),
+            Err(e) => e,
+        };
+        assert!(matches!(overflow, Error::Overflow(_)), "unexpected error");
+    }
 
     /// Design §5.1 on the single SQL/COPY ingest point: writing a
     /// type's minimum (or anything out of range) errors `22003`
