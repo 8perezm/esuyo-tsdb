@@ -1505,6 +1505,15 @@ fn commit_delete_replicated(
                     s.date
                 )));
             }
+            // A commit that landed since the scan would have its
+            // tombstones undone by this bitmap.
+            let current = crate::partition::DeletedPointer::read_from(&s.part_root)?;
+            if current.map(|p| p.txid) != s.prev_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during DELETE; retry the statement",
+                    s.date
+                )));
+            }
         }
         Ok(())
     };
@@ -1549,19 +1558,10 @@ fn commit_delete_replicated(
         rt.wait_applied_through_log(&state)?;
         recheck()?;
         for s in staged {
-            // The same holds for a partition clustered by hand. And
-            // another leader may have deleted from it since the scan,
-            // whose tombstones this bitmap would undo.
+            // The same holds for a partition clustered by hand.
             if s.pointer.layout != crate::partition::LayoutDesc::default() {
                 return Err(Error::Unsupported(format!(
                     "DELETE on the clustered partition {} is not available in cluster mode yet",
-                    s.date
-                )));
-            }
-            let current = crate::partition::DeletedPointer::read_from(&s.part_root)?;
-            if current.map(|p| p.txid) != s.prev_txid {
-                return Err(Error::SchemaChanged(format!(
-                    "table {table:?} partition {} changed during DELETE; retry the statement",
                     s.date
                 )));
             }

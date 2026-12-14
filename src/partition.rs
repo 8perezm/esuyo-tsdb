@@ -525,7 +525,8 @@ pub(crate) fn write_deleted_bitmap(
     }
     let target = partition_root.join(deleted_bitmap_file_name(txid));
     fs::rename(&staging, &target)?;
-    sync_dir_best_effort(partition_root);
+    // Strict: a pointer must never outlive the bitmap it names.
+    sync_dir(partition_root)?;
     Ok(target)
 }
 
@@ -685,7 +686,9 @@ impl DeletedPointer {
             f.sync_all()?;
         }
         fs::rename(&tmp, partition_root.join(DELETED_POINTER_FILE))?;
-        sync_dir_best_effort(partition_root);
+        // Strict: once the caller drops its journal or checkpoints the
+        // record, nothing would redo a lost rename.
+        sync_dir(partition_root)?;
         Ok(())
     }
 
