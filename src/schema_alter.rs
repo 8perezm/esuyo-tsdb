@@ -2977,8 +2977,22 @@ fn mem_fill(
     interner: &Interner,
     n: usize,
 ) -> Result<MemColumn> {
+    // A variable numeric column is an owned `(offsets, blob)` pair:
+    // an ADD with no default is an all-NULL pair, exactly like the
+    // disk path's `write_empty_var_pair`. Materialising a default
+    // needs the two-stream path the single-column fill cannot do,
+    // so it stays Unsupported (matching the disk build).
+    if def.is_variable_numeric() {
+        return match default {
+            None => Ok(MemColumn::filled(def, n, None)),
+            Some(_) => Err(Error::Unsupported(format!(
+                "ADD COLUMN with a default on variable numeric column {:?} is not supported",
+                def.name
+            ))),
+        };
+    }
     // Fixed-tier numeric fills materialise at the column scale;
-    // the variable tier fails in `require_fixed_width` first.
+    // the variable tier was handled above.
     require_materialisable_width(def)?;
     Ok(match default {
         None => MemColumn::filled(def, n, None),
@@ -3049,12 +3063,11 @@ fn transform_mem_partitions(
     partitions: &BTreeMap<Date, Vec<MemColumn>>,
     mem_symbols: &MemSymbols,
 ) -> Result<BTreeMap<Date, Vec<MemColumn>>> {
-    // Variable-tier numeric anywhere in the final schema fails
-    // cleanly here (never a width-0 path); fixed-tier numeric
-    // columns materialise at their coefficient widths.
-    for def in final_schema {
-        def.require_fixed_width()?;
-    }
+    // Variable-tier numeric columns are owned `MemColumn::NumericVar`
+    // values and need no fixed width: `mem_fill` / `mem_column_from_scalars`
+    // / `push_typed` all handle them. A variable REWRITE target still
+    // fails cleanly in `mem_column_from_scalars` rather than dividing
+    // by a width of 0.
     let actions = classify(old_schema, final_schema, ops);
     let using_plans = build_using_plans(ctx.planner, old_schema, ops)?;
     let mut out: BTreeMap<Date, Vec<MemColumn>> = BTreeMap::new();
@@ -3077,6 +3090,15 @@ fn transform_mem_partitions(
                     cols[*src_old_idx].clone()
                 }
                 ColAction::Convert { old_idx, using_sql } => {
+                    // Rewriting an existing column INTO the variable tier
+                    // is unsupported (no fixed width to materialise
+                    // through); adding/linking a variable column is fine.
+                    if fdef.is_variable_numeric() {
+                        return Err(Error::Unsupported(format!(
+                            "ALTER rewrite target column {:?} uses the variable numeric tier",
+                            fdef.name
+                        )));
+                    }
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
                         let mut accumulated = empty_column_for_def(fdef);
                         let mut pos = 0usize;

@@ -2630,11 +2630,11 @@ fn alter_variable_numeric_fails_unsupported() {
         let mut final_schema = two_col(col_with("n", ColumnType::Long, None));
         final_schema.push(col_numeric("amount", "numeric(39,0)"));
         let res = apply(&engine, final_schema, vec![AlterOp::AddColumn { id: 3 }]);
-        assert!(
-            matches!(res, Err(Error::Unsupported(_))),
-            "mem add numeric(39,0): {res:?}"
+        assert!(res.is_ok(), "mem add numeric(39,0): {res:?}");
+        assert_eq!(
+            value_rows(&engine, "SELECT amount FROM t"),
+            vec![vec![Value::Null]]
         );
-        assert!(engine.execute("SELECT amount FROM t").is_err());
         assert_eq!(
             value_rows(&engine, "SELECT n FROM t"),
             vec![vec![Value::Long(1)]]

@@ -1062,9 +1062,22 @@ impl crate::Engine {
             };
             let storage = partition::resolve_storage_dir(&part_root);
             for def in handle.schema() {
-                let want = end.saturating_mul(def.require_fixed_width()? as u64);
-                if !std::fs::metadata(storage.join(&def.name)).is_ok_and(|m| m.len() >= want) {
+                let file = storage.join(&def.name);
+                let want = if def.is_variable_numeric() {
+                    // Offsets carry rows+1 entries (design §5.4).
+                    end.saturating_add(1).saturating_mul(8)
+                } else {
+                    end.saturating_mul(def.require_fixed_width()? as u64)
+                };
+                if !std::fs::metadata(&file).is_ok_and(|m| m.len() >= want) {
                     return Ok(false);
+                }
+                if def.is_variable_numeric() {
+                    let blob =
+                        PathBuf::from(crate::types::var_blob_file_name(&file.to_string_lossy()));
+                    if !blob.exists() {
+                        return Ok(false);
+                    }
                 }
             }
             if part.row_count == 0 || (handle.row_count_for_date(part.date)? as u64) < end {
@@ -1360,11 +1373,26 @@ impl crate::Engine {
                             })?;
                         for def in handle.schema() {
                             let seg = part_root.join(partition::seg_file_name(txid, &def.name));
-                            let want = part
-                                .row_count
-                                .saturating_mul(def.require_fixed_width()? as u64);
+                            let want = if def.is_variable_numeric() {
+                                part.row_count.saturating_add(1).saturating_mul(8)
+                            } else {
+                                part.row_count
+                                    .saturating_mul(def.require_fixed_width()? as u64)
+                            };
                             match std::fs::metadata(&seg) {
-                                Ok(m) if m.len() == want => {}
+                                Ok(m) if m.len() == want => {
+                                    if def.is_variable_numeric() {
+                                        let blob = PathBuf::from(crate::types::var_blob_file_name(
+                                            &seg.to_string_lossy(),
+                                        ));
+                                        if !blob.exists() {
+                                            return Err(Error::CorruptColumnFile(format!(
+                                                "TxCommit tx {txid} segment {} missing var blob",
+                                                seg.display()
+                                            )));
+                                        }
+                                    }
+                                }
                                 Ok(m) => {
                                     return Err(Error::CorruptColumnFile(format!(
                                     "TxCommit tx {txid} segment {} has {} bytes, expected {want}",
@@ -1385,10 +1413,12 @@ impl crate::Engine {
                                     let live_len = std::fs::metadata(storage.join(&def.name))
                                         .map(|m| m.len())
                                         .unwrap_or(0);
-                                    let merged_end = part
-                                        .start_row
-                                        .saturating_add(part.row_count)
-                                        .saturating_mul(def.require_fixed_width()? as u64);
+                                    let end_row = part.start_row.saturating_add(part.row_count);
+                                    let merged_end = if def.is_variable_numeric() {
+                                        end_row.saturating_add(1).saturating_mul(8)
+                                    } else {
+                                        end_row.saturating_mul(def.require_fixed_width()? as u64)
+                                    };
                                     if live_len != want && live_len != merged_end {
                                         return Err(Error::CorruptColumnFile(format!(
                                             "TxCommit tx {txid} segment {} missing: {e}",

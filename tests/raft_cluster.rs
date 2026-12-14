@@ -5831,3 +5831,74 @@ async fn raft_refuses_serial_ddl_before_and_after_leader_change() {
         "expected 0A000 after leader change, got {err:?}"
     );
 }
+
+/// Variable numeric through Raft: the `(offsets, ~var blob)` pair must
+/// replicate to every follower with byte-identical files and decode to
+/// the exact values (wide digits, NULL), including after a cold leader
+/// restart that replays the WAL.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_var_pair_byte_identical() {
+    const WIDE: &str = "1234567890123456789012345678901234567890.01";
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let eng = cluster.nodes[leader].eng();
+    eng.execute("CREATE TABLE v (ts TIMESTAMP, v NUMERIC, note LONG)")
+        .expect("create var table");
+    for (i, val) in [
+        "1.5",
+        "NULL",
+        WIDE,
+        "-0.125",
+        "9999999999999999999999999999999999999999.99",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lit = if val == "NULL" {
+            "NULL".to_string()
+        } else {
+            format!("'{val}'")
+        };
+        eng.execute(&format!(
+            "INSERT INTO v VALUES ('2026-12-11 10:{i:02}:00', {lit}, {i})"
+        ))
+        .expect("insert var");
+    }
+    let applied = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied, Duration::from_secs(20)).await;
+        }
+    }
+
+    let expected = vec![
+        vec![Some("1.5".into())],
+        vec![None],
+        vec![Some(WIDE.into())],
+        vec![Some("-0.125".into())],
+        vec![Some("9999999999999999999999999999999999999999.99".into())],
+    ];
+    for node in &cluster.nodes {
+        let e = node.eng();
+        let rows = match e.execute("SELECT v FROM v ORDER BY note").expect("select") {
+            QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(rows, expected, "node {} var values differ", node.id);
+    }
+    assert_byte_identical(&cluster).await;
+
+    cluster.restart_cold(leader).await;
+    let new_leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let e = cluster.nodes[new_leader].eng();
+    let rows = match e
+        .execute("SELECT v FROM v ORDER BY note")
+        .expect("select after restart")
+    {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows, expected, "cold restart changed var values");
+    assert_byte_identical(&cluster).await;
+    cluster.stop_all().await;
+}
