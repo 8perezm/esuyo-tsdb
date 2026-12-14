@@ -1452,9 +1452,10 @@ impl TableHandle {
     /// Hold (or release) the `append`-triggered auto-seal of `date`
     /// on disk tables (in-memory tables never auto-seal: no-op).
     /// See `Table::set_auto_seal_hold`.
-    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
-        if let TableKind::Disk(disk) = &self.kind {
-            disk.lock().set_auto_seal_hold(date, held);
+    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) -> bool {
+        match &self.kind {
+            TableKind::Disk(disk) => disk.lock().set_auto_seal_hold(date, held),
+            _ => false,
         }
     }
 

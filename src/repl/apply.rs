@@ -29,6 +29,59 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 /// Publish targets grouped by table handle for one batched publish.
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
 
+/// Auto-seal holds of one statement spanning several dates of a table
+/// (a single date cannot seal itself). Released on drop.
+struct SealHolds {
+    tables: Vec<(Arc<TableHandle>, Vec<Date>)>,
+}
+
+impl SealHolds {
+    fn take(engine: &crate::Engine, appends: &[(String, Date, u64)]) -> Result<Self> {
+        let mut dates: std::collections::BTreeMap<&str, Vec<Date>> = Default::default();
+        for (table, date, _) in appends {
+            dates.entry(table).or_default().push(*date);
+        }
+        let mut tables = Vec::new();
+        for (table, mut dates) in dates {
+            if dates.len() < 2 {
+                continue;
+            }
+            let handle = engine.lookup_table(table)?;
+            dates.sort();
+            let newest = dates[dates.len() - 1];
+            // Keep only what this statement took: an open COPY may
+            // already hold some of these partitions.
+            dates.retain(|date| handle.set_auto_seal_hold(*date, true));
+            dates.push(newest);
+            tables.push((handle, dates));
+        }
+        Ok(Self { tables })
+    }
+
+    /// Run the seal the holds postponed. Only once nothing can be
+    /// rolled back.
+    fn seal_postponed(mut self) {
+        for (handle, mut dates) in std::mem::take(&mut self.tables) {
+            let Some(newest) = dates.pop() else { continue };
+            for date in dates {
+                handle.set_auto_seal_hold(date, false);
+            }
+            handle.auto_seal_older(newest);
+        }
+    }
+}
+
+impl Drop for SealHolds {
+    fn drop(&mut self) {
+        for (handle, mut dates) in self.tables.drain(..) {
+            dates.pop();
+            for date in dates {
+                handle.set_auto_seal_hold(date, false);
+            }
+        }
+    }
+}
+
 impl crate::Engine {
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
@@ -1608,6 +1661,10 @@ impl crate::Engine {
         } else {
             self.preflight_appends(&kind)?
         };
+        // A failed apply truncates the statement's partitions by
+        // position, so its own appends to newer dates must not seal
+        // (permute) its older ones until it is over.
+        let holds = SealHolds::take(self, &pre_rows)?;
         let prev_last = wal.last_seq();
         let record = match wal.append(kind, term) {
             Ok(record) => record,
@@ -1652,6 +1709,7 @@ impl crate::Engine {
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
                 self.sequences.mark_logged(&marks);
+                holds.seal_postponed();
                 Ok(record)
             }
             Err(e) => {
