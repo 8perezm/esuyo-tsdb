@@ -571,7 +571,8 @@ fn parent_sync_fault_check() -> Result<()> {
         }
         if cur == 0 {
             c.set(-1);
-            return Err(Error::Io(std::io::Error::other(
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
                 "injected parent dir sync failure (snapshot swap)",
             )));
         }

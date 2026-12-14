@@ -560,7 +560,7 @@ fn errors_are_reported_not_panicked() {
         "SELECT * FROM t WHERE ROW_NUMBER() OVER (ORDER BY ts) > 1",
         "SELECT SUM(DISTINCT qty) FROM t",
         "UPDATE t SET px = 1",
-        "DELETE FROM t",
+        // DELETE is supported on both backends now (design task 11).
     ] {
         match engine.execute(sql) {
             Err(Error::Unsupported(_)) => {}

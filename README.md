@@ -189,11 +189,13 @@ the engine; over the wire they are truncated to microseconds.
   `cleartext`, `trust`. `trust` is refused on non-loopback listen
   addresses.
 - **Replication authentication.** With `--cluster-secret-file`, the
-  replication protocol (version 2) authenticates both sides with
+  replication protocol (version 3) authenticates both sides with
   mutual HMAC-SHA256 proofs and then MACs and sequences every frame.
-  Protocol v2 is a **stop-all upgrade from v1**: there is no rolling
-  compatibility or downgrade, so upgrade every node, gateway and
-  admin client together. Without a secret, replication binds and
+  Protocol v3 is a **stop-all upgrade from v2** (which was itself a
+  stop-all upgrade from v1): there is no rolling compatibility or
+  downgrade, so upgrade every node, gateway and admin client together.
+  Data directories written by older builds still open unchanged; only
+  mixed-version *live* replication is refused. Without a secret, replication binds and
   accepts loopback peers only (and refuses a non-loopback listener);
   that mode detects corruption but is not authentication, and a node
   with a secret never accepts a no-secret peer. The secret file has
@@ -378,7 +380,7 @@ single writer per database root.
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — PostgreSQL wire protocol,
   configuration flags, type mapping, catalog stubs, deviations
 - [`docs/REPLICATION.md`](docs/REPLICATION.md) — WAL, manual
-  replication transport (protocol v2), snapshots, admin commands
+  replication transport (protocol v3), snapshots, admin commands
 - [`docs/RAFT.md`](docs/RAFT.md) — Raft mode, membership changes,
   failure behaviour, known limitations
 - [`docs/GATEWAY.md`](docs/GATEWAY.md) — `esuyo-gateway` routing and

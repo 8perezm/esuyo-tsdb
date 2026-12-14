@@ -401,6 +401,17 @@ impl crate::Engine {
                 // floor still knows the high-water (review issue 2).
                 self.sequences.observe(*seq_id, *high_water)?;
             }
+            RecordKind::SeqSetVal {
+                seq_id,
+                value,
+                is_called,
+            } => {
+                // Explicit operator action: absolute set in log order, not
+                // behind the max-set rule (design §10.6). Applied on leader
+                // and followers alike; `observe_setval` persists `.seq`
+                // before this record counts as applied.
+                self.sequences.observe_setval(*seq_id, *value, *is_called)?;
+            }
             RecordKind::TermStart { term } => {
                 if let Some(s) = &state {
                     s.set_term(*term)?;
@@ -745,12 +756,54 @@ impl crate::Engine {
             Ok(h) => h,
             Err(_) => return Ok(()),
         };
-        if handle.is_in_memory() {
-            return Err(Error::Unsupported(
-                "DELETE replication is not available on in-memory tables yet".into(),
-            ));
-        }
         if handle.schema_version() != schema_version {
+            return Ok(());
+        }
+        if handle.is_in_memory() {
+            // Mem tables have no bitmap files: apply the leader's bitmaps
+            // by filtering the current column vectors under one write
+            // hold (design §16). Rows appended after each `snapshot_end`
+            // are the tail and survive, exactly as on the leader. The
+            // WAL applied_seq plus the table's last-delete-txid make
+            // replay/re-apply idempotent.
+            let mem = handle.mem_table_arc().ok_or_else(|| {
+                Error::CorruptLog("DeleteCommit on a mem handle without a mem table".into())
+            })?;
+            let mut changes: Vec<(crate::types::Date, usize, Vec<u8>)> =
+                Vec::with_capacity(partitions.len());
+            for part in partitions {
+                if part.deleted_count > part.snapshot_end {
+                    return Err(Error::CorruptLog(format!(
+                        "DeleteCommit on {table:?} date {} has deleted_count {} > snapshot_end {}",
+                        part.date, part.deleted_count, part.snapshot_end
+                    )));
+                }
+                let physical = handle.row_count_for_date(part.date)?;
+                if part.snapshot_end as usize > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "DeleteCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                        part.date, part.snapshot_end, physical
+                    )));
+                }
+                changes.push((part.date, part.snapshot_end as usize, part.bitmap.clone()));
+            }
+            if changes.is_empty() {
+                return Ok(());
+            }
+            let active = Arc::clone(&handle);
+            let verify = move || {
+                if active.is_retired()
+                    || !self
+                        .lookup_table(table)
+                        .is_ok_and(|h| Arc::ptr_eq(&h, &active))
+                {
+                    return Err(Error::CorruptLog(format!(
+                        "DeleteCommit on {table:?}: table changed before apply"
+                    )));
+                }
+                Ok(())
+            };
+            mem.publish_delete(handle.schema(), None, txid, &changes, verify)?;
             return Ok(());
         }
         let root = self.root().ok_or_else(|| {
@@ -848,6 +901,9 @@ impl crate::Engine {
                 }
             }
         }
+        crate::sql::exec::delete_fault_checkpoint(
+            crate::sql::exec::DELETE_FAULT_BEFORE_APPLY_PUBLISH,
+        )?;
         if !targets.is_empty() {
             handle.publish_deleted_batch(&targets);
             for (part_root, prev_txid) in superseded {
@@ -1634,11 +1690,8 @@ impl crate::Engine {
         // (review issue 4). `applied_seq` therefore covers every SeqAlloc
         // as soon as the statement applies, and a failed write's tail
         // truncation rolls the marker back together with its rows.
-        let marks = self.sequences.pending();
-        let mut pending: Vec<RecordKind> = marks
-            .iter()
-            .map(|&(seq_id, high_water)| RecordKind::SeqAlloc { seq_id, high_water })
-            .collect();
+        let ops = self.sequences.pending();
+        let mut pending: Vec<RecordKind> = ops.iter().map(|op| op.into_record()).collect();
         let kind = if pending.is_empty() {
             kind
         } else {
@@ -1708,7 +1761,7 @@ impl crate::Engine {
         // last_write_seq together with applied_seq.
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
-                self.sequences.mark_logged(&marks);
+                self.sequences.mark_logged(&ops);
                 holds.seal_postponed();
                 Ok(record)
             }
@@ -1838,13 +1891,19 @@ impl crate::Engine {
         orig: Error,
     ) -> Result<LogRecord> {
         // A serial INSERT is logged as a batch of `[SeqAlloc..., Append...]`.
-        // `SeqAlloc` writes no partitions, so it does not turn a rollback-
-        // able all-Append statement into an OutcomeUnknown poison case.
+        // Sequence records write no partitions, so they do not turn a
+        // rollback-able all-Append statement into an OutcomeUnknown poison
+        // case (a `setval` in the same statement behaves the same way).
         let all_append = match &record.kind {
             RecordKind::Append { .. } => true,
-            RecordKind::Batch { entries } => entries
-                .iter()
-                .all(|e| matches!(e, RecordKind::Append { .. } | RecordKind::SeqAlloc { .. })),
+            RecordKind::Batch { entries } => entries.iter().all(|e| {
+                matches!(
+                    e,
+                    RecordKind::Append { .. }
+                        | RecordKind::SeqAlloc { .. }
+                        | RecordKind::SeqSetVal { .. }
+                )
+            }),
             _ => false,
         };
         let poison = |state: &std::sync::Arc<crate::repl::state::ReplState>,
