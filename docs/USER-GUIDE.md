@@ -404,7 +404,7 @@ zeros and reads back as `NULL`. This is a deliberate deviation from
 PostgreSQL, where all zeros is an ordinary valid UUID; a genuine all-zero
 value on any write path is rejected with `22003` rather than silently
 turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
-full rationale, the replication protocol v4 bump, and the executor notes.
+full rationale, the replication protocol v5 bump, and the executor notes.
 
 `SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
 dictionary, so a value containing a newline or carriage return is refused
@@ -1214,8 +1214,8 @@ WAL/transport formats, snapshots, ack modes — are in
 [`docs/REPLICATION.md`](REPLICATION.md).
 
 All nodes share one long random cluster secret (mutual HMAC
-authentication, protocol v4; every node, gateway and admin client must
-speak protocol v4 — there is no rolling upgrade from v3, v2 or v1):
+authentication, protocol v5; every node, gateway and admin client must
+speak protocol v5 — there is no rolling upgrade from v4, v3, v2 or v1):
 
 ```sh
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
@@ -1494,7 +1494,7 @@ each verified against the code/tests on this branch:
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
-- **Replication/Raft specifics:** protocol v4 is a stop-all upgrade
+- **Replication/Raft specifics:** protocol v5 is a stop-all upgrade
   (no rolling compatibility); without a cluster secret, replication is
   loopback-only corruption detection, not authentication. Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and

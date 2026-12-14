@@ -462,7 +462,7 @@ single writer per database root.
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — PostgreSQL wire protocol,
   configuration flags, type mapping, catalog stubs, deviations
 - [`docs/REPLICATION.md`](docs/REPLICATION.md) — WAL, manual
-  replication transport (protocol v4), snapshots, admin commands
+  replication transport (protocol v5), snapshots, admin commands
 - [`docs/RAFT.md`](docs/RAFT.md) — Raft mode, membership changes,
   failure behaviour, known limitations
 - [`docs/GATEWAY.md`](docs/GATEWAY.md) — `esuyo-gateway` routing and

@@ -916,11 +916,33 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
     out
 }
 
-/// Render a schema with `#table`/`#version` header lines followed by
-/// v2 column lines (design §4.1). `table_id == 0` omits the `#table`
-/// line (unset identity); the `#version` line is always written.
+/// On-disk format version declared by every `.schema` file this build
+/// writes. v1 directories (written before the marker existed) carry no
+/// marker and are read as format 1. v2 adds WAL record kinds 20/21/22
+/// (compress, vacuum, update) and the per-partition state they publish.
+///
+/// The marker line is deliberately *not* a `#` comment: builds that do
+/// not understand it reject the `.schema` file with an error that names
+/// the line, rather than silently reading a generation whose update
+/// overlay / compression they cannot see. A build that understands the
+/// marker refuses any version greater than [`DISK_FORMAT_VERSION`].
+pub const DISK_FORMAT_VERSION: u32 = 2;
+
+/// First token of the on-disk format marker line.
+pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
+
+/// The exact marker line written to new `.schema` files. The trailing
+/// text makes the refusal message self-explaining on builds that do not
+/// recognise the marker at all.
+pub fn disk_format_marker_line() -> String {
+    format!("{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V2-OR-NEWER")
+}
+
+/// Render a schema with a format marker, `#table`/`#version` header
+/// lines and v2 column lines (design §4.1). `table_id == 0` omits the
+/// `#table` line (unset identity); the `#version` line is always written.
 pub fn format_schema_with_header(schema: &[ColumnDef], table_id: u64, version: u64) -> String {
-    let mut out = String::new();
+    let mut out = format!("{}\n", disk_format_marker_line());
     if table_id != 0 {
         out.push_str(&format!("#table {table_id}\n"));
     }
@@ -958,6 +980,28 @@ pub fn parse_schema_file_text(text: &str) -> Result<ParsedSchema> {
             continue;
         }
         let lineno = index + 1;
+        // On-disk format marker (see DISK_FORMAT_VERSION). Older
+        // builds have no marker (format 1) and parse normally. A
+        // marker this build does not understand is a hard refusal:
+        // never read a generation whose layout we cannot decode.
+        // A real column line always contains `:`, so only a bare
+        // marker line can be mistaken for one.
+        if !line.contains(':') {
+            if let Some(rest) = line.strip_prefix(DISK_FORMAT_MARKER_PREFIX) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let marked = digits.parse::<u32>().map_err(|_| {
+                    Error::InvalidSchemaFile(format!("line {lineno}: bad format marker {line:?}"))
+                })?;
+                if marked > DISK_FORMAT_VERSION {
+                    return Err(Error::UnsupportedFormat(format!(
+                        "version {marked} in {line:?} (this build supports up to \
+                         {DISK_FORMAT_VERSION}); stop every node, upgrade all binaries, \
+                         then restart"
+                    )));
+                }
+                continue;
+            }
+        }
         if let Some(header) = line.strip_prefix('#') {
             let header = header.trim();
             if let Some(rest) = header.strip_prefix("table ") {
@@ -1711,7 +1755,10 @@ mod tests {
         ];
         let text = format_schema_with_header(&schema, 6289731393552879725, 3);
         assert!(
-            text.starts_with("#table 6289731393552879725\n#version 3\n"),
+            text.starts_with(&format!(
+                "{}\n#table 6289731393552879725\n#version 3\n",
+                disk_format_marker_line()
+            )),
             "{text:?}"
         );
         assert!(text.contains("b:bool#10:default=b1\n"), "{text:?}");

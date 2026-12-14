@@ -50,11 +50,15 @@ fn round_trip_every_type_including_nulls_across_reopen() -> Result<()> {
         drop(table);
         drop(db);
     }
-    // On-disk layout: <root>/<date>/<table>/<column> + .schema, no header.
+    // On-disk layout: <root>/<date>/<table>/<column> + .schema. The
+    // first line is the format marker (see DISK_FORMAT_VERSION).
     let tdir = root.join("2026.12.11").join("alltypes");
     assert_eq!(
         fs::read_to_string(tdir.join(".schema"))?,
-        "#table 6289731393552879725\n#version 1\nb:bool#1\nn:long#2\nx:float#3\nsym:symbol#4\nts:timestamp#5\n"
+        format!(
+            "{}\n#table 6289731393552879725\n#version 1\nb:bool#1\nn:long#2\nx:float#3\nsym:symbol#4\nts:timestamp#5\n",
+            esuyo_tsdb::disk_format_marker_line()
+        )
     );
     assert_eq!(fs::metadata(tdir.join("b"))?.len(), 3);
     assert_eq!(fs::metadata(tdir.join("n"))?.len(), 3 * 8);
