@@ -4795,6 +4795,7 @@ mod tests {
                             body_rows: 2,
                             parted_crc: 3,
                             body_crc: 4,
+                            codec_crc: 0,
                         },
                         snapshot_end: 2,
                         deleted_count: 1,

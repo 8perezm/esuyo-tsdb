@@ -740,7 +740,15 @@ impl crate::Engine {
                                     require_closed: true,
                                     publish_lock: Some(handle.commit_lock_arc()),
                                 };
-                                let outcome = handle.compress_partition_date(*date, &opts)?;
+                                let outcome =
+                                    handle.compress_partition_date(*date, &opts).map_err(|e| {
+                                        self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "CompressPartition for {table:?} at {date} failed locally: {e}"
+                                            ),
+                                        )
+                                    })?;
                                 if outcome.codec_crc != expected_desc.codec_crc
                                     || outcome.codec_crc != *plan_id
                                 {

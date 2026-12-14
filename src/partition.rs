@@ -68,6 +68,12 @@ pub fn is_generation_name(name: &str) -> bool {
 /// hidden from a listing.
 pub fn partition_dir_has_rows(partition_root: &Path) -> bool {
     let storage = resolve_storage_dir(partition_root);
+    // R1: a fully-encoded compressed generation has no raw column
+    // files at all — the manifest row count is the only truth. A
+    // corrupt manifest reports `true` (never hide a partition).
+    if let Ok(Some(manifest)) = crate::compress::manifest::Manifest::read_from(&storage) {
+        return manifest.rows > 0;
+    }
     match crate::types::read_schema_file(&partition_root.join(".schema")) {
         Ok(schema) => schema
             .iter()
@@ -1875,6 +1881,15 @@ pub(crate) fn publish_new_partition(
 ) -> Result<usize> {
     let staging = partition_root.join(copy_tmp_dir_name(txid));
     if staging.is_dir() {
+        // Flipping CURRENT to a fresh raw generation must never
+        // discard a live compressed generation that holds rows the
+        // staging build does not know about.
+        let live_storage = resolve_storage_dir(partition_root);
+        if CompressionPlan::load(&live_storage, schema)?.is_some_and(|p| p.rows > 0) {
+            return Err(Error::Unsupported(
+                "cannot publish a new partition generation over a compressed generation".into(),
+            ));
+        }
         // fsync staging files + dir before the rename (followers
         // fsync their own staging bytes at this point, §3.2).
         for def in schema {
@@ -2255,6 +2270,12 @@ pub(crate) fn rollback_segment_rename(
 ) -> Result<()> {
     use std::io::Write;
     let storage = resolve_storage_dir(partition_root);
+    // Segment publishes refuse compressed generations (see
+    // `merge_segment_into_live`), so there is never anything to undo
+    // there — and renaming its RAW siblings out would corrupt it.
+    if matches!(CompressionPlan::load(&storage, schema), Ok(Some(_))) {
+        return Ok(());
+    }
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
         let live = storage.join(&def.name);
@@ -2383,6 +2404,15 @@ pub(crate) fn merge_segment_into_live(
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let storage = resolve_storage_dir(partition_root);
+    // A compressed generation is immutable whole-file state: segment
+    // bytes must never be renamed/pwritten into it (encoded columns
+    // have no raw file; RAW siblings belong to the manifest's row
+    // count). Loud refusal, never a partial merge.
+    if CompressionPlan::load(&storage, schema)?.is_some() {
+        return Err(Error::Unsupported(
+            "cannot merge a segment into a compressed partition generation".into(),
+        ));
+    }
     // Final timestamp sorted flag, computed BEFORE any byte moves
     // (prefix still intact, segment still in place). Persisted
     // after the merge succeeds; a stale-true flag would corrupt
@@ -4280,6 +4310,14 @@ pub struct Partition {
     /// shared with snapshot clones so a pinned snapshot keeps its
     /// decoded bytes after a later re-compression flip.
     decoded: Arc<DecodedCells>,
+    /// Pinned `.cz` container mmaps per schema index (encoded columns
+    /// only), shared with snapshot clones. Pinning maps the container
+    /// (no bytes are read or decoded — page faults stay lazy, exactly
+    /// like a raw column mmap) so a snapshot taken under the table lock
+    /// survives a later SEAL deleting the superseded generation, while
+    /// the expensive decode still happens only when a statement
+    /// actually touches the column (`decoded_for_index`).
+    cz_mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
 }
 
 impl Partition {
@@ -4297,6 +4335,7 @@ impl Partition {
             var_mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             compression,
             decoded: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
+            cz_mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             opened: Mutex::new(Vec::new()),
             attrs_cache: Arc::new(Mutex::new(None)),
             gidx_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -4424,6 +4463,7 @@ impl Partition {
             deleted_state: self.deleted_state.clone(),
             compression: Arc::clone(&self.compression),
             decoded: Arc::clone(&self.decoded),
+            cz_mmaps: Arc::clone(&self.cz_mmaps),
         }
     }
 
@@ -4482,6 +4522,7 @@ impl Partition {
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.var_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.decoded = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.cz_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.compression = Arc::new(CompressionState::load(&self.storage_dir, &self.schema));
         crate::lock(&self.opened).clear();
         crate::lock(&self.gidx_cache).clear();
@@ -4512,6 +4553,7 @@ impl Partition {
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.var_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.decoded = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.cz_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         self.compression = Arc::new(CompressionState::load(&self.storage_dir, &self.schema));
         crate::lock(&self.opened).clear();
         crate::lock(&self.gidx_cache).clear();
@@ -4540,6 +4582,19 @@ impl Partition {
                 if let Some(&v) = flags.get(column) {
                     return Ok(v);
                 }
+                // Cache already resolved (pinned snapshot, or an
+                // earlier `sorted_attr` seeded it): a missing entry is
+                // computed from this handle's own slice below, never
+                // by re-reading `.attrs` — a concurrent SEAL may have
+                // rewritten that file for a different row order, and
+                // its flag would prune this snapshot wrongly.
+                drop(cache);
+                let computed = attributes::is_sorted(self.timestamp_column(column)?);
+                let mut cache = crate::lock(&self.attrs_cache);
+                cache
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(column.to_string(), computed);
+                return Ok(computed);
             }
         }
         if let Some(flags) = attributes::read_attrs(&self.path) {
@@ -4874,17 +4929,23 @@ impl Partition {
     /// unused bad column never breaks an otherwise valid query).
     pub(crate) fn pin_snapshot_state(&self) {
         for (idx, column) in self.schema.iter().enumerate() {
-            let _ = self.mmap_for_index(idx);
-            // Encoded columns pin their decoded image the same way:
-            // after this, a snapshot clone answers from shared cells
-            // even if a later flip removes the superseded generation.
+            // Encoded columns pin their `.cz` container *mmap* only —
+            // never the decoded image. Mapping reads no payload bytes
+            // (page faults stay lazy, as for raw mmaps), but holding
+            // the mapping keeps the container readable after a later
+            // flip removes the superseded generation. The decode
+            // itself is deferred to `decoded_for_index`, i.e. to the
+            // first statement that actually touches the column, so a
+            // query over columns A+B never pays to decode C…Z.
             if self
                 .compression
                 .plan
                 .as_ref()
                 .is_some_and(|p| p.is_encoded(idx))
             {
-                let _ = self.decoded_for_index(idx);
+                let _ = self.cz_mmap_for_index(idx);
+            } else {
+                let _ = self.mmap_for_index(idx);
             }
             // A variable numeric column is an (offsets, ~var blob)
             // pair. `mmap_for_index` cannot map it (no fixed width),
@@ -4896,8 +4957,21 @@ impl Partition {
                 let _ = self.var_pair_for_index(idx);
             }
         }
-        for col in &self.schema {
-            let _ = self.sorted_attr(&col.name);
+        // Seed only the sorted flags already persisted in `.attrs`,
+        // and resolve the cache (possibly empty) so a later
+        // `sorted_attr` computes a missing flag from this snapshot's
+        // own pinned slice instead of re-reading a `.attrs` a later
+        // SEAL rewrote for a different row order. Computing here
+        // would scan (and, for an encoded timestamp column, decode)
+        // data this statement may never touch.
+        {
+            let mut cache = crate::lock(&self.attrs_cache);
+            let entry = cache.get_or_insert_with(BTreeMap::new);
+            if let Some(flags) = attributes::read_attrs(&self.path) {
+                for (name, sorted) in flags {
+                    entry.entry(name).or_insert(sorted);
+                }
+            }
         }
         if let Some(col) = self.cluster_column() {
             let _ = self.parted_index(&col);
@@ -5061,6 +5135,60 @@ impl Partition {
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, bytes.len() / size) })
     }
 
+    /// Pinned mmap of the `.cz` container for schema column `idx`
+    /// (`Ok(None)` for RAW columns). Mapping only — no payload bytes
+    /// are read and nothing is validated or decoded here; length/CRC/
+    /// container validation happens in `decoded_for_index` at first
+    /// actual use. A missing/unreadable container is an error the
+    /// caller may ignore (pinning is best-effort); it is not cached,
+    /// so a later real read re-attempts and surfaces it loudly.
+    fn cz_mmap_for_index(&self, idx: usize) -> Result<Option<Arc<Mmap>>> {
+        if let Some(e) = self.compression.error() {
+            return Err(e);
+        }
+        let Some(plan) = &self.compression.plan else {
+            return Ok(None);
+        };
+        if !plan.is_encoded(idx) {
+            return Ok(None);
+        }
+        let cell = self
+            .cz_mmaps
+            .get(idx)
+            .ok_or_else(|| Error::CorruptColumnFile(format!("internal: no cz slot {idx}")))?;
+        if let Some(cached) = cell.get() {
+            return Ok(cached.clone());
+        }
+        let column = self
+            .schema
+            .get(idx)
+            .ok_or_else(|| Error::UnknownColumn(format!("#{idx}")))?;
+        let cz_path = self
+            .storage_dir
+            .join(crate::compress::cz_file_name(&column.name));
+        let file = File::open(&cz_path).map_err(|e| {
+            Error::CorruptColumnFile(format!(
+                "encoded column {} unreadable: {e}",
+                cz_path.display()
+            ))
+        })?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len == 0 {
+            return Err(Error::CorruptColumnFile(format!(
+                "encoded column {} is empty",
+                cz_path.display()
+            )));
+        }
+        // SAFETY: read-only open of an immutable compressed generation
+        // (same discipline as `mmap_for_index`): the mapping is cached
+        // in `self` and shared with snapshot clones, so it stays valid
+        // after a later flip unlinks the superseded generation.
+        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+        let arc = Arc::new(mmap);
+        let stored = cell.get_or_init(|| Some(Arc::clone(&arc)));
+        Ok(stored.clone())
+    }
+
     /// Decoded image for an encoded column (process-cache first, then
     /// `.cz` payload validated against the manifest line: length,
     /// whole-payload CRC, container parse, then block decode bounded
@@ -5111,12 +5239,16 @@ impl Partition {
             let stored = cell.get_or_init(|| Some(words));
             return Ok(stored.clone());
         }
-        let bytes = fs::read(&cz_path).map_err(|e| {
+        // Decode from the pinned container mmap (mapped at pin time
+        // or on this first touch): the bytes stay readable even if a
+        // later flip removed the superseded generation's files.
+        let mmap = self.cz_mmap_for_index(idx)?.ok_or_else(|| {
             Error::CorruptColumnFile(format!(
-                "encoded column {} unreadable: {e}",
+                "encoded column {} has no container mapping",
                 cz_path.display()
             ))
         })?;
+        let bytes: &[u8] = &mmap;
         if bytes.len() as u64 != line.payload_len {
             return Err(Error::CorruptColumnFile(format!(
                 "encoded column {} length {} != manifest payload_len {}",
@@ -5125,14 +5257,14 @@ impl Partition {
                 line.payload_len
             )));
         }
-        if crc32c_fast(&bytes) != line.payload_crc32c {
+        if crc32c_fast(bytes) != line.payload_crc32c {
             return Err(Error::CorruptColumnFile(format!(
                 "encoded column {} payload CRC mismatch",
                 cz_path.display()
             )));
         }
         let width = column.width();
-        let decoded = crate::compress::decode_column_parallel(line.codec, width, plan.rows, &bytes)
+        let decoded = crate::compress::decode_column_parallel(line.codec, width, plan.rows, bytes)
             .map_err(|e| Error::CorruptColumnFile(format!("{}: {e}", cz_path.display())))?;
         // Re-home into u128 storage for guaranteed 16-byte alignment.
         let n_words = decoded.len().div_ceil(16);
@@ -7199,5 +7331,196 @@ mod tests {
         template.close().expect("close template");
         assert_eq!(snap.timestamp_column("ts").expect("snap ts").len(), 3);
         assert_eq!(snap.row_count().expect("snap rows"), 3);
+    }
+
+    /// Lazy per-statement decode: pinning a snapshot must map the
+    /// `.cz` containers WITHOUT decoding any encoded column; a
+    /// snapshot decodes only the column it actually touches, and a
+    /// corrupt untouched column does not break reads of its siblings
+    /// (it errors loudly only when touched).
+    #[test]
+    fn compressed_pin_is_lazy_and_decode_is_per_column() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        fs::create_dir_all(&root).expect("mkdir");
+        let rows = 2_000usize;
+        for (name, width) in [("ts", 8usize), ("sym", 4), ("px", 8)] {
+            let mut bytes = Vec::with_capacity(rows * width);
+            for i in 0..rows as u128 {
+                let v = if name == "px" {
+                    (100.0f64 + (i % 100) as f64).to_le_bytes().to_vec()
+                } else {
+                    i.to_le_bytes()[..width].to_vec()
+                };
+                bytes.extend_from_slice(&v);
+            }
+            fs::write(root.join(name), bytes).expect("write col");
+        }
+        fs::write(root.join(".closed"), b"").expect("closed marker");
+        let schema = schema();
+        let suite = crate::compress::SuiteConfig {
+            min_bytes: 16,
+            ..crate::compress::DEFAULT_SUITE
+        };
+        crate::compression::compress_partition_dir(
+            &root,
+            &schema,
+            &crate::compression::CompressOptions {
+                suite,
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress");
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let template = Partition::new(root.clone(), date, "trades".to_string(), schema.clone());
+        let plan = template
+            .compression
+            .plan
+            .clone()
+            .expect("compressed generation must carry a plan");
+        let encoded: Vec<usize> = (0..schema.len()).filter(|&i| plan.is_encoded(i)).collect();
+        assert!(
+            encoded.len() >= 2,
+            "fixture must encode >=2 columns: {encoded:?}"
+        );
+
+        // Pinning maps containers but decodes nothing.
+        template.pin_snapshot_state();
+        for &idx in &encoded {
+            assert!(
+                template.decoded[idx].get().is_none(),
+                "pin must not decode column idx {idx}"
+            );
+            assert!(
+                template.cz_mmaps[idx].get().is_some(),
+                "pin must map the container for idx {idx}"
+            );
+        }
+
+        // A snapshot touching only the first encoded column decodes
+        // only that column.
+        let snap = template.snapshot_clone(rows);
+        let target = encoded[0];
+        let decoded = snap
+            .decoded_for_index(target)
+            .expect("decode target column")
+            .expect("target column is encoded");
+        assert!(!decoded.is_empty());
+        for &idx in &encoded[1..] {
+            assert!(
+                snap.decoded[idx].get().is_none(),
+                "untouched encoded column idx {idx} must stay undecoded"
+            );
+        }
+
+        // Corrupt an untouched sibling's payload: reads of the good
+        // column still succeed; touching the corrupt one errors.
+        let victim = encoded[1];
+        let storage = resolve_storage_dir(&root);
+        let cz = storage.join(crate::compress::cz_file_name(&schema[victim].name));
+        let mut payload = fs::read(&cz).expect("read victim cz");
+        let mid = payload.len() / 2;
+        payload[mid] ^= 0xff;
+        fs::write(&cz, &payload).expect("corrupt victim cz");
+        // Fresh handle over the corrupted generation (unique tempdir
+        // path, so the process decoded cache cannot mask the flip).
+        let fresh = Partition::new(root.clone(), date, "trades".to_string(), schema.clone());
+        fresh.pin_snapshot_state();
+        let snap2 = fresh.snapshot_clone(rows);
+        assert!(
+            snap2
+                .decoded_for_index(target)
+                .expect("good column")
+                .is_some(),
+            "corrupt sibling must not break the good column"
+        );
+        assert!(
+            matches!(
+                snap2.decoded_for_index(victim),
+                Err(Error::CorruptColumnFile(_))
+            ),
+            "corrupt column must error loudly when touched"
+        );
+    }
+
+    /// R1 for listings: a fully-encoded generation (no raw column
+    /// files at all) must still report rows present, and a segment
+    /// merge must refuse to touch it loudly.
+    #[test]
+    fn compressed_has_rows_and_segment_merge_fence() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        fs::create_dir_all(&root).expect("mkdir");
+        let rows = 2_000usize;
+        for (name, width) in [("ts", 8usize), ("sym", 4), ("px", 8)] {
+            let mut bytes = Vec::with_capacity(rows * width);
+            for i in 0..rows as u128 {
+                let v = if name == "px" {
+                    100.0f64.to_le_bytes().to_vec()
+                } else {
+                    i.to_le_bytes()[..width].to_vec()
+                };
+                bytes.extend_from_slice(&v);
+            }
+            fs::write(root.join(name), bytes).expect("write col");
+        }
+        fs::write(root.join(".closed"), b"").expect("closed marker");
+        let schema = schema();
+        let suite = crate::compress::SuiteConfig {
+            min_bytes: 16,
+            ..crate::compress::DEFAULT_SUITE
+        };
+        crate::compression::compress_partition_dir(
+            &root,
+            &schema,
+            &crate::compression::CompressOptions {
+                suite,
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress");
+
+        let storage = resolve_storage_dir(&root);
+        let plan = CompressionPlan::load(&storage, &schema)
+            .expect("load plan")
+            .expect("compressed plan");
+        for (idx, def) in schema.iter().enumerate() {
+            assert!(
+                plan.is_encoded(idx),
+                "fixture column {} must be encoded (no raw file)",
+                def.name
+            );
+            assert!(
+                !storage.join(&def.name).exists(),
+                "encoded column {} must have no raw file",
+                def.name
+            );
+        }
+        assert!(
+            partition_dir_has_rows(&root),
+            "fully-encoded generation must report rows present"
+        );
+
+        let mut noop = || Ok(());
+        assert!(
+            matches!(
+                merge_segment_into_live(&root, &schema, 9, 0, rows as u64, false, &mut noop),
+                Err(Error::Unsupported(_))
+            ),
+            "segment merge into a compressed generation must refuse"
+        );
+        // The failed merge changed nothing.
+        let part = Partition::new(
+            root.clone(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            schema,
+        );
+        assert_eq!(part.row_count().expect("rows after refused merge"), rows);
     }
 }

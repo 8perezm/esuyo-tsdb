@@ -307,6 +307,46 @@ fn remove_legacy_generation_files(storage: &Path, schema: &[ColumnDef], root: &P
     }
 }
 
+/// Publish-time revalidation (design §6.3 step 3): encoding ran
+/// lock-free, so anything that flipped the live generation, rewrote
+/// the layout descriptor, dropped the `.closed` marker, or published
+/// a live tombstone since the build started must discard the staged
+/// generation instead of overwriting/resurrecting it. Runs under the
+/// publish lock; every failure is a loud, retryable
+/// [`Error::SchemaChanged`] — never a silent skip.
+fn revalidate_before_publish(
+    root: &Path,
+    schema: &[ColumnDef],
+    storage: &Path,
+    prev_layout: &LayoutDesc,
+    require_closed: bool,
+    rows: u64,
+) -> Result<()> {
+    let changed = |what: &str| {
+        Error::SchemaChanged(format!(
+            "partition {} changed during compression ({what}); retry COMPRESS TABLE",
+            root.display()
+        ))
+    };
+    if require_closed && !root.join(".closed").exists() {
+        return Err(changed("closed marker removed"));
+    }
+    let live_storage = resolve_storage_dir(root);
+    if live_storage != storage {
+        return Err(changed("live generation flipped"));
+    }
+    if CompressionPlan::load(&live_storage, schema)?.is_some() {
+        return Err(changed("generation already compressed concurrently"));
+    }
+    if crate::partition::current_layout_desc(root)? != *prev_layout {
+        return Err(changed("layout descriptor changed"));
+    }
+    if crate::partition::load_deleted_state(root, rows)?.is_some() {
+        return Err(changed("live tombstone published"));
+    }
+    Ok(())
+}
+
 /// Compress one partition directory (`<root>/<date>/<table>`).
 /// See the module docs for the publish protocol. Idempotent:
 /// an already-compressed live generation is a no-op returning its
@@ -409,10 +449,28 @@ pub fn compress_partition_dir(
     // so snapshot pinning cannot interleave with the flip. Encoding
     // above ran lock-free.
     let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
-    let gen_dir = root.join(&generation);
-    if gen_dir.exists() {
-        let _ = fs::remove_dir_all(&gen_dir);
+    // Revalidate under the publish lock: a SEAL/DELETE/ALTER that
+    // landed while encoding ran lock-free must discard this build,
+    // never be overwritten by the flip below.
+    if let Err(e) = revalidate_before_publish(
+        root,
+        schema,
+        &storage,
+        &prev_layout,
+        opts.require_closed,
+        rows,
+    ) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
     }
+    // The generation name was picked lock-free; a concurrent writer
+    // may have claimed it since. Never delete another generation to
+    // reuse the name — pick the next free one under the lock.
+    let mut generation = generation;
+    if root.join(&generation).exists() {
+        generation = next_generation_name(root);
+    }
+    let gen_dir = root.join(&generation);
     fs::rename(&staging, &gen_dir)?;
     sync_dir(root)?;
     flip_current(root, &generation)?;
@@ -808,5 +866,72 @@ mod tests {
             ts[..slice_end].windows(2).all(|w| w[0] <= w[1]),
             "timestamps must ascend inside a symbol slice"
         );
+    }
+
+    /// Publish-time revalidation: unchanged state passes; a lost
+    /// `.closed`, a flipped generation, a rewritten layout, or a
+    /// freshly published live tombstone each discard the build with
+    /// a loud `SchemaChanged` (design §6.3 step 3).
+    #[test]
+    fn revalidate_before_publish_fences_interleaved_layout_events() {
+        let _serial = compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("trades");
+        let rows = 5_000usize;
+        build_raw_partition(&root, rows);
+        let schema = test_schema();
+        let storage = resolve_storage_dir(&root);
+        let prev = crate::partition::current_layout_desc(&root).expect("prev layout");
+        let check =
+            || revalidate_before_publish(&root, &schema, &storage, &prev, true, rows as u64);
+        check().expect("unchanged state must validate");
+
+        // `.closed` removed mid-build.
+        fs::remove_file(root.join(".closed")).expect("remove closed");
+        assert!(
+            matches!(check(), Err(Error::SchemaChanged(_))),
+            "lost .closed must fence"
+        );
+        write_file_sync(&root.join(".closed"), &[]).expect("restore closed");
+        check().expect("restored closed validates");
+
+        // Live generation flipped (CURRENT moved).
+        fs::create_dir_all(root.join("gen-000001")).expect("gen dir");
+        fs::write(root.join("CURRENT"), "gen-000001\n").expect("flip CURRENT");
+        assert!(
+            matches!(check(), Err(Error::SchemaChanged(_))),
+            "generation flip must fence"
+        );
+        fs::remove_file(root.join("CURRENT")).expect("unflip");
+        let _ = fs::remove_dir_all(root.join("gen-000001"));
+        check().expect("restored generation validates");
+
+        // Layout descriptor rewritten.
+        let mut drifted = prev;
+        drifted.epoch = drifted.epoch.saturating_add(1);
+        drifted.write_atomic(&root).expect("write drifted layout");
+        assert!(
+            matches!(check(), Err(Error::SchemaChanged(_))),
+            "layout drift must fence"
+        );
+        prev.write_atomic(&root).expect("restore layout");
+        check().expect("restored layout validates");
+
+        // Live tombstone published during the build.
+        let pointer = crate::partition::DeletedPointer::for_whole_partition(
+            77,
+            crate::partition::live_generation_name(&root),
+            prev,
+            rows as u64,
+        );
+        pointer
+            .write_atomic(&root)
+            .expect("write tombstone pointer");
+        assert!(
+            matches!(check(), Err(Error::SchemaChanged(_))),
+            "live tombstone must fence"
+        );
+        fs::remove_file(root.join(crate::partition::DELETED_POINTER_FILE)).expect("remove pointer");
+        check().expect("tombstone cleared validates");
     }
 }
