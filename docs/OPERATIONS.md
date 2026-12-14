@@ -208,6 +208,53 @@ Guarantees:
    COUNT(*)` per table, and `SHOW esuyo_status`. Only then point
    traffic at it and retire the old directory.
 
+### Consistency under concurrent writes (verified limits)
+
+The offline `backup`/`restore` path is stopped-directory only: it
+holds the source/target advisory lock and refuses a live directory
+(§2 runbook step 1, §3). There is deliberately **no online file-copy
+backup**. A "backup under load" is therefore produced in one of two
+ways, both covered by `tests/backup_offline.rs` and
+`tests/backup_snapshot.rs`:
+
+1. **Standalone / stopped directory.** Run the mixed load
+   (INSERT/COPY/DELETE/ALTER/DROP+RENAME/SEAL and serial inserts),
+   stop cleanly at a statement boundary, then `backup`. The restored
+   tree is byte-identical to that stopped tree and equals an exact
+   *prefix* of the committed statement history. A raw copy of the
+   live tree is **not** supported and can tear across column files,
+   the symbol dictionary and the WAL even when its own CRC passes.
+2. **Replication leader (online).** `repl::snapshot::create_snapshot`
+   takes the snapshot gate + repl write lock, so it cuts at a
+   statement boundary while writes continue. Its manifest `seq` is
+   the *blocked-durable* applied seq (never past an open COPY's first
+   chunk). The snapshot tree, and a follower bootstrapped from it and
+   replayed to the leader's tail, equal exactly the state from
+   applying WAL records `1..=seq` to an empty engine: no torn files,
+   no resurrected DELETE rows, no duplicate serial ids.
+
+Limits, pinned by those tests:
+
+- The cut is at a *statement* boundary, never inside one. An open
+  COPY's staging rows stay invisible until its `TX_COMMIT`; an
+  aborted COPY's tail is discarded, never resurrected. The follower
+  replays the open transaction's records from `seq + 1`.
+- Physical layout (seal timing, row order) is node-local. Comparisons
+  are on total-ordered logical contents; order-only queries over tied
+  timestamps can still differ between a sealed and an unsealed node
+  (see `tests/replica_consistency.rs`).
+- SERIAL high-water (`.seq`) is copied by both mechanisms. A
+  bootstrap follower promoted to leader continues the sequence;
+  Raft mode refuses serial DDL/ingest outright (`0A000`).
+- An interrupted/tampered offline backup is detected by the manifest
+  CRC / per-file size checks; `restore` refuses a corrupt backup and
+  leaves a non-empty target untouched, and removes a partial tree it
+  created. A failed snapshot install rolls back to the old root
+  (reopening engine + WAL) and a retry succeeds; a corrupt incoming
+  tree is rejected before any root rename.
+- A restored copy of a node that is still live in its cluster shares
+  identity/state lineage with the original; see the cautions below.
+
 ### Raft / replication cautions
 
 The backup contains everything in the data dir except the `.lock`
