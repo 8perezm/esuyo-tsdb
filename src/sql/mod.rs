@@ -183,6 +183,13 @@ impl Engine {
     pub fn open_with_options(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
         let db = Database::open(&root_buf)?;
+        // DELETE design §8.4.3 rule 1: in replicated mode a node never
+        // changes its layout on its own. The leader logs SealPartition
+        // records that every node applies at the same log position;
+        // standalone databases keep today's best-effort local auto-seal.
+        if options.replication.is_some() {
+            db.set_auto_seal_allowed(false);
+        }
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),

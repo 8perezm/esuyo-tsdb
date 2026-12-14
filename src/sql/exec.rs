@@ -752,6 +752,57 @@ fn repl_seal(
     })
 }
 
+/// Leader-side auto-seal preflight (DELETE design §8.4.3 rule 2).
+///
+/// On a replicated node `Table::append` does NOT auto-seal — layouts may
+/// change only through the log, otherwise a bitmap computed on the leader
+/// would name different physical rows on a follower (§1.7). The leader
+/// therefore detects the same date roll `append` used to detect, and
+/// returns the older partitions a seal round would rewrite. These are
+/// logged as `SealPartition` records before the Append batch, so every
+/// node applies the same layout event at the same log position.
+///
+/// `term` is the Raft term (0 in manual mode); a term change clears the
+/// leader's seen-date set so a newly elected leader seals older
+/// partitions again instead of leaving them unsorted for ever.
+fn auto_seal_preflight_targets(
+    handle: &TableHandle,
+    dates: &[crate::types::Date],
+    term: u64,
+) -> Result<Option<(crate::types::Date, Vec<crate::types::Date>)>> {
+    let Some(before) = handle.leader_auto_seal_trigger(dates, term) else {
+        return Ok(None);
+    };
+    let targets = handle.auto_seal_targets(before);
+    for d in &targets {
+        handle.validate_sealable(*d)?;
+    }
+    Ok(Some((before, targets)))
+}
+
+/// Manual-WAL leader auto-seal: log+apply the `SealPartition` records a
+/// date roll triggers, under the repl write lock the caller already
+/// holds, before the Append batch is logged. `wait_ack_mode` keeps the
+/// seal durable before any row lands so even a leader crash between a
+/// write and its seal cannot lose the layout event.
+fn repl_auto_seal_preflight(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    dates: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let Some((_, targets)) = auto_seal_preflight_targets(handle, dates, 0)? else {
+        return Ok(());
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+    check_token(cancel)?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(handle.name(), &targets))?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(())
+}
+
 /// Standalone (no WAL) `SEAL TABLE`: seal directly, synchronously.
 fn execute_seal(
     engine: &crate::Engine,
@@ -1076,18 +1127,14 @@ fn execute_delete(
     // the write gate + pipeline barrier path (task 7), exactly like the
     // other DDL writes; the applier owns the layout fence.
     let handle = engine.lookup_table(table)?;
-    // Nodes seal CLUSTER BY partitions on their own schedules, so row
-    // positions can differ between them, and a Raft node cannot yet
-    // resync when they do.
-    if engine.is_raft_mode() && handle.cluster_by().is_some() {
-        return Err(Error::Unsupported(
-            "DELETE on a CLUSTER BY table is not available in cluster mode yet".into(),
-        ));
-    }
-    // CLUSTER BY tables are supported while serving replicas: row
-    // positions are node-local, so a replica whose layout diverged is
-    // fenced to a snapshot instead of applying bits to the wrong rows
-    // (design §1.7/§8.4). The apply path owns that check.
+    // CLUSTER BY tables are supported in cluster mode (design §8.4.3,
+    // option O1): layout changes only through the log — the leader
+    // proposes `SealPartition` records that every node applies at the
+    // same log position — so two nodes applying the same log end with
+    // identical layouts and the DELETE's physical positions name the
+    // same rows everywhere. A node whose layout nonetheless diverged
+    // (pre-upgrade data, offline tool) is fenced at apply instead of
+    // having bits applied to the wrong rows (§8.4.5).
     if handle.is_in_memory() {
         return Err(Error::Unsupported(format!(
             "DELETE FROM {table:?} is not available on in-memory tables yet"
@@ -1549,15 +1596,12 @@ fn commit_delete_replicated(
         rt.wait_applied_through_log(&state)?;
         recheck()?;
         for s in staged {
-            // The same holds for a partition clustered by hand. And
-            // another leader may have deleted from it since the scan,
-            // whose tombstones this bitmap would undo.
-            if s.pointer.layout != crate::partition::LayoutDesc::default() {
-                return Err(Error::Unsupported(format!(
-                    "DELETE on the clustered partition {} is not available in cluster mode yet",
-                    s.date
-                )));
-            }
+            // A clustered partition is safe here: seals are logged and
+            // applied in order on every node (§8.4.3), so the captured
+            // layout descriptor matches everywhere, and the apply path
+            // fences a node whose layout diverged (§8.4.5). Only the
+            // tombstone-generation recheck below is needed to catch a
+            // concurrent DELETE that moved the pointer under our scan.
             let current = crate::partition::DeletedPointer::read_from(&s.part_root)?;
             if current.map(|p| p.txid) != s.prev_txid {
                 return Err(Error::SchemaChanged(format!(
@@ -2807,10 +2851,36 @@ pub(crate) fn append_partitioned(
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
+            // Leader auto-seal (design §8.4.3 rule 2): a date roll logs
+            // SealPartition records that every node applies in order.
+            // The cheap, lock-free trigger check means ordinary inserts
+            // into an already-seen date take no extra gate and their
+            // throughput is unchanged. The leadership check comes
+            // FIRST: a follower must be refused here, never take the
+            // write gate / pipeline barrier for a seal it cannot propose.
+            rt.ensure_leader_for_write()?;
+            check_token(cancel)?;
+            let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
+            if let Some((before, _)) = auto_seal_preflight_targets(handle, &touched, state.term())?
+            {
+                let _gate = rt.lock_write_gate();
+                let _barrier = rt.pipeline_barrier_begin(&state)?;
+                rt.wait_applied_through_log(&state)?;
+                // Re-derive targets from the post-barrier catalog so a
+                // seal/ALTER that landed during the wait is respected.
+                let fresh = engine.lookup_table(handle.name())?;
+                let targets = fresh.auto_seal_targets(before);
+                for d in &targets {
+                    fresh.validate_sealable(*d)?;
+                }
+                if !targets.is_empty() {
+                    check_token(cancel)?;
+                    rt.propose_blocking(seal_entries(fresh.name(), &targets))?;
+                }
+            }
             // Pre-proposal gate (again inside `raft_append_partitioned`):
             // after `pipeline_submit` the write is committed to the
             // Raft log and no longer cancellable.
-            check_token(cancel)?;
             return raft_append_partitioned(engine, &rt, &state, handle, partitions, cancel)
                 .map(|_| total_rows);
         }
@@ -2840,6 +2910,13 @@ pub(crate) fn append_partitioned(
             )));
         }
         let handle = fresh.as_ref();
+        // Leader auto-seal (design §8.4.3 rule 2): log the seals this
+        // date roll triggers before the Append batch, so followers and
+        // replay apply the same layout events at the same log positions.
+        if handle.cluster_by().is_some() {
+            let touched: Vec<_> = partitions.iter().map(|(d, _)| *d).collect();
+            repl_auto_seal_preflight(engine, handle, &touched, cancel)?;
+        }
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             // Positional reservation reads the PHYSICAL count: under

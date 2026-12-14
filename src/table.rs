@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cluster::{seal_partition_dir, SealOutcome};
@@ -498,6 +498,19 @@ pub struct Table {
     /// database was opened read-only (another process holds the
     /// writer lock). Every write path refuses before touching disk.
     read_only: Arc<AtomicBool>,
+    /// Shared with the owning [`crate::Database`]: whether this table
+    /// may auto-seal older partitions from `append` (DELETE design
+    /// §8.4.3 rule 1). False on replicated nodes: layout changes only
+    /// through the log, with the leader proposing `SealPartition`.
+    auto_seal_allowed: Arc<AtomicBool>,
+    /// Leader-preflight view of which dates have already triggered an
+    /// auto-seal round (`first_for_date` in replicated mode, where the
+    /// leader — not `Table::append` — owns the decision). Reset when
+    /// the Raft term changes so a new leader seals older partitions
+    /// again (§8.4.3: sealing must resume after a leader change).
+    auto_seal_seen: Arc<Mutex<HashSet<Date>>>,
+    /// Raft term the `auto_seal_seen` set was built under.
+    auto_seal_seen_term: Arc<AtomicU64>,
     /// Stable table id (`.schema` `#table` header, design §4.1),
     /// derived from the name unless a discovered header supplied one.
     table_id: u64,
@@ -512,6 +525,7 @@ impl Table {
         mut schema: Vec<ColumnDef>,
         symbols: Arc<Mutex<SymbolDictionary>>,
         read_only: Arc<AtomicBool>,
+        auto_seal_allowed: Arc<AtomicBool>,
     ) -> Self {
         // Unset column ids are assigned positionally (§4.1) so an
         // in-memory `ColumnDef::new` schema compares equal to the
@@ -528,6 +542,9 @@ impl Table {
             delete_holds: Arc::new(Mutex::new(HashMap::new())),
             cluster_by: None,
             read_only,
+            auto_seal_allowed,
+            auto_seal_seen: Arc::new(Mutex::new(HashSet::new())),
+            auto_seal_seen_term: Arc::new(AtomicU64::new(0)),
             table_id,
             schema_version: 1,
         }
@@ -1112,7 +1129,11 @@ impl Table {
         // newer partition seals every still-unsealed older partition
         // of a clustered table. Best-effort — a seal failure never
         // blocks ingest (the partition simply stays ts-ordered).
-        if rows > 0 && self.cluster_by.is_some() {
+        // DELETE design §8.4.3 rule 1: on a replicated node nothing
+        // seals on its own — the leader proposes SealPartition records
+        // that every node applies in log order. Standalone databases
+        // keep the historical best-effort local auto-seal unchanged.
+        if rows > 0 && self.cluster_by.is_some() && self.auto_seal_allowed.load(Ordering::SeqCst) {
             let first_for_date = !crate::lock(&self.writers).contains(date);
             if first_for_date {
                 self.maybe_auto_seal_older(date);
@@ -1242,22 +1263,26 @@ impl Table {
         Ok(rows)
     }
 
-    /// Seal every unsealed, unclosed partition strictly older than
-    /// `before` (best effort; see `append`).
-    pub(crate) fn maybe_auto_seal_older(&self, before: Date) {
+    /// Partitions an auto-seal round triggered by `before` would seal:
+    /// unsealed, unclosed, unheld dates strictly older than `before`.
+    /// Pure/plumbing only — no files are touched. Shared by the
+    /// standalone `append` trigger and the replicated leader preflight
+    /// (design §8.4.3 rule 2), so both pick exactly the same dates.
+    pub(crate) fn auto_seal_targets(&self, before: Date) -> Vec<Date> {
         let Some(col) = self.cluster_by.clone() else {
-            return;
+            return Vec::new();
         };
         let Ok(dates) = self.partitions() else {
-            return;
+            return Vec::new();
         };
         // Held partitions (open in-place tx tails, in-flight
-        // standalone statements) must not be permuted: abort /
-        // rollback truncation addresses rows positionally. An
-        // open DELETE scan holds its partitions the same way
-        // (design §12: auto-seal defers, never discards).
+        // statements) must not be permuted: abort / rollback
+        // truncation addresses rows positionally. An open DELETE
+        // scan holds its partitions the same way (design §12:
+        // auto-seal defers, never discards).
         let holds = crate::lock(&self.auto_seal_holds).clone();
         let delete_holds: HashSet<Date> = crate::lock(&self.delete_holds).keys().copied().collect();
+        let mut out = Vec::new();
         for date in dates {
             if date >= before || holds.contains(&date) || delete_holds.contains(&date) {
                 continue;
@@ -1274,6 +1299,19 @@ impl Table {
             {
                 continue;
             }
+            out.push(date);
+        }
+        out
+    }
+
+    /// Seal every unsealed, unclosed partition strictly older than
+    /// `before` (best effort; see `append`).
+    pub(crate) fn maybe_auto_seal_older(&self, before: Date) {
+        let Some(col) = self.cluster_by.clone() else {
+            return;
+        };
+        for date in self.auto_seal_targets(before) {
+            let root = self.partition_path(date);
             {
                 let mut writers = crate::lock(&self.writers);
                 if let Some(mut writer) = writers.remove(date) {
@@ -1284,6 +1322,31 @@ impl Table {
             }
             let _ = seal_partition_dir(&root, &self.schema, &col);
         }
+    }
+
+    /// Leader-only preflight (design §8.4.3 rule 2): given the dates a
+    /// replicated Append batch touches and the current Raft term,
+    /// return the newest date that is "first for date" on this leader
+    /// and should trigger one auto-seal round. The set is reset on a
+    /// term change so a newly elected leader seals older partitions
+    /// again instead of leaving them unsorted for ever. Mirrors the
+    /// `first_for_date` test in `append` (which is disabled on
+    /// replicated nodes) without touching files.
+    pub(crate) fn leader_auto_seal_trigger(&self, dates: &[Date], term: u64) -> Option<Date> {
+        if self.cluster_by.is_none() || dates.is_empty() {
+            return None;
+        }
+        let mut seen = crate::lock(&self.auto_seal_seen);
+        if self.auto_seal_seen_term.swap(term, Ordering::SeqCst) != term {
+            seen.clear();
+        }
+        let mut trigger = None;
+        for &date in dates {
+            if seen.insert(date) {
+                trigger = Some(trigger.map_or(date, |t: Date| t.max(date)));
+            }
+        }
+        trigger
     }
 
     /// Seal the partition for `date` clustered by the configured
@@ -1626,7 +1689,15 @@ mod tests {
         // Share the dictionary file the way `Database::open` does:
         // distinct tables in one test get distinct roots anyway.
         let read_only = Arc::new(AtomicBool::new(false));
-        let table = Table::new(root.clone(), "t".to_string(), schema, symbols, read_only);
+        let auto_seal_allowed = Arc::new(AtomicBool::new(true));
+        let table = Table::new(
+            root.clone(),
+            "t".to_string(),
+            schema,
+            symbols,
+            read_only,
+            auto_seal_allowed,
+        );
         (table, root)
     }
 

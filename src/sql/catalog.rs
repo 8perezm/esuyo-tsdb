@@ -1481,6 +1481,26 @@ impl TableHandle {
         self.reconcile_auto_sealed_visible(before);
     }
 
+    /// Leader-only auto-seal preflight (design §8.4.3 rule 2): the
+    /// newest touched date that should trigger one logged seal round.
+    pub(crate) fn leader_auto_seal_trigger(&self, dates: &[Date], term: u64) -> Option<Date> {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().leader_auto_seal_trigger(dates, term)
+        } else {
+            None
+        }
+    }
+
+    /// Dates an auto-seal round triggered by `before` would rewrite
+    /// (unsealed, unclosed, unheld, strictly older than `before`).
+    pub(crate) fn auto_seal_targets(&self, before: Date) -> Vec<Date> {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.lock().auto_seal_targets(before)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Check that `col` names an existing `SYMBOL` column: the same
     /// requirement `seal_partition_date` apply enforces.
     pub(crate) fn validate_seal_column(&self, col: &str) -> Result<()> {
