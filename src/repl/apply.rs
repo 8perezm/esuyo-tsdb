@@ -116,6 +116,7 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::AlterTable { table: name, .. }
         | RecordKind::RepairPartitions { table: name, .. }
         | RecordKind::DeleteCommit { table: name, .. }
+        | RecordKind::CompressPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
         | RecordKind::TxCommit { table: name, .. } => out.push(name),
         RecordKind::RenameTable {
