@@ -1757,6 +1757,17 @@ where
         });
     }
 
+    // Pipeline barrier (manual group commit): drain pipelined INSERTs
+    // before the serial section, exactly like the disk DELETE below.
+    // A mem DELETE physically shrinks the columns on apply, so without
+    // the barrier it could apply ahead of an earlier pipelined INSERT
+    // (leader/follower divergence) and stale that INSERT's reserved
+    // `start_row` — the barrier also clears the positional counters,
+    // so the next submission reseeds from the shrunk physical count.
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     verify()?;
     if gen != mem.rewrite_generation() {
@@ -3259,11 +3270,11 @@ pub(crate) fn append_partitioned(
             )));
         }
         let table_name = fresh.name().to_string();
-        let record = engine.pipeline_submit_insert(&table_name, partitions)?;
+        let (record, holds) = engine.pipeline_submit_insert(&table_name, partitions)?;
         // Point of no return passed (record indexed): cancellation
         // is no longer honoured; the apply runs to completion.
         drop(_submit);
-        let seq = engine.pipeline_finish_insert(record)?;
+        let seq = engine.pipeline_finish_insert(record, holds)?;
         engine.wait_ack_mode(seq)?;
         return Ok(total_rows);
     }
@@ -3391,6 +3402,11 @@ fn raft_append_partitioned(
         keys_spec.push((table_name.clone(), *date, rows));
     }
     let keys: Vec<(String, Date)> = keys_spec.iter().map(|(t, d, _)| (t.clone(), *d)).collect();
+    // Manual-pipeline parity: hold touched/older partitions
+    // from reservation until this entry is applied, so a newer-date
+    // apply in the same wave cannot auto-seal-vacuum a position another
+    // reserver is waiting on.
+    let _holds = crate::repl::apply::PipelineSealHolds::take(engine, &table_name, &partitions)?;
     // No token waits: a streaming COPY never touches live files.
     // The submit lock serializes reservation against COPY chunk
     // submits and the commit barrier.

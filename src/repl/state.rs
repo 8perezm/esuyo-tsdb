@@ -772,6 +772,10 @@ impl ReplState {
             g.settled_txs.clear();
             g.needs_snapshot_seq = 0;
             g.needs_snapshot_reason = None;
+            // Wholesale discard: positional pipeline counters and the
+            // submitted-seq high-water named the discarded log.
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -808,6 +812,12 @@ impl ReplState {
         g.synced_seq = 0;
         g.replay_floor = 0;
         g.settled_txs.clear();
+        // The log/tree behind the positional pipeline counters was
+        // replaced: their `start_row`s and the submitted-seq
+        // high-water name the old epoch and must never seed or gate
+        // a barrier in the new one.
+        g.pipeline_entries.clear();
+        g.pipeline_last_submitted_seq = 0;
     }
 
     /// Up to which record the data was already on disk at startup.
@@ -1023,12 +1033,13 @@ impl ReplState {
     /// Reserve positional `start_row`s for one pipelined statement.
     /// `specs` are `(table, date, rows, physical_seed)`; the seed is
     /// the partition's physical row count, used only the FIRST time
-    /// a key is seen. Entries then persist for the life of the
-    /// process (cleared only by the barrier, which runs drained and
-    /// fully applied): reseeding on idle would race a concurrent
-    /// apply completing between the seed read (under the submit
-    /// lock) and this call — the seed could lag the true count and
-    /// hand out a duplicate `start_row`. A missing entry proves no
+    /// a key is seen. Entries persist across statements (cleared by
+    /// the barrier and by [`Self::pipeline_clear_if_idle`] — always
+    /// under the submit lock with nothing in flight): reseeding
+    /// mid-flight would race
+    /// a concurrent apply completing between the seed read (under
+    /// the submit lock) and this call — the seed could lag the true
+    /// count and hand out a duplicate `start_row`. A missing entry proves no
     /// in-flight statement touches the key (any toucher created the
     /// entry at its reserve), so the seed read under the submit
     /// lock is stable. Caller must hold the submit lock. Bumps the
@@ -1074,6 +1085,22 @@ impl ReplState {
             g.pipeline_in_flight = g.pipeline_in_flight.saturating_sub(1);
         }
         self.changed.notify_all();
+    }
+
+    /// Clear the positional counters iff the pipeline is fully
+    /// drained. The caller must hold the submit lock (a finisher
+    /// re-acquires it after completing, holding no other lock), so
+    /// no reserve is in flight and the next submission reseeds from
+    /// the then-current physical counts — including any shrink an
+    /// apply-time auto-seal vacuum caused while no statement was in
+    /// flight. Idle clearing is what keeps a persisted entry from
+    /// going stale across a vacuum-seal with no barrier in between.
+    pub(crate) fn pipeline_clear_if_idle(&self) {
+        let mut g = self.lock_inner();
+        if g.pipeline_in_flight == 0 {
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
+        }
     }
 
     /// Record the seq a pipelined submission was assigned.
@@ -1160,8 +1187,13 @@ impl ReplState {
                     check()?;
                 }
             }
-            // Counters reseed lazily on the next reserve.
+            // Counters reseed lazily on the next reserve. The
+            // submitted-seq high-water resets with them: it named seqs
+            // of the pre-barrier log epoch, and a later log replacement
+            // (snapshot install) can rewind `applied_seq` below it —
+            // keeping it would hang every future barrier drain.
             g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
             Ok(())
         })();
         drain?;
@@ -1390,5 +1422,33 @@ mod tests {
             !again.needs_snapshot(),
             "cleared fence came back after restart"
         );
+    }
+
+    /// A log replacement (snapshot install) rewinds `applied_seq`
+    /// below the pipeline's submitted-seq high-water. The stale
+    /// high-water named the old log epoch: keeping it would hang
+    /// every later barrier drain waiting for an `applied_seq` the
+    /// new epoch can never reach at that value.
+    #[test]
+    fn barrier_does_not_hang_after_log_replacement_rewinds_applied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        state.pipeline_note_submitted(10);
+        state.set_applied_persisted(10).expect("applied 10");
+        // Snapshot install: log replaced, seq rewound to the snapshot base.
+        state.forget_synced();
+        state
+            .force_set_applied_persisted(3)
+            .expect("applied rewound");
+        let state2 = std::sync::Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(state2.pipeline_barrier_begin().map(|_| ()));
+        });
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("barrier after rewind must succeed, got {e:?}"),
+            Err(e) => panic!("barrier after rewind hung: {e}"),
+        }
     }
 }

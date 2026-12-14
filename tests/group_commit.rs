@@ -618,3 +618,375 @@ async fn copy_commit_barrier_vs_concurrent_inserts() {
     assert!(state.apply_poison().is_none(), "COPY race must not poison");
     drop(server);
 }
+
+/// SERIAL defaults materialise `nextval` on the leader before the
+/// statement is pipelined; the pending SeqAlloc marks ride in the
+/// same WAL record as the rows that consume them. Concurrent
+/// pipelined inserts must not duplicate/lose ids or reorder the
+/// marks past the rows, across restart as well.
+#[test]
+fn serial_defaults_mixed_with_pipelined_inserts_unique_after_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let ids = {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-serial");
+        engine
+            .execute("CREATE TABLE s (ts TIMESTAMP, id SERIAL, sym SYMBOL)")
+            .expect("create");
+        let mut handles = Vec::new();
+        for thread in 0..6 {
+            let engine = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20 {
+                    engine
+                        .execute(&format!(
+                            "INSERT INTO s (ts, sym) VALUES \
+                             ('2026-12-11 10:{:02}:00', 'T{thread}')",
+                            i % 60
+                        ))
+                        .expect("serial insert");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        assert_eq!(count(&engine, "s"), 120);
+        assert_eq!(state.applied_seq(), state.wal().expect("wal").last_seq());
+        assert!(state.apply_poison().is_none());
+        match engine.execute("SELECT id FROM s").expect("select ids") {
+            QueryResult::Rows(rs) => {
+                let mut ids: Vec<i64> = rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|row| {
+                        row.first()
+                            .and_then(|s| s.as_deref())
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .expect("numeric id")
+                    })
+                    .collect();
+                ids.sort_unstable();
+                assert_eq!(ids.len(), 120);
+                assert!(ids.windows(2).all(|w| w[0] != w[1]), "ids must be unique");
+                ids
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let (engine2, state2) = repl_engine(&root, Role::Leader, "leader-serial");
+    assert_eq!(count(&engine2, "s"), 120);
+    assert_eq!(state2.applied_seq(), state2.wal().expect("wal").last_seq());
+    match engine2.execute("SELECT id FROM s").expect("select ids") {
+        QueryResult::Rows(rs) => {
+            let mut after: Vec<i64> = rs
+                .to_text_rows()
+                .into_iter()
+                .map(|row| {
+                    row.first()
+                        .and_then(|s| s.as_deref())
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .expect("numeric id")
+                })
+                .collect();
+            after.sort_unstable();
+            assert_eq!(after, ids, "restart replay must preserve every id");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn mem_repl_engine(root: &std::path::Path, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+    let state = ReplState::new(
+        root.to_path_buf(),
+        ReplConfig {
+            node_id: node.to_string(),
+            initial_role: Some(Role::Leader),
+            wal_dir: Some(root.join("wal")),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..Default::default()
+    });
+    engine.init_replication().expect("init replication");
+    (Arc::new(engine), state)
+}
+
+/// Mem-table DELETE on the manual WAL must take the pipeline barrier
+/// like every other serial writer: it physically shrinks the mem
+/// columns on apply (unlike disk DELETE tombstones), so a pipelined
+/// INSERT that reserved its `start_row` before the DELETE would
+/// otherwise hand out a stale position after it — a spurious
+/// LogGap/poison on the next same-date INSERT, and a leader/follower
+/// divergence if it lands before an earlier pipelined INSERT applies.
+#[test]
+fn mem_delete_then_insert_same_date_no_gap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let (engine, state) = mem_repl_engine(dir.path(), "leader-memdel");
+        engine
+            .execute("CREATE TABLE m (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO m VALUES \
+                 ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2), \
+                 ('2026-12-11 10:00:02', 3)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM m WHERE n = 2")
+            .expect("mem delete");
+        assert_eq!(count(&engine, "m"), 2);
+        engine
+            .execute("INSERT INTO m VALUES ('2026-12-11 10:00:03', 4)")
+            .expect("insert after mem DELETE must not reuse the pre-delete position");
+        assert_eq!(count(&engine, "m"), 3);
+        assert!(
+            state.apply_poison().is_none(),
+            "mem DELETE/insert sequence must not poison"
+        );
+    }
+    let (engine2, _state2) = mem_repl_engine(dir.path(), "leader-memdel");
+    assert_eq!(count(&engine2, "m"), 3, "restart replays to the same rows");
+}
+
+/// Concurrent pipelined INSERTs racing a mem DELETE: every insert
+/// succeeds exactly once and only the seeded rows are deleted.
+#[test]
+fn inserts_vs_mem_delete_barrier_exact_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = mem_repl_engine(dir.path(), "leader-memdelrace");
+    engine
+        .execute("CREATE TABLE m (ts TIMESTAMP, n LONG)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO m VALUES \
+             ('2026-12-11 10:00:00', -1), ('2026-12-11 10:00:01', -2), \
+             ('2026-12-11 10:00:02', -3)",
+        )
+        .expect("seed negatives");
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..15 {
+                let n = 1000 + id * 100 + i;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO m VALUES ('2026-12-11 11:00:00', {n})"
+                    ))
+                    .expect("insert racing mem DELETE must succeed");
+            }
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    engine
+        .execute("DELETE FROM m WHERE n < 0")
+        .expect("mem delete racing inserts");
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert_eq!(
+        count(&engine, "m"),
+        60,
+        "seed inserts survive, negatives deleted"
+    );
+    assert!(
+        state.apply_poison().is_none(),
+        "mem DELETE race must not poison"
+    );
+}
+
+/// Auto-seal vacuum vs persistent pipeline entries (clustered disk
+/// table): a newer-date INSERT's apply auto-seals (vacuums) the older
+/// tombstoned partition, shrinking its physical count. The next
+/// older-date INSERT must reseed from the post-vacuum count, not the
+/// stale pre-vacuum pipeline entry — otherwise its reserved
+/// `start_row` is a LogGap and the node poisons.
+#[test]
+fn auto_seal_vacuum_then_older_insert_no_gap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-autoseal");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE px = 2.0")
+            .expect("delete");
+        assert_eq!(count(&engine, "t"), 2);
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 'A', 4.0)")
+            .expect("older insert creates the pipeline entry");
+        assert_eq!(count(&engine, "t"), 3);
+        // Newer date: apply auto-seals (vacuums) 2026-12-11.
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-12 10:00:00', 'A', 5.0)")
+            .expect("newer insert triggers auto-seal");
+        assert_eq!(count(&engine, "t"), 4);
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:04', 'A', 6.0)")
+            .expect("older insert after auto-seal vacuum must seed post-vacuum");
+        assert_eq!(count(&engine, "t"), 5);
+        assert!(
+            state.apply_poison().is_none(),
+            "auto-seal sequence must not poison"
+        );
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-autoseal");
+    assert_eq!(count(&engine2, "t"), 5);
+}
+
+/// A logged SEAL that filters tombstones removes physical rows. The
+/// un-sealed appends that precede it must not be replayed into the
+/// compacted tree on restart: the seal's apply checkpoints
+/// `applied_seq` past them. Without the checkpoint, replay false-
+/// diverges on the first pre-seal Append.
+#[test]
+fn seal_after_delete_then_restart_no_divergence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-sealcheckpoint");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 'A', 4.0)")
+            .expect("append before seal");
+        engine
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("logged seal filters the tombstone");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:04', 'A', 5.0)")
+            .expect("append after seal");
+        assert_eq!(count(&engine, "t"), 4);
+        assert!(state.apply_poison().is_none());
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-sealcheckpoint");
+    assert_eq!(count(&engine2, "t"), 4, "restart replay must not diverge");
+}
+
+/// A single multi-date pipelined statement must not auto-seal its own
+/// older partition mid-apply (the serial path's `SealHolds`): the
+/// vacuum would shrink the older partition under the statement's
+/// already-collected publish target, leaving visible > physical.
+#[test]
+fn auto_seal_multi_date_statement_with_tombstone_no_gap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-autoseal2");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:03', 'A', 7.0), ('2026-12-12 10:00:00', 'A', 8.0)",
+            )
+            .expect("multi-date insert over tombstoned older partition");
+        assert_eq!(count(&engine, "t"), 4);
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:04', 'A', 9.0)")
+            .expect("older insert after multi-date statement must succeed");
+        assert_eq!(count(&engine, "t"), 5);
+        assert!(state.apply_poison().is_none());
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-autoseal2");
+    assert_eq!(count(&engine2, "t"), 5);
+}
+
+/// Older- and newer-date pipelined INSERTs racing over a tombstoned,
+/// unsealed clustered partition: an older-date reservation must never
+/// be handed a pre-vacuum position that a concurrent newer-date apply
+/// then vacuums away. Every statement succeeds exactly once.
+#[test]
+fn concurrent_older_newer_inserts_over_tombstone_exact_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(&root, Role::Leader, "leader-autoseal3");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+             ('2026-12-11 10:00:02', 'A', 3.0)",
+        )
+        .expect("seed");
+    engine
+        .execute("DELETE FROM t WHERE px = 2.0")
+        .expect("delete");
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let older = 100.0 + (id * 100 + i) as f64;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'B', {older})"
+                    ))
+                    .expect("older insert racing auto-seal must succeed");
+                let newer = 1000.0 + (id * 100 + i) as f64;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO t VALUES ('2026-12-12 11:00:00', 'B', {newer})"
+                    ))
+                    .expect("newer insert racing auto-seal must succeed");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert_eq!(
+        count(&engine, "t"),
+        2 + 80,
+        "every racing insert lands exactly once"
+    );
+    assert!(
+        state.apply_poison().is_none(),
+        "auto-seal race must not poison"
+    );
+    drop(engine);
+    drop(state);
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-autoseal3");
+    assert_eq!(count(&engine2, "t"), 82);
+}

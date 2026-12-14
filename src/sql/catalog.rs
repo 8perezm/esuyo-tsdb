@@ -2048,6 +2048,26 @@ impl TableHandle {
         }
     }
 
+    /// Cheap, side-effect-free check for live tombstones on `date`.
+    ///
+    /// Reads only the catalog's published/loaded delete-state cache, so
+    /// callers can use it at INSERT reservation time without building a
+    /// `DiskSnapshot` (which pins a partition handle at the current
+    /// generation — a later auto-seal would leave that handle stale and
+    /// fail a concurrent DELETE's layout recheck). `Some(None)` or a
+    /// missing entry means no live tombstones; both a committed mem-
+    /// DELETE (`publish_deleted_batch`) and tombstones seeded at open
+    /// are present here.
+    pub(crate) fn has_live_deletes(&self, date: Date) -> bool {
+        if let TableKind::Disk(disk) = &self.kind {
+            return crate::lock(&disk.deleted)
+                .get(&date)
+                .and_then(|state| state.as_ref())
+                .is_some_and(|state| state.deleted_count > 0);
+        }
+        false
+    }
+
     /// Whether any partition of this (disk) table carries a live
     /// tombstone pointer with at least one deleted row. Retained for
     /// diagnostics: ALTER/REPAIR no longer refuse while this holds
