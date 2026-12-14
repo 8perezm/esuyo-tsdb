@@ -7,7 +7,8 @@
 //!    (`where_expr` dropped only when every conjunct is enforced).
 //! 4. Fused per-column stats in the direct parted SAMPLE BY path.
 //! 5. Dense slot-indexed single-symbol typed merge across many
-//!    chunks, parallel bucket-aligned streaming SAMPLE BY segments,
+//!    chunks (sparse/clustered chunks take the compact path), parallel
+//!    bucket-aligned streaming SAMPLE BY segments,
 //!    and the direct sorted-rows SAMPLE BY finish (default order,
 //!    explicit/descending order, HAVING, LIMIT/OFFSET, FILL gate,
 //!    NULL-ts insert rejection + bucket boundaries).
@@ -1081,6 +1082,99 @@ fn specialised_kernels_deleted_rows_nan_and_empty_partitions() {
                 pos,
                 &brute(grows),
                 &format!("{layout:?} deleted/NaN sample {ts} {sym:?}"),
+            );
+        }
+    }
+}
+
+/// A dictionary with 100 symbols but only five live groups forces the
+/// compact (sparse / CLUSTER BY) single-symbol path: the chunk's
+/// distinct-symbol density is well below the dense threshold. Both
+/// plain and sealed-clustered layouts must agree with brute force.
+#[test]
+fn grouped_sparse_symbol_dictionary_uses_compact_path() {
+    for layout in [Layout::DiskPlain, Layout::DiskClustered] {
+        let te = make_engine(layout);
+        let clustered = if layout.clustered() {
+            " CLUSTER BY (sym)"
+        } else {
+            ""
+        };
+        ok(
+            &te.engine,
+            &format!("CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG){clustered}"),
+        );
+        let mut batch = Vec::new();
+        for s in 0..100usize {
+            let sym = format!("S{s:04}");
+            for k in 0..2i64 {
+                let px = s as f64 + k as f64 * 0.5; // exact .0/.5
+                let qty = s as i64 * 10 + k;
+                batch.push(format!("('2026-01-01 00:00:{k:02}','{sym}',{px},{qty})"));
+            }
+        }
+        ok(
+            &te.engine,
+            &format!("INSERT INTO w VALUES {}", batch.join(", ")),
+        );
+        if layout.clustered() {
+            ok(&te.engine, "SEAL TABLE w");
+        }
+        let syms: Vec<String> = (0..5).map(|s| format!("S{s:04}")).collect();
+        let in_list = syms
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rs = ok(
+            &te.engine,
+            &format!(
+                "SELECT sym, {AGG_COLS} FROM w WHERE sym IN ({in_list}) GROUP BY sym ORDER BY sym"
+            ),
+        );
+        assert_eq!(
+            text_col(&rs, 0),
+            syms.iter().cloned().map(Some).collect::<Vec<_>>(),
+            "{layout:?} sparse group syms"
+        );
+        for (i, sym) in syms.iter().enumerate() {
+            let s: i64 = sym[1..].parse().expect("symbol id");
+            assert_eq!(long_col(&rs, 1)[i], Some(2), "{layout:?} {sym} count(*)");
+            assert_eq!(
+                float_col(&rs, 2)[i],
+                Some(s as f64 * 2.0 + 0.5),
+                "{layout:?} {sym} sum(px)"
+            );
+            assert_eq!(
+                float_col(&rs, 3)[i],
+                Some(s as f64 + 0.25),
+                "{layout:?} {sym} avg(px)"
+            );
+            assert_eq!(
+                float_col(&rs, 4)[i],
+                Some(s as f64),
+                "{layout:?} {sym} min(px)"
+            );
+            assert_eq!(
+                float_col(&rs, 5)[i],
+                Some(s as f64 + 0.5),
+                "{layout:?} {sym} max(px)"
+            );
+            assert_eq!(long_col(&rs, 6)[i], Some(2), "{layout:?} {sym} count(px)");
+            assert_eq!(
+                long_col(&rs, 7)[i],
+                Some(20 * s + 1),
+                "{layout:?} {sym} sum(qty)"
+            );
+            assert_eq!(
+                long_col(&rs, 8)[i],
+                Some(10 * s),
+                "{layout:?} {sym} min(qty)"
+            );
+            assert_eq!(
+                long_col(&rs, 9)[i],
+                Some(10 * s + 1),
+                "{layout:?} {sym} max(qty)"
             );
         }
     }

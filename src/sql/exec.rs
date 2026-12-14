@@ -10428,6 +10428,23 @@ struct TypedChunk {
 const DENSE_AGG_ACC_CAP: usize = 262_144;
 const DENSE_FINALIZE_SLOT_LIMIT: usize = 262_144;
 
+/// Whether a chunk's symbol layout warrants slot-indexed dense
+/// accumulators. Plain/interleaved symbols change nearly every row;
+/// sealed CLUSTER BY chunks hold long constant-symbol runs (only a
+/// handful of slots per chunk). A short prefix exposes that difference
+/// directly, without a second remap pass over the whole chunk.
+///
+/// The threshold is prefix diversity (distinct per kept row), not a
+/// fraction of the dictionary: with a Zipf-skewed 5000-slot dict a
+/// 256-row prefix sees only ~70 distinct slots, so comparing it to
+/// `nslots / 2` would wrongly classify every chunk as sparse and throw
+/// away the dense path. A generous 1/8 diversity floor keeps plain
+/// chunks dense (~0.28 observed) and clustered chunks compact (~0.01),
+/// with ample margin for skew. Small dictionaries are always dense.
+fn dense_slot_path_worth_prefix(distinct: usize, rows: usize, nslots: usize) -> bool {
+    nslots <= 64 || (rows > 0 && distinct.saturating_mul(8) >= rows)
+}
+
 /// Dictionary slot for a single-symbol group rep (`SYMBOL_NULL`
 /// canonicalises to the trailing NULL slot `dict_len`).
 fn sym_rep_slot(rep: &GroupKey, dict_len: usize) -> Option<usize> {
@@ -11484,26 +11501,80 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         Vec<usize>,
     ) = if let Some(nslots) = dense_nslots {
         let slice = sym_slice.unwrap_or(&[]);
-        let mut gids = vec![0u32; len];
+        // Decide the layout from a short prefix of kept rows. Each
+        // branch then assigns gids in a single pass, so neither plain
+        // nor clustered chunks pay a second remap scan.
         let mut seen = vec![false; nslots];
-        let mut present: Vec<u32> = Vec::new();
-        for (i, gid_slot) in gids.iter_mut().enumerate().take(len) {
+        let mut prefix_rows = 0usize;
+        let mut prefix_distinct = 0usize;
+        for i in 0..len.min(256) {
             if !kept(mask_ref, i) {
                 continue;
             }
+            prefix_rows += 1;
             let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
             let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
                 raw as usize
             } else {
                 dict_len
             };
-            *gid_slot = slot as u32;
             if !seen[slot] {
                 seen[slot] = true;
-                present.push(slot as u32);
+                prefix_distinct += 1;
             }
         }
-        (gids, nslots, Some(nslots), present, Vec::new())
+        if dense_slot_path_worth_prefix(prefix_distinct, prefix_rows, nslots) {
+            seen.fill(false);
+            // Dense (plain/interleaved): gids are raw slots, ready to
+            // index slot-based accumulators with no remap.
+            let mut gids = vec![0u32; len];
+            let mut present: Vec<u32> = Vec::new();
+            for (i, gid_slot) in gids.iter_mut().enumerate().take(len) {
+                if !kept(mask_ref, i) {
+                    continue;
+                }
+                let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
+                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                    raw as usize
+                } else {
+                    dict_len
+                };
+                *gid_slot = slot as u32;
+                if !seen[slot] {
+                    seen[slot] = true;
+                    present.push(slot as u32);
+                }
+            }
+            (gids, nslots, Some(nslots), present, Vec::new())
+        } else {
+            // Sparse / clustered: assign compact ids directly in the
+            // one scan, exactly as the ordinary path does.
+            let mut slot_to_gid = vec![u32::MAX; nslots];
+            let mut gids = vec![0u32; len];
+            let mut present: Vec<u32> = Vec::new();
+            for (i, gid_slot) in gids.iter_mut().enumerate().take(len) {
+                if !kept(mask_ref, i) {
+                    continue;
+                }
+                let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
+                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                    raw as usize
+                } else {
+                    dict_len
+                };
+                let gid = match slot_to_gid[slot] {
+                    u32::MAX => {
+                        let gid = present.len() as u32;
+                        slot_to_gid[slot] = gid;
+                        present.push(slot as u32);
+                        gid
+                    }
+                    gid => gid,
+                };
+                *gid_slot = gid;
+            }
+            (gids, present.len(), None, present, Vec::new())
+        }
     } else {
         let GidResult { gids, reps } = compute_gids(plan, &keycols, mask_ref, len, dict)?;
         let n = reps.len();
@@ -11570,7 +11641,11 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     } else {
         reps.len()
     });
-    if dense_slots.is_some() {
+    if dense_slots.is_some() || !present_slots.is_empty() {
+        // Both the dense and the compact (sparse/clustered) variants
+        // of the single-symbol path carry their groups as slots in
+        // `present_slots`; the compact variant assigns gids in that
+        // same order, so `mi` is its accumulator base at merge.
         for &slot in &present_slots {
             metas.push(TypedGroupMeta {
                 rep: GroupKey::Sym(if slot as usize == dict_len {
@@ -13262,6 +13337,12 @@ fn finalize_task_outputs(
                 let dict_len = dict_ref.len();
                 let dense_ok = !chunks.is_empty()
                     && dict_len < DENSE_FINALIZE_SLOT_LIMIT
+                    // Sparse/clustered chunks use compact accumulators;
+                    // the slot-indexed merge would add slot-array and
+                    // parallel-dispatch overhead over the ordinary hash
+                    // merge without saving anything. Keep those chunks
+                    // on the pre-existing merge to avoid any regression.
+                    && chunks.iter().all(|c| c.dense_slots.is_some())
                     && chunks
                         .iter()
                         .all(|c| c.metas.iter().all(|m| matches!(m.rep, GroupKey::Sym(_))));
@@ -25601,6 +25682,26 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn dense_slot_layout_decision() {
+        // Decision is prefix-diversity-based, never thread-based. With
+        // a Zipf-skewed 5000-slot dict a 256-row plain prefix sees ~70
+        // distinct slots (~0.28/row); a sealed clustered prefix sees 1
+        // or 2 (~0.01/row). The 1/8 floor separates them with margin.
+        assert!(dense_slot_path_worth_prefix(70, 256, 5001)); // plain
+        assert!(dense_slot_path_worth_prefix(21, 64, 5001)); // plain, short
+        assert!(dense_slot_path_worth_prefix(32, 256, 5001)); // at threshold
+        assert!(!dense_slot_path_worth_prefix(2, 256, 5001)); // clustered
+        assert!(!dense_slot_path_worth_prefix(16, 256, 5001)); // just below
+        assert!(!dense_slot_path_worth_prefix(0, 256, 5001)); // all deleted
+                                                              // Small dictionaries are cheap to index densely regardless.
+        assert!(dense_slot_path_worth_prefix(1, 256, 50));
+        assert!(dense_slot_path_worth_prefix(0, 0, 64));
+        // No rows kept (large dict): sparse; saturating_mul avoids wrap.
+        assert!(!dense_slot_path_worth_prefix(0, 0, 5001));
+        assert!(dense_slot_path_worth_prefix(usize::MAX, 256, 5001));
+    }
 
     /// Dense single-symbol merge (perf-queries Q6): groups come out in
     /// first-seen slot order, per-slot accumulators merge in chunk
