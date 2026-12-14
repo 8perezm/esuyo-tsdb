@@ -347,8 +347,7 @@ fn revalidate_before_publish(
     Ok(())
 }
 
-static COMPRESSIONS_PUBLISHED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static COMPRESSIONS_PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many compressed generations this process has published. Writers
 /// use it to know when an earlier "not compressed" answer is stale.
