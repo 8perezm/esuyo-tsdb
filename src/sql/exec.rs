@@ -810,6 +810,7 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::Delete { .. }
                 | LogicalPlan::Seal { .. }
                 | LogicalPlan::Compress { .. }
+                | LogicalPlan::Vacuum { .. }
                 | LogicalPlan::Alter(_)
                 | LogicalPlan::RenameTable { .. }
         );
@@ -870,6 +871,13 @@ pub fn execute_plan<'a>(
                 execute_compress(engine, table, *date)
             }
         }
+        LogicalPlan::Vacuum { tables, date } => {
+            if repl_wal_ready(engine)? {
+                repl_vacuum(engine, tables, *date, stats.cancel_token())
+            } else {
+                execute_vacuum(engine, tables, *date, stats.cancel_token())
+            }
+        }
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
                 repl_drop(engine, names, *if_exists, stats.cancel_token())
@@ -886,16 +894,25 @@ pub fn execute_plan<'a>(
             where_expr,
             referenced_cols,
             returning,
-        } => execute_delete(
-            engine,
-            table,
-            where_expr.as_ref(),
-            referenced_cols,
-            returning,
-            dict,
-            now_ns,
-            stats,
-        ),
+        } => {
+            let result = execute_delete(
+                engine,
+                table,
+                where_expr.as_ref(),
+                referenced_cols,
+                returning,
+                dict,
+                now_ns,
+                stats,
+            );
+            // Auto-vacuum sweep trigger (DELETE design §9.6): a
+            // successful DELETE may have pushed partitions over the
+            // waste thresholds. Best-effort — never fails the DELETE.
+            if result.is_ok() {
+                run_auto_vacuum_sweep_table(engine, table);
+            }
+            result
+        }
         // ALTER execution (task B5): leader pre-builds unlocked
         // (INSERTs keep flowing), then the kind-14/15/16 marker
         // (WAL / Raft entry / standalone `.tx` journal) commits and
@@ -1462,7 +1479,9 @@ fn wait_vacuum_before_reserve(
         return Ok(());
     };
     let targets: Vec<(String, Date)> = dates.iter().map(|d| (table.to_string(), *d)).collect();
-    crate::bg_seal::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
+    crate::bg_seal::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))?;
+    // A pending logged vacuum shrinks the same coordinates (DELETE §9.5).
+    crate::bg_vacuum::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
 }
 
 /// Standalone (no WAL) `SEAL TABLE`: schedule the build in the background
@@ -1648,6 +1667,310 @@ fn repl_compress(
         tag: "COMPRESS TABLE".to_string(),
         rows_affected: affected,
     })
+}
+
+/// Resolve VACUUM targets to `(handle, dates)`: empty `tables` = every
+/// catalog table. Dates are the explicit one, else every partition date
+/// (physical rows included — an all-tombstoned partition is the worst
+/// waste and has zero visible rows).
+fn vacuum_targets(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+) -> Result<Vec<(Arc<TableHandle>, Vec<Date>)>> {
+    let handles: Vec<Arc<TableHandle>> = if tables.is_empty() {
+        let catalog = engine.catalog().read().expect("catalog");
+        catalog.values().cloned().collect()
+    } else {
+        tables
+            .iter()
+            .map(|t| engine.lookup_table(t))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let mut out = Vec::new();
+    for handle in handles {
+        let dates = match date {
+            Some(d) => vec![d],
+            None => handle.list_dates()?,
+        };
+        out.push((handle, dates));
+    }
+    Ok(out)
+}
+
+fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    for d in dates {
+        let part = root.join(d.to_string()).join(table);
+        crate::bg_vacuum::wait_vacuum_result_settled(&part, *d)?;
+    }
+    Ok(())
+}
+
+/// Standalone `VACUUM`: schedule background builds (commit guard held
+/// only while scheduling+fencing), then wait for each publish.
+/// In-memory tables are a successful no-op (DELETE reclaims there).
+fn execute_vacuum(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let targets = vacuum_targets(engine, tables, date)?;
+    let mut scheduled: Vec<(String, Vec<Date>)> = Vec::new();
+    for (handle, dates) in &targets {
+        if handle.is_in_memory() {
+            continue;
+        }
+        let mut mine = Vec::new();
+        {
+            let _commit = handle.commit_guard();
+            for d in dates {
+                check_token(cancel)?;
+                match handle.vacuum_waste_for_date(*d) {
+                    Some(Ok((_phys, below, _bytes))) if below > 0 => {
+                        // In-place COPY deferral (standalone mirror of
+                        // the replicated apply barrier): an open tail
+                        // records positional coordinates a vacuum flip
+                        // would scramble. Defer to the pending-vacuum
+                        // queue — tx commit/abort drains it exactly —
+                        // and do NOT wait for it here (the statement
+                        // returns; the drain publishes later, exactly
+                        // like a deferred seal). A chunk landing after
+                        // this check is caught by the tail hold the
+                        // background worker rechecks before its build
+                        // and again under the publish guards.
+                        if engine.tx_must_defer_seal(handle, *d) {
+                            engine.tx_defer_vacuum(handle.name(), *d, None, 0);
+                        } else {
+                            crate::bg_vacuum::schedule_handle(Arc::clone(handle), *d, true)?;
+                            mine.push(*d);
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e),
+                    None => {} // partition does not exist: no-op
+                }
+            }
+        }
+        if !mine.is_empty() {
+            scheduled.push((handle.name().to_string(), mine));
+        }
+    }
+    for (tname, dates) in &scheduled {
+        wait_bg_vacuums(engine, tname, dates)?;
+    }
+    Ok(QueryResult::Command {
+        tag: "VACUUM".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// Leader-side `VacuumPartition` entries: source + predicted expected
+/// descriptors per reclaimable partition (fence captured after the
+/// execute/repl barriers settled pending layout events).
+fn vacuum_entries(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+) -> Result<Vec<crate::repl::RecordKind>> {
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
+        crate::bg_vacuum::wait_all_settled(root);
+    }
+    let targets = vacuum_targets(engine, tables, date)?;
+    let mut entries = Vec::new();
+    for (handle, dates) in &targets {
+        if handle.is_in_memory() {
+            continue;
+        }
+        let tname = handle.name().to_string();
+        for d in dates.iter() {
+            let Some((root, _schema)) = handle.vacuum_root_schema(*d) else {
+                continue;
+            };
+            if !root.is_dir() {
+                continue;
+            }
+            // Flush writers so the fence/prediction sees landed rows.
+            let _ = handle.prepare_vacuum_date(*d)?;
+            let Some((source_desc, expected_desc)) = handle.vacuum_descs_for_date(*d)? else {
+                continue;
+            };
+            if source_desc == expected_desc {
+                continue; // nothing reclaimable: log nothing
+            }
+            entries.push(crate::repl::RecordKind::VacuumPartition {
+                table: tname.clone(),
+                date: *d,
+                source_desc,
+                expected_desc,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Replicated `VACUUM` (DELETE design §9): one `VacuumPartition` log
+/// entry per reclaimable partition, applied deterministically (bg
+/// build + descriptor fence) on every node.
+fn repl_vacuum(
+    engine: &crate::Engine,
+    tables: &[String],
+    date: Option<Date>,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        rt.ensure_leader_for_write()?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        let entries = vacuum_entries(engine, tables, date)?;
+        if entries.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "VACUUM".to_string(),
+                rows_affected: 0,
+            });
+        }
+        check_token(cancel)?;
+        // Dates waited on below (one per entry, canonical table name).
+        let waits: Vec<(String, Date)> = entries
+            .iter()
+            .map(|e| match e {
+                crate::repl::RecordKind::VacuumPartition { table, date, .. } => {
+                    (table.clone(), *date)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        rt.propose_blocking(entries)?;
+        for (t, d) in &waits {
+            wait_bg_vacuums(engine, t, &[*d])?;
+        }
+        return Ok(QueryResult::Command {
+            tag: "VACUUM".to_string(),
+            rows_affected: 0,
+        });
+    }
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    let entries = vacuum_entries(engine, tables, date)?;
+    if entries.is_empty() {
+        return Ok(QueryResult::Command {
+            tag: "VACUUM".to_string(),
+            rows_affected: 0,
+        });
+    }
+    let waits: Vec<(String, Date)> = entries
+        .iter()
+        .map(|e| match e {
+            crate::repl::RecordKind::VacuumPartition { table, date, .. } => (table.clone(), *date),
+            _ => unreachable!(),
+        })
+        .collect();
+    let rec = engine.log_and_apply_batch_locked(entries)?;
+    engine.wait_ack_mode(rec.seq)?;
+    for (t, d) in &waits {
+        wait_bg_vacuums(engine, t, &[*d])?;
+    }
+    Ok(QueryResult::Command {
+        tag: "VACUUM".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// Auto-vacuum candidates for one table (thresholds from engine
+/// options): dates whose tombstone waste qualifies.
+fn auto_vacuum_candidates(engine: &crate::Engine, handle: &TableHandle) -> Vec<Date> {
+    if handle.is_in_memory() {
+        return Vec::new();
+    }
+    let opts = engine.options();
+    // Opt-in only: the default ratio (1.0) can never be exceeded
+    // (deleted/physical <= 1), so the sweep is disabled. Skip the
+    // per-partition waste scan entirely instead of paying it
+    // synchronously after every DELETE and at engine open.
+    if opts.vacuum_min_waste_ratio >= 1.0 {
+        return Vec::new();
+    }
+    let dates = match handle.list_dates() {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for d in dates {
+        if let Some(Ok((phys, below, bytes))) = handle.vacuum_waste_for_date(d) {
+            if crate::vacuum::meets_thresholds(
+                phys,
+                below,
+                bytes,
+                opts.vacuum_min_waste_ratio,
+                opts.vacuum_min_waste_bytes,
+            ) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// Sweep one table: standalone schedules bg jobs; replicated nodes
+/// log `VacuumPartition` records (leader only — layout events are
+/// log-driven, never local decisions). Best-effort.
+pub(crate) fn run_auto_vacuum_sweep_table(engine: &crate::Engine, table: &str) {
+    let Ok(handle) = engine.lookup_table(table) else {
+        return;
+    };
+    let candidates = auto_vacuum_candidates(engine, &handle);
+    if candidates.is_empty() {
+        return;
+    }
+    if engine.replication().is_some() {
+        // Leader-only: repl_vacuum re-checks leadership (Raft gate /
+        // manual write-allowed) and logs; followers never reach it.
+        #[cfg(feature = "server")]
+        let is_leader = engine
+            .raft_runtime()
+            .map(|rt| rt.ensure_leader_for_write().is_ok())
+            .unwrap_or_else(|| engine.replication().is_some_and(|s| s.is_write_allowed()));
+        #[cfg(not(feature = "server"))]
+        let is_leader = engine.replication().is_some_and(|s| s.is_write_allowed());
+        if !is_leader {
+            return;
+        }
+        let tname = handle.name().to_string();
+        for d in candidates {
+            let _ = repl_vacuum(engine, std::slice::from_ref(&tname), Some(d), None);
+        }
+    } else {
+        for d in candidates {
+            // Same in-place COPY deferral as explicit standalone
+            // VACUUM: never flip a generation under an open tail.
+            if engine.tx_must_defer_seal(&handle, d) {
+                engine.tx_defer_vacuum(table, d, None, 0);
+            } else {
+                let _ = crate::bg_vacuum::schedule_handle(Arc::clone(&handle), d, false);
+            }
+        }
+    }
+}
+
+/// Full auto-vacuum sweep (engine open, post-DELETE hook via the
+/// per-table variant, periodic timer in `bg_vacuum`).
+pub(crate) fn run_auto_vacuum_sweep(engine: &crate::Engine) {
+    let tables: Vec<String> = {
+        let catalog = engine.catalog().read().expect("catalog");
+        catalog.keys().cloned().collect()
+    };
+    for t in tables {
+        run_auto_vacuum_sweep_table(engine, &t);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2350,6 +2673,13 @@ fn execute_delete(
     // bits against a layout the publish is about to replace.
     if let Some(root) = engine.root() {
         crate::bg_seal::wait_all_settled(root);
+        // A pending background VACUUM flips the generation and
+        // shrinks physical coordinates exactly like a vacuuming
+        // seal (DELETE §9.5). Without this wait the snapshot below
+        // pins the pre-flip layout and the commit recheck fails
+        // the DELETE with a spurious layout-change error whenever
+        // a vacuum was merely in flight. Settle first, then pin.
+        crate::bg_vacuum::wait_all_settled(root);
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each

@@ -144,7 +144,7 @@ Cluster throughput tuning is explicitly **not** in this list (owner: best effort
 | 5 | **GUID/UUID column type** (+ wire OID, sentinel) — **DONE** | Order/trade IDs are GUIDs in many venues; small but blocks realistic schemas | S–M | M — sentinel/wire/client parity | None | Delivered: `src/uuid.rs`, `src/types.rs`, `src/sql/{plan,expr,exec,value,catalog,pg_compat}.rs`, `src/pg/{mod,copy}.rs`, `src/repl/{record,net}.rs`, `tests/uuid_types.rs`, `docs/design/UUID.md` — **Lane B** |
 | 6 | **DELETE parity polish**: `DELETE ... RETURNING`, docs correction for `docs/design/DELETE.md` — **DONE** | Owner hard requirement is met; remaining rough edge and stale-doc trap removed | S | L | None | Delivered: `src/sql/{plan,exec,pg_compat}.rs`, `src/pg/mod.rs`, `src/error.rs`, `tests/delete_returning*.rs`, `docs/{design/DELETE,USER-GUIDE,PROTOCOL}.md`, `README.md` — **Lane A** |
 | 7 | **Moving and fill functions**: `mavg`/`msum`-style moving aggregates, `deltas`, `ratios`, `fills` (forward fill) — **DONE** | Documented in `docs/USER-GUIDE.md` ("Moving and row-to-row window functions"); typed slice kernels in `src/sql/exec.rs` | S–M | L | — | Delivered |
-| 8 | **Reclaim deleted space** (DELETE design tasks 8/9, vacuum) | Deleted rows otherwise occupy disk and slow reads for good | M | M — crash safety, replication determinism | Background day sealing | `src/partition.rs`, `src/repl/apply.rs` — **Lane D** |
+| 8 | **Reclaim deleted space** (DELETE design tasks 8/9, vacuum) — **DONE** | Deleted rows otherwise occupy disk and slow reads for good | M | M — crash safety, replication determinism | Background day sealing | Delivered: `src/vacuum.rs`, `src/bg_vacuum.rs`, `src/repl/record.rs` (kind 21), `src/sql/{ts_syntax,mod,exec,catalog}.rs`, `tests/vacuum_sql.rs`, `docs/{design/DELETE,OPERATIONS}.md` — explicit `VACUUM` SQL + threshold sweep + vacuum-on-seal, leader-logged and byte-identical on followers, every partition kind (open tail-merge, clustered, compressed). Not reclaimed: dictionary entries. — **Lane D** |
 | 9 | **Column compression** for closed partitions — **DONE** (see caveat in §2) | `src/compress/`, `src/compression.rs`, `COMPRESS TABLE` SQL, `tests/compression_sql.rs`. Caveat: only library-closed partitions are eligible; there is no SQL `CLOSE`, so a SQL-only client cannot compress yet. | L | **H** — on-disk format, mmap read path | — | Delivered |
 
 Notes on "needed for v1" (historical): items 1, 2, 3, 5, 6, 7 and 9 are all
@@ -153,8 +153,9 @@ prioritised, not a to-do list. The remaining open item from this plan is #4
 (RDB-like rolling in-memory view); #8 (reclaiming deleted space) is handled by
 `SEAL`/`ALTER` rather than a `VACUUM` statement.
 
-DELETE (including `RETURNING`) is present and broadly tested; tombstone reads
-and space reclamation on seal/ALTER are covered by `tests/delete_*.rs`.
+DELETE statements are present and broadly tested, including
+`RETURNING` (#6) and space reclamation (#8, DONE). What remains is
+read speed with tombstones.
 
 ### Parallel lanes (v1, historical)
 

@@ -3540,6 +3540,8 @@ pub fn cleanup_partition_generations(
             || name.starts_with(".compress-tmp-")
             || name.starts_with(".alter-decoded-")
             || name.starts_with(".seal-decoded-")
+            || name.starts_with(".vacuum-tmp-")
+            || name.starts_with(".vacuum-decoded-")
         {
             seal_tmps.push(path);
         } else if is_generation_name(&name) {
@@ -3598,10 +3600,19 @@ pub fn cleanup_partition_generations(
         let superseded = if *num < effective_live_num {
             true
         } else if *num > effective_live_num {
-            // Newer than live: remove only a torn, never-flipped
-            // generation (incomplete under a known schema).
+            // Newer than live and not adopted above: remove torn,
+            // never-flipped generations, and complete-but-SHRUNK
+            // ones (a vacuum/seal-filter publish that renamed its
+            // generation into place but crashed before the CURRENT
+            // flip — row count below the live physical count makes
+            // it definitively such an orphan, not an adoptable
+            // CURRENT-revert heal, whose row count matches live).
+            // The old live generation + tombstone pointer still
+            // describe the exact pre-flip state, so removing the
+            // orphan changes no reads — it only stops the leak.
             match schema {
-                Some(schema) => complete_rows(path, schema).is_none(),
+                Some(schema) => complete_rows(path, schema)
+                    .is_none_or(|rows| rows < live_partition_rows(partition_root, schema)),
                 None => false,
             }
         } else {
@@ -3884,6 +3895,30 @@ pub(crate) fn recover_partition_dir_deferred_cleanup(
     recover_partition_dir_inner(path, schema, false)
 }
 
+/// Heal the root `.layout` from the descriptor marker a flip
+/// writer fsynced INSIDE the new generation before flipping
+/// `CURRENT` (vacuum publish). A crash/power loss between the flip
+/// and the root `.layout` write (or reverting its rename) leaves a
+/// stale root descriptor — epoch/body of the superseded generation,
+/// or on a compressed generation a v2 descriptor naming the SOURCE
+/// codec_crc — while the marker names the intended descriptor
+/// exactly. Returns whether a marker was present (the compressed
+/// branch uses it to tell a healable stale descriptor from genuine
+/// corruption). No marker (writers that predate the marker, or a
+/// legacy root generation) is a no-op.
+fn heal_layout_from_generation_marker(path: &Path, storage: &Path) -> Result<bool> {
+    if storage == path {
+        return Ok(false);
+    }
+    let Some(marker) = LayoutDesc::read_from(storage)? else {
+        return Ok(false);
+    };
+    if LayoutDesc::read_from(path)? != Some(marker) {
+        marker.write_atomic(path)?;
+    }
+    Ok(true)
+}
+
 fn recover_partition_dir_inner(
     path: &Path,
     schema: &[ColumnDef],
@@ -3898,6 +3933,10 @@ fn recover_partition_dir_inner(
     // divide the file length by their fixed width. Both cases are
     // handled uniformly by `column_rows_and_partial`.
     let mut storage = resolve_storage_dir(path);
+    // Descriptor-marker heal (see heal_layout_from_generation_marker):
+    // runs before either branch so a flipped-but-unrecorded layout
+    // event is exact on every path, compressed or raw.
+    let marker_present = heal_layout_from_generation_marker(path, &storage)?;
     // Compressed generation (COMPRESSION §6.3): immutable whole-file
     // state published by the CURRENT flip. Recovery must NEVER run
     // torn-append truncation over it (encoded columns have no raw
@@ -3944,12 +3983,29 @@ fn recover_partition_dir_inner(
         match LayoutDesc::read_from(path)? {
             Some(existing) if existing.codec_crc != 0 => {
                 if existing.codec_crc != computed {
-                    return Err(Error::CorruptColumnFile(format!(
-                        ".layout codec_crc {:08x} != compressed generation {:08x} in {}",
-                        existing.codec_crc,
-                        computed,
-                        path.display()
-                    )));
+                    if marker_present {
+                        // The generation's own fsynced marker agrees
+                        // with the root descriptor, yet both disagree
+                        // with the CRC-validated payload: genuine
+                        // corruption, never a guessed descriptor.
+                        return Err(Error::CorruptColumnFile(format!(
+                            ".layout codec_crc {:08x} != compressed generation {:08x} in {}",
+                            existing.codec_crc,
+                            computed,
+                            path.display()
+                        )));
+                    }
+                    // No marker: the payload above passed container
+                    // CRC validation, so a v2 mismatch is a stale
+                    // descriptor from a flipped generation whose
+                    // `.layout` write was lost (e.g. a compressed
+                    // VACUUM flip by a pre-marker writer, killed
+                    // between CURRENT and `.layout`). Heal forward
+                    // deterministically to the computed descriptor.
+                    let mut desc = existing;
+                    desc.epoch = desc.epoch.saturating_add(1);
+                    desc.codec_crc = computed;
+                    desc.write_atomic(path)?;
                 }
             }
             existing => {
@@ -4024,6 +4080,7 @@ fn recover_partition_dir_inner(
             // against the adopted storage before truncating or
             // repairing anything.
             storage = resolve_storage_dir(path);
+            let _ = heal_layout_from_generation_marker(path, &storage)?;
             row_counts.clear();
             any_missing = false;
             any_nonempty_present = false;

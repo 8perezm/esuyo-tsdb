@@ -12,7 +12,8 @@ instead of repeating them.
 
 > **Not available on this branch** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-> `UPDATE` and a `VACUUM` SQL statement. `DELETE` is supported with a
+> `UPDATE`. `VACUUM` is supported (space reclamation, see
+> [Deleting rows](#deleting-rows)). `DELETE` is supported with a
 > few limits ([Deleting rows](#deleting-rows)); the
 > `SMALLINT`/`INTEGER`/`REAL`/`NUMERIC`/`SERIAL` families are real
 > column types now ([Integer, numeric and serial types](#integer-numeric-and-serial-types));
@@ -527,8 +528,17 @@ DELETE, which you then retry. The tag is `DELETE n`, where `n` counts
 rows *newly* deleted, so a second run prints `DELETE 0`. Rows appended
 after the scan began sit past its snapshot and survive — re-run the
 statement to catch them. On disk, deleted rows still occupy space until
-the partition is sealed or an `ALTER` rewrites it; both vacuum-filter
-the tombstones away.
+the partition is vacuumed: run `VACUUM TABLE t [FOR DATE 'YYYY-MM-DD']`
+(bare `VACUUM` = all tables) or wait for a `SEAL`. The threshold
+auto-vacuum sweep is **off by default** — it would rewrite partitions
+behind your back (at open, after DELETEs, and periodically); opt in by
+setting a waste ratio below 1.0 (`ESUYO_VACUUM_MIN_RATIO`, e.g. `0.2`
+for waste >20% and >10 MiB, the historical default) via
+`EngineOptions::vacuum_min_waste_ratio`. Vacuum rewrites the partition with survivors
+only — INSERTs keep flowing during the rewrite — and returns the bare
+tag `VACUUM`. It does not reclaim symbol-dictionary entries. On
+in-memory tables `VACUUM` is a successful no-op (the rows are already
+gone). A `SEAL` or an `ALTER` rewrite also vacuum-filters tombstones.
 
 `RETURNING` keeps the `DELETE n` command tag (e.g. `DELETE 2`) while
 returning rows, over both the simple and extended query protocols. Rows
@@ -629,11 +639,12 @@ Remaining limits, verified against live servers:
   DELETE record whose layout descriptor does not match the local
   partition fences that node until a leader snapshot heals it.
 
-- **No `VACUUM` statement:** reclaimed space from deleted rows comes
-  from `SEAL TABLE` (clustered tables) and from being carried forward
-  across ALTER; there is no standalone `VACUUM` SQL statement. This no
-  longer blocks ALTER: unclustered tables can be altered after a DELETE
-  without sealing.
+- **`VACUUM`:** `VACUUM [TABLE] t[, ...] [FOR DATE 'YYYY-MM-DD']`
+  (parenthesised `(ANALYZE)`/`(VERBOSE)` options accepted) reclaims
+  tombstoned space in every partition kind — open, closed, clustered
+  and compressed — without stopping INSERTs. Bare `VACUUM` targets all
+  tables; in-memory tables are a no-op. Dictionary entries of
+  fully-deleted symbols are not reclaimed.
 
 Deletes replicate through the WAL in manual mode and Raft, on clustered
 and unclustered tables alike, and a replica whose partition layout
@@ -1318,7 +1329,8 @@ curl localhost:9187/ready    # 200 ready when accepting queries
 Differences that will bite if you assume stock PostgreSQL behaviour,
 each verified against the code/tests on this branch:
 
-- **Not available:** `UPDATE` and the `VACUUM` statement (`0A000`).
+- **Not available:** `UPDATE` (`0A000`). `VACUUM` is available (see
+  [Deleting rows](#deleting-rows)).
   `DELETE` is supported on disk and in-memory tables, on clustered and
   unclustered tables in Raft mode, with the limits described in
   [Deleting rows](#deleting-rows). `ALTER TABLE` carries committed
