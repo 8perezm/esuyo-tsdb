@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
 use esuyo_tsdb::repl::state::Role;
-use esuyo_tsdb::{Engine, EngineOptions, QueryResult, ReplConfig, ReplState};
+use esuyo_tsdb::{
+    cluster::seal_partition_dir, ColumnDef, ColumnType, Engine, EngineOptions, QueryResult,
+    ReplConfig, ReplState,
+};
 
 fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
     repl_engine_with_segments(root, role, node, 0)
@@ -274,12 +277,15 @@ fn is_sealed(root: &std::path::Path, date: &str) -> bool {
     storage.join("sym.parted").exists()
 }
 
-/// Reproduce the load-bearing divergence (design §1.7): a replica that
-/// bootstrapped from a snapshot has an empty writer cache, so its next
-/// append to an already-seen date auto-seals an older day that the leader
-/// (whose writer cache still holds that date) leaves unsealed. DELETE
-/// ships leader-computed row positions; the replica must not apply them
-/// to its different layout. It must fence, resync from a snapshot, keep
+/// Reproduce the load-bearing divergence (design §1.7) the way it can
+/// still occur under the logged-layout regime (§8.4.3): layouts change
+/// only through the log now — a replicated node's `append` never
+/// auto-seals — so divergence enters only from outside the log:
+/// pre-upgrade data or an offline seal on the replica's tree (§8.4.3
+/// rule 5). Sealing the replica's older day offline while it is down
+/// leaves it with a layout the leader does not have. DELETE ships
+/// leader-computed row positions; the replica must not apply them to
+/// its different layout. It must fence, resync from a snapshot, keep
 /// replicating and be able to restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn clustered_layout_divergence_fences_resyncs_and_restarts() {
@@ -345,22 +351,49 @@ async fn clustered_layout_divergence_fences_resyncs_and_restarts() {
         "snapshot bootstrap must not pre-seal the older day"
     );
 
-    // Append to a date still cached on the leader but absent from the
-    // bootstrapped replica's writer cache: the replica's first-for-date
-    // auto-seal permutes the older unsealed day, the leader's does not.
-    leader
-        .execute("INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'S0', 300.0)")
-        .expect("date-roll append on leader");
-    let after_append = lstate.applied_seq();
-    wait_seq(&fstate, after_append, "follower (date-roll append)");
-    assert!(
-        !is_sealed(ldir.path(), "2026.12.11"),
-        "leader must leave the older day unsealed"
-    );
+    // Inject divergence the only way the logged-layout regime allows:
+    // seal the replica's older day OFFLINE on its tree while its node
+    // is down — the pre-upgrade / offline-tool case (§8.4.3 rule 5).
+    // The follower stays warm (a cold restart here would also lose
+    // its streaming position); the node handle is shut down so no
+    // apply touches the tree during the seal. The leader's day stays
+    // unsealed; the layouts now differ.
+    fnode.shutdown();
+    let schema = vec![
+        ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+        ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+        ColumnDef::new("px", ColumnType::Float).expect("px"),
+    ];
+    seal_partition_dir(
+        &rdir.path().join("2026.12.11").join("trades"),
+        &schema,
+        "sym",
+    )
+    .expect("offline seal of replica day");
     assert!(
         is_sealed(rdir.path(), "2026.12.11"),
-        "replica must have auto-sealed the older day: divergence not reproduced"
+        "offline seal must permute the replica day: divergence not reproduced"
     );
+    assert!(
+        !is_sealed(ldir.path(), "2026.12.11"),
+        "leader day must stay unsealed"
+    );
+
+    let fnode = serve(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+
+    // An ordinary append still applies positionally on the diverged
+    // replica (counts agree); only the DELETE's positions are fenced.
+    leader
+        .execute("INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'S0', 300.0)")
+        .expect("append on leader");
+    let after_append = lstate.applied_seq();
+    wait_seq(&fstate, after_append, "follower (append after divergence)");
 
     // The DELETE ships positions under the leader's (unsealed) layout.
     // The replica must fence instead of touching the wrong rows.

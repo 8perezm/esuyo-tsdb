@@ -1652,8 +1652,19 @@ fn special_rank(d: &Decimal) -> i32 {
 fn cmp_finite(a: &Decimal, b: &Decimal) -> Ordering {
     let pa = a.parts();
     let pb = b.parts();
-    if pa.mag.is_empty() && pb.mag.is_empty() {
-        return Ordering::Equal;
+    // Zero has no leading digit to line up, so it is settled first.
+    let sign = |neg: bool| {
+        if neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    };
+    match (pa.mag.is_empty(), pb.mag.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return sign(pb.neg).reverse(),
+        (false, true) => return sign(pa.neg),
+        (false, false) => {}
     }
     if pa.neg != pb.neg {
         return if pa.neg {

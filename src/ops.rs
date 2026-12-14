@@ -51,6 +51,38 @@ pub enum OpsError {
 
 pub type OpsResult<T> = std::result::Result<T, OpsError>;
 
+// Test-only fault injection: fail the fsync of a file copied into a
+// backup (ENOSPC simulation), so a test can prove a failed backup is
+// never advertised as a valid one. One-shot, thread-local.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static BACKUP_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm/disarm the backup-file fsync fault on the calling thread: the
+/// next backup file sync fails with a simulated disk-full error and
+/// the hook auto-disarms. Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_backup_sync_fault(on: bool) {
+    BACKUP_SYNC_FAULT.with(|c| c.set(on));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn backup_sync_check() -> OpsResult<()> {
+    if BACKUP_SYNC_FAULT.with(|c| c.replace(false)) {
+        return Err(OpsError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected backup file sync failure (simulated ENOSPC)",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn backup_sync_check() -> OpsResult<()> {
+    Ok(())
+}
+
 fn invalid(msg: impl Into<String>) -> OpsError {
     OpsError::Invalid(msg.into())
 }
@@ -635,7 +667,7 @@ pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
         help(
             "esuyo_partitions_total",
             "gauge",
-            "Partitions (date/table directories with a schema).",
+            "Partitions holding at least one row (empty epoch placeholders excluded).",
             &mut out,
         );
         render_gauge(&mut out, "esuyo_partitions_total", "", v as f64);
@@ -644,7 +676,7 @@ pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
         help(
             "esuyo_sealed_partitions_total",
             "gauge",
-            "Partitions sealed with a .closed marker.",
+            "Partitions holding at least one row that are sealed with a .closed marker.",
             &mut out,
         );
         render_gauge(&mut out, "esuyo_sealed_partitions_total", "", v as f64);
@@ -957,8 +989,11 @@ pub fn data_dir_writable(dir: &Path) -> bool {
 }
 
 /// Count `(tables, partitions, sealed partitions)` under a data
-/// root: partitions are `<YYYY.MM.DD>/<table>` directories holding a
-/// `.schema` file; sealed ones also hold `.closed`.
+/// root. A partition is a `<YYYY.MM.DD>/<table>` directory holding a
+/// `.schema` file and at least one row; sealed ones also hold
+/// `.closed`. The empty epoch partition materialised at CREATE keeps
+/// the table discoverable but contributes no partition to these
+/// user-facing counts (the table itself is still counted in `tables`).
 pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
     let mut tables = BTreeSet::new();
     let mut partitions = 0u64;
@@ -985,12 +1020,15 @@ pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
             if !p.is_dir() || !p.join(".schema").is_file() {
                 continue;
             }
+            if let Ok(name) = entry.file_name().into_string() {
+                tables.insert(name);
+            }
+            if !crate::partition::partition_dir_has_rows(&p) {
+                continue;
+            }
             partitions += 1;
             if p.join(".closed").exists() {
                 sealed += 1;
-            }
-            if let Ok(name) = entry.file_name().into_string() {
-                tables.insert(name);
             }
         }
     }
@@ -1815,6 +1853,7 @@ fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<(u64, u32)> {
         hasher.update(&buf[..n]);
         total += n as u64;
     }
+    backup_sync_check()?;
     output.sync_all()?;
     Ok((total, hasher.finish()))
 }

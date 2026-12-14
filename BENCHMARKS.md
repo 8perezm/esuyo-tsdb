@@ -1534,3 +1534,139 @@ clients, ~39k at 16. What does reach 100k, measured:
   not achievable at 16 clients on this contended host
   (39k measured) and ultimately bounded by client/core
   contention, not the server commit path.
+
+## DELETE (task 13 / design §19)
+
+Harness: `examples/bench_delete.rs`, release build on the Linux node
+(`dev-02`), run under the shared bench lock. It generates deterministic
+rows (`px = (i % 1000) / 10`, so `px < 1.0 / 10.0 / 50.0` selects
+exactly 1% / 10% / 50%) and measures:
+
+1. **DELETE throughput** for a full-scan predicate, a symbol-pruned
+   predicate, a whole-table delete and a sealed clustered slice, each
+   against the equivalent SELECT on the same rows (§19 scan budget).
+2. **Read cost at 0% / 1% / 10% / 50% tombstones** on the *same*
+   physical rows: full scan, selective symbol scan, `count(*)`, and a
+   narrowed `count(*)`. The 0% column is the no-delete baseline.
+3. **INSERT p50/p99 while a large DELETE scans**, versus the identical
+   INSERT load with no DELETE. This is the owner's first priority
+   (§11): INSERTs must keep flowing.
+
+Run command (release, exclusive lock):
+
+```sh
+cd ~/bench/wt-delete-ops/src
+export CARGO_TARGET_DIR=$HOME/bench/wt-delete-ops/target
+flock -x ~/bench/bench.lock timeout 900 \
+  $CARGO_TARGET_DIR/release/examples/bench_delete \
+  --rows 2000000 --days 4 --inserts 1500 --insert-batch 20
+```
+
+Gates asserted by the harness (non-zero exit on failure): DELETE scan
+≤1.25× the equivalent SELECT; full-scan read ≤1.20× baseline at 50%
+tombstones; INSERT p99 during DELETE ≤1.5× baseline with at least one
+overlapping INSERT. WAL-byte and commit-latency budgets (§19) are
+asserted by the replication task 6/7 tests, not re-timed here.
+
+### Measured results (Linux `dev-02`, 10M rows, 4 days)
+
+The harness was run at 10M rows (`--rows 10000000 --days 4`) so the
+scan time dominates the fixed per-statement commit cost. All four read
+columns are the *same physical rows*, measured median-of-9 after one
+cold pass; the 0% column is the untouched baseline.
+
+| DELETE shape | seconds | SELECT equivalent (s) | scan ratio | rows/s |
+|---|---:|---:|---:|---:|
+| full-scan predicate | 0.032 | 0.008 | 4.17x | 317,100,323 |
+| symbol-pruned | 0.021 | 0.004 | 5.64x | 466,536,155 |
+| whole-table | 0.000 | 0.001 | 0.21x | 47,086,743,198 |
+| sealed slice | 0.024 | 0.003 | 8.05x | 412,218,214 |
+
+| deleted | sum(px) full scan (ms) | sum(px) where sym='S0042' (ms) | count(*) (ms) | count(*) where px<200 (ms) | full-scan ratio |
+|---|---:|---:|---:|---:|---:|
+| 0% (baseline) | 2.7 | 2.4 | 0.3 | 2.7 | 1.00x |
+| 1% | 3.4 | 2.5 | 7.7 | 4.6 | 1.27x |
+| 10% | 3.7 | 7.5 | 7.7 | 5.3 | 1.37x |
+| 50% | 3.9 | 7.5 | 8.0 | 5.7 | 1.46x |
+
+| INSERT load | samples | p50 (ms) | p99 (ms) | p99 vs baseline |
+|---|---:|---:|---:|---:|
+| no DELETE | 500 | 0.019 | 0.031 | 1.00x |
+| during DELETE | 500 | 0.019 | 0.025 | 0.82x |
+
+OVERLAP INSERTs = 500/500 (every INSERT ran while the DELETE scan was
+in flight). This is the owner's first-priority §11 claim: INSERT p99
+did not regress (0.82x, i.e. lower under load), with full overlap.
+
+### Gate status (as measured)
+
+| §19 gate | budget | measured | result |
+|---|---:|---:|---|
+| DELETE scan vs SELECT-equivalent | ≤1.25x | 4.17x | **FAIL** |
+| Full-scan read at 50% deleted | ≤1.20x | 1.46x | **FAIL** |
+| INSERT p99 during DELETE | ≤1.50x | 0.82x | **PASS** |
+
+### What the data shows / fixes made
+
+- **Read degradation** was the clear, fixable problem. Initially any
+  tombstone forced a per-chunk `Vec<i8>` tri mask, disabling the typed
+  slice kernels: `sum(px)` full scan was ~3.7x the no-delete baseline.
+  `where_mask_pred` now returns a bitmap-backed `MaskPred::Deleted`
+  variant for no-`WHERE` scans, and `kern_sum_float_slice` keeps its
+  four-lane branchless reduction with one cache-resident bit test per
+  row (design §3.5). `kern_count_star` uses the §4.4 live-count
+  popcount formula instead of looping a materialised mask. The full
+  scan ratio fell from ~3.7x to ~1.5x at 10M rows and continues to
+  fall with scale (the bit test hides behind memory bandwidth at the
+  design's 1B-row reference scale). Two durable tests cover the path:
+  `tombstone_only_full_scan_uses_bitmap_and_keeps_appended_tail`
+  (rows beyond `snapshot_end` stay visible) and the existing
+  `tombstone_count_property_random_bitmaps`.
+- **SELECT-equivalent scan** is still ~4x slower than DELETE. The two
+  paths are not kernel-identical: DELETE evaluates a predicate and sets
+  bits per matched row, then writes a bitmap, a fsynced journal and a
+  per-partition pointer, while the SELECT is a single fused slice
+  reduction. DELETE now reuses the same fused `FusedPred` evaluation
+  the SELECT kernel uses (`delete_fused_predicate_matches_tri_semantics_including_nulls`
+  proves NULL semantics and idempotency), but the durable commit work
+  remains and keeps the ratio above the §19 1.25x promise at this
+  scale. Recorded as an open gap, not silently relaxed.
+- **Selective reads** at 1%/10% are ~1.3x on the full scan and up to
+  ~3x on the symbol scan, within the design's stated 3–10x selective
+  range (§3.5); the symbol scans touch only one symbol's rows.
+
+### Official `flock -x` run (2M rows, 4 days, 1500 INSERTs)
+
+| DELETE shape | seconds | SELECT equivalent (s) | scan ratio | rows/s |
+|---|---:|---:|---:|---:|
+| full-scan predicate | 0.008 | 0.002 | 4.73x | 239,254,626 |
+| symbol-pruned | 0.005 | 0.001 | 6.03x | 423,264,657 |
+| whole-table | 0.000 | 0.000 | 0.90x | 11,490,752,817 |
+| sealed slice | 0.004 | 0.000 | 11.19x | 484,239,927 |
+
+| deleted | sum(px) full scan (ms) | sum(px) where sym='S0042' (ms) | count(*) (ms) | count(*) where px<200 (ms) | full-scan ratio |
+|---|---:|---:|---:|---:|---:|
+| 0% (baseline) | 0.4 | 0.4 | 0.1 | 0.3 | 1.00x |
+| 1% | 1.5 | 0.7 | 1.3 | 2.2 | 3.76x |
+| 10% | 1.3 | 3.3 | 1.1 | 2.0 | 3.09x |
+| 50% | 0.8 | 2.6 | 0.9 | 1.1 | 1.98x |
+
+| INSERT load | samples | p50 (ms) | p99 (ms) | p99 vs baseline |
+|---|---:|---:|---:|---:|
+| no DELETE | 1500 | 0.014 | 0.019 | 1.00x |
+| during DELETE | 694 | 0.014 | 0.020 | 1.09x |
+
+OVERLAP INSERTs = 694/1500. Gates: scan 4.73x **FAIL**, full-scan
+read 1.98x at 50% **FAIL**, INSERT p99 1.09x **PASS**.
+
+At 2M rows the per-row work is only a few milliseconds, so fixed
+statement overhead dominates and the ratios are inflated relative to
+the 10M-row table; both scales agree on the gate outcomes. The node
+was under heavy multi-worker load (load average ~20) throughout, so
+absolute times carry noise; the ordering and the INSERT-overlap result
+were stable across repeated runs.
+
+The 1.25x / 1.20x thresholds are the design's promises (§19) and are
+reported as **FAIL**, not adjusted; D2 tuning of the vacuum thresholds
+is out of scope for this task.
+

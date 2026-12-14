@@ -59,6 +59,23 @@ pub fn is_generation_name(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a `<date>/<table>` partition directory holds at least one
+/// row. Uses column-file metadata only (no data is read) and resolves
+/// sealed generations through `CURRENT`. A partition with a schema but
+/// all-empty column files is the epoch placeholder materialised at
+/// CREATE; it must not inflate user-facing partition counts. An
+/// unreadable schema reports `true` so a partition is never silently
+/// hidden from a listing.
+pub fn partition_dir_has_rows(partition_root: &Path) -> bool {
+    let storage = resolve_storage_dir(partition_root);
+    match crate::types::read_schema_file(&partition_root.join(".schema")) {
+        Ok(schema) => schema
+            .iter()
+            .any(|col| fs::metadata(storage.join(&col.name)).is_ok_and(|m| m.len() > 0)),
+        Err(_) => true,
+    }
+}
+
 /// fsync a directory best-effort (checkpoint durability of renames /
 /// CURRENT flips / staging creation; unsupported on some platforms,
 /// where the rename is still atomic).
@@ -106,7 +123,8 @@ pub fn set_staging_sync_fault(on: bool) {
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     if SYNC_DIR_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected directory sync failure",
         )));
     }
@@ -127,7 +145,8 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 fn staging_sync_all(f: &File) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     if STAGING_SYNC_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected staging sync failure",
         )));
     }
@@ -236,7 +255,7 @@ pub const LEGACY_GEN_NAME: &str = "-";
 /// Per-partition layout identity (design §4.6): physical row
 /// positions in a tombstone bitmap are meaningful only under one
 /// descriptor. `epoch` advances per layout event (flip writer only);
-/// `body_rows`/`parted_crc`/`dict_crc` pin seal timing and the
+/// `body_rows`/`parted_crc`/`body_crc` pin seal timing and the
 /// sealed permutation. Descriptor equality is the replication fence
 /// check (§8.4.5); the generation name alone never fences cross-node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -247,9 +266,12 @@ pub struct LayoutDesc {
     pub body_rows: u64,
     /// CRC-32C over the `.parted` offsets table.
     pub parted_crc: u32,
-    /// CRC-32C over the dictionary contents frozen at seal time
+    /// CRC-32C over the sealed body's present runs (cluster-column
+    /// string + run length per non-empty slot, in body order; see
+    /// [`body_crc`]). Depends only on what determines row positions,
+    /// never on unrelated dictionary entries or raw symbol ids
     /// (0 for unsealed partitions).
-    pub dict_crc: u32,
+    pub body_crc: u32,
 }
 
 fn deleted_corrupt(what: String) -> Error {
@@ -277,7 +299,7 @@ impl LayoutDesc {
     pub fn to_line(self) -> String {
         format!(
             "v1 {} {} {:08x} {:08x}\n",
-            self.epoch, self.body_rows, self.parted_crc, self.dict_crc
+            self.epoch, self.body_rows, self.parted_crc, self.body_crc
         )
     }
 
@@ -294,7 +316,7 @@ impl LayoutDesc {
         let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
         let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
         let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
-        let dict_crc = parse_hex_u32(it.next().unwrap_or_default(), "dict_crc")?;
+        let body_crc = parse_hex_u32(it.next().unwrap_or_default(), "body_crc")?;
         if it.next().is_some() {
             return Err(deleted_corrupt(
                 ".layout line has trailing fields".to_string(),
@@ -304,7 +326,7 @@ impl LayoutDesc {
             epoch,
             body_rows,
             parted_crc,
-            dict_crc,
+            body_crc,
         })
     }
 
@@ -508,7 +530,8 @@ pub(crate) fn write_deleted_bitmap(
     }
     let target = partition_root.join(deleted_bitmap_file_name(txid));
     fs::rename(&staging, &target)?;
-    sync_dir_best_effort(partition_root);
+    // Strict: a pointer must never outlive the bitmap it names.
+    sync_dir(partition_root)?;
     Ok(target)
 }
 
@@ -594,7 +617,7 @@ impl DeletedPointer {
             self.layout.epoch,
             self.layout.body_rows,
             self.layout.parted_crc,
-            self.layout.dict_crc,
+            self.layout.body_crc,
             self.snapshot_end,
             self.deleted_count,
             self.bitmap_len,
@@ -624,7 +647,7 @@ impl DeletedPointer {
         let epoch = parse_u64_field(it.next().unwrap_or_default(), "layout_epoch")?;
         let body_rows = parse_u64_field(it.next().unwrap_or_default(), "body_rows")?;
         let parted_crc = parse_hex_u32(it.next().unwrap_or_default(), "parted_crc")?;
-        let dict_crc = parse_hex_u32(it.next().unwrap_or_default(), "dict_crc")?;
+        let body_crc = parse_hex_u32(it.next().unwrap_or_default(), "body_crc")?;
         let snapshot_end = parse_u64_field(it.next().unwrap_or_default(), "snapshot_end")?;
         let deleted_count = parse_u64_field(it.next().unwrap_or_default(), "deleted_count")?;
         let bitmap_len = parse_u64_field(it.next().unwrap_or_default(), "bitmap_len")?;
@@ -641,7 +664,7 @@ impl DeletedPointer {
                 epoch,
                 body_rows,
                 parted_crc,
-                dict_crc,
+                body_crc,
             },
             snapshot_end,
             deleted_count,
@@ -668,7 +691,9 @@ impl DeletedPointer {
             f.sync_all()?;
         }
         fs::rename(&tmp, partition_root.join(DELETED_POINTER_FILE))?;
-        sync_dir_best_effort(partition_root);
+        // Strict: once the caller drops its journal or checkpoints the
+        // record, nothing would redo a lost rename.
+        sync_dir(partition_root)?;
         Ok(())
     }
 
@@ -913,6 +938,65 @@ impl DeletedState {
     }
 }
 
+/// CRC-32C over a sealed body's *present* runs: for every symbol
+/// slot with a non-empty run, in body (slot) order, a marker byte,
+/// the slot's dictionary string (length-prefixed), and the run
+/// length; the trailing NULL bucket contributes its own marker +
+/// run length. `offsets` is a `.parted` offsets table
+/// (`len == num_symbols + 2`); `symbols[i]` is the dictionary string
+/// for slot `i` (missing entries hash as the empty string).
+///
+/// The CRC depends only on what determines physical row positions —
+/// the strings actually present in the body and how many rows each
+/// occupies. Unrelated dictionary entries (present in the file but
+/// with an empty run, or appended after the seal) and the raw symbol
+/// id numbers never enter the hash, so nodes whose dictionaries
+/// differ in unreferenced entries — or that grew since the seal —
+/// still derive the identical descriptor for the same sealed body,
+/// while any real layout divergence (different string in a present
+/// slot, different run lengths) changes it. This is the single
+/// computation behind both the seal-time `.layout` write
+/// (`cluster::layout_desc_for_body`) and the no-`.layout` derivation
+/// in [`current_layout_desc`], so the two can never drift apart.
+pub(crate) fn body_crc(offsets: &[u64], symbols: &[String]) -> u32 {
+    let mut buf = Vec::new();
+    if offsets.len() < 2 {
+        return crate::repl::log::crc32c(&buf);
+    }
+    let num_symbols = offsets.len() - 2;
+    for slot in 0..num_symbols {
+        let run = offsets[slot + 1].saturating_sub(offsets[slot]);
+        if run == 0 {
+            continue;
+        }
+        let s = symbols.get(slot).map(|s| s.as_str()).unwrap_or("");
+        buf.push(0u8);
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.extend_from_slice(&run.to_le_bytes());
+    }
+    let null_run = offsets[num_symbols + 1].saturating_sub(offsets[num_symbols]);
+    if null_run > 0 {
+        buf.push(1u8);
+        buf.extend_from_slice(&null_run.to_le_bytes());
+    }
+    crate::repl::log::crc32c(&buf)
+}
+
+/// The on-disk dictionary strings for the database owning the
+/// partition at `partition_root` (`<data>/<date>/<table>` → the
+/// dictionary lives two levels up at `<data>/sym`), in index order.
+/// A missing/unreadable file yields an empty vec (see [`body_crc`]
+/// for how missing entries hash).
+pub(crate) fn dictionary_strings(partition_root: &Path) -> Vec<String> {
+    partition_root
+        .parent()
+        .and_then(|date_dir| date_dir.parent())
+        .and_then(|data_root| fs::read_to_string(data_root.join("sym")).ok())
+        .map(|text| text.lines().map(|l| l.to_string()).collect())
+        .unwrap_or_default()
+}
+
 /// Current layout descriptor for a partition (design §4.6): the
 /// persisted `.layout` when present, otherwise derived at epoch 0
 /// from the live generation's `.parted` index (absent/unsealed ⇒ the
@@ -941,7 +1025,11 @@ pub(crate) fn current_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
         epoch: 0,
         body_rows: parted.body_rows() as u64,
         parted_crc: crate::repl::log::crc32c(&offset_bytes),
-        dict_crc: 0,
+        // Derived with the same computation the seal-time `.layout`
+        // write uses, over the CURRENT dictionary file: present-slot
+        // strings are append-only, so growth since the seal (or
+        // unreferenced entries) cannot change the result.
+        body_crc: body_crc(parted.offsets(), &dictionary_strings(partition_root)),
     })
 }
 
@@ -1935,7 +2023,7 @@ pub(crate) struct DeleteCommitRecord {
 /// Encode one DELETE COMMIT journal payload (kind `1`): header
 /// `(txid, table, schema_version, now_ns, partition_count)` then per
 /// partition `(date, gen_name, layout_epoch, body_rows, parted_crc,
-/// dict_crc, snapshot_end, deleted_count, bitmap_len, crc32c)`.
+/// body_crc, snapshot_end, deleted_count, bitmap_len, crc32c)`.
 /// The journal *writer* is driven by the task-5 executor; task 3
 /// lands the reader + this encoder for recovery tests.
 #[allow(dead_code)] // driven by the task-5 executor / recovery tests
@@ -1958,7 +2046,7 @@ pub(crate) fn journal_encode_delete_commit(
         jw_u64(&mut out, part.pointer.layout.epoch);
         jw_u64(&mut out, part.pointer.layout.body_rows);
         jw_u32(&mut out, part.pointer.layout.parted_crc);
-        jw_u32(&mut out, part.pointer.layout.dict_crc);
+        jw_u32(&mut out, part.pointer.layout.body_crc);
         jw_u64(&mut out, part.pointer.snapshot_end);
         jw_u64(&mut out, part.pointer.deleted_count);
         jw_u64(&mut out, part.pointer.bitmap_len);
@@ -1997,7 +2085,7 @@ fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
         let epoch = r.u64()?;
         let body_rows = r.u64()?;
         let parted_crc = r.u32()?;
-        let dict_crc = r.u32()?;
+        let body_crc = r.u32()?;
         let snapshot_end = r.u64()?;
         let deleted_count = r.u64()?;
         let bitmap_len = r.u64()?;
@@ -2011,7 +2099,7 @@ fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
                     epoch,
                     body_rows,
                     parted_crc,
-                    dict_crc,
+                    body_crc,
                 },
                 snapshot_end,
                 deleted_count,
@@ -2366,6 +2454,13 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the live generation was written by an ALTER that carried
+/// tombstones over (its `.alter-complete` marker says so).
+fn alter_keeps_deleted(partition_root: &Path) -> bool {
+    fs::read_to_string(resolve_storage_dir(partition_root).join(".alter-complete"))
+        .is_ok_and(|marker| marker.lines().any(|line| line.trim() == "carry_deleted=1"))
+}
+
 /// Pointer validation + inert/orphan GC for one partition (design
 /// §18 steps 4–5), run by `Database::recover_all` after DELETE-journal
 /// roll-forward and generation cleanup. A pointer whose generation
@@ -2379,11 +2474,22 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
 /// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
 /// the live pointer's bitmap is the only survivor.
 pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
-    let pointer = DeletedPointer::read_from(partition_root)?;
+    let mut pointer = DeletedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
     let physical_rows = live_partition_rows(partition_root, schema) as u64;
     let mut keep_txid: Option<u64> = None;
+    // An ALTER keeps rows in place and rebinds the pointer after its
+    // generation flip. If the process died in between, finish that here
+    // before the pointer is taken for a stale one.
+    if let Some(ptr) = pointer.as_mut() {
+        if (ptr.gen_name != live_gen || ptr.layout != layout) && alter_keeps_deleted(partition_root)
+        {
+            ptr.gen_name = live_gen.clone();
+            ptr.layout = layout;
+            ptr.write_atomic(partition_root)?;
+        }
+    }
     if let Some(ptr) = pointer {
         if ptr.gen_name != live_gen || ptr.layout != layout {
             // Inert (§18 step 4): GC pointer + its bitmap.
@@ -3126,6 +3232,16 @@ impl Partition {
         &self.storage_dir
     }
 
+    /// Name of the generation this snapshot reads, as
+    /// [`live_generation_name`] would have reported it when the snapshot
+    /// opened. A later seal does not change it.
+    pub(crate) fn generation_name(&self) -> String {
+        match self.storage_dir.file_name().and_then(|n| n.to_str()) {
+            Some(name) if is_generation_name(name) => name.to_string(),
+            _ => LEGACY_GEN_NAME.to_string(),
+        }
+    }
+
     /// Cluster column recorded in `.attrs` (`cluster <col>` line), if
     /// this partition's body was sealed symbol-clustered.
     pub fn cluster_column(&self) -> Option<String> {
@@ -3571,6 +3687,34 @@ impl Partition {
         self.schema.iter().any(|column| {
             fs::metadata(self.storage_dir.join(&column.name)).is_ok_and(|meta| meta.len() > 0)
         })
+    }
+
+    /// Pin every piece of disk-derived state a reader needs for the rest
+    /// of a statement: the column mmaps, the `.attrs` sorted flags and
+    /// the cluster/parted metadata.
+    ///
+    /// The caller holds the table lock. A SEAL takes that same lock while
+    /// it flips `CURRENT`, rewrites `.attrs` and removes the superseded
+    /// generation's files, so pinning here cannot interleave with it.
+    /// Afterwards a snapshot clone answers every `column()` /
+    /// `sorted_attr()` / `cluster_parted_index()` from the shared caches:
+    /// no later lazy open can fail because a seal removed a file, and an
+    /// `.attrs` rewrite cannot retarget this snapshot's pruning to a
+    /// different row order.
+    ///
+    /// Best-effort: a genuinely missing or corrupt file is left for the
+    /// real reader to surface, preserving column-pruning semantics (an
+    /// unused bad column never breaks an otherwise valid query).
+    pub(crate) fn pin_snapshot_state(&self) {
+        for idx in 0..self.schema.len() {
+            let _ = self.mmap_for_index(idx);
+        }
+        for col in &self.schema {
+            let _ = self.sorted_attr(&col.name);
+        }
+        if let Some(col) = self.cluster_column() {
+            let _ = self.parted_index(&col);
+        }
     }
 
     /// Names of columns that have been accessed so far (memory-mapped on first
@@ -4301,7 +4445,7 @@ mod tests {
             epoch: 3,
             body_rows: 100,
             parted_crc: 0xDEAD_BEEF,
-            dict_crc: 0x1234_5678,
+            body_crc: 0x1234_5678,
         }
     }
 
@@ -4737,13 +4881,44 @@ mod tests {
         assert_eq!(derived.epoch, 0);
         assert_eq!(derived.body_rows, 5);
         assert_eq!(derived.parted_crc, crate::repl::log::crc32c(&offset_bytes));
-        assert_eq!(derived.dict_crc, 0);
+        // No dictionary file two levels up in this fixture: present
+        // slots hash as empty strings, exactly as the seal-time
+        // computation would hash them with an empty dictionary.
+        assert_eq!(derived.body_crc, body_crc(&[0, 2, 5], &[]));
+        assert_ne!(derived.body_crc, 0);
         // A persisted .layout wins over derivation.
         test_layout().write_atomic(dir.path()).expect("layout");
         assert_eq!(
             current_layout_desc(dir.path()).expect("persisted"),
             test_layout()
         );
+    }
+
+    #[test]
+    fn body_crc_depends_only_on_present_strings_and_runs() {
+        let dict = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Slots: A x2, X x0, B x1, NULL x0. (offsets len = 3 + 2)
+        let with_unrelated = body_crc(&[0, 2, 2, 3, 3], &dict(&["A", "X", "B"]));
+        // Same present runs, but the unrelated entry X is gone and B
+        // sits at a different raw id: identical descriptor.
+        let without_unrelated = body_crc(&[0, 2, 3, 3], &dict(&["A", "B"]));
+        assert_eq!(with_unrelated, without_unrelated);
+        // Trailing append-only growth (new slots never present in the
+        // body) does not move it either.
+        let grown = body_crc(&[0, 2, 3, 3, 3], &dict(&["A", "B", "NEW", "NEWER"]));
+        assert_eq!(with_unrelated, grown);
+        // A different string in a PRESENT slot changes it.
+        let renamed = body_crc(&[0, 2, 3, 3], &dict(&["A", "C"]));
+        assert_ne!(with_unrelated, renamed);
+        // Different run lengths change it.
+        let longer = body_crc(&[0, 3, 4, 4], &dict(&["A", "B"]));
+        assert_ne!(without_unrelated, longer);
+        // The NULL bucket is part of the body identity and distinct
+        // from an empty-string symbol slot.
+        let nulls = body_crc(&[0, 2, 3, 4], &dict(&["A", "B"]));
+        assert_ne!(without_unrelated, nulls);
+        let empty_sym = body_crc(&[0, 2, 3, 3], &dict(&["A", ""]));
+        assert_ne!(with_unrelated, empty_sym);
     }
 
     #[test]

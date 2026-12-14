@@ -17,7 +17,7 @@ use sqlparser::ast as sast;
 use crate::error::{Error, Result};
 use crate::types::{ColumnDef, ColumnDefault, ColumnType};
 
-use super::catalog::{Backend, TableHandle};
+use super::catalog::{SymSnapshot, TableHandle};
 use super::pg_catalog_schema::{CATALOG_COLUMNS, CATALOG_NAMES};
 use super::plan::LogicalPlan;
 use super::value::{format_float, format_timestamp_ns, QueryResult, SqlType, Value};
@@ -176,7 +176,9 @@ impl crate::Engine {
     /// OID hints (`None` per slot = unknown).
     pub fn prepare_typed(&self, sql: &str, param_oids: &[Option<u32>]) -> Result<Prepared> {
         let (stmt, extras) = self.parse_one(sql)?;
-        maybe_refresh(self, sql)?;
+        // Install the virtual catalogs for planning; the merged
+        // snapshot itself is only needed by the executing query.
+        let _ = maybe_refresh(self, sql)?;
         let param_count = placeholder_count(&stmt);
         if param_count > MAX_PLACEHOLDER_PARAMS {
             return Err(Error::TypeError(format!(
@@ -219,6 +221,9 @@ impl crate::Engine {
                 continue;
             }
             rewrite_statement(self, &mut attempt)?;
+            // N4b: Describe must type `nextval`/`currval`/`setval` without
+            // executing them (a dry run that allocates would burn ids).
+            super::seq_functions::rewrite_plan_only(&mut attempt)?;
             match self.plan_parsed(&attempt, extras.clone()) {
                 Ok(p) => {
                     plan = Some(p);
@@ -292,6 +297,20 @@ impl crate::Engine {
         self.execute_params_typed_token(sql, params, param_oids, Some(token))
     }
 
+    /// Like [`Engine::execute_params_typed_cancel`], with an explicit
+    /// session id for the session-local `currval` of design §10.6.
+    pub fn execute_params_typed_cancel_in_session(
+        &self,
+        sql: &str,
+        params: &[Value],
+        param_oids: &[Option<u32>],
+        token: std::sync::Arc<crate::sql::CancelToken>,
+        session_id: u64,
+    ) -> Result<QueryResult> {
+        let _session = super::sequences::enter_session(session_id);
+        self.execute_params_typed_cancel(sql, params, param_oids, token)
+    }
+
     pub(crate) fn execute_params_typed_token(
         &self,
         sql: &str,
@@ -343,7 +362,7 @@ impl crate::Engine {
             });
         }
         let (mut stmt, extras) = self.parse_one(sql)?;
-        maybe_refresh(self, sql)?;
+        let overlay = maybe_refresh(self, sql)?;
         let param_count = placeholder_count(&stmt);
         if param_count > MAX_PLACEHOLDER_PARAMS {
             return Err(Error::TypeError(format!(
@@ -361,8 +380,49 @@ impl crate::Engine {
             .collect();
         substitute_params(&mut stmt, params, &hints)?;
         rewrite_statement(self, &mut stmt)?;
-        Ok(self.execute_parsed(&stmt, extras, token)?.0)
+        // N4b: the extended protocol has its own parse/execute path, so the
+        // sequence-function rewrite and WAL flush must happen here too.
+        let touched =
+            super::seq_functions::rewrite(self, &mut stmt, super::sequences::current_session_id())?;
+        let result = self.execute_parsed(&stmt, extras, token, overlay)?.0;
+        if touched {
+            super::seq_functions::flush_pending(self)?;
+        }
+        Ok(result)
     }
+}
+
+/// Parse one statement and bind extended-protocol parameters into its
+/// AST, returning the rewritten statement plus time-series extras.
+/// Shared by the materialised executor and the streaming SELECT path so
+/// both plan the *same* statement (errors stay identical when streaming
+/// declines a shape and falls back).
+pub(crate) fn parse_one_with_params(
+    engine: &crate::Engine,
+    sql: &str,
+    params: &[Value],
+    hints: &[Option<u32>],
+) -> Result<(sast::Statement, super::ts_syntax::TsExtras)> {
+    let (mut stmt, extras) = engine.parse_one(sql)?;
+    maybe_refresh(engine, sql)?;
+    let count = placeholder_count(&stmt);
+    if count > MAX_PLACEHOLDER_PARAMS {
+        return Err(Error::TypeError(format!(
+            "statement requires {count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
+        )));
+    }
+    if params.len() != count {
+        return Err(Error::TypeError(format!(
+            "bind supplies {} parameters, but prepared statement requires {count}",
+            params.len()
+        )));
+    }
+    let hints: Vec<Option<u32>> = (0..count)
+        .map(|i| hints.get(i).copied().flatten())
+        .collect();
+    substitute_params(&mut stmt, params, &hints)?;
+    rewrite_statement(engine, &mut stmt)?;
+    Ok((stmt, extras))
 }
 
 fn dummy_value(oid: Option<u32>) -> Value {
@@ -730,7 +790,16 @@ fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
     }
     let (lo, hi) = (nums[0], nums[1]);
     let step: i64 = if nums.len() == 3 { nums[2] } else { 1 };
-    if step == 0 || (hi - lo).abs() / step.abs() > 10_000 {
+    if step == 0 {
+        return None;
+    }
+    // Widen before subtracting: `hi - lo` overflows i64 for extreme
+    // bounds (e.g. generate_series(i64::MIN, i64::MAX)) and used to
+    // panic in debug builds. The i128 span also avoids `abs()` on
+    // i64::MIN. Oversized calls are left to fail in the planner.
+    let span = (i128::from(hi) - i128::from(lo)).unsigned_abs();
+    let step_abs = i128::from(step).unsigned_abs();
+    if span / step_abs > 10_000 {
         return None;
     }
     let mut rows: Vec<String> = Vec::new();
@@ -2697,10 +2766,18 @@ where
 /// Effective expression-depth limit (Finding 8): nesting depth of
 /// the expression tree, where the left spine of an AND/OR chain does
 /// not add depth (flat chains are planned/evaluated iteratively).
-pub(crate) const MAX_EXPR_DEPTH: usize = 256;
+/// A chain such as `1+1+...` is not flattened: the planner and evaluator
+/// recurse once per link. Debug builds have much larger frames (96 links
+/// overflowed a 2 MiB thread stack); release builds were measured to
+/// handle 255 links and 1000 set-operation legs on the same stack.
+pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
 /// the recursive mut-walker / clone / drop recursions over the AST.
 pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
+/// Maximum number of set-operation legs (`UNION`/`EXCEPT`/`INTERSECT`)
+/// in one chain: sqlparser builds them left-deep and the planner recurses
+/// once per leg, so a longer chain is refused before the AST exists.
+pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
 
 fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
@@ -3068,8 +3145,11 @@ fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
     let combined = match f.set_result {
         Some(prev) => {
             let c = prev.max(core) + 1;
-            if c > MAX_EXPR_RAW_DEPTH {
-                return Err(shape_depth_err());
+            if c > MAX_SET_LEGS {
+                return Err(Error::Parse(format!(
+                    "expression nesting exceeds the maximum raw depth \
+                     ({MAX_SET_LEGS} UNION/EXCEPT/INTERSECT legs)"
+                )));
             }
             c
         }
@@ -4085,7 +4165,7 @@ fn collect_children_read<'a>(expr: &'a sast::Expr, out: &mut Vec<&'a sast::Expr>
 
 // Mutable walker (post-order), mirroring the read walker shapes.
 
-fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
+pub(super) fn walk_statement_mut<F>(stmt: &mut sast::Statement, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {
@@ -4991,8 +5071,15 @@ fn virtual_oid(name: &str) -> i64 {
 }
 
 /// Refresh virtual catalog tables when `sql` likely references them.
-/// Cheap no-op otherwise (substring scan of the SQL text).
-pub(crate) fn maybe_refresh(engine: &crate::Engine, sql: &str) -> Result<()> {
+/// Cheap no-op otherwise (substring scan of the SQL text). On a
+/// refresh, returns the merged snapshot (database ids + detached
+/// catalog overlay) the executing query must resolve symbols
+/// against; `Ok(None)` = no catalog involved, use a fresh database
+/// snapshot.
+pub(crate) fn maybe_refresh(
+    engine: &crate::Engine,
+    sql: &str,
+) -> Result<Option<std::sync::Arc<SymSnapshot>>> {
     let lower = sql.to_ascii_lowercase();
     let needs = lower.contains("pg_")
         || lower.contains("information_schema")
@@ -5000,9 +5087,9 @@ pub(crate) fn maybe_refresh(engine: &crate::Engine, sql: &str) -> Result<()> {
         || lower.contains("esuyo_replication")
         || sql_mentions_bare_catalog(&lower);
     if !needs {
-        return Ok(());
+        return Ok(None);
     }
-    refresh(engine)
+    refresh(engine).map(Some)
 }
 
 fn sql_mentions_bare_catalog(lower: &str) -> bool {
@@ -5022,35 +5109,44 @@ fn sql_mentions_bare_catalog(lower: &str) -> bool {
     .any(|p| lower.contains(p))
 }
 
-fn refresh(engine: &crate::Engine) -> Result<()> {
+fn refresh(engine: &crate::Engine) -> Result<std::sync::Arc<SymSnapshot>> {
     let users = gather_users(engine);
     let user_names: HashSet<String> = users.iter().map(|u| u.name.clone()).collect();
     let defs = build_virtual_defs(engine, &users);
-    // Intern closure matching the active dictionary.
-    let mem_symbols = match engine.backend() {
-        Backend::Mem { symbols } => Some(std::sync::Arc::clone(symbols)),
-        Backend::Disk { .. } => None,
-    };
-    let disk_db = match engine.backend() {
-        Backend::Disk { db } => Some(db),
-        Backend::Mem { .. } => None,
+    // Catalog strings intern into a DETACHED overlay arena, never
+    // into the engine's real dictionary (logged-seal problem 1):
+    // query-driven interning used to append catalog strings (type
+    // names like `name`, column names like `relname`) to this node's
+    // dictionary only, so later DATA symbols got different ids here
+    // than on other nodes — changing the sealed row order BY symbol
+    // id and fencing replicated DELETEs. Strings already in the
+    // database dictionary keep their database id; the rest live in
+    // the overlay and surface in the returned merged snapshot at
+    // `base_len + overlay_idx`, which is the ONLY snapshot this
+    // query may resolve/render symbols through.
+    let base = engine.symbol_snapshot();
+    let base_len = base.base_len();
+    let base_shared = base.shared_arena();
+    let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::new());
+    let overlay_for_intern = std::sync::Arc::clone(&overlay);
+    let intern = |s: &str| -> Result<u32> {
+        if let Some(idx) = base_shared.resolve_within(s, base_len) {
+            return Ok(idx);
+        }
+        let rel = overlay_for_intern.intern(s)?;
+        u32::try_from(base_len)
+            .ok()
+            .and_then(|base| base.checked_add(rel))
+            .ok_or_else(|| {
+                Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+            })
     };
     let mut handles: Vec<(String, std::sync::Arc<TableHandle>)> = Vec::new();
     for (name, schema, rows) in defs {
         if user_names.contains(&name) {
             continue; // a user table with this name wins
         }
-        let handle = TableHandle::virtual_mem(name.clone(), schema, rows, |s: &str| {
-            if let Some(ms) = &mem_symbols {
-                ms.intern(s)
-            } else if let Some(db) = disk_db {
-                db.intern_symbol(s)
-            } else {
-                Err(Error::TypeError(
-                    "virtual catalog without a symbol dictionary".into(),
-                ))
-            }
-        })?;
+        let handle = TableHandle::virtual_mem(name.clone(), schema, rows, intern)?;
         handles.push((name, handle));
     }
     {
@@ -5062,7 +5158,11 @@ fn refresh(engine: &crate::Engine) -> Result<()> {
             catalog.insert(name, handle);
         }
     }
-    Ok(())
+    Ok(std::sync::Arc::new(SymSnapshot::merged(
+        base_shared,
+        base_len,
+        overlay,
+    )))
 }
 
 type VDef = (String, Vec<ColumnDef>, Vec<Vec<Value>>);
@@ -7114,6 +7214,45 @@ mod tests {
             .expect("create aaa");
         assert_eq!(table_oid(&e, "t"), oid);
         assert_ne!(table_oid(&e, "aaa"), oid);
+    }
+
+    #[test]
+    fn catalog_queries_do_not_intern_into_database_dictionary() {
+        // Logged-seal problem 1: virtual-catalog queries must intern
+        // into a detached overlay only. The database dictionary's
+        // length (and therefore every data symbol id) is unchanged
+        // by catalog queries, while results stay correct.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'ZZZ', 1)")
+            .expect("insert");
+        let before = e.symbol_snapshot().len();
+        match e.execute("SELECT typname FROM pg_type WHERE typname = 'name'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("name".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match e.execute("SELECT relname FROM pg_class WHERE relname = 't'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("t".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match e.execute("SELECT attname FROM pg_attribute WHERE attname = 'sym'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("sym".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        assert_eq!(
+            e.symbol_snapshot().len(),
+            before,
+            "catalog queries must not append to the database dictionary"
+        );
+        assert_eq!(e.symbol_snapshot().resolve("name"), None);
+        assert_eq!(e.symbol_snapshot().resolve("relname"), None);
     }
 
     #[test]

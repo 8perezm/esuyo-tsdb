@@ -95,8 +95,22 @@ classes of `Parse` messages are remembered per statement name; `Bind`/
 |---|---|
 | writes, DDL, admin (`esuyo_*`) calls, transaction control | leader |
 | reads/selects (incl. `SHOW`, catalog queries) | eligible replica per consistency mode (below), else leader |
+| `SELECT`/CTE containing `nextval`, `setval` or `currval` | leader (see below) |
 | unknown/unclassifiable | leader (safe default) |
 | close-only batches (`Close`+`Sync`, as tokio-postgres sends after each execute) | leader, uncounted |
+
+`nextval`/`setval` mutate the durable sequence allocator and are
+WAL-logged with the statement (design §10.6/§18); a replica refuses
+them with `25006` and must never hand out an unallocated value.
+`currval` reads allocator state local to the backend that served the
+`nextval`, so read-spreading it would report "currval undefined".
+All three are therefore leader-bound even when spelled as ordinary
+`SELECT` expressions (including inside CTEs, comments-prefixed, mixed
+case, and via Parse/Bind/Execute). Classification is deliberately
+conservative: a false positive only costs a leader round trip. DELETE
+(including on in-memory and symbol-clustered tables), ALTER, SEAL,
+COPY and multi-statement batches are likewise leader-bound regardless
+of case or leading comments.
 
 Eligible replicas are healthy and within `--max-lag-records` (and
 `--max-lag-ms`) of the leader's last seq. Reads spread round-robin
@@ -127,6 +141,31 @@ would return `25006` from the backend. Client `CancelRequest`s are translated to
 pooled backend connection's pid/secret and forwarded, so a cancelled
 statement aborts on the backend with `57014`. (Note the cancel packet
 carries its 4-byte length prefix — omitting it silently loses cancels.)
+
+#### DELETE outcome semantics (task 13)
+
+A `DELETE` is write-class and leader-bound like other writes. Its
+command tag is `DELETE n` (always a count, including `DELETE 0`), so a
+client can tell a no-match delete from a failed one. Cancellation is
+meaningful at two points separated by the WAL commit marker (DELETE
+design §6.3/§15):
+
+- **Cancel / disconnect during the scan, before the marker:** the
+  statement aborts with `57014`, no bitmap is published, and zero rows
+  are deleted. The client may safely retry.
+- **Cancel / disconnect after the marker but before the reply:** the
+  delete **commits in full**; the marker is the point of no return. The
+  client may see a connection error or an unspecified outcome — treat
+  it as `OutcomeUnknown`, re-query `COUNT(*)`, and only retry if the
+  target rows are still live. The gateway never auto-retries a batch
+  whose bytes may have reached a backend, for DELETE as for any write.
+- Concurrent `INSERT`s keep flowing throughout; their rows are beyond
+  the DELETE's captured snapshot and survive (design §11).
+
+A schema change (`40001`) or an explicit seal racing an open DELETE
+makes the DELETE retryable with zero rows removed; replicated mode
+fences a follower whose layout diverged until it installs a leader
+snapshot (see [`docs/REPLICATION.md`](REPLICATION.md)).
 
 ### COPY pass-through (Phase 7b)
 
@@ -225,7 +264,17 @@ leaves no tasks behind when a session ends (backends are closed in
 the session cleanup path). Covered by `tests/gateway.rs` (fuzz
 robustness, auth matrix, read spread, consistency/hints, lag
 exclusion, prepared/portal replay, transaction pinning, cancel
-forwarding, COPY pass-through, failover with fenced old leader).
+forwarding, COPY pass-through, failover with fenced old leader) and
+`tests/gateway_write_routing.rs` (every write form including
+`nextval`/`setval`/`currval`, in-memory/clustered DELETE, SEAL, COPY,
+CTE/multi-statement/comment/case/extended-protocol variants, sequence
+writes and named statements across promotion, mid-transaction backend
+death, 10k-row streamed results without loss, many concurrent clients,
+malformed frames).
+
+`currval` is leader-routed for the same reason; a fresh session that
+never called `nextval` still gets the engine's usual "not yet defined"
+error.
 
 ## Operational notes
 

@@ -10,14 +10,15 @@ backup, and the limits of this branch.
 in [`docs/`](.) are the detailed references. This guide links to them
 instead of repeating them.
 
-> **Not yet available on this branch** (listed in detail in
+> **Not available on this branch** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-> `DELETE` (and `UPDATE`), and additional numeric column
-> types beyond the current `LONG`/`DOUBLE`. They return an
-> `0A000` "unsupported" error today. `ALTER TABLE` is supported
-> (`ADD`/`DROP COLUMN`, renames, column type changes; see
-> [Limits](#limits-and-differences-from-postgresql)), and `COPY` is
-> all-or-nothing (see [Loading data with COPY](#loading-data-with-copy)).
+> `UPDATE` and a `VACUUM` SQL statement. `DELETE` is supported with a
+> few limits ([Deleting rows](#deleting-rows)); the
+> `SMALLINT`/`INTEGER`/`REAL`/`NUMERIC`/`SERIAL` families are real
+> column types now ([Integer, numeric and serial types](#integer-numeric-and-serial-types));
+> `ALTER TABLE` (including renames and `DROP COLUMN IF EXISTS`) is
+> supported ([Altering a table](#altering-a-table)); and `COPY` is
+> all-or-nothing ([Loading data with COPY](#loading-data-with-copy)).
 
 ## What this is
 
@@ -108,14 +109,15 @@ below.
 
 ## Create a table and insert data
 
-Column types are `BOOLEAN`, `LONG`, `DOUBLE`, `TIMESTAMP`, and
-`SYMBOL`/`VARCHAR`/`TEXT` (the last three are dictionary-encoded text).
-Integer spellings such as `INT`, `INTEGER`, `BIGINT` and `SMALLINT` are
-accepted but all stored as 8-byte `LONG` today, and `FLOAT`/`REAL` are
-stored as 8-byte `DOUBLE`; narrower/decimal storage types are not yet
-available (see [Limits](#limits-and-differences-from-postgresql)).
+Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
+`REAL`, `DOUBLE`, `NUMERIC(p,s)`, `TIMESTAMP`, and
+`SYMBOL`/`VARCHAR`/`TEXT` (the last three are dictionary-encoded text);
+`SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
+aliases, aggregate result types, and the Raft-mode refusal of serial
+are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 Column decorations such as `PRIMARY KEY`, `NOT NULL` or `DEFAULT` in
-`CREATE TABLE` are not supported.
+`CREATE TABLE` are not supported (a serial column is implicitly
+`NOT NULL` through its sequence default).
 
 The first `TIMESTAMP` column is the table's *designated* time column:
 each row is routed to the daily partition named by its UTC date, and
@@ -206,6 +208,182 @@ that split is what makes
 date-range scans cheap, and it is also why `SAMPLE BY`, `LATEST ON` and
 partition sealing below are organized the way they are.
 
+## Integer, numeric and serial types
+
+The SQL spelling chooses the physical width; the old `LONG`/`DOUBLE`
+spellings stay as aliases for the 8-byte types:
+
+| SQL type | Storage | NULL sentinel |
+|---|---|---|
+| `BOOLEAN` | 1 B | none (`true`/`false` only) |
+| `SMALLINT` (`INT2`) | 2 B signed | least `i16` |
+| `INTEGER` (`INT`, `INT4`) | 4 B signed | least `i32` |
+| `BIGINT` (`LONG`, `INT8`) | 8 B signed | least `i64` |
+| `REAL` (`FLOAT4`) | 4 B IEEE float | NaN |
+| `DOUBLE` (`DOUBLE PRECISION`, `FLOAT`, `FLOAT8`) | 8 B IEEE float | NaN |
+| `NUMERIC(p,s)` / `DECIMAL(p,s)` | 8 B for `p ≤ 18`, 16 B for `19 ≤ p ≤ 38` | least coefficient |
+| `TIMESTAMP` | 8 B ns | least `i64` |
+| `SYMBOL` / `VARCHAR` / `TEXT` | 4 B dictionary index | `u32::MAX` |
+
+Writing a type's minimum value into a column is a `22003` overflow
+error, never a silent NULL. `NUMERIC` takes `p` in `1..=1000` and `s`
+in `-1000..=1000`, but only `p ≤ 38` is a column type on this branch:
+unconstrained `NUMERIC` and `p > 38` return `0A000` (a bare
+`CAST(... AS NUMERIC)` in a query is still supported and exact).
+Assignment rounds half away from zero and checks the typmod.
+
+The outputs below are the Python values printed by psycopg 3 against a
+live server with `autocommit=True`; `NUMERIC` appears as `Decimal`,
+`TIMESTAMP` as `datetime`, and `NULL` as `None`.
+
+```sql
+CREATE TABLE metrics (ts TIMESTAMP, s SMALLINT, i INTEGER, r REAL, amt NUMERIC(10,2));
+INSERT INTO metrics VALUES
+  ('2026-12-11 10:00:00', 32760, 2000000000, 1.5, 1.005),
+  ('2026-12-11 10:01:00', -100, -7, 2.25, 2.25),
+  ('2026-12-11 10:02:00', NULL, NULL, NULL, NULL);
+SELECT s, i, r, amt FROM metrics ORDER BY ts;
+```
+
+```text
+[(32760, 2000000000, 1.5, Decimal('1.01')), (-100, -7, 2.25, Decimal('2.25')), (None, None, None, None)]
+```
+
+`1.005` rounds to `1.01` at `(10,2)`. Aggregate results follow
+PostgreSQL: `sum` of `smallint`/`integer` is `bigint`, `sum` of `bigint`
+is `numeric`, `sum(numeric(p,s))` keeps `(p,s)`, `avg` of any integer
+or numeric input is unconstrained `numeric` (exact decimal division),
+and `min`/`max` keep the argument type.
+
+```sql
+SELECT SUM(s), SUM(i), AVG(i), SUM(amt), AVG(amt), MIN(r), MAX(r) FROM metrics;
+```
+
+```text
+[(32660, 1999999993, Decimal('999999996.5000000000'), Decimal('3.26'), Decimal('1.6300000000000000'), 1.5, 2.25)]
+```
+
+`SMALLSERIAL`, `SERIAL` and `BIGSERIAL` are pseudo-types expanding to
+`SMALLINT`, `INTEGER` and `BIGINT` columns with an owned sequence. An
+omitted column takes the next value; an explicit value does not
+advance the sequence; an explicit `NULL` is rejected because the
+column is implicitly `NOT NULL`. `pg_get_serial_sequence` returns the
+derived conventional name.
+
+```sql
+CREATE TABLE events (ts TIMESTAMP, id SERIAL, big BIGSERIAL, note SYMBOL);
+INSERT INTO events (ts, note) VALUES
+  ('2026-12-11 10:00:00', 'a'),
+  ('2026-12-11 10:01:00', 'b');
+INSERT INTO events (ts, id, big, note) VALUES
+  ('2026-12-11 10:02:00', 100, 200, 'c');
+INSERT INTO events (ts, note) VALUES
+  ('2026-12-11 10:03:00', 'd');
+SELECT ts, id, big, note FROM events ORDER BY ts;
+SELECT pg_get_serial_sequence('events', 'id');
+```
+
+```text
+[(datetime.datetime(2026, 12, 11, 10, 0), 1, 1, 'a'), (datetime.datetime(2026, 12, 11, 10, 1), 2, 2, 'b'), (datetime.datetime(2026, 12, 11, 10, 2), 100, 200, 'c'), (datetime.datetime(2026, 12, 11, 10, 3), 3, 3, 'd')]
+[('events_id_seq',)]
+```
+
+The explicit `100`/`200` row did not advance either sequence: the next
+omitted row got `3`/`3`. An explicit NULL fails with `23502`:
+
+```sql
+INSERT INTO events (ts, id, note) VALUES ('2026-12-11 10:04:00', NULL, 'e');
+```
+
+```text
+23502: not-null constraint: null value in column "id" violates not-null constraint
+```
+
+Serial columns are refused with `0A000` in Raft mode (use standalone
+or manual replication), and they cannot be added with `ALTER TABLE`.
+
+### Sequence functions: `nextval`, `currval`, `setval`
+
+The sequence behind a serial column can also be driven explicitly. Pass the
+name returned by `pg_get_serial_sequence` (both `<table>_<column>_seq` and
+the catalog's internal `sequence_<id>` spelling are accepted):
+
+```sql
+SELECT nextval('events_id_seq');        -- 1, then 2, 3, ...
+SELECT currval('events_id_seq');        -- last value this session obtained
+SELECT setval('events_id_seq', 100);    -- 100; next nextval returns 101
+SELECT setval('events_id_seq', 200, false); -- next nextval returns 200 itself
+```
+
+`nextval`/`currval`/`setval` work anywhere a scalar expression is allowed:
+in a `SELECT` list, in `INSERT ... VALUES` and `INSERT` column lists, and in
+`INSERT ... SELECT` projections, including inside expressions such as
+`nextval('events_id_seq') + 1`.
+
+PostgreSQL-compatible details and deviations:
+
+- `currval` is **per session**. It returns the last value *this* session
+  obtained, whether from an explicit `nextval` or from an omitted serial
+  column (the serial default calls the same allocator). Calling it before
+  any `nextval` on that sequence errors `55000` ("currval of sequence ...
+  is not yet defined in this session"). `setval` deliberately does **not**
+  change `currval`, matching PostgreSQL.
+- `setval` defaults to `is_called = true`; pass `false` to make the value
+  itself be handed out next. Values outside the sequence's integer width
+  error `22003`.
+- An explicit `nextval` advances the sequence even when its result is put
+  into a serial column; an ordinary explicit value never does.
+- A sequence call is evaluated **once per call site**, like `now()`, not
+  once per row of a multi-row scan. `SELECT nextval('s') FROM t` returns
+  the same value for every row. This is a deviation from PostgreSQL's
+  row-by-row evaluation.
+- `nextval` and `setval` are writes even inside `SELECT`: a follower refuses
+  them with `25006`, and they are refused with `0A000` in Raft mode (as are
+  serial columns). They are logged through the leader's write path.
+- Values are **never reused after a failure, restart, or promotion**. Each
+  block reservation is fsynced to `<data-root>/.seq` before any value is
+  handed out, and sequence WAL records apply with absolute high-water
+  semantics. A failed statement therefore leaves a gap, not a reusable id.
+  `setval` is replayed in log order (an explicit operator action may lower
+  the high-water).
+
+## Altering a table
+
+`ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
+[DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS] <name>`, `RENAME
+[COLUMN] <col> TO <col>`, `RENAME TO <new-name>`, `ALTER COLUMN <col>
+TYPE <type>` and `ALTER COLUMN <col> SET/DROP DEFAULT`; several
+comma-separated actions in one statement are applied together, but
+`RENAME TO` must stand alone. Column options such as `NOT NULL` stay
+unsupported, and a `BOOLEAN` column added without a `DEFAULT` cannot be
+omitted from later inserts (it has no NULL). `ALTER TABLE` preserves row
+order and count, so it carries any committed DELETE tombstones into the
+rewritten generation: deleted rows stay deleted and live rows stay live
+across an ALTER, on clustered and unclustered tables alike (see
+[Deleting rows](#deleting-rows)).
+
+```sql
+CREATE TABLE schema_demo (ts TIMESTAMP, sym SYMBOL, px DOUBLE);
+ALTER TABLE schema_demo ADD COLUMN qty LONG DEFAULT 0;
+ALTER TABLE schema_demo ADD COLUMN IF NOT EXISTS qty LONG;   -- no-op
+ALTER TABLE schema_demo DROP COLUMN IF EXISTS missing;       -- no-op
+ALTER TABLE schema_demo RENAME COLUMN px TO price;
+ALTER TABLE schema_demo ADD COLUMN flag BOOLEAN DEFAULT false, DROP COLUMN qty;
+ALTER TABLE schema_demo RENAME TO schema_demo2;
+SELECT * FROM schema_demo2 LIMIT 1;
+```
+
+```text
+'CREATE TABLE'
+'ALTER TABLE'
+'ALTER TABLE'
+'ALTER TABLE'
+'ALTER TABLE'
+'ALTER TABLE'
+'ALTER TABLE'
+[]
+```
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
@@ -241,7 +419,31 @@ options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 A load is all-or-nothing, as in PostgreSQL: rows stream in chunks of
 `--copy-chunk-rows` (default 100000) and stay invisible until the whole
 `COPY` commits. If a row fails, nothing from that `COPY` is kept, and
-the error is reported at the end of it.
+the error is reported at the end of it. For example, against a live
+server with psycopg 3 (`autocommit=True`), a bad `DOUBLE` field in the
+second row rejects the whole load:
+
+```sql
+CREATE TABLE cp (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG);
+```
+
+```python
+with cur.copy("COPY cp FROM STDIN WITH (FORMAT csv)") as copy:
+    copy.write("2026-12-11 10:00:00,AAPL,100.0,10\n")
+    copy.write("2026-12-11 10:01:00,AAPL,not-a-number,20\n")
+```
+
+```text
+42804: type error: invalid double literal: "not-a-number"
+```
+
+```sql
+SELECT COUNT(*) FROM cp;
+```
+
+```text
+[(0,)]
+```
 
 One behaviour differs from PostgreSQL:
 
@@ -249,6 +451,113 @@ One behaviour differs from PostgreSQL:
   report a row count off by one in its tag.
 
 Python COPY examples are in [Connecting with Python](#connecting-with-python-psycopg-3).
+
+## Deleting rows
+
+`DELETE FROM t [WHERE ...]` deletes the rows that matched the predicate
+when the statement began. It masks them with a per-partition tombstone
+bitmap rather than rewriting the files, so the delete is all-or-nothing
+and `INSERT`/`COPY`/`SELECT` keep running; a `SEAL` or `ALTER` that
+changes the layout while the scan is open aborts the DELETE, which you
+then retry. The tag is `DELETE n`, where `n` counts rows *newly*
+deleted, so a second run prints `DELETE 0`. Rows appended after the
+scan began sit past its snapshot and survive — re-run the statement to
+catch them. Deleted rows still occupy disk until the partition is
+sealed, which vacuum-filters them out.
+
+The example uses a disk-backed server and a `CLUSTER BY` table (so the
+final `SEAL` is legal). Outputs are psycopg 3 values with
+`autocommit=True`.
+
+```sql
+CREATE TABLE d (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym);
+INSERT INTO d VALUES
+  ('2026-12-11 10:00:00', 'AAPL', 100.0),
+  ('2026-12-11 10:01:00', 'MSFT', 200.0),
+  ('2026-12-11 10:02:00', 'AAPL', 300.0);
+SELECT sym, px FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'AAPL';
+SELECT sym, px FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'AAPL';
+```
+
+```text
+'CREATE TABLE'
+'INSERT 0 3'
+[('AAPL', 100.0), ('MSFT', 200.0), ('AAPL', 300.0)]
+'DELETE 2'
+[('MSFT', 200.0)]
+'DELETE 0'
+```
+
+`ALTER TABLE` works directly on a table with live tombstones: it carries
+the delete bitmaps into the rewritten generation, so the deleted rows
+stay hidden and `SEAL` is not required first. `SEAL TABLE` (when the
+table is clustered) vacuums tombstones away as part of sealing and
+reports the number of *partitions* sealed, not rows.
+
+```sql
+ALTER TABLE d ADD COLUMN qty LONG;
+SELECT sym, px, qty FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'MSFT';
+ALTER TABLE d ADD COLUMN qty2 LONG;
+SELECT sym, px, qty, qty2 FROM d ORDER BY ts;
+```
+
+```text
+'ALTER TABLE'
+[('MSFT', 200.0, None)]
+'DELETE 1'
+'ALTER TABLE'
+[]
+```
+
+The first ALTER carries the `AAPL` tombstones forward; the second
+carries the `MSFT` tombstone, leaving the table empty. Neither ALTER
+brings a deleted row back. On a table that still has visible rows,
+the ALTERed column reads as `None` for those rows.
+
+Limits (each `0A000`), verified against live servers:
+
+- In-memory (`--data-dir :memory:`) tables are refused:
+
+  ```sql
+  DELETE FROM m WHERE sym = 'A';
+  ```
+  ```text
+  0A000: unsupported SQL: DELETE FROM "m" is not available on in-memory tables yet
+  ```
+
+- Serial DDL is refused in Raft mode (plain tables are fine there):
+
+  ```sql
+  CREATE TABLE raft_t (ts TIMESTAMP, id SERIAL, sym SYMBOL, px DOUBLE);
+  ```
+  ```text
+  0A000: unsupported SQL: serial columns are not supported in Raft mode; use standalone or manual replication
+  ```
+
+- In Raft mode `CLUSTER BY` tables are refused; unclustered tables
+  work (`DELETE 1` in the probe):
+
+  ```sql
+  DELETE FROM raft_c WHERE sym = 'A';
+  ```
+  ```text
+  0A000: unsupported SQL: DELETE on a CLUSTER BY table is not available in cluster mode yet
+  ```
+
+- **No `VACUUM` statement:** reclaimed space from deleted rows comes
+  from `SEAL TABLE` (clustered tables) and from being carried forward
+  across ALTER; there is no standalone `VACUUM` SQL statement. This no
+  longer blocks ALTER: unclustered tables can be altered after a DELETE
+  without sealing.
+
+Deletes replicate through the WAL in manual mode and Raft (unclustered
+tables), and a replica whose partition layout diverged fences to a
+snapshot instead of applying row positions from another node's layout.
+ALTER carries tombstones forward on every node identically, including
+on followers and across restarts.
 
 ## Time-series queries
 
@@ -552,8 +861,8 @@ WAL/transport formats, snapshots, ack modes — are in
 [`docs/REPLICATION.md`](REPLICATION.md).
 
 All nodes share one long random cluster secret (mutual HMAC
-authentication, protocol v2; every node, gateway and admin client must
-speak protocol v2 — there is no rolling upgrade from v1):
+authentication, protocol v3; every node, gateway and admin client must
+speak protocol v3 — there is no rolling upgrade from v2 or v1):
 
 ```sh
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
@@ -730,25 +1039,25 @@ curl localhost:9187/ready    # 200 ready when accepting queries
 Differences that will bite if you assume stock PostgreSQL behaviour,
 each verified against the code/tests on this branch:
 
-- **Not yet available — being built, do not rely on them:**
-  `DELETE` and `UPDATE` (reported as unsupported feature, SQLSTATE
-  `0A000`), and further numeric column types — distinct 2/4-byte
-  integer storage, 4-byte `REAL` storage, `NUMERIC`/`DECIMAL(p,s)` and
-  `SERIAL` (design:
-  [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md)). Today
-  every integer spelling is stored as 8-byte `LONG` and every float
-  spelling as 8-byte `DOUBLE`; `NUMERIC`/`DECIMAL`/`SERIAL` as column
-  types are unsupported errors.
+- **Not available:** `UPDATE` and the `VACUUM` statement (`0A000`).
+  `DELETE` is supported with the limits described in
+  [Deleting rows](#deleting-rows), including the in-memory and Raft
+  refusals. `ALTER TABLE` carries committed tombstones forward, so a
+  DELETE does not block it on any table. `SMALLINT`/`INTEGER`/`REAL`/
+  `NUMERIC(p,s)`/`SERIAL` are real column types now — see
+  [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 - **`ALTER TABLE` is supported** for `ADD COLUMN [IF NOT EXISTS]
   <name> <type> [DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS]
   <name>`, `RENAME TO <new-name>`, `RENAME [COLUMN] <col> TO <col>`,
   `ALTER COLUMN <col> TYPE <type>` and `ALTER COLUMN <col>
   SET/DROP DEFAULT`, including multiple comma-separated actions in
-  one statement (design:
-  [`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`](design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md)).
-  Column options such as `NOT NULL` are unsupported (`0A000`). A
-  `BOOLEAN` column added without a `DEFAULT` cannot be omitted from
-  later inserts (it has no NULL — see the types bullet below).
+  one statement; `RENAME TO` must stand alone. Deleted rows stay
+  deleted across an ALTER on clustered and unclustered tables: the
+  tombstone bitmaps are carried into the rewritten generation
+  ([Deleting rows](#deleting-rows)). Column options such as `NOT NULL`
+  are unsupported (`0A000`), and serial pseudo-types cannot be added
+  with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
+  omitted from later inserts (it has no NULL — see the types bullet below).
 - **Ties have no fixed order.** Where rows tie (for example equal
   timestamps), results that follow storage order, such as `first()`,
   `last()` or `lag()`, can change after a partition is sealed, and can
@@ -776,14 +1085,17 @@ each verified against the code/tests on this branch:
   …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side
   cursors (`DECLARE`), `COPY (SELECT …)`, server-side `COPY` files.
   Unknown features fail with `0A000` and the connection stays usable.
-- **Types and values:** five storage types only (`bool` 1 B with no
-  NULL; `long`/`timestamp` 8 B; `float` 8 B; `symbol` 4 B
-  dictionary index). NULLs are in-band sentinels on disk — the minimum
-  `long`/`timestamp` value and float NaN read back as NULL. `DATE`
-  columns are stored as `TIMESTAMP` (UTC midnight). Timestamps are
-  nanoseconds in the engine but truncated to microseconds on the wire;
-  `::timestamptz` is treated as UTC and interval arithmetic such as
-  `ts + interval '1 day'` is not supported.
+- **Types and values:** storage widths are `bool` 1 B (no NULL),
+  `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,
+  `real` 4 B, `numeric(p,s)` 8 B (`p ≤ 18`) or 16 B (`19 ≤ p ≤ 38`),
+  and `symbol` 4 B (dictionary index). Unconstrained `NUMERIC` and
+  `p > 38` are not column types (`0A000`); serial is refused in Raft
+  mode. NULLs are in-band sentinels on disk — the minimum value of a
+  type and float NaN read back as NULL; writing the minimum value is a
+  `22003` error. `DATE` columns are stored as `TIMESTAMP` (UTC
+  midnight). Timestamps are nanoseconds in the engine but truncated to
+  microseconds on the wire; `::timestamptz` is treated as UTC and
+  interval arithmetic such as `ts + interval '1 day'` is not supported.
 - **COPY deviations:** `ENCODING` accepts only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
   `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported, and a
   possible off-by-one tag count on zero-row `COPY TO` with framing.
@@ -792,6 +1104,14 @@ each verified against the code/tests on this branch:
   finishes first; a write already past its log/propose point always
   applies in full. Defaults `--max-connections 100` (excess gets
   `53300`), `--max-message-bytes 16777216`.
+- **`esuyo_result_memory_limit` / `--result-memory-limit-bytes` rejects,
+  does not bound memory.** Default `0` (off). When enabled, a query
+  that *must* materialise its result (e.g. `ORDER BY`, `GROUP BY`,
+  a derived table) is rejected with SQLSTATE `53200` if the finished
+  result exceeds the limit. The check happens **after** the result is
+  built, so it saves no memory and only turns some queries that would
+  otherwise work into errors; simple `SELECT`s stream in bounded memory
+  regardless. Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
   `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
@@ -802,7 +1122,7 @@ each verified against the code/tests on this branch:
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
-- **Replication/Raft specifics:** protocol v2 is a stop-all upgrade
+- **Replication/Raft specifics:** protocol v3 is a stop-all upgrade
   (no rolling compatibility); without a cluster secret, replication is
   loopback-only corruption detection, not authentication. Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and

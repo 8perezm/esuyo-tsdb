@@ -54,6 +54,10 @@ impl CopyFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopySpec {
     pub table: String,
+    /// `COPY (SELECT ...) TO STDOUT`: the inner query text. `None` for
+    /// the plain `COPY table TO STDOUT` form. Only `TO STDOUT` is parsed
+    /// here; FROM STDIN with a query is invalid in PostgreSQL too.
+    pub query: Option<String>,
     pub columns: Option<Vec<String>>,
     pub direction: CopyDirection,
     pub format: CopyFormat,
@@ -275,6 +279,62 @@ fn parse_option_value_word(cur: &mut SpecCursor<'_>) -> Option<String> {
     cur.word()
 }
 
+/// Consume a parenthesised `( ... )` group at the cursor and return
+/// the inner text verbatim. Single/double quotes (with doubling) and
+/// nested parentheses are respected, so `WHERE x IN (1, 2)` and a
+/// quoted `')'` round-trip unchanged.
+fn parse_parenthesized_query(cur: &mut SpecCursor<'_>) -> Result<String, CopySpecError> {
+    debug_assert_eq!(cur.peek(), Some(b'('));
+    cur.pos += 1;
+    let start = cur.pos;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while cur.pos < cur.b.len() {
+        let c = cur.b[cur.pos];
+        if in_single {
+            if c == b'\'' {
+                if cur.b.get(cur.pos + 1) == Some(&b'\'') {
+                    cur.pos += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            cur.pos += 1;
+            continue;
+        }
+        if in_double {
+            if c == b'"' {
+                if cur.b.get(cur.pos + 1) == Some(&b'"') {
+                    cur.pos += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            cur.pos += 1;
+            continue;
+        }
+        match c {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = std::str::from_utf8(&cur.b[start..cur.pos])
+                        .map_err(|_| spec_err("42601", "invalid UTF-8 in COPY query"))?
+                        .to_string();
+                    cur.pos += 1;
+                    return Ok(inner);
+                }
+            }
+            _ => {}
+        }
+        cur.pos += 1;
+    }
+    Err(spec_err("42601", "unterminated COPY (query)"))
+}
+
 /// Parse a COPY statement. Errors are (sqlstate, message);
 /// unsupported-but-valid forms use 0A000.
 pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
@@ -283,16 +343,19 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         return Err(spec_err("42601", "not a COPY statement"));
     }
     cur.skip_ws();
-    if cur.peek() == Some(b'(') {
-        return Err(spec_err(
-            "0A000",
-            "COPY (query) is not supported by esuyo-tsdb; use COPY table TO STDOUT",
-        ));
-    }
-    let mut table = cur
-        .word()
-        .ok_or_else(|| spec_err("42601", "COPY requires a table name"))?;
-    while cur.peek() == Some(b'.') {
+    let query = if cur.peek() == Some(b'(') {
+        Some(parse_parenthesized_query(&mut cur)?)
+    } else {
+        None
+    };
+    let mut table = if query.is_some() {
+        // A query source has no table name; `TO STDOUT` follows the ')'.
+        String::new()
+    } else {
+        cur.word()
+            .ok_or_else(|| spec_err("42601", "COPY requires a table name"))?
+    };
+    while query.is_none() && cur.peek() == Some(b'.') {
         cur.pos += 1;
         table = cur
             .word()
@@ -333,6 +396,12 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
     } else {
         return Err(spec_err("42601", "COPY requires FROM STDIN or TO STDOUT"));
     };
+    if query.is_some() && direction == CopyDirection::In {
+        return Err(spec_err(
+            "0A000",
+            "COPY (query) FROM STDIN is not supported by esuyo-tsdb",
+        ));
+    }
     cur.skip_ws();
     if cur.peek() == Some(b'\'') {
         return Err(spec_err(
@@ -356,6 +425,7 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
 
     let mut spec = CopySpec {
         table,
+        query,
         columns,
         direction,
         format: CopyFormat::Text,
@@ -2197,6 +2267,95 @@ pub(crate) fn encode_copy_out_rs(
     Ok(chunks)
 }
 
+/// Header payload for a COPY OUT stream: the binary file header, or
+/// the text/CSV header line when `HEADER` was requested. The streaming
+/// path creates this once and folds it into the first row chunk (or
+/// sends it alone for a zero-row COPY), exactly like
+/// [`encode_copy_out_rs`].
+pub(crate) fn copy_out_initial_prefix(spec: &CopySpec, defs: &[ColumnDef]) -> Vec<u8> {
+    let mut prefix: Vec<u8> = Vec::new();
+    match spec.format {
+        CopyFormat::Binary => {
+            prefix.extend_from_slice(BINARY_HEADER);
+            prefix.extend_from_slice(&0i32.to_be_bytes());
+            prefix.extend_from_slice(&0i32.to_be_bytes());
+        }
+        CopyFormat::Text | CopyFormat::Csv => {
+            if spec.header {
+                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                let mut line = String::new();
+                encode_text_row(
+                    spec,
+                    &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
+                    &mut line,
+                );
+                prefix.extend_from_slice(line.as_bytes());
+            }
+        }
+    }
+    prefix
+}
+
+/// Stream counterpart of [`encode_copy_out_rs`]: encode one bounded
+/// chunk `ResultSet` into one CopyData payload per row. `prefix` is
+/// carried across calls and moved into the first emitted row chunk.
+/// The per-row match arms are deliberately identical to the
+/// materialised encoder; tests assert byte equality for every format
+/// and column type.
+pub(crate) fn encode_copy_out_stream_chunk(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    prefix: &mut Vec<u8>,
+    cancel: Option<&crate::CancelToken>,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
+    crate::sql::cancel::check_token(cancel)?;
+    let nrows = rs.row_count();
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
+    for ri in 0..nrows {
+        if ri & 4095 == 0 {
+            crate::sql::cancel::check_token(cancel)?;
+        }
+        let mut chunk = Vec::new();
+        if !prefix.is_empty() {
+            chunk.append(prefix);
+        }
+        match spec.format {
+            CopyFormat::Binary => {
+                chunk.extend_from_slice(&(defs.len() as i16).to_be_bytes());
+                for (i, def) in defs.iter().enumerate() {
+                    match rs.columns.get(i) {
+                        Some(col) => encode_field_binary_rs(&mut chunk, def, col, ri),
+                        None => encode_field_binary(&mut chunk, def, &Value::Null),
+                    }
+                }
+            }
+            CopyFormat::Text => {
+                let mut line = String::new();
+                let delim = spec.delimiter.chars().next().unwrap_or('\t');
+                for (i, col) in rs.columns.iter().enumerate() {
+                    if i > 0 {
+                        line.push(delim);
+                    }
+                    match cell_text_rs(col, ri) {
+                        None => line.push_str(&spec.null_str),
+                        Some(text) => escape_text_value(&mut line, &text, delim),
+                    }
+                }
+                line.push('\n');
+                chunk.extend_from_slice(line.as_bytes());
+            }
+            CopyFormat::Csv => {
+                let mut line = String::new();
+                encode_csv_row_rs(spec, rs, ri, &mut line);
+                chunk.extend_from_slice(line.as_bytes());
+            }
+        }
+        chunks.push(chunk);
+    }
+    Ok(chunks)
+}
+
 fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String) {
     let delim = spec.delimiter.chars().next().unwrap_or('\t');
     for (i, field) in fields.iter().enumerate() {
@@ -3203,5 +3362,350 @@ mod tests {
             vec![1, 3, 2, 4],
             "committed COPY survivors and tombstones survive restart"
         );
+    }
+
+    // --- streaming COPY TO STDOUT ------------------------------------------
+
+    /// Plan a simple SELECT exactly as the PG COPY OUT path does.
+    fn select_plan(
+        engine: &Arc<Engine>,
+        sql: &str,
+    ) -> (
+        crate::sql::plan::SelectPlan,
+        Arc<crate::sql::catalog::SymSnapshot>,
+        i64,
+    ) {
+        let (stmt, extras) = engine.parse_one(sql).expect("parse");
+        let cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+            extras,
+        )));
+        let plan = crate::sql::plan::plan_statement(engine, &stmt, cursor.clone()).expect("plan");
+        crate::sql::ts_syntax::lock_cursor(&cursor)
+            .finish()
+            .expect("cursor finish");
+        match plan {
+            crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+                crate::sql::plan::QueryPlan::Select(sel) => (
+                    sel.as_ref().clone(),
+                    engine.symbol_snapshot(),
+                    crate::sql::value::now_ns(),
+                ),
+                other => panic!("not a single select: {other:?}"),
+            },
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_out_stream_byte_identical_all_column_types() {
+        // Every column type (incl. NUMERIC and SERIAL), NULLs, two
+        // partitions (one SEALed) and a tombstoned row. The streamed
+        // bytes must equal the materialised encoder for every format,
+        // header option and chunk size.
+        // DELETE/SEAL are disk-table features; use a disk engine so the
+        // snapshot path (and not the in-memory fallback) is exercised.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute(
+                "CREATE TABLE all_t (ts TIMESTAMP, b BOOLEAN, s SMALLINT, i INTEGER, \
+                 l LONG, r REAL, f DOUBLE, sym SYMBOL, txt TEXT, n NUMERIC(12,3), id SERIAL) \
+                 CLUSTER BY (sym)",
+            )
+            .expect("create all_t");
+        engine
+            .execute(
+                "INSERT INTO all_t (ts,b,s,i,l,r,f,sym,txt,n) VALUES \
+                 ('2026-12-11 10:00:00', TRUE, -1, 2, 3, 1.25, -2.5, 'A', 'x,y', 1.230), \
+                 ('2026-12-11 10:00:01', FALSE, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), \
+                 ('2026-12-11 10:00:02', FALSE, 4, 5, 6, -0.0, 9.5, 'M,B', 'q\"z', -7.50)",
+            )
+            .expect("seed day 1");
+        engine
+            .execute(
+                "INSERT INTO all_t (ts,b,s,i,l,r,f,sym,txt,n) VALUES \
+                 ('2026-12-12 10:00:00', TRUE, 0, 1, 0, 0.0, 0.0, 'Z', '', 0.0), \
+                 ('2026-12-12 10:00:01', FALSE, -9, -8, -7, -6.5, -5.25, 'A', 'tab\\there', 123.456)",
+            )
+            .expect("seed day 2");
+        // A deleted row in an unsealed partition and a sealed partition
+        // with a deleted row: both must be omitted identically.
+        engine
+            .execute("DELETE FROM all_t WHERE i = 5")
+            .expect("delete day 1");
+        engine
+            .execute("SEAL TABLE all_t FOR DATE '2026-12-12'")
+            .expect("seal day 2");
+        engine
+            .execute("DELETE FROM all_t WHERE i = -8")
+            .expect("delete sealed");
+
+        let handle = engine.lookup_table("all_t").expect("handle");
+        let defs = handle.schema().to_vec();
+        for select_sql in [
+            "SELECT ts, b, s, i, l, r, f, sym, txt, n, id FROM all_t",
+            "SELECT ts, sym, n, id FROM all_t WHERE i > 0 AND sym <> 'Z'",
+        ] {
+            let expected_rs = match engine.execute(select_sql).expect("select") {
+                crate::QueryResult::Rows(rs) => rs,
+                other => panic!("{other:?}"),
+            };
+            let (sel, dict, now_ns) = select_plan(&engine, select_sql);
+            // Match the COPY OUT column list to the SELECT projection.
+            let out_defs: Vec<ColumnDef> =
+                if defs.len() == sel.projection.len() && select_sql.contains("ts, b, s") {
+                    defs.clone()
+                } else {
+                    // Projection subset: types from the plan.
+                    sel.output_names()
+                        .into_iter()
+                        .zip(sel.output_types())
+                        .map(|(name, ty)| {
+                            ColumnDef::new(
+                                name,
+                                match ty {
+                                    crate::SqlType::Bool => ColumnType::Bool,
+                                    crate::SqlType::Short => ColumnType::Short,
+                                    crate::SqlType::Int => ColumnType::Int,
+                                    crate::SqlType::Long => ColumnType::Long,
+                                    crate::SqlType::Real => ColumnType::Real,
+                                    crate::SqlType::Float => ColumnType::Float,
+                                    crate::SqlType::Symbol
+                                    | crate::SqlType::Text
+                                    | crate::SqlType::Null => ColumnType::Symbol,
+                                    crate::SqlType::Timestamp => ColumnType::Timestamp,
+                                    crate::SqlType::Numeric(_) => ColumnType::Numeric,
+                                },
+                            )
+                            .expect("def")
+                        })
+                        .collect()
+                };
+
+            for fmt_sql in [
+                "COPY all_t TO STDOUT",
+                "COPY all_t TO STDOUT WITH (FORMAT csv, HEADER true)",
+                "COPY all_t TO STDOUT WITH (FORMAT csv)",
+                "COPY all_t TO STDOUT WITH (FORMAT binary)",
+            ] {
+                let spec = parse_copy_spec(fmt_sql).expect("spec");
+                let expected = encode_copy_out_rs(&spec, &out_defs, &expected_rs, None)
+                    .expect("materialised encode")
+                    .concat();
+                for chunk_rows in [1usize, 3, 7, 1000] {
+                    let mut scanner = crate::sql::exec::CopyOutScanner::new(
+                        engine.clone(),
+                        sel.clone(),
+                        dict.clone(),
+                        now_ns,
+                        None,
+                        chunk_rows,
+                    )
+                    .expect("scanner");
+                    let mut prefix = copy_out_initial_prefix(&spec, &out_defs);
+                    let mut actual: Vec<u8> = Vec::new();
+                    let mut chunks = 0usize;
+                    while let Some(rs) = scanner.next_chunk().expect("chunk") {
+                        assert!(rs.row_count() <= chunk_rows, "bounded chunk");
+                        for c in
+                            encode_copy_out_stream_chunk(&spec, &out_defs, &rs, &mut prefix, None)
+                                .expect("stream encode")
+                        {
+                            actual.extend_from_slice(&c);
+                        }
+                        chunks += 1;
+                    }
+                    if !prefix.is_empty() {
+                        actual.extend_from_slice(&prefix);
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "{fmt_sql} / {select_sql} / chunk_rows={chunk_rows} ({chunks} chunks)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_out_stream_snapshot_survives_concurrent_writes_and_ddl() {
+        // Once the scanner has acquired its partition snapshots, a
+        // concurrent INSERT/DELETE/SEAL/ALTER must neither change the
+        // streamed bytes nor break the scan.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE snap_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO snap_t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), \
+                 ('2026-12-11 10:00:01', 'B', 2.0)",
+            )
+            .expect("seed");
+
+        let select_sql = "SELECT ts, sym, px FROM snap_t";
+        let expected_rs = match engine.execute(select_sql).expect("select") {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        let spec = parse_copy_spec("COPY snap_t TO STDOUT").expect("spec");
+        let defs = engine
+            .lookup_table("snap_t")
+            .expect("handle")
+            .schema()
+            .to_vec();
+        let expected = encode_copy_out_rs(&spec, &defs, &expected_rs, None)
+            .expect("encode")
+            .concat();
+        let (sel, dict, now_ns) = select_plan(&engine, select_sql);
+        let mut scanner =
+            crate::sql::exec::CopyOutScanner::new(engine.clone(), sel, dict, now_ns, None, 1)
+                .expect("scanner");
+
+        // All of these publish after the snapshot was pinned.
+        engine
+            .execute("INSERT INTO snap_t VALUES ('2026-12-11 10:00:02', 'C', 3.0)")
+            .expect("concurrent insert");
+        engine
+            .execute("DELETE FROM snap_t WHERE px = 1.0")
+            .expect("concurrent delete");
+        engine
+            .execute("SEAL TABLE snap_t FOR DATE '2026-12-11'")
+            .expect("concurrent seal");
+        engine
+            .execute("ALTER TABLE snap_t ADD COLUMN extra LONG DEFAULT 0")
+            .expect("concurrent alter");
+        engine
+            .execute("INSERT INTO snap_t VALUES ('2026-12-11 10:00:03', 'D', 4.0, 9)")
+            .expect("insert into new schema");
+
+        let mut prefix = copy_out_initial_prefix(&spec, &defs);
+        let mut actual = Vec::new();
+        while let Some(rs) = scanner.next_chunk().expect("chunk after DDL") {
+            for c in encode_copy_out_stream_chunk(&spec, &defs, &rs, &mut prefix, None)
+                .expect("encode after DDL")
+            {
+                actual.extend_from_slice(&c);
+            }
+        }
+        if !prefix.is_empty() {
+            actual.extend_from_slice(&prefix);
+        }
+        assert_eq!(actual, expected, "snapshot must be stable across DDL");
+    }
+
+    #[test]
+    fn copy_out_stream_survives_ddl_before_later_partitions_are_read() {
+        // Columns of a partition not yet reached are not mapped yet;
+        // removing its files must not break the running COPY.
+        for ddl in [
+            "ALTER TABLE t DROP COLUMN px",
+            "ALTER TABLE t ALTER COLUMN qty TYPE DOUBLE",
+            "SEAL TABLE t",
+            "DROP TABLE t",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+            engine
+                .execute(
+                    "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) \
+                     CLUSTER BY (sym)",
+                )
+                .expect("create");
+            engine
+                .execute(
+                    "INSERT INTO t VALUES ('2026-12-09 10:00:00', 'A', 1.0, 1), \
+                     ('2026-12-10 10:00:00', 'B', 2.0, 2), \
+                     ('2026-12-11 10:00:00', 'C', 3.0, 3)",
+                )
+                .expect("seed");
+            let (sel, dict, now_ns) = select_plan(&engine, "SELECT ts, sym, px, qty FROM t");
+            let mut scanner =
+                crate::sql::exec::CopyOutScanner::new(engine.clone(), sel, dict, now_ns, None, 1)
+                    .expect("scanner");
+            let mut rows = scanner
+                .next_chunk()
+                .expect("first")
+                .expect("row")
+                .row_count();
+            engine.execute(ddl).expect(ddl);
+            loop {
+                match scanner.next_chunk() {
+                    Ok(Some(rs)) => rows += rs.row_count(),
+                    Ok(None) => break,
+                    Err(e) => panic!("after {ddl}: {e}"),
+                }
+            }
+            assert_eq!(rows, 3, "after {ddl}");
+        }
+    }
+
+    #[test]
+    fn copy_out_query_spec_parses_nested_parens_and_quotes() {
+        let spec = parse_copy_spec(
+            "COPY (SELECT ts, sym FROM t WHERE x IN (1,2) AND s = ')') \
+             TO STDOUT WITH (FORMAT csv)",
+        )
+        .expect("query spec");
+        assert_eq!(
+            spec.query.as_deref(),
+            Some("SELECT ts, sym FROM t WHERE x IN (1,2) AND s = ')'")
+        );
+        assert!(spec.table.is_empty());
+        assert_eq!(spec.direction, CopyDirection::Out);
+        assert_eq!(spec.format, CopyFormat::Csv);
+        assert!(parse_copy_spec("COPY (SELECT 1) FROM STDIN").is_err());
+    }
+
+    #[test]
+    fn copy_out_stream_rejects_full_result_queries_and_honours_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE q_t (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO q_t VALUES ('2026-12-11 10:00:00', 1.0)")
+            .expect("seed");
+        let (ordered, _, _) = select_plan(&engine, "SELECT px FROM q_t ORDER BY px");
+        assert!(!crate::sql::exec::CopyOutScanner::supports(&ordered));
+        let (simple, dict, now) = select_plan(&engine, "SELECT px FROM q_t WHERE px > 0");
+        assert!(crate::sql::exec::CopyOutScanner::supports(&simple));
+
+        let token = Arc::new(crate::CancelToken::new());
+        token.cancel();
+        let mut scanner = crate::sql::exec::CopyOutScanner::new(
+            engine.clone(),
+            simple,
+            dict,
+            now,
+            Some(token),
+            1,
+        )
+        .expect("scanner");
+        assert!(scanner.next_chunk().is_err(), "cancelled COPY must stop");
+
+        // Empty result still produces no chunks.
+        let (empty, dict, now) = select_plan(&engine, "SELECT px FROM q_t WHERE px > 100");
+        let mut scanner =
+            crate::sql::exec::CopyOutScanner::new(engine.clone(), empty, dict, now, None, 1)
+                .expect("scanner");
+        assert!(scanner.next_chunk().expect("empty").is_none());
+
+        // An already-expired statement timeout stops before any byte.
+        let (simple, dict, now) = select_plan(&engine, "SELECT px FROM q_t");
+        let expired = Arc::new(crate::CancelToken::with_timeout(std::time::Duration::ZERO));
+        let mut scanner = crate::sql::exec::CopyOutScanner::new(
+            engine.clone(),
+            simple,
+            dict,
+            now,
+            Some(expired),
+            1,
+        )
+        .expect("scanner");
+        assert!(scanner.next_chunk().is_err(), "statement timeout must stop");
     }
 }

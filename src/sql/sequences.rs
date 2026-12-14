@@ -20,6 +20,7 @@
 //! `<table>.cluster`), so whole-root snapshots carry it and table discovery
 //! (which only scans subdirectories) never treats it as a table.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -31,18 +32,93 @@ use crate::types::ColumnType;
 /// Block size for leader-side sequence allocation (decision D7).
 pub(crate) const SEQ_BLOCK: i64 = 1024;
 
+/// The session id used by callers that have no session concept (the plain
+/// `Engine::execute` entry points). pgwire gives every connection its own id.
+pub(crate) const DEFAULT_SESSION_ID: u64 = 0;
+
+thread_local! {
+    /// Session id of the statement currently executing on this thread. Set
+    /// and restored by `Engine::execute_in_session` around the whole
+    /// statement, so serial-default allocations (which happen deep inside
+    /// the ingest builder) land in the same session's `currval` slot as
+    /// explicit `nextval(...)` calls. Statements run on their own thread
+    /// (pgwire's blocking wrapper / one thread per client in tests); rayon
+    /// workers never allocate — sequence calls are evaluated while planning.
+    static CURRENT_SESSION: Cell<u64> = const { Cell::new(DEFAULT_SESSION_ID) };
+}
+
+/// Install `session_id` as this thread's currval owner until the returned
+/// guard is dropped (restoring the previous id).
+pub(crate) fn enter_session(session_id: u64) -> SessionGuard {
+    let previous = CURRENT_SESSION.with(|c| c.replace(session_id));
+    SessionGuard(previous)
+}
+
+pub(crate) struct SessionGuard(u64);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        CURRENT_SESSION.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn current_session_id() -> u64 {
+    CURRENT_SESSION.with(|c| c.get())
+}
+
+/// One sequence operation waiting to be logged by the leader's locked
+/// log+apply path. `Alloc` is absolute max-set on apply; `SetVal` is an
+/// absolute set replayed in log order (design §10.6, decision D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeqOp {
+    Alloc {
+        seq_id: u64,
+        high_water: i64,
+    },
+    SetVal {
+        seq_id: u64,
+        value: i64,
+        is_called: bool,
+    },
+}
+
+impl SeqOp {
+    pub(crate) fn into_record(self) -> crate::repl::record::RecordKind {
+        match self {
+            SeqOp::Alloc { seq_id, high_water } => {
+                crate::repl::record::RecordKind::SeqAlloc { seq_id, high_water }
+            }
+            SeqOp::SetVal {
+                seq_id,
+                value,
+                is_called,
+            } => crate::repl::record::RecordKind::SeqSetVal {
+                seq_id,
+                value,
+                is_called,
+            },
+        }
+    }
+}
+
 /// Per-sequence allocator state. `next` is the durable high-water (the next
 /// never-allocated value); `blocks` is the leader's live `[cursor, hi)` range.
 #[derive(Default)]
 struct SequenceState {
     next: BTreeMap<u64, i64>,
     blocks: BTreeMap<u64, (i64, i64)>,
-    /// Highest water reserved by `next_value` but not yet carried by a
-    /// logged `SeqAlloc` record. Drained by the leader's locked log+apply
-    /// path into the same batch as the rows that consume the block, so a
-    /// direct `wal.append` outside the lock is never needed (review #4).
-    /// One entry per sequence, so it cannot grow unbounded.
-    pending: BTreeMap<u64, i64>,
+    /// Operations reserved but not yet carried by a logged WAL record.
+    /// Drained by the leader's locked log+apply path in call order into the
+    /// same batch as the rows that consume the block, so a direct
+    /// `wal.append` outside the lock is never needed (review #4) and a
+    /// `setval` cannot be reordered past a concurrent `nextval`.
+    pending: Vec<SeqOp>,
+    /// Last value each session obtained via `nextval` (explicit call or a
+    /// serial column default), keyed `(session_id, seq_id)`. This is the
+    /// session-local `currval` of design §10.6.
+    currvals: BTreeMap<u64, BTreeMap<u64, i64>>,
+    /// `.seq` may be behind `next` because a write of it failed.
+    dirty: bool,
 }
 
 /// The engine's sequence allocator. Shared by the ingest builder (which
@@ -110,9 +186,13 @@ impl SequenceAllocator {
             next,
             blocks,
             pending,
+            currvals,
             ..
         } = &mut *guard;
         pending.clear();
+        // A reopened/resnapshotted engine has no live sessions, so no
+        // `currval` is defined until this session calls `nextval` again.
+        currvals.clear();
         blocks.retain(|id, v| next.get(id).is_none_or(|&n| v.1 > n));
         Ok(())
     }
@@ -151,41 +231,130 @@ impl SequenceAllocator {
             // Reserve [hi_now, hi_now + SEQ_BLOCK), clamped to the type's
             // maximum. A block never hands out a value above `max`.
             let new_hi = hi_now.saturating_add(SEQ_BLOCK).min(max.saturating_add(1));
-            guard.next.insert(seq_id, new_hi);
-            guard.blocks.insert(seq_id, (hi_now, new_hi));
             // Durability before hand-out: persist `.seq` so a crash before
             // the batch is logged still cannot reissue a handed-out value
             // (review issue 5). The WAL record is logged later, under the
-            // same lock as the rows that use this block.
-            self.persist_locked(&guard.next)?;
-            guard
-                .pending
-                .entry(seq_id)
-                .and_modify(|v| *v = (*v).max(new_hi))
-                .or_insert(new_hi);
+            // same lock as the rows that use this block. The block exists
+            // only once that has succeeded.
+            let mut next = guard.next.clone();
+            next.insert(seq_id, new_hi);
+            self.persist_locked(&next)?;
+            guard.next = next;
+            guard.dirty = false;
+            guard.blocks.insert(seq_id, (hi_now, new_hi));
+            guard.pending.push(SeqOp::Alloc {
+                seq_id,
+                high_water: new_hi,
+            });
         }
         let (cursor, _) = guard.blocks.get_mut(&seq_id).expect("block reserved above");
         let value = *cursor;
         *cursor += 1;
+        // currval is session-local (design §10.6): both an explicit
+        // nextval() and a serial default on INSERT land in the same slot.
+        guard
+            .currvals
+            .entry(current_session_id())
+            .or_default()
+            .insert(seq_id, value);
         Ok(value)
     }
 
-    /// Pending high-water reservations for the locked leader log+apply
-    /// path, at most one per sequence. They stay pending until
-    /// [`Self::mark_logged`]: a statement that fails must not lose a mark
-    /// that later rows of the same block depend on.
-    pub(crate) fn pending(&self) -> Vec<(u64, i64)> {
+    /// Last value this session obtained from `seq_id` via `nextval`.
+    /// PG's `55000` ("currval of sequence ... is not yet defined") is
+    /// surfaced as [`Error::SeqUndefined`].
+    pub(crate) fn currval(&self, seq_id: u64, session_id: u64) -> Result<i64> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending.iter().map(|(id, hi)| (*id, *hi)).collect()
+        guard
+            .currvals
+            .get(&session_id)
+            .and_then(|by_seq| by_seq.get(&seq_id))
+            .copied()
+            .ok_or_else(|| Error::SeqUndefined(format!("sequence {seq_id}")))
     }
 
-    /// These marks are now in the log.
-    pub(crate) fn mark_logged(&self, marks: &[(u64, i64)]) {
+    /// Explicit `setval(seq, value, is_called)`. Sets the high-water to
+    /// `value + is_called` (so the next `nextval` returns exactly the value
+    /// PG specifies), discards the leader's live block, and persists `.seq`
+    /// before returning. Unlike an `Alloc` mark this is an absolute set
+    /// replayed in log order (never behind the max rule), because it is an
+    /// explicit operator action (design §10.6).
+    pub(crate) fn set_value(
+        &self,
+        seq_id: u64,
+        value: i64,
+        is_called: bool,
+        ty: ColumnType,
+    ) -> Result<i64> {
+        let max = Self::type_max(ty)?;
+        if value < 1 || value > max {
+            return Err(Error::Overflow(format!(
+                "setval: value {value} is out of bounds for sequence {seq_id} (1..{max})"
+            )));
+        }
+        let high_water = if is_called {
+            value.saturating_add(1).min(max.saturating_add(1))
+        } else {
+            value
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for (id, hi) in marks {
-            if guard.pending.get(id).is_some_and(|p| p <= hi) {
-                guard.pending.remove(id);
+        // A setval that cannot be persisted changes nothing.
+        let mut next = guard.next.clone();
+        next.insert(seq_id, high_water);
+        self.persist_locked(&next)?;
+        guard.next = next;
+        guard.dirty = false;
+        guard.blocks.remove(&seq_id);
+        guard.pending.push(SeqOp::SetVal {
+            seq_id,
+            value,
+            is_called,
+        });
+        Ok(value)
+    }
+
+    /// Apply/replay side of `setval`: absolute set, may lower the high-water.
+    pub(crate) fn observe_setval(&self, seq_id: u64, value: i64, is_called: bool) -> Result<()> {
+        let high_water = if is_called {
+            value.saturating_add(1)
+        } else {
+            value
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next.insert(seq_id, high_water);
+        guard.blocks.remove(&seq_id);
+        // Durable before `set_applied`: a follower promoted after replaying
+        // a setval must not allocate from an older in-memory block.
+        self.persist_locked(&guard.next)?;
+        // An explicit setval does not define currval (PG rule).
+        Ok(())
+    }
+
+    /// Pending operations for the locked leader log+apply path, in call
+    /// order. They stay pending until [`Self::mark_logged`]: a statement
+    /// that fails must not lose a mark that later rows of the same block
+    /// depend on.
+    pub(crate) fn pending(&self) -> Vec<SeqOp> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.clone()
+    }
+
+    /// These operations are now in the log.
+    pub(crate) fn mark_logged(&self, ops: &[SeqOp]) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Only remove the prefix we logged: a concurrent statement may have
+        // appended another op after `pending()` was sampled under the repl
+        // lock (which holds for all callers).
+        let mut n = 0;
+        for op in ops {
+            if guard.pending.get(n) == Some(op) {
+                n += 1;
+            } else {
+                break;
             }
+        }
+        if n > 0 {
+            guard.pending.drain(..n);
         }
     }
 
@@ -202,11 +371,9 @@ impl SequenceAllocator {
     pub(crate) fn observe(&self, seq_id: u64, high_water: i64) -> Result<()> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.next.entry(seq_id).or_insert(1);
-        if high_water > *entry {
+        let raised = high_water > *entry;
+        if raised {
             *entry = high_water;
-            // Durable before `set_applied`; on a follower this is the only
-            // write of `.seq` (it never allocates a block itself).
-            self.persist_locked(&guard.next)?;
         }
         // An observed high-water invalidates a live block only when it
         // reaches *beyond* the block's ceiling. An observation equal to the
@@ -219,6 +386,14 @@ impl SequenceAllocator {
             .is_some_and(|&(_, hi)| hi < high_water)
         {
             guard.blocks.remove(&seq_id);
+        }
+        // Durable before `set_applied`; on a follower this is the only
+        // write of `.seq` (it never allocates a block itself). A failed
+        // write is retried even when the mark no longer raises anything.
+        if raised || guard.dirty {
+            guard.dirty = true;
+            self.persist_locked(&guard.next)?;
+            guard.dirty = false;
         }
         Ok(())
     }

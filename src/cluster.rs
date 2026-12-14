@@ -82,9 +82,10 @@ fn fault_checkpoint(point: u32) -> Result<()> {
     {
         if SEAL_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) == point {
             SEAL_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
-            return Err(Error::Io(std::io::Error::other(format!(
-                "injected seal fault at checkpoint {point}"
-            ))));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected seal fault at checkpoint {point}"),
+            )));
         }
     }
     let _ = point;
@@ -444,6 +445,39 @@ fn next_generation(root: &Path) -> u64 {
     1
 }
 
+/// Layout descriptor for a freshly sealed body (design §4.6): the
+/// `.parted` offsets CRC (computed exactly as
+/// `current_layout_desc` derives it), the body size, and the body
+/// CRC over the sealed body's present runs (see
+/// [`crate::partition::body_crc`]). The CRC hashes only the strings
+/// in slots the body actually occupies plus their run lengths — NOT
+/// the whole dictionary file — so unreferenced dictionary entries
+/// (or their absence) can never make two nodes sealing the same
+/// logical body record different descriptors. `root` is the
+/// partition root (`<data>/<date>/<table>`); the dictionary lives
+/// two levels up at `<data>/sym`. A missing/unreadable dictionary
+/// hashes present slots as empty strings, exactly as the derived
+/// descriptor does.
+fn layout_desc_for_body(
+    root: &Path,
+    epoch: u64,
+    offsets: &[u64],
+    body_rows: usize,
+) -> crate::partition::LayoutDesc {
+    let mut offset_bytes = Vec::with_capacity(offsets.len() * 8);
+    for &offset in offsets {
+        offset_bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+    let symbols = crate::partition::dictionary_strings(root);
+    let body_crc = crate::partition::body_crc(offsets, &symbols);
+    crate::partition::LayoutDesc {
+        epoch,
+        body_rows: body_rows as u64,
+        parted_crc: crate::repl::log::crc32c(&offset_bytes),
+        body_crc,
+    }
+}
+
 fn remove_generation_files(root: &Path, schema: &[ColumnDef], cluster_col: &str) {
     for def in schema {
         let _ = std::fs::remove_file(root.join(&def.name));
@@ -503,6 +537,11 @@ pub fn seal_partition_dir(
     // over it silently would resurrect acked deletions).
     let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
 
+    // Pre-seal layout epoch for the `.layout` descriptor this seal
+    // publishes (design §4.6 single-writer rule): read before any
+    // flip so an absent `.layout` derives the OLD body's epoch.
+    let prev_layout = crate::partition::current_layout_desc(root)?;
+
     // Idempotent fast path. With a live tombstone the early-out
     // is wrong (the partition is sealed but full of corpses):
     // fall through and rewrite survivors instead (§9.1).
@@ -529,6 +568,18 @@ pub fn seal_partition_dir(
             }
             if heal {
                 attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
+            }
+            // Descriptor heal (design §4.6/§8.4.7): a partition sealed
+            // before `.layout` existed (or by a crash between flip and
+            // descriptor write) gets its derived descriptor persisted
+            // — epoch 0, never bumped here, so replay stays idempotent.
+            // The body CRC is the derivation's own computation, so the
+            // persisted descriptor and a later derivation agree even
+            // as the dictionary grows (§1.7.3). A present `.layout`
+            // is never touched on this path.
+            if crate::partition::LayoutDesc::read_from(root)?.is_none() {
+                let desc = layout_desc_for_body(root, 0, existing.offsets(), existing.body_rows());
+                desc.write_atomic(root)?;
             }
             let generation = storage
                 .file_name()
@@ -623,6 +674,15 @@ pub fn seal_partition_dir(
         flags.insert(def.name.clone(), non_empty_slices <= 1);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
+
+    // Layout descriptor (design §4.6 single-writer rule): publish the
+    // new epoch beside the flip that changed row positions, so every
+    // node applying this seal — logged, in replicated mode — records
+    // the identical descriptor and a diverged node is detectable by
+    // the DELETE fence instead of silently mis-applying positions.
+    // Written after the flip: a crash before it leaves the previous
+    // descriptor (mismatch ⇒ fence/resync, never wrong rows).
+    layout_desc_for_body(root, prev_layout.epoch + 1, &offsets, survivors).write_atomic(root)?;
     fault_checkpoint(5)?;
 
     // Best-effort cleanup of the superseded generation. On Windows
@@ -692,6 +752,11 @@ pub fn seal_table_dir(
     for (date, part_root) in dates {
         let schema_path = part_root.join(".schema");
         if !schema_path.exists() || crate::types::schema_file_is_empty(&schema_path) {
+            continue;
+        }
+        // The empty epoch partition exists for schema durability only:
+        // it has no rows to cluster and must not be reported as one.
+        if !crate::partition::partition_dir_has_rows(&part_root) {
             continue;
         }
         let schema = crate::types::read_schema_file(&schema_path)?;

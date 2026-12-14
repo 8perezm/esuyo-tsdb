@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,6 +72,8 @@ use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
 
 mod copy;
+mod copy_out;
+mod select_out;
 use copy::{CopyDirection, CopyInState, CopySpec};
 
 /// Startup-phase per-message timeout (slow-loris protection).
@@ -150,6 +152,14 @@ pub struct PgConfig {
     /// COPY FROM lands invisibly in chunks of this many rows and
     /// publishes atomically at CopyDone; any failure discards all.
     pub copy_chunk_rows: usize,
+    /// Per-query result-memory guard, in bytes. SELECT shapes that can
+    /// be streamed stay bounded regardless of this value. For shapes
+    /// that must materialise this only *rejects* an oversized result
+    /// with SQLSTATE `53200` after it has been built — it does not
+    /// bound the memory used to build it. `0` (the default) disables
+    /// the guard entirely. Overridable per session with
+    /// `SET esuyo_result_memory_limit`.
+    pub result_memory_limit_bytes: u64,
 }
 
 impl Debug for PgConfig {
@@ -166,6 +176,7 @@ impl Debug for PgConfig {
             .field("log_queries", &self.log_queries)
             .field("replication", &self.replication)
             .field("copy_chunk_rows", &self.copy_chunk_rows)
+            .field("result_memory_limit_bytes", &self.result_memory_limit_bytes)
             .finish()
     }
 }
@@ -186,6 +197,7 @@ impl Default for PgConfig {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 100_000,
+            result_memory_limit_bytes: 0,
         }
     }
 }
@@ -343,6 +355,7 @@ impl ServerInner {
             "standard_conforming_strings" => Some("on".to_string()),
             "search_path" => Some("\"$user\", public".to_string()),
             "statement_timeout" => Some(self.config.statement_timeout_ms.to_string()),
+            "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "is_superuser" => Some("on".to_string()),
             "default_transaction_read_only" => Some(
                 if self
@@ -434,6 +447,7 @@ impl ServerInner {
             "esuyo_applied_seq",
             "esuyo_commit_index",
             "esuyo_last_write_seq",
+            "esuyo_result_memory_limit",
             "esuyo_raft_state",
             "esuyo_role",
             "esuyo_status",
@@ -731,8 +745,15 @@ impl StartupHandler for EnumStartupHandler {
 // Session state and session-level statements
 // ---------------------------------------------------------------------------
 
+/// Monotonic id per pgwire connection, used as the `currval` session key
+/// (design §10.6). Ids never repeat for the life of the server process.
+static NEXT_SEQUENCE_SESSION: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 struct SessionState {
+    /// Unique per-connection sequence session (0 is reserved for embedded
+    /// callers that have no pgwire session).
+    seq_session_id: u64,
     params: HashMap<String, String>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
@@ -833,9 +854,12 @@ where
     C: ClientInfo,
 {
     let _ = fallback_user;
-    client
-        .session_extensions()
-        .get_or_insert_with(|| std::sync::Mutex::new(SessionState::default()))
+    client.session_extensions().get_or_insert_with(|| {
+        std::sync::Mutex::new(SessionState {
+            seq_session_id: NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed),
+            ..SessionState::default()
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1261,9 +1285,19 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
         EngineError::NotNull(_) => "23502",
+        EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
-        EngineError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "53100",
+        // PostgreSQL's errcode_for_file_access() maps both ENOSPC
+        // (StorageFull) and EDQUOT (QuotaExceeded) to 53100 disk_full.
+        EngineError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            "53100"
+        }
         _ => "XX000",
     };
     err_info(code, e.to_string())
@@ -2389,6 +2423,351 @@ fn resolve_statement_timeout(
     }
 }
 
+/// Rows scanned per chunk by the streaming SELECT path. Bounded and
+/// independent of `copy_chunk_rows`; a batch of encoded DataRows is at
+/// most this many entries, so the bounded channel holds a few MiB.
+const SELECT_STREAM_CHUNK_ROWS: usize = 4096;
+
+/// Parse a per-query result memory limit. A bare integer is bytes;
+/// suffixes `kb`/`mb`/`gb` (case-insensitive, optional `b`, optional
+/// spaces) scale to bytes. `None` = unparseable (caller falls back to
+/// the server default). `0` disables the guard.
+fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
+    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    if v.is_empty() || v.starts_with('-') {
+        return None;
+    }
+    const SUFFIXES: &[(&str, u64)] = &[
+        ("kilobytes", 1_000),
+        ("kilobyte", 1_000),
+        ("kb", 1_000),
+        ("k", 1_000),
+        ("megabytes", 1_000_000),
+        ("megabyte", 1_000_000),
+        ("mb", 1_000_000),
+        ("m", 1_000_000),
+        ("gigabytes", 1_000_000_000),
+        ("gigabyte", 1_000_000_000),
+        ("gb", 1_000_000_000),
+        ("g", 1_000_000_000),
+        ("bytes", 1),
+        ("byte", 1),
+        ("b", 1),
+    ];
+    let (num, mult) = SUFFIXES
+        .iter()
+        .find(|(suf, _)| v.ends_with(suf))
+        .map_or((v.as_str(), 1u64), |(suf, m)| {
+            (v[..v.len() - suf.len()].trim(), *m)
+        });
+    let n: f64 = num.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some((n * mult as f64).round().min(u64::MAX as f64) as u64)
+}
+
+/// Effective per-query result memory budget: a session
+/// `SET esuyo_result_memory_limit` overrides the server default.
+fn resolve_result_memory_limit(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> u64 {
+    let raw = lock_session(session)
+        .params
+        .get("esuyo_result_memory_limit")
+        .cloned();
+    match raw.as_deref().and_then(parse_result_memory_limit_value) {
+        Some(v) => v,
+        None => inner.config.result_memory_limit_bytes,
+    }
+}
+
+/// Approximate retained bytes of a materialised `ResultSet`. Symbol
+/// columns are dictionary-encoded: their arena is shared with the
+/// statement's snapshot, so only the per-row ids count here. Used by
+/// the `53200` guard for shapes that cannot be streamed. The guard
+/// runs *after* `ResultSet` construction: it rejects oversized results
+/// but does not bound the memory spent building them.
+fn estimate_result_set_bytes(rs: &ResultSet) -> u64 {
+    use crate::ResultColumn as RC;
+    let mut bytes = 0u64;
+    for col in &rs.columns {
+        let n = col.len() as u64;
+        bytes += match col {
+            RC::Bool(_) => n * std::mem::size_of::<Option<bool>>() as u64,
+            RC::Short(_) => n * std::mem::size_of::<Option<i16>>() as u64,
+            RC::Int(_) => n * std::mem::size_of::<Option<i32>>() as u64,
+            RC::Long(_) => n * std::mem::size_of::<Option<i64>>() as u64,
+            RC::Real(_) => n * std::mem::size_of::<Option<f32>>() as u64,
+            RC::Float(_) => n * std::mem::size_of::<Option<f64>>() as u64,
+            RC::Timestamp(_) => n * std::mem::size_of::<Option<i64>>() as u64,
+            RC::Numeric(_) => n * (std::mem::size_of::<Option<crate::Decimal>>() as u64 + 16),
+            RC::Text(v) => v
+                .iter()
+                .map(|s| {
+                    std::mem::size_of::<Option<String>>() as u64
+                        + s.as_ref().map_or(0, |s| s.len() as u64)
+                })
+                .sum(),
+            RC::Symbol { ids, .. } => ids.len() as u64 * std::mem::size_of::<Option<u32>>() as u64,
+        };
+    }
+    bytes
+}
+
+/// Build the exact `RowDescription` fields a materialised result would
+/// report for the streaming SELECT, from the plan's output names/types.
+fn fields_from_select_plan(
+    sel: &crate::sql::plan::SelectPlan,
+    format: Option<&Format>,
+) -> Vec<FieldInfo> {
+    sel.output_names()
+        .into_iter()
+        .zip(sel.output_types())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            let (pg_ty, typlen) = match ty {
+                SqlType::Bool => (Type::BOOL, 1),
+                SqlType::Short => (Type::INT2, 2),
+                SqlType::Int => (Type::INT4, 4),
+                SqlType::Long => (Type::INT8, 8),
+                SqlType::Real => (Type::FLOAT4, 4),
+                SqlType::Float => (Type::FLOAT8, 8),
+                SqlType::Numeric(_) => (Type::NUMERIC, -1),
+                SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
+                SqlType::Timestamp => (Type::TIMESTAMP, 8),
+            };
+            let typmod = match ty {
+                SqlType::Numeric(tm) => tm,
+                _ => -1,
+            };
+            FieldInfo::new(name, None, None, pg_ty, field_format(format, i))
+                .with_type_size(typlen)
+                .with_type_modifier(typmod)
+        })
+        .collect()
+}
+
+/// Cheap text-only pre-filter for the streaming attempt. Avoids
+/// parse+plan work for statements that clearly need full
+/// materialisation, keeping their latency unchanged. Conservative:
+/// a false positive only means an unnecessary parse+plan, never a
+/// wrong answer. Quoted strings, delimited identifiers and comments
+/// are skipped so keywords inside them are not mistaken for clauses.
+fn text_can_stream_select(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    let mut selects = 0usize;
+    let word = |s: &[u8], at: usize, w: &[u8]| -> bool {
+        s.get(at..at + w.len())
+            .is_some_and(|c| c.eq_ignore_ascii_case(w))
+            && s.get(at + w.len())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            && (at == 0 || !s[at - 1].is_ascii_alphanumeric() && s[at - 1] != b'_')
+    };
+    let blockers: &[&[u8]] = &[
+        b"order",
+        b"group",
+        b"having",
+        b"distinct",
+        b"union",
+        b"intersect",
+        b"except",
+        b"join",
+        b"over",
+        b"sample",
+        b"latest",
+    ];
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        if b.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'"' {
+                        if b.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            c if c.is_ascii_alphabetic() => {
+                if word(b, i, b"select") {
+                    selects += 1;
+                    if selects > 1 {
+                        return false;
+                    }
+                    i += 6;
+                    continue;
+                }
+                if blockers.iter().any(|w| word(b, i, w)) {
+                    return false;
+                }
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    selects == 1
+}
+
+/// Run the read preflight shared with the materialised SELECT path.
+/// A failure (e.g. the Raft linearizable-read gate refusing a stale or
+/// deposed leader) makes the streaming arm decline, so the normal path
+/// reports the exact same error instead of serving the query.
+fn select_preflight(gate: impl FnOnce() -> Result<(), crate::Error>) -> bool {
+    gate().is_ok()
+}
+
+/// Try to answer a SELECT by streaming from partition snapshots.
+/// Returns `None` for every non-SELECT statement, every shape that
+/// needs full materialisation, every parse/plan error (so the normal
+/// path produces the canonical error), and every in-memory table.
+async fn try_stream_select_response<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    sql: &str,
+    params: Option<&(Vec<Value>, Vec<Option<u32>>)>,
+    result_format: Option<&Format>,
+) -> Option<Response>
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    if !text_can_stream_select(sql) {
+        return None;
+    }
+    let engine = &inner.engine;
+    let (stmt, extras) = match params {
+        Some((values, hints)) => {
+            match crate::sql::pg_compat::parse_one_with_params(engine, sql, values, hints) {
+                Ok(v) => v,
+                Err(_) => return None,
+            }
+        }
+        None => match engine.parse_one(sql) {
+            Ok(v) => v,
+            Err(_) => return None,
+        },
+    };
+    let ts_cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+        extras,
+    )));
+    let plan = match crate::sql::plan::plan_statement(engine, &stmt, ts_cursor.clone()) {
+        Ok(p) => p,
+        Err(_) => return None,
+    };
+    if crate::sql::ts_syntax::lock_cursor(&ts_cursor)
+        .finish()
+        .is_err()
+    {
+        return None;
+    }
+    let sel = match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel)
+                if crate::sql::exec::SelectStreamScanner::supports(sel)
+                    && sel.table.as_deref().is_some_and(|t| {
+                        engine.lookup_table(t).is_ok_and(|h| !h.is_in_memory())
+                    }) =>
+            {
+                sel.as_ref().clone()
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    // The streaming arm must not bypass the preflight the normal SELECT
+    // path runs before it touches any table. Currently that is the Raft
+    // linearizable-leader-read gate (`ensure_leader_read_blocking`,
+    // including the failed-stop refusal). Declining on failure lets the
+    // ordinary path emit the exact canonical error, so a streamed query
+    // can never be served when the materialised one would be refused.
+    // Statement timeout/cancel are handled by the armed token below
+    // (checked by the scanner between chunks and by the producer while
+    // it waits for a slow client), and the failed-transaction guard runs
+    // in `handle_sql_inner` before this function is ever called.
+    let preflight_engine = engine.clone();
+    let preflight = tokio::task::spawn_blocking(move || {
+        select_preflight(|| {
+            #[cfg(feature = "server")]
+            if let Some(rt) = preflight_engine.raft_runtime() {
+                return rt.ensure_leader_read_blocking();
+            }
+            Ok(())
+        })
+    })
+    .await;
+    if !matches!(preflight, Ok(true)) {
+        return None;
+    }
+
+    let permit = select_out::try_producer_permit()?;
+    let fields = fields_from_select_plan(&sel, result_format);
+    let dict = engine.symbol_snapshot();
+    let now_ns = crate::sql::value::now_ns();
+    // Arm only once a streamable shape has been confirmed, so a
+    // fallback statement is cancelled exactly as before.
+    let timeout_ms = resolve_statement_timeout(inner, session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
+    let scanner = match crate::sql::exec::SelectStreamScanner::new(
+        engine.clone(),
+        sel,
+        dict,
+        now_ns,
+        Some(token),
+        SELECT_STREAM_CHUNK_ROWS,
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            arming.abort();
+            return None;
+        }
+    };
+    let schema = Arc::new(fields.clone());
+    let stream = select_out::start_select_stream(scanner, fields, arming, permit);
+    let mut resp = QueryResponse::new(schema, stream);
+    resp.set_command_tag("SELECT");
+    Some(Response::Query(resp))
+}
+
 /// Per-connection cancel-routing state shared by every statement
 /// armed on the connection.
 ///
@@ -3129,10 +3508,25 @@ where
         SessionCmd::Other => {}
     }
 
+    // Bounded-memory streaming for simple single-table SELECTs over
+    // on-disk tables. Both the simple and extended protocols (including
+    // portals with max_rows) funnel through here. Shapes that must
+    // materialise, parse/plan errors, and in-memory tables fall through
+    // to the unchanged engine path below, so results and errors stay
+    // byte-identical and small-query latency keeps its existing route.
+    if let Some(resp) =
+        try_stream_select_response(inner, client, &session, sql, params.as_ref(), result_format)
+            .await
+    {
+        return resp;
+    }
+
     // Engine execution under a per-statement cancellation token: a
     // CancelRequest (watcher task) or the statement deadline aborts
     // the blocking engine call at its next chunk checkpoint.
     let timeout_ms = resolve_statement_timeout(inner, &session);
+    // N4b: one currval namespace per pgwire connection (design §10.6).
+    let seq_session_id = lock_session(&session).seq_session_id;
     let arming = arm_query_cancel(client, timeout_ms).await;
     let token = arming.token.clone();
     let engine = inner.engine.clone();
@@ -3156,14 +3550,20 @@ where
                 let hints = hints.clone();
                 let tok = token.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
-                    e.execute_params_typed_cancel(&sql_owned, &values, &hints, tok)
+                    e.execute_params_typed_cancel_in_session(
+                        &sql_owned,
+                        &values,
+                        &hints,
+                        tok,
+                        seq_session_id,
+                    )
                 })
                 .await
             }
             None => {
                 let tok = token.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
-                    e.execute_with_cancel(&sql_owned, tok)
+                    e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
                 .await
             }
@@ -3180,6 +3580,20 @@ where
     arming.abort();
     match result {
         Ok(QueryResult::Rows(rs)) => {
+            // Per-query result memory guard for shapes that must
+            // materialise. Streamable SELECTs never reach this arm.
+            let budget = resolve_result_memory_limit(inner, &session);
+            if budget > 0 {
+                let estimated = estimate_result_set_bytes(&rs);
+                if estimated > budget {
+                    return Response::Error(Box::new(err_info(
+                        "53200",
+                        format!(
+                            "result requires {estimated} bytes of memory, exceeding the per-query limit of {budget} bytes"
+                        ),
+                    )));
+                }
+            }
             // INSERT ... RETURNING (pgjdbc generated keys) produces
             // rows but keeps the INSERT command tag.
             let is_insert = sql
@@ -3283,39 +3697,151 @@ fn start_copy_in(
     ))
 }
 
+/// Column definitions for a projected SELECT used by `COPY (SELECT ...)`.
+/// The COPY encoders only need the column type (binary field codec) and
+/// name (CSV/TEXT header), so a planner output type converts directly.
+fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types::ColumnDef> {
+    use crate::types::{ColumnDef, ColumnType};
+    sel.output_names()
+        .into_iter()
+        .zip(sel.output_types())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            let (cty, typmod): (ColumnType, i32) = match ty {
+                SqlType::Bool => (ColumnType::Bool, -1),
+                SqlType::Short => (ColumnType::Short, -1),
+                SqlType::Int => (ColumnType::Int, -1),
+                SqlType::Long => (ColumnType::Long, -1),
+                SqlType::Real => (ColumnType::Real, -1),
+                SqlType::Float => (ColumnType::Float, -1),
+                SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
+                SqlType::Timestamp => (ColumnType::Timestamp, -1),
+                SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
+            };
+            ColumnDef {
+                name,
+                ty: cty,
+                id: (i + 1) as u32,
+                default: None,
+                typmod,
+            }
+        })
+        .collect()
+}
+
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
-/// encode the result rows in the requested wire format. Runs under
-/// the statement cancellation token (both the SELECT and the
-/// encoding pass check it).
+/// encode the result rows in the requested wire format.
+///
+/// Plain table COPY and simple `COPY (SELECT ...)` (projection + WHERE)
+/// stream in bounded memory over a consistent partition snapshot.
+/// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
+/// original materialise-then-encode path. Both paths check the statement
+/// cancellation token.
 async fn copy_out_response<C>(inner: &Arc<ServerInner>, client: &C, spec: CopySpec) -> Response
 where
     C: ClientInfo,
 {
-    let handle = match inner.engine.lookup_table(&spec.table) {
-        Ok(h) => h,
-        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
-    };
-    let schema = handle.schema().to_vec();
-    let target_indexes =
-        match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
-        };
-    let defs: Vec<crate::types::ColumnDef> =
-        target_indexes.iter().map(|&i| schema[i].clone()).collect();
-    let cols_sql = defs
-        .iter()
-        .map(|d| quote_ident(&d.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table));
     let engine = inner.engine.clone();
     let session = session_state(client, &inner.config.user);
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
     let tok = arming.token.clone();
+
+    // Build the SELECT text: the explicit COPY (query), or the canonical
+    // projection over the named table.
+    let (sql, table_defs) = if let Some(query) = spec.query.as_deref() {
+        (query.to_string(), None)
+    } else {
+        let handle = match engine.lookup_table(&spec.table) {
+            Ok(h) => h,
+            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        };
+        let schema = handle.schema().to_vec();
+        let target_indexes =
+            match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+            };
+        let defs: Vec<crate::types::ColumnDef> =
+            target_indexes.iter().map(|&i| schema[i].clone()).collect();
+        let cols_sql = defs
+            .iter()
+            .map(|d| quote_ident(&d.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table)),
+            Some(defs),
+        )
+    };
+
+    // Plan the SELECT once. Planning is cheap and gives us the exact
+    // projection/WHERE shape plus the dictionary/now snapshot needed
+    // by the streaming scanner.
+    let (stmt, extras) = match engine.parse_one(&sql) {
+        Ok(v) => v,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
+    let ts_cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+        extras,
+    )));
+    let plan = match crate::sql::plan::plan_statement(&engine, &stmt, ts_cursor.clone()) {
+        Ok(p) => p,
+        Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+    };
+    if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    let dict = engine.symbol_snapshot();
+    let now_ns = crate::sql::value::now_ns();
+
+    let streamable_sel = match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel)
+                if crate::sql::exec::CopyOutScanner::supports(sel)
+                    && sel.table.as_deref().is_some_and(|t| {
+                        engine.lookup_table(t).is_ok_and(|h| !h.is_in_memory())
+                    }) =>
+            {
+                Some(sel.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(sel) = streamable_sel {
+        let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
+        let ncols = defs.len();
+        let format_code = spec.format.wire_code();
+        let scanner = match crate::sql::exec::CopyOutScanner::new(
+            engine,
+            sel,
+            dict,
+            now_ns,
+            Some(tok),
+            inner.config.copy_chunk_rows,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
+        };
+        let stream =
+            copy_out::start_copy_out_stream(scanner, spec, defs, arming.token.clone(), arming);
+        return Response::CopyOut(CopyResponse::new(format_code, ncols, stream));
+    }
+
+    // Non-streamable shapes: original full-materialisation path.
+    let defs = table_defs.unwrap_or_else(|| match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel) => copy_out_column_defs(sel),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    });
+    let format_code = spec.format.wire_code();
+    let ncols = defs.len();
+    let tok2 = tok.clone();
     let result = run_engine_blocking(engine, arming.token.clone(), move |e| {
-        e.execute_with_cancel(&sql, tok)
+        e.execute_with_cancel(&sql, tok2)
     })
     .await;
     let response = match result {
@@ -3327,11 +3853,7 @@ where
                             .into_iter()
                             .map(|c| Ok(pgwire::messages::copy::CopyData::new(Bytes::from(c)))),
                     );
-                    Response::CopyOut(CopyResponse::new(
-                        spec.format.wire_code(),
-                        defs.len(),
-                        stream,
-                    ))
+                    Response::CopyOut(CopyResponse::new(format_code, ncols, stream))
                 }
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             }
@@ -3759,6 +4281,7 @@ where
     };
     let arming = arm_query_cancel_with_timeout(client, remaining).await;
     let token = arming.token.clone();
+    let seq_session_id = lock_session(&session).seq_session_id;
 
     // Pre-validate coalescing eligibility; anything unexpected falls
     // back to plain per-set execution (identical wire behaviour).
@@ -3792,7 +4315,13 @@ where
                 let engine = inner.engine.clone();
                 let tok = token.clone();
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
-                    e.execute_params_typed_cancel(&sql_owned, &set_owned, &hints_owned, tok)
+                    e.execute_params_typed_cancel_in_session(
+                        &sql_owned,
+                        &set_owned,
+                        &hints_owned,
+                        tok,
+                        seq_session_id,
+                    )
                 })
                 .await
                 {
@@ -4061,6 +4590,14 @@ where
     }
     Ok(())
 }
+
+/// Upper bound for a single Execute's row limit. pgwire pre-allocates a
+/// `Vec` with `max_rows as usize` capacity when fetching a portal, so a
+/// hostile negative value (cast to `usize::MAX`) panics with "capacity
+/// overflow" and a huge positive value reserves gigabytes. PostgreSQL
+/// treats `max_rows <= 0` as "unlimited"; normalize anything past this
+/// cap to 0 (unlimited) before delegating to pgwire.
+const MAX_EXECUTE_ROWS: i32 = 1_000_000;
 
 #[async_trait]
 impl ExtendedQueryHandler for Backend {
@@ -4392,6 +4929,19 @@ impl ExtendedQueryHandler for Backend {
                 clear_aborted_for_rollback_to(client, &sql);
             }
         }
+        // pgwire casts `max_rows` to `usize` and passes it to
+        // `Vec::with_capacity`; a hostile negative or enormous value
+        // would otherwise panic the connection task or reserve GBs.
+        let normalized = if message.max_rows < 0 || message.max_rows > MAX_EXECUTE_ROWS {
+            0
+        } else {
+            message.max_rows
+        };
+        let message = if normalized == message.max_rows {
+            message
+        } else {
+            Execute::new(message.name.clone(), normalized)
+        };
         self._on_execute(client, message).await
     }
 
@@ -4907,6 +5457,20 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
                     .await;
                 break;
             }
+            Some(Err(_)) => {
+                // Malformed length field / truncated or undecodable
+                // body (e.g. a negative Query length, or an element
+                // count larger than the frame): report a protocol
+                // violation instead of closing silently. pgwire has
+                // consumed the whole frame on a decode error, but we
+                // still close afterwards: a client that got framing
+                // wrong cannot be trusted to resynchronize.
+                let info = err_info("08P01", "invalid frontend message".to_string());
+                let _ = socket
+                    .send(PgWireBackendMessage::ErrorResponse(info.into()))
+                    .await;
+                break;
+            }
             _ => break,
         };
         if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
@@ -4945,6 +5509,28 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_preflight_declines_on_gate_failure() {
+        // The streaming arm shares the materialised read preflight. A
+        // passing gate streams; a refusal (stale/deposed leader,
+        // failed-stop, poisoned apply state) makes it fall back so the
+        // ordinary path emits the canonical error.
+        assert!(select_preflight(|| Ok(())));
+        assert!(!select_preflight(|| Err(crate::Error::NotLeader(
+            "leader read confirmation timed out".into()
+        ))));
+        assert!(!select_preflight(|| Err(crate::Error::ReadOnlyReplica(
+            "apply state poisoned".into()
+        ))));
+    }
+
+    #[test]
+    fn pg_config_result_memory_limit_defaults_off() {
+        // Review: the post-materialisation guard must be opt-in so it
+        // cannot turn queries that work today into 53200 errors.
+        assert_eq!(PgConfig::default().result_memory_limit_bytes, 0);
+    }
 
     #[test]
     fn random_bytes_are_os_random_not_xorshift() {
@@ -5188,12 +5774,24 @@ mod tests {
             "53100",
             "ENOSPC surfaces as 53100 disk_full"
         );
+        assert_eq!(
+            code_of(&EngineError::Io(std::io::Error::from(
+                std::io::ErrorKind::QuotaExceeded
+            ))),
+            "53100",
+            "EDQUOT surfaces as 53100 disk_full"
+        );
         // Pre-existing neighbours stay put.
         assert_eq!(
             code_of(&EngineError::SchemaChanged("stale".to_string())),
             "40001"
         );
         assert_eq!(code_of(&EngineError::LogGap("gap".to_string())), "55000");
+        assert_eq!(
+            code_of(&EngineError::SeqUndefined("my_seq".to_string())),
+            "55000",
+            "currval before nextval is object_not_in_prerequisite_state (N4b)"
+        );
         assert_eq!(
             code_of(&EngineError::Io(std::io::Error::from(
                 std::io::ErrorKind::NotFound

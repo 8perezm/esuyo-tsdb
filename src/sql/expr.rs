@@ -157,6 +157,10 @@ impl AggFunc {
 pub enum Expr {
     /// A constant literal.
     Literal(Value),
+    /// The SQL `DEFAULT` keyword in an `INSERT ... VALUES` cell. Resolved
+    /// by the ingest builder from the target column's declared default
+    /// (including serial `nextval`); never evaluated as a scalar.
+    Default,
     /// A schema column (`idx` into the table schema).
     Column {
         /// Schema column index.
@@ -326,6 +330,9 @@ impl Expr {
                 Value::Timestamp(_) => SqlType::Timestamp,
                 Value::Numeric(_) => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
             },
+            // DEFAULT takes the type of its target column; no standalone
+            // type is known at planning time, so use the unknown type.
+            Expr::Default => SqlType::Null,
             Expr::Column { ty, .. } => *ty,
             Expr::Unary { ty, .. } => *ty,
             Expr::Binary { ty, .. } => *ty,
@@ -359,7 +366,8 @@ impl Expr {
         let mut stack: Vec<&Expr> = vec![self];
         while let Some(e) = stack.pop() {
             match e {
-                Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Window { .. } => {}
+                Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => {
+                }
                 Expr::Column { idx, .. } => {
                     out.insert(*idx);
                 }
@@ -430,7 +438,7 @@ impl Expr {
         while let Some(e) = stack.pop() {
             match e {
                 Expr::Aggregate { .. } => return true,
-                Expr::Literal(_) | Expr::Column { .. } | Expr::Window { .. } => {}
+                Expr::Literal(_) | Expr::Default | Expr::Column { .. } | Expr::Window { .. } => {}
                 Expr::Unary { expr, .. } => stack.push(expr),
                 Expr::Binary { left, right, .. } => {
                     stack.push(left);
@@ -498,7 +506,8 @@ impl Expr {
         while let Some(e) = stack.pop() {
             match e {
                 Expr::Window { .. } => return true,
-                Expr::Literal(_) | Expr::Aggregate { .. } | Expr::Column { .. } => {}
+                Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Column { .. } => {
+                }
                 Expr::Unary { expr, .. } => stack.push(expr),
                 Expr::Binary { left, right, .. } => {
                     stack.push(left);
@@ -4573,6 +4582,12 @@ fn eval_bool_chain_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector
 pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
     match expr {
         Expr::Literal(v) => Ok(Vector::Const(v.clone())),
+        // DEFAULT is resolved by the ingest builder, never evaluated as a
+        // scalar expression. Reaching evaluation means an internal caller
+        // used it outside INSERT VALUES.
+        Expr::Default => Err(Error::Unsupported(
+            "DEFAULT is only valid in INSERT VALUES".into(),
+        )),
         Expr::Column { idx, .. } => chunk.column_vector(*idx),
         Expr::Aggregate { .. } => Err(Error::Unsupported(
             "aggregate evaluated in a row context".into(),
@@ -5077,6 +5092,9 @@ pub fn eval_group_expr(
     }
     match expr {
         Expr::Literal(v) => Ok(v.clone()),
+        Expr::Default => Err(Error::Unsupported(
+            "DEFAULT is only valid in INSERT VALUES".into(),
+        )),
         Expr::Aggregate { id, .. } => Ok(agg_values.get(*id).cloned().unwrap_or(Value::Null)),
         Expr::Window { .. } => Err(Error::Unsupported(
             "window functions are not allowed in an aggregate context".into(),
