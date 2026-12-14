@@ -78,6 +78,8 @@ pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use partition::{set_staging_sync_fault, set_sync_dir_fault};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use repl::apply::set_epoch_marker_fault;
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
     ReplState, Role, Wal, WalConfig, WalSync,

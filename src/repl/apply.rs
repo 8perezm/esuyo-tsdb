@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::record::{
@@ -28,6 +29,31 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 
 /// Publish targets grouped by table handle for one batched publish.
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
+
+/// Crash simulation: after a schema change's data is fsynced but before
+/// its epoch/applied marker is persisted. Both `persist_state` (via
+/// `commit_schema_epochs`) and `mark_synced` (via `checkpoint_applied`) are
+/// skipped while armed, so a reopen sees a lagging marker and must converge
+/// purely by idempotent replay. The test disarms it when it drops the engine.
+static EPOCH_MARKER_FAULT: AtomicBool = AtomicBool::new(false);
+
+/// Arm the "crash between data fsync and marker persistence" fault. Test /
+/// fault-injection only; 0 calls in normal builds.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_epoch_marker_fault(armed: bool) {
+    EPOCH_MARKER_FAULT.store(armed, Ordering::SeqCst);
+}
+
+fn epoch_marker_fault_armed() -> bool {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        EPOCH_MARKER_FAULT.load(Ordering::SeqCst)
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    {
+        false
+    }
+}
 
 /// Whether sealing `date` could VACUUM live tombstones out of it
 /// (shrinking its physical row count): a clustered disk partition,
@@ -54,6 +80,166 @@ pub(crate) fn auto_seal_vacuum_risk(handle: &TableHandle, date: Date) -> bool {
         return false;
     }
     !matches!(snap.partition.cluster_parted_index(), Ok(Some(_)))
+}
+
+/// Every table name a record touches (including Batch entries).
+fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
+    match kind {
+        RecordKind::CreateTable { name, .. }
+        | RecordKind::DropTable { name }
+        | RecordKind::Append { table: name, .. }
+        | RecordKind::ClosePartition { table: name, .. }
+        | RecordKind::SealPartition { table: name, .. }
+        | RecordKind::AlterTable { table: name, .. }
+        | RecordKind::RepairPartitions { table: name, .. }
+        | RecordKind::DeleteCommit { table: name, .. }
+        | RecordKind::TxBegin { table: name, .. }
+        | RecordKind::TxCommit { table: name, .. } => out.push(name),
+        RecordKind::RenameTable {
+            old_name, new_name, ..
+        } => {
+            out.push(old_name);
+            out.push(new_name);
+        }
+        RecordKind::Batch { entries } => {
+            for entry in entries {
+                record_table_names(entry, out);
+            }
+        }
+        RecordKind::Noop
+        | RecordKind::TermStart { .. }
+        | RecordKind::SeqAlloc { .. }
+        | RecordKind::SeqSetVal { .. }
+        | RecordKind::TxChunk { .. }
+        | RecordKind::TxAbort { .. }
+        | RecordKind::RaftMembership { .. } => {}
+    }
+}
+
+/// Names a CREATE / DROP / RENAME establishes or resets, with the table
+/// id the name carries afterwards (`0` = name is now absent). Batch
+/// entries are included so one statement's epochs are committed together.
+fn schema_epoch_updates<'a>(kind: &'a RecordKind, out: &mut Vec<(&'a str, u64)>) {
+    match kind {
+        RecordKind::CreateTable { name, .. } => {
+            out.push((name, crate::types::stable_table_id(name)));
+        }
+        RecordKind::DropTable { name } => out.push((name, 0)),
+        RecordKind::RenameTable {
+            table_id,
+            old_name,
+            new_name,
+            ..
+        } => {
+            out.push((old_name, 0));
+            out.push((new_name, *table_id));
+        }
+        RecordKind::Batch { entries } => {
+            for entry in entries {
+                schema_epoch_updates(entry, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl crate::Engine {
+    /// O(1) staleness check against durable on-disk state. A re-applied
+    /// record belongs to a wiped generation iff any name it touches was
+    /// reset by a *later* schema change this node has already applied.
+    /// No WAL scanning: a fresh replica applying records in order can
+    /// never see a later epoch, so it never skips a record.
+    fn record_is_stale(&self, kind: &RecordKind, seq: u64) -> bool {
+        let Some(state) = self.replication() else {
+            return false;
+        };
+        let mut names = Vec::new();
+        record_table_names(kind, &mut names);
+        names
+            .into_iter()
+            .any(|name| state.name_epoch(name).is_some_and(|(s, _)| s > seq))
+    }
+
+    /// Commit the generations established by a schema record after its
+    /// data change was applied: fsync first, then persist the epoch map
+    /// atomically with `synced_seq` so a crash never leaves a durable
+    /// marker without its data (a stale/lost marker only costs a
+    /// harmless idempotent re-apply on the next restart).
+    fn commit_schema_epochs(
+        &self,
+        state: &crate::repl::ReplState,
+        kind: &RecordKind,
+        seq: u64,
+    ) -> Result<()> {
+        let mut updates = Vec::new();
+        schema_epoch_updates(kind, &mut updates);
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if let Some(root) = self.root() {
+            sync_filesystem(root)?;
+        }
+        if epoch_marker_fault_armed() {
+            // Simulate a kill -9 in the window between the data fsync and
+            // the marker landing: leave the durable epoch/applied state
+            // behind (the next restart replays this schema change again).
+            // Stay armed so the DROP/DELETE checkpoint cannot smuggle the
+            // marker in; the test disarms it when it drops the engine.
+            return Ok(());
+        }
+        for (name, id) in updates {
+            state.set_name_epoch(name, seq, id);
+        }
+        state.persist_state()
+    }
+
+    /// Record the generation established by DDL that was applied directly
+    /// (standalone path: no WAL record goes through `apply_log_record`).
+    /// Without this, a node that later attaches a WAL and replays would
+    /// have no durable epoch for the generation it already has on disk.
+    /// Uses the current WAL tip as its seq (0 when there is no WAL), with
+    /// `set_name_epoch`'s max semantics so it never moves a marker back.
+    pub(crate) fn record_direct_schema_epochs(&self, kind: &RecordKind) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let mut updates = Vec::new();
+        schema_epoch_updates(kind, &mut updates);
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let seq = state.wal().map_or(0, |w| w.last_seq());
+        if let Some(root) = self.root() {
+            sync_filesystem(root)?;
+        }
+        for (name, id) in updates {
+            state.set_name_epoch(name, seq, id);
+        }
+        state.persist_state()
+    }
+}
+
+/// Decide whether a record naming a table that is *absent* from the
+/// catalog is an idempotent replay of a table this node created and
+/// later dropped, or a genuine replication gap (the node never saw the
+/// CREATE and has no snapshot to fall back on). The durable epoch map
+/// answers this in O(1); stale generations are already skipped whole at
+/// the apply entry point, so reaching this helper means the record is
+/// live or a genuine gap. With no replication state at all (in-memory /
+/// apply-driven engines) there is no stream, hence no possible gap.
+pub(crate) fn table_lifecycle_known(
+    engine: &crate::Engine,
+    table: &str,
+    table_id: u64,
+    _before_seq: u64,
+) -> bool {
+    let Some(state) = engine.replication() else {
+        return true; // no replication state: cannot be a replication gap
+    };
+    if state.name_epoch(table).is_some() {
+        return true;
+    }
+    table_id != 0 && state.name_epoch_id_seen(table_id)
 }
 
 /// RAII completion ticket for one pipelined submission: completes the
@@ -158,27 +344,48 @@ impl crate::Engine {
         // reconciles them positionally.
         let mut publishes: Vec<PublishTarget> = Vec::new();
         let floor = state.as_ref().map_or(0, |s| s.replay_floor());
-        match &record.kind {
-            // Re-applying history that is already on disk: only
-            // what rebuilds a still-open transaction runs.
-            kind if record.seq <= floor => {
-                let entries = match kind {
-                    RecordKind::Batch { entries } => entries.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                for entry in entries {
-                    if state
-                        .as_ref()
-                        .is_some_and(|s| !s.is_on_disk(record.seq, entry))
-                    {
-                        publishes.extend(self.apply_kind_locked(entry, record.term, record.seq)?);
+        // A re-apply of a record whose table name was reset by a later
+        // schema change on this node belongs to a wiped generation. The
+        // durable epoch map answers this in O(1), with no WAL scanning:
+        // a fresh replica applying in order never sees a later epoch,
+        // so it never skips a record. Skip the whole record — applying
+        // only part of a wiped generation produces positional gaps.
+        let stale_replay = state
+            .as_ref()
+            .is_some_and(|s| record.seq <= s.applied_seq())
+            && self.record_is_stale(&record.kind, record.seq);
+        if !stale_replay {
+            match &record.kind {
+                // Re-applying history that is already on disk: only
+                // what rebuilds a still-open transaction runs.
+                kind if record.seq <= floor => {
+                    let entries = match kind {
+                        RecordKind::Batch { entries } => entries.as_slice(),
+                        other => std::slice::from_ref(other),
+                    };
+                    for entry in entries {
+                        if state
+                            .as_ref()
+                            .is_some_and(|s| !s.is_on_disk(record.seq, entry))
+                        {
+                            publishes.extend(self.apply_kind_locked(
+                                entry,
+                                record.term,
+                                record.seq,
+                            )?);
+                        }
                     }
                 }
+                RecordKind::Batch { entries } => {
+                    self.apply_batch_entries_locked(
+                        entries,
+                        record.term,
+                        record.seq,
+                        &mut publishes,
+                    )?;
+                }
+                kind => publishes.extend(self.apply_kind_locked(kind, record.term, record.seq)?),
             }
-            RecordKind::Batch { entries } => {
-                self.apply_batch_entries_locked(entries, record.term, record.seq, &mut publishes)?;
-            }
-            kind => publishes.extend(self.apply_kind_locked(kind, record.term, record.seq)?),
         }
         // Group by handle (a statement targets one table in
         // practice) and publish each group under one write hold.
@@ -206,6 +413,17 @@ impl crate::Engine {
                 if let Some(w) = s.wal() {
                     w.wake_streamers();
                 }
+            }
+        }
+        // Make any generation this record established durable before
+        // later records can refer to it. Skipped (stale) records are
+        // not committed: their generation was already superseded. Max
+        // semantics in `set_name_epoch` make a floor-skipped re-apply
+        // harmless. Schema changes are rare, so the fsync + state
+        // persist here is not on the single-row INSERT path.
+        if !stale_replay {
+            if let Some(s) = &state {
+                self.commit_schema_epochs(s, &record.kind, record.seq)?;
             }
         }
         // A committed DELETE is the durable point of no return. Persist
@@ -240,6 +458,12 @@ impl crate::Engine {
         };
         if let Some(root) = self.root() {
             sync_filesystem(root)?;
+        }
+        if epoch_marker_fault_armed() {
+            // A crash before marker persistence must not let a later
+            // checkpoint smuggle the marker in: leave it lagging for the
+            // restart to replay from.
+            return Ok(());
         }
         state.mark_synced()
     }
@@ -397,7 +621,7 @@ impl crate::Engine {
                                 self.intern_record_symbols(columns)?;
                             }
                             publishes.extend(
-                                self.apply_append(table, *date, *start_row, &merged)?
+                                self.apply_append(table, *date, *start_row, &merged, record_seq)?
                                     .into_iter()
                                     .collect::<Vec<PublishTarget>>(),
                             );
@@ -491,23 +715,13 @@ impl crate::Engine {
                         || handle.cluster_by() != cluster_by.as_deref();
                     if mismatch && handle.schema_version() > 1 {
                         // ALTER replay hazard (design §5.2, task B4):
-                        // the existing handle is a LATER generation
-                        // than this replayed CREATE — an ALTER_TABLE
-                        // record later in the replay range already
-                        // advanced the schema past v1, and the
-                        // persisted `applied_seq` lagging means this
-                        // CREATE is reached again from its original
-                        // position. Replacing here would drop the
-                        // table's data and rebuild from the log;
-                        // instead recognise the older generation and
-                        // skip the CREATE entirely (the ALTER records
-                        // that follow no-op via their version rules,
-                        // and Append records rebuild positionally /
-                        // poison-skip). Safety: replay starts at the
-                        // persisted applied seq (adopting first-1 when
-                        // compacted past it), so the replay range
-                        // always covers [CREATE..end] for any CREATE
-                        // it reaches.
+                        // the existing handle is a LATER generation than
+                        // this replayed CREATE (an ALTER advanced the
+                        // schema past v1). Replacing here would install
+                        // an obsolete shape and the Appends that follow
+                        // would fail loudly. Stale name-reuse ancestors
+                        // are already skipped at the apply entry point
+                        // via the durable epoch map.
                         eprintln!(
                             "[repl] CreateTable for {name:?} is a superseded ancestor \
                              (catalog at schema v{}) — keeping current generation",
@@ -567,6 +781,9 @@ impl crate::Engine {
                 }
             }
             RecordKind::DropTable { name } => {
+                // Stale ancestors are skipped whole at the apply entry
+                // point (durable epoch map), so a DROP reaching here is
+                // current: remove the table if it is present.
                 if let Ok(handle) = self.lookup_table(name) {
                     if !handle.is_in_memory() {
                         if let Some(root) = self.root() {
@@ -585,7 +802,7 @@ impl crate::Engine {
                 columns,
             } => {
                 return Ok(self
-                    .apply_append(table, *date, *start_row, columns)?
+                    .apply_append(table, *date, *start_row, columns, record_seq)?
                     .into_iter()
                     .collect());
             }
@@ -700,6 +917,7 @@ impl crate::Engine {
                     final_schema,
                     final_cluster_by.as_deref(),
                     ops,
+                    record_seq,
                 )?;
             }
             RecordKind::RenameTable {
@@ -709,7 +927,7 @@ impl crate::Engine {
                 new_name,
             } => {
                 crate::schema_alter::apply_rename_table_record(
-                    self, *txid, *table_id, old_name, new_name,
+                    self, *txid, *table_id, old_name, new_name, record_seq,
                 )?;
             }
             RecordKind::RepairPartitions {
@@ -717,7 +935,13 @@ impl crate::Engine {
                 table,
                 schema_version,
             } => {
-                crate::schema_alter::apply_repair_record(self, *txid, table, *schema_version)?;
+                crate::schema_alter::apply_repair_record(
+                    self,
+                    *txid,
+                    table,
+                    *schema_version,
+                    record_seq,
+                )?;
             }
             RecordKind::DeleteCommit {
                 txid,
@@ -776,6 +1000,10 @@ impl crate::Engine {
             current_layout_desc, deleted_bitmap_file_name, live_generation_name,
             write_deleted_bitmap, DeletedBitmap, DeletedPointer, DeletedState,
         };
+
+        // A re-applied commit whose table name was reset later is
+        // skipped whole at the apply entry point (durable epoch map). A
+        // genuine layout mismatch here still fences for a snapshot.
 
         // Test-only crash point: the record is already WAL-durable, the
         // in-memory publish has not happened. A restart replays it and
@@ -960,12 +1188,45 @@ impl crate::Engine {
         date: Date,
         start_row: u64,
         columns: &[ColumnData],
+        record_seq: u64,
     ) -> Result<Option<PublishTarget>> {
-        let handle = self.lookup_table(table).map_err(|_| {
-            Error::LogGap(format!(
-                "Append to unknown table {table:?} at {date} start_row={start_row}"
-            ))
-        })?;
+        let handle = match self.lookup_table(table) {
+            Ok(handle) => handle,
+            Err(_) => {
+                // A replay that reaches an Append for a table which has
+                // since been dropped is a no-op: the DROP later in the
+                // same suffix removes it again. A node that never saw
+                // the CREATE, however, must fail loudly. Only a WAL can
+                // prove the lifecycle was seen; on a stream-less engine
+                // an unknown Append is always a genuine gap (the
+                // original Append behaviour). Schema-record helpers
+                // intentionally treat no-WAL as replay, so gate here.
+                let has_wal = self
+                    .replication()
+                    .as_ref()
+                    .is_some_and(|s| s.wal().is_some());
+                if has_wal && table_lifecycle_known(self, table, 0, record_seq) {
+                    return Ok(None);
+                }
+                return Err(Error::LogGap(format!(
+                    "Append to unknown table {table:?} at {date} start_row={start_row}: \
+                     no CREATE in this node's log"
+                )));
+            }
+        };
+        // A record at or below the applied watermark is a re-apply. A
+        // stale generation (name reset later) is already skipped whole
+        // at the apply entry point via the durable epoch map. `replay`
+        // here only relaxes the poison-skip row-count guard: a replay's
+        // effects — including any later DELETE/seal that removed its
+        // rows — are already reflected on disk, so there is nothing
+        // left to land even when the partition is short. It is O(1)
+        // (applied_seq comparison), never a log scan. On a live stream
+        // the guard still protects acknowledged rows from being dropped.
+        let replay = self
+            .replication()
+            .as_ref()
+            .is_some_and(|s| record_seq <= s.applied_seq());
         // Validate column count/types against the schema. Poison-
         // skip (design §5.2): a shape mismatch against a handle at
         // schema v>1 means an ALTER_TABLE earlier in the log changed
@@ -985,12 +1246,18 @@ impl crate::Engine {
         // Append's rows (converted). Fewer rows means the Append
         // never durably landed anywhere — skipping would drop
         // acknowledged rows silently, so fail loudly instead.
+        // For a replay (`replay` above) the row-count guard no longer
+        // applies: the state already includes this record and every
+        // later DELETE/seal that removed its rows, so there is nothing
+        // left to land even when the partition is short. The guard
+        // still protects live streaming, where a short partition means
+        // the rows never arrived and must not be skipped away.
         let poison_skip = handle.schema_version() > 1;
         let n = row_count_of(columns) as u64;
         if columns.len() != handle.schema().len() {
-            if poison_skip {
+            if replay || poison_skip {
                 let current = handle.physical_row_count_for_date(date)? as u64;
-                if current >= start_row + n {
+                if replay || current >= start_row + n {
                     eprintln!(
                         "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
                          {} columns vs schema v{} with {} columns (ALTER superseded it; \
@@ -1016,9 +1283,9 @@ impl crate::Engine {
         }
         for (def, col) in handle.schema().iter().zip(columns.iter()) {
             if col.column_type() != def.ty {
-                if poison_skip {
+                if replay || poison_skip {
                     let current = handle.physical_row_count_for_date(date)? as u64;
-                    if current >= start_row + n {
+                    if replay || current >= start_row + n {
                         eprintln!(
                             "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
                              column {:?} type {:?} != schema {:?} (ALTER superseded it; \

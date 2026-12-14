@@ -2767,6 +2767,7 @@ fn execute_alter(
             &plan.final_schema,
             final_cluster_by.as_deref(),
             &plan.ops,
+            u64::MAX, // leader/standalone: preflight already proved the table exists
         )
     };
 
@@ -2877,7 +2878,13 @@ fn execute_repair(
         return Ok(alter_command());
     }
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    crate::schema_alter::apply_repair_record(engine, txid, &plan.table, plan.expected_version)?;
+    crate::schema_alter::apply_repair_record(
+        engine,
+        txid,
+        &plan.table,
+        plan.expected_version,
+        u64::MAX, // leader/standalone: preflight already proved the table exists
+    )?;
     Ok(alter_command())
 }
 
@@ -2957,7 +2964,9 @@ fn execute_rename(
             kind_table_id(&kind),
             &canonical_old,
             new,
+            u64::MAX, // standalone: preflight already proved the table exists
         )?;
+        engine.record_direct_schema_epochs(&kind)?;
         return Ok(alter_command());
     }
     let root = engine_disk_root(engine)
@@ -2971,7 +2980,12 @@ fn execute_rename(
             new_name,
         } => {
             if let Err(e) = crate::schema_alter::apply_rename_table_record(
-                engine, *txid, *table_id, old_name, new_name,
+                engine,
+                *txid,
+                *table_id,
+                old_name,
+                new_name,
+                u64::MAX, // standalone: preflight already proved the table exists
             ) {
                 // As for ALTER: a reported failure must not replay.
                 if crate::schema_alter::rename_fully_undone(&root, new_name) {
@@ -2982,6 +2996,7 @@ fn execute_rename(
         }
         _ => unreachable!("rename kind by construction"),
     }
+    engine.record_direct_schema_epochs(&kind)?;
     crate::schema_alter::delete_alter_journal(&journal);
     Ok(alter_command())
 }
@@ -3107,6 +3122,19 @@ fn execute_create(
         let _ = remove_table_everywhere(engine, &handle);
         return Err(e);
     }
+    // Standalone DDL never goes through `apply_log_record`, so persist the
+    // generation it established explicitly. OR REPLACE first wiped the old
+    // generation, which must be recorded too.
+    if or_replace {
+        engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
+            name: name.to_string(),
+        })?;
+    }
+    engine.record_direct_schema_epochs(&crate::repl::RecordKind::CreateTable {
+        name: name.to_string(),
+        schema: schema.to_vec(),
+        cluster_by: cluster_by.map(str::to_string),
+    })?;
     Ok(QueryResult::Command {
         tag: "CREATE TABLE".to_string(),
         rows_affected: 0,
@@ -3127,7 +3155,12 @@ fn remove_table_everywhere(engine: &crate::Engine, handle: &TableHandle) -> Resu
 fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Result<QueryResult> {
     for name in names {
         match engine.lookup_table(name) {
-            Ok(handle) => remove_table_everywhere(engine, &handle)?,
+            Ok(handle) => {
+                remove_table_everywhere(engine, &handle)?;
+                engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
+                    name: name.to_string(),
+                })?;
+            }
             Err(Error::TableNotFound(_)) if if_exists => {}
             Err(e) => return Err(e),
         }

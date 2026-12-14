@@ -3544,6 +3544,7 @@ fn transform_mem_partitions(
 /// ancestor no-op (multi-ALTER replay reaches intermediate
 /// records whose effect a later ALTER already subsumed);
 /// `cur < expected` → `CorruptLog`; `cur == expected` → publish.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_alter_table_record(
     engine: &crate::Engine,
     _txid: u64,
@@ -3552,6 +3553,7 @@ pub(crate) fn apply_alter_table_record(
     final_schema: &[ColumnDef],
     final_cluster_by: Option<&str>,
     ops: &[AlterOp],
+    record_seq: u64,
 ) -> Result<()> {
     // WAL/standalone-journal records always carry assigned ids, but a
     // hand-built or legacy-v1-derived record may still have id 0.
@@ -3561,9 +3563,23 @@ pub(crate) fn apply_alter_table_record(
     let mut final_schema_owned = final_schema.to_vec();
     crate::types::normalize_column_ids(&mut final_schema_owned);
     let final_schema = final_schema_owned.as_slice();
-    let handle = engine
-        .lookup_table(table)
-        .map_err(|_| Error::LogGap(format!("ALTER_TABLE for unknown table {table:?}")))?;
+    let handle = match engine.lookup_table(table) {
+        Ok(handle) => handle,
+        Err(_) => {
+            // The table can be missing for two reasons: (a) a genuine
+            // gap — this node never saw the CREATE and has no snapshot,
+            // in which case failing loudly is the only honest answer;
+            // (b) idempotent replay of a suffix that starts after this
+            // ALTER but before the later DROP that removed the table.
+            // The WAL tells the two apart (see table_lifecycle_known).
+            if crate::repl::apply::table_lifecycle_known(engine, table, 0, record_seq) {
+                return Ok(());
+            }
+            return Err(Error::LogGap(format!(
+                "ALTER_TABLE for unknown table {table:?}: no CREATE in this node's log"
+            )));
+        }
+    };
     let cur = handle.schema_version();
     let new_version = expected_version + 1;
     if cur == new_version {
@@ -3651,11 +3667,28 @@ pub(crate) fn apply_rename_table_record(
     table_id: u64,
     old_name: &str,
     new_name: &str,
+    record_seq: u64,
 ) -> Result<()> {
     let old_handle = engine.lookup_table(old_name).ok();
     let new_handle = engine.lookup_table(new_name).ok();
+    // A missing/mismatched handle can be an idempotent replay of a
+    // table the WAL proves this node created, or a genuine gap. The
+    // same tie-breaker as the other schema records applies.
+    let lifecycle_known = || {
+        crate::repl::apply::table_lifecycle_known(engine, old_name, table_id, record_seq)
+            || crate::repl::apply::table_lifecycle_known(engine, new_name, table_id, record_seq)
+    };
     match (old_handle, new_handle) {
         (Some(oh), None) => {
+            // A different id under old_name means this record's target
+            // was renamed away and the name later reused; renaming that
+            // handle would corrupt the newer table. Stale generations
+            // are already skipped at the apply entry point via the
+            // durable epoch map; this id check is a second guard.
+            if table_id != 0 && oh.table_id() != 0 && oh.table_id() != table_id && lifecycle_known()
+            {
+                return Ok(());
+            }
             if oh.is_in_memory() {
                 fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
             } else {
@@ -3694,13 +3727,21 @@ pub(crate) fn apply_rename_table_record(
             Ok(())
         }
         (None, Some(nh)) => {
-            // Already renamed (replay): verify identity when known
-            // and resume the `.cluster` rename best-effort.
+            // Already renamed (replay): verify identity when known and
+            // resume the `.cluster` rename best-effort. A different id
+            // here means new_name belongs to a later table and this
+            // record's target was renamed then dropped — a replay
+            // no-op, but a genuine gap must still fail loudly.
             if table_id != 0 && nh.table_id() != 0 && nh.table_id() != table_id {
-                return Err(Error::CorruptLog(format!(
-                    "RENAME_TABLE {old_name:?}->{new_name:?}: catalog id {} != record id {table_id}",
-                    nh.table_id()
-                )));
+                return if lifecycle_known() {
+                    Ok(())
+                } else {
+                    Err(Error::LogGap(format!(
+                        "RENAME_TABLE {old_name:?}->{new_name:?}: catalog id {} != record id \
+                         {table_id} and no CREATE for this table in this node's log",
+                        nh.table_id()
+                    )))
+                };
             }
             if !nh.is_in_memory() {
                 if let Backend::Disk { db } = engine.backend() {
@@ -3709,14 +3750,25 @@ pub(crate) fn apply_rename_table_record(
             }
             Ok(())
         }
-        (Some(oh), Some(_nh)) => {
-            // Replay-rebuilt ancestor (old name, record's id) vs the
-            // discovered renamed original (new name, same id):
-            // delete the ancestor, keep the renamed handle.
-            if table_id != 0 && (oh.table_id() != table_id || _nh.table_id() != table_id) {
-                return Err(Error::CorruptLog(format!(
-                    "RENAME_TABLE {old_name:?}->{new_name:?}: both names exist with mismatched ids"
-                )));
+        (Some(oh), Some(nh)) => {
+            // Both names exist. This is always a replay: a live SQL
+            // rename is preflighted to reject both-names. A stale
+            // generation (name reused later) is skipped at the apply
+            // entry point via the durable epoch map. If old_name now
+            // holds a different table, it is a later generation —
+            // keep both rather than deleting the newer handle.
+            if table_id != 0 && oh.table_id() != 0 && oh.table_id() != table_id {
+                return Ok(());
+            }
+            if table_id != 0 && nh.table_id() != 0 && nh.table_id() != table_id {
+                return if lifecycle_known() {
+                    Ok(())
+                } else {
+                    Err(Error::LogGap(format!(
+                        "RENAME_TABLE {old_name:?}->{new_name:?}: both names exist with \
+                         mismatched ids and no CREATE for this table in this node's log"
+                    )))
+                };
             }
             if !oh.is_in_memory() {
                 oh.drop_disk_writers();
@@ -3733,19 +3785,33 @@ pub(crate) fn apply_rename_table_record(
             Ok(())
         }
         (None, None) => {
-            // Idempotent replay: neither name exists because the table was
-            // already dropped (or this record is being re-applied after a
-            // DROP). The post-rename state the record describes — no old
-            // name, no new name — already holds, so there is nothing to do.
-            // The other two replay cases ((None, Some) and (Some, Some))
-            // are already no-ops; treating this one as a fatal LogGap
-            // fail-stopped the Raft core of a healthy follower during the
-            // Raft soak (node3, `RENAME_TABLE ... neither name exists`),
-            // leaving it in ServerState::Shutdown with its process and
-            // listeners alive and destroying quorum. A forward SQL rename
+            // Neither name exists. Two possibilities, with opposite
+            // correct answers:
+            //  * idempotent replay — the table was created, renamed and
+            //    later dropped, and this committed record is being
+            //    re-applied from an earlier log position. The post-rename
+            //    state (no old name, no new name) already holds: no-op.
+            //    Treating this as a fatal LogGap fail-stopped the Raft
+            //    core of a healthy follower during the Raft soak (node3),
+            //    leaving it in ServerState::Shutdown with its listeners
+            //    alive and destroying quorum.
+            //  * genuine gap — this node never saw the CREATE and has no
+            //    snapshot. Silently ignoring it would keep the node
+            //    alive but permanently divergent, which is worse than a
+            //    loud failure.
+            // The retained WAL is the tie-breaker; a forward SQL rename
             // of a missing table is rejected by preflight in exec.rs, so
             // this arm is only reached when applying a committed record.
-            Ok(())
+            if crate::repl::apply::table_lifecycle_known(engine, old_name, table_id, record_seq)
+                || crate::repl::apply::table_lifecycle_known(engine, new_name, table_id, record_seq)
+            {
+                Ok(())
+            } else {
+                Err(Error::LogGap(format!(
+                    "RENAME_TABLE {old_name:?}->{new_name:?}: neither name exists \
+                     and no CREATE for this table in this node's log"
+                )))
+            }
         }
     }
 }
@@ -3888,10 +3954,23 @@ pub(crate) fn apply_repair_record(
     _txid: u64,
     table: &str,
     _schema_version: u64,
+    record_seq: u64,
 ) -> Result<()> {
-    let handle = engine
-        .lookup_table(table)
-        .map_err(|_| Error::LogGap(format!("REPAIR_PARTITIONS for unknown table {table:?}")))?;
+    let handle = match engine.lookup_table(table) {
+        Ok(handle) => handle,
+        Err(_) => {
+            // Same replay-vs-genuine-gap distinction as ALTER_TABLE: a
+            // repair of a table this node created and later dropped is a
+            // no-op on replay (the DROP also in the suffix removes it);
+            // a repair of a table never seen here is a real gap.
+            if crate::repl::apply::table_lifecycle_known(engine, table, 0, record_seq) {
+                return Ok(());
+            }
+            return Err(Error::LogGap(format!(
+                "REPAIR_PARTITIONS for unknown table {table:?}: no CREATE in this node's log"
+            )));
+        }
+    };
     if handle.is_in_memory() {
         return Ok(()); // no files to repair
     }

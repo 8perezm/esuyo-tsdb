@@ -205,6 +205,13 @@ struct Inner {
     replay_floor: u64,
     /// Transactions that had ended by `replay_floor`.
     settled_txs: HashSet<u64>,
+    /// Durable last writer of each table name: `(seq, table_id)` of the
+    /// CREATE / DROP / RENAME that most recently established the name's
+    /// generation (`table_id == 0` means the name is currently absent).
+    /// Persisted together with `synced_seq` after the data change is
+    /// fsynced, so a replay can decide in O(1) — with no WAL scanning —
+    /// whether a record's generation was superseded on this node.
+    name_epoch: BTreeMap<String, (u64, u64)>,
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
     wal: Option<Arc<Wal>>,
@@ -300,6 +307,32 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// Table names are arbitrary strings, so the durable epoch lines encode
+/// them as hexadecimal to keep the line-oriented state file unambiguous.
+fn hex_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<String> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = s
+        .as_bytes()
+        .chunks(2)
+        .map(|c| {
+            std::str::from_utf8(c)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
 impl ReplState {
     pub fn new(root: PathBuf, config: ReplConfig) -> Result<Arc<Self>> {
         let mut inner = Inner {
@@ -313,6 +346,7 @@ impl ReplState {
             synced_seq: 0,
             replay_floor: 0,
             settled_txs: HashSet::new(),
+            name_epoch: BTreeMap::new(),
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
             wal: None,
@@ -460,6 +494,21 @@ impl ReplState {
                         g.needs_snapshot_reason = Some(t.to_string());
                     }
                 }
+                "name_epoch" => {
+                    // `<hex-name>\t<seq>\t<table-id>`; an unknown or
+                    // malformed line is ignored (forward-compatible with
+                    // older/ newer state files).
+                    let mut parts = v.trim_end().split('\t');
+                    if let (Some(name), Some(seq), Some(id)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        if let (Some(name), Ok(seq), Ok(id)) =
+                            (hex_decode(name), seq.parse(), id.parse())
+                        {
+                            g.name_epoch.insert(name, (seq, id));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -472,8 +521,17 @@ impl ReplState {
         }
         fs::create_dir_all(&self.root)?;
         let tmp = self.root.join(".repl_state.tmp");
+        let mut epochs = String::new();
+        for (name, (seq, id)) in &g.name_epoch {
+            epochs.push_str(&format!(
+                "name_epoch={}\t{}\t{}\n",
+                hex_encode(name),
+                seq,
+                id
+            ));
+        }
         let body = format!(
-            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nlast_write_seq={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n",
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nlast_write_seq={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}",
             g.mode.as_str(),
             g.role.as_str(),
             g.term,
@@ -483,7 +541,8 @@ impl ReplState {
             g.last_write_seq,
             g.leader_addr.clone().unwrap_or_default(),
             g.needs_snapshot_seq,
-            g.needs_snapshot_reason.clone().unwrap_or_default()
+            g.needs_snapshot_reason.clone().unwrap_or_default(),
+            epochs
         );
         {
             let mut f = OpenOptions::new()
@@ -774,6 +833,7 @@ impl ReplState {
             g.synced_seq = 0;
             g.replay_floor = 0;
             g.settled_txs.clear();
+            g.name_epoch.clear();
             g.needs_snapshot_seq = 0;
             g.needs_snapshot_reason = None;
             // Wholesale discard: positional pipeline counters and the
@@ -816,6 +876,7 @@ impl ReplState {
         g.synced_seq = 0;
         g.replay_floor = 0;
         g.settled_txs.clear();
+        g.name_epoch.clear();
         // The log/tree behind the positional pipeline counters was
         // replaced: their `start_row`s and the submitted-seq
         // high-water name the old epoch and must never seed or gate
@@ -827,6 +888,48 @@ impl ReplState {
     /// Up to which record the data was already on disk at startup.
     pub(crate) fn replay_floor(&self) -> u64 {
         self.lock_inner().replay_floor
+    }
+
+    /// The seq / table id of the last CREATE/DROP/RENAME for `name` on
+    /// this node, or `None` if the node never saw that name. O(1) lookup.
+    pub(crate) fn name_epoch(&self, name: &str) -> Option<(u64, u64)> {
+        self.lock_inner().name_epoch.get(name).copied()
+    }
+
+    /// Test-only view of the durable generation map, used by integration
+    /// tests to prove direct DDL paths record their epochs too.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn name_epoch_for_test(&self, name: &str) -> Option<(u64, u64)> {
+        self.name_epoch(name)
+    }
+
+    /// Test-only: bring the in-memory applied watermark up to `seq` after
+    /// a restart where the log was applied from a caller-supplied record
+    /// slice (so there is no WAL for startup replay to advance it).
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn set_applied_for_test(&self, seq: u64) -> Result<()> {
+        self.set_applied(seq)
+    }
+
+    /// Whether this node has ever established a generation with `table_id`
+    /// (advisory identity carried across renames).
+    pub(crate) fn name_epoch_id_seen(&self, id: u64) -> bool {
+        id != 0 && self.lock_inner().name_epoch.values().any(|(_, i)| *i == id)
+    }
+
+    /// Record that `name` was created (`id != 0`) or dropped/renamed-away
+    /// (`id == 0`) at `seq`. In-memory only; the caller fsyncs the data
+    /// change first and then persists the whole state (atomically with
+    /// `synced_seq`).
+    pub(crate) fn set_name_epoch(&self, name: &str, seq: u64, id: u64) {
+        let mut g = self.lock_inner();
+        let entry = g.name_epoch.entry(name.to_string()).or_insert((0, 0));
+        // A replay of an older generation must never move the marker
+        // backwards and un-stale later records; equal seq refreshes the
+        // id (a retried schema change converges to the same generation).
+        if seq >= entry.0 {
+            *entry = (seq, id);
+        }
     }
 
     /// Set what [`Self::is_on_disk`] skips. `floor` never exceeds the
@@ -1402,6 +1505,45 @@ impl ReplState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hex-encoded table names must survive the state-file round trip
+    /// byte-for-byte: decimal parsing used to turn "74" (hex for 't')
+    /// into a different name and reject pairs containing a-f outright.
+    /// Covers unicode, whitespace, quoted identifiers and hex-looking
+    /// names through the real persist/reload path.
+    #[test]
+    fn name_epoch_hex_round_trip_awkward_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let names: Vec<(&str, u64, u64)> = vec![
+            ("t", 1, 10),
+            ("74", 2, 11), // the literal string "74": must not decode to 't'
+            ("tab\tname", 3, 12),
+            ("line\nname", 4, 13),
+            ("\"Quoted Name\"", 5, 14),
+            ("β_unicode_汉", 6, 15),
+            ("back\\slash", 7, 16),
+            ("mix\ttab\nand\tuniβ", 8, 17),
+        ];
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        for (name, seq, id) in &names {
+            state.set_name_epoch(name, *seq, *id);
+        }
+        state.persist_state().expect("persist");
+        drop(state);
+
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen");
+        for (name, seq, id) in &names {
+            assert_eq!(
+                reopened.name_epoch(name),
+                Some((*seq, *id)),
+                "epoch for {name:?} did not survive the state-file round trip"
+            );
+        }
+        // The hex-looking name must not have collided with "t".
+        assert_eq!(reopened.name_epoch("t"), Some((1, 10)));
+        assert_eq!(reopened.name_epoch("74"), Some((2, 11)));
+    }
 
     /// F-04: persisting `.repl_state` must surface a failed
     /// parent-directory sync after the rename, so purge ordering
