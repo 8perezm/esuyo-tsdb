@@ -1968,10 +1968,10 @@ impl TableHandle {
     }
 
     /// Whether any partition of this (disk) table carries a live
-    /// tombstone pointer with at least one deleted row. ALTER and
-    /// REPAIR rewriters refuse while this holds (design §22
-    /// carry-forward is rollback-sensitive; refusal is the tasks'
-    /// sanctioned interim — sealing vacuums the tombstones away).
+    /// tombstone pointer with at least one deleted row. Retained for
+    /// diagnostics: ALTER/REPAIR no longer refuse while this holds
+    /// (they carry committed tombstones forward, design §22.2).
+    #[allow(dead_code)]
     pub(crate) fn has_live_tombstones(&self) -> Result<bool> {
         if self.is_in_memory() {
             return Ok(false);

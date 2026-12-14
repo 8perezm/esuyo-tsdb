@@ -2386,6 +2386,13 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the live generation was written by an ALTER that carried
+/// tombstones over (its `.alter-complete` marker says so).
+fn alter_keeps_deleted(partition_root: &Path) -> bool {
+    fs::read_to_string(resolve_storage_dir(partition_root).join(".alter-complete"))
+        .is_ok_and(|marker| marker.lines().any(|line| line.trim() == "carry_deleted=1"))
+}
+
 /// Pointer validation + inert/orphan GC for one partition (design
 /// §18 steps 4–5), run by `Database::recover_all` after DELETE-journal
 /// roll-forward and generation cleanup. A pointer whose generation
@@ -2399,11 +2406,22 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
 /// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
 /// the live pointer's bitmap is the only survivor.
 pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
-    let pointer = DeletedPointer::read_from(partition_root)?;
+    let mut pointer = DeletedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
     let physical_rows = live_partition_rows(partition_root, schema) as u64;
     let mut keep_txid: Option<u64> = None;
+    // An ALTER keeps rows in place and rebinds the pointer after its
+    // generation flip. If the process died in between, finish that here
+    // before the pointer is taken for a stale one.
+    if let Some(ptr) = pointer.as_mut() {
+        if (ptr.gen_name != live_gen || ptr.layout != layout) && alter_keeps_deleted(partition_root)
+        {
+            ptr.gen_name = live_gen.clone();
+            ptr.layout = layout;
+            ptr.write_atomic(partition_root)?;
+        }
+    }
     if let Some(ptr) = pointer {
         if ptr.gen_name != live_gen || ptr.layout != layout {
             // Inert (§18 step 4): GC pointer + its bitmap.

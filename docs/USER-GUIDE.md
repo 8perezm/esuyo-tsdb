@@ -343,8 +343,10 @@ TYPE <type>` and `ALTER COLUMN <col> SET/DROP DEFAULT`; several
 comma-separated actions in one statement are applied together, but
 `RENAME TO` must stand alone. Column options such as `NOT NULL` stay
 unsupported, and a `BOOLEAN` column added without a `DEFAULT` cannot be
-omitted from later inserts (it has no NULL). A table with live DELETE
-tombstones refuses ALTER until it is sealed (see
+omitted from later inserts (it has no NULL). `ALTER TABLE` preserves row
+order and count, so it carries any committed DELETE tombstones into the
+rewritten generation: deleted rows stay deleted and live rows stay live
+across an ALTER, on clustered and unclustered tables alike (see
 [Deleting rows](#deleting-rows)).
 
 ```sql
@@ -475,23 +477,32 @@ DELETE FROM d WHERE sym = 'AAPL';
 'DELETE 0'
 ```
 
-A table with live tombstones refuses `ALTER TABLE`; sealing vacuums
-them away and unblocks it. `SEAL TABLE` reports the number of
-*partitions* sealed, not rows.
+`ALTER TABLE` works directly on a table with live tombstones: it carries
+the delete bitmaps into the rewritten generation, so the deleted rows
+stay hidden and `SEAL` is not required first. `SEAL TABLE` (when the
+table is clustered) vacuums tombstones away as part of sealing and
+reports the number of *partitions* sealed, not rows.
 
 ```sql
 ALTER TABLE d ADD COLUMN qty LONG;
-SEAL TABLE d;
-ALTER TABLE d ADD COLUMN qty LONG;
 SELECT sym, px, qty FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'MSFT';
+ALTER TABLE d ADD COLUMN qty2 LONG;
+SELECT sym, px, qty, qty2 FROM d ORDER BY ts;
 ```
 
 ```text
-0A000: unsupported SQL: ALTER TABLE "d" is refused while tombstone deletions are present; SEAL the table to vacuum them first
-'SEAL TABLE 1'
 'ALTER TABLE'
 [('MSFT', 200.0, None)]
+'DELETE 1'
+'ALTER TABLE'
+[]
 ```
+
+The first ALTER carries the `AAPL` tombstones forward; the second
+carries the `MSFT` tombstone, leaving the table empty. Neither ALTER
+brings a deleted row back. On a table that still has visible rows,
+the ALTERed column reads as `None` for those rows.
 
 Limits (each `0A000`), verified against live servers:
 
@@ -523,23 +534,17 @@ Limits (each `0A000`), verified against live servers:
   0A000: unsupported SQL: DELETE on a CLUSTER BY table is not available in cluster mode yet
   ```
 
-- **Known bug:** the "SEAL the table to vacuum them first" advice does
-  not work for a table *without* `CLUSTER BY`, because `SEAL` requires
-  a clustered column and there is no `VACUUM` SQL statement, so ALTER
-  stays blocked forever after a DELETE on such a table:
-
-  ```sql
-  SEAL TABLE nc;
-  ALTER TABLE nc ADD COLUMN q LONG;
-  ```
-  ```text
-  0A000: unsupported SQL: table "nc" has no CLUSTER BY column configured
-  0A000: unsupported SQL: ALTER TABLE "nc" is refused while tombstone deletions are present; SEAL the table to vacuum them first
-  ```
+- **No `VACUUM` statement:** reclaimed space from deleted rows comes
+  from `SEAL TABLE` (clustered tables) and from being carried forward
+  across ALTER; there is no standalone `VACUUM` SQL statement. This no
+  longer blocks ALTER: unclustered tables can be altered after a DELETE
+  without sealing.
 
 Deletes replicate through the WAL in manual mode and Raft (unclustered
 tables), and a replica whose partition layout diverged fences to a
 snapshot instead of applying row positions from another node's layout.
+ALTER carries tombstones forward on every node identically, including
+on followers and across restarts.
 
 ## Time-series queries
 
@@ -1024,8 +1029,8 @@ each verified against the code/tests on this branch:
 - **Not available:** `UPDATE` and the `VACUUM` statement (`0A000`).
   `DELETE` is supported with the limits described in
   [Deleting rows](#deleting-rows), including the in-memory and Raft
-  refusals and the ALTER-blocked-by-tombstones rule (with the
-  unclustered-table bug noted there). `SMALLINT`/`INTEGER`/`REAL`/
+  refusals. `ALTER TABLE` carries committed tombstones forward, so a
+  DELETE does not block it on any table. `SMALLINT`/`INTEGER`/`REAL`/
   `NUMERIC(p,s)`/`SERIAL` are real column types now — see
   [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 - **`ALTER TABLE` is supported** for `ADD COLUMN [IF NOT EXISTS]
@@ -1033,8 +1038,9 @@ each verified against the code/tests on this branch:
   <name>`, `RENAME TO <new-name>`, `RENAME [COLUMN] <col> TO <col>`,
   `ALTER COLUMN <col> TYPE <type>` and `ALTER COLUMN <col>
   SET/DROP DEFAULT`, including multiple comma-separated actions in
-  one statement; `RENAME TO` must stand alone. It is refused while a
-  table carries live DELETE tombstones until the partition is sealed
+  one statement; `RENAME TO` must stand alone. Deleted rows stay
+  deleted across an ALTER on clustered and unclustered tables: the
+  tombstone bitmaps are carried into the rewritten generation
   ([Deleting rows](#deleting-rows)). Column options such as `NOT NULL`
   are unsupported (`0A000`), and serial pseudo-types cannot be added
   with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
