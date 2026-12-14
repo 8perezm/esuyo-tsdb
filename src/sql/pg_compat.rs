@@ -17,7 +17,7 @@ use sqlparser::ast as sast;
 use crate::error::{Error, Result};
 use crate::types::{ColumnDef, ColumnDefault, ColumnType};
 
-use super::catalog::{Backend, TableHandle};
+use super::catalog::{SymSnapshot, TableHandle};
 use super::pg_catalog_schema::{CATALOG_COLUMNS, CATALOG_NAMES};
 use super::plan::LogicalPlan;
 use super::value::{format_float, format_timestamp_ns, QueryResult, SqlType, Value};
@@ -176,7 +176,9 @@ impl crate::Engine {
     /// OID hints (`None` per slot = unknown).
     pub fn prepare_typed(&self, sql: &str, param_oids: &[Option<u32>]) -> Result<Prepared> {
         let (stmt, extras) = self.parse_one(sql)?;
-        maybe_refresh(self, sql)?;
+        // Install the virtual catalogs for planning; the merged
+        // snapshot itself is only needed by the executing query.
+        let _ = maybe_refresh(self, sql)?;
         let param_count = placeholder_count(&stmt);
         if param_count > MAX_PLACEHOLDER_PARAMS {
             return Err(Error::TypeError(format!(
@@ -360,7 +362,7 @@ impl crate::Engine {
             });
         }
         let (mut stmt, extras) = self.parse_one(sql)?;
-        maybe_refresh(self, sql)?;
+        let overlay = maybe_refresh(self, sql)?;
         let param_count = placeholder_count(&stmt);
         if param_count > MAX_PLACEHOLDER_PARAMS {
             return Err(Error::TypeError(format!(
@@ -382,7 +384,7 @@ impl crate::Engine {
         // sequence-function rewrite and WAL flush must happen here too.
         let touched =
             super::seq_functions::rewrite(self, &mut stmt, super::sequences::current_session_id())?;
-        let result = self.execute_parsed(&stmt, extras, token)?.0;
+        let result = self.execute_parsed(&stmt, extras, token, overlay)?.0;
         if touched {
             super::seq_functions::flush_pending(self)?;
         }
@@ -5049,8 +5051,15 @@ fn virtual_oid(name: &str) -> i64 {
 }
 
 /// Refresh virtual catalog tables when `sql` likely references them.
-/// Cheap no-op otherwise (substring scan of the SQL text).
-pub(crate) fn maybe_refresh(engine: &crate::Engine, sql: &str) -> Result<()> {
+/// Cheap no-op otherwise (substring scan of the SQL text). On a
+/// refresh, returns the merged snapshot (database ids + detached
+/// catalog overlay) the executing query must resolve symbols
+/// against; `Ok(None)` = no catalog involved, use a fresh database
+/// snapshot.
+pub(crate) fn maybe_refresh(
+    engine: &crate::Engine,
+    sql: &str,
+) -> Result<Option<std::sync::Arc<SymSnapshot>>> {
     let lower = sql.to_ascii_lowercase();
     let needs = lower.contains("pg_")
         || lower.contains("information_schema")
@@ -5058,9 +5067,9 @@ pub(crate) fn maybe_refresh(engine: &crate::Engine, sql: &str) -> Result<()> {
         || lower.contains("esuyo_replication")
         || sql_mentions_bare_catalog(&lower);
     if !needs {
-        return Ok(());
+        return Ok(None);
     }
-    refresh(engine)
+    refresh(engine).map(Some)
 }
 
 fn sql_mentions_bare_catalog(lower: &str) -> bool {
@@ -5080,35 +5089,44 @@ fn sql_mentions_bare_catalog(lower: &str) -> bool {
     .any(|p| lower.contains(p))
 }
 
-fn refresh(engine: &crate::Engine) -> Result<()> {
+fn refresh(engine: &crate::Engine) -> Result<std::sync::Arc<SymSnapshot>> {
     let users = gather_users(engine);
     let user_names: HashSet<String> = users.iter().map(|u| u.name.clone()).collect();
     let defs = build_virtual_defs(engine, &users);
-    // Intern closure matching the active dictionary.
-    let mem_symbols = match engine.backend() {
-        Backend::Mem { symbols } => Some(std::sync::Arc::clone(symbols)),
-        Backend::Disk { .. } => None,
-    };
-    let disk_db = match engine.backend() {
-        Backend::Disk { db } => Some(db),
-        Backend::Mem { .. } => None,
+    // Catalog strings intern into a DETACHED overlay arena, never
+    // into the engine's real dictionary (logged-seal problem 1):
+    // query-driven interning used to append catalog strings (type
+    // names like `name`, column names like `relname`) to this node's
+    // dictionary only, so later DATA symbols got different ids here
+    // than on other nodes — changing the sealed row order BY symbol
+    // id and fencing replicated DELETEs. Strings already in the
+    // database dictionary keep their database id; the rest live in
+    // the overlay and surface in the returned merged snapshot at
+    // `base_len + overlay_idx`, which is the ONLY snapshot this
+    // query may resolve/render symbols through.
+    let base = engine.symbol_snapshot();
+    let base_len = base.base_len();
+    let base_shared = base.shared_arena();
+    let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::new());
+    let overlay_for_intern = std::sync::Arc::clone(&overlay);
+    let intern = |s: &str| -> Result<u32> {
+        if let Some(idx) = base_shared.resolve_within(s, base_len) {
+            return Ok(idx);
+        }
+        let rel = overlay_for_intern.intern(s)?;
+        u32::try_from(base_len)
+            .ok()
+            .and_then(|base| base.checked_add(rel))
+            .ok_or_else(|| {
+                Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+            })
     };
     let mut handles: Vec<(String, std::sync::Arc<TableHandle>)> = Vec::new();
     for (name, schema, rows) in defs {
         if user_names.contains(&name) {
             continue; // a user table with this name wins
         }
-        let handle = TableHandle::virtual_mem(name.clone(), schema, rows, |s: &str| {
-            if let Some(ms) = &mem_symbols {
-                ms.intern(s)
-            } else if let Some(db) = disk_db {
-                db.intern_symbol(s)
-            } else {
-                Err(Error::TypeError(
-                    "virtual catalog without a symbol dictionary".into(),
-                ))
-            }
-        })?;
+        let handle = TableHandle::virtual_mem(name.clone(), schema, rows, intern)?;
         handles.push((name, handle));
     }
     {
@@ -5120,7 +5138,11 @@ fn refresh(engine: &crate::Engine) -> Result<()> {
             catalog.insert(name, handle);
         }
     }
-    Ok(())
+    Ok(std::sync::Arc::new(SymSnapshot::merged(
+        base_shared,
+        base_len,
+        overlay,
+    )))
 }
 
 type VDef = (String, Vec<ColumnDef>, Vec<Vec<Value>>);
@@ -7172,6 +7194,45 @@ mod tests {
             .expect("create aaa");
         assert_eq!(table_oid(&e, "t"), oid);
         assert_ne!(table_oid(&e, "aaa"), oid);
+    }
+
+    #[test]
+    fn catalog_queries_do_not_intern_into_database_dictionary() {
+        // Logged-seal problem 1: virtual-catalog queries must intern
+        // into a detached overlay only. The database dictionary's
+        // length (and therefore every data symbol id) is unchanged
+        // by catalog queries, while results stay correct.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'ZZZ', 1)")
+            .expect("insert");
+        let before = e.symbol_snapshot().len();
+        match e.execute("SELECT typname FROM pg_type WHERE typname = 'name'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("name".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match e.execute("SELECT relname FROM pg_class WHERE relname = 't'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("t".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match e.execute("SELECT attname FROM pg_attribute WHERE attname = 'sym'") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("sym".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        assert_eq!(
+            e.symbol_snapshot().len(),
+            before,
+            "catalog queries must not append to the database dictionary"
+        );
+        assert_eq!(e.symbol_snapshot().resolve("name"), None);
+        assert_eq!(e.symbol_snapshot().resolve("relname"), None);
     }
 
     #[test]

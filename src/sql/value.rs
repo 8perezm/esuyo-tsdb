@@ -495,7 +495,16 @@ impl ResultColumn {
     /// Build a dictionary-encoded symbol column from raw storage ids
     /// (`SYMBOL_NULL` cells are passed through as `None` by callers
     /// mapping sentinels; ids are stored as given).
+    ///
+    /// When `dict` carries a virtual-catalog overlay, ids may belong
+    /// to the detached overlay arena, which a `Symbol` column (with
+    /// its arena and watermark) cannot represent — materialise to
+    /// owned text via the merged snapshot instead, so no `Symbol`
+    /// column ever carries overlay ids.
     pub fn from_symbol_ids(ids: Vec<Option<u32>>, dict: &SymSnapshot) -> Self {
+        if dict.has_overlay() {
+            return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
+        }
         ResultColumn::Symbol {
             ids,
             symbols: dict.shared_arena(),
@@ -1766,6 +1775,46 @@ mod tests {
         let col3 = ResultColumn::from_symbol_ids(vec![Some(1)], &snap2);
         let col4 = ResultColumn::from_symbol_ids(vec![Some(0)], &snap2);
         assert_ne!(col3, col4);
+    }
+
+    #[test]
+    fn from_symbol_ids_materialises_overlay_snapshot_to_text() {
+        // Overlay snapshots (virtual-catalog queries) must never
+        // produce Symbol columns: overlay ids do not exist in the
+        // database arena a Symbol column carries.
+        let base = SymSnapshot::from_list(vec!["AAA".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "pg_catalog".to_string()
+        ]));
+        let merged = SymSnapshot::merged(base.shared_arena(), base.len(), overlay);
+        assert!(merged.has_overlay());
+        assert_eq!(merged.resolve("AAA"), Some(0), "database id wins");
+        assert_eq!(
+            merged.resolve("pg_catalog"),
+            Some(1),
+            "overlay above watermark"
+        );
+        let col = ResultColumn::from_symbol_ids(vec![Some(0), Some(1), None, Some(2)], &merged);
+        assert!(
+            matches!(col, ResultColumn::Text(_)),
+            "overlay column materialises"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("pg_catalog"));
+        assert_eq!(col.text_at(2), None);
+        assert_eq!(col.text_at(3), None, "out-of-snapshot id resolves NULL");
+        assert_eq!(
+            col,
+            ResultColumn::Text(vec![
+                Some("AAA".to_string()),
+                Some("pg_catalog".to_string()),
+                None,
+                None,
+            ])
+        );
+        // The plain (non-overlay) path still carries dictionary ids.
+        let plain = ResultColumn::from_symbol_ids(vec![Some(0)], &base);
+        assert!(matches!(plain, ResultColumn::Symbol { .. }));
     }
 
     #[test]

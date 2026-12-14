@@ -1155,7 +1155,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                 w_u64(&mut out, part.layout.epoch);
                 w_u64(&mut out, part.layout.body_rows);
                 w_u32(&mut out, part.layout.parted_crc);
-                w_u32(&mut out, part.layout.dict_crc);
+                w_u32(&mut out, part.layout.body_crc);
                 w_u64(&mut out, part.snapshot_end);
                 w_u64(&mut out, part.deleted_count);
                 w_u32(&mut out, part.bitmap.len() as u32);
@@ -1731,7 +1731,7 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                     epoch: r.u64()?,
                     body_rows: r.u64()?,
                     parted_crc: r.u32()?,
-                    dict_crc: r.u32()?,
+                    body_crc: r.u32()?,
                 };
                 let snapshot_end = r.u64()?;
                 let deleted_count = r.u64()?;
