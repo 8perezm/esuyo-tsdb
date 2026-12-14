@@ -307,6 +307,13 @@ fn compare(
 const AGG_COLS: &str =
     "COUNT(*), COUNT(q.px), SUM(q.px), AVG(q.px), MIN(q.px), MAX(q.px), FIRST(q.px), LAST(q.px), SUM(q.qty), SUM(q.px * q.qty) / SUM(q.qty)";
 
+/// Plain-column aggregates only (no expression arguments): the shape
+/// the direct typed executor (`try_window_join_direct`) serves.
+/// Columns match the first ten of `ref_row` (which appends the
+/// weighted-average column for the expression battery).
+const PLAIN_AGG_COLS: &str =
+    "COUNT(*), COUNT(q.px), SUM(q.px), AVG(q.px), MIN(q.px), MAX(q.px), FIRST(q.px), LAST(q.px), SUM(q.qty)";
+
 fn run_battery(
     label: &str,
     engine: &Engine,
@@ -512,6 +519,100 @@ fn run_battery(
         &rows(engine, sql),
         failures,
     );
+
+    // Plain-column aggregates only: the direct typed executor's
+    // shape. Where the layout admits it (time-sorted partitions,
+    // sealed CLUSTER BY) this exercises the sliding kernels
+    // (incl. the MIN/MAX/FIRST/LAST deques and prevailing-row
+    // removal); elsewhere it still guards the fallback.
+    run_plain_battery(label, engine, trades, quotes, failures);
+}
+
+/// WINDOW JOIN with plain-column aggregates over several windows,
+/// compared against the naive reference (first ten columns).
+fn run_plain_battery(
+    label: &str,
+    engine: &Engine,
+    trades: &[Row],
+    quotes: &[Row],
+    failures: &mut Vec<String>,
+) {
+    let mut by_id: Vec<&Row> = trades.iter().collect();
+    by_id.sort_by_key(|t| t.id);
+    let cases: Vec<(&str, WindowSpec, &str)> = vec![
+        (
+            "plain WJ 5m/5m",
+            WindowSpec {
+                lo: Some(-5 * MIN_NS),
+                hi: Some(5 * MIN_NS),
+                prevailing: true,
+                multi_key: false,
+                global: false,
+            },
+            "5m PRECEDING AND 5m FOLLOWING WJ",
+        ),
+        (
+            "plain WJ1 current/1h",
+            WindowSpec {
+                lo: Some(0),
+                hi: Some(3600 * NS_PER_SEC),
+                prevailing: false,
+                multi_key: false,
+                global: false,
+            },
+            "CURRENT ROW AND 3600s FOLLOWING WJ1",
+        ),
+        (
+            "plain WJ unbounded/10m",
+            WindowSpec {
+                lo: None,
+                hi: Some(10 * MIN_NS),
+                prevailing: true,
+                multi_key: false,
+                global: false,
+            },
+            "UNBOUNDED PRECEDING AND 10m FOLLOWING WJ",
+        ),
+        (
+            "plain WJ 5m/unbounded",
+            WindowSpec {
+                lo: Some(-5 * MIN_NS),
+                hi: None,
+                prevailing: true,
+                multi_key: false,
+                global: false,
+            },
+            "5m PRECEDING AND UNBOUNDED FOLLOWING WJ",
+        ),
+        (
+            "plain WJ wider than the data",
+            WindowSpec {
+                lo: Some(-30 * NS_PER_DAY),
+                hi: Some(30 * NS_PER_DAY),
+                prevailing: true,
+                multi_key: false,
+                global: false,
+            },
+            "2592000s PRECEDING AND 2592000s FOLLOWING WJ",
+        ),
+    ];
+    for (name, spec, range_sql) in &cases {
+        let sql = format!(
+            "SELECT t.id, {PLAIN_AGG_COLS} FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+             RANGE BETWEEN {range_sql} ORDER BY t.id"
+        );
+        let exp: Vec<Vec<Value>> = by_id
+            .iter()
+            .map(|t| ref_row(t, quotes, spec)[..10].to_vec())
+            .collect();
+        compare(
+            &format!("{label} [{name}]"),
+            &sql,
+            &exp,
+            &rows(engine, &sql),
+            failures,
+        );
+    }
 }
 
 fn seal_all(engine: &Engine, table: &str) {
@@ -639,6 +740,100 @@ fn window_join_matches_naive_reference() {
     assert!(
         failures.is_empty(),
         "{} window-join reference mismatches:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// Direct typed executor coverage: the data is inserted in
+/// timestamp order, so partitions are time-sorted and the direct
+/// path (grouped index over sorted storage, or the parted index on
+/// the sealed clustered layout) is eligible on every layout below —
+/// unlike the random-order battery above, where it usually declines
+/// to the materialised path. Plain-column aggregates are compared
+/// against the naive reference, including under rayon pools of
+/// 1/2/4 threads (results must be thread-count independent).
+#[test]
+fn window_join_direct_path_matches_naive_reference() {
+    let mut failures: Vec<String> = Vec::new();
+    let sorted = |mut v: Vec<Row>| -> Vec<Row> {
+        // Stable sort: storage order = timestamp order, ties keep
+        // generation order (the reference's tie-break).
+        v.sort_by_key(|r| r.ts.unwrap_or(i64::MIN));
+        v
+    };
+    let trades = sorted(gen(101, true, 60));
+    let quotes = sorted(gen(202, false, 45));
+
+    // ---------------- In-memory (time-sorted) ----------------
+    let mem = Engine::in_memory();
+    create(&mem, "trades", false);
+    create(&mem, "quotes", false);
+    insert(&mem, "trades", &trades);
+    insert(&mem, "quotes", &quotes);
+    run_plain_battery("direct-mem", &mem, &trades, &quotes, &mut failures);
+
+    let headline = format!(
+        "SELECT t.id, {PLAIN_AGG_COLS} FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+         RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING WJ ORDER BY t.id"
+    );
+    let spec = WindowSpec {
+        lo: Some(-5 * MIN_NS),
+        hi: Some(5 * MIN_NS),
+        prevailing: true,
+        multi_key: false,
+        global: false,
+    };
+    let mut by_id: Vec<&Row> = trades.iter().collect();
+    by_id.sort_by_key(|t| t.id);
+    let exp: Vec<Vec<Value>> = by_id
+        .iter()
+        .map(|t| ref_row(t, &quotes, &spec)[..10].to_vec())
+        .collect();
+    for threads in [1usize, 2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("rayon pool");
+        let actual = pool.install(|| rows(&mem, &headline));
+        compare(
+            &format!("direct-mem-threads-{threads}"),
+            &headline,
+            &exp,
+            &actual,
+            &mut failures,
+        );
+    }
+
+    // ---------------- On-disk plain (time-sorted) ----------------
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disk = Engine::open(dir.path()).expect("open disk");
+    create(&disk, "trades", false);
+    create(&disk, "quotes", false);
+    insert(&disk, "trades", &trades);
+    insert(&disk, "quotes", &quotes);
+    run_plain_battery("direct-disk", &disk, &trades, &quotes, &mut failures);
+
+    // ---------------- CLUSTER BY sealed ----------------
+    let cdir = tempfile::tempdir().expect("tempdir");
+    let cluster = Engine::open(cdir.path()).expect("open clustered disk");
+    create(&cluster, "trades", true);
+    create(&cluster, "quotes", true);
+    insert(&cluster, "trades", &trades);
+    insert(&cluster, "quotes", &quotes);
+    seal_all(&cluster, "trades");
+    seal_all(&cluster, "quotes");
+    run_plain_battery(
+        "direct-cluster-sealed",
+        &cluster,
+        &trades,
+        &quotes,
+        &mut failures,
+    );
+
+    assert!(
+        failures.is_empty(),
+        "{} direct-path reference mismatches:\n{}",
         failures.len(),
         failures.join("\n\n")
     );

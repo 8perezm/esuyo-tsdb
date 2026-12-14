@@ -25914,6 +25914,30 @@ fn execute_window_join(
     }
 
     let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
+    stats.materialised_join_rows += left_rel.len as u64;
+
+    // Direct typed path (the materialised path below remains the
+    // fallback for every shape it does not cover): single symbol key,
+    // plain-column times/arguments, base-table right side located
+    // through its group/parted indexes — no per-row `Value`s, no
+    // key hashing, no re-sorting of already-ordered sequences.
+    if right_preds.is_empty() {
+        if let Some(result) = try_window_join_direct(
+            engine, plan, right, &keys, &left_rel, lwidth, &right_out, dict_ref, stats,
+        ) {
+            let agg_results = result?;
+            return finish_window_join(
+                plan,
+                &left_rel,
+                lwidth,
+                &agg_results,
+                dict_ref,
+                now_ns,
+                stats,
+            );
+        }
+    }
+
     let right_rel = execute_source(
         engine,
         right,
@@ -25923,7 +25947,6 @@ fn execute_window_join(
         now_ns,
         stats,
     )?;
-    stats.materialised_join_rows += left_rel.len as u64;
 
     // Per-row keys and times on both sides.
     let mut left_key_vals: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
@@ -26068,14 +26091,9 @@ fn execute_window_join(
             .sort_by(|&a, &b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     }
 
-    // Empty-set aggregate values (NULL keys/times, missing groups).
-    let empty_vals: Vec<Value> = plan
-        .aggregates
-        .iter()
-        .zip(wargs.iter())
-        .map(|(def, arg)| wstate_finalize(&wstate_new(def), def, arg, &[], dict_ref))
-        .collect::<Result<Vec<Value>>>()?;
-    let mut agg_results: Vec<Vec<Value>> = vec![empty_vals; left_rel.len];
+    // Per-left-row aggregate values; `None` = empty set (NULL
+    // keys/times, missing groups), finalized in `finish_window_join`.
+    let mut agg_results: Vec<Option<Vec<Value>>> = vec![None; left_rel.len];
 
     // Sweep groups in parallel; results are per-left-row, so the
     // thread count cannot change them.
@@ -26089,75 +26107,1537 @@ fn execute_window_join(
         .collect::<Result<Vec<_>>>()?;
     for res in per_group {
         for (i, vals) in res {
-            agg_results[i] = vals;
+            agg_results[i] = Some(vals);
         }
     }
 
-    // Project per left row (bare left columns are the synthetic group
-    // keys), then HAVING / DISTINCT / ORDER BY / LIMIT as usual.
-    let bare_cols = collect_bare_left_columns(plan, lwidth)?;
-    let mut entries: Vec<Entry> = Vec::with_capacity(left_rel.len);
-    for (i, agg_values) in agg_results.iter().enumerate() {
-        if i & (CHUNK_ROWS - 1) == 0 {
-            stats.check_cancel()?;
-        }
-        let key_values: Vec<Value> = bare_cols
-            .iter()
-            .map(|c| match c {
-                Expr::Column { idx, .. } => left_rel
-                    .cols
-                    .get(*idx)
-                    .map(|col| relcol_get_value(col, i, dict_ref))
-                    .unwrap_or(Value::Null),
-                _ => Value::Null,
-            })
-            .collect();
-        if let Some(having) = &plan.having {
-            let verdict = eval_group_expr(
-                having,
-                &bare_cols,
-                &key_values,
-                agg_values,
-                dict_ref,
-                now_ns,
-            )?;
-            if !matches!(verdict, Value::Bool(true)) {
-                continue;
+    finish_window_join(
+        plan,
+        &left_rel,
+        lwidth,
+        &agg_results,
+        dict_ref,
+        now_ns,
+        stats,
+    )
+}
+
+/// One classified projection item for the typed finish builder.
+enum WjProj {
+    Agg(usize),
+    Bare(usize),
+    Lit(Value),
+}
+
+/// Typed WINDOW JOIN finish for the common shape (no DISTINCT /
+/// ORDER BY; projection items are bare left columns, aggregates or
+/// literals): builds the result columns directly in parallel chunks
+/// from the per-row aggregate values, skipping the per-row
+/// `Entry`/`Vec<Value>` materialisation and the text round-trip for
+/// bare symbol columns (dictionary ids are pushed directly, so no
+/// per-row string allocation or arena lock). Returns `None` for any
+/// other shape; the caller falls back to the generic Entry path.
+#[allow(clippy::too_many_arguments)]
+fn try_build_window_join_columns(
+    plan: &SelectPlan,
+    left_rel: &Relation,
+    bare_cols: &[Expr],
+    agg_results: &[Option<Vec<Value>>],
+    empty_vals: &[Value],
+    dict_ref: &SymSnapshot,
+    now_ns: i64,
+    stats: &ExecStats,
+) -> Option<Result<ResultSet>> {
+    if plan.distinct || !plan.order_by.is_empty() {
+        return None;
+    }
+    let mut projs: Vec<WjProj> = Vec::with_capacity(plan.projection.len());
+    for item in &plan.projection {
+        match &item.expr {
+            Expr::Aggregate { id, .. } => projs.push(WjProj::Agg(*id)),
+            Expr::Literal(v) => projs.push(WjProj::Lit(v.clone())),
+            e => {
+                let pos = bare_cols.iter().position(|g| g == e)?;
+                projs.push(WjProj::Bare(pos));
             }
         }
-        let mut values = Vec::with_capacity(plan.projection.len());
-        for item in &plan.projection {
-            values.push(eval_group_expr(
-                &item.expr,
-                &bare_cols,
-                &key_values,
-                agg_values,
-                dict_ref,
-                now_ns,
-            )?);
-        }
-        let mut keys_out = Vec::with_capacity(plan.order_by.len());
-        for item in &plan.order_by {
-            keys_out.push(eval_group_expr(
-                &item.expr,
-                &bare_cols,
-                &key_values,
-                agg_values,
-                dict_ref,
-                now_ns,
-            )?);
-        }
-        entries.push(Entry {
-            values,
-            keys: keys_out,
-        });
     }
+    let bare_idx = |pos: usize| -> Option<usize> {
+        match bare_cols.get(pos) {
+            Some(Expr::Column { idx, .. }) => Some(*idx),
+            _ => None,
+        }
+    };
+    let types = plan.output_types();
+    // Bare symbol columns (non-overlay snapshots) ride as dictionary
+    // ids straight into a Symbol-encoded result column.
+    let sym_fast: Vec<bool> = projs
+        .iter()
+        .enumerate()
+        .map(|(ci, p)| {
+            matches!(p, WjProj::Bare(pos) if types.get(ci) == Some(&SqlType::Symbol)
+                && !dict_ref.has_overlay()
+                && bare_idx(*pos).is_some_and(|b| matches!(left_rel.cols.get(b), Some(RelCol::Symbol(_)))))
+        })
+        .collect();
+
+    // Kept row indexes (HAVING filter), in left-relation order.
+    let cancel = stats.cancel_token();
+    let kept_opts: Vec<Option<u32>> = match agg_results
+        .par_iter()
+        .enumerate()
+        .map(|(i, agg)| -> Result<Option<u32>> {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
+            if let Some(having) = &plan.having {
+                let key_values: Vec<Value> = bare_cols
+                    .iter()
+                    .map(|c| match c {
+                        Expr::Column { idx, .. } => left_rel
+                            .cols
+                            .get(*idx)
+                            .map(|col| relcol_get_value(col, i, dict_ref))
+                            .unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    })
+                    .collect();
+                let agg_values: &[Value] = agg.as_deref().unwrap_or(empty_vals);
+                let verdict =
+                    eval_group_expr(having, bare_cols, &key_values, agg_values, dict_ref, now_ns)?;
+                if !matches!(verdict, Value::Bool(true)) {
+                    return Ok(None);
+                }
+            }
+            u32::try_from(i)
+                .map(Some)
+                .map_err(|_| Error::Overflow("window join row index overflow".into()))
+        })
+        .collect::<Result<Vec<Option<u32>>>>()
+    {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut kept: Vec<u32> = kept_opts.into_iter().flatten().collect();
+    if plan.offset >= kept.len() {
+        kept.clear();
+    } else {
+        if plan.offset > 0 {
+            kept.drain(0..plan.offset);
+        }
+        if let Some(limit) = plan.limit {
+            kept.truncate(limit);
+        }
+    }
+
+    let empty_col = |ci: usize| -> ResultColumn {
+        if sym_fast[ci] {
+            ResultColumn::Symbol {
+                ids: Vec::new(),
+                symbols: dict_ref.shared_arena(),
+                len: dict_ref.len(),
+            }
+        } else {
+            ResultColumn::empty_for_type(types[ci])
+        }
+    };
+    let chunk_rows = (kept.len() / 64).max(8192);
+    let chunk_cols: Vec<Vec<ResultColumn>> =
+        match kept
+            .par_chunks(chunk_rows)
+            .map(|chunk| -> Result<Vec<ResultColumn>> {
+                let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
+                for column in &mut columns {
+                    column.reserve(chunk.len());
+                }
+                let mut sym_side: Vec<Option<Vec<Option<u32>>>> = sym_fast
+                    .iter()
+                    .map(|&f| {
+                        if f {
+                            Some(Vec::with_capacity(chunk.len()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for &li in chunk {
+                    let i = li as usize;
+                    let agg_row = agg_results.get(i).and_then(|a| a.as_ref());
+                    for (ci, proj) in projs.iter().enumerate() {
+                        match proj {
+                            WjProj::Agg(id) => {
+                                let v = agg_row.and_then(|r| r.get(*id)).cloned().unwrap_or_else(
+                                    || empty_vals.get(*id).cloned().unwrap_or(Value::Null),
+                                );
+                                columns[ci].append_value(v)?;
+                            }
+                            WjProj::Lit(v) => {
+                                columns[ci].append_value(v.clone())?;
+                            }
+                            WjProj::Bare(pos) => {
+                                let col = bare_idx(*pos).and_then(|b| left_rel.cols.get(b));
+                                if let Some(side) = sym_side[ci].as_mut() {
+                                    let id = match col {
+                                        Some(RelCol::Symbol(v)) => match v.get(i).copied() {
+                                            Some(id)
+                                                if id != SYMBOL_NULL
+                                                    && (id as usize) < dict_ref.len() =>
+                                            {
+                                                Some(id)
+                                            }
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    };
+                                    side.push(id);
+                                } else if let Some(col) = col {
+                                    let v = relcol_get_value(col, i, dict_ref);
+                                    columns[ci].append_value(v)?;
+                                } else {
+                                    columns[ci].append_value(Value::Null)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ci, side) in sym_side.iter_mut().enumerate() {
+                    if let Some(ids) = side.take() {
+                        columns[ci] = ResultColumn::from_symbol_ids(ids, dict_ref);
+                    }
+                }
+                Ok(columns)
+            })
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+    let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
+    for column in &mut columns {
+        column.reserve(kept.len());
+    }
+    for chunk in chunk_cols {
+        for (dst, src) in columns.iter_mut().zip(chunk) {
+            if let Err(e) = merge_result_column(dst, src) {
+                return Some(Err(e));
+            }
+        }
+    }
+    Some(Ok(ResultSet {
+        column_names: plan.output_names(),
+        columns,
+        column_types: types,
+    }))
+}
+
+/// Shared WINDOW JOIN finalisation: project per left row in parallel
+/// (bare left columns are the synthetic group keys; `None` aggregate
+/// slots are the empty set), then HAVING / DISTINCT / ORDER BY /
+/// LIMIT as usual, and build the columnar result in parallel chunks.
+fn finish_window_join(
+    plan: &SelectPlan,
+    left_rel: &Relation,
+    lwidth: usize,
+    agg_results: &[Option<Vec<Value>>],
+    dict_ref: &SymSnapshot,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let empty_vals: Vec<Value> = plan
+        .aggregates
+        .iter()
+        .map(|def| wstate_finalize(&wstate_new(def), def, &WArg::None, &[], dict_ref))
+        .collect::<Result<Vec<Value>>>()?;
+    let bare_cols = collect_bare_left_columns(plan, lwidth)?;
+    if let Some(result) = try_build_window_join_columns(
+        plan,
+        left_rel,
+        &bare_cols,
+        agg_results,
+        &empty_vals,
+        dict_ref,
+        now_ns,
+        stats,
+    ) {
+        return result;
+    }
+    let cancel = stats.cancel_token();
+    let mut entries: Vec<Entry> = agg_results
+        .par_iter()
+        .enumerate()
+        .map(|(i, agg)| -> Result<Option<Entry>> {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                check_token(cancel)?;
+            }
+            let agg_values: &[Value] = agg.as_deref().unwrap_or(&empty_vals);
+            let key_values: Vec<Value> = bare_cols
+                .iter()
+                .map(|c| match c {
+                    Expr::Column { idx, .. } => left_rel
+                        .cols
+                        .get(*idx)
+                        .map(|col| relcol_get_value(col, i, dict_ref))
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })
+                .collect();
+            if let Some(having) = &plan.having {
+                let verdict = eval_group_expr(
+                    having,
+                    &bare_cols,
+                    &key_values,
+                    agg_values,
+                    dict_ref,
+                    now_ns,
+                )?;
+                if !matches!(verdict, Value::Bool(true)) {
+                    return Ok(None);
+                }
+            }
+            let mut values = Vec::with_capacity(plan.projection.len());
+            for item in &plan.projection {
+                values.push(eval_group_expr(
+                    &item.expr,
+                    &bare_cols,
+                    &key_values,
+                    agg_values,
+                    dict_ref,
+                    now_ns,
+                )?);
+            }
+            let mut keys_out = Vec::with_capacity(plan.order_by.len());
+            for item in &plan.order_by {
+                keys_out.push(eval_group_expr(
+                    &item.expr,
+                    &bare_cols,
+                    &key_values,
+                    agg_values,
+                    dict_ref,
+                    now_ns,
+                )?);
+            }
+            Ok(Some(Entry {
+                values,
+                keys: keys_out,
+            }))
+        })
+        .collect::<Result<Vec<Option<Entry>>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     if plan.distinct {
         entries = apply_distinct(entries);
     }
     sort_entries(&mut entries, &plan.order_by, dict_ref, stats.cancel_token())?;
     let entries = apply_offset_limit(entries, plan.offset, plan.limit);
-    entries_to_result_set(plan, entries)
+    entries_to_result_set_par(plan, entries)
+}
+
+/// [`entries_to_result_set`] with parallel chunked column building for
+/// large results (chunk columns are merged in order; identical
+/// output to the serial builder).
+fn entries_to_result_set_par(plan: &SelectPlan, mut entries: Vec<Entry>) -> Result<ResultSet> {
+    if entries.len() < 8192 {
+        return entries_to_result_set(plan, entries);
+    }
+    let types = plan.output_types();
+    let chunk = (entries.len() / 64).max(8192);
+    let chunk_cols: Vec<Vec<ResultColumn>> = entries
+        .par_chunks_mut(chunk)
+        .map(|chunk_entries| -> Result<Vec<ResultColumn>> {
+            let mut columns: Vec<ResultColumn> = types
+                .iter()
+                .map(|ty| ResultColumn::empty_for_type(*ty))
+                .collect();
+            for column in &mut columns {
+                column.reserve(chunk_entries.len());
+            }
+            for entry in chunk_entries.iter_mut() {
+                let row = std::mem::take(&mut entry.values);
+                if row.len() != columns.len() {
+                    return Err(Error::TypeError(format!(
+                        "result row has {} values but {} columns were declared",
+                        row.len(),
+                        columns.len()
+                    )));
+                }
+                for (column, value) in columns.iter_mut().zip(row) {
+                    column.append_value(value)?;
+                }
+            }
+            Ok(columns)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut columns: Vec<ResultColumn> = types
+        .iter()
+        .map(|ty| ResultColumn::empty_for_type(*ty))
+        .collect();
+    for column in &mut columns {
+        column.reserve(entries.len());
+    }
+    for chunk in chunk_cols {
+        for (dst, src) in columns.iter_mut().zip(chunk) {
+            merge_result_column(dst, src)?;
+        }
+    }
+    Ok(ResultSet {
+        column_names: plan.output_names(),
+        columns,
+        column_types: types,
+    })
+}
+
+/// Append one chunk column onto its accumulator (same-variant extend).
+fn merge_result_column(dst: &mut ResultColumn, src: ResultColumn) -> Result<()> {
+    match (dst, src) {
+        (ResultColumn::Bool(a), ResultColumn::Bool(b)) => a.extend(b),
+        (ResultColumn::Short(a), ResultColumn::Short(b)) => a.extend(b),
+        (ResultColumn::Int(a), ResultColumn::Int(b)) => a.extend(b),
+        (ResultColumn::Long(a), ResultColumn::Long(b)) => a.extend(b),
+        (ResultColumn::Real(a), ResultColumn::Real(b)) => a.extend(b),
+        (ResultColumn::Float(a), ResultColumn::Float(b)) => a.extend(b),
+        (ResultColumn::Text(a), ResultColumn::Text(b)) => a.extend(b),
+        (ResultColumn::Timestamp(a), ResultColumn::Timestamp(b)) => a.extend(b),
+        (ResultColumn::Numeric(a), ResultColumn::Numeric(b)) => a.extend(b),
+        (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => a.extend(b),
+        _ => {
+            return Err(Error::TypeError(
+                "internal: result column chunk variant mismatch".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Direct typed WINDOW JOIN path
+// ---------------------------------------------------------------------------
+//
+// Covers the common shape (single SYMBOL equality key, plain-column
+// designated timestamps on both sides, plain-column aggregate
+// arguments over integer/float storage columns, base-table right
+// side) without materialising the right side: per-key sequences are
+// located through the partitions' group/parted indexes and read from
+// the borrowed column slices, swept with two cursors per key, in
+// parallel across keys. Anything outside the shape declines (`None`)
+// to the materialised path above, which remains the correctness net
+// for derived/CTE sides, expression arguments, multi-key/global
+// joins, right-side WHERE filters and tombstoned partitions.
+
+/// Owner keeping a borrowed column slice alive (disk: the partition
+/// and its mmap; in-memory: the read guard held by the caller frame —
+/// writers block behind it, so the buffers cannot move).
+#[allow(dead_code)]
+enum WjOwner {
+    Disk(Arc<crate::Partition>),
+    Mem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WjKind {
+    Long,
+    Int,
+    Short,
+    Float,
+    Real,
+}
+
+/// A typed column slice borrowed as (address, len) plus its owner —
+/// the same pattern as the ASOF direct path's `TsData`, so the parts
+/// stay `Sync` for the parallel sweeps.
+struct WjSlice {
+    addr: usize,
+    len: usize,
+    kind: WjKind,
+    _owner: WjOwner,
+}
+
+impl WjSlice {
+    fn i64s(s: &[i64], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Long,
+            _owner: owner,
+        }
+    }
+    fn i32s(s: &[i32], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Int,
+            _owner: owner,
+        }
+    }
+    fn i16s(s: &[i16], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Short,
+            _owner: owner,
+        }
+    }
+    fn f64s(s: &[f64], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Float,
+            _owner: owner,
+        }
+    }
+    fn f32s(s: &[f32], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Real,
+            _owner: owner,
+        }
+    }
+
+    fn is_float(&self) -> bool {
+        matches!(self.kind, WjKind::Float | WjKind::Real)
+    }
+
+    fn as_i64s(&self) -> &[i64] {
+        // SAFETY: addr/len came from a live column slice held by
+        // `owner` (or by the caller's in-memory read guard); the
+        // owner travels with this slice for its whole lifetime and
+        // snapshot storage is read-only for the query's duration.
+        unsafe { std::slice::from_raw_parts(self.addr as *const i64, self.len) }
+    }
+    fn as_i32s(&self) -> &[i32] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const i32, self.len) }
+    }
+    fn as_i16s(&self) -> &[i16] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const i16, self.len) }
+    }
+    fn as_f64s(&self) -> &[f64] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const f64, self.len) }
+    }
+    fn as_f32s(&self) -> &[f32] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const f32, self.len) }
+    }
+
+    /// Integer value at `pos` (`None` on the storage NULL sentinel).
+    fn i128_at(&self, pos: usize) -> Option<i128> {
+        match self.kind {
+            WjKind::Long => {
+                let v = self.as_i64s()[pos];
+                (v != LONG_NULL).then_some(i128::from(v))
+            }
+            WjKind::Int => {
+                let v = self.as_i32s()[pos];
+                (v != i32::MIN).then_some(i128::from(v))
+            }
+            WjKind::Short => {
+                let v = self.as_i16s()[pos];
+                (v != i16::MIN).then_some(i128::from(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// Float value at `pos` (`None` on NaN, the storage NULL).
+    fn f64_at(&self, pos: usize) -> Option<f64> {
+        match self.kind {
+            WjKind::Float => {
+                let v = self.as_f64s()[pos];
+                (!v.is_nan()).then_some(v)
+            }
+            WjKind::Real => {
+                let v = self.as_f32s()[pos];
+                (!v.is_nan()).then_some(f64::from(v))
+            }
+            _ => None,
+        }
+    }
+}
+
+enum WjIndex {
+    Grouped(Arc<crate::attributes::GroupIndex>),
+    Parted(Arc<crate::attributes::PartedIndex>),
+}
+
+struct WjPart {
+    ts: WjSlice,
+    /// Deduped aggregate-argument columns, aligned with the slot list.
+    args: Vec<WjSlice>,
+    index: WjIndex,
+}
+
+/// One contiguous run of a key's right sequence inside a partition.
+enum WjSeg {
+    /// Parted slice: positions `start..start+len`.
+    Contig {
+        part: usize,
+        start: usize,
+        len: usize,
+    },
+    /// Grouped index: `len` row positions at `addr` (owned by `gi`).
+    Gather {
+        part: usize,
+        addr: usize,
+        len: usize,
+        gi: Arc<crate::attributes::GroupIndex>,
+    },
+}
+
+impl WjSeg {
+    fn len(&self) -> usize {
+        match self {
+            WjSeg::Contig { len, .. } | WjSeg::Gather { len, .. } => *len,
+        }
+    }
+    fn loc(&self, within: usize) -> (usize, usize) {
+        match self {
+            WjSeg::Contig { part, start, .. } => (*part, start + within),
+            WjSeg::Gather {
+                part,
+                addr,
+                len,
+                gi,
+            } => {
+                let _keep = gi;
+                // SAFETY: addr/len came from `GroupIndex::positions`
+                // on `gi`, which this segment owns; the index (owned
+                // vec or mmap) lives exactly as long as the segment.
+                let poss = unsafe { std::slice::from_raw_parts(*addr as *const u32, *len) };
+                (*part, poss[within] as usize)
+            }
+        }
+    }
+}
+
+/// Sequential cursor over one key's concatenated segments.
+struct WjCursor<'a> {
+    segs: &'a [WjSeg],
+    seg_i: usize,
+    within: usize,
+}
+
+impl<'a> WjCursor<'a> {
+    fn new(segs: &'a [WjSeg]) -> Self {
+        Self {
+            segs,
+            seg_i: 0,
+            within: 0,
+        }
+    }
+    fn peek_loc(&self) -> Option<(usize, usize)> {
+        self.segs.get(self.seg_i).map(|s| s.loc(self.within))
+    }
+    fn peek_ts(&self, parts: &[WjPart]) -> Option<i64> {
+        self.peek_loc()
+            .map(|(part, pos)| parts[part].ts.as_i64s()[pos])
+    }
+    fn next_loc(&mut self) -> Option<(usize, usize)> {
+        let r = self.peek_loc()?;
+        self.within += 1;
+        if let Some(seg) = self.segs.get(self.seg_i) {
+            if self.within >= seg.len() {
+                self.seg_i += 1;
+                self.within = 0;
+            }
+        }
+        Some(r)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WjVal {
+    I(i128),
+    F(f64),
+}
+
+fn wj_val_cmp(a: WjVal, b: WjVal) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (WjVal::I(x), WjVal::I(y)) => x.cmp(&y),
+        (WjVal::F(x), WjVal::F(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    }
+}
+
+fn wj_value(v: WjVal) -> Value {
+    match v {
+        WjVal::I(x) => Value::Long(i64::try_from(x).unwrap_or(i64::MAX)),
+        WjVal::F(x) => float_value(x),
+    }
+}
+
+/// Which sliding kernel an aggregate compiles to (slot = index into
+/// the deduped argument-column list).
+#[derive(Clone, Copy)]
+enum WjSpec {
+    CountStar,
+    CountArg(usize),
+    SumI(usize),
+    SumF(usize),
+    AvgI(usize),
+    AvgF(usize),
+    MinI(usize),
+    MinF(usize),
+    MaxI(usize),
+    MaxF(usize),
+    FirstI(usize),
+    FirstF(usize),
+    LastI(usize),
+    LastF(usize),
+}
+
+/// Append-only deque over a plain `Vec` with a head index:
+/// `push_back`/`pop_back` are sequential writes (cache-friendly,
+/// unlike a ring buffer's wrapped slots) and `pop_front` just
+/// advances the head, compacting occasionally. Same observable
+/// semantics as the `VecDeque` the kernels used before.
+struct WjDq {
+    buf: Vec<(u32, WjVal)>,
+    head: usize,
+}
+
+impl WjDq {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            head: 0,
+        }
+    }
+    fn front(&self) -> Option<&(u32, WjVal)> {
+        self.buf.get(self.head)
+    }
+    fn back(&self) -> Option<&(u32, WjVal)> {
+        if self.head >= self.buf.len() {
+            None
+        } else {
+            self.buf.last()
+        }
+    }
+    fn push_back(&mut self, v: (u32, WjVal)) {
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        }
+        self.buf.push(v);
+    }
+    fn pop_back(&mut self) -> Option<(u32, WjVal)> {
+        if self.head >= self.buf.len() {
+            return None;
+        }
+        let v = self.buf.pop();
+        if self.buf.len() <= self.head {
+            self.buf.clear();
+            self.head = 0;
+        }
+        v
+    }
+    fn pop_front(&mut self) -> Option<(u32, WjVal)> {
+        let v = *self.buf.get(self.head)?;
+        self.head += 1;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 65_536 && self.head * 2 >= self.buf.len() {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        Some(v)
+    }
+}
+
+enum WjKernel {
+    CountStar(u64),
+    CountArg { slot: usize, n: u64 },
+    SumI { slot: usize, sum: i128, n: u64 },
+    SumF { slot: usize, sum: f64, n: u64 },
+    AvgI { slot: usize, sum: i128, n: u64 },
+    AvgF { slot: usize, sum: f64, n: u64 },
+    MinI { slot: usize, dq: WjDq },
+    MinF { slot: usize, dq: WjDq },
+    MaxI { slot: usize, dq: WjDq },
+    MaxF { slot: usize, dq: WjDq },
+    FirstI { slot: usize, q: WjDq },
+    FirstF { slot: usize, q: WjDq },
+    LastI { slot: usize, q: WjDq },
+    LastF { slot: usize, q: WjDq },
+}
+
+fn wj_fresh(spec: &WjSpec) -> WjKernel {
+    match *spec {
+        WjSpec::CountStar => WjKernel::CountStar(0),
+        WjSpec::CountArg(slot) => WjKernel::CountArg { slot, n: 0 },
+        WjSpec::SumI(slot) => WjKernel::SumI { slot, sum: 0, n: 0 },
+        WjSpec::SumF(slot) => WjKernel::SumF {
+            slot,
+            sum: 0.0,
+            n: 0,
+        },
+        WjSpec::AvgI(slot) => WjKernel::AvgI { slot, sum: 0, n: 0 },
+        WjSpec::AvgF(slot) => WjKernel::AvgF {
+            slot,
+            sum: 0.0,
+            n: 0,
+        },
+        WjSpec::MinI(slot) => WjKernel::MinI {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::MinF(slot) => WjKernel::MinF {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::MaxI(slot) => WjKernel::MaxI {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::MaxF(slot) => WjKernel::MaxF {
+            slot,
+            dq: WjDq::new(),
+        },
+        WjSpec::FirstI(slot) => WjKernel::FirstI {
+            slot,
+            q: WjDq::new(),
+        },
+        WjSpec::FirstF(slot) => WjKernel::FirstF {
+            slot,
+            q: WjDq::new(),
+        },
+        WjSpec::LastI(slot) => WjKernel::LastI {
+            slot,
+            q: WjDq::new(),
+        },
+        WjSpec::LastF(slot) => WjKernel::LastF {
+            slot,
+            q: WjDq::new(),
+        },
+    }
+}
+
+impl WjKernel {
+    fn add(&mut self, seq: u32, vals: &[Option<WjVal>]) -> Result<()> {
+        use std::cmp::Ordering;
+        match self {
+            WjKernel::CountStar(n) => *n += 1,
+            WjKernel::CountArg { slot, n } => {
+                if vals[*slot].is_some() {
+                    *n += 1;
+                }
+            }
+            WjKernel::SumI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_add(x)
+                        .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                    *n += 1;
+                }
+            }
+            WjKernel::SumF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum += x;
+                    *n += 1;
+                }
+            }
+            WjKernel::AvgI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_add(x)
+                        .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                    *n += 1;
+                }
+            }
+            WjKernel::AvgF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum += x;
+                    *n += 1;
+                }
+            }
+            WjKernel::MinI { slot, dq } | WjKernel::MinF { slot, dq } => {
+                if let Some(v) = vals[*slot] {
+                    while let Some(&(_, back)) = dq.back() {
+                        if wj_val_cmp(back, v) == Ordering::Greater {
+                            dq.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    dq.push_back((seq, v));
+                }
+            }
+            WjKernel::MaxI { slot, dq } | WjKernel::MaxF { slot, dq } => {
+                if let Some(v) = vals[*slot] {
+                    while let Some(&(_, back)) = dq.back() {
+                        if wj_val_cmp(back, v) == Ordering::Less {
+                            dq.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    dq.push_back((seq, v));
+                }
+            }
+            WjKernel::FirstI { slot, q } | WjKernel::LastI { slot, q } => {
+                if let Some(v) = vals[*slot] {
+                    q.push_back((seq, v));
+                }
+            }
+            WjKernel::FirstF { slot, q } | WjKernel::LastF { slot, q } => {
+                if let Some(v) = vals[*slot] {
+                    q.push_back((seq, v));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, seq: u32, vals: &[Option<WjVal>]) -> Result<()> {
+        match self {
+            WjKernel::CountStar(n) => *n = n.saturating_sub(1),
+            WjKernel::CountArg { slot, n } => {
+                if vals[*slot].is_some() {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::SumI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_sub(x)
+                        .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::SumF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum -= x;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::AvgI { slot, sum, n } => {
+                if let Some(WjVal::I(x)) = vals[*slot] {
+                    *sum = sum
+                        .checked_sub(x)
+                        .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::AvgF { slot, sum, n } => {
+                if let Some(WjVal::F(x)) = vals[*slot] {
+                    *sum -= x;
+                    *n = n.saturating_sub(1);
+                }
+            }
+            WjKernel::MinI { dq, .. }
+            | WjKernel::MinF { dq, .. }
+            | WjKernel::MaxI { dq, .. }
+            | WjKernel::MaxF { dq, .. } => {
+                if dq.front().map(|&(s, _)| s) == Some(seq) {
+                    dq.pop_front();
+                }
+            }
+            WjKernel::FirstI { q, .. }
+            | WjKernel::FirstF { q, .. }
+            | WjKernel::LastI { q, .. }
+            | WjKernel::LastF { q, .. } => {
+                if q.front().map(|&(s, _)| s) == Some(seq) {
+                    q.pop_front();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, def: &AggregateDef, dict: &SymSnapshot) -> Result<Value> {
+        let kind = match self {
+            WjKernel::CountStar(n) | WjKernel::CountArg { n, .. } => AggKind::Count(*n),
+            WjKernel::SumI { sum, n, .. } => AggKind::SumLong(*sum, *n),
+            WjKernel::SumF { sum, n, .. } => AggKind::SumFloat(*sum, *n),
+            WjKernel::AvgI { sum, n, .. } => AggKind::AvgLong(*sum, *n),
+            WjKernel::AvgF { sum, n, .. } => AggKind::AvgFloat(*sum, *n),
+            WjKernel::MinI { dq, .. } | WjKernel::MinF { dq, .. } => {
+                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)), false)
+            }
+            WjKernel::MaxI { dq, .. } | WjKernel::MaxF { dq, .. } => {
+                AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)), true)
+            }
+            WjKernel::FirstI { q, .. } | WjKernel::FirstF { q, .. } => {
+                AggKind::First(q.front().map(|&(_, v)| wj_value(v)))
+            }
+            WjKernel::LastI { q, .. } | WjKernel::LastF { q, .. } => {
+                AggKind::Last(q.back().map(|&(_, v)| wj_value(v)))
+            }
+        };
+        finalize_agg(&AggState { kind, seen: None }, def, dict)
+    }
+}
+
+/// Sweep one key's left rows (sorted by time) over its right sequence
+/// with three sequential cursors (add-by-`hi`, inside-by-`lo`,
+/// remove-to-segment-start). Mirrors `sweep_window_group` semantics.
+#[allow(clippy::too_many_arguments)]
+fn sweep_wj_key(
+    segs: &[WjSeg],
+    parts: &[WjPart],
+    specs: &[WjSpec],
+    nslots: usize,
+    defs: &[AggregateDef],
+    w: &WindowJoinPlan,
+    lefts: &[(i64, u32)],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<(u32, Vec<Value>)>> {
+    let mut kernels: Vec<WjKernel> = specs.iter().map(wj_fresh).collect();
+    let mut vals: Vec<Option<WjVal>> = vec![None; nslots];
+    let mut add_cur = WjCursor::new(segs);
+    let mut in_cur = WjCursor::new(segs);
+    let mut rem_cur = WjCursor::new(segs);
+    let (mut add_n, mut in_n, mut rem_n) = (0usize, 0usize, 0usize);
+    let mut out: Vec<(u32, Vec<Value>)> = Vec::with_capacity(lefts.len());
+    for (li, &(t, lidx)) in lefts.iter().enumerate() {
+        if li & 8191 == 0 {
+            check_token(cancel)?;
+        }
+        let lo_bound = match w.lo_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MIN,
+        };
+        let hi_bound = match w.hi_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MAX,
+        };
+        while let Some(ts) = add_cur.peek_ts(parts) {
+            if ts > hi_bound {
+                break;
+            }
+            let (part, pos) = add_cur.next_loc().expect("peeked element");
+            for (slot, slice) in parts[part].args.iter().enumerate() {
+                vals[slot] = if slice.is_float() {
+                    slice.f64_at(pos).map(WjVal::F)
+                } else {
+                    slice.i128_at(pos).map(WjVal::I)
+                };
+            }
+            for k in &mut kernels {
+                k.add(add_n as u32, &vals)?;
+            }
+            add_n += 1;
+        }
+        while let Some(ts) = in_cur.peek_ts(parts) {
+            if ts >= lo_bound {
+                break;
+            }
+            in_cur.next_loc();
+            in_n += 1;
+        }
+        let target_l = if w.prevailing && w.lo_offset_ns.is_some() && in_n > 0 {
+            in_n - 1
+        } else {
+            in_n
+        };
+        while rem_n < target_l {
+            let (part, pos) = rem_cur.next_loc().expect("inside element");
+            for (slot, slice) in parts[part].args.iter().enumerate() {
+                vals[slot] = if slice.is_float() {
+                    slice.f64_at(pos).map(WjVal::F)
+                } else {
+                    slice.i128_at(pos).map(WjVal::I)
+                };
+            }
+            for k in &mut kernels {
+                k.remove(rem_n as u32, &vals)?;
+            }
+            rem_n += 1;
+        }
+        let mut row: Vec<Value> = Vec::with_capacity(defs.len());
+        for (k, def) in kernels.iter().zip(defs.iter()) {
+            row.push(k.finalize(def, dict)?);
+        }
+        out.push((lidx, row));
+    }
+    Ok(out)
+}
+
+fn wj_mem_slice(col: &super::catalog::MemColumn, is_float: bool) -> Option<WjSlice> {
+    match (col, is_float) {
+        (super::catalog::MemColumn::Long(v), false) => Some(WjSlice::i64s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Int(v), false) => Some(WjSlice::i32s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Short(v), false) => Some(WjSlice::i16s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Float(v), true) => Some(WjSlice::f64s(v, WjOwner::Mem)),
+        (super::catalog::MemColumn::Real(v), true) => Some(WjSlice::f32s(v, WjOwner::Mem)),
+        _ => None,
+    }
+}
+
+fn wj_disk_slice(
+    cs: ColumnSlice<'_>,
+    is_float: bool,
+    owner: Arc<crate::Partition>,
+) -> Option<WjSlice> {
+    match (cs, is_float) {
+        (ColumnSlice::Long(s), false) => Some(WjSlice::i64s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Int(s), false) => Some(WjSlice::i32s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Short(s), false) => Some(WjSlice::i16s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Float(s), true) => Some(WjSlice::f64s(s, WjOwner::Disk(owner))),
+        (ColumnSlice::Real(s), true) => Some(WjSlice::f32s(s, WjOwner::Disk(owner))),
+        _ => None,
+    }
+}
+
+/// Direct typed WINDOW JOIN over a base-table right side (see the
+/// section comment). `None` declines to the materialised path;
+/// `Some(Err)` propagates a genuine execution error.
+#[allow(clippy::too_many_arguments)]
+fn try_window_join_direct(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    right: &SourcePlan,
+    keys: &[(Expr, Expr)],
+    left_rel: &Relation,
+    lwidth: usize,
+    right_out: &[CombinedColumn],
+    dict: &SymSnapshot,
+    stats: &mut ExecStats,
+) -> Option<Result<Vec<Option<Vec<Value>>>>> {
+    let SourcePlan::Table {
+        name: right_name, ..
+    } = right
+    else {
+        return None;
+    };
+    let w = match plan.source.as_ref().map(|s| s.as_ref()) {
+        Some(SourcePlan::Join {
+            window: Some(w), ..
+        }) => w,
+        _ => return None,
+    };
+    // Inverted bounds decline (the materialised path owns that error).
+    if let (Some(lo), Some(hi)) = (w.lo_offset_ns, w.hi_offset_ns) {
+        if lo > hi {
+            return None;
+        }
+    }
+    if keys.len() != 1 {
+        return None;
+    }
+    let plain = |e: &Expr| match e {
+        Expr::Column { idx, .. } => Some(*idx),
+        _ => None,
+    };
+    let lk = plain(&keys[0].0)?;
+    let rk_combined = plain(&keys[0].1)?;
+    let lt = plain(&w.left_time)?;
+    let rt_combined = plain(&w.right_time)?;
+    if lk >= lwidth || lt >= lwidth || rk_combined < lwidth || rt_combined < lwidth {
+        return None;
+    }
+    let rk = rk_combined - lwidth;
+    let rt = rt_combined - lwidth;
+    if right_out.get(rk).map(|c| c.ty) != Some(SqlType::Symbol)
+        || right_out.get(rt).map(|c| c.ty) != Some(SqlType::Timestamp)
+    {
+        return None;
+    }
+
+    // Aggregate specs + deduped argument slots (plain columns over
+    // integer/float storage only; everything else declines).
+    let mut slots: Vec<(usize, bool)> = Vec::new();
+    let mut specs: Vec<WjSpec> = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        if def.distinct {
+            return None;
+        }
+        let arg_slot =
+            |def: &AggregateDef, slots: &mut Vec<(usize, bool)>| -> Option<(usize, bool)> {
+                let local = plain(def.arg.as_ref()?)?.checked_sub(lwidth)?;
+                let is_float = match right_out.get(local)?.ty {
+                    SqlType::Float | SqlType::Real => true,
+                    SqlType::Short | SqlType::Int | SqlType::Long => false,
+                    _ => return None,
+                };
+                let slot = match slots.iter().position(|&(l, f)| l == local && f == is_float) {
+                    Some(s) => s,
+                    None => {
+                        slots.push((local, is_float));
+                        slots.len() - 1
+                    }
+                };
+                Some((slot, is_float))
+            };
+        match def.func {
+            AggFunc::Count => {
+                if def.star {
+                    specs.push(WjSpec::CountStar);
+                } else {
+                    let (slot, _) = arg_slot(def, &mut slots)?;
+                    specs.push(WjSpec::CountArg(slot));
+                }
+            }
+            AggFunc::Sum => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                if matches!(def.ty, SqlType::Float | SqlType::Real) {
+                    if !is_float {
+                        return None;
+                    }
+                    specs.push(WjSpec::SumF(slot));
+                } else {
+                    if is_float {
+                        return None;
+                    }
+                    specs.push(WjSpec::SumI(slot));
+                }
+            }
+            AggFunc::Avg => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::AvgF(slot)
+                } else {
+                    WjSpec::AvgI(slot)
+                });
+            }
+            AggFunc::Min => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::MinF(slot)
+                } else {
+                    WjSpec::MinI(slot)
+                });
+            }
+            AggFunc::Max => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::MaxF(slot)
+                } else {
+                    WjSpec::MaxI(slot)
+                });
+            }
+            AggFunc::First => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::FirstF(slot)
+                } else {
+                    WjSpec::FirstI(slot)
+                });
+            }
+            AggFunc::Last => {
+                let (slot, is_float) = arg_slot(def, &mut slots)?;
+                specs.push(if is_float {
+                    WjSpec::LastF(slot)
+                } else {
+                    WjSpec::LastI(slot)
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    let handle = match engine.lookup_table(right_name) {
+        Ok(h) => h,
+        Err(_) => return None,
+    };
+    if handle.designated_ts_index() != Some(rt) {
+        return None;
+    }
+    let schema = handle.schema().to_vec();
+    let time_name = schema.get(rt)?.name.clone();
+    if schema[rt].ty != ColumnType::Timestamp {
+        return None;
+    }
+    let key_name = schema.get(rk)?.name.clone();
+    if schema[rk].ty != ColumnType::Symbol {
+        return None;
+    }
+    for &(local, is_float) in &slots {
+        let ok = match schema.get(local).map(|c| c.ty) {
+            Some(ColumnType::Long | ColumnType::Int | ColumnType::Short) => !is_float,
+            Some(ColumnType::Float | ColumnType::Real) => is_float,
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    if dict.len() > (1 << 22) || left_rel.len > u32::MAX as usize {
+        return None;
+    }
+
+    // Left key/time columns as raw typed vectors.
+    let key_col: &[u32] = match left_rel.cols.get(lk) {
+        Some(RelCol::Symbol(v)) if v.len() == left_rel.len => v,
+        _ => return None,
+    };
+    enum TimeCol<'a> {
+        Ts(&'a [i64]),
+        Long(&'a [i64]),
+    }
+    let time_col = match left_rel.cols.get(lt) {
+        Some(RelCol::Timestamp(v)) if v.len() == left_rel.len => TimeCol::Ts(v),
+        Some(RelCol::Long(v)) if v.len() == left_rel.len => TimeCol::Long(v),
+        _ => return None,
+    };
+    let left_time_at = |i: usize| -> Option<i64> {
+        let v = match &time_col {
+            TimeCol::Ts(v) | TimeCol::Long(v) => v[i],
+        };
+        (v != i64::MIN).then_some(v)
+    };
+
+    // Right partitions as borrowed slices + indexes.
+    let dates = match handle.list_dates() {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let mem_guard;
+    let mut parts: Vec<WjPart> = Vec::new();
+    if handle.is_in_memory() {
+        mem_guard = handle.mem_guard();
+        let guard = mem_guard.as_ref()?;
+        for date in &dates {
+            let Some(columns) = guard.get(date) else {
+                continue;
+            };
+            let ts_vec = match columns.get(rt) {
+                Some(super::catalog::MemColumn::Timestamp(v)) => v,
+                _ => return None,
+            };
+            let rows = ts_vec.len();
+            if ts_vec.contains(&TIMESTAMP_NULL) {
+                return None;
+            }
+            let sorted_whole = handle.mem_sorted_flag(*date);
+            let pi = if !sorted_whole {
+                match (handle.cluster_col_idx(), handle.parted_index_for(*date)) {
+                    (Some(cidx), Ok(Some(pi)))
+                        if Some(cidx) == Some(rk) && pi.body_rows() == rows =>
+                    {
+                        Some(pi)
+                    }
+                    (_, Err(_)) => return None,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if !sorted_whole && pi.is_none() {
+                return None;
+            }
+            let index = if let Some(pi) = pi {
+                WjIndex::Parted(pi)
+            } else {
+                let gi = match columns.get(rk) {
+                    Some(super::catalog::MemColumn::Symbol(symbols)) => {
+                        handle.mem_group_index(*date, rk, symbols)
+                    }
+                    _ => return None,
+                }?;
+                WjIndex::Grouped(gi)
+            };
+            let mut arg_slices: Vec<WjSlice> = Vec::with_capacity(slots.len());
+            for &(local, is_float) in &slots {
+                let s = wj_mem_slice(columns.get(local)?, is_float)?;
+                if s.len < rows {
+                    return None;
+                }
+                arg_slices.push(s);
+            }
+            parts.push(WjPart {
+                ts: WjSlice::i64s(ts_vec, WjOwner::Mem),
+                args: arg_slices,
+                index,
+            });
+        }
+    } else {
+        mem_guard = None;
+        for snap in handle.disk_snapshots_grouped(&dates) {
+            let snap = match snap {
+                Ok(s) => s,
+                Err(_) => return None,
+            };
+            // Tombstoned rows are invisible to the direct path (the
+            // grouped/parted indexes address physical rows).
+            if snap
+                .deleted
+                .as_ref()
+                .is_some_and(|d| d.any_deleted_in(0..snap.row_count))
+            {
+                return None;
+            }
+            let part = &snap.partition;
+            let rows = match part.row_count() {
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            let sorted_whole = match part.sorted_attr(&time_name) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let pi = if !sorted_whole {
+                match part.parted_index(&key_name) {
+                    Ok(Some(pi)) if pi.body_rows() == rows => Some(pi),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if !sorted_whole && pi.is_none() {
+                return None;
+            }
+            let index = if let Some(pi) = pi {
+                WjIndex::Parted(pi)
+            } else {
+                match part.group_index(&key_name) {
+                    Ok(gi) => WjIndex::Grouped(gi),
+                    Err(_) => return None,
+                }
+            };
+            let ts_full = match part.timestamp_column(&time_name) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            if ts_full.len() < rows {
+                return None;
+            }
+            if ts_full[..rows].contains(&TIMESTAMP_NULL) {
+                return None;
+            }
+            let mut arg_slices: Vec<WjSlice> = Vec::with_capacity(slots.len());
+            for &(local, is_float) in &slots {
+                let cs = match part.column(&schema[local].name) {
+                    Ok(c) => c,
+                    Err(_) => return None,
+                };
+                let s = wj_disk_slice(cs, is_float, Arc::clone(part))?;
+                if s.len < rows {
+                    return None;
+                }
+                arg_slices.push(s);
+            }
+            parts.push(WjPart {
+                ts: WjSlice::i64s(&ts_full[..rows], WjOwner::Disk(Arc::clone(part))),
+                args: arg_slices,
+                index,
+            });
+        }
+    }
+    let _ = &mem_guard;
+
+    // Group valid left rows by symbol id (counting scatter; rows
+    // arrive in left-relation order within each key).
+    let dict_len = dict.len();
+    let n = left_rel.len;
+    let mut counts: Vec<u32> = vec![0; dict_len];
+    for (i, &sid) in key_col.iter().enumerate() {
+        if sid == SYMBOL_NULL {
+            continue;
+        }
+        if left_time_at(i).is_none() {
+            continue;
+        }
+        let c = counts.get_mut(sid as usize)?;
+        *c += 1;
+    }
+    let mut offsets: Vec<usize> = Vec::with_capacity(dict_len + 1);
+    let mut total = 0usize;
+    for &c in &counts {
+        offsets.push(total);
+        total += c as usize;
+    }
+    offsets.push(total);
+    let mut flat: Vec<(i64, u32)> = vec![(0, 0); total];
+    let mut cursor: Vec<usize> = offsets[..dict_len].to_vec();
+    for (i, &sid) in key_col.iter().enumerate() {
+        if sid == SYMBOL_NULL {
+            continue;
+        }
+        let Some(t) = left_time_at(i) else {
+            continue;
+        };
+        let at = cursor[sid as usize];
+        flat[at] = (t, i as u32);
+        cursor[sid as usize] += 1;
+    }
+    let distinct: Vec<u32> = counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(s, _)| s as u32)
+        .collect();
+
+    // Sweep each key in parallel; results are per left row, so the
+    // thread count cannot change them.
+    let cancel_token = stats.cancel_token.clone();
+    let defs: &[AggregateDef] = &plan.aggregates;
+    let nslots = slots.len();
+    let per_key: Vec<Vec<(u32, Vec<Value>)>> = match distinct
+        .par_iter()
+        .map(|&sid| -> Result<Vec<(u32, Vec<Value>)>> {
+            let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
+            let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
+            for (pi, part) in parts.iter().enumerate() {
+                match &part.index {
+                    WjIndex::Grouped(gi) => {
+                        let poss = gi.positions(sid);
+                        if !poss.is_empty() {
+                            segs.push(WjSeg::Gather {
+                                part: pi,
+                                addr: poss.as_ptr() as usize,
+                                len: poss.len(),
+                                gi: Arc::clone(gi),
+                            });
+                        }
+                    }
+                    WjIndex::Parted(pi2) => {
+                        let r = pi2.slice(sid);
+                        if !r.is_empty() {
+                            segs.push(WjSeg::Contig {
+                                part: pi,
+                                start: r.start,
+                                len: r.end - r.start,
+                            });
+                        }
+                    }
+                }
+            }
+            if seg_slice.windows(2).all(|w| w[0].0 <= w[1].0) {
+                sweep_wj_key(
+                    &segs,
+                    &parts,
+                    &specs,
+                    nslots,
+                    defs,
+                    w,
+                    seg_slice,
+                    dict,
+                    cancel_token.as_deref(),
+                )
+            } else {
+                let mut owned: Vec<(i64, u32)> = seg_slice.to_vec();
+                owned.sort_unstable();
+                sweep_wj_key(
+                    &segs,
+                    &parts,
+                    &specs,
+                    nslots,
+                    defs,
+                    w,
+                    &owned,
+                    dict,
+                    cancel_token.as_deref(),
+                )
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+    {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut agg_results: Vec<Option<Vec<Value>>> = vec![None; n];
+    for res in per_key {
+        for (li, vals) in res {
+            agg_results[li as usize] = Some(vals);
+        }
+    }
+    Some(Ok(agg_results))
 }
 
 /// Direct ASOF path over a base-table right side: per left row, binary
