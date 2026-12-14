@@ -65,7 +65,8 @@ query message. Supported:
   [DEFAULT <literal>]`, `DROP COLUMN`, `RENAME TO`,
   `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
   `ALTER COLUMN <col> SET/DROP DEFAULT`; multiple comma-separated
-  actions in one statement are applied together)
+  actions in one statement are applied together),
+  `COMPRESS TABLE <t> [FOR DATE '...']` (see below)
 - `INSERT ... VALUES` (single- or multi-row, optional column list,
   bare `DEFAULT` cells and `DEFAULT VALUES`), `INSERT ... SELECT`, and
   `INSERT ... RETURNING`; `DELETE ... RETURNING` is supported too
@@ -167,7 +168,9 @@ NULL); `SMALLINT`/`INT2` (2 B), `INTEGER`/`INT`/`INT4` (4 B),
 `NUMERIC`/`DECIMAL(p,s)` (exact decimal: 8 B for `p ≤ 18`, 16 B for
 `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained);
 `TIMESTAMP` (8 B); and `SYMBOL`/`VARCHAR`/`TEXT`
-(4 B dictionary-encoded symbols surfaced as text). Writing a type's
+(4 B dictionary-encoded symbols surfaced as text). Because the shared
+dictionary is one symbol per line, values containing `\n` or `\r` are
+rejected (SQLSTATE `22023`), including quoted newlines in CSV. Writing a type's
 minimum value into a column is an overflow error (`22003`), not a
 silent NULL. Every legal PostgreSQL typmod is accepted:
 `1 ≤ p ≤ 1000` and `-1000 ≤ s ≤ 1000`; out-of-range typmods are
@@ -177,6 +180,16 @@ pseudo-types expanding to the matching integer column plus a
 server-side sequence (next value on omitted columns, explicit values
 do not advance it, implicitly `NOT NULL`); they are refused in Raft
 mode and cannot be added with `ALTER TABLE`.
+
+**`COMPRESS TABLE`** encodes a partition's columns into an immutable
+compressed generation (`docs/design/COMPRESSION.md`). It requires a
+*closed* partition: `SEAL TABLE` is not enough, and only the Rust library
+API `Table::close_partition` writes the `.closed` marker — there is no
+`CLOSE TABLE` SQL statement. A SQL-only client therefore cannot currently
+compress its own data; the statement fails with `0A000` ("COMPRESS TABLE
+requires a closed partition …; close the partition first"). Compressed
+reads are transparent and survive a restart; repeated `COMPRESS TABLE` is
+a no-op.
 
 The first `TIMESTAMP` column is the designated time column:
 rows are routed to daily partitions by its date, and a `NULL` there is

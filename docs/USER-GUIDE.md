@@ -404,6 +404,12 @@ value on any write path is rejected with `22003` rather than silently
 turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
 full rationale, the replication protocol v4 bump, and the executor notes.
 
+`SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
+dictionary, so a value containing a newline or carriage return is refused
+with `22023` ("invalid symbol") — including a quoted newline inside a CSV
+field. The CSV parser still handles quoted embedded newlines correctly; it
+is the symbol storage format that rejects the value.
+
 ## Altering a table
 
 `ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
@@ -502,10 +508,8 @@ SELECT COUNT(*) FROM cp;
 [(0,)]
 ```
 
-One behaviour differs from PostgreSQL:
-
-- A zero-row `COPY ... TO STDOUT` with header/binary framing can
-  report a row count off by one in its tag.
+A zero-row `COPY ... TO STDOUT` still emits the CSV header or binary
+signature/trailer framing (as PostgreSQL does) and reports `COPY 0`.
 
 Python COPY examples are in [Connecting with Python](#connecting-with-python-psycopg-3).
 
@@ -1038,6 +1042,32 @@ let bars = db.table("bars")?;
 bars.close_partition(Date::new(2026, 12, 11)?)?;
 ```
 
+#### Compressing partitions (`COMPRESS TABLE`)
+
+`COMPRESS TABLE <t> [FOR DATE 'YYYY-MM-DD']` rewrites a partition's columns
+into an immutable compressed generation (`docs/design/COMPRESSION.md`).
+Queries read it transparently and results are byte-identical to the raw
+generation, across restarts. The statement returns a `COMPRESS TABLE` tag;
+re-running it on an already-compressed partition leaves the data unchanged.
+
+The catch for a SQL-only user: compression requires a **closed** partition,
+and `SEAL TABLE` does not close one. Only the Rust API
+`Table::close_partition` writes the `.closed` marker, and there is no
+`CLOSE TABLE` SQL statement. Running `SEAL TABLE` and then `COMPRESS TABLE`
+from psql/psycopg therefore fails with:
+
+```text
+0A000: unsupported SQL: COMPRESS TABLE requires a closed partition
+(<data-dir>/<date>/<table> has no .closed marker); close the partition first
+```
+
+`SEAL TABLE` alone is not a substitute. Compressing a partition that is
+still open is refused deliberately: an open (or merely sealed) partition
+can still accept late rows, and a compressed generation cannot be
+appended to. Until a SQL `CLOSE` (or an automatic seal-then-compress sweep)
+exists, compressing a table requires the library API with the server
+stopped, as in `examples/combo_seed.rs`.
+
 On disk, a sealed clustered partition keeps `.schema`/`.attrs`/`.closed`
 at the partition root, a `CURRENT` generation pointer, and the column
 files plus per-symbol `.parted` indexes inside `gen-NNNNNN/` — see
@@ -1351,8 +1381,8 @@ each verified against the code/tests on this branch:
   `timestamp`. A bare `INTERVAL '1 day'` expression (without a timestamp
   operand) is still unsupported (`0A000`).
 - **COPY deviations:** `ENCODING` accepts only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
-  `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported, and a
-  possible off-by-one tag count on zero-row `COPY TO` with framing.
+  `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported. A zero-row
+  `COPY TO` still emits header/binary framing and reports `COPY 0`.
 - **Statement timeout / cancel are cooperative** (SQLSTATE `57014`):
   checked at chunk granularity, so a very long uninterruptible segment
   finishes first; a write already past its log/propose point always
