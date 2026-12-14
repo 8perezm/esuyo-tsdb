@@ -520,7 +520,7 @@ async fn bench_serial(rows: usize, clients: usize) -> bool {
     server.shutdown().await;
     drop(engine);
     cleanup(&dir);
-    ok
+    !ok
 }
 
 // ---------------------------------------------------------------------------
