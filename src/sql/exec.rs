@@ -2217,6 +2217,9 @@ pub(crate) fn empty_column(ty: ColumnType) -> ColumnData {
 /// tier from the typmod (precision ≤ 18 → 8-byte coefficients).
 pub(crate) fn empty_column_for_def(def: &ColumnDef) -> ColumnData {
     if def.ty == ColumnType::Numeric {
+        if def.is_variable_numeric() {
+            return ColumnData::NumericVar(Vec::new());
+        }
         return match def.precision() {
             Some(p) if p >= 19 => ColumnData::Numeric16(Vec::new()),
             _ => ColumnData::Numeric8(Vec::new()),
@@ -2444,12 +2447,23 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
         // tier, documented deviation).
         (ColumnType::Numeric, ColumnData::Numeric8(out)) => push_numeric8(out, def, v)?,
         (ColumnType::Numeric, ColumnData::Numeric16(out)) => push_numeric16(out, def, v)?,
-        (ColumnType::Numeric, _) => {
-            return Err(Error::Unsupported(format!(
-                "cannot insert into NUMERIC column {:?} (variable tier, task N6)",
-                def.name
-            )))
-        }
+        // Variable tier (p > 38 / unconstrained): keep the exact value.
+        // A constrained column applies its typmod (round to scale,
+        // check |coeff| < 10^p) and rejects specials like PG; an
+        // unconstrained column stores NaN/±Infinity as-is.
+        (ColumnType::Numeric, ColumnData::NumericVar(out)) => match raw_to_decimal(v)? {
+            None => out.push(None),
+            Some(d) => {
+                if let Some(p) = def.precision() {
+                    if d.is_special() {
+                        return Err(Error::Overflow("numeric field overflow".into()));
+                    }
+                    out.push(Some(d.apply_precision_scale(Some(p), def.scale())?));
+                } else {
+                    out.push(Some(d));
+                }
+            }
+        },
         _ => {
             return Err(Error::TypeError(format!(
                 "internal: column {:?} type mismatch in typed ingest",
@@ -2473,6 +2487,7 @@ fn column_len(col: &ColumnData) -> usize {
         ColumnData::Timestamp(v) => v.len(),
         ColumnData::Numeric8(v) => v.len(),
         ColumnData::Numeric16(v) => v.len(),
+        ColumnData::NumericVar(v) => v.len(),
     }
 }
 
@@ -2489,6 +2504,7 @@ fn truncate_column(col: &mut ColumnData, len: usize) {
         ColumnData::Timestamp(v) => v.truncate(len),
         ColumnData::Numeric8(v) => v.truncate(len),
         ColumnData::Numeric16(v) => v.truncate(len),
+        ColumnData::NumericVar(v) => v.truncate(len),
     }
 }
 
@@ -3199,6 +3215,14 @@ fn copy_row_bytes(columns: &[ColumnData], row: usize) -> usize {
             | ColumnData::Timestamp(_)
             | ColumnData::Numeric8(_) => 8,
             ColumnData::Numeric16(_) => 16,
+            // WAL tag (1) + blob length (4) + var-blob bytes; 0 means
+            // NULL (a real record is at least one byte).
+            ColumnData::NumericVar(v) => {
+                5 + v
+                    .get(row)
+                    .and_then(|d| d.as_ref())
+                    .map_or(0, |d| d.to_var_blob().len())
+            }
             ColumnData::Int(_) | ColumnData::Real(_) | ColumnData::Symbol(_) => 4,
             ColumnData::SymbolStr(v) => match v.get(row) {
                 Some(Some(s)) => 5 + s.len(),
@@ -3231,6 +3255,9 @@ fn slice_columns_range(columns: &[ColumnData], start: usize, end: usize) -> Vec<
             }
             ColumnData::Numeric16(v) => {
                 ColumnData::Numeric16(v.get(start..end).unwrap_or(&[]).to_vec())
+            }
+            ColumnData::NumericVar(v) => {
+                ColumnData::NumericVar(v.get(start..end).unwrap_or(&[]).to_vec())
             }
         })
         .collect()
@@ -4365,6 +4392,7 @@ fn insert_returning_result(
                 coeff: v,
                 scale: i32::from(def.scale()),
             }),
+            ColumnData::NumericVar(v) => ChunkCol::Numeric(v),
         }));
     }
     let chunk = ChunkView {
@@ -10896,6 +10924,14 @@ fn vector_to_result_column(
         ),
         Vector::NumericVec(s) => ResultColumn::Numeric(s.clone()),
         Vector::NumericOptSlice(s) => ResultColumn::Numeric(s.to_vec()),
+        Vector::NumericVar { .. } => ResultColumn::Numeric(
+            (0..len)
+                .map(|i| match v.get_scalar(i, dict) {
+                    ScalarRef::Decimal(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect(),
+        ),
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
@@ -15500,7 +15536,9 @@ fn parted_direct_agg(
         Some(ColumnSlice::Short(v)) => RunView::S(sub(v, range)),
         Some(ColumnSlice::Int(v)) => RunView::I32(sub(v, range)),
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
-        Some(ColumnSlice::Numeric8 { .. }) | Some(ColumnSlice::Numeric16 { .. }) => RunView::None,
+        Some(ColumnSlice::Numeric8 { .. })
+        | Some(ColumnSlice::Numeric16 { .. })
+        | Some(ColumnSlice::NumericVar { .. }) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -17161,6 +17199,8 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
             coeff.as_ptr().cast::<u8>(),
             std::mem::size_of::<i128>(),
         ),
+        // No zero-copy stride: prefetch is a no-op for the var tier.
+        ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
     };
     if pos < len {
         // SAFETY: `pos` is in bounds for the borrowed slice, so
@@ -18398,6 +18438,16 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
     Ok(())
 }
 
+/// Decode one row of a variable numeric offset-pair slice (design §5.4).
+fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
+    let lo = *offsets.get(i)?;
+    let hi = *offsets.get(i + 1)?;
+    if lo == hi {
+        return None;
+    }
+    Decimal::from_var_blob(blob.get(lo as usize..hi as usize)?).ok()
+}
+
 /// Append the kept rows of one storage slice to a relation column.
 fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[bool]>) {
     let n = match slice {
@@ -18411,6 +18461,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
         ColumnSlice::Timestamp(v) => v.len(),
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
+        ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
     match (&mut *col, slice) {
@@ -18490,6 +18541,14 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
             for (i, &x) in coeff.iter().enumerate() {
                 if keep_all || m.get(i).copied().unwrap_or(false) {
                     out.push((x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale)));
+                }
+            }
+        }
+        (RelCol::Numeric(out), ColumnSlice::NumericVar { offsets, blob }) => {
+            let m = mask.unwrap_or(&[]);
+            for i in 0..offsets.len().saturating_sub(1) {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(var_decimal_at(offsets, blob, i));
                 }
             }
         }
@@ -18788,6 +18847,9 @@ fn materialize_table(
                                 coeff,
                                 scale: *scale,
                             })
+                        }
+                        ColumnSlice::NumericVar { offsets, blob } => {
+                            ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
                     });
                 }
@@ -20188,6 +20250,12 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 })
                 .collect(),
         ),
+        ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
+            positions
+                .iter()
+                .map(|&i| var_decimal_at(offsets, blob, i as usize))
+                .collect(),
+        ),
     }
 }
 
@@ -20269,6 +20337,11 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
             coeff[..n.min(coeff.len())]
                 .iter()
                 .map(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale)))
+                .collect(),
+        ),
+        ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
+            (0..n.min(offsets.len().saturating_sub(1)))
+                .map(|i| var_decimal_at(offsets, blob, i))
                 .collect(),
         ),
     }
@@ -25224,5 +25297,65 @@ mod tests {
             vec![1, 3, 4],
             "restored backup keeps the deletion (§14.1)"
         );
+    }
+
+    /// N6: unconstrained `numeric` columns accept wide finite values
+    /// and specials through DDL → INSERT → SELECT, aggregate over the
+    /// finite rows, and survive a reopen. A constrained p>38 column
+    /// keeps its value but rejects specials (SQLSTATE 22003).
+    #[test]
+    fn numeric_var_unconstrained_ddl_insert_select_aggregate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let engine = crate::Engine::open(dir.path()).expect("engine");
+            engine
+                .execute("CREATE TABLE nums (ts TIMESTAMP, n NUMERIC)")
+                .expect("create unconstrained numeric");
+            engine
+                .execute(
+                    "INSERT INTO nums VALUES \
+                     ('2026-12-11 10:00:00', 1.25), \
+                     ('2026-12-11 10:00:01', NULL), \
+                     ('2026-12-11 10:00:02', 2.75), \
+                     ('2026-12-11 10:00:03', 'NaN'), \
+                     ('2026-12-11 10:00:04', 'Infinity')",
+                )
+                .expect("insert var numeric values");
+            let rows = tomb_text(&engine, "SELECT n FROM nums ORDER BY ts");
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[0][0].as_deref(), Some("1.25"));
+            assert_eq!(rows[1][0], None, "SQL NULL stays NULL");
+            assert_eq!(rows[2][0].as_deref(), Some("2.75"));
+            assert_eq!(rows[3][0].as_deref(), Some("NaN"));
+            assert_eq!(rows[4][0].as_deref(), Some("Infinity"));
+            let sum = tomb_text(&engine, "SELECT SUM(n) FROM nums WHERE n < 10");
+            assert!(
+                sum[0][0].as_deref().is_some_and(|s| s.starts_with("4")),
+                "finite sum must be 4.00, got {sum:?}"
+            );
+
+            engine
+                .execute("CREATE TABLE wide (ts TIMESTAMP, n NUMERIC(60,3))")
+                .expect("create p>38 numeric");
+            let wide_text = format!("{}.125", "9".repeat(50));
+            engine
+                .execute(&format!(
+                    "INSERT INTO wide VALUES ('2026-12-11 10:00:00', '{wide_text}')"
+                ))
+                .expect("insert wide value");
+            let got = tomb_text(&engine, "SELECT n FROM wide");
+            assert_eq!(got[0][0].as_deref(), Some(wide_text.as_str()));
+            assert!(
+                engine
+                    .execute("INSERT INTO wide VALUES ('2026-12-11 10:00:01', 'NaN')")
+                    .is_err(),
+                "constrained numeric must reject specials"
+            );
+        }
+        // Reopen: variable columns decode from the offset-pair files.
+        let engine = crate::Engine::open(dir.path()).expect("reopen");
+        let rows = tomb_text(&engine, "SELECT n FROM nums ORDER BY ts");
+        assert_eq!(rows[3][0].as_deref(), Some("NaN"));
+        assert_eq!(rows[4][0].as_deref(), Some("Infinity"));
     }
 }

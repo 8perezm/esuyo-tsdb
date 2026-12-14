@@ -1054,17 +1054,17 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
     let storage = resolve_storage_dir(partition_root);
     let mut min = usize::MAX;
     for def in schema {
-        // Variable-tier numeric (width 0, task N6): no fixed-width
-        // row derivation exists yet; report 0 rows.
-        if def.width() == 0 {
-            return 0;
-        }
-        match fs::metadata(storage.join(&def.name)) {
+        let count = match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
-                min = min.min((meta.len() / def.width() as u64) as usize);
+                if def.is_variable_numeric() {
+                    var_rows_and_partial(meta.len()).0
+                } else {
+                    (meta.len() / def.width() as u64) as usize
+                }
             }
             Err(_) => return 0,
-        }
+        };
+        min = min.min(count);
     }
     if min == usize::MAX {
         0
@@ -1090,27 +1090,59 @@ pub fn truncate_partition_tail(
     if !partition_root.is_dir() {
         return Ok(0);
     }
-    for def in schema {
-        def.require_fixed_width()?;
-    }
     let storage = resolve_storage_dir(partition_root);
     let mut actual = usize::MAX;
     for def in schema {
-        match fs::metadata(storage.join(&def.name)) {
-            Ok(meta) => actual = actual.min((meta.len() / def.width() as u64) as usize),
-            Err(_) => actual = 0,
-        }
+        let count = match fs::metadata(storage.join(&def.name)) {
+            Ok(meta) => {
+                if def.is_variable_numeric() {
+                    var_rows_and_partial(meta.len()).0
+                } else {
+                    (meta.len() / def.width() as u64) as usize
+                }
+            }
+            Err(_) => 0,
+        };
+        actual = actual.min(count);
     }
     let actual = if actual == usize::MAX { 0 } else { actual };
     let keep = (keep_rows as usize).min(actual);
     for def in schema {
         let file_path = storage.join(&def.name);
-        let desired = keep_rows.saturating_mul(def.width() as u64);
-        if let Ok(meta) = fs::metadata(&file_path) {
-            if meta.len() > desired {
-                let file = OpenOptions::new().write(true).open(&file_path)?;
-                file.set_len(desired)?;
-                file.sync_all()?;
+        if def.is_variable_numeric() {
+            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                &file_path.to_string_lossy(),
+            ));
+            let desired = keep_rows.saturating_add(1).saturating_mul(8);
+            if let Ok(meta) = fs::metadata(&file_path) {
+                if meta.len() > desired {
+                    let file = OpenOptions::new().write(true).open(&file_path)?;
+                    file.set_len(desired)?;
+                    file.sync_all()?;
+                }
+                // Trim the blob to the surviving prefix. Read the
+                // offset from the (possibly just-truncated) file
+                // before making the blob durable.
+                let rows = var_rows_and_partial(meta.len()).0;
+                let cut = (keep_rows as usize).min(rows) as u64;
+                if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, cut) {
+                    if let Ok(bmeta) = fs::metadata(&blob_path) {
+                        if bmeta.len() > blob_len {
+                            let file = OpenOptions::new().write(true).open(&blob_path)?;
+                            file.set_len(blob_len)?;
+                            file.sync_all()?;
+                        }
+                    }
+                }
+            }
+        } else {
+            let desired = keep_rows.saturating_mul(def.width() as u64);
+            if let Ok(meta) = fs::metadata(&file_path) {
+                if meta.len() > desired {
+                    let file = OpenOptions::new().write(true).open(&file_path)?;
+                    file.set_len(desired)?;
+                    file.sync_all()?;
+                }
             }
         }
     }
@@ -1178,9 +1210,6 @@ pub(crate) fn publish_new_partition(
     schema: &[ColumnDef],
     expected_rows: u64,
 ) -> Result<usize> {
-    for def in schema {
-        def.require_fixed_width()?;
-    }
     let staging = partition_root.join(copy_tmp_dir_name(txid));
     if staging.is_dir() {
         // fsync staging files + dir before the rename (followers
@@ -1191,6 +1220,12 @@ pub(crate) fn publish_new_partition(
                 // rename+flip over unstable bytes and later
                 // hard-fail recovery with a wrong diagnosis.
                 staging_sync_all(&f)?;
+            }
+            if def.is_variable_numeric() {
+                let blob_name = crate::types::var_blob_file_name(&def.name);
+                if let Ok(f) = File::open(staging.join(&blob_name)) {
+                    staging_sync_all(&f)?;
+                }
             }
         }
         sync_dir(&staging)?;
@@ -1225,7 +1260,14 @@ pub(crate) fn publish_new_partition(
                 let mut rows = usize::MAX;
                 for def in schema {
                     match fs::metadata(path.join(&def.name)) {
-                        Ok(meta) => rows = rows.min((meta.len() / def.width() as u64) as usize),
+                        Ok(meta) => {
+                            let count = if def.is_variable_numeric() {
+                                var_rows_and_partial(meta.len()).0
+                            } else {
+                                (meta.len() / def.width() as u64) as usize
+                            };
+                            rows = rows.min(count);
+                        }
                         Err(_) => {
                             rows = 0;
                             break;
@@ -1385,6 +1427,158 @@ fn write_merged_ts_sorted(partition_root: &Path, schema: &[ColumnDef], sorted: b
     attributes::write_attrs_atomic(partition_root, &flags)
 }
 
+/// Decode a little-endian `u64` offsets file into a `Vec`. A missing
+/// file is an empty column. A torn (non-multiple-of-8) file is corrupt.
+fn read_var_offsets(path: &Path) -> Result<Vec<u64>> {
+    let raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if !raw.len().is_multiple_of(8) {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var offsets length {} is not a multiple of 8",
+            path.display(),
+            raw.len()
+        )));
+    }
+    Ok(raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect())
+}
+
+/// Overwrite-in-place merge of a variable numeric segment (offsets +
+/// blob pair) into a live column holding `start_row` rows. The new
+/// blob is spliced between the head and tail record bytes and all
+/// offsets after the insert are rebased, so offsets stay monotonic.
+/// Idempotent: a segment already merged is left untouched.
+fn merge_var_segment_in_place(
+    partition_root: &Path,
+    storage: &Path,
+    def: &ColumnDef,
+    txid: u64,
+    start_row: u64,
+    row_count: u64,
+    sync_live: bool,
+) -> Result<()> {
+    use std::io::Write;
+    let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+    let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
+        &seg_path.to_string_lossy(),
+    ));
+    let live_path = storage.join(&def.name);
+    let live_blob = PathBuf::from(crate::types::var_blob_file_name(
+        &live_path.to_string_lossy(),
+    ));
+
+    let want_seg = column_segment_len(def, row_count);
+    let seg_len = fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0);
+    if seg_len != want_seg {
+        return Err(Error::CorruptColumnFile(format!(
+            "segment file {} has {seg_len} bytes, expected {want_seg}",
+            seg_path.display()
+        )));
+    }
+    let seg_offsets = read_var_offsets(&seg_path)?;
+    if seg_offsets.first() != Some(&0) || seg_offsets.len() as u64 != row_count.saturating_add(1) {
+        return Err(Error::CorruptColumnFile(format!(
+            "segment file {} has invalid numeric-var offsets",
+            seg_path.display()
+        )));
+    }
+    let seg_blob_bytes = fs::read(&seg_blob)?;
+    let seg_blob_len = seg_blob_bytes.len() as u64;
+    if seg_offsets.last() != Some(&seg_blob_len) {
+        return Err(Error::CorruptColumnFile(format!(
+            "segment blob {} length {seg_blob_len} disagrees with its offsets",
+            seg_blob.display()
+        )));
+    }
+
+    let live_offsets = read_var_offsets(&live_path)?;
+    let old_rows = live_offsets.len().saturating_sub(1) as u64;
+    if start_row > old_rows {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var merge start row {start_row} exceeds live rows {old_rows}",
+            live_path.display()
+        )));
+    }
+    let base = live_offsets.get(start_row as usize).copied().unwrap_or(0);
+    let end = start_row.saturating_add(row_count);
+    // Redo: the segment is already present at `[start_row, end)`.
+    if old_rows >= end
+        && live_offsets.get(end as usize).copied() == Some(base.saturating_add(seg_blob_len))
+    {
+        return Ok(());
+    }
+
+    let live_blob_bytes = fs::read(&live_blob).unwrap_or_default();
+    if base > live_blob_bytes.len() as u64 {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var base offset {base} exceeds blob length {}",
+            live_path.display(),
+            live_blob_bytes.len()
+        )));
+    }
+    let base = base as usize;
+    let mut new_blob =
+        Vec::with_capacity(live_blob_bytes.len().saturating_add(seg_blob_bytes.len()));
+    new_blob.extend_from_slice(&live_blob_bytes[..base]);
+    new_blob.extend_from_slice(&seg_blob_bytes);
+    new_blob.extend_from_slice(&live_blob_bytes[base..]);
+
+    let mut new_offsets = Vec::with_capacity(live_offsets.len().saturating_add(seg_offsets.len()));
+    for &off in live_offsets.iter().take(start_row as usize + 1) {
+        new_offsets.push(off);
+    }
+    for &off in seg_offsets.iter().skip(1) {
+        new_offsets.push(base as u64 + off);
+    }
+    for &off in live_offsets.iter().skip((end as usize).saturating_add(1)) {
+        new_offsets.push(off.saturating_add(seg_blob_len));
+    }
+
+    // Write a fresh pair beside the partition, then flip blob first
+    // (the offsets become visible only once the blob exists).
+    let tmp_offsets = partition_root.join(format!(".varmerge-{txid}--{}", def.name));
+    let tmp_blob = PathBuf::from(crate::types::var_blob_file_name(
+        &tmp_offsets.to_string_lossy(),
+    ));
+    let write_u64s = |path: &Path, vals: &[u64]| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)?;
+        let mut buf = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        f.write_all(&buf)?;
+        if sync_live {
+            f.sync_all()?;
+        }
+        Ok(())
+    };
+    write_u64s(&tmp_offsets, &new_offsets)?;
+    let mut bf = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_blob)?;
+    bf.write_all(&new_blob)?;
+    if sync_live {
+        bf.sync_all()?;
+    }
+    drop(bf);
+    rename_replace(&tmp_blob, &live_blob)?;
+    rename_replace(&tmp_offsets, &live_path)?;
+    Ok(())
+}
+
 /// Undo a zero-copy segment publish (commit rollback): columns
 /// already renamed into the live generation move back to their
 /// segment names (the redo source), restoring an empty live file;
@@ -1396,6 +1590,7 @@ pub(crate) fn rollback_segment_rename(
     txid: u64,
     row_count: u64,
 ) -> Result<()> {
+    use std::io::Write;
     let storage = resolve_storage_dir(partition_root);
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
@@ -1403,12 +1598,32 @@ pub(crate) fn rollback_segment_rename(
         if seg.exists() {
             continue;
         }
-        let want = row_count.saturating_mul(def.require_fixed_width()? as u64);
+        let want = column_segment_len(def, row_count);
         let live_len = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
         if live_len == want && want > 0 {
+            if def.is_variable_numeric() {
+                let seg_blob =
+                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+                let live_blob =
+                    PathBuf::from(crate::types::var_blob_file_name(&live.to_string_lossy()));
+                if live_blob.exists() {
+                    rename_replace(&live_blob, &seg_blob)?;
+                }
+            }
             rename_replace(&live, &seg)?;
             // Restore the empty live placeholder the rename replaced.
-            let _ = OpenOptions::new().create(true).append(true).open(&live);
+            if def.is_variable_numeric() {
+                let mut f = OpenOptions::new().create(true).append(true).open(&live)?;
+                f.write_all(&0u64.to_le_bytes())?;
+                let blob_path =
+                    PathBuf::from(crate::types::var_blob_file_name(&live.to_string_lossy()));
+                let _ = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&blob_path);
+            } else {
+                let _ = OpenOptions::new().create(true).append(true).open(&live);
+            }
         }
     }
     sync_dir_best_effort(&storage);
@@ -1513,13 +1728,24 @@ pub(crate) fn merge_segment_into_live(
     if start_row == 0 && row_count > 0 {
         let mut zero_ok = true;
         for def in schema {
-            let want = row_count.saturating_mul(def.require_fixed_width()? as u64);
+            let want = column_segment_len(def, row_count);
             let seg = partition_root.join(seg_file_name(txid, &def.name));
-            let seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
+            let mut seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
+            if seg_full && def.is_variable_numeric() {
+                // The companion blob must hold exactly the bytes the
+                // segment's final offset claims.
+                let seg_blob =
+                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+                let blob_len = fs::metadata(&seg_blob).map(|m| m.len()).unwrap_or(0);
+                seg_full =
+                    var_blob_len_at(&seg, &seg_blob, row_count).is_ok_and(|off| off == blob_len);
+            }
             let live_len = fs::metadata(storage.join(&def.name))
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let live_ok = live_len == 0 || live_len == want;
+            // A fresh variable column holds a single leading 0 offset.
+            let live_ok =
+                live_len == 0 || live_len == want || (def.is_variable_numeric() && live_len == 8);
             if !live_ok || (!seg_full && live_len != want) {
                 zero_ok = false;
                 break;
@@ -1530,6 +1756,18 @@ pub(crate) fn merge_segment_into_live(
             for def in schema {
                 let seg = partition_root.join(seg_file_name(txid, &def.name));
                 if seg.exists() {
+                    if def.is_variable_numeric() {
+                        let seg_blob =
+                            PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+                        let live_blob = PathBuf::from(crate::types::var_blob_file_name(
+                            &storage.join(&def.name).to_string_lossy(),
+                        ));
+                        // Blob first: the offsets become readable only
+                        // once their records are durable in place.
+                        if seg_blob.exists() {
+                            rename_replace(&seg_blob, &live_blob)?;
+                        }
+                    }
                     rename_replace(&seg, &storage.join(&def.name))?;
                     on_renamed()?;
                 }
@@ -1543,9 +1781,8 @@ pub(crate) fn merge_segment_into_live(
         }
     }
     for def in schema {
-        def.require_fixed_width()?;
         let seg = partition_root.join(seg_file_name(txid, &def.name));
-        let want = row_count.saturating_mul(def.width() as u64);
+        let want = column_segment_len(def, row_count);
         match fs::metadata(&seg) {
             Ok(meta) if meta.len() == want => {}
             Ok(meta) => {
@@ -1572,6 +1809,19 @@ pub(crate) fn merge_segment_into_live(
     for def in schema {
         let seg_path = partition_root.join(seg_file_name(txid, &def.name));
         let live_path = storage.join(&def.name);
+        if def.is_variable_numeric() {
+            merge_var_segment_in_place(
+                partition_root,
+                &storage,
+                def,
+                txid,
+                start_row,
+                row_count,
+                sync_live,
+            )?;
+            on_renamed()?;
+            continue;
+        }
         let width = def.require_fixed_width()? as u64;
         let mut src = File::open(&seg_path)?;
         let mut dst = OpenOptions::new()
@@ -2741,6 +2991,78 @@ fn quarantine_suffix(file_path: &Path, from: u64) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Rows encoded by a variable numeric offsets file: it holds
+/// `rows + 1` little-endian `u64` entries (design §5.4). Torn tails
+/// (`len % 8 != 0`) are reported separately so recovery can drop them.
+fn var_rows_and_partial(meta_len: u64) -> (usize, usize) {
+    let partial = (meta_len % 8) as usize;
+    let rows = (meta_len / 8).saturating_sub(1) as usize;
+    (rows, partial)
+}
+
+/// Rows and dropped tail bytes for one column file at recovery time,
+/// dispatching the variable numeric tier to its offset-pair format.
+fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) {
+    if column.is_variable_numeric() {
+        var_rows_and_partial(meta_len)
+    } else {
+        let width = column.width() as u64;
+        ((meta_len / width) as usize, (meta_len % width) as usize)
+    }
+}
+
+/// Byte length a column file must have for `rows` complete rows after
+/// recovery (variable numeric keeps `rows + 1` offset entries).
+fn column_desired_len(column: &ColumnDef, rows: usize) -> u64 {
+    if column.is_variable_numeric() {
+        (rows as u64 + 1).saturating_mul(8)
+    } else {
+        (rows as u64).saturating_mul(column.width() as u64)
+    }
+}
+
+/// Byte length of a column's segment file for `rows` values (the
+/// offsets file plus its companion blob for the variable tier).
+fn column_segment_len(column: &ColumnDef, rows: u64) -> u64 {
+    if column.is_variable_numeric() {
+        rows.saturating_add(1).saturating_mul(8)
+    } else {
+        rows.saturating_mul(column.width() as u64)
+    }
+}
+
+/// Byte length of a variable numeric blob's live prefix: the value of
+/// `offsets[row]` (design §5.4). Used by DELETE / rollback truncation
+/// to know where to trim the blob file. The offsets entry must exist
+/// and stay within the blob; otherwise the pair is corrupt.
+pub(crate) fn var_blob_len_at(offsets_path: &Path, blob_path: &Path, row: u64) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(offsets_path)?;
+    let len = file.metadata()?.len();
+    let need = row
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| Error::CorruptColumnFile("numeric-var offsets row overflow".into()))?;
+    if len < need {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var offsets file ({len} bytes) has no entry for row {row}",
+            offsets_path.display()
+        )));
+    }
+    let mut buf = [0u8; 8];
+    file.seek(SeekFrom::Start(row * 8))?;
+    file.read_exact(&mut buf)?;
+    let offset = u64::from_le_bytes(buf);
+    let blob_len = fs::metadata(blob_path).map(|m| m.len()).unwrap_or(0);
+    if offset > blob_len {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: numeric-var offset {offset} exceeds blob length {blob_len}",
+            offsets_path.display()
+        )));
+    }
+    Ok(offset)
+}
+
 /// Streaming `is_sorted` over a little-endian i64 file (constant
 /// memory, unlike reading the whole column). Returns `None` on any
 /// I/O error. Assumes whole elements only (recovery truncates
@@ -2828,11 +3150,10 @@ fn recover_partition_dir_inner(
     if !path.is_dir() {
         return Ok(report);
     }
-    // Variable-tier numeric columns have no fixed width to derive
-    // rows from (task N6); fail cleanly rather than dividing by 0.
-    for column in schema {
-        column.require_fixed_width()?;
-    }
+    // Variable-tier numeric columns derive their row count from the
+    // offsets file (`rows + 1` entries, design §5.4); all other columns
+    // divide the file length by their fixed width. Both cases are
+    // handled uniformly by `column_rows_and_partial`.
     let mut storage = resolve_storage_dir(path);
     // Phase A (read-only): snapshot column metadata. The missing-file
     // check runs before ANY modification (including generation
@@ -2847,10 +3168,9 @@ fn recover_partition_dir_inner(
                 if meta.len() > 0 {
                     any_nonempty_present = true;
                 }
-                let width = column.width() as u64;
-                let partial = (meta.len() % width) as usize;
+                let (rows, partial) = column_rows_and_partial(column, meta.len());
                 report.partial_bytes_dropped = report.partial_bytes_dropped.saturating_add(partial);
-                row_counts.push((meta.len() / width) as usize);
+                row_counts.push(rows);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 any_missing = true;
@@ -2891,11 +3211,10 @@ fn recover_partition_dir_inner(
                         if meta.len() > 0 {
                             any_nonempty_present = true;
                         }
-                        let width = column.width() as u64;
-                        let partial = (meta.len() % width) as usize;
+                        let (rows, partial) = column_rows_and_partial(column, meta.len());
                         report.partial_bytes_dropped =
                             report.partial_bytes_dropped.saturating_add(partial);
-                        row_counts.push((meta.len() / width) as usize);
+                        row_counts.push(rows);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         any_missing = true;
@@ -2925,16 +3244,28 @@ fn recover_partition_dir_inner(
     if implausible {
         for (column, &rows) in schema.iter().zip(row_counts.iter()) {
             if rows > min_rows {
-                let desired = (min_rows as u64).saturating_mul(column.width() as u64);
+                let desired = column_desired_len(column, min_rows);
                 let q = quarantine_suffix(&storage.join(&column.name), desired)?;
                 report.quarantined_files.push(q);
+                // The blob's live prefix ends at offsets[min_rows].
+                if column.is_variable_numeric() {
+                    let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                        &storage.join(&column.name).to_string_lossy(),
+                    ));
+                    if let Ok(blob_len) =
+                        var_blob_len_at(&storage.join(&column.name), &blob_path, min_rows as u64)
+                    {
+                        let q = quarantine_suffix(&blob_path, blob_len)?;
+                        report.quarantined_files.push(q);
+                    }
+                }
             }
         }
     }
     for column in schema.iter() {
         let file_path = storage.join(&column.name);
         if let Ok(meta) = fs::metadata(&file_path) {
-            let desired = (min_rows as u64).saturating_mul(column.width() as u64);
+            let desired = column_desired_len(column, min_rows);
             if meta.len() != desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
                 file.set_len(desired)?;
@@ -2943,6 +3274,22 @@ fn recover_partition_dir_inner(
                 // an unsynced set_len can revert on power loss
                 // while the repaired flag persists (stale sorted).
                 file.sync_all()?;
+            }
+        }
+        if column.is_variable_numeric() {
+            // After the offsets are aligned, trim the blob to the
+            // surviving prefix (`offsets[min_rows]`, design §5.4).
+            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                &file_path.to_string_lossy(),
+            ));
+            if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, min_rows as u64) {
+                if let Ok(bmeta) = fs::metadata(&blob_path) {
+                    if bmeta.len() > blob_len {
+                        let file = OpenOptions::new().write(true).open(&blob_path)?;
+                        file.set_len(blob_len)?;
+                        file.sync_all()?;
+                    }
+                }
             }
         }
     }
@@ -3079,6 +3426,11 @@ fn recover_partition_dir_inner(
     Ok(report)
 }
 
+/// Cached mmap pair for one variable numeric column: `(offsets, blob)`.
+/// The blob is `None` for an empty (all-NULL / zero-row) blob, which
+/// cannot be memory-mapped.
+type VarPairMmap = (Arc<Mmap>, Option<Arc<Mmap>>);
+
 /// Read view over one partition directory, with lazy per-column mmap caching.
 #[derive(Debug)]
 pub struct Partition {
@@ -3096,6 +3448,12 @@ pub struct Partition {
     // snapshot handle can share the expensive state while keeping its
     // own opened-columns list and row-count watermark.
     mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
+    /// Blob mmaps for variable numeric columns (`None` cell = fixed
+    /// column). Each `Some` holds `(offsets mmap, blob mmap)`; the blob
+    /// is itself `None` for an empty (all-NULL / zero-row) blob, which
+    /// cannot be mmapped. A `ColumnSlice::NumericVar` borrows both
+    /// (design §5.4).
+    var_mmaps: Arc<Vec<OnceLock<Option<VarPairMmap>>>>,
     opened: Mutex<Vec<String>>,
     attrs_cache: Arc<Mutex<Option<BTreeMap<String, bool>>>>,
     gidx_cache: Arc<Mutex<HashMap<String, Arc<GroupIndex>>>>,
@@ -3128,6 +3486,7 @@ impl Partition {
             table,
             schema,
             mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
+            var_mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             opened: Mutex::new(Vec::new()),
             attrs_cache: Arc::new(Mutex::new(None)),
             gidx_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -3244,6 +3603,7 @@ impl Partition {
             table: self.table.clone(),
             schema: self.schema.clone(),
             mmaps: Arc::clone(&self.mmaps),
+            var_mmaps: Arc::clone(&self.var_mmaps),
             opened: Mutex::new(Vec::new()),
             attrs_cache: Arc::clone(&self.attrs_cache),
             gidx_cache: Arc::clone(&self.gidx_cache),
@@ -3308,6 +3668,7 @@ impl Partition {
         self.storage_dir = resolve_storage_dir(&self.path);
         let column_count = self.schema.len();
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.var_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         crate::lock(&self.opened).clear();
         crate::lock(&self.gidx_cache).clear();
         crate::lock(&self.parted_cache).clear();
@@ -3335,6 +3696,7 @@ impl Partition {
         self.storage_dir = resolve_storage_dir(&self.path);
         let column_count = self.schema.len();
         self.mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
+        self.var_mmaps = Arc::new((0..column_count).map(|_| OnceLock::new()).collect());
         crate::lock(&self.opened).clear();
         crate::lock(&self.gidx_cache).clear();
         crate::lock(&self.parted_cache).clear();
@@ -3523,9 +3885,17 @@ impl Partition {
     pub(crate) fn physical_min_row_count(&self) -> usize {
         let mut min_rows: Option<usize> = None;
         for column in &self.schema {
-            let width = column.width() as u64;
             let count = match fs::metadata(self.storage_dir.join(&column.name)) {
-                Ok(metadata) => metadata.len().checked_div(width).map_or(0, |n| n as usize),
+                Ok(metadata) => {
+                    if column.is_variable_numeric() {
+                        var_rows_and_partial(metadata.len()).0
+                    } else {
+                        metadata
+                            .len()
+                            .checked_div(column.width() as u64)
+                            .map_or(0, |n| n as usize)
+                    }
+                }
                 Err(_) => 0,
             };
             min_rows = Some(min_rows.map_or(count, |m: usize| m.min(count)));
@@ -3568,15 +3938,26 @@ impl Partition {
             // check below instead of silently reading as fewer rows.
             let count = match fs::metadata(&path) {
                 Ok(metadata) => {
-                    let width = column.require_fixed_width()? as u64;
-                    if !metadata.len().is_multiple_of(width) {
-                        return Err(Error::CorruptColumnFile(format!(
-                            "{}: length {} is not a multiple of width {width}",
-                            path.display(),
-                            metadata.len()
-                        )));
+                    if column.is_variable_numeric() {
+                        let olen = metadata.len();
+                        if !olen.is_multiple_of(8) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: numeric-var offsets length {olen} is not a multiple of 8",
+                                path.display()
+                            )));
+                        }
+                        var_rows_and_partial(olen).0
+                    } else {
+                        let width = column.require_fixed_width()? as u64;
+                        if !metadata.len().is_multiple_of(width) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: length {} is not a multiple of width {width}",
+                                path.display(),
+                                metadata.len()
+                            )));
+                        }
+                        (metadata.len() / width) as usize
                     }
-                    (metadata.len() / width) as usize
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(e) => return Err(Error::Io(e)),
@@ -3780,6 +4161,124 @@ impl Partition {
         }
     }
 
+    /// Get (mapping on first use) the `(offsets, blob)` mmaps for the
+    /// variable numeric column at schema index `idx`. The blob mmap is
+    /// `None` for an empty blob, which cannot be mapped. A missing
+    /// offsets file follows the same visible-watermark rule as
+    /// [`Self::mmap_for_index`].
+    fn var_pair_for_index(&self, idx: usize) -> Result<Option<VarPairMmap>> {
+        let cell = self.var_mmaps.get(idx).ok_or_else(|| {
+            Error::CorruptColumnFile(format!("internal: no numeric-var column slot {idx}"))
+        })?;
+        if let Some(cached) = cell.get() {
+            if let Some(column) = self.schema.get(idx) {
+                self.record_opened(&column.name);
+            }
+            return Ok(cached.clone());
+        }
+        let column = self
+            .schema
+            .get(idx)
+            .ok_or_else(|| Error::UnknownColumn(format!("#{idx}")))?;
+        let offsets_path = self.storage_dir.join(&column.name);
+        let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+            &offsets_path.to_string_lossy(),
+        ));
+        let initialized: Option<VarPairMmap> = match fs::metadata(&offsets_path) {
+            Ok(ometa) => {
+                let olen = ometa.len();
+                if olen == 0 {
+                    None
+                } else {
+                    if !olen.is_multiple_of(8) {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "{}: numeric-var offsets length {olen} is not a multiple of 8",
+                            offsets_path.display()
+                        )));
+                    }
+                    let blen = fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
+                    let file = File::open(&offsets_path)?;
+                    let mmap =
+                        unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+                    let offsets: &[u64] = unsafe { Self::cast_slice(&mmap, &column.name)? };
+                    // offsets[0] must be 0 and the offsets must be
+                    // non-decreasing and within the blob (design §5.4).
+                    if offsets.first() != Some(&0) {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "{}: numeric-var offsets[0] is not 0",
+                            offsets_path.display()
+                        )));
+                    }
+                    let mut prev = 0u64;
+                    for (i, &off) in offsets.iter().enumerate() {
+                        if off < prev || off > blen {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: numeric-var offset[{i}]={off} invalid \
+                                 (previous {prev}, blob length {blen})",
+                                offsets_path.display()
+                            )));
+                        }
+                        prev = off;
+                    }
+                    let blob_mmap = if blen == 0 {
+                        None
+                    } else {
+                        let blob_file = File::open(&blob_path)?;
+                        Some(Arc::new(
+                            unsafe { Mmap::map(&blob_file) }
+                                .map_err(|e| Error::Mmap(e.to_string()))?,
+                        ))
+                    };
+                    Some((Arc::new(mmap), blob_mmap))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let hint = *crate::lock(&self.row_count_hint);
+                let missing_is_corrupt = match hint {
+                    Some(0) => false,
+                    Some(_) => true,
+                    None => self.partition_has_nonempty_column(),
+                };
+                if missing_is_corrupt {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "numeric-var column file {} is missing beside nonempty \
+                         columns in partition {}",
+                        offsets_path.display(),
+                        self.path.display()
+                    )));
+                }
+                None
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        self.record_opened(&column.name);
+        Ok(cell.get_or_init(|| initialized).clone())
+    }
+
+    /// The `(offsets, blob)` slices backing a variable numeric column,
+    /// borrowed for the lifetime of this partition handle. An empty
+    /// (missing / zero-byte offsets) column yields two empty slices.
+    fn var_column_slices<'a>(&'a self, idx: usize) -> Result<(&'a [u64], &'a [u8])> {
+        let Some((offsets_mmap, blob_mmap)) = self.var_pair_for_index(idx)? else {
+            return Ok((&[], &[]));
+        };
+        let column_name = self
+            .schema
+            .get(idx)
+            .map(|c| c.name.as_str())
+            .unwrap_or("#idx");
+        let offsets: &[u64] = unsafe { Self::cast_slice(&offsets_mmap, column_name)? };
+        let offsets: &'a [u64] = unsafe { std::mem::transmute::<&[u64], &'a [u64]>(offsets) };
+        let blob: &'a [u8] = match &blob_mmap {
+            Some(m) => {
+                let b: &[u8] = &m[..];
+                unsafe { std::mem::transmute::<&[u8], &'a [u8]>(b) }
+            }
+            None => &[],
+        };
+        Ok((offsets, blob))
+    }
+
     /// Bool column (`&[u8]`, each value 0 or 1) borrowed from the mmap.
     pub fn bool_column(&self, name: &str) -> Result<&[u8]> {
         let idx = self.typed_index(name, ColumnType::Bool)?;
@@ -3845,8 +4344,13 @@ impl Partition {
     /// Any column as a [`ColumnSlice`], dispatching on the schema type.
     pub fn column(&self, name: &str) -> Result<ColumnSlice<'_>> {
         let idx = self.column_index(name)?;
-        let (ty, scale, precision) = match self.schema.get(idx) {
-            Some(column) => (column.ty, i32::from(column.scale()), column.precision()),
+        let (ty, scale, precision, is_var) = match self.schema.get(idx) {
+            Some(column) => (
+                column.ty,
+                i32::from(column.scale()),
+                column.precision(),
+                column.is_variable_numeric(),
+            ),
             None => return Err(Error::UnknownColumn(name.to_string())),
         };
         Ok(match ty {
@@ -3858,22 +4362,21 @@ impl Partition {
             ColumnType::Float => ColumnSlice::Float(self.float_column(name)?),
             ColumnType::Symbol => ColumnSlice::Symbol(self.symbol_column(name)?),
             ColumnType::Timestamp => ColumnSlice::Timestamp(self.timestamp_column(name)?),
+            ColumnType::Numeric if is_var => {
+                let (offsets, blob) = self.var_column_slices(idx)?;
+                ColumnSlice::NumericVar { offsets, blob }
+            }
             ColumnType::Numeric => match precision {
                 Some(p) if p >= 19 => ColumnSlice::Numeric16 {
                     coeff: self.numeric16_column(name)?,
                     scale,
                 },
-                Some(_) => ColumnSlice::Numeric8 {
+                // Fixed tier p<=38 (unconstrained is variable and was
+                // dispatched above).
+                _ => ColumnSlice::Numeric8 {
                     coeff: self.numeric8_column(name)?,
                     scale,
                 },
-                // Unconstrained / p>38 rows live in the variable tier
-                // (task N6); fail cleanly until then.
-                None => {
-                    return Err(Error::Unsupported(format!(
-                        "numeric column {name:?} uses the variable tier (task N6)"
-                    )))
-                }
             },
         })
     }
@@ -3936,6 +4439,124 @@ mod tests {
                 typmod: -1,
             },
         ]
+    }
+
+    fn var_schema() -> Vec<ColumnDef> {
+        vec![
+            ColumnDef {
+                name: "ts".to_string(),
+                ty: ColumnType::Timestamp,
+                id: 0,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "n".to_string(),
+                ty: ColumnType::Numeric,
+                id: 0,
+                default: None,
+                typmod: -1, // unconstrained -> variable tier
+            },
+        ]
+    }
+
+    fn write_var_pair(dir: &std::path::Path, name: &str, values: &[Option<i64>]) {
+        let mut offsets = Vec::new();
+        let mut blob = Vec::new();
+        offsets.extend_from_slice(&0u64.to_le_bytes());
+        for v in values {
+            if let Some(x) = v {
+                blob.extend_from_slice(&crate::Decimal::from_i64(*x).to_var_blob());
+            }
+            offsets.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+        }
+        fs::write(dir.join(name), &offsets).expect("write offsets");
+        fs::write(dir.join(crate::types::var_blob_file_name(name)), &blob).expect("write blob");
+    }
+
+    /// A torn blob tail (bytes past the final committed offset) must
+    /// be trimmed by recovery, and the surviving rows must still read
+    /// back with NULL preserved as a zero-length span (design §5.4).
+    #[test]
+    fn numeric_var_recovery_trims_torn_blob_and_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(dir.path(), "ts", 2 * 8);
+        write_var_pair(dir.path(), "n", &[Some(7), None]);
+        let blob_name = crate::types::var_blob_file_name("n");
+        let mut blob = fs::read(dir.path().join(&blob_name)).expect("read blob");
+        blob.extend_from_slice(&crate::Decimal::from_i64(999).to_var_blob());
+        fs::write(dir.path().join(&blob_name), &blob).expect("write torn blob");
+
+        let report = recover_partition_dir(dir.path(), &var_schema()).expect("recover");
+        assert_eq!(report.row_count, 2);
+
+        let blob = fs::read(dir.path().join(&blob_name)).expect("read trimmed blob");
+        let offsets = fs::read(dir.path().join("n")).expect("read offsets");
+        let end = u64::from_le_bytes(offsets[16..24].try_into().unwrap()) as usize;
+        assert_eq!(blob.len(), end, "blob must be trimmed to offsets[2]");
+
+        let part = Partition::new(
+            dir.path().to_path_buf(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            var_schema(),
+        );
+        assert_eq!(part.row_count().expect("row count"), 2);
+        match part.column("n").expect("column") {
+            ColumnSlice::NumericVar { offsets, blob } => {
+                assert_eq!(offsets.len(), 3);
+                assert_eq!(offsets[1], offsets[2], "row 1 must be NULL");
+                assert_eq!(
+                    crate::Decimal::from_var_blob(&blob[offsets[0] as usize..offsets[1] as usize])
+                        .expect("decode")
+                        .to_display_string(),
+                    "7"
+                );
+            }
+            other => panic!("expected numeric-var slice, got {other:?}"),
+        }
+    }
+
+    /// An offsets entry pointing past the blob is corruption and must
+    /// surface as an error, never an out-of-bounds panic.
+    #[test]
+    fn numeric_var_read_rejects_out_of_range_offset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(dir.path(), "ts", 2 * 8);
+        fs::write(dir.path().join("n"), 0u64.to_le_bytes()).expect("offset[0]");
+        let mut offs = 0u64.to_le_bytes().to_vec();
+        offs.extend_from_slice(&100u64.to_le_bytes());
+        offs.extend_from_slice(&100u64.to_le_bytes());
+        fs::write(dir.path().join("n"), &offs).expect("offsets");
+        fs::write(dir.path().join(crate::types::var_blob_file_name("n")), b"").expect("empty blob");
+        let part = Partition::new(
+            dir.path().to_path_buf(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            var_schema(),
+        );
+        assert!(
+            matches!(part.column("n"), Err(Error::CorruptColumnFile(_))),
+            "out-of-range offset must error"
+        );
+    }
+
+    /// `var_blob_len_at` is the DELETE/rollback truncation primitive:
+    /// asking for a row past the offsets file must fail cleanly.
+    #[test]
+    fn var_blob_len_at_rejects_missing_offset_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let offsets = dir.path().join("n");
+        let blob = dir.path().join(crate::types::var_blob_file_name("n"));
+        fs::write(&offsets, 0u64.to_le_bytes()).expect("offsets");
+        fs::write(&blob, b"").expect("blob");
+        assert!(
+            matches!(
+                var_blob_len_at(&offsets, &blob, 1),
+                Err(Error::CorruptColumnFile(_))
+            ),
+            "missing offset entry must error"
+        );
     }
 
     fn write_file(dir: &std::path::Path, name: &str, bytes: usize) {

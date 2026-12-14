@@ -48,6 +48,16 @@ pub const NUMERIC8_NULL: i64 = i64::MIN;
 /// Null sentinel for fixed-tier `Numeric` (19..=38) columns: the
 /// `i128::MIN` coefficient (unreachable since `|coeff| < 10^38`).
 pub const NUMERIC16_NULL: i128 = i128::MIN;
+/// Suffix separating a variable numeric column's blob file from its
+/// offsets file. `~` cannot appear in a validated column name, so no
+/// column file can collide with a generated blob name (design §5.4).
+pub const VAR_BLOB_SUFFIX: &str = "~var";
+
+/// Name of the blob file for a variable numeric column. The offsets
+/// file is named by the column itself; the blob adds this suffix.
+pub fn var_blob_file_name(column: &str) -> String {
+    format!("{column}{VAR_BLOB_SUFFIX}")
+}
 /// Canonical NaN bit pattern written for `Real` NULLs.
 pub const REAL_NULL_BITS: u32 = 0x7fc0_0000;
 /// Null sentinel for `Real` columns (canonical NaN; any NaN bit
@@ -545,16 +555,14 @@ impl ColumnDef {
         self.ty == ColumnType::Numeric && self.fixed_width().is_none()
     }
 
-    /// [`ColumnDef::width`] as a fallible value: an error for the
-    /// variable numeric tier, whose storage (task N6) does not exist
-    /// yet. Width-dividing/multiplying sites in recovery, TX
-    /// staging, truncation and snapshots call this so a variable
-    /// column fails cleanly instead of dividing by zero.
+    /// [`ColumnDef::width`] as a fallible value. Fixed-width sites
+    /// call this; variable numeric columns have no fixed width and
+    /// must take the offset-pair path instead (design §5.4). Kept
+    /// fallible so a stray width-dividing call cannot divide by zero.
     pub(crate) fn require_fixed_width(&self) -> Result<usize> {
         self.fixed_width().ok_or_else(|| {
             Error::Unsupported(format!(
-                "variable-tier numeric column {:?} (precision > 38 or unconstrained) \
-                 is not supported until task N6",
+                "column {:?} uses the variable numeric tier and has no fixed width",
                 self.name
             ))
         })
@@ -1098,6 +1106,11 @@ pub enum ColumnData {
     /// Fixed-tier numeric coefficients (precision 19..=38), scaled
     /// by the column typmod; [`NUMERIC16_NULL`] is null.
     Numeric16(Vec<i128>),
+    /// Variable-tier numeric values (precision > 38 or unconstrained),
+    /// owned exact decimals; `None` is null. In-memory batches and WAL
+    /// records carry owned decimals; the on-disk form is the offset
+    /// pair (design §5.4, task N6).
+    NumericVar(Vec<Option<crate::decimal::Decimal>>),
 }
 
 impl ColumnData {
@@ -1117,12 +1130,16 @@ impl ColumnData {
             ColumnData::Float(_) => ColumnType::Float,
             ColumnData::Symbol(_) | ColumnData::SymbolStr(_) => ColumnType::Symbol,
             ColumnData::Timestamp(_) => ColumnType::Timestamp,
-            ColumnData::Numeric8(_) | ColumnData::Numeric16(_) => ColumnType::Numeric,
+            ColumnData::Numeric8(_) | ColumnData::Numeric16(_) | ColumnData::NumericVar(_) => {
+                ColumnType::Numeric
+            }
         }
     }
 
     /// On-disk width of one value in bytes (the materialised width;
     /// `SymbolStr` counts as its eventual symbol-index width).
+    /// `NumericVar` has no fixed width: `0` signals callers to take the
+    /// offset-pair path.
     pub fn width(&self) -> usize {
         match self {
             ColumnData::Bool(_) => 1,
@@ -1134,6 +1151,7 @@ impl ColumnData {
             ColumnData::Long(_) | ColumnData::Float(_) | ColumnData::Timestamp(_) => 8,
             ColumnData::Numeric8(_) => 8,
             ColumnData::Numeric16(_) => 16,
+            ColumnData::NumericVar(_) => 0,
         }
     }
 
@@ -1151,6 +1169,7 @@ impl ColumnData {
             ColumnData::Timestamp(v) => v.len(),
             ColumnData::Numeric8(v) => v.len(),
             ColumnData::Numeric16(v) => v.len(),
+            ColumnData::NumericVar(v) => v.len(),
         }
     }
 
@@ -1228,6 +1247,12 @@ pub enum ColumnSlice<'a> {
     /// Fixed-tier numeric coefficients (16-byte tier) at `scale`
     /// ([`NUMERIC16_NULL`] is null).
     Numeric16 { coeff: &'a [i128], scale: i32 },
+    /// Variable-tier numeric values: `offsets[i]..offsets[i+1]` bounds
+    /// each row's record in `blob`; an equal pair (`offsets[i] ==
+    /// offsets[i+1]`) marks SQL NULL. `offsets` has `rows + 1` entries.
+    /// Each non-null row is decoded on demand with
+    /// [`crate::decimal::Decimal::from_var_blob`] (design §5.4).
+    NumericVar { offsets: &'a [u64], blob: &'a [u8] },
 }
 
 impl<'a> ColumnSlice<'a> {
@@ -1242,12 +1267,15 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Float(_) => ColumnType::Float,
             ColumnSlice::Symbol(_) => ColumnType::Symbol,
             ColumnSlice::Timestamp(_) => ColumnType::Timestamp,
-            ColumnSlice::Numeric8 { .. } | ColumnSlice::Numeric16 { .. } => ColumnType::Numeric,
+            ColumnSlice::Numeric8 { .. }
+            | ColumnSlice::Numeric16 { .. }
+            | ColumnSlice::NumericVar { .. } => ColumnType::Numeric,
         }
     }
 
     /// Arithmetic scale of a numeric slice (typmod scale); `0` for
-    /// non-numeric slices.
+    /// non-numeric slices and for the variable tier (its scale is
+    /// carried per record).
     pub fn scale(&self) -> i32 {
         match self {
             ColumnSlice::Numeric8 { scale, .. } | ColumnSlice::Numeric16 { scale, .. } => *scale,
@@ -1268,6 +1296,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Timestamp(v) => v.len(),
             ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
             ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
+            ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
         }
     }
 

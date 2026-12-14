@@ -654,6 +654,7 @@ fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
                 .get(i)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        MemColumn::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
     }
 }
 
@@ -1259,6 +1260,16 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
             for n in v {
                 out.extend_from_slice(&n.to_le_bytes());
             }
+        }
+        ColumnData::NumericVar(_) => {
+            // An ALTER USING rewrite into a variable numeric column
+            // needs to emit a two-file offset/blob pair; the single
+            // output stream here cannot carry that. Task N7 integrates
+            // variable targets into the generation build; refuse here
+            // rather than silently writing an offsets-only file.
+            return Err(Error::Unsupported(
+                "ALTER ... USING into a variable numeric column is not supported yet".into(),
+            ));
         }
     }
     Ok(out)
