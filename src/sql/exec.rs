@@ -653,6 +653,21 @@ fn seal_dates(
     }
 }
 
+/// The count `SEAL TABLE` reports: how many of `dates` hold rows.
+/// `FOR DATE` may name a date without any.
+fn partitions_with_rows(
+    engine: &crate::Engine,
+    table: &str,
+    dates: &[crate::types::Date],
+) -> Result<u64> {
+    let handle = engine.lookup_table(table)?;
+    let mut count = 0;
+    for d in dates {
+        count += u64::from(handle.row_count_for_date(*d)? > 0);
+    }
+    Ok(count)
+}
+
 fn seal_entries(table_name: &str, dates: &[crate::types::Date]) -> Vec<crate::repl::RecordKind> {
     dates
         .iter()
@@ -708,10 +723,11 @@ fn repl_seal(
             });
         }
         check_token(cancel)?;
+        let sealed = partitions_with_rows(engine, table, &dates)?;
         rt.propose_blocking(seal_entries(&tname, &dates))?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
-            rows_affected: dates.len() as u64,
+            rows_affected: sealed,
         });
     }
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
@@ -727,11 +743,12 @@ fn repl_seal(
     for d in &dates {
         handle.validate_sealable(*d)?;
     }
+    let sealed = partitions_with_rows(engine, table, &dates)?;
     let rec = engine.log_and_apply_batch_locked(seal_entries(&tname, &dates))?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
-        rows_affected: dates.len() as u64,
+        rows_affected: sealed,
     })
 }
 
@@ -762,14 +779,13 @@ fn execute_seal(
     // statement writers via the table commit lock (reentrant, so
     // the per-partition seal's own guard composes).
     let _commit = handle.commit_guard();
-    let mut sealed_rows: u64 = 0;
+    let sealed = partitions_with_rows(engine, table, &dates)?;
     for d in &dates {
-        let outcome = handle.seal_partition_date(*d)?;
-        sealed_rows += outcome.rows as u64;
+        handle.seal_partition_date(*d)?;
     }
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
-        rows_affected: sealed_rows,
+        rows_affected: sealed,
     })
 }
 

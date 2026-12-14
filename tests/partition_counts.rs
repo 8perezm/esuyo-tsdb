@@ -26,8 +26,9 @@ fn user_facing_partition_counts_exclude_empty_epoch() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("data");
     {
-        // The replicated path reports a partition count in the command
-        // tag (the standalone path reports sealed rows instead).
+        // SEAL TABLE reports the number of partitions sealed in the
+        // command tag on every path (this engine is replicated; the
+        // standalone path agrees — see tests/seal_count.rs).
         let cfg = ReplConfig {
             node_id: "leader".to_string(),
             initial_role: Some(Role::Leader),
