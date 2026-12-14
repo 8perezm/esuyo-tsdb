@@ -1978,20 +1978,26 @@ fn returning_command_tag(sql: &str) -> Option<&'static str> {
         .is_some_and(|p| p.eq_ignore_ascii_case("delete"))
     {
         Some("DELETE")
+    } else if head
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("update"))
+    {
+        Some("UPDATE")
     } else {
         None
     }
 }
 
 fn command_tag(tag: &str, rows_affected: u64) -> Tag {
-    // PostgreSQL prints the count for INSERT and DELETE even at 0
-    // (`INSERT 0 0`, `DELETE 0`); every other tag omits a zero count
-    // (design §2.4/§15). INSERT keeps its three-field oid form.
+    // PostgreSQL prints the count for INSERT, UPDATE and DELETE even
+    // at 0 (`INSERT 0 0`, `UPDATE 0`, `DELETE 0`); every other tag
+    // omits a zero count (design §2.4/§15). INSERT keeps its
+    // three-field oid form.
     if tag == "INSERT" {
         Tag::new("INSERT")
             .with_oid(0)
             .with_rows(rows_affected as usize)
-    } else if tag == "DELETE" || rows_affected > 0 {
+    } else if tag == "DELETE" || tag == "UPDATE" || rows_affected > 0 {
         Tag::new(tag).with_rows(rows_affected as usize)
     } else {
         Tag::new(tag)

@@ -31,7 +31,7 @@ statement error
 SELECT * FROM t WHERE ROW_NUMBER() OVER (ORDER BY ts) > 1
 
 statement error
-UPDATE t SET px = 1
+UPDATE t SET ts = '2026-12-11 10:00:00'
 
 statement error
 DELETE FROM nope

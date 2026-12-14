@@ -84,7 +84,7 @@ pub use partition::{set_staging_sync_fault, set_sync_dir_fault};
 pub use repl::apply::set_epoch_marker_fault;
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
-    ReplState, Role, Wal, WalConfig, WalSync,
+    ReplState, Role, UpdateColumnPatch, UpdatePartitionCommit, Wal, WalConfig, WalSync,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use schema_alter::set_alter_fault;
@@ -96,9 +96,10 @@ pub use schema_alter::{
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::{
-    arm_delete_pause_for, arm_snapshot_pause_for, delete_fault_checkpoint_disarm,
-    delete_pause_reached, release_delete_pause, release_snapshot_pause, set_delete_fault,
-    set_tx_fault, snapshot_pause_reached,
+    arm_delete_pause_for, arm_snapshot_pause_for, arm_update_pause_for,
+    delete_fault_checkpoint_disarm, delete_pause_reached, release_delete_pause,
+    release_snapshot_pause, release_update_pause, set_delete_fault, set_tx_fault, set_update_fault,
+    snapshot_pause_reached, update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
@@ -107,7 +108,10 @@ pub use sql::{
     DELETE_FAULT_BEFORE_APPLY_PUBLISH, DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG,
     DELETE_FAULT_BETWEEN_FLIPS, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
     TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH,
-    TX_FAULT_MID_SEGMENT_RENAME,
+    TX_FAULT_MID_SEGMENT_RENAME, UPDATE_FAULT_AFTER_FLIPS, UPDATE_FAULT_AFTER_JOURNAL,
+    UPDATE_FAULT_AFTER_LOG, UPDATE_FAULT_AFTER_PUBLISH, UPDATE_FAULT_AFTER_STAGING,
+    UPDATE_FAULT_BEFORE_APPLY_PUBLISH, UPDATE_FAULT_BEFORE_JOURNAL_FSYNC, UPDATE_FAULT_BEFORE_LOG,
+    UPDATE_FAULT_BETWEEN_FLIPS,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use symbol::set_symbol_flush_fault;

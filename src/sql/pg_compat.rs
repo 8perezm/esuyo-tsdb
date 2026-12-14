@@ -264,13 +264,15 @@ impl crate::Engine {
             // its RowDescription from these columns; without them a
             // parameterized DELETE RETURNING sends DataRow without a
             // prior RowDescription and libpq/psycopg rejects the stream.
-            LogicalPlan::Delete { returning, .. } => returning
-                .iter()
-                .map(|item| ResultColumnDesc {
-                    name: item.name.clone(),
-                    ty: item.expr.ty(),
-                })
-                .collect(),
+            LogicalPlan::Delete { returning, .. } | LogicalPlan::Update { returning, .. } => {
+                returning
+                    .iter()
+                    .map(|item| ResultColumnDesc {
+                        name: item.name.clone(),
+                        ty: item.expr.ty(),
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         };
         Ok(Prepared {
@@ -2563,6 +2565,27 @@ where
             }
             Ok(())
         }
+        sast::Statement::Update(upd) => {
+            // UPDATE carries $n params in SET values, the WHERE
+            // selection and RETURNING items (design §2.1/§9): walk all
+            // of them so counting/substitution sees every placeholder.
+            for assignment in &upd.assignments {
+                walk_expr_read(&assignment.value, f)?;
+            }
+            if let Some(sel_e) = &upd.selection {
+                walk_expr_read(sel_e, f)?;
+            }
+            if let Some(ret) = &upd.returning {
+                for item in ret {
+                    if let sast::SelectItem::ExprWithAlias { expr, .. } = item {
+                        walk_expr_read(expr, f)?;
+                    } else if let sast::SelectItem::UnnamedExpr(e) = item {
+                        walk_expr_read(e, f)?;
+                    }
+                }
+            }
+            Ok(())
+        }
         sast::Statement::Explain { statement, .. } => walk_stmt_read(statement, f),
         _ => Ok(()),
     }
@@ -4211,6 +4234,26 @@ where
                 walk_expr_mut(sel_e, f)?;
             }
             if let Some(ret) = &mut del.returning {
+                for item in ret.iter_mut() {
+                    match item {
+                        sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,
+                        sast::SelectItem::UnnamedExpr(e) => walk_expr_mut(e, f)?,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        sast::Statement::Update(upd) => {
+            // Mirror of walk_stmt_read's UPDATE arm: substitute $n
+            // params in SET values, predicate and RETURNING items.
+            for assignment in &mut upd.assignments {
+                walk_expr_mut(&mut assignment.value, f)?;
+            }
+            if let Some(sel_e) = &mut upd.selection {
+                walk_expr_mut(sel_e, f)?;
+            }
+            if let Some(ret) = &mut upd.returning {
                 for item in ret.iter_mut() {
                     match item {
                         sast::SelectItem::ExprWithAlias { expr, .. } => walk_expr_mut(expr, f)?,

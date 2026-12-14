@@ -89,6 +89,25 @@ pub enum LogicalPlan {
         /// `*`, expressions and aliases all work with correct result types.
         returning: Vec<ProjectionItem>,
     },
+    /// `UPDATE <table> SET col = expr [, ...] [WHERE ...] [RETURNING ...]`
+    /// (UPDATE design §2): `assignments` are `(schema column index,
+    /// expression)` in statement order; every RHS is evaluated over the
+    /// pre-update row (PostgreSQL semantics — `SET a=b, b=a` swaps).
+    /// `referenced_cols` is the union of columns read by `WHERE`, every
+    /// SET expression and `RETURNING` (scan pruning). The designated
+    /// timestamp column can never be an assignment target.
+    Update {
+        /// Target table name (normalized).
+        table: String,
+        /// `(column index, value expression)` in statement order.
+        assignments: Vec<(usize, Expr)>,
+        /// `WHERE` expression, or `None` for whole-table update.
+        where_expr: Option<Expr>,
+        /// Schema column indexes read by WHERE/SET/RETURNING.
+        referenced_cols: BTreeSet<usize>,
+        /// `RETURNING` projection over the post-update rows (empty = none).
+        returning: Vec<ProjectionItem>,
+    },
     /// `SELECT` (a single select, or a UNION of selects).
     Select(Box<QueryPlan>),
     /// `ALTER TABLE ...` (design §4, task B3 planning; execution is
@@ -1815,6 +1834,7 @@ pub fn plan_statement(
         sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
         sast::Statement::Delete(del) => plan_delete(engine, del, &base_ctx),
+        sast::Statement::Update(upd) => plan_update(engine, upd, &base_ctx),
         sast::Statement::Drop {
             object_type,
             if_exists,
@@ -3511,6 +3531,231 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     }
     Ok(LogicalPlan::Delete {
         table,
+        where_expr,
+        referenced_cols,
+        returning,
+    })
+}
+
+/// Plan `UPDATE <table> [AS <alias>] SET col = expr [, ...]
+/// [WHERE ...] [RETURNING ...]` (UPDATE design §2.1). Mirrors
+/// [`plan_delete`]: one plain-table target, `WHERE` planned like a
+/// SELECT predicate (no aggregates/windows/subqueries), `RETURNING`
+/// shared with INSERT/DELETE. Every other UPDATE surface (`FROM`,
+/// joins, `ORDER BY`/`LIMIT`, `OUTPUT`, `ON CLUSTER`, hints,
+/// `SETTINGS`, conflict resolution, tuple assignments) is
+/// [`Error::Unsupported`]. Assignment targets resolve against the
+/// target schema; the designated timestamp column and duplicate
+/// targets are [`Error::TypeError`] (PostgreSQL rejects both).
+/// `SET col = DEFAULT` keeps [`Expr::Default`] so the executor resolves
+/// the column default per row (serial `nextval` allocates there).
+#[allow(clippy::too_many_lines)]
+fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Result<LogicalPlan> {
+    if upd.from.is_some() {
+        return unsupported("UPDATE ... FROM");
+    }
+    if upd.output.is_some() {
+        return unsupported("UPDATE ... OUTPUT");
+    }
+    if upd.or.is_some() {
+        return unsupported("UPDATE OR resolution clauses");
+    }
+    if !upd.order_by.is_empty() {
+        return unsupported("UPDATE ... ORDER BY");
+    }
+    if upd.limit.is_some() {
+        return unsupported("UPDATE ... LIMIT");
+    }
+    if upd.on_cluster.is_some() {
+        return unsupported("UPDATE ... ON CLUSTER");
+    }
+    if !upd.optimizer_hints.is_empty() {
+        return unsupported("UPDATE optimizer hints");
+    }
+    if upd.settings.is_some() {
+        return unsupported("UPDATE ... SETTINGS");
+    }
+    if !upd.table.joins.is_empty() {
+        return unsupported("UPDATE with JOIN");
+    }
+    let (table, alias_name, col_aliases) = match &upd.table.relation {
+        sast::TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } => {
+            if args.is_some() {
+                return unsupported("table-valued function as UPDATE target");
+            }
+            if inheritance.is_some() {
+                return unsupported("UPDATE ONLY / inheritance markers");
+            }
+            if *with_ordinality
+                || !with_hints.is_empty()
+                || version.is_some()
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || sample.is_some()
+                || !index_directives.is_empty()
+            {
+                return unsupported("UPDATE target table decorations (hints/partitions/sample)");
+            }
+            let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
+                Some(a) => (
+                    Some(norm_ident(&a.name)),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (None, Vec::new()),
+            };
+            (object_name_last(name)?, alias_name, col_aliases)
+        }
+        other => return unsupported(format!("UPDATE target must be a plain table: {other}")),
+    };
+    if upd.assignments.is_empty() {
+        return type_error("UPDATE has no SET assignments");
+    }
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema().to_vec();
+    let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+    let underlying = if alias_name.is_some() {
+        Some(table.clone())
+    } else {
+        None
+    };
+    let mut columns = columns_from_schema(&schema, &qualifier, underlying);
+    apply_column_aliases(&mut columns, &col_aliases)?;
+    let designated = handle.designated_ts_index();
+
+    // Resolve SET targets first (schema positions, duplicate and
+    // designated-timestamp rejection).
+    let mut targets: Vec<usize> = Vec::with_capacity(upd.assignments.len());
+    for assignment in &upd.assignments {
+        let col_idx = match &assignment.target {
+            sast::AssignmentTarget::ColumnName(name) => {
+                let col_name = object_name_last(name)?;
+                // Column aliases (`UPDATE t AS x(a) SET a = ...`) are
+                // honoured through `columns`, whose names were rewritten.
+                match columns.iter().position(|c| c.name == col_name) {
+                    Some(idx) => idx,
+                    None => {
+                        return type_error(format!(
+                            "column {col_name:?} of relation {table:?} does not exist"
+                        ));
+                    }
+                }
+            }
+            sast::AssignmentTarget::Tuple(_) => {
+                return unsupported("tuple assignment in UPDATE SET");
+            }
+        };
+        if Some(col_idx) == designated {
+            return type_error(format!(
+                "cannot update designated timestamp column {:?} (it keys the daily partitions)",
+                schema[col_idx].name
+            ));
+        }
+        if targets.contains(&col_idx) {
+            return type_error(format!(
+                "multiple assignments to column {:?}",
+                schema[col_idx].name
+            ));
+        }
+        targets.push(col_idx);
+    }
+
+    let empty_aliases: HashMap<String, Expr> = HashMap::new();
+    let mut referenced_cols = BTreeSet::new();
+
+    // Plan SET expressions against the pre-update row.
+    let mut assignments: Vec<(usize, Expr)> = Vec::with_capacity(upd.assignments.len());
+    for (assignment, &col_idx) in upd.assignments.iter().zip(targets.iter()) {
+        let planned = if is_default_expr(&assignment.value) {
+            Expr::Default
+        } else {
+            let mut aggregates: Vec<AggregateDef> = Vec::new();
+            let mut windows: Vec<WindowDef> = Vec::new();
+            let mut planner = ExprPlanner {
+                depth: 0,
+                columns: &columns,
+                engine,
+                ctx,
+                aliases: &empty_aliases,
+                alias_mode: false,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: false,
+            };
+            let planned = planner.plan(&assignment.value, false)?;
+            if !aggregates.is_empty() || !windows.is_empty() {
+                return unsupported("aggregates/window functions in UPDATE SET clause");
+            }
+            planned
+        };
+        if expr_contains_subquery(&planned) {
+            return unsupported("subqueries in UPDATE SET clause");
+        }
+        planned.collect_columns(&mut referenced_cols);
+        assignments.push((col_idx, planned));
+    }
+
+    // WHERE, planned exactly like DELETE's.
+    let where_expr = match &upd.selection {
+        Some(ast) => {
+            let mut aggregates: Vec<AggregateDef> = Vec::new();
+            let mut windows: Vec<WindowDef> = Vec::new();
+            let mut planner = ExprPlanner {
+                depth: 0,
+                columns: &columns,
+                engine,
+                ctx,
+                aliases: &empty_aliases,
+                alias_mode: false,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: false,
+            };
+            let planned = planner.plan(ast, false)?;
+            if !aggregates.is_empty() || !windows.is_empty() {
+                return unsupported("aggregates/window functions in UPDATE WHERE clause");
+            }
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => {
+                    return type_error(format!("WHERE clause must be boolean, got {other}"));
+                }
+            }
+        }
+        None => None,
+    };
+    if where_expr.as_ref().is_some_and(expr_contains_subquery) {
+        return unsupported("subqueries in UPDATE WHERE clause");
+    }
+    if let Some(e) = &where_expr {
+        e.collect_columns(&mut referenced_cols);
+    }
+
+    let returning = match &upd.returning {
+        None => Vec::new(),
+        Some(items) => plan_returning_items(engine, items, &columns, ctx)?,
+    };
+    if returning.iter().any(|p| p.expr.contains_aggregate()) {
+        return unsupported("aggregates in UPDATE RETURNING");
+    }
+    for item in &returning {
+        item.expr.collect_columns(&mut referenced_cols);
+    }
+
+    Ok(LogicalPlan::Update {
+        table,
+        assignments,
         where_expr,
         referenced_cols,
         returning,

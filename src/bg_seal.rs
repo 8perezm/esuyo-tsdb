@@ -40,7 +40,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::partition::{DeletedState, LayoutDesc};
+use crate::partition::{DeletedState, LayoutDesc, UpdatedState};
 use crate::table::Table;
 use crate::types::{ColumnDef, Date};
 
@@ -54,6 +54,7 @@ struct Fence {
     rows: usize,
     layout: LayoutDesc,
     deleted: Option<Arc<DeletedState>>,
+    updated: Option<Arc<UpdatedState>>,
     schema_version: u64,
 }
 
@@ -328,11 +329,13 @@ fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
         .to_string();
     let layout = crate::partition::current_layout_desc(root)?;
     let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
+    let updated = crate::partition::load_updated_state(root, rows as u64, table.schema())?;
     Ok(Fence {
         generation,
         rows,
         layout,
         deleted,
+        updated,
         schema_version,
     })
 }
@@ -1132,6 +1135,7 @@ fn same_state(a: &Fence, b: &Fence) -> bool {
     a.generation == b.generation
         && a.layout == b.layout
         && a.deleted == b.deleted
+        && a.updated == b.updated
         && a.schema_version == b.schema_version
 }
 

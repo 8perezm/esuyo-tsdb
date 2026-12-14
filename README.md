@@ -132,7 +132,7 @@ before. `SAMPLE BY FILL(...)` and `ASOF`/`SAMPLE BY` literal syntax
 is unchanged.
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
-the wire): `UPDATE`, `MERGE`, `RIGHT`/`FULL` joins, correlated
+the wire): `MERGE`, `RIGHT`/`FULL` joins, correlated
 subqueries, recursive CTEs, and other statements outside the list above.
 Column options in `ALTER TABLE` such as `NOT NULL` are unsupported
 (`0A000`).
@@ -154,8 +154,34 @@ in place. `CLUSTER BY` tables work in Raft mode too, where every layout
 change is logged. Details are in
 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md#deleting-rows).
 
+`UPDATE t SET col = expr [, ...] [WHERE ...] [RETURNING ...]` is
+supported on disk and in-memory tables (standalone, manual replication
+and Raft): it takes the statement-start snapshot, so every `SET` and
+`WHERE` expression reads the old row image (`SET a = b, b = a` swaps
+the two columns); the statement is all-or-nothing and
+`INSERT`/`COPY`/`SELECT` keep running during the scan — rows appended
+after it began are outside the snapshot, survive untouched, and never
+appear in `RETURNING`; the tag is `UPDATE n` (always counted, so
+`UPDATE 0` prints too). `RETURNING` reports the post-update row image
+over both the simple and extended protocols (with `$n` parameters),
+keeping the `UPDATE n` tag; a result over 1,000,000 rows is rejected
+with SQLSTATE `53200` before anything changes
+(`ESUYO_UPDATE_RETURNING_MAX_ROWS` overrides the cap; plain `UPDATE` is
+not limited). Assigning the designated timestamp column — the one that
+keys the daily partitions — is rejected with a clear error. On disk an
+update commits as a sparse per-partition patch overlay (positions never
+move), baked into the base columns by a later `SEAL` (or `ALTER`
+rewrite); `COMPRESS TABLE` refuses a raw partition that still carries
+a live overlay (seal it first), and an `ALTER` that drops, retypes,
+renames or copies over a patched column refuses until it is sealed.
+Updates replicate as one WAL record (kind 22) in manual mode and Raft;
+older binaries reject that kind and fence cleanly. Live subscribers are
+not sent updated rows as new ticks — they receive the same
+`rebase:<table>:<seq>` control event as for `DELETE`. Design, semantics
+and proof obligations are in [`docs/design/UPDATE.md`](docs/design/UPDATE.md).
+
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
-the wire): `UPDATE`, `MERGE`, `RIGHT`/`FULL` joins, correlated
+the wire): `MERGE`, `RIGHT`/`FULL` joins, correlated
 subqueries, recursive CTEs, the `VACUUM` statement, and other
 statements outside the list above. Column options in `ALTER TABLE`
 such as `NOT NULL` are unsupported (`0A000`).

@@ -46,13 +46,17 @@ pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_for, delete_fault_checkpoint_disarm, delete_pause_reached,
-    release_delete_pause, set_delete_fault,
+    arm_delete_pause_for, arm_update_pause_for, delete_fault_checkpoint_disarm,
+    delete_pause_reached, release_delete_pause, release_update_pause, set_delete_fault,
+    set_update_fault, update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use exec::{
     DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG,
     DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
     DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG, DELETE_FAULT_BETWEEN_FLIPS,
+    UPDATE_FAULT_AFTER_FLIPS, UPDATE_FAULT_AFTER_JOURNAL, UPDATE_FAULT_AFTER_LOG,
+    UPDATE_FAULT_AFTER_PUBLISH, UPDATE_FAULT_AFTER_STAGING, UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
+    UPDATE_FAULT_BEFORE_JOURNAL_FSYNC, UPDATE_FAULT_BEFORE_LOG, UPDATE_FAULT_BETWEEN_FLIPS,
 };
 pub use pg_compat::{Prepared, ResultColumnDesc};
 #[cfg(any(test, feature = "fault-inject"))]

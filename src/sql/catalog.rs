@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use crate::database::Database;
 use crate::decimal::{Decimal, FixedCoeff};
 use crate::error::{Error, Result};
-use crate::partition::{DeletedBitmap, DeletedState, Partition};
+use crate::partition::{DeletedBitmap, DeletedState, Partition, UpdatedState};
 use crate::table::Table;
 use crate::types::{
     checked_int, checked_long, checked_short, Batch, ColumnData, ColumnDef, ColumnSlice,
@@ -29,6 +29,12 @@ use crate::types::{
 };
 
 use super::value::Value;
+
+/// One partition's sparse UPDATE patches for the in-memory publish
+/// path: `(date, snapshot_end, [(col_idx, positions, sparse values)])`.
+pub(crate) type MemUpdateChange = (Date, usize, Vec<(usize, Vec<u32>, ColumnData)>);
+/// All partitions of one in-memory UPDATE (see [`MemUpdateChange`]).
+pub(crate) type MemUpdateChanges = Vec<MemUpdateChange>;
 
 // ---------------------------------------------------------------------------
 // Symbol dictionary (in-memory backend) and snapshots (both backends)
@@ -470,6 +476,97 @@ impl MemColumn {
     }
 }
 
+/// Write sparse cell `i` of `values` into mem column `col` at `row`
+/// (UPDATE publish; variant pairs must agree — a mismatch is a
+/// corrupt WAL patch, never a silent skip). Symbol strings intern
+/// through `symbols` (the publishing node's dictionary).
+fn set_mem_cell(
+    col: &mut MemColumn,
+    row: usize,
+    values: &ColumnData,
+    i: usize,
+    symbols: Option<&MemSymbols>,
+) -> Result<()> {
+    match (col, values) {
+        (MemColumn::Bool(v), ColumnData::Bool(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Short(v), ColumnData::Short(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Int(v), ColumnData::Int(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Long(v), ColumnData::Long(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Real(v), ColumnData::Real(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Float(v), ColumnData::Float(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Symbol(v), ColumnData::SymbolStr(src)) => match src.get(i) {
+            Some(Some(s)) => {
+                let symbols = symbols.ok_or_else(|| {
+                    Error::TypeError("UPDATE symbol patch without a symbol dictionary".into())
+                })?;
+                v[row] = symbols.intern(s)?;
+            }
+            Some(None) => v[row] = crate::types::SYMBOL_NULL,
+            None => {}
+        },
+        (MemColumn::Symbol(v), ColumnData::Symbol(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Timestamp(v), ColumnData::Timestamp(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        (MemColumn::Numeric8 { coeff, .. }, ColumnData::Numeric8(src)) => {
+            if let Some(x) = src.get(i) {
+                coeff[row] = *x;
+            }
+        }
+        (MemColumn::Numeric16 { coeff, .. }, ColumnData::Numeric16(src)) => {
+            if let Some(x) = src.get(i) {
+                coeff[row] = *x;
+            }
+        }
+        (MemColumn::NumericVar { values: vals, .. }, ColumnData::NumericVar(src)) => {
+            if let Some(x) = src.get(i) {
+                vals[row] = x.clone();
+            }
+        }
+        (MemColumn::Uuid(v), ColumnData::Uuid(src)) => {
+            if let Some(x) = src.get(i) {
+                v[row] = *x;
+            }
+        }
+        _ => {
+            return Err(Error::TypeError(
+                "UPDATE patch column variant does not match the column type".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// In-memory table data: partitions by date. A table may hold several
 /// daily partitions (keyed by the designated timestamp's UTC date, exactly
 /// like on-disk tables) or just one.
@@ -499,6 +596,9 @@ pub struct MemTable {
     /// Highest DELETE txid applied to this table; a replay of the same
     /// commit is a no-op (WAL applied_seq is the primary idempotency guard).
     applied_deletes: Mutex<std::collections::HashSet<u64>>,
+    /// UPDATE txids applied to this table (UPDATE design §8): replay
+    /// idempotency for in-place cell patches, mirroring `applied_deletes`.
+    applied_updates: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl MemTable {
@@ -513,6 +613,7 @@ impl MemTable {
             mut_lock: Mutex::new(()),
             rewrite_gen: std::sync::atomic::AtomicU64::new(0),
             applied_deletes: Mutex::new(Default::default()),
+            applied_updates: Mutex::new(Default::default()),
         }
     }
 
@@ -724,6 +825,95 @@ impl MemTable {
         self.bump_rewrite_generation();
         if txid != 0 {
             crate::lock(&self.applied_deletes).insert(txid);
+        }
+        Ok(true)
+    }
+
+    /// Publish one UPDATE's cell patches under a single write hold
+    /// (UPDATE design §8): replacements are built off the shared
+    /// state first (each patched column cloned, cells overwritten
+    /// below each `snapshot_end`), then swapped in at once, so a
+    /// reader sees either all of the UPDATE or none of it (§2.3).
+    /// Rows at `>= snapshot_end` are the concurrent-append tail and
+    /// are never touched (§2.2).
+    ///
+    /// `changes` is `(date, snapshot_end, [(col_idx, positions,
+    /// values)])` with `values` a sparse [`ColumnData`] aligned with
+    /// `positions` (symbol strings interned through `symbols` here,
+    /// on the publishing node). `expected_gen` pins the standalone
+    /// snapshot's rewrite generation; `txid == 0` disables replay
+    /// idempotency. Returns `Ok(false)` when the publish must be
+    /// discarded (generation moved, or this txid already applied).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_update<F>(
+        &self,
+        _schema: &[ColumnDef],
+        expected_gen: Option<u64>,
+        txid: u64,
+        symbols: Option<&MemSymbols>,
+        changes: &MemUpdateChanges,
+        verify: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let _m = crate::lock(&self.mut_lock);
+        verify()?;
+        if expected_gen.is_some_and(|g| g != self.rewrite_generation()) {
+            return Ok(false);
+        }
+        if txid != 0 && crate::lock(&self.applied_updates).contains(&txid) {
+            return Ok(false); // replay of an already-applied commit
+        }
+        let mut replacements: Vec<(Date, Vec<MemColumn>)> = Vec::with_capacity(changes.len());
+        {
+            let guard = self.read();
+            for (date, snapshot_end, patches) in changes {
+                let Some(cols) = guard.get(date) else {
+                    continue;
+                };
+                let mut next = cols.clone();
+                for (col_idx, positions, values) in patches {
+                    let Some(col) = next.get_mut(*col_idx) else {
+                        continue;
+                    };
+                    for (i, &row) in positions.iter().enumerate() {
+                        let row = row as usize;
+                        if row >= *snapshot_end || row >= col.len() {
+                            continue;
+                        }
+                        set_mem_cell(col, row, values, i, symbols)?;
+                    }
+                    col.invalidate_var_pair();
+                }
+                replacements.push((*date, next));
+            }
+        }
+        {
+            let mut guard = self.write();
+            for (date, cols) in replacements.iter() {
+                if let Some(slot) = guard.get_mut(date) {
+                    *slot = cols.clone();
+                }
+            }
+        }
+        // Positional caches name row positions/values; drop them for
+        // the touched partitions (mirrors the DELETE publish).
+        for (date, _) in replacements.iter() {
+            let mut gidx = match self.gidx_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            gidx.retain(|(d, _), _| d != date);
+            let mut parted = match self.parted_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            parted.retain(|(d, _), _| d != date);
+        }
+        self.bump_rewrite_generation();
+        if txid != 0 {
+            crate::lock(&self.applied_updates).insert(txid);
         }
         Ok(true)
     }
@@ -1057,6 +1247,11 @@ pub struct DiskTable {
     /// via pointer-compare on every snapshot (§4.3 D13). DELETE
     /// itself never moves `visible` — physical positions are stable.
     deleted: std::sync::Mutex<HashMap<Date, Option<Arc<DeletedState>>>>,
+    /// Published UPDATE overlay per partition (UPDATE design §4.3):
+    /// the mirror of `deleted` — seeded lazily on first snapshot,
+    /// refreshed by pointer-compare in read-only mode, swapped
+    /// atomically by `publish_updated_batch` under the publish gate.
+    updated: std::sync::Mutex<HashMap<Date, Option<Arc<UpdatedState>>>>,
     /// Opened read-only (another process holds the writer lock):
     /// snapshots refresh the visible watermark from physical lengths
     /// on every read, preserving the pre-A1 serving semantics (the
@@ -1168,6 +1363,11 @@ pub(crate) struct DiskSnapshot {
     /// Physical (replication-verification) snapshots always carry
     /// `None` — they read stored rows, tombstoned or not.
     pub deleted: Option<Arc<DeletedState>>,
+    /// UPDATE overlay pinned with this snapshot (UPDATE design §4.3):
+    /// the query sees exactly this patch set for its whole duration.
+    /// `None` = no live `.updated` pointer; physical snapshots always
+    /// carry `None` (they read stored rows, patched or not).
+    pub updated: Option<Arc<UpdatedState>>,
 }
 
 impl DiskTable {
@@ -1189,6 +1389,7 @@ impl DiskTable {
             cache.dates = None;
         }
         crate::lock(&self.deleted).clear();
+        crate::lock(&self.updated).clear();
     }
 
     fn invalidate_date(&self, date: Date) {
@@ -1199,6 +1400,7 @@ impl DiskTable {
             cache.dates = None;
         }
         crate::lock(&self.deleted).remove(&date);
+        crate::lock(&self.updated).remove(&date);
     }
 
     /// Tombstone state for `date` at `physical_rows` (design §4.3):
@@ -1249,6 +1451,50 @@ impl DiskTable {
             crate::partition::load_deleted_state(partition_root, physical_rows as u64)?
         };
         crate::lock(&self.deleted).insert(date, loaded.clone());
+        Ok(loaded)
+    }
+
+    /// UPDATE overlay state for `date` at `physical_rows` (UPDATE
+    /// design §4.3): the exact mirror of [`Self::deleted_state_for`]
+    /// over the `updated` map — seeded hit with live gen/layout
+    /// revalidation in writable mode, pointer-compare refresh in
+    /// read-only mode, lazy validated load on first use.
+    fn updated_state_for(
+        &self,
+        date: Date,
+        partition_root: &Path,
+        physical_rows: usize,
+        schema: &[ColumnDef],
+    ) -> Result<Option<Arc<UpdatedState>>> {
+        let seeded = crate::lock(&self.updated).get(&date).cloned();
+        let loaded = if self.read_only {
+            let cached = seeded.as_ref().and_then(|s| s.as_ref());
+            crate::partition::load_updated_state_cached(
+                partition_root,
+                physical_rows as u64,
+                schema,
+                cached,
+            )?
+        } else if let Some(state) = seeded {
+            match &state {
+                None => return Ok(state),
+                Some(s) => {
+                    let live_gen = crate::partition::live_generation_name(partition_root);
+                    let layout = crate::partition::current_layout_desc(partition_root)?;
+                    if s.gen_name == live_gen && s.layout == layout {
+                        return Ok(state);
+                    }
+                    crate::partition::load_updated_state(
+                        partition_root,
+                        physical_rows as u64,
+                        schema,
+                    )?
+                }
+            }
+        } else {
+            crate::partition::load_updated_state(partition_root, physical_rows as u64, schema)?
+        };
+        crate::lock(&self.updated).insert(date, loaded.clone());
         Ok(loaded)
     }
 
@@ -1367,6 +1613,7 @@ impl DiskTable {
             // stored rows verbatim, tombstoned or not (§10.3
             // covers SQL readers; internal verification is not one).
             deleted: None,
+            updated: None,
         })
     }
 
@@ -1429,12 +1676,20 @@ impl DiskTable {
             } else {
                 self.deleted_state_for(date, p.path(), rc_physical)?
             };
+            let updated = if physical_only {
+                None
+            } else {
+                let schema = p.schema().to_vec();
+                self.updated_state_for(date, p.path(), rc_physical, &schema)?
+            };
             p.set_deleted_state(deleted.clone());
+            p.set_updated_state(updated.clone());
             p.set_row_count_hint(rc);
             return Ok(DiskSnapshot {
                 partition: Arc::new(p),
                 row_count: rc,
                 deleted,
+                updated,
             });
         }
         // Fast path: cached template still current.
@@ -1472,12 +1727,25 @@ impl DiskTable {
                     } else {
                         self.deleted_state_for(date, entry.template.path(), entry.row_count)?
                     };
+                    let updated = if physical_only {
+                        None
+                    } else {
+                        let schema = entry.template.schema().to_vec();
+                        self.updated_state_for(
+                            date,
+                            entry.template.path(),
+                            entry.row_count,
+                            &schema,
+                        )?
+                    };
                     let mut snap = entry.template.snapshot_clone(rc);
                     snap.set_deleted_state(deleted.clone());
+                    snap.set_updated_state(updated.clone());
                     return Ok(DiskSnapshot {
                         partition: Arc::new(snap),
                         row_count: rc,
                         deleted,
+                        updated,
                     });
                 }
             }
@@ -1514,12 +1782,20 @@ impl DiskTable {
                 } else {
                     self.deleted_state_for(date, entry.template.path(), rc)?
                 };
+                let updated = if physical_only {
+                    None
+                } else {
+                    let schema = entry.template.schema().to_vec();
+                    self.updated_state_for(date, entry.template.path(), rc, &schema)?
+                };
                 let mut snap = entry.template.snapshot_clone(rc_visible);
                 snap.set_deleted_state(deleted.clone());
+                snap.set_updated_state(updated.clone());
                 return Ok(DiskSnapshot {
                     partition: Arc::new(snap),
                     row_count: rc_visible,
                     deleted,
+                    updated,
                 });
             }
             if !closed && !entry.closed && rc >= entry.row_count {
@@ -1546,7 +1822,14 @@ impl DiskTable {
         } else {
             self.deleted_state_for(date, fresh.path(), rc)?
         };
+        let updated = if physical_only {
+            None
+        } else {
+            let schema = fresh.schema().to_vec();
+            self.updated_state_for(date, fresh.path(), rc, &schema)?
+        };
         fresh.set_deleted_state(deleted.clone());
+        fresh.set_updated_state(updated.clone());
         fresh.set_row_count_hint(rc);
         let template = Arc::new(fresh);
         cache.clock += 1;
@@ -1580,6 +1863,7 @@ impl DiskTable {
             partition: Arc::new(snap),
             row_count: rc_visible,
             deleted,
+            updated,
         })
     }
 }
@@ -2486,6 +2770,40 @@ impl TableHandle {
                 let _gate = self.publish_gate.write();
                 for (date, state) in targets {
                     crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
+                }
+                if seq != 0 {
+                    self.advance_publish_seq(seq);
+                }
+            }
+            #[cfg(feature = "server")]
+            if seq != 0 {
+                self.subscription_hub.publish(seq);
+            }
+        } else if seq != 0 {
+            self.advance_publish_seq(seq);
+            #[cfg(feature = "server")]
+            self.subscription_hub.publish(seq);
+        }
+    }
+
+    /// Publish a whole UPDATE statement's overlay states under ONE
+    /// publish-write hold (UPDATE design §4.3): a reader's grouped
+    /// snapshot acquisition runs either entirely before the batch
+    /// (pre-update image pinned) or entirely after it, so no reader
+    /// ever observes a prefix of an UPDATE (§2.3). `visible` never
+    /// moves — UPDATE changes no physical counts.
+    pub(crate) fn publish_updated_batch(&self, targets: &[(Date, Arc<UpdatedState>)]) {
+        self.publish_updated_batch_at(targets, 0);
+    }
+
+    /// As [`Self::publish_updated_batch`], advancing `publish_seq` and
+    /// feeding the live ring at the update commit's durable seq.
+    pub(crate) fn publish_updated_batch_at(&self, targets: &[(Date, Arc<UpdatedState>)], seq: u64) {
+        if let TableKind::Disk(disk) = &self.kind {
+            {
+                let _gate = self.publish_gate.write();
+                for (date, state) in targets {
+                    crate::lock(&disk.updated).insert(*date, Some(Arc::clone(state)));
                 }
                 if seq != 0 {
                     self.advance_publish_seq(seq);
@@ -4018,6 +4336,7 @@ impl crate::Engine {
                     capacity: self.options.partition_cache_capacity,
                     visible: std::sync::Mutex::new(visible),
                     deleted: std::sync::Mutex::new(deleted),
+                    updated: std::sync::Mutex::new(HashMap::new()),
                     read_only,
                 }))
             }
@@ -4591,6 +4910,7 @@ mod tests {
             capacity: 1024,
             visible: Mutex::new(HashMap::new()),
             deleted: Mutex::new(HashMap::new()),
+            updated: Mutex::new(HashMap::new()),
             read_only: true,
         };
         assert!(disk

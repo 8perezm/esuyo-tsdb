@@ -380,6 +380,22 @@ pub fn create_snapshot(
             }
         }
     }
+    // Referenced UPDATE patch files (UPDATE design §7 mirror of the
+    // bitmap rule above): a `.upd-<txid>.bin` is data ONLY when a
+    // `.updated` pointer in the same tree references it.
+    let mut referenced_patches = std::collections::HashSet::new();
+    for f in &files {
+        if f.file_name()
+            .is_some_and(|n| n == crate::partition::UPDATED_POINTER_FILE)
+        {
+            if let Ok(Some(ptr)) =
+                crate::partition::UpdatedPointer::read_from(f.parent().unwrap_or(&root))
+            {
+                referenced_patches
+                    .insert(f.with_file_name(crate::partition::updated_patch_file_name(ptr.txid)));
+            }
+        }
+    }
     let mut entries = Vec::new();
     for file in files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
@@ -390,12 +406,22 @@ pub fn create_snapshot(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if fname.ends_with(".bm.tmp") || fname == ".deleted.tmp" {
+        if fname.ends_with(".bm.tmp")
+            || fname == ".deleted.tmp"
+            || fname.ends_with(".bin.tmp")
+            || fname == ".updated.tmp"
+        {
             continue;
         }
         if fname.starts_with(".del-")
             && fname.ends_with(".bm")
             && !referenced_bitmaps.contains(&file)
+        {
+            continue;
+        }
+        if fname.starts_with(".upd-")
+            && fname.ends_with(".bin")
+            && !referenced_patches.contains(&file)
         {
             continue;
         }

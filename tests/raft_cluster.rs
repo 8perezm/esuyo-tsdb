@@ -922,6 +922,57 @@ async fn raft_alter_after_delete_carries_tombstones() {
     cluster.stop_all().await;
 }
 
+/// UPDATE (UPDATE design §7) is proposed once as a single
+/// `UpdateCommit` (WAL kind 22) and applied identically on every node:
+/// same values everywhere, and still the same after a cold leader
+/// restart replays the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_update_converges_and_survives_leader_restart() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[leader].eng();
+    create_table(&engine); // trades(ts, n)
+    insert_batch(&engine, 0, 12).expect("insert");
+    assert_eq!(count(&engine), 12);
+
+    let res = engine
+        .execute("UPDATE trades SET n = n + 100 WHERE n < 4")
+        .expect("update");
+    match res {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!((tag.as_str(), rows_affected), ("UPDATE", 4))
+        }
+        other => panic!("unexpected UPDATE result: {other:?}"),
+    }
+    let applied_update = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied_update, Duration::from_secs(20)).await;
+        }
+    }
+
+    let mut expected: Vec<i64> = vec![100, 101, 102, 103, 4, 5, 6, 7, 8, 9, 10, 11];
+    expected.sort_unstable();
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        let mut got = values(&eng);
+        got.sort_unstable();
+        assert_eq!(got, expected, "node {} diverged after UPDATE", node.id);
+    }
+
+    // Cold-restart the leader: replaying the UpdateCommit must reproduce
+    // the same image; followers keep the converged one throughout.
+    cluster.restart_cold(leader).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        let mut got = values(&eng);
+        got.sort_unstable();
+        assert_eq!(got, expected, "node {} changed across restart", node.id);
+    }
+    cluster.stop_all().await;
+}
+
 /// Task N7: the variable-numeric retype is proposed once by the Raft
 /// leader and applied identically on every node. All nodes must read
 /// the same exact decimals and materialise byte-identical offset/blob

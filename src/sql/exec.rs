@@ -35,7 +35,7 @@ use crate::types::{
 };
 
 use super::cancel::{check_token, CancelToken};
-use super::catalog::{PartitionSource, SymSnapshot, TableHandle};
+use super::catalog::{MemUpdateChanges, PartitionSource, SymSnapshot, TableHandle};
 use super::expr::{
     bool_col, compare_values, eval_expr, eval_group_expr, eval_tri, f64_col, i64_col, sub_slice,
     AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
@@ -808,6 +808,7 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::Drop { .. }
                 | LogicalPlan::Insert(_)
                 | LogicalPlan::Delete { .. }
+                | LogicalPlan::Update { .. }
                 | LogicalPlan::Seal { .. }
                 | LogicalPlan::Compress { .. }
                 | LogicalPlan::Alter(_)
@@ -889,6 +890,23 @@ pub fn execute_plan<'a>(
         } => execute_delete(
             engine,
             table,
+            where_expr.as_ref(),
+            referenced_cols,
+            returning,
+            dict,
+            now_ns,
+            stats,
+        ),
+        LogicalPlan::Update {
+            table,
+            assignments,
+            where_expr,
+            referenced_cols,
+            returning,
+        } => execute_update(
+            engine,
+            table,
+            assignments,
             where_expr.as_ref(),
             referenced_cols,
             returning,
@@ -1729,6 +1747,72 @@ fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
 
+// UPDATE deterministic pause point (mirrors the DELETE pause above):
+// snapshot + holds in place, scan not started.
+#[cfg(any(test, feature = "fault-inject"))]
+static UPDATE_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static UPDATE_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static UPDATE_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static UPDATE_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_update_pause_for(table: &str) {
+    UPDATE_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    UPDATE_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&UPDATE_PAUSE_TABLE) = Some(table.to_string());
+    UPDATE_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn update_pause_reached() -> bool {
+    UPDATE_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_update_pause() {
+    UPDATE_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn update_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
+    if !UPDATE_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&UPDATE_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !UPDATE_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    UPDATE_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !UPDATE_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if check_token(cancel).is_err() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    UPDATE_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn update_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
+
 // ---------------------------------------------------------------------------
 // DELETE crash-injection hooks (design §18; mirrors `set_tx_fault`, §1.2).
 // ---------------------------------------------------------------------------
@@ -1796,6 +1880,73 @@ pub(crate) fn delete_fault_after_marker(point: u32, txid: u64) -> Result<()> {
         Error::OutcomeUnknown(format!(
             "DELETE tx {txid} committed but was interrupted at checkpoint {point} ({e}); \
              recovery will complete the delete on next open"
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE crash-injection hooks (UPDATE design §6; mirrors DELETE §18).
+// ---------------------------------------------------------------------------
+
+/// Arm point: the replicated UPDATE's WAL commit marker is durable, but
+/// apply (patch/pointer writes + publish) has not run. Restart replays.
+pub const UPDATE_FAULT_AFTER_LOG: u32 = 1;
+/// Arm point: before the replicated UPDATE logs anything.
+pub const UPDATE_FAULT_BEFORE_LOG: u32 = 2;
+/// Standalone: staging patch files durable, marker not written.
+pub const UPDATE_FAULT_AFTER_STAGING: u32 = 3;
+/// Standalone: journal record written, not yet fsynced.
+pub const UPDATE_FAULT_BEFORE_JOURNAL_FSYNC: u32 = 4;
+/// Standalone: marker fsynced, before any pointer flip.
+pub const UPDATE_FAULT_AFTER_JOURNAL: u32 = 5;
+/// Standalone: first pointer flipped, others pending.
+pub const UPDATE_FAULT_BETWEEN_FLIPS: u32 = 6;
+/// Standalone: all pointers flipped, in-memory map not swapped.
+pub const UPDATE_FAULT_AFTER_FLIPS: u32 = 7;
+/// Standalone: map swapped, journal not yet deleted.
+pub const UPDATE_FAULT_AFTER_PUBLISH: u32 = 8;
+/// Applied `UpdateCommit`: patch/pointer writes done, publish pending.
+pub const UPDATE_FAULT_BEFORE_APPLY_PUBLISH: u32 = 9;
+
+#[cfg(any(test, feature = "fault-inject"))]
+static UPDATE_FAULT_POINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Arm a one-shot UPDATE fault (0 = disarms). Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn set_update_fault(point: u32) {
+    UPDATE_FAULT_POINT.store(point, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Disarm any armed UPDATE fault. Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn update_fault_checkpoint_disarm() {
+    UPDATE_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn update_fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if UPDATE_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) == point {
+            UPDATE_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected UPDATE fault at checkpoint {point}"),
+            )));
+        }
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = point;
+    Ok(())
+}
+
+/// Post-marker faults surface as outcome-unknown (UPDATE design §6).
+pub(crate) fn update_fault_after_marker(point: u32, txid: u64) -> Result<()> {
+    update_fault_checkpoint(point).map_err(|e| {
+        Error::OutcomeUnknown(format!(
+            "UPDATE tx {txid} committed but was interrupted at checkpoint {point} ({e}); \
+             recovery will complete the update on next open"
         ))
     })
 }
@@ -3287,6 +3438,1318 @@ fn commit_delete_replicated(
         tag: "DELETE".to_string(),
         rows_affected: total_newly,
     })
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE execution (UPDATE design §§2-8; mirrors DELETE §§5-8)
+// ---------------------------------------------------------------------------
+
+/// Documented hard cap on rows one `UPDATE ... RETURNING` may
+/// materialise (env `ESUYO_UPDATE_RETURNING_MAX_ROWS` overrides).
+pub const UPDATE_RETURNING_MAX_ROWS: usize = 1_000_000;
+
+pub fn update_returning_max_rows() -> usize {
+    std::env::var("ESUYO_UPDATE_RETURNING_MAX_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(UPDATE_RETURNING_MAX_ROWS)
+}
+
+pub(crate) fn check_update_returning_limit(returning: &[ProjectionItem], rows: u64) -> Result<()> {
+    if !returning.is_empty() && rows > update_returning_max_rows() as u64 {
+        return Err(Error::ResultTooLarge(format!(
+            "UPDATE ... RETURNING would return {rows} rows, above the \
+             documented limit of {}; nothing was updated (narrow the \
+             WHERE clause or omit RETURNING)",
+            update_returning_max_rows()
+        )));
+    }
+    Ok(())
+}
+
+fn update_final_result(returning_rows: Option<ResultSet>, rows_affected: u64) -> QueryResult {
+    match returning_rows {
+        Some(rs) => QueryResult::Rows(rs),
+        None => QueryResult::Command {
+            tag: "UPDATE".to_string(),
+            rows_affected,
+        },
+    }
+}
+
+fn update_zero_result(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    returning: &[ProjectionItem],
+    now_ns: i64,
+) -> Result<QueryResult> {
+    if returning.is_empty() {
+        Ok(QueryResult::Command {
+            tag: "UPDATE".to_string(),
+            rows_affected: 0,
+        })
+    } else {
+        Ok(QueryResult::Rows(empty_returning_result(
+            engine, schema, returning, now_ns,
+        )?))
+    }
+}
+
+/// One partition's staged UPDATE successor: sparse `(col_idx,
+/// positions, values)` merged over any predecessor overlay, ready for
+/// the WAL `UpdateCommit` (replicated) or patch-file + journal commit
+/// (standalone).
+struct StagedUpdate {
+    date: Date,
+    part_root: std::path::PathBuf,
+    gen_name: String,
+    layout: crate::partition::LayoutDesc,
+    snapshot_end: usize,
+    successor: Vec<(usize, Vec<u32>, ColumnData)>,
+    prev_txid: Option<u64>,
+}
+
+/// Convert an owned [`RawScalar`] (a resolved column default) to a
+/// [`Value`] so the successor merge treats defaults like expressions.
+fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
+    match v {
+        RawScalar::Null | RawScalar::Default => Value::Null,
+        RawScalar::Bool(b) => Value::Bool(b),
+        RawScalar::Long(n) => Value::Long(n),
+        RawScalar::Float(f) => Value::Float(f),
+        RawScalar::Timestamp(ns) => Value::Timestamp(ns),
+        RawScalar::Text(s) => Value::Text(s.to_string()),
+        RawScalar::OwnedText(s) => Value::Text(s),
+        RawScalar::Numeric(d) => Value::Numeric(d),
+        RawScalar::Uuid(u) => Value::Uuid(u),
+    }
+}
+
+/// Old-row value at `idx` of a storage slice as a [`Value`] (RETURNING
+/// capture; symbol ids resolve through `dict`).
+fn slice_value_at(slice: ColumnSlice<'_>, idx: usize, dict: &SymSnapshot) -> Value {
+    match slice {
+        ColumnSlice::Bool(v) => match v.get(idx) {
+            Some(b) => Value::Bool(*b != 0),
+            None => Value::Null,
+        },
+        ColumnSlice::Short(v) => match v.get(idx) {
+            Some(x) if *x != SHORT_NULL => Value::Long(i64::from(*x)),
+            _ => Value::Null,
+        },
+        ColumnSlice::Int(v) => match v.get(idx) {
+            Some(x) if *x != INT_NULL => Value::Long(i64::from(*x)),
+            _ => Value::Null,
+        },
+        ColumnSlice::Long(v) => match v.get(idx) {
+            Some(x) if *x != LONG_NULL => Value::Long(*x),
+            _ => Value::Null,
+        },
+        ColumnSlice::Real(v) => match v.get(idx) {
+            Some(x) if !x.is_nan() => Value::Float(f64::from(*x)),
+            _ => Value::Null,
+        },
+        ColumnSlice::Float(v) => match v.get(idx) {
+            Some(x) if !x.is_nan() => Value::Float(*x),
+            _ => Value::Null,
+        },
+        ColumnSlice::Symbol(v) => match v.get(idx) {
+            Some(x) if *x != SYMBOL_NULL => match dict.get(*x) {
+                Some(s) => Value::Text(s),
+                None => Value::Null,
+            },
+            _ => Value::Null,
+        },
+        ColumnSlice::Timestamp(v) => match v.get(idx) {
+            Some(x) if *x != TIMESTAMP_NULL => Value::Timestamp(*x),
+            _ => Value::Null,
+        },
+        ColumnSlice::Numeric8 { coeff, scale } => match coeff.get(idx) {
+            Some(c) if *c != NUMERIC8_NULL => Value::Numeric(Decimal::from_coeff8(*c, scale)),
+            _ => Value::Null,
+        },
+        ColumnSlice::Numeric16 { coeff, scale } => match coeff.get(idx) {
+            Some(c) if *c != NUMERIC16_NULL => Value::Numeric(Decimal::from_coeff16(*c, scale)),
+            _ => Value::Null,
+        },
+        ColumnSlice::NumericVar { offsets, blob } => match var_decimal_at(offsets, blob, idx) {
+            Some(d) => Value::Numeric(d),
+            None => Value::Null,
+        },
+        ColumnSlice::Uuid(v) => match v.get(idx) {
+            Some(u) if !u.is_null() => Value::Uuid(*u),
+            _ => Value::Null,
+        },
+    }
+}
+
+/// Seed a successor-merge map from a predecessor overlay: each raw
+/// patch cell becomes its [`Value`] (symbol ids resolve through
+/// `dict`; the variable tier decodes its blob records).
+fn prev_patch_values(
+    schema: &[ColumnDef],
+    prev: &crate::partition::UpdatedState,
+    dict: &SymSnapshot,
+) -> Result<BTreeMap<usize, BTreeMap<u32, Value>>> {
+    let mut out: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+    for patch in &prev.patches {
+        let Some(col_idx) = schema.iter().position(|d| d.name == patch.name) else {
+            continue;
+        };
+        let def = &schema[col_idx];
+        let map = out.entry(col_idx).or_default();
+        if def.is_variable_numeric() {
+            for (row, rec) in patch.var_records() {
+                if row as usize >= prev.snapshot_end {
+                    continue;
+                }
+                let v = if rec.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Numeric(Decimal::from_var_blob(rec).map_err(|e| {
+                        Error::CorruptColumnFile(format!("UPDATE patch for {:?}: {e}", def.name))
+                    })?)
+                };
+                map.insert(row, v);
+            }
+            continue;
+        }
+        let width = patch.width as usize;
+        for (i, &row) in patch.positions.iter().enumerate() {
+            if row as usize >= prev.snapshot_end {
+                continue;
+            }
+            let Some(cell) = patch.cells.get(i * width..i * width + width) else {
+                continue;
+            };
+            let v = raw_cell_value(def, cell, dict)?;
+            map.insert(row, v);
+        }
+    }
+    Ok(out)
+}
+
+/// One fixed-width raw patch cell as a [`Value`].
+fn raw_cell_value(def: &ColumnDef, cell: &[u8], dict: &SymSnapshot) -> Result<Value> {
+    let take = |n: usize| -> Result<&[u8]> {
+        cell.get(..n).ok_or_else(|| {
+            Error::CorruptColumnFile(format!("UPDATE patch cell for {:?} is short", def.name))
+        })
+    };
+    Ok(match def.ty {
+        ColumnType::Bool => Value::Bool(take(1)?[0] != 0),
+        ColumnType::Short => {
+            let x = i16::from_le_bytes(take(2)?.try_into().expect("2 bytes"));
+            if x == SHORT_NULL {
+                Value::Null
+            } else {
+                Value::Long(i64::from(x))
+            }
+        }
+        ColumnType::Int => {
+            let x = i32::from_le_bytes(take(4)?.try_into().expect("4 bytes"));
+            if x == INT_NULL {
+                Value::Null
+            } else {
+                Value::Long(i64::from(x))
+            }
+        }
+        ColumnType::Long => {
+            let x = i64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
+            if x == LONG_NULL {
+                Value::Null
+            } else {
+                Value::Long(x)
+            }
+        }
+        ColumnType::Real => {
+            let x = f32::from_bits(u32::from_le_bytes(take(4)?.try_into().expect("4 bytes")));
+            if x.is_nan() {
+                Value::Null
+            } else {
+                Value::Float(f64::from(x))
+            }
+        }
+        ColumnType::Float => {
+            let x = f64::from_bits(u64::from_le_bytes(take(8)?.try_into().expect("8 bytes")));
+            if x.is_nan() {
+                Value::Null
+            } else {
+                Value::Float(x)
+            }
+        }
+        ColumnType::Symbol => {
+            let x = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes"));
+            if x == SYMBOL_NULL {
+                Value::Null
+            } else {
+                match dict.get(x) {
+                    Some(s) => Value::Text(s),
+                    None => {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "UPDATE patch symbol id {x} for {:?} does not resolve",
+                            def.name
+                        )));
+                    }
+                }
+            }
+        }
+        ColumnType::Timestamp => {
+            let x = i64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
+            if x == TIMESTAMP_NULL {
+                Value::Null
+            } else {
+                Value::Timestamp(x)
+            }
+        }
+        ColumnType::Numeric => {
+            if cell.len() == 16 {
+                let x = i128::from_le_bytes(take(16)?.try_into().expect("16 bytes"));
+                if x == NUMERIC16_NULL {
+                    Value::Null
+                } else {
+                    Value::Numeric(Decimal::from_coeff16(x, i32::from(def.scale())))
+                }
+            } else {
+                let x = i64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
+                if x == NUMERIC8_NULL {
+                    Value::Null
+                } else {
+                    Value::Numeric(Decimal::from_coeff8(x, i32::from(def.scale())))
+                }
+            }
+        }
+        ColumnType::Uuid => {
+            let bytes: [u8; 16] = take(16)?.try_into().expect("16 bytes");
+            let u = crate::uuid::Uuid::from_bytes(bytes);
+            if u.is_null() {
+                Value::Null
+            } else {
+                Value::Uuid(u)
+            }
+        }
+    })
+}
+
+/// Build sparse successor columns from a merged value map: positions
+/// are the sorted map keys; values go through [`push_typed`] (the
+/// INSERT conversion), so type/overflow errors abort pre-marker.
+fn successor_columns(
+    schema: &[ColumnDef],
+    merged: &BTreeMap<usize, BTreeMap<u32, Value>>,
+    schema_len: usize,
+) -> Result<Vec<(usize, Vec<u32>, ColumnData)>> {
+    let _ = schema_len;
+    let mut out = Vec::with_capacity(merged.len());
+    for (&col_idx, cells) in merged {
+        if cells.is_empty() {
+            continue;
+        }
+        let def = &schema[col_idx];
+        let mut positions = Vec::with_capacity(cells.len());
+        let mut values = empty_column_for_def(def);
+        for (&pos, v) in cells {
+            positions.push(pos);
+            push_typed(&mut values, def, &RawScalar::from_value(v))?;
+        }
+        out.push((col_idx, positions, values));
+    }
+    Ok(out)
+}
+
+/// Reject an explicit `NULL` into a serial column (mirrors INSERT's
+/// not-null rule for `nextval` columns).
+fn check_update_serial_null(def: &ColumnDef, v: &Value) -> Result<()> {
+    if matches!(def.default, Some(ColumnDefault::NextVal(_))) && matches!(v, Value::Null) {
+        return Err(Error::NotNull(format!(
+            "null value in column {:?} violates not-null constraint",
+            def.name
+        )));
+    }
+    Ok(())
+}
+
+/// Evaluate every SET expression over one chunk's matched rows:
+/// returns, per assignment, the new [`Value`]s aligned with
+/// `matched_local`. `Expr::Default` resolves the column default per
+/// row (serial allocation included).
+#[allow(clippy::too_many_arguments)]
+fn eval_update_assignments(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    assignments: &[(usize, Expr)],
+    chunk: &ChunkView<'_>,
+    matched_local: &[usize],
+    dict: &SymSnapshot,
+) -> Result<Vec<Vec<Value>>> {
+    let sequences = engine.sequences();
+    let mut out = Vec::with_capacity(assignments.len());
+    for (col_idx, expr) in assignments {
+        let def = &schema[*col_idx];
+        let mut values = Vec::with_capacity(matched_local.len());
+        if matches!(expr, Expr::Default) {
+            for _ in matched_local {
+                let scalar = resolve_default_scalar(schema, Some(&sequences), *col_idx)?;
+                let v = match scalar {
+                    Some(s) => raw_scalar_to_value(s),
+                    None => Value::Null,
+                };
+                check_update_serial_null(def, &v)?;
+                values.push(v);
+            }
+        } else {
+            let vector = eval_expr(expr, chunk)?;
+            for &li in matched_local {
+                let v = vector.get_scalar(li, dict).to_value(dict);
+                check_update_serial_null(def, &v)?;
+                values.push(v);
+            }
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
+/// Matched rows of one UPDATE scan, grouped by partition:
+/// `(date, positions, col_idx -> row -> new value)`.
+type UpdateMatchedByDate = Vec<(Date, Vec<u32>, BTreeMap<usize, BTreeMap<u32, Value>>)>;
+
+/// Execute `UPDATE` on a disk table (UPDATE design §§4-7). Mirrors
+/// `execute_delete`: `delete_guard` serialises UPDATE vs UPDATE/DELETE,
+/// the grouped snapshot pins `(row_count, deleted, updated)` per
+/// partition, INSERT/COPY/SELECT flow throughout (rows appended past
+/// `snapshot_end` survive untouched), and the commit is one marker —
+/// a standalone `.tx/update-<txid>` journal after durable patch files,
+/// or one WAL `UpdateCommit`. SET expressions evaluate over the
+/// pre-update row (the snapshot's pinned overlay included); matched
+/// rows exclude tombstoned positions. Any type/overflow error during
+/// the scan or successor build aborts before the marker: nothing changes.
+#[allow(clippy::too_many_arguments)]
+fn execute_update(
+    engine: &crate::Engine,
+    table: &str,
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    returning: &[ProjectionItem],
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &ExecStats,
+) -> Result<QueryResult> {
+    use crate::partition::{
+        current_layout_desc, encode_updated_patches, live_generation_name, updated_patch_file_name,
+        updated_patch_staging_name, write_updated_patch_file, UpdateJournalPartition,
+        UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+    };
+
+    let handle = engine.lookup_table(table)?;
+    if handle.is_in_memory() {
+        return execute_update_mem(
+            engine,
+            &handle,
+            table,
+            assignments,
+            where_expr,
+            referenced_cols,
+            returning,
+            dict,
+            now_ns,
+            stats,
+        );
+    }
+    let schema = handle.schema();
+    let cancel = stats.cancel_token();
+    // Serialize UPDATE vs UPDATE/DELETE (§5.1); INSERT/COPY/SELECT never take it.
+    let _delete_lock = handle.delete_guard(cancel)?;
+    check_token(cancel)?;
+    let schema_version = handle.schema_version();
+    let designated = handle.designated_ts_index();
+    let capture_cols = returning_columns(returning);
+    let assigned_cols: BTreeSet<usize> = assignments.iter().map(|(c, _)| *c).collect();
+
+    let pruning = prune_from_where(where_expr, designated, dict, now_ns);
+    if pruning.unknown_symbol {
+        return update_zero_result(engine, schema, returning, now_ns);
+    }
+    let dates: Vec<Date> = handle
+        .list_dates()?
+        .into_iter()
+        .filter(|d| date_in_pruning(*d, &pruning))
+        .collect();
+    if dates.is_empty() {
+        return update_zero_result(engine, schema, returning, now_ns);
+    }
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
+    }
+    let mut parts = Vec::with_capacity(dates.len());
+    for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
+        parts.push((*date, snap?));
+    }
+    let hold_dates: Vec<Date> = parts
+        .iter()
+        .filter(|(_, s)| s.row_count > 0)
+        .map(|(d, _)| *d)
+        .collect();
+    for date in &hold_dates {
+        handle.set_delete_hold(*date, true);
+    }
+    let _holds = DeleteHolds {
+        handle: &handle,
+        dates: hold_dates,
+    };
+    update_pause_after_snapshot(cancel, table);
+    check_token(cancel)?;
+
+    let txid = crate::Engine::new_tx_id();
+    let mut staged: Vec<StagedUpdate> = Vec::new();
+    // Per-partition matched positions + new values (RETURNING scatter).
+    let mut matched_by_date: UpdateMatchedByDate = Vec::new();
+    let mut total_matched: u64 = 0;
+
+    for (date, snap) in &parts {
+        let snapshot_end = snap.row_count;
+        if snapshot_end == 0 {
+            continue;
+        }
+        check_token(cancel)?;
+        let part_root = snap.partition.path().to_path_buf();
+        let gen_name = snap.partition.generation_name();
+        let layout = current_layout_desc(&part_root)?;
+        let prev_updated = snap.updated.clone();
+        let prev_txid = prev_updated.as_ref().map(|s| s.txid);
+        let deleted = snap.deleted.clone();
+
+        // Successor merge map seeded from the predecessor overlay.
+        let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match &prev_updated {
+            Some(prev) => prev_patch_values(schema, prev, dict)?,
+            None => BTreeMap::new(),
+        };
+        let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+        let mut matched: Vec<u32> = Vec::new();
+
+        let source = PartitionSource::Disk {
+            partition: &snap.partition,
+            row_count: snapshot_end,
+            deleted: None,
+        };
+        let schema_len = schema.len();
+        let mut start = 0usize;
+        while start < snapshot_end {
+            check_token(cancel)?;
+            let end = (start + CHUNK_ROWS).min(snapshot_end);
+            let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema_len).map(|_| None).collect();
+            for &idx in referenced_cols {
+                let slice = source.column_slice(schema, idx).map_err(|e| {
+                    if live_generation_name(&part_root) == gen_name {
+                        return e;
+                    }
+                    Error::SchemaChanged(format!(
+                        "table {table:?} partition {date} changed layout during UPDATE \
+                         (a seal raced the scan); retry the statement"
+                    ))
+                })?;
+                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+            }
+            let chunk = ChunkView {
+                slices,
+                len: end - start,
+                deleted: None,
+                base_row: start,
+                dict,
+                now_ns,
+            };
+            let tri = match where_expr {
+                None => vec![1i8; end - start],
+                Some(expr) => eval_tri(expr, &chunk)?,
+            };
+            let matched_local: Vec<usize> = tri
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| {
+                    **t == 1 && !deleted.as_ref().is_some_and(|d| d.is_deleted(start + i))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !matched_local.is_empty() {
+                let per_assignment = eval_update_assignments(
+                    engine,
+                    schema,
+                    assignments,
+                    &chunk,
+                    &matched_local,
+                    dict,
+                )?;
+                for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
+                    let col_idx = assignment.0;
+                    let col_new = new_values.entry(col_idx).or_default();
+                    let col_merged = merged.entry(col_idx).or_default();
+                    for (li, v) in matched_local.iter().zip(values.iter()) {
+                        let pos = (start + li) as u32;
+                        col_new.insert(pos, v.clone());
+                        col_merged.insert(pos, v.clone());
+                    }
+                }
+                matched.extend(matched_local.iter().map(|li| (start + li) as u32));
+            }
+            start = end;
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        total_matched += matched.len() as u64;
+        // Successor build validates every new value (push_typed) here,
+        // pre-marker: a type/overflow error aborts the whole statement.
+        let successor = successor_columns(schema, &merged, schema_len)?;
+        staged.push(StagedUpdate {
+            date: *date,
+            part_root,
+            gen_name,
+            layout,
+            snapshot_end,
+            successor,
+            prev_txid,
+        });
+        matched_by_date.push((*date, matched, new_values));
+    }
+
+    check_update_returning_limit(returning, total_matched)?;
+    if total_matched == 0 {
+        return update_zero_result(engine, schema, returning, now_ns);
+    }
+    check_token(cancel)?;
+
+    // RETURNING capture: old row values from the pinned snapshot,
+    // assigned columns scattered with their new values (PostgreSQL:
+    // RETURNING sees the post-update row).
+    let mut update_returning_rows: Option<ResultSet> = None;
+    if !returning.is_empty() {
+        let mut captured: Vec<ColumnData> = schema.iter().map(empty_column_for_def).collect();
+        for (date, snap) in &parts {
+            let Some((_, positions, new_values)) =
+                matched_by_date.iter().find(|(d, _, _)| d == date)
+            else {
+                continue;
+            };
+            let staged_part = staged.iter().find(|s| s.date == *date);
+            let snapshot_end = staged_part.map_or(snap.row_count, |s| s.snapshot_end);
+            check_token(cancel)?;
+            let source = PartitionSource::Disk {
+                partition: &snap.partition,
+                row_count: snapshot_end,
+                deleted: None,
+            };
+            for &idx in &capture_cols {
+                let def = &schema[idx];
+                let slice = source.column_slice(schema, idx).map_err(|e| {
+                    if live_generation_name(snap.partition.path())
+                        == snap.partition.generation_name()
+                    {
+                        e
+                    } else {
+                        Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} changed layout during UPDATE; \
+                             retry the statement"
+                        ))
+                    }
+                })?;
+                for &pos in positions {
+                    let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
+                        Some(v) => v.clone(),
+                        None => slice_value_at(slice, pos as usize, dict),
+                    };
+                    push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                }
+            }
+        }
+        update_returning_rows = Some(returning_result(
+            engine,
+            schema,
+            returning,
+            &captured,
+            total_matched as usize,
+            now_ns,
+        )?);
+    }
+
+    // Replicated: one UpdateCommit is the marker; apply owns the files.
+    if engine.replication().is_some() {
+        commit_update_replicated(
+            engine,
+            &handle,
+            table,
+            &staged,
+            txid,
+            schema_version,
+            now_ns,
+            total_matched,
+            cancel,
+        )?;
+        return Ok(update_final_result(update_returning_rows, total_matched));
+    }
+
+    // Standalone: patch files durable before the journal marker (§6.2).
+    struct StagedFiles {
+        pointer: UpdatedPointer,
+        state: UpdatedState,
+        part_root: std::path::PathBuf,
+        prev_txid: Option<u64>,
+    }
+    let mut staged_files: Vec<StagedFiles> = Vec::with_capacity(staged.len());
+    let cleanup_files = |staged_files: &[StagedFiles], staged: &[StagedUpdate]| {
+        for s in staged_files {
+            let _ = std::fs::remove_file(s.part_root.join(updated_patch_file_name(txid)));
+            let _ = std::fs::remove_file(s.part_root.join(updated_patch_staging_name(txid)));
+        }
+        for s in staged.iter().skip(staged_files.len()) {
+            let _ = std::fs::remove_file(s.part_root.join(updated_patch_file_name(txid)));
+            let _ = std::fs::remove_file(s.part_root.join(updated_patch_staging_name(txid)));
+        }
+    };
+    for s in &staged {
+        let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(s.successor.len());
+        for (col_idx, positions, values) in &s.successor {
+            let def = &schema[*col_idx];
+            let symbol_ids = intern_successor_symbols(engine, def, values)?;
+            let (width, cells) =
+                crate::partition::patch_cells_from_values(def, values, symbol_ids.as_deref())?;
+            patches.push(UpdatedColumnPatch::new(
+                def.name.clone(),
+                width,
+                positions.clone(),
+                cells,
+            ));
+        }
+        let bytes = encode_updated_patches(&patches);
+        if let Err(e) = write_updated_patch_file(&s.part_root, txid, &bytes) {
+            cleanup_files(&staged_files, &staged);
+            return Err(e);
+        }
+        let pointer = UpdatedPointer::from_patches(
+            txid,
+            s.gen_name.clone(),
+            s.layout,
+            s.snapshot_end as u64,
+            &patches,
+            &bytes,
+        );
+        staged_files.push(StagedFiles {
+            state: UpdatedState::from_validated(&pointer, patches),
+            pointer,
+            part_root: s.part_root.clone(),
+            prev_txid: s.prev_txid,
+        });
+    }
+    if let Err(e) = update_fault_checkpoint(UPDATE_FAULT_AFTER_STAGING) {
+        cleanup_files(&staged_files, &staged);
+        return Err(e);
+    }
+
+    let root = engine_disk_root(engine)
+        .ok_or_else(|| Error::Unsupported("UPDATE requires a disk-backed engine".to_string()))?;
+    let table_name = handle.name().to_string();
+    let mut marker_durable = false;
+    let commit_outcome: Result<()> = (|| {
+        let _commit = handle.commit_guard();
+        if handle.is_retired()
+            || !engine
+                .lookup_table(table)
+                .is_ok_and(|h| Arc::ptr_eq(&h, &handle))
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} changed during UPDATE; retry the statement"
+            )));
+        }
+        if handle.schema_version() != schema_version {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} is at schema version {} (expected {schema_version}); \
+                 retry the statement",
+                handle.schema_version()
+            )));
+        }
+        for (i, s) in staged.iter().enumerate() {
+            let gen_now = live_generation_name(&s.part_root);
+            let layout_now = current_layout_desc(&s.part_root)?;
+            if gen_now != s.gen_name || layout_now != s.layout {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed layout during UPDATE \
+                     (seal/ALTER raced the scan); retry the statement",
+                    s.date
+                )));
+            }
+            let current = UpdatedPointer::read_from(&s.part_root)?;
+            if current.map(|p| p.txid) != s.prev_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during UPDATE; retry the statement",
+                    s.date
+                )));
+            }
+            let _ = i;
+        }
+        check_token(cancel)?;
+        let tx_dir = root.join(".tx");
+        std::fs::create_dir_all(&tx_dir)?;
+        let journal_path = tx_dir.join(format!("update-{txid}"));
+        let journal_parts: Vec<UpdateJournalPartition> = staged_files
+            .iter()
+            .zip(staged.iter())
+            .map(|(f, s)| UpdateJournalPartition {
+                date: s.date,
+                pointer: f.pointer.clone(),
+            })
+            .collect();
+        {
+            let mut f = std::fs::File::create(&journal_path)?;
+            crate::partition::journal_append_record(
+                &mut f,
+                &crate::partition::journal_encode_update_commit(
+                    txid,
+                    &table_name,
+                    schema_version,
+                    now_ns,
+                    &journal_parts,
+                ),
+            )?;
+            update_fault_checkpoint(UPDATE_FAULT_BEFORE_JOURNAL_FSYNC)?;
+            f.sync_all()?;
+        }
+        marker_durable = true;
+        crate::partition::sync_dir(&tx_dir).map_err(|e| {
+            Error::OutcomeUnknown(format!(
+                "UPDATE tx {txid} committed but syncing its journal directory \
+                 failed ({e}); recovery will complete the update on next open"
+            ))
+        })?;
+        update_fault_after_marker(UPDATE_FAULT_AFTER_JOURNAL, txid)?;
+        for (i, f) in staged_files.iter().enumerate() {
+            f.pointer.write_atomic(&f.part_root).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "UPDATE tx {txid} committed but publishing patches for \
+                     partition failed ({e}); recovery will complete the \
+                     update on next open"
+                ))
+            })?;
+            if i + 1 < staged_files.len() {
+                update_fault_after_marker(UPDATE_FAULT_BETWEEN_FLIPS, txid)?;
+            }
+        }
+        update_fault_after_marker(UPDATE_FAULT_AFTER_FLIPS, txid)?;
+        let targets: Vec<(Date, Arc<UpdatedState>)> = staged_files
+            .iter()
+            .zip(staged.iter())
+            .map(|(f, s)| (s.date, Arc::new(f.state.clone())))
+            .collect();
+        handle.publish_updated_batch(&targets);
+        #[cfg(feature = "server")]
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Update, Vec::new());
+        update_fault_after_marker(UPDATE_FAULT_AFTER_PUBLISH, txid)?;
+        let _ = std::fs::remove_file(&journal_path);
+        crate::partition::sync_dir_best_effort(&tx_dir);
+        Ok(())
+    })();
+
+    if let Err(e) = commit_outcome {
+        if !marker_durable {
+            cleanup_files(&staged_files, &staged);
+            let journal_path = root.join(".tx").join(format!("update-{txid}"));
+            let _ = std::fs::remove_file(&journal_path);
+        }
+        return Err(e);
+    }
+    for f in &staged_files {
+        if let Some(prev_txid) = f.prev_txid {
+            if prev_txid != txid {
+                let _ = std::fs::remove_file(f.part_root.join(updated_patch_file_name(prev_txid)));
+            }
+        }
+    }
+    let _ = assigned_cols;
+    Ok(update_final_result(update_returning_rows, total_matched))
+}
+
+/// Intern a successor symbol column's strings on this (disk) node —
+/// the local ids the patch file stores. Non-symbol columns and
+/// already-interned `Symbol` values need none.
+fn intern_successor_symbols(
+    engine: &crate::Engine,
+    def: &ColumnDef,
+    values: &ColumnData,
+) -> Result<Option<Vec<u32>>> {
+    let _ = def;
+    match values {
+        ColumnData::SymbolStr(strings) => {
+            let mut ids = Vec::with_capacity(strings.len());
+            for s in strings {
+                match s {
+                    Some(text) => ids.push(match engine.backend() {
+                        super::catalog::Backend::Disk { db } => db.intern_symbol(text)?,
+                        super::catalog::Backend::Mem { symbols } => symbols.intern(text)?,
+                    }),
+                    None => ids.push(SYMBOL_NULL),
+                }
+            }
+            Ok(Some(ids))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Execute `UPDATE` on an in-memory table (UPDATE design §8): the
+/// snapshot is a clone of the partition vectors; publish overwrites
+/// cells below each `snapshot_end` under one write hold, preserving
+/// the concurrent-append tail. No tombstones exist in memory (DELETE
+/// filters physically), so every matched row updates.
+#[allow(clippy::too_many_arguments)]
+fn execute_update_mem(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    returning: &[ProjectionItem],
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &ExecStats,
+) -> Result<QueryResult> {
+    use crate::sql::catalog::MemColumn;
+
+    let mem = handle
+        .mem_table_arc()
+        .ok_or_else(|| Error::TypeError("internal: UPDATE on a non-mem handle".into()))?;
+    let cancel = stats.cancel_token();
+    let _delete_lock = handle.delete_guard(cancel)?;
+    check_token(cancel)?;
+    let schema_version = handle.schema_version();
+    let designated = handle.designated_ts_index();
+    let schema = handle.schema();
+    let capture_cols = returning_columns(returning);
+
+    let pruning = prune_from_where(where_expr, designated, dict, now_ns);
+    if pruning.unknown_symbol {
+        return update_zero_result(engine, schema, returning, now_ns);
+    }
+    let dates: Vec<Date> = handle
+        .list_dates()?
+        .into_iter()
+        .filter(|d| date_in_pruning(*d, &pruning))
+        .collect();
+    if dates.is_empty() {
+        return update_zero_result(engine, schema, returning, now_ns);
+    }
+    let gen = mem.rewrite_generation();
+    let snapshot = mem.clone_delete_snapshot(&dates);
+    update_pause_after_snapshot(cancel, table);
+    check_token(cancel)?;
+
+    let txid = crate::Engine::new_tx_id();
+    let mut changes: MemUpdateChanges = Vec::new();
+    let mut matched_by_date: UpdateMatchedByDate = Vec::new();
+    let mut total_matched: u64 = 0;
+
+    for date in &dates {
+        let Some(cols) = snapshot.get(date) else {
+            continue;
+        };
+        let snapshot_end = cols.first().map_or(0, MemColumn::len);
+        if snapshot_end == 0 {
+            continue;
+        }
+        check_token(cancel)?;
+        let source = PartitionSource::Mem {
+            columns: cols,
+            row_count: snapshot_end,
+        };
+        let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+        let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+        let mut matched: Vec<u32> = Vec::new();
+        let mut start = 0usize;
+        while start < snapshot_end {
+            check_token(cancel)?;
+            let end = (start + CHUNK_ROWS).min(snapshot_end);
+            let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+            for &idx in referenced_cols {
+                let slice = source.column_slice(schema, idx)?;
+                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+            }
+            let chunk = ChunkView {
+                slices,
+                len: end - start,
+                deleted: None,
+                base_row: start,
+                dict,
+                now_ns,
+            };
+            let tri = match where_expr {
+                None => vec![1i8; end - start],
+                Some(expr) => eval_tri(expr, &chunk)?,
+            };
+            let matched_local: Vec<usize> = tri
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| **t == 1)
+                .map(|(i, _)| i)
+                .collect();
+            if !matched_local.is_empty() {
+                let per_assignment = eval_update_assignments(
+                    engine,
+                    schema,
+                    assignments,
+                    &chunk,
+                    &matched_local,
+                    dict,
+                )?;
+                for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
+                    let col_idx = assignment.0;
+                    let col_new = new_values.entry(col_idx).or_default();
+                    let col_merged = merged.entry(col_idx).or_default();
+                    for (li, v) in matched_local.iter().zip(values.iter()) {
+                        let pos = (start + li) as u32;
+                        col_new.insert(pos, v.clone());
+                        col_merged.insert(pos, v.clone());
+                    }
+                }
+                matched.extend(matched_local.iter().map(|li| (start + li) as u32));
+            }
+            start = end;
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        total_matched += matched.len() as u64;
+        let successor = successor_columns(schema, &merged, schema.len())?;
+        changes.push((*date, snapshot_end, successor));
+        matched_by_date.push((*date, matched, new_values));
+    }
+
+    check_update_returning_limit(returning, total_matched)?;
+    if total_matched == 0 {
+        return update_zero_result(engine, schema, returning, now_ns);
+    }
+    check_token(cancel)?;
+
+    let mut update_returning_rows: Option<ResultSet> = None;
+    if !returning.is_empty() {
+        let mut captured: Vec<ColumnData> = schema.iter().map(empty_column_for_def).collect();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some(cols) = snapshot.get(date) else {
+                continue;
+            };
+            let snapshot_end = cols.first().map_or(0, MemColumn::len);
+            check_token(cancel)?;
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: snapshot_end,
+            };
+            for &idx in &capture_cols {
+                let def = &schema[idx];
+                let slice = source.column_slice(schema, idx)?;
+                for &pos in positions {
+                    let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
+                        Some(v) => v.clone(),
+                        None => slice_value_at(slice, pos as usize, dict),
+                    };
+                    push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                }
+            }
+        }
+        update_returning_rows = Some(returning_result(
+            engine,
+            schema,
+            returning,
+            &captured,
+            total_matched as usize,
+            now_ns,
+        )?);
+    }
+
+    let verify = || -> Result<()> {
+        if handle.is_retired()
+            || !engine
+                .lookup_table(table)
+                .is_ok_and(|h| Arc::ptr_eq(&h, handle))
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} changed during UPDATE; retry the statement"
+            )));
+        }
+        if handle.schema_version() != schema_version {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} is at schema version {} (expected {schema_version}); \
+                 retry the statement",
+                handle.schema_version()
+            )));
+        }
+        Ok(())
+    };
+
+    if engine.replication().is_some() {
+        commit_update_mem_replicated(
+            engine,
+            handle,
+            table,
+            &changes,
+            txid,
+            schema_version,
+            now_ns,
+            total_matched,
+            cancel,
+            verify,
+        )?;
+        return Ok(update_final_result(update_returning_rows, total_matched));
+    }
+
+    let symbols = engine.mem_symbols();
+    if mem.publish_update(schema, Some(gen), 0, symbols.as_deref(), &changes, verify)? {
+        #[cfg(feature = "server")]
+        handle.publish_live_kind(crate::sql::subscription::TickKind::Update, Vec::new());
+        Ok(update_final_result(update_returning_rows, total_matched))
+    } else {
+        Err(Error::SchemaChanged(format!(
+            "table {table:?} layout changed during UPDATE (seal/UPDATE raced \
+             the scan); retry the statement"
+        )))
+    }
+}
+
+fn update_mem_record(
+    handle: &Arc<TableHandle>,
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    changes: &MemUpdateChanges,
+) -> crate::repl::RecordKind {
+    use crate::repl::{UpdateColumnPatch, UpdatePartitionCommit};
+    let schema = handle.schema();
+    let partitions: Vec<UpdatePartitionCommit> = changes
+        .iter()
+        .map(|(date, snapshot_end, patches)| UpdatePartitionCommit {
+            date: *date,
+            layout: crate::partition::LayoutDesc::default(),
+            snapshot_end: *snapshot_end as u64,
+            patches: patches
+                .iter()
+                .map(|(col_idx, positions, values)| UpdateColumnPatch {
+                    column: schema[*col_idx].name.clone(),
+                    positions: positions.clone(),
+                    values: values.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    crate::repl::RecordKind::UpdateCommit {
+        txid,
+        table: handle.name().to_string(),
+        schema_version,
+        now_ns,
+        partitions,
+    }
+}
+
+/// Replicated commit for a mem UPDATE (UPDATE design §8): one
+/// `UpdateCommit` marker; apply overwrites cells in place.
+#[allow(clippy::too_many_arguments)]
+fn commit_update_mem_replicated<F>(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    changes: &MemUpdateChanges,
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    total_matched: u64,
+    cancel: Option<&CancelToken>,
+    verify: F,
+) -> Result<QueryResult>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let mem = handle
+        .mem_table_arc()
+        .ok_or_else(|| Error::TypeError("internal: mem UPDATE without a mem table".into()))?;
+    let gen = mem.rewrite_generation();
+
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        verify()?;
+        if gen != mem.rewrite_generation() {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} layout changed during UPDATE; retry the statement"
+            )));
+        }
+        check_token(cancel)?;
+        update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+        rt.propose_blocking(vec![update_mem_record(
+            handle,
+            txid,
+            schema_version,
+            now_ns,
+            changes,
+        )])?;
+        return Ok(QueryResult::Command {
+            tag: "UPDATE".to_string(),
+            rows_affected: total_matched,
+        });
+    }
+
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    verify()?;
+    if gen != mem.rewrite_generation() {
+        return Err(Error::SchemaChanged(format!(
+            "table {table:?} layout changed during UPDATE; retry the statement"
+        )));
+    }
+    check_token(cancel)?;
+    update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+    let rec = engine.log_and_apply_locked(update_mem_record(
+        handle,
+        txid,
+        schema_version,
+        now_ns,
+        changes,
+    ))?;
+    engine.wait_ack_mode(rec.seq)?;
+    Ok(QueryResult::Command {
+        tag: "UPDATE".to_string(),
+        rows_affected: total_matched,
+    })
+}
+
+/// Replicated (manual WAL or Raft) commit for a disk UPDATE
+/// (UPDATE design §7): ONE `UpdateCommit` marker carrying every
+/// partition's successor patches; apply (leader + followers + replay)
+/// writes patch files/pointers and publishes.
+#[allow(clippy::too_many_arguments)]
+fn commit_update_replicated(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    staged: &[StagedUpdate],
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    total_matched: u64,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    use crate::partition::{current_layout_desc, live_generation_name, UpdatedPointer};
+    use crate::repl::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+
+    let schema = handle.schema();
+    let recheck = || -> Result<()> {
+        if handle.is_retired()
+            || !engine
+                .lookup_table(table)
+                .is_ok_and(|h| Arc::ptr_eq(&h, handle))
+            || handle.schema_version() != schema_version
+        {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} changed during UPDATE; retry the statement"
+            )));
+        }
+        for s in staged {
+            if live_generation_name(&s.part_root) != s.gen_name
+                || current_layout_desc(&s.part_root)? != s.layout
+            {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed layout during UPDATE \
+                     (seal/ALTER raced the scan); retry the statement",
+                    s.date
+                )));
+            }
+            let current = UpdatedPointer::read_from(&s.part_root)?;
+            if current.map(|p| p.txid) != s.prev_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during UPDATE; retry the statement",
+                    s.date
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    let partitions: Vec<UpdatePartitionCommit> = staged
+        .iter()
+        .map(|s| UpdatePartitionCommit {
+            date: s.date,
+            layout: s.layout,
+            snapshot_end: s.snapshot_end as u64,
+            patches: s
+                .successor
+                .iter()
+                .map(|(col_idx, positions, values)| UpdateColumnPatch {
+                    column: schema[*col_idx].name.clone(),
+                    positions: positions.clone(),
+                    values: values.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let kind = RecordKind::UpdateCommit {
+        txid,
+        table: handle.name().to_string(),
+        schema_version,
+        now_ns,
+        partitions,
+    };
+
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        recheck()?;
+        check_token(cancel)?;
+        update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+        rt.propose_blocking(vec![kind])?;
+        gc_superseded_update_patches(staged, txid);
+        return Ok(QueryResult::Command {
+            tag: "UPDATE".to_string(),
+            rows_affected: total_matched,
+        });
+    }
+
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    recheck()?;
+    check_token(cancel)?;
+    update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+    let rec = engine.log_and_apply_locked(kind)?;
+    engine.wait_ack_mode(rec.seq)?;
+    gc_superseded_update_patches(staged, txid);
+    Ok(QueryResult::Command {
+        tag: "UPDATE".to_string(),
+        rows_affected: total_matched,
+    })
+}
+
+fn gc_superseded_update_patches(staged: &[StagedUpdate], txid: u64) {
+    for s in staged {
+        if let Some(prev_txid) = s.prev_txid {
+            if prev_txid != txid {
+                let _ = std::fs::remove_file(
+                    s.part_root
+                        .join(crate::partition::updated_patch_file_name(prev_txid)),
+                );
+            }
+        }
+    }
 }
 
 /// `ALTER TABLE` command result (rows_affected is not meaningful

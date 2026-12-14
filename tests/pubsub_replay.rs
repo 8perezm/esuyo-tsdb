@@ -516,6 +516,47 @@ async fn delete_control_event() {
 }
 
 #[tokio::test]
+async fn update_control_event() {
+    // UPDATE design §7: updated rows are never re-emitted as ticks; the
+    // subscriber gets one layout-independent control row instead.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A', 1.0)")
+        .expect("insert");
+
+    engine
+        .execute("UPDATE trades SET px = 2.0 WHERE sym = 'A'")
+        .expect("update");
+    let rows = read_rows(&mut stream, 2, 15).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "INSERT row + UPDATE control row, no re-emitted row"
+    );
+    assert_eq!(text_field(&rows[0], 2), "I");
+    let next = &rows[1];
+    assert_eq!(text_field(next, 2), "D", "UPDATE is a D (control) event");
+    assert!(
+        text_field(next, 3).starts_with("rebase:trades:"),
+        "control payload asks the client to rebaseline"
+    );
+    assert!(i64_field(next, 0) > i64_field(&rows[0], 0));
+    drop(stream);
+    drop(server);
+}
+
+#[tokio::test]
 async fn in_memory_live_only() {
     // An in-memory engine has no WAL: the hub carries decoded live rows with
     // process-local seqs. Subscriptions still stream in commit order.

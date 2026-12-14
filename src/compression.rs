@@ -287,6 +287,13 @@ pub(crate) fn check_compressible(
                 .into(),
         ));
     }
+    if crate::partition::load_updated_state(root, rows, schema)?.is_some() {
+        return Err(Error::Unsupported(
+            "COMPRESS TABLE over a partition with a live UPDATE overlay requires \
+             seal first (sealing bakes the updates into the new generation)"
+                .into(),
+        ));
+    }
     Ok(Some(crate::partition::current_layout_desc(root)?))
 }
 
@@ -343,6 +350,9 @@ fn revalidate_before_publish(
     }
     if crate::partition::load_deleted_state(root, rows)?.is_some() {
         return Err(changed("live tombstone published"));
+    }
+    if crate::partition::load_updated_state(root, rows, schema)?.is_some() {
+        return Err(changed("live UPDATE overlay published"));
     }
     Ok(())
 }
