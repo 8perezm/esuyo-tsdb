@@ -207,6 +207,14 @@ pub enum Error {
     /// with `nextval` (design §10.6). Surfaced as SQLSTATE `55000`.
     #[error("currval of sequence {0} is not yet defined in this session")]
     SeqUndefined(String),
+
+    /// A statement would have to materialise more rows than the documented
+    /// per-statement limit (currently `DELETE ... RETURNING`). The statement
+    /// is rejected *before* it changes any data — nothing is deleted and no
+    /// staging files are written. Surfaced over PostgreSQL as SQLSTATE
+    /// `53200` (out of memory).
+    #[error("result would exceed the per-statement memory limit: {0}")]
+    ResultTooLarge(String),
 }
 
 /// Convenience alias used throughout the crate.

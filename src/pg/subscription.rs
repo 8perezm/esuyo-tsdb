@@ -26,10 +26,12 @@ use tokio::time::interval;
 use super::copy::{copy_out_initial_prefix, encode_copy_out_stream_chunk, CopySpec};
 use super::{map_engine_error, QueryCancel};
 use crate::repl::{LogRecord, RecordKind, Wal};
-use crate::sql::subscription::columns_to_rows;
+use crate::sql::expr::{BinaryOp, Expr};
+use crate::sql::subscription::columns_to_rows_defs;
+use crate::sql::subscription::TickKind;
 use crate::sql::value::SqlType;
 use crate::sql::TableHandle;
-use crate::types::{ColumnDef, ColumnType};
+use crate::types::{stable_table_id, ColumnDef, ColumnType};
 use crate::{CancelToken, Engine, Error, Result, ResultSet, Value};
 
 /// Channel depth (PUBSUB design §7: reuse `STREAM_QUEUE`).
@@ -50,23 +52,35 @@ const SUB_BATCH_BYTES: usize = 64 * 1024;
 /// concatenating them. `encode_copy_out_stream_chunk` folds the header
 /// into the first chunk; every remaining chunk is a complete row
 /// record, so concatenation is a valid PGCOPY byte stream.
+#[cfg(test)]
 fn pack_copy_data(chunks: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    pack_copy_data_counts(chunks)
+        .into_iter()
+        .map(|(bytes, _)| bytes)
+        .collect()
+}
+
+/// Like [`pack_copy_data`] but each packed frame carries the number of
+/// source row-chunks it contains (the stream encoder emits exactly one
+/// chunk per row), so the caller can advance the durable cursor after
+/// EACH accepted frame instead of crediting the whole batch up front.
+fn pack_copy_data_counts(chunks: Vec<Vec<u8>>) -> Vec<(Vec<u8>, usize)> {
     if chunks.len() <= 1 {
-        return chunks;
+        return chunks.into_iter().map(|c| (c, 1)).collect();
     }
     let mut out = Vec::new();
     let mut cur = Vec::new();
-    let mut rows = 0;
+    let mut rows = 0usize;
     for chunk in chunks {
         if rows > 0 && (rows >= SUB_BATCH_ROWS || cur.len() + chunk.len() > SUB_BATCH_BYTES) {
-            out.push(std::mem::take(&mut cur));
+            out.push((std::mem::take(&mut cur), rows));
             rows = 0;
         }
         cur.extend_from_slice(&chunk);
         rows += 1;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if !cur.is_empty() || rows > 0 {
+        out.push((cur, rows));
     }
     out
 }
@@ -177,12 +191,42 @@ impl Drop for SubscriptionBody {
 struct Plan {
     handle: Arc<TableHandle>,
     table: String,
-    sym_filter: Option<(usize, HashSet<String>)>,
+    /// Symbol filters extracted from the planned WHERE (conjuncts only):
+    /// `(schema column index, allowed values)`; a row must satisfy every
+    /// filter. Empty when the query has no WHERE.
+    sym_filters: Vec<(usize, HashSet<String>)>,
     targets: Vec<usize>,
     copy_spec: CopySpec,
     defs: Vec<ColumnDef>,
     types: Vec<SqlType>,
-    in_memory: bool,
+    /// Full table schema at subscribe time (numeric scale decoding;
+    /// indexes align with WAL column vectors).
+    full_defs: Vec<ColumnDef>,
+    /// True only when NO WAL is available to re-read commits (standalone
+    /// `:memory:` / embedded engines): rows come from the live hub ring.
+    /// WAL presence — not table storage kind — decides this, so a mem
+    /// table on a WAL engine still replays from the WAL, and a disk
+    /// table without a WAL follows the live ring instead of hanging.
+    live_only: bool,
+    /// True when the client gave no FROM_SEQ: the cursor is captured
+    /// from `publish_seq` at attach (atomically with subscriber
+    /// registration, under the table commit lock).
+    fresh_cursor: bool,
+    /// Name intervals `(name, from_seq_inclusive, to_seq_exclusive)` of
+    /// the subscribed table identity (formation: rename chain / DROP +
+    /// re-CREATE generations). A WAL entry matches when its table name
+    /// and seq fall in an interval. Default: the subscribed name for all
+    /// seqs; replaced by the generation scan at subscribe when a WAL
+    /// and an explicit FROM_SEQ are present.
+    intervals: Vec<NameInterval>,
+}
+
+impl Plan {
+    fn matches(&self, name: &str, seq: u64) -> bool {
+        self.intervals
+            .iter()
+            .any(|(n, from, to)| n.eq_ignore_ascii_case(name) && seq >= *from && seq < *to)
+    }
 }
 
 /// One emitted row: `(seq, ordinal, kind, payload, projected_values)`.
@@ -211,63 +255,105 @@ fn parse_projection(sql: &str) -> Option<Vec<String>> {
     )
 }
 
-fn last_ident(head: &str) -> String {
-    head.trim_end()
-        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .find(|s| !s.is_empty())
-        .unwrap_or(head.trim_end())
-        .to_ascii_lowercase()
+fn unsupported_where() -> Error {
+    Error::Unsupported(
+        "SUBSCRIBE WHERE supports only conjuncts of <symbol column> = 'value' / \
+         IN ('v', ...) with text literals; refusing a filter shape that cannot \
+         be applied exactly to the stream"
+            .into(),
+    )
 }
 
-/// Extract `WHERE <sym> IN ('A','B')` or `<sym> = 'A'`.
-fn parse_sym_filter(sql: &str, schema: &[ColumnDef]) -> Option<(usize, HashSet<String>)> {
-    // Keywords/column names are matched case-insensitively, but literal
-    // values must keep their original case: SYMBOL equality is exact.
-    // `lower` is a 1:1 ASCII mapping so byte offsets align with `sql`.
-    let lower = sql.to_ascii_lowercase();
-    let where_at = lower.find("where")? + "where".len();
-    let lower_rest = &lower[where_at..];
-    let rest = &sql[where_at..];
-    let (name, values) = if let Some(in_at) = lower_rest.find(" in ") {
-        let name = last_ident(&lower_rest[..in_at]);
-        let after = &rest[in_at + 4..];
-        let mut values = HashSet::new();
-        if let Some(open) = after.find('(') {
-            let inner = &after[open + 1..];
-            if let Some(close) = inner.find(')') {
-                let mut cur = &inner[..close];
-                while let Some(q) = cur.find('\'') {
-                    cur = &cur[q + 1..];
-                    if let Some(end) = cur.find('\'') {
-                        values.insert(cur[..end].to_string());
-                        cur = &cur[end + 1..];
-                    } else {
-                        break;
+fn text_literal(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(Value::Text(s)) => Some(s.clone()),
+        Expr::Cast { expr, .. } => text_literal(expr),
+        _ => None,
+    }
+}
+
+fn column_schema_index(expr: &Expr, schema: &[ColumnDef]) -> Option<usize> {
+    match expr {
+        Expr::Column { name, .. } => schema
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name)),
+        Expr::Cast { expr, .. } => column_schema_index(expr, schema),
+        _ => None,
+    }
+}
+
+/// Extract symbol filters from the PLANNED where expression (never from
+/// raw text: spacing, quoting, extra predicates and OR branches would
+/// otherwise over- or under-deliver silently). Only `AND` conjuncts of
+/// `<col> = 'text'` / `<col> IN ('text', ...)` on text/symbol columns
+/// are supported; every other WHERE shape is a clear error.
+fn extract_sym_filters(expr: &Expr, schema: &[ColumnDef]) -> Result<Vec<(usize, HashSet<String>)>> {
+    fn flatten<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+                ..
+            } => {
+                flatten(left, out);
+                flatten(right, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut conjuncts = Vec::new();
+    flatten(expr, &mut conjuncts);
+    let mut filters = Vec::new();
+    for conj in conjuncts {
+        match conj {
+            Expr::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+                ..
+            } => {
+                let (col, lit) = match (column_schema_index(left, schema), text_literal(right)) {
+                    (Some(i), Some(s)) => (i, s),
+                    _ => match (column_schema_index(right, schema), text_literal(left)) {
+                        (Some(i), Some(s)) => (i, s),
+                        _ => return Err(unsupported_where()),
+                    },
+                };
+                if schema[col].ty != ColumnType::Symbol {
+                    return Err(unsupported_where());
+                }
+                filters.push((col, HashSet::from([lit])));
+            }
+            Expr::InList {
+                expr: inner,
+                list,
+                negated: false,
+            } => {
+                let Some(col) = column_schema_index(inner, schema) else {
+                    return Err(unsupported_where());
+                };
+                if schema[col].ty != ColumnType::Symbol {
+                    return Err(unsupported_where());
+                }
+                let mut values = HashSet::new();
+                for item in list {
+                    match text_literal(item) {
+                        Some(s) => {
+                            values.insert(s);
+                        }
+                        None => return Err(unsupported_where()),
                     }
                 }
+                if values.is_empty() {
+                    return Err(unsupported_where());
+                }
+                filters.push((col, values));
             }
+            _ => return Err(unsupported_where()),
         }
-        (name, values)
-    } else {
-        let eq_at = lower_rest.find(" = ")?;
-        let name = last_ident(&lower_rest[..eq_at]);
-        let mut values = HashSet::new();
-        let after = &rest[eq_at + 3..];
-        if let Some(q) = after.find('\'') {
-            let inner = &after[q + 1..];
-            if let Some(end) = inner.find('\'') {
-                values.insert(inner[..end].to_string());
-            }
-        }
-        (name, values)
-    };
-    if values.is_empty() {
-        return None;
     }
-    let idx = schema
-        .iter()
-        .position(|c| c.name.eq_ignore_ascii_case(&name))?;
-    Some((idx, values))
+    Ok(filters)
 }
 
 fn envelope_defs(targets: &[ColumnDef]) -> Vec<ColumnDef> {
@@ -300,7 +386,7 @@ fn envelope_types(defs: &[ColumnDef]) -> Vec<SqlType> {
         .collect()
 }
 
-fn planned_and_validated(engine: &Arc<Engine>, sql: &str) -> Result<String> {
+fn planned_and_validated(engine: &Arc<Engine>, sql: &str) -> Result<(String, Option<Expr>)> {
     let (stmt, extras) = engine.parse_one(sql)?;
     let ts = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
         extras,
@@ -312,9 +398,10 @@ fn planned_and_validated(engine: &Arc<Engine>, sql: &str) -> Result<String> {
             crate::sql::plan::QueryPlan::Select(sel)
                 if crate::sql::exec::CopyOutScanner::supports(&sel) =>
             {
-                sel.table.clone().ok_or_else(|| {
+                let table = sel.table.clone().ok_or_else(|| {
                     Error::Unsupported("SUBSCRIBE requires a single-table SELECT".into())
-                })
+                })?;
+                Ok((table, sel.where_expr.clone()))
             }
             _ => Err(Error::Unsupported(
                 "SUBSCRIBE supports only a single-table projection with a symbol WHERE filter"
@@ -327,46 +414,185 @@ fn planned_and_validated(engine: &Arc<Engine>, sql: &str) -> Result<String> {
     }
 }
 
+/// One name-interval of a table identity: `(name, from_seq, to_seq_exclusive)`.
+type NameInterval = (String, u64, u64);
+/// A table identity's lineage: its name intervals plus its current name.
+type EntityLineage = (Vec<NameInterval>, Option<String>);
+
+/// Scan the WAL for the identity lineage currently named `table`:
+/// Create/Drop boundaries and rename chains define name intervals
+/// `[(name, from_seq, to_seq_exclusive)]`, plus `gen_start` (the first
+/// seq of the current identity). A resume cursor older than the
+/// current generation belongs to a dropped predecessor — matching it
+/// by name would silently mix generations, so the caller errors.
+fn generation_intervals(wal: &Wal, table: &str) -> Result<(Vec<NameInterval>, u64)> {
+    let first = wal.first_seq().max(1);
+    let last = wal.last_seq();
+    // entity: (intervals, current_name)
+    let mut entities: Vec<EntityLineage> = Vec::new();
+    let mut active: std::collections::HashMap<String, usize> = Default::default();
+    let mut seq = first;
+    while seq <= last {
+        let records = wal.read_from(seq.saturating_sub(1), 256)?;
+        if records.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for record in &records {
+            progressed = true;
+            let entries: Vec<&RecordKind> = match &record.kind {
+                RecordKind::Batch { entries } => entries.iter().collect(),
+                other => vec![other],
+            };
+            for entry in entries {
+                match entry {
+                    RecordKind::CreateTable { name, .. } => {
+                        let idx = entities.len();
+                        entities.push((
+                            vec![(name.clone(), record.seq, u64::MAX)],
+                            Some(name.clone()),
+                        ));
+                        active.insert(name.to_ascii_lowercase(), idx);
+                    }
+                    RecordKind::DropTable { name } => {
+                        if let Some(idx) = active.remove(&name.to_ascii_lowercase()) {
+                            entities[idx].1 = None;
+                            if let Some(iv) = entities[idx].0.last_mut() {
+                                if iv.0.eq_ignore_ascii_case(name) {
+                                    iv.2 = record.seq;
+                                }
+                            }
+                        }
+                    }
+                    RecordKind::RenameTable {
+                        old_name, new_name, ..
+                    } => {
+                        if let Some(idx) = active.remove(&old_name.to_ascii_lowercase()) {
+                            if let Some(iv) = entities[idx].0.last_mut() {
+                                iv.2 = record.seq;
+                            }
+                            entities[idx]
+                                .0
+                                .push((new_name.clone(), record.seq, u64::MAX));
+                            entities[idx].1 = Some(new_name.clone());
+                            active.insert(new_name.to_ascii_lowercase(), idx);
+                        } else if new_name.eq_ignore_ascii_case(table) {
+                            // Source predates retention: synthesize the
+                            // observable part of this lineage.
+                            let idx = entities.len();
+                            entities.push((
+                                vec![
+                                    (old_name.clone(), first, record.seq),
+                                    (new_name.clone(), record.seq, u64::MAX),
+                                ],
+                                Some(new_name.clone()),
+                            ));
+                            active.insert(new_name.to_ascii_lowercase(), idx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            seq = record.seq.saturating_add(1);
+            if seq > last {
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    if let Some(idx) = active.get(&table.to_ascii_lowercase()) {
+        let intervals = entities[*idx].0.clone();
+        let gen_start = intervals.first().map_or(first, |iv| iv.1);
+        Ok((intervals, gen_start))
+    } else {
+        Ok((vec![(table.to_string(), first, u64::MAX)], first))
+    }
+}
+
 fn build_plan(engine: &Arc<Engine>, spec: CopySpec) -> Result<(Plan, (u64, u64))> {
     let sub = spec.subscribe.expect("subscription spec");
     let (sql, explicit_columns) = match spec.query.as_deref() {
         Some(q) => (q.to_string(), parse_projection(q)),
         None => (String::new(), spec.columns.as_deref().map(|c| c.to_vec())),
     };
-    let table = if spec.query.is_some() {
-        planned_and_validated(engine, &sql)?
+    let (table, where_expr) = if spec.query.is_some() {
+        let (t, w) = planned_and_validated(engine, &sql)?;
+        (t, w)
     } else {
-        spec.table.clone()
+        (spec.table.clone(), None)
     };
     if table.is_empty() {
         return Err(Error::Unsupported("SUBSCRIBE requires a table".into()));
     }
     let handle = engine.lookup_table(&table)?;
-    let in_memory = handle.is_in_memory();
     let schema = handle.schema().to_vec();
     let targets = crate::sql::exec::resolve_target_indexes(&schema, explicit_columns.as_deref())?;
     let target_defs: Vec<ColumnDef> = targets.iter().map(|&i| schema[i].clone()).collect();
-    let sym_filter = if sql.is_empty() {
-        None
-    } else {
-        parse_sym_filter(&sql, &schema)
+    let sym_filters = match &where_expr {
+        Some(expr) => extract_sym_filters(expr, &schema)?,
+        None => Vec::new(),
     };
     let defs = envelope_defs(&target_defs);
     let types = envelope_types(&defs);
+    let has_wal = engine.replication().is_some_and(|s| s.wal().is_some());
+    let live_only = !has_wal;
     let cursor = match sub.from_seq {
         Some(s) => (s, sub.from_ordinal),
         None => (handle.publish_seq(), 0),
     };
+    // Generation guard (WAL mode, explicit resume): resolve the name
+    // intervals of the CURRENT identity and refuse a cursor that
+    // belongs to a dropped/renamed predecessor generation.
+    let mut intervals = vec![(table.clone(), 0, u64::MAX)];
+    if !live_only && sub.from_seq.is_some() {
+        if let Some(wal) = engine.replication().and_then(|s| s.wal()) {
+            // Best-effort: a scan failure (e.g. racing compaction left a
+            // hole) falls back to name matching; the retention check in
+            // `start_subscription` remains the authoritative clear error
+            // for cursors older than the retained WAL.
+            if let Ok((ivs, gen_start)) = generation_intervals(&wal, &table) {
+                // Identity pin check is implicit in the lineage scan; the
+                // stable id documents the advisory identity expected.
+                let _pinned = if handle.table_id() != 0 {
+                    handle.table_id()
+                } else {
+                    stable_table_id(&table)
+                };
+                // Seq 0 is the "from the beginning" sentinel (existing
+                // clients subscribe with FROM_SEQ 0 on a fresh table whose
+                // CREATE sits a few log entries in): no rows are owed before
+                // the identity starts, so it is always safe.
+                if (cursor.0 < gen_start.saturating_sub(1) && cursor.0 != 0)
+                    || (cursor.0 == gen_start.saturating_sub(1) && cursor.1 > 0 && gen_start > 1)
+                {
+                    return Err(Error::Unsupported(format!(
+                        "SUBSCRIBE resume cursor (seq {}, ordinal {}) belongs to a previous \
+                     generation of table {table} (current identity starts at seq \
+                     {gen_start}); refusing to mix generations silently — rebaseline \
+                     with a fresh COPY (SELECT ...) TO STDOUT and resubscribe",
+                        cursor.0, cursor.1
+                    )));
+                }
+                intervals = ivs;
+            }
+        }
+    }
+    let _ = sql;
     Ok((
         Plan {
             handle,
             table,
-            sym_filter,
+            sym_filters,
             targets,
             copy_spec: spec,
             defs,
             types,
-            in_memory,
+            full_defs: schema,
+            live_only,
+            fresh_cursor: sub.from_seq.is_none(),
+            intervals,
         },
         cursor,
     ))
@@ -385,7 +611,7 @@ fn build_plan(engine: &Arc<Engine>, spec: CopySpec) -> Result<(Plan, (u64, u64))
 /// that column. This is value-level fidelity, never row loss — the row is
 /// still emitted, so no position is skipped.
 fn project_row(row: &[Value], plan: &Plan) -> Option<Vec<Value>> {
-    if let Some((idx, allowed)) = &plan.sym_filter {
+    for (idx, allowed) in &plan.sym_filters {
         let keep = row
             .get(*idx)
             .and_then(|v| v.to_text())
@@ -448,115 +674,121 @@ fn emit_control(
     ));
 }
 
-/// The `TxCommit` entry of a record, top-level or inside a `Batch`.
-/// Returns `(txid, table, total_row_count)`. Callers must handle this
-/// before `decode_record`; an unhandled commit is a silent row loss.
-fn tx_commit_of(record: &LogRecord, table: &str) -> Result<Option<(u64, u64)>> {
-    let entries: Vec<&RecordKind> = match &record.kind {
-        RecordKind::Batch { entries } => entries.iter().collect(),
-        other => vec![other],
-    };
-    let mut found: Option<(u64, u64)> = None;
-    for entry in entries {
-        if let RecordKind::TxCommit {
-            txid,
-            table: t,
-            partitions,
-            ..
-        } = entry
-        {
-            if t.eq_ignore_ascii_case(table) {
-                if found.is_some() {
-                    return Err(Error::Unsupported(format!(
-                        "SUBSCRIBE found multiple TxCommit entries for table {table} at seq {}; \
-                         refusing to skip rows silently",
-                        record.seq
-                    )));
-                }
-                found = Some((*txid, partitions.iter().map(|p| p.row_count).sum()));
-            }
-        }
-    }
-    Ok(found)
+/// Does a schema/table event for `name` at `seq` belong to the
+/// subscribed identity (inside an alias interval, or exactly at its
+/// closing boundary — the DROP/RENAME-AWAY record itself)?
+fn event_matches(plan: &Plan, name: &str, seq: u64) -> bool {
+    plan.intervals.iter().any(|(n, from, to)| {
+        n.eq_ignore_ascii_case(name) && ((seq >= *from && seq < *to) || seq == *to)
+    })
 }
 
-/// Decode an ordinary (non-TxCommit) record into emitted rows.
-///
-/// Transactions are intentionally absent: their rows live in earlier
-/// `TxChunk` records and are streamed from the WAL by `emit_tx_commit`
-/// so memory is bounded and any ordinal can resume exactly.
-fn decode_record(
-    record: &LogRecord,
+/// Rows this entry owes the subscription (for resume-ordinal overflow
+/// validation). `TxCommit` rows are counted from the commit marker.
+fn entry_row_count(entry: &RecordKind, plan: &Plan, seq: u64) -> u64 {
+    match entry {
+        RecordKind::Append { table, columns, .. } if plan.matches(table, seq) => {
+            columns.first().map_or(0, |c| c.len() as u64)
+        }
+        RecordKind::TxCommit {
+            table, partitions, ..
+        } if plan.matches(table, seq) => partitions.iter().map(|p| p.row_count).sum(),
+        RecordKind::DeleteCommit { table, .. } if plan.matches(table, seq) => 1,
+        RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
+            if event_matches(plan, table, seq) =>
+        {
+            1
+        }
+        RecordKind::RenameTable { old_name, .. } if old_name.eq_ignore_ascii_case(&plan.table) => 1,
+        _ => 0,
+    }
+}
+
+fn record_row_total(record: &LogRecord, plan: &Plan) -> u64 {
+    match &record.kind {
+        RecordKind::Batch { entries } => entries
+            .iter()
+            .map(|e| entry_row_count(e, plan, record.seq))
+            .sum(),
+        other => entry_row_count(other, plan, record.seq),
+    }
+}
+
+/// Decode one non-TxCommit entry into emitted rows, in log order.
+/// TxCommit entries are streamed by the producer at their position
+/// (their rows live in earlier `TxChunk` records; `emit_tx_commit`
+/// re-reads them bounded, so memory stays O(chunk)).
+fn decode_entry(
+    entry: &RecordKind,
+    seq: u64,
     plan: &Plan,
     ordinal: &mut u64,
     skip_below: u64,
     out: &mut Vec<Emitted>,
     end: &mut bool,
 ) -> Result<()> {
-    let seq = record.seq;
-    let entries: Vec<&RecordKind> = match &record.kind {
-        RecordKind::Batch { entries } => entries.iter().collect(),
-        other => vec![other],
-    };
-    for entry in entries {
-        match entry {
-            RecordKind::Append { table, columns, .. } => {
-                if table.eq_ignore_ascii_case(&plan.table) {
-                    for row in columns_to_rows(columns) {
-                        emit_one(row, plan, seq, ordinal, skip_below, out)?;
-                    }
+    match entry {
+        RecordKind::Append { table, columns, .. } => {
+            if plan.matches(table, seq) {
+                for row in columns_to_rows_defs(columns, Some(&plan.full_defs)) {
+                    emit_one(row, plan, seq, ordinal, skip_below, out)?;
                 }
             }
-            // Chunk bytes are consumed at commit time by re-reading WAL;
-            // seeing them here carries no obligation (a subscriber may
-            // attach mid-transaction, or replay after a restart).
-            RecordKind::TxChunk { .. }
-            | RecordKind::TxBegin { .. }
-            | RecordKind::TxAbort { .. } => {}
-            RecordKind::TxCommit { table: t, .. } if t.eq_ignore_ascii_case(&plan.table) => {
-                // Must have been intercepted by the caller. Reaching here
-                // (e.g. a commit nested in a Batch) would silently lose the
-                // transaction's rows, so refuse instead. A commit for a
-                // different table carries no rows we owe and is ignored.
-                return Err(Error::Unsupported(format!(
-                    "SUBSCRIBE encountered a nested TxCommit at seq {seq} that could not be streamed"
-                )));
-            }
-            RecordKind::DeleteCommit { table, .. } => {
-                if table.eq_ignore_ascii_case(&plan.table) {
-                    emit_control(
-                        'D',
-                        format!("rebase:{table}:{seq}"),
-                        plan,
-                        seq,
-                        ordinal,
-                        skip_below,
-                        out,
-                    );
-                }
-            }
-            RecordKind::AlterTable { table, .. }
-            | RecordKind::RenameTable {
-                old_name: table, ..
-            }
-            | RecordKind::DropTable { name: table }
-                if table.eq_ignore_ascii_case(&plan.table) =>
-            {
+        }
+        RecordKind::DeleteCommit { table, .. } => {
+            if plan.matches(table, seq) {
                 emit_control(
-                    'X',
-                    format!("invalidated:schema-change:{seq}"),
+                    'D',
+                    format!("rebase:{table}:{seq}"),
                     plan,
                     seq,
                     ordinal,
                     skip_below,
                     out,
                 );
-                *end = true;
             }
-            _ => {}
         }
+        RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
+            if event_matches(plan, table, seq) =>
+        {
+            emit_control(
+                'X',
+                format!("invalidated:schema-change:{seq}"),
+                plan,
+                seq,
+                ordinal,
+                skip_below,
+                out,
+            );
+            *end = true;
+        }
+        // Renaming the SUBSCRIBED name away invalidates this stream.
+        // Renaming INTO the subscribed name (from an alias) does not:
+        // the identity continues under the subscribed name.
+        RecordKind::RenameTable { old_name, .. } if old_name.eq_ignore_ascii_case(&plan.table) => {
+            emit_control(
+                'X',
+                format!("invalidated:schema-change:{seq}"),
+                plan,
+                seq,
+                ordinal,
+                skip_below,
+                out,
+            );
+            *end = true;
+        }
+        _ => {}
     }
     Ok(())
+}
+
+fn ordinal_overflow_error(seq: u64, ordinal: u64, total: u64) -> Error {
+    Error::Unsupported(format!(
+        "SUBSCRIBE resume ordinal {ordinal} exceeds the {total} rows committed at seq {seq} \
+         for this table; the cursor does not belong to this log (divergent seq reuse, \
+         snapshot install or failover); rebaseline with a fresh COPY (SELECT ...) TO STDOUT \
+         and resubscribe; refusing to treat the commit as consumed silently"
+    ))
 }
 
 fn missing_chunks_error(txid: u64, commit_seq: u64, first_seq: u64) -> Error {
@@ -643,7 +875,6 @@ async fn flush_emitted(
     if emitted.is_empty() {
         return SendOutcome::Sent;
     }
-    let end_ordinal = emitted.last().expect("non-empty").1 + 1;
     let chunks = match encode_emitted(
         &plan.copy_spec,
         &plan.defs,
@@ -658,7 +889,11 @@ async fn flush_emitted(
             return SendOutcome::Stop;
         }
     };
-    for chunk in pack_copy_data(chunks) {
+    // Advance the cursor after EACH accepted packed frame to just past
+    // the last row in that frame — a later frame failing or being cut
+    // off must resume exactly after the rows actually delivered.
+    let mut delivered = 0usize;
+    for (chunk, nrows) in pack_copy_data_counts(chunks) {
         match send_chunk(
             tx,
             Ok(vec![chunk]),
@@ -673,7 +908,10 @@ async fn flush_emitted(
         {
             SendOutcome::Sent => {
                 *header_sent = true;
-                *cursor = (seq, end_ordinal);
+                delivered = (delivered + nrows).min(emitted.len());
+                if delivered > 0 {
+                    *cursor = (seq, emitted[delivered - 1].1 + 1);
+                }
             }
             SendOutcome::Cutoff => {
                 if !*header_sent && prefix.is_empty() {
@@ -700,6 +938,7 @@ async fn emit_tx_commit(
     commit_seq: u64,
     expected: u64,
     skip: u64,
+    base_ordinal: u64,
     plan: &Plan,
     tx: &mpsc::Sender<PgWireResult<Vec<Vec<u8>>>>,
     cursor: &mut (u64, u64),
@@ -711,6 +950,14 @@ async fn emit_tx_commit(
     lagging_since: &mut Option<Instant>,
     token: &CancelToken,
 ) -> SendOutcome {
+    if skip > expected {
+        send_error(
+            tx,
+            &ordinal_overflow_error(commit_seq, base_ordinal + skip, base_ordinal + expected),
+        )
+        .await;
+        return SendOutcome::Stop;
+    }
     let chunk_seqs = match find_tx_chunk_seqs(wal, txid, commit_seq) {
         Ok(s) => s,
         Err(e) => {
@@ -718,6 +965,47 @@ async fn emit_tx_commit(
             return SendOutcome::Stop;
         }
     };
+    // Pre-validate BEFORE emitting any row: sum the chunk rows first so
+    // a short/compacted transaction fails cleanly instead of streaming
+    // a prefix that looks like a successful commit.
+    {
+        let mut total: u64 = 0;
+        for cs in &chunk_seqs {
+            let record = match wal.read_at(*cs) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    send_error(tx, &missing_chunks_error(txid, commit_seq, wal.first_seq())).await;
+                    return SendOutcome::Stop;
+                }
+                Err(e) => {
+                    send_error(tx, &e).await;
+                    return SendOutcome::Stop;
+                }
+            };
+            let entries: Vec<&RecordKind> = match &record.kind {
+                RecordKind::Batch { entries } => entries.iter().collect(),
+                other => vec![other],
+            };
+            for entry in entries {
+                if let RecordKind::TxChunk {
+                    txid: t,
+                    partitions,
+                    ..
+                } = entry
+                {
+                    if *t == txid {
+                        for part in partitions {
+                            total += part.columns.first().map_or(0, |c| c.len() as u64);
+                        }
+                    }
+                }
+            }
+        }
+        if total != expected {
+            send_error(tx, &missing_chunks_error(txid, commit_seq, wal.first_seq())).await;
+            return SendOutcome::Stop;
+        }
+    }
     let mut ordinal = 0u64;
     let mut batch: Vec<Emitted> = Vec::with_capacity(SUB_BATCH_ROWS);
     for cs in chunk_seqs {
@@ -749,7 +1037,7 @@ async fn emit_tx_commit(
                 continue;
             }
             for part in partitions {
-                for row in columns_to_rows(&part.columns) {
+                for row in columns_to_rows_defs(&part.columns, Some(&plan.full_defs)) {
                     let o = ordinal;
                     ordinal += 1;
                     if o < skip {
@@ -758,7 +1046,7 @@ async fn emit_tx_commit(
                     let Some(projected) = project_row(&row, plan) else {
                         continue; // excluded by the client's sym filter
                     };
-                    batch.push((commit_seq, o, 'I', None, projected));
+                    batch.push((commit_seq, base_ordinal + o, 'I', None, projected));
                     if batch.len() >= SUB_BATCH_ROWS {
                         let outcome = flush_emitted(
                             &batch,
@@ -811,11 +1099,10 @@ async fn emit_tx_commit(
         send_error(tx, &missing_chunks_error(txid, commit_seq, wal.first_seq())).await;
         return SendOutcome::Stop;
     }
-    // The commit is now fully consumed (all chunks streamed, prefix skipped
-    // on resume, filtered rows excluded). Mark it `(seq, 0)` so the next
-    // wakeup advances past it rather than re-reading every wake tick —
-    // including when every row was filtered out by the client's sym filter.
-    *cursor = (commit_seq, 0);
+    // Fully consumed up to base+expected. The caller marks the whole
+    // record `(seq, 0)` once every entry of a Batch has streamed; a
+    // standalone TxCommit record is that whole record.
+    *cursor = (commit_seq, base_ordinal + expected);
     SendOutcome::Sent
 }
 
@@ -871,7 +1158,7 @@ pub(crate) fn start_subscription(
     let Some(permit) = try_producer_permit(limits) else {
         return Ok(None);
     };
-    let (plan, cursor) = build_plan(&engine, spec)?;
+    let (plan, mut cursor) = build_plan(&engine, spec)?;
 
     // A resume cursor that pre-dates WAL retention cannot be honoured:
     // the commits it still owes are gone. Do NOT substitute the current
@@ -885,7 +1172,6 @@ pub(crate) fn start_subscription(
         }
     }
 
-    let start_cursor = cursor;
     let ncols = plan.defs.len();
     let format_code = plan.copy_spec.format.wire_code();
     let token = arming.token.clone();
@@ -893,6 +1179,25 @@ pub(crate) fn start_subscription(
     let state = engine.replication();
     let wal = state.as_ref().and_then(|s| s.wal());
     let hub = Arc::clone(&plan.handle.subscription_hub);
+    // Register as an attached subscriber and (for a fresh live-only
+    // attach) capture the cursor atomically under the table commit
+    // lock — the same lock standalone writers hold across their
+    // subscriber check, visibility publish and tick feed. A writer
+    // that observed zero subscribers is thus serialized entirely
+    // before this attach (its rows are visible and its seq already
+    // advanced inside the visibility publish, so the captured cursor
+    // covers them: they are in this subscriber's baseline) or after
+    // it (the writer observes ≥1 and ticks every commit). The guard
+    // lives in the producer task below.
+    let subscriber_guard = {
+        let _commit = plan.handle.commit_guard();
+        let guard = hub.register_subscriber();
+        if plan.live_only && plan.fresh_cursor {
+            cursor = (plan.handle.publish_seq(), 0);
+        }
+        guard
+    };
+    let start_cursor = cursor;
     let hub_notify = hub.notify();
     let wal_notify = wal.as_ref().map(|w| w.append_notify());
     let limits = SubLimits {
@@ -903,6 +1208,9 @@ pub(crate) fn start_subscription(
 
     tokio::spawn(async move {
         let _permit = permit;
+        // Held until the producer exits: standalone writers decode and
+        // retain live rows only while this registration is present.
+        let _subscriber_guard = subscriber_guard;
         // The durable cursor is a local so it can be advanced while `plan`
         // is borrowed immutably for projection/encoding.
         let mut cursor = cursor;
@@ -916,6 +1224,10 @@ pub(crate) fn start_subscription(
         let mut end = false;
         let mut lagging_since: Option<Instant> = None;
         let started = Instant::now();
+        // WAL replacement (snapshot install / reset_to) shrinks
+        // last_seq under a live producer: that is a divergent log,
+        // not a cursor that can ever be satisfied — fail loudly.
+        let mut prev_last_seq: u64 = wal.as_ref().map_or(0, |w| w.last_seq());
 
         while !end {
             if token.is_cancelled() {
@@ -924,8 +1236,21 @@ pub(crate) fn start_subscription(
             // WAL compaction can overtake a live cursor between wakeups.
             // Never park forever or skip its missing commits: surface the
             // same clear failure as a stale cursor at connect time.
-            if !plan.in_memory {
+            if !plan.live_only {
                 if let Some(wal) = wal.as_ref() {
+                    let cur_last = wal.last_seq();
+                    if cur_last < prev_last_seq {
+                        let e = Error::Unsupported(format!(
+                            "SUBSCRIBE WAL was replaced underneath cursor (seq {}, ordinal {}): \
+                             last_seq shrank from {prev_last_seq} to {cur_last} (snapshot install \
+                             or WAL reset); refusing to mix divergent logs — rebaseline with a \
+                             fresh COPY (SELECT ...) TO STDOUT and resubscribe",
+                            cursor.0, cursor.1
+                        ));
+                        send_error(&tx, &e).await;
+                        break;
+                    }
+                    prev_last_seq = cur_last;
                     let first_seq = wal.first_seq();
                     if cursor_compacted(cursor, first_seq) {
                         let e = cursor_compacted_error(cursor, first_seq);
@@ -934,7 +1259,7 @@ pub(crate) fn start_subscription(
                     }
                 }
             }
-            if !plan.in_memory {
+            if !plan.live_only {
                 if let (Some(wal), Some(state)) = (wal.as_ref(), state.as_ref()) {
                     let cap = state.applied_seq().min(wal.last_seq());
                     let from = if cursor.1 > 0 {
@@ -951,28 +1276,220 @@ pub(crate) fn start_subscription(
                                 break;
                             }
                         };
-                        for record in records {
+                        'records: for record in records {
                             if record.seq > cap {
                                 break;
                             }
                             let skip = if record.seq == cursor.0 { cursor.1 } else { 0 };
-                            let commit = match tx_commit_of(&record, &plan.table) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    send_error(&tx, &e).await;
-                                    end = true;
+                            // Resume ordinal beyond this commit's rows means
+                            // the cursor belongs to a different log epoch
+                            // (ordinal == total is the legitimate boundary).
+                            let total = record_row_total(&record, &plan);
+                            if skip > total {
+                                send_error(&tx, &ordinal_overflow_error(record.seq, skip, total))
+                                    .await;
+                                end = true;
+                                break;
+                            }
+                            let entries: Vec<&RecordKind> = match &record.kind {
+                                RecordKind::Batch { entries } => entries.iter().collect(),
+                                other => vec![other],
+                            };
+                            let mut ordinal: u64 = 0;
+                            let mut emitted: Vec<Emitted> = Vec::new();
+                            let mut record_failed = false;
+                            for entry in entries {
+                                if end {
                                     break;
                                 }
-                            };
-                            if let Some((txid, expected)) = commit {
-                                // A committed COPY: stream all its rows from
-                                // the WAL chunks, bounded, resume-exact.
-                                let outcome = emit_tx_commit(
-                                    wal,
+                                if let RecordKind::TxCommit {
                                     txid,
+                                    table: t,
+                                    partitions,
+                                    ..
+                                } = entry
+                                {
+                                    if !plan.matches(t, record.seq) {
+                                        continue;
+                                    }
+                                    // Flush preceding entries first: log order
+                                    // is delivery order, and a TxCommit inside
+                                    // a Batch must stream AT its position
+                                    // (entries after it are not skipped).
+                                    if !emitted.is_empty() {
+                                        let outcome = flush_emitted(
+                                            &emitted,
+                                            record.seq,
+                                            &plan,
+                                            &tx,
+                                            &mut cursor,
+                                            &mut prefix,
+                                            &mut header_sent,
+                                            &plan.handle,
+                                            &limits,
+                                            &started,
+                                            &mut lagging_since,
+                                            &token,
+                                        )
+                                        .await;
+                                        emitted.clear();
+                                        if !matches!(outcome, SendOutcome::Sent) {
+                                            record_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    let expected: u64 =
+                                        partitions.iter().map(|p| p.row_count).sum();
+                                    let skip_local = skip.saturating_sub(ordinal);
+                                    let outcome = emit_tx_commit(
+                                        wal,
+                                        *txid,
+                                        record.seq,
+                                        expected,
+                                        skip_local,
+                                        ordinal,
+                                        &plan,
+                                        &tx,
+                                        &mut cursor,
+                                        &mut prefix,
+                                        &mut header_sent,
+                                        &plan.handle,
+                                        &limits,
+                                        &started,
+                                        &mut lagging_since,
+                                        &token,
+                                    )
+                                    .await;
+                                    if !matches!(outcome, SendOutcome::Sent) {
+                                        record_failed = true;
+                                        break;
+                                    }
+                                    ordinal += expected;
+                                    continue;
+                                }
+                                if let Err(e) = decode_entry(
+                                    entry,
                                     record.seq,
-                                    expected,
+                                    &plan,
+                                    &mut ordinal,
                                     skip,
+                                    &mut emitted,
+                                    &mut end,
+                                ) {
+                                    send_error(&tx, &e).await;
+                                    record_failed = true;
+                                    break;
+                                }
+                            }
+                            if record_failed {
+                                end = true;
+                                break 'records;
+                            }
+                            if !emitted.is_empty() {
+                                let outcome = flush_emitted(
+                                    &emitted,
+                                    record.seq,
+                                    &plan,
+                                    &tx,
+                                    &mut cursor,
+                                    &mut prefix,
+                                    &mut header_sent,
+                                    &plan.handle,
+                                    &limits,
+                                    &started,
+                                    &mut lagging_since,
+                                    &token,
+                                )
+                                .await;
+                                if !matches!(outcome, SendOutcome::Sent) {
+                                    end = true;
+                                    break 'records;
+                                }
+                            }
+                            // Whole record consumed (including a mid-tick
+                            // resume that owed nothing new): mark `(seq, 0)`
+                            // so the next drain starts at seq+1.
+                            cursor = (record.seq, 0);
+                            if end {
+                                break 'records;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Live-only (no WAL): ring eviction is unrecoverable, so a
+                // cursor behind an evicted tick it still owes is a clear
+                // error, never a silent skip.
+                let evicted = hub.last_evicted_seq();
+                let gap =
+                    evicted > cursor.0 || (cursor.1 > 0 && evicted == cursor.0 && evicted != 0);
+                if gap {
+                    let e = Error::Unsupported(format!(
+                        "SUBSCRIBE live cursor (seq {}, ordinal {}) fell out of the in-memory \
+                         ring (ticks up to seq {evicted} evicted) and this engine has no WAL \
+                         to replay from; rebaseline with a fresh COPY (SELECT ...) TO STDOUT \
+                         and resubscribe; refusing to skip rows silently",
+                        cursor.0, cursor.1
+                    ));
+                    send_error(&tx, &e).await;
+                    break;
+                }
+                let ticks = hub.live_since_cursor(cursor, WAL_SCAN_RECORDS);
+                for t in ticks {
+                    let Some(rows) = t.rows.clone() else {
+                        // A seq-only tick on a no-WAL engine carries no rows
+                        // to deliver: surface it instead of skipping.
+                        let e = Error::Unsupported(format!(
+                            "SUBSCRIBE live tick at seq {} was not retained for this no-WAL \
+                             feed (no subscriber was attached when it committed, or it \
+                             landed before this attach completed) and this engine has no \
+                             WAL to re-read it from; rebaseline with a fresh COPY \
+                             (SELECT ...) TO STDOUT and resubscribe",
+                            t.seq
+                        ));
+                        send_error(&tx, &e).await;
+                        end = true;
+                        break;
+                    };
+                    let skip = if t.seq == cursor.0 { cursor.1 } else { 0 };
+                    match t.kind {
+                        TickKind::Overflow => {
+                            // Standalone COPY committed intact but past
+                            // the retention caps: never a partial feed.
+                            let e = Error::Unsupported(format!(
+                                "SUBSCRIBE live tick at seq {} exceeded the standalone COPY \
+                                 retention cap ({} rows / {} bytes); the COPY committed \
+                                 unchanged but its rows were not retained for this no-WAL \
+                                 feed — rebaseline with a fresh COPY (SELECT ...) TO STDOUT \
+                                 and resubscribe",
+                                t.seq,
+                                crate::sql::subscription::LIVE_COPY_MAX_ROWS,
+                                crate::sql::subscription::LIVE_COPY_MAX_BYTES,
+                            ));
+                            send_error(&tx, &e).await;
+                            end = true;
+                            break;
+                        }
+                        TickKind::Rows => {
+                            let total = rows.len() as u64;
+                            if skip > total {
+                                send_error(&tx, &ordinal_overflow_error(t.seq, skip, total)).await;
+                                end = true;
+                                break;
+                            }
+                            let mut emitted = Vec::new();
+                            for r in rows.iter() {
+                                if r.ordinal < skip {
+                                    continue;
+                                }
+                                if let Some(projected) = project_row(&r.values, &plan) {
+                                    emitted.push((t.seq, r.ordinal, 'I', None, projected));
+                                }
+                            }
+                            if !emitted.is_empty() {
+                                let outcome = flush_emitted(
+                                    &emitted,
+                                    t.seq,
                                     &plan,
                                     &tx,
                                     &mut cursor,
@@ -989,94 +1506,83 @@ pub(crate) fn start_subscription(
                                     end = true;
                                     break;
                                 }
-                                continue;
                             }
-                            // Re-decode the whole (immutable) record so every
-                            // row keeps its original ordinal, then drop the
-                            // prefix already delivered on a prior connection.
-                            let mut ordinal = 0;
-                            let mut emitted = Vec::new();
-                            if let Err(e) = decode_record(
-                                &record,
-                                &plan,
-                                &mut ordinal,
-                                skip,
-                                &mut emitted,
-                                &mut end,
-                            ) {
-                                send_error(&tx, &e).await;
+                        }
+                        TickKind::Delete => {
+                            if skip > 1 {
+                                send_error(&tx, &ordinal_overflow_error(t.seq, skip, 1)).await;
                                 end = true;
                                 break;
                             }
-                            let outcome = flush_emitted(
-                                &emitted,
-                                record.seq,
-                                &plan,
-                                &tx,
-                                &mut cursor,
-                                &mut prefix,
-                                &mut header_sent,
-                                &plan.handle,
-                                &limits,
-                                &started,
-                                &mut lagging_since,
-                                &token,
-                            )
-                            .await;
-                            if !matches!(outcome, SendOutcome::Sent) {
+                            if skip == 0 {
+                                let emitted = vec![(
+                                    t.seq,
+                                    0u64,
+                                    'D',
+                                    Some(format!("rebase:{}:{}", plan.table, t.seq)),
+                                    vec![Value::Null; plan.targets.len()],
+                                )];
+                                let outcome = flush_emitted(
+                                    &emitted,
+                                    t.seq,
+                                    &plan,
+                                    &tx,
+                                    &mut cursor,
+                                    &mut prefix,
+                                    &mut header_sent,
+                                    &plan.handle,
+                                    &limits,
+                                    &started,
+                                    &mut lagging_since,
+                                    &token,
+                                )
+                                .await;
+                                if !matches!(outcome, SendOutcome::Sent) {
+                                    end = true;
+                                    break;
+                                }
+                            }
+                        }
+                        TickKind::Invalidated => {
+                            if skip > 1 {
+                                send_error(&tx, &ordinal_overflow_error(t.seq, skip, 1)).await;
                                 end = true;
                                 break;
                             }
-                            // A re-read that yields nothing new means this seq
-                            // was fully consumed before the disconnect. Mark it
-                            // fully consumed as `(seq, 0)` so the next drain
-                            // starts at seq+1 (cursor.0 is the last seq fully
-                            // accepted) rather than re-polling it on every
-                            // wake tick — or, worse, skipping the next seq.
-                            cursor = if skip > 0 && emitted.is_empty() {
-                                (record.seq, 0)
-                            } else {
-                                (record.seq, ordinal)
-                            };
+                            if skip == 0 {
+                                let emitted = vec![(
+                                    t.seq,
+                                    0u64,
+                                    'X',
+                                    Some(format!("invalidated:live:{}", t.seq)),
+                                    vec![Value::Null; plan.targets.len()],
+                                )];
+                                let outcome = flush_emitted(
+                                    &emitted,
+                                    t.seq,
+                                    &plan,
+                                    &tx,
+                                    &mut cursor,
+                                    &mut prefix,
+                                    &mut header_sent,
+                                    &plan.handle,
+                                    &limits,
+                                    &started,
+                                    &mut lagging_since,
+                                    &token,
+                                )
+                                .await;
+                                if !matches!(outcome, SendOutcome::Sent) {
+                                    end = true;
+                                    break;
+                                }
+                            }
+                            cursor = (t.seq, 0);
+                            end = true;
+                            break;
                         }
                     }
-                }
-            } else {
-                let ticks = hub.live_since(cursor.0, WAL_SCAN_RECORDS);
-                for t in ticks {
-                    if let Some(rows) = t.rows {
-                        let mut emitted = Vec::new();
-                        for r in rows.iter() {
-                            if let Some(projected) = project_row(&r.values, &plan) {
-                                emitted.push((t.seq, r.ordinal, 'I', None, projected));
-                            }
-                        }
-                        if !emitted.is_empty() {
-                            // Route through the single checked send path so an
-                            // encoding/cancel error is surfaced, never silently
-                            // dropped by `if let Ok(..)`.
-                            let outcome = flush_emitted(
-                                &emitted,
-                                t.seq,
-                                &plan,
-                                &tx,
-                                &mut cursor,
-                                &mut prefix,
-                                &mut header_sent,
-                                &plan.handle,
-                                &limits,
-                                &started,
-                                &mut lagging_since,
-                                &token,
-                            )
-                            .await;
-                            if !matches!(outcome, SendOutcome::Sent) {
-                                end = true;
-                                break;
-                            }
-                        }
-                        cursor = (t.seq, 0);
-                    }
+                    cursor = (t.seq, 0);
                     if end {
                         break;
                     }
@@ -1231,11 +1737,59 @@ mod tests {
             parse_projection("SELECT sym, px FROM trades WHERE sym IN ('A','C')"),
             Some(vec!["sym".into(), "px".into()])
         );
-        let (idx, vals) =
-            parse_sym_filter("SELECT sym, px FROM trades WHERE sym IN ('A','C')", &schema)
-                .expect("filter");
-        assert_eq!(idx, 0);
+        let col = |name: &str| Expr::Column {
+            idx: 0,
+            name: name.into(),
+            ty: SqlType::Text,
+        };
+        let lit = |s: &str| Expr::Literal(Value::Text(s.into()));
+        let in_expr = Expr::InList {
+            expr: Box::new(col("sym")),
+            list: vec![lit("A"), lit("C")],
+            negated: false,
+        };
+        let filters = extract_sym_filters(&in_expr, &schema).expect("filter");
+        assert_eq!(filters.len(), 1);
+        let (idx, vals) = &filters[0];
+        assert_eq!(*idx, 0);
         assert!(vals.contains("A") && vals.contains("C") && !vals.contains("B"));
+
+        // Eq conjuncts accumulate; unsupported shapes error clearly.
+        let eq = Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(col("sym")),
+            right: Box::new(lit("B")),
+            ty: SqlType::Bool,
+        };
+        let both = Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(in_expr.clone()),
+            right: Box::new(eq),
+            ty: SqlType::Bool,
+        };
+        assert_eq!(extract_sym_filters(&both, &schema).expect("and").len(), 2);
+        let or = Expr::Binary {
+            op: BinaryOp::Or,
+            left: Box::new(in_expr.clone()),
+            right: Box::new(Expr::Literal(Value::Bool(true))),
+            ty: SqlType::Bool,
+        };
+        assert!(extract_sym_filters(&or, &schema).is_err());
+        let gt = Expr::Binary {
+            op: BinaryOp::Gt,
+            left: Box::new(col("px")),
+            right: Box::new(Expr::Literal(Value::Float(1.0))),
+            ty: SqlType::Bool,
+        };
+        assert!(extract_sym_filters(&gt, &schema).is_err());
+    }
+
+    #[test]
+    fn pack_counts_sum_to_rows() {
+        let chunks: Vec<Vec<u8>> = (0..600).map(|i| vec![i as u8; 4]).collect();
+        let packed = pack_copy_data_counts(chunks);
+        assert_eq!(packed.iter().map(|(_, n)| *n).sum::<usize>(), 600);
+        assert_eq!(packed.len(), 3);
     }
 
     #[test]

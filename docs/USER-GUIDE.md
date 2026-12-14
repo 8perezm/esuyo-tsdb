@@ -153,7 +153,9 @@ default from `ALTER COLUMN ... SET DEFAULT`; a column without a
 default becomes NULL (or fails the NOT NULL check on a serial column).
 `INSERT ... RETURNING <exprs>` (including `RETURNING *`) reports the
 stored rows, so serial ids can be read back in one statement;
-`DELETE ... RETURNING` is not supported. The SQL summary (joins,
+`DELETE ... RETURNING <exprs>` (also `RETURNING *`, expressions and
+aliases) reports the rows that DELETE removed, with the projected
+expressions' result types. The SQL summary (joins,
 subqueries, CTEs, set operations, expressions, scalar functions,
 aggregates) is in [`README.md`](../README.md#sql).
 
@@ -509,9 +511,12 @@ Python COPY examples are in [Connecting with Python](#connecting-with-python-psy
 
 ## Deleting rows
 
-`DELETE FROM t [WHERE ...]` deletes the rows that matched the predicate
-when the statement began. On disk it masks them with a per-partition
-tombstone bitmap rather than rewriting the files, so the delete is
+`DELETE FROM t [WHERE ...] [RETURNING ...]` deletes the rows that matched
+the predicate when the statement began. `RETURNING` reports exactly the
+rows the statement deletes — column lists, `*`, expressions and aliases,
+with the projected expressions' result types (the same surface and
+protocol path as `INSERT ... RETURNING`). On disk it masks them with a
+per-partition tombstone bitmap rather than rewriting the files, so the delete is
 all-or-nothing and `INSERT`/`COPY`/`SELECT` keep running; a `SEAL` or
 `ALTER` that changes the layout while the scan is open aborts the
 DELETE, which you then retry. The tag is `DELETE n`, where `n` counts
@@ -520,6 +525,27 @@ after the scan began sit past its snapshot and survive — re-run the
 statement to catch them. On disk, deleted rows still occupy space until
 the partition is sealed or an `ALTER` rewrites it; both vacuum-filter
 the tombstones away.
+
+`RETURNING` keeps the `DELETE n` command tag (e.g. `DELETE 2`) while
+returning rows, over both the simple and extended query protocols. Rows
+inserted after the statement snapshot are never returned and survive the
+DELETE; re-running the statement catches them. Because the deleted rows
+are materialised from the snapshot before the commit marker, a result
+above 1,000,000 rows is refused with SQLSTATE `53200` ("result would
+exceed the per-statement memory limit") and **nothing is deleted** —
+narrow the predicate or omit `RETURNING`. Set
+`ESUYO_DELETE_RETURNING_MAX_ROWS` to a positive integer to change the
+cap for a server process. Plain `DELETE` has no such limit and its
+performance is unchanged.
+
+```sql
+DELETE FROM d WHERE sym = 'AAPL'
+  RETURNING sym, px, px * 2 AS doubled;
+```
+```text
+DELETE 2
+[('AAPL', 100.0, 200.0), ('AAPL', 300.0, 600.0)]
+```
 
 The example uses a disk-backed server and a `CLUSTER BY` table (so the
 final `SEAL` is legal). Outputs are psycopg 3 values with
@@ -1318,8 +1344,12 @@ each verified against the code/tests on this branch:
   type and float NaN read back as NULL; writing the minimum value is a
   `22003` error. `DATE` columns are stored as `TIMESTAMP` (UTC
   midnight). Timestamps are nanoseconds in the engine but truncated to
-  microseconds on the wire; `::timestamptz` is treated as UTC and
-  interval arithmetic such as `ts + interval '1 day'` is not supported.
+  microseconds on the wire; `::timestamptz` is treated as UTC.
+  Timestamp ± interval arithmetic **is** supported, including on a
+  column (`SELECT ts + interval '1 day' FROM t`, and literal forms such
+  as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
+  `timestamp`. A bare `INTERVAL '1 day'` expression (without a timestamp
+  operand) is still unsupported (`0A000`).
 - **COPY deviations:** `ENCODING` accepts only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
   `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported, and a
   possible off-by-one tag count on zero-row `COPY TO` with framing.

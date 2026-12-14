@@ -170,9 +170,10 @@ regress, so it gets its own gate and fallback policy.
   *before task 1 landed*. Task 1 adds `lz4_flex` (MIT, Apache-2.0 compatible,
   no C toolchain) for the byte-oriented block codec and pins it in
   `Cargo.lock` (§3.3, D2/D13); there is still no zstd dependency.
-- `docs/design/DELETE.md` still opens "DESIGN ONLY" although DELETE is landed;
-  treat the *code* as the substrate and the design doc as the specification of
-  the invariants this design reuses.
+- `docs/design/DELETE.md` now opens as IMPLEMENTED (it used to say "DESIGN
+  ONLY" although DELETE was already landed); treat the *code* as the
+  substrate and the design doc as the specification of the invariants
+  this design reuses.
 
 ---
 
