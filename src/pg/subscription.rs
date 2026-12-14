@@ -1574,7 +1574,7 @@ pub(crate) fn start_subscription(
                                     t.seq,
                                     0u64,
                                     'X',
-                                    Some(format!("invalidated:live:{}", t.seq)),
+                                    Some(format!("invalidated:schema-change:{}", t.seq)),
                                     vec![Value::Null; plan.targets.len()],
                                 )];
                                 let outcome = flush_emitted(
