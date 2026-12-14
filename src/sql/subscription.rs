@@ -212,6 +212,16 @@ pub(crate) fn column_to_values(col: &ColumnData) -> Vec<Value> {
                 }
             })
             .collect(),
+        ColumnData::Uuid(v) => v
+            .iter()
+            .map(|&x| {
+                if x.is_null() {
+                    Value::Null
+                } else {
+                    Value::Uuid(x)
+                }
+            })
+            .collect(),
         ColumnData::Float(v) => v
             .iter()
             .map(|&x| {

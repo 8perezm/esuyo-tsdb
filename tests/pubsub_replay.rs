@@ -1247,3 +1247,41 @@ async fn big_copy_streams_all_rows_and_resumes_at_any_ordinal() {
     }
     drop(server);
 }
+
+/// GUID columns travel through both feeds (WAL replay and in-memory
+/// live rows) as 16 raw bytes, with a null GUID sent as SQL NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uuid_column_is_delivered() {
+    const ID: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (disk, _repl) = disk_engine(dir.path());
+    for engine in [disk, Arc::new(Engine::in_memory())] {
+        engine
+            .execute("CREATE TABLE ids (ts TIMESTAMP, id UUID)")
+            .expect("create");
+        let (addr, server) = server_with(Arc::clone(&engine)).await;
+        let sub = connect(addr).await;
+        let stmt = sub
+            .prepare("COPY ids TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+            .await
+            .expect("prepare");
+        let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+        engine
+            .execute(&format!(
+                "INSERT INTO ids VALUES ('2026-12-11 10:00:00', '{ID}'), \
+                 ('2026-12-11 10:00:01', NULL)"
+            ))
+            .expect("insert");
+        let rows = read_rows(&mut stream, 2, 15).await;
+        assert_eq!(rows.len(), 2);
+        let want: Vec<u8> = (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&ID.replace('-', "")[i..i + 2], 16).expect("hex"))
+            .collect();
+        let last = rows[0].len() - 1;
+        assert_eq!(rows[0][last], Some(want));
+        assert_eq!(rows[1][last], None);
+        drop(stream);
+        drop(server);
+    }
+}
