@@ -526,6 +526,12 @@ fn standalone_multi_date_insert_still_auto_seals() {
          ('2026-01-01 23:59:59', 'AAA', 20.0, 2), \
          ('2026-01-02 00:00:00', 'AAA', 30.0, 3)",
     );
+    // Auto-seal runs in the background; join before asserting.
+    esuyo_tsdb::bg_seal::wait_for_seal(
+        &dir.path().join("2026.01.01").join("trades"),
+        d(2026, 1, 1),
+        std::time::Duration::from_secs(10),
+    );
     assert!(has_parted(&day1), "older partition must be auto-sealed");
 }
 
@@ -717,6 +723,12 @@ fn sealed_overlap_replay_verifies_and_divergence_rejected() {
             },
         ))
         .expect("seal");
+    // Seal builds in the background; join before replaying over it.
+    esuyo_tsdb::bg_seal::wait_for_seal(
+        &dir.path().join("2026.12.11").join("trades"),
+        d1,
+        std::time::Duration::from_secs(10),
+    );
     engine
         .apply_log_record(&append_rec(4, "trades", d1, 4, &b))
         .expect("append B (tail)");

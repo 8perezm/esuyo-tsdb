@@ -258,9 +258,15 @@ fn leader_snapshot_under_mixed_load_matches_wal_prefix() {
     } = run_under_snapshots(&base);
 
     let boundaries: BTreeSet<u64> = history.iter().map(|(s, _)| *s).collect();
+    // Several snapshots share a statement-boundary seq; checking each
+    // duplicate rebuilds the same oracle prefix and (with many
+    // snapshots) exhausts file descriptors. One oracle per distinct
+    // boundary seq tests the same property.
+    let mut seen_seq = BTreeSet::new();
     let on_boundary: Vec<(SnapshotManifest, PathBuf)> = snaps
         .into_iter()
         .filter(|(m, _)| boundaries.contains(&m.seq))
+        .filter(|(m, _)| seen_seq.insert(m.seq))
         .collect();
     assert!(
         on_boundary.len() >= 3,

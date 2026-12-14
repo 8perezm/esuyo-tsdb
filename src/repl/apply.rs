@@ -29,6 +29,24 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 /// Publish targets grouped by table handle for one batched publish.
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
 
+/// Collect the `(table, date)` partitions a plain INSERT-path record
+/// touches. Returns `true` only for an `Append` or a `Batch` made solely
+/// of Appends, so the caller can use the cheap partition-scoped seal
+/// barrier instead of the coarse `wait_all`. A record with any other
+/// entry kind (`SealPartition`, `DeleteCommit`, transactions, schema
+/// changes, …) falls back to `wait_all` because it can change layout
+/// across partitions and is not on the INSERT latency path.
+fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
+    match kind {
+        RecordKind::Append { table, date, .. } => {
+            out.push((table.clone(), *date));
+            true
+        }
+        RecordKind::Batch { entries } => entries.iter().all(|e| collect_insert_targets(e, out)),
+        _ => false,
+    }
+}
+
 impl crate::Engine {
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
@@ -63,6 +81,30 @@ impl crate::Engine {
             return Err(self.write_ban_error());
         }
         let _gate = state.as_ref().map(|s| s.snapshot_gate_read());
+        // Determinism barrier: a `SealPartition` record at an earlier
+        // log position scheduled a background build on this node; before
+        // applying a record whose row positions depend on that partition's
+        // layout, wait for the seal of the SAME partition to publish. The
+        // build runs off the apply path, but the layout seen at each log
+        // position is identical on the leader and every follower. Only a
+        // short publish is waited for; no record blocks on the expensive
+        // permutation itself.
+        //
+        // The barrier is partition-scoped on the INSERT hot path: an
+        // Append to day 11 must not wait on a seal of day 10 (different
+        // physical rows). Non-INSERT layout-sensitive records (DELETE,
+        // transactions, schema changes) use the coarse `wait_all`, since
+        // they can span partitions and are not latency-critical.
+        if let Some(root) = self.root() {
+            let timeout = std::time::Duration::from_secs(30);
+            let mut targets: Vec<(String, crate::types::Date)> = Vec::new();
+            let insert_record = collect_insert_targets(&record.kind, &mut targets);
+            if insert_record {
+                crate::bg_seal::wait_partitions(root, &targets, timeout);
+            } else {
+                crate::bg_seal::wait_all(root, timeout);
+            }
+        }
         // One statement, one log record: entries apply in order
         // under the caller's write lock, collecting publish targets
         // WITHOUT publishing (§3.6): physical rows land per entry,
@@ -585,7 +627,11 @@ impl crate::Engine {
                     // machines advance past it.
                     match handle.validate_sealable(*date) {
                         Ok(()) => {
-                            handle.seal_partition_date(*date)?;
+                            // Background build: applying the log record is
+                            // short on every node; the streaming rewrite
+                            // runs off the apply path (bg-seal module).
+                            // Replicas still seal only through the log.
+                            crate::bg_seal::schedule_handle(Arc::clone(&handle), *date, false)?;
                         }
                         Err(e) => eprintln!(
                             "[repl] skipping invalid SealPartition for {table:?} at {date}: {e}"

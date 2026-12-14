@@ -699,6 +699,11 @@ fn drop_one_sided_attrs(map: &mut BTreeMap<String, Vec<u8>>, other: &BTreeMap<St
 }
 
 async fn assert_byte_identical(cluster: &Cluster) {
+    // Let any background seal publish settle before comparing files; a
+    // mid-build temp generation is transient and node-local.
+    for node in &cluster.nodes {
+        esuyo_tsdb::bg_seal::wait_all(&node.root, Duration::from_secs(25));
+    }
     // Give page-cache writes a moment to settle, then compare.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let digest = state_digest(&cluster.nodes[0].root);
@@ -4563,6 +4568,11 @@ async fn wait_all_applied(cluster: &Cluster) {
     let applied = cluster.nodes[leader].applied();
     for node in &cluster.nodes {
         wait_applied(node, applied, Duration::from_secs(25)).await;
+    }
+    // SealPartition records schedule a background build when applied;
+    // wait for the short publish before assertions inspect generations.
+    for node in &cluster.nodes {
+        esuyo_tsdb::bg_seal::wait_all(&node.root, Duration::from_secs(25));
     }
 }
 

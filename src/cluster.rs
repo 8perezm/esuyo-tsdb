@@ -27,6 +27,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use memmap2::Mmap;
@@ -36,6 +37,19 @@ use crate::attributes::{self, PartedIndex};
 use crate::error::{Error, Result};
 use crate::partition::{generation_name, is_generation_name, resolve_storage_dir, CURRENT_FILE};
 use crate::types::{ColumnDef, ColumnType, Date, SYMBOL_NULL};
+
+/// Serializes generation-flipping seal publishes with snapshot file
+/// walks. Inline seals run under `repl_write_lock` (which snapshots
+/// also hold), but the background publish runs off the apply path and
+/// would otherwise rename/delete generation files mid-snapshot.
+/// Order: callers take `repl_write_lock` (if any) BEFORE this guard.
+static SEAL_PUBLISH: Mutex<()> = Mutex::new(());
+
+/// Hold across a seal's generation flip and across a snapshot's file
+/// walk, so snapshots never observe a half-published generation.
+pub(crate) fn seal_publish_guard() -> std::sync::MutexGuard<'static, ()> {
+    SEAL_PUBLISH.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Outcome of one partition seal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -508,6 +522,12 @@ pub fn seal_partition_dir(
     cluster_col: &str,
 ) -> Result<SealOutcome> {
     let started = Instant::now();
+    // Serialize the generation flip against snapshot file walks (see
+    // `SEAL_PUBLISH`). The expensive permutation below runs while this
+    // guard is held, but inline seal already holds the caller's commit
+    // lock across the whole operation, so this adds no new contention
+    // for the INSERT path.
+    let _seal_pub = seal_publish_guard();
     let cluster_def = schema
         .iter()
         .find(|c| c.name == cluster_col)
@@ -720,6 +740,230 @@ pub fn seal_partition_dir(
         generation,
         already_sealed: false,
         elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Background build / short publish split (bg-seal).
+//
+// `seal_partition_dir` above still performs the whole operation inline for
+// explicit SEAL, the offline converter and crash-recovery callers. The two
+// functions below split the exact same work into a *build* (streaming
+// permutation + rewrite into a `.seal-tmp-*` directory, no barriers, no
+// locks, no CURRENT/.attrs changes) and a *publish* (late-row tail merge +
+// atomic CURRENT flip + descriptors). The build runs on the background
+// worker; the publish is short and takes only the caller's commit guard.
+// Both share the helpers above so the produced bytes are identical to the
+// inline path.
+// ---------------------------------------------------------------------------
+
+/// A fully built, not-yet-published sealed generation.
+pub(crate) struct BuiltGeneration {
+    /// Generation directory the body was read from (may later receive
+    /// late rows that must be merged as a tail).
+    pub source_storage: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub gen_name: String,
+    pub body_rows: usize,
+    pub offsets: Vec<u64>,
+    pub num_symbols: usize,
+    pub prev_epoch: u64,
+    pub deleted: Option<std::sync::Arc<crate::partition::DeletedState>>,
+}
+
+/// Build the sealed generation for the first `target_rows` rows of a
+/// partition, streaming into `.seal-tmp-*`. Nothing here takes a lock,
+/// touches `CURRENT`, or rewrites `.attrs`: it is safe to run while
+/// INSERT/COPY/SELECT use the partition. Peak memory is the `u32`
+/// permutation plus one column mmap at a time; peak disk is one extra
+/// generation directory.
+pub(crate) fn build_sealed_generation(
+    root: &Path,
+    schema: &[ColumnDef],
+    cluster_col: &str,
+    target_rows: usize,
+    honor_fault: bool,
+) -> Result<BuiltGeneration> {
+    let cluster_def = schema
+        .iter()
+        .find(|c| c.name == cluster_col)
+        .ok_or_else(|| Error::UnknownColumn(cluster_col.to_string()))?;
+    if cluster_def.ty != ColumnType::Symbol {
+        return Err(Error::ColumnTypeMismatch {
+            column: cluster_col.to_string(),
+            expected: ColumnType::Symbol,
+            found: cluster_def.ty,
+        });
+    }
+    let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
+    let storage = resolve_storage_dir(root);
+    let physical = match std::fs::metadata(storage.join(&cluster_def.name)) {
+        Ok(meta) => (meta.len() / cluster_def.width() as u64) as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let rows = target_rows.min(physical);
+    let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
+    let prev_layout = crate::partition::current_layout_desc(root)?;
+    let (perm, offsets, num_symbols) =
+        compute_perm_streaming(&storage, cluster_def, ts_def, rows, deleted.as_deref())?;
+    let body_rows = perm.len();
+
+    let gen_name = generation_name(next_generation(root));
+    let tmp_dir = root.join(format!(".seal-tmp-{gen_name}"));
+    if tmp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    if honor_fault {
+        fault_checkpoint(1)?;
+    }
+    for def in schema {
+        write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name))?;
+    }
+    if honor_fault {
+        fault_checkpoint(2)?;
+    }
+    let parted = PartedIndex::new(offsets.clone(), body_rows, num_symbols).ok_or_else(|| {
+        Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
+    })?;
+    parted.save(&tmp_dir, cluster_col)?;
+    fsync_dir(&tmp_dir)?;
+    if honor_fault {
+        fault_checkpoint(3)?;
+    }
+    Ok(BuiltGeneration {
+        source_storage: storage,
+        tmp_dir,
+        gen_name,
+        body_rows,
+        offsets,
+        num_symbols,
+        prev_epoch: prev_layout.epoch,
+        deleted,
+    })
+}
+
+/// Append rows `[from_row, to_row)` of `built.source_storage` to the
+/// built generation's column files as a post-seal tail. Only used when
+/// the build's fence still matches except for extra *appends*: the
+/// body stays `[0, body_rows)` under the `.parted` index, so readers
+/// union the survivors with these tail rows. Tombstoned partitions
+/// never take this path (the pointer names pre-seal positions) — they
+/// are rebuilt instead, which filters the deleted rows correctly.
+fn merge_tail(
+    built: &BuiltGeneration,
+    schema: &[ColumnDef],
+    from_row: usize,
+    to_row: usize,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    for def in schema {
+        let width = def.require_fixed_width()?;
+        let src_path = built.source_storage.join(&def.name);
+        let meta = match std::fs::metadata(&src_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let available = (meta.len() / width as u64) as usize;
+        let start = (from_row.min(available) * width) as u64;
+        let end = (to_row.min(available) * width) as u64;
+        if start >= end {
+            continue;
+        }
+        let mut source = std::fs::File::open(&src_path)?;
+        source.seek(SeekFrom::Start(start))?;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(built.tmp_dir.join(&def.name))?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut left = end - start;
+        while left > 0 {
+            let n = (left as usize).min(buf.len());
+            source.read_exact(&mut buf[..n])?;
+            file.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        file.flush()?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Short publish of a built generation: optional late-row tail merge,
+/// atomic `CURRENT` flip, descriptor writes and old-generation cleanup.
+/// Callers must hold the partition's commit guard so no writer is live.
+pub(crate) fn publish_built_generation(
+    root: &Path,
+    schema: &[ColumnDef],
+    cluster_col: &str,
+    built: BuiltGeneration,
+    tail: Option<(usize, usize)>,
+    honor_fault: bool,
+) -> Result<SealOutcome> {
+    let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
+    // Invalidate `.attrs` before the flip (see seal_partition_dir).
+    {
+        let mut pre_flags = attributes::read_attrs(root).unwrap_or_default();
+        if let Some(def) = ts_def {
+            pre_flags.insert(def.name.clone(), false);
+        }
+        attributes::write_attrs_atomic_cluster(root, &pre_flags, None)?;
+    }
+    if let Some((from, to)) = tail {
+        merge_tail(&built, schema, from, to)?;
+    }
+    let gen_dir = root.join(&built.gen_name);
+    if gen_dir.exists() {
+        let _ = std::fs::remove_dir_all(&gen_dir);
+    }
+    std::fs::rename(&built.tmp_dir, &gen_dir)?;
+    fsync_dir(root)?;
+    atomic_write_current(root, &built.gen_name)?;
+    if honor_fault {
+        fault_checkpoint(4)?;
+    }
+    let mut flags = attributes::read_attrs(root).unwrap_or_default();
+    if let Some(def) = ts_def {
+        let non_empty_slices = built.offsets.windows(2).filter(|w| w[1] > w[0]).count();
+        flags.insert(def.name.clone(), non_empty_slices <= 1);
+    }
+    attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
+    layout_desc_for_body(root, built.prev_epoch + 1, &built.offsets, built.body_rows)
+        .write_atomic(root)?;
+    if honor_fault {
+        fault_checkpoint(5)?;
+    }
+
+    let storage = &built.source_storage;
+    if *storage != gen_dir {
+        if is_generation_name(
+            storage
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+        ) {
+            let _ = std::fs::remove_dir_all(storage);
+        } else {
+            remove_generation_files(storage, schema, cluster_col);
+        }
+    }
+    if let Some(state) = &built.deleted {
+        let _ = std::fs::remove_file(root.join(crate::partition::DELETED_POINTER_FILE));
+        if !state.is_whole_mode() {
+            let _ = std::fs::remove_file(
+                root.join(crate::partition::deleted_bitmap_file_name(state.txid)),
+            );
+        }
+    }
+    Ok(SealOutcome {
+        date: None,
+        rows: built.body_rows,
+        symbols: built.num_symbols,
+        generation: built.gen_name,
+        already_sealed: false,
+        elapsed_ms: 0,
     })
 }
 

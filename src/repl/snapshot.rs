@@ -209,6 +209,10 @@ pub fn create_snapshot(
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
         .to_path_buf();
     let _wlock = engine.repl_write_lock().lock();
+    // Also block generation flips from the background seal worker: its
+    // publish does not take `repl_write_lock`, so without this guard it
+    // could rename/delete generation files while we walk and copy them.
+    let _seal_pub = crate::cluster::seal_publish_guard();
     let _gate = state.snapshot_gate_write();
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
     // transaction is open, its `TX_CHUNK` records sit at/after

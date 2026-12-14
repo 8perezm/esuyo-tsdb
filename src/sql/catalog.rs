@@ -1727,6 +1727,25 @@ impl TableHandle {
         self.table_id
     }
 
+    /// Clone of the underlying disk `Table` for the background seal
+    /// worker (shares the writers mutex, dictionary and holds). `None`
+    /// for in-memory handles.
+    pub(crate) fn disk_table_clone(&self) -> Option<Table> {
+        match &self.kind {
+            TableKind::Disk(disk) => Some(disk.lock().clone()),
+            TableKind::Mem(_) => None,
+        }
+    }
+
+    /// Drop cached partition state after a background seal flip so the
+    /// next reader resolves the new generation (mirrors the inline path's
+    /// `disk.invalidate_date`).
+    pub(crate) fn invalidate_date_bg(&self, date: Date) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.invalidate_date(date);
+        }
+    }
+
     /// Index of the cluster column in the schema, when configured.
     pub fn cluster_col_idx(&self) -> Option<usize> {
         let col = self.cluster_by.as_ref()?;
@@ -1790,18 +1809,6 @@ impl TableHandle {
         }
     }
 
-    /// Auto-seal the partitions older than `before` of a clustered
-    /// disk table (best effort, as on the append path).
-    pub(crate) fn auto_seal_older(&self, before: Date) {
-        if let TableKind::Disk(disk) = &self.kind {
-            disk.lock().maybe_auto_seal_older(before);
-        }
-        // The Table-level seal rewrites below the catalog: a
-        // vacuum-filtering seal shrinks physical rows under the
-        // watermark — reconcile (see append_rows).
-        self.reconcile_auto_sealed_visible(before);
-    }
-
     /// Leader-only auto-seal preflight (design §8.4.3 rule 2): the
     /// newest touched date that should trigger one logged seal round.
     pub(crate) fn leader_auto_seal_trigger(&self, dates: &[Date], term: u64) -> Option<Date> {
@@ -1819,6 +1826,16 @@ impl TableHandle {
             disk.lock().auto_seal_targets(before)
         } else {
             Vec::new()
+        }
+    }
+
+    /// Background variant of `auto_seal_older` for the SQL INSERT/COPY
+    /// paths: schedule `SealPartition` jobs on the handle so the worker
+    /// can also fix the visible watermark when a seal vacuums
+    /// tombstones. `Table::append` delegates here when a handle owns it.
+    pub(crate) fn auto_seal_older_bg(self: &Arc<Self>, before: Date) {
+        for date in self.auto_seal_targets(before) {
+            let _ = crate::bg_seal::schedule_handle(Arc::clone(self), date, false);
         }
     }
 
@@ -3556,6 +3573,7 @@ impl crate::Engine {
                         );
                     }
                 }
+                table.delegate_bg_seal();
                 TableKind::Disk(Arc::new(DiskTable {
                     table: std::sync::Mutex::new(table),
                     cache: std::sync::Mutex::new(PartitionCacheState::default()),

@@ -278,14 +278,15 @@ fn auto_seal_enospc_never_blocks_ingest_or_hides_rows() {
             )
             .expect("older day");
 
-        set_seal_fault(2);
+        // Background build fails once; the day stays unsealed and the
+        // worker retries it off the INSERT path.
+        esuyo_tsdb::bg_seal::fail_next_build();
         engine
             .execute(
                 "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'CCC'), \
                  ('2026-12-11 10:00:01', 'DDD')",
             )
             .expect("auto-seal failure must not fail the newer-day INSERT");
-        assert!(!seal_fault_armed(), "auto-seal fault must auto-disarm");
 
         let rows = text_rows(&engine, "SELECT sym FROM t ORDER BY ts");
         assert_eq!(

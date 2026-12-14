@@ -725,6 +725,7 @@ fn repl_seal(
         check_token(cancel)?;
         let sealed = partitions_with_rows(engine, table, &dates)?;
         rt.propose_blocking(seal_entries(&tname, &dates))?;
+        wait_bg_seals(engine, &tname, &dates)?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
             rows_affected: sealed,
@@ -746,6 +747,7 @@ fn repl_seal(
     let sealed = partitions_with_rows(engine, table, &dates)?;
     let rec = engine.log_and_apply_batch_locked(seal_entries(&tname, &dates))?;
     engine.wait_ack_mode(rec.seq)?;
+    wait_bg_seals(engine, &tname, &dates)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed,
@@ -941,7 +943,23 @@ fn raft_post_append_auto_seal(
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
-/// Standalone (no WAL) `SEAL TABLE`: seal directly, synchronously.
+/// Wait for the background builds that `SealPartition` apply scheduled.
+/// Explicit `SEAL TABLE` is a user command (not the INSERT path), so it
+/// waits for completion and keeps its historical "sealed on return"
+/// contract; INSERT/COPY/SELECT never call this.
+fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    for d in dates {
+        let part = root.join(d.to_string()).join(table);
+        crate::bg_seal::wait_seal_result(&part, *d, std::time::Duration::from_secs(30))?;
+    }
+    Ok(())
+}
+
+/// Standalone (no WAL) `SEAL TABLE`: schedule the build in the background
+/// and wait for its short publish (no INSERT-path lock held).
 fn execute_seal(
     engine: &crate::Engine,
     table: &str,
@@ -970,8 +988,9 @@ fn execute_seal(
     let _commit = handle.commit_guard();
     let sealed = partitions_with_rows(engine, table, &dates)?;
     for d in &dates {
-        handle.seal_partition_date(*d)?;
+        crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
     }
+    wait_bg_seals(engine, handle.name(), &dates)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed,
@@ -1340,6 +1359,18 @@ fn execute_delete(
         .collect();
     if dates.is_empty() {
         return Ok(delete_zero());
+    }
+
+    // Layout barrier: a preceding day-roll may have scheduled a
+    // background seal build on this node. Tombstone bitmaps name
+    // physical positions in a specific generation/layout, so the
+    // snapshot below (and the DeleteCommit logged from it) must be
+    // computed against the settled, post-seal layout — deterministically
+    // on the leader and every follower. Only DELETE waits here; INSERT,
+    // COPY and SELECT never do. DELETE is already serialized by
+    // `delete_guard`, and the seal publish takes a different mutex.
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all(root, std::time::Duration::from_secs(30));
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each
@@ -3555,9 +3586,15 @@ pub(crate) fn append_partitioned(
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, false);
     }
-    // Run the seal the hold postponed: nothing can roll back now.
-    if let Some(newest) = held_dates.iter().max() {
-        handle.auto_seal_older(*newest);
+    // Run the seal the hold postponed (and the ordinary single-date
+    // roll): nothing can roll back now. Background build; the job
+    // carries the handle so a vacuuming seal can adjust the catalog's
+    // visible watermark.
+    if let Some(newest) = publish_targets.iter().map(|(d, _)| d).max() {
+        engine
+            .lookup_table(handle.name())
+            .expect("table still in catalog")
+            .auto_seal_older_bg(*newest);
     }
     Ok(total_rows)
 }
@@ -4638,7 +4675,10 @@ impl CopyTxState {
         // `auto_seal_older` then finds only sealed partitions.
         if self.tracks.len() > 1 {
             if let Some(newest) = self.tracks.keys().max() {
-                handle.auto_seal_older(*newest);
+                engine
+                    .lookup_table(handle.name())
+                    .expect("table still in catalog")
+                    .auto_seal_older_bg(*newest);
             }
         }
         self.resolved = true;
@@ -26158,6 +26198,9 @@ mod tests {
             &engine,
             "INSERT INTO pause_autoseal_t VALUES ('2026-12-13 10:00:00', 'A', 10.0)",
         );
+        // Auto-seal builds in the background; join before asserting the
+        // vacuum completed and the tombstone pointer was GC'd.
+        crate::bg_seal::wait_all(&root, std::time::Duration::from_secs(10));
         assert!(
             del_pointer(&root, "2026.12.11", "pause_autoseal_t").is_none(),
             "auto-seal vacuumed day 11 and GC'd the pointer"
