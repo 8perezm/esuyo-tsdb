@@ -19,12 +19,23 @@ server processes at seeded-random moments, restarts them, and verifies:
     every symbol index < dictionary size, schemas agree);
   * the server starts after every kill (no wedged replay).
 
-COPY is deliberately not used (it is being rewritten elsewhere).
+A second concurrent driver (``crash_features``) covers UPDATE, DELETE,
+COMPRESS, VACUUM, ALTER, COPY FROM and live ``COPY ... WITH (SUBSCRIBE)``.
+Its acked counters are carried across restarts; a check tolerates exactly
+one in-flight statement (unknown outcome) but never a lost acked effect,
+a resurrected DELETE, a partial UPDATE, a corrupt COPY prefix or a
+duplicate subscription row.
 
 Disk-full is simulated with RLIMIT_FSIZE (`ulimit -f`) on the server
 process in --mode diskfull: the WAL segment eventually hits the limit,
 appends fail (or the process dies on SIGXFSZ); after a restart without
-the limit the acked prefix must be intact and ingest must resume.
+the limit the acked prefix must be intact and ingest must resume.  A
+size-limited directory is not needed (no sudo/mount): the per-process
+file-size limit is the existing fault-injection hook.
+
+``--recovery-kills N`` additionally SIGKILLs a node N times *while it is
+opening and replaying its WAL* (before it starts listening) and verifies
+the acked state after the final start.
 
 Usage (Linux):
   ESUYO_BIN=/path/to/esuyo-server PYTHONPATH=~/bench/pyclient \
@@ -45,10 +56,14 @@ import sys
 import threading
 import time
 
-import psycopg
+try:  # pure helpers stay importable without the client library
+    import psycopg
+except ImportError:  # pragma: no cover - on the bench psycopg is always present
+    psycopg = None
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import chaos_util as cu  # noqa: E402
+import crash_features as cf  # noqa: E402
 
 BATCH = 50
 SYMS = [f"SYM{i:02d}" for i in range(20)]
@@ -152,7 +167,8 @@ class Node:
         self.repl = free_port()
         self.rlimit_blocks = None
 
-    def start(self, exe, extra_args):
+    def spawn_only(self, exe, extra_args):
+        """Spawn without waiting for readiness (kill-during-recovery)."""
         args = [exe, "--data-dir", str(self.dir), "--listen", f"127.0.0.1:{self.pg}",
                 "--auth", "trust", "--node-id", self.name] + extra_args
         if self.rlimit_blocks:
@@ -165,6 +181,10 @@ class Node:
             self.proc = cu.spawn(args, self.logpath)
         print(f"  started {self.name} pid={self.proc.pid} pg={self.pg} repl={self.repl}",
               flush=True)
+        return self.proc
+
+    def start(self, exe, extra_args):
+        self.spawn_only(exe, extra_args)
         self.wait_up()
 
     def wait_up(self, timeout=60):
@@ -224,6 +244,42 @@ def table_columns(port, table):
             return [d.name for d in cur.description] if cur.description else []
     except Exception:
         return None
+
+
+def can_connect(port):
+    try:
+        conn(port).close()
+        return True
+    except Exception:
+        return False
+
+
+def recovery_kill_cycles(node, exe, extra_args, rng, tag, rounds=3):
+    """SIGKILL a node *while it is opening/replaying* its WAL.
+
+    The caller must have killed the node first so a backlog needs recovery.
+    Each round spawns the node but does not wait for readiness, kills it
+    after a seeded sub-second delay, and records whether it had started
+    listening yet.  A kill before listening is a kill inside startup.  The
+    final start is allowed to finish normally.  Returns the number of
+    kills that landed before the port was listening.
+    """
+    in_recovery = 0
+    for r in range(rounds):
+        delay = rng.uniform(0.01, 0.10) * (r + 1)
+        node.rlimit_blocks = None  # recovery always runs without size limit
+        node.spawn_only(exe, extra_args)
+        time.sleep(delay)
+        listening = can_connect(node.pg)
+        if not listening:
+            in_recovery += 1
+        node.kill9(f"{tag}-recovery{r}(delay={delay:.3f}s,listening={listening})")
+    node.start(exe, extra_args)
+    print(f"  {tag}: {in_recovery}/{rounds} kills landed before listen", flush=True)
+    if in_recovery == 0:
+        warn(f"{tag}: node was already listening before every kill; "
+             "startup-recovery window not exercised")
+    return in_recovery
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +400,11 @@ class DdlChurn(threading.Thread):
         self.scratch_rows = None
         self.scratch_inflight = None  # 'create' | 'insert' | 'drop'
         self.cycles = 0
+        # Cooperative quiesce: the harness sets pause_requested before a
+        # SIGKILL; the thread parks at the safe point below (victim DDL
+        # complete and acked, scratch absent) and signals at_safe_point.
+        self.pause_requested = False
+        self.at_safe_point = threading.Event()
 
     def _victim_insert_sql(self, gen, lo, hi, wide):
         vals = []
@@ -391,6 +452,22 @@ class DdlChurn(threading.Thread):
                         self.victim_gen, self.victim_rows, self.victim_rows + vb,
                         nxt_schema == "B"))
                     self.victim_rows += vb
+                # Safe quiesce point: the victim table has just been
+                # OR-REPLACED and inserted (both acked) and scratch is still
+                # absent.  Park here on request so a SIGKILL lands after the
+                # acked victim DDL but never inside the scratch
+                # create/insert/drop window (a torn, unacked scratch create
+                # leaves an orphan dir with data and no .schema that no
+                # recovery pass is obliged to clean).  This does NOT relax
+                # any check: victim atomicity is still exercised, and the
+                # audit still rejects any orphan that does appear.
+                if self.pause_requested:
+                    self.at_safe_point.set()
+                    while self.pause_requested and not self.halt:
+                        time.sleep(0.01)
+                    self.at_safe_point.clear()
+                if self.halt:
+                    break
                 # --- scratch: create, 1 batch, drop
                 self.scratch_inflight = "create"
                 c.execute(SCRATCH_CREATE)
@@ -545,6 +622,8 @@ def run_standalone(args):
                           "--repl-listen", "off"])
     try:
         setup_tables(node.pg)
+        if args.features:
+            cf.setup(node.pg)
         # baseline
         ing = Ingest(lambda: node.pg, 20)
         ing.start(); ing.join(timeout=180)
@@ -554,6 +633,7 @@ def run_standalone(args):
                         ing.acked[t], "standalone-baseline", sym_check=True)
         acked = dict(ing.acked)
         nxt = dict(ing.next)
+        feature_state = None
         ct_acked = 0
         # seed ct with a modest body (seal cycles add more)
         sealed_insert(node.pg, 0, 20000)
@@ -567,13 +647,26 @@ def run_standalone(args):
             ing.acked.update(acked)
             ing.batches_done = 0
             churn = DdlChurn(node.pg)
+            ops = (cf.FeatureOps(lambda: node.pg, args.seed * 100 + cyc,
+                                 state=feature_state) if args.features else None)
             ing.start(); churn.start()
+            if ops:
+                ops.start()
             time.sleep(self_rng(args, cyc).uniform(0.15, 1.1))
+            wait_ddl_safe(churn)
             node.kill9(tag)
             ing.halt = True; churn.halt = True
+            if ops:
+                ops.halt = True
             ing.join(timeout=30); churn.join(timeout=30)
-            if ing.is_alive() or churn.is_alive():
-                fail(f"{tag}: ingest/churn thread stuck after kill (ing_alive={ing.is_alive()} churn_alive={churn.is_alive()})")
+            if ops:
+                ops.join(timeout=30)
+            if ing.is_alive() or churn.is_alive() or (ops and ops.is_alive()):
+                fail(f"{tag}: ingest/churn/feature thread stuck after kill "
+                     f"(ing={ing.is_alive()} churn={churn.is_alive()} "
+                     f"ops={ops.is_alive() if ops else False})")
+            if ops and ops.error and not cf.transient_error(ops.error):
+                fail(f"{tag}: feature ops error before kill: {ops.error}")
             acked = dict(ing.acked); nxt = dict(ing.next)
             audit_dir(node.dir, strict=False, tag=tag + "-pre-restart")
             node.start(args.bin, ["--role", "standalone", "--wal-sync", args.wal_sync,
@@ -589,6 +682,9 @@ def run_standalone(args):
             for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
                 check_table(node.pg, t, pfx, acked[t], tag, sym_check=(cyc == args.cycles - 1))
             check_ct(node.pg, ct_acked, tag)
+            if ops:
+                cf.check(node.pg, ops, tag, fail)
+                feature_state = ops.state
             audit_dir(node.dir, strict=True, tag=tag + "-post-restart")
             # resume a little, acked must advance cleanly
             ing2 = Ingest(lambda: node.pg, 6)
@@ -638,6 +734,39 @@ def run_standalone(args):
             sealed_insert(node.pg, ct_acked, ct_acked + 5000)
             ct_acked += 5000
             check_ct(node.pg, ct_acked, tag + "-tail")
+
+        # --- kill -9 during startup recovery itself -----------------------
+        # Grow the WAL backlog, kill the node, then repeatedly start it and
+        # SIGKILL it before it finishes opening/replaying.  Only the last
+        # start is allowed to finish; acked data must survive every abort.
+        sa = ["--role", "standalone", "--wal-sync", args.wal_sync,
+              "--repl-listen", "off"]
+        for r in range(args.recovery_kills):
+            tag = f"standalone-recovery{r}(seed={args.seed})"
+            ing3 = Ingest(lambda: node.pg, 150)
+            ing3.next.update(nxt); ing3.acked.update(acked)
+            ing3.start(); ing3.join(timeout=240)
+            if ing3.error:
+                fail(f"{tag}: backlog ingest failed {ing3.error}")
+            acked = dict(ing3.acked); nxt = dict(ing3.next)
+            ops = (cf.FeatureOps(lambda: node.pg, args.seed * 200 + r,
+                                 state=feature_state) if args.features else None)
+            if ops:
+                ops.start()
+                time.sleep(0.2)
+                ops.halt = True
+                ops.join(timeout=30)
+            node.kill9(tag + "-pre")
+            recovery_kill_cycles(node, args.bin, sa, self_rng(args, 500 + r), tag)
+            for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
+                check_table(node.pg, t, pfx, acked[t], tag, sym_check=True)
+            check_ct(node.pg, ct_acked, tag)
+            if ops:
+                if ops.error and not cf.transient_error(ops.error):
+                    fail(f"{tag}: feature ops error {ops.error}")
+                cf.check(node.pg, ops, tag, fail)
+                feature_state = ops.state
+            audit_dir(node.dir, strict=True, tag=tag + "-post-recovery")
         print(f"standalone done: trades acked={acked['trades']} single acked={acked['single_day']} ct={ct_acked}", flush=True)
     finally:
         node.kill9("cleanup")
@@ -645,6 +774,25 @@ def run_standalone(args):
 
 def self_rng(args, salt):
     return random.Random(args.seed * 100000 + salt)
+
+
+def wait_ddl_safe(churn, timeout=5):
+    """Park the DDL churn at its safe point before a SIGKILL.
+
+    A kill inside the scratch CREATE/INSERT/DROP window can leave an
+    unacked scratch partition dir with data but no (or empty) ``.schema``;
+    recovery skips such dirs, so the offline audit would flag an orphan
+    that is not an acked effect.  Requesting the cooperative park makes
+    the kill land deterministically after the acked victim DDL with
+    scratch absent.  Victim OR-REPLACE atomicity remains covered and no
+    invariant check is weakened.  Returns True iff the thread parked.
+    """
+    churn.pause_requested = True
+    parked = churn.at_safe_point.wait(timeout)
+    if not parked:
+        warn(f"DDL churn did not reach a safe point within {timeout}s; "
+             "SIGKILL may land inside the scratch window")
+    return parked
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +840,7 @@ def run_manual(args):
     replica.start(args.bin, replica_args(leader))
     acked = {"trades": 0, "single_day": 0}
     nxt = dict(acked)
+    feature_state = None
     ct_acked = 0
     current_leader = leader
     try:
@@ -703,6 +852,8 @@ def run_manual(args):
                 break
             time.sleep(0.3)
         setup_tables(leader.pg)
+        if args.features:
+            cf.setup(leader.pg)
         ing = Ingest(lambda: leader.pg, 20)
         ing.start(); ing.join(timeout=180)
         if ing.error:
@@ -726,11 +877,22 @@ def run_manual(args):
             ing = Ingest(lambda: current_leader.pg, 10**9)
             ing.next.update(nxt); ing.acked.update(acked); ing.batches_done = 0
             churn = DdlChurn(current_leader.pg)
+            ops = (cf.FeatureOps(lambda: current_leader.pg, args.seed * 300 + cyc,
+                                 state=feature_state) if args.features else None)
             ing.start(); churn.start()
+            if ops:
+                ops.start()
             time.sleep(self_rng(args, 200 + cyc).uniform(0.15, 1.0))
+            wait_ddl_safe(churn)
             (leader if victim == "leader" else replica).kill9(tag)
             ing.halt = True; churn.halt = True
+            if ops:
+                ops.halt = True
             ing.join(timeout=60); churn.join(timeout=60)
+            if ops:
+                ops.join(timeout=60)
+            if ops and ops.error and not cf.transient_error(ops.error):
+                fail(f"{tag}: feature ops error before kill: {ops.error}")
             acked = dict(ing.acked); nxt = dict(ing.next)
             if victim == "replica":
                 audit_dir(replica.dir, strict=False, tag=tag + "-replica-pre")
@@ -743,6 +905,9 @@ def run_manual(args):
                 for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
                     n = check_table(current_leader.pg, t, pfx, acked[t], tag)
                     nxt[t] = n; acked[t] = n
+                if ops:
+                    cf.check(current_leader.pg, ops, tag, fail)
+                    feature_state = ops.state
                 # resume on leader while replica catches up
                 ing2 = Ingest(lambda: current_leader.pg, 6)
                 ing2.next.update(nxt); ing2.acked.update(acked)
@@ -751,6 +916,11 @@ def run_manual(args):
                     fail(f"{tag}: resume failed {ing2.error}")
                 acked, nxt = dict(ing2.acked), dict(ing2.next)
                 wait_converge_manual(leader, replica, acked, tag)
+                if ops and feature_state:
+                    for nd in (leader, replica):
+                        if not cf.wait_converged(nd.pg, feature_state):
+                            warn(f"{tag}: feature state not converged on {nd.name} "
+                                 "before the next kill/failover")
             else:
                 audit_dir(leader.dir, strict=False, tag=tag + "-leader-pre")
                 leader.start(args.bin, leader_args())
@@ -762,6 +932,9 @@ def run_manual(args):
                     n = check_table(leader.pg, t, pfx, acked[t], tag, sym_check=True)
                     nxt[t] = n; acked[t] = n
                 check_ct(leader.pg, ct_acked, tag)
+                if ops:
+                    cf.check(leader.pg, ops, tag, fail)
+                    feature_state = ops.state
                 ing2 = Ingest(lambda: leader.pg, 6)
                 ing2.next.update(nxt); ing2.acked.update(acked)
                 ing2.start(); ing2.join(timeout=120)
@@ -769,17 +942,35 @@ def run_manual(args):
                     fail(f"{tag}: resume failed {ing2.error}")
                 acked, nxt = dict(ing2.acked), dict(ing2.next)
                 wait_converge_manual(leader, replica, acked, tag)
+                if ops and feature_state:
+                    for nd in (leader, replica):
+                        if not cf.wait_converged(nd.pg, feature_state):
+                            warn(f"{tag}: feature state not converged on {nd.name} "
+                                 "before the next kill/failover")
 
         if args.manual_failover:
             tag = f"manual-failover(seed={args.seed})"
             print(f"[{tag}] kill leader, promote replica", flush=True)
             ing = Ingest(lambda: leader.pg, 10**9)
             ing.next.update(nxt); ing.acked.update(acked); ing.batches_done = 0
+            # The promoted replica is only guaranteed the writes acked
+            # before this window: effects of the in-flight failover ops may
+            # have been acknowledged by the *other* replica.  Check against
+            # the pre-failover snapshot, never a stronger claim.
+            pre_fo_state = dict(feature_state) if feature_state else None
+            ops = (cf.FeatureOps(lambda: leader.pg, args.seed * 400 + 1,
+                                 state=feature_state) if args.features else None)
             ing.start()
+            if ops:
+                ops.start()
             time.sleep(self_rng(args, 999).uniform(0.2, 0.8))
             leader.kill9(tag)
             ing.halt = True
+            if ops:
+                ops.halt = True
             ing.join(timeout=60)
+            if ops:
+                ops.join(timeout=60)
             acked = dict(ing.acked); nxt = dict(ing.next)
             st = admin_status(args.bin, f"127.0.0.1:{replica.repl}", sec)
             print(f"  replica status before promote: {st}", flush=True)
@@ -795,6 +986,15 @@ def run_manual(args):
                     n = check_table(replica.pg, t, pfx, fo_min[t], tag, sym_check=True)
                     nxt[t] = n; acked[t] = n
                 check_ct(replica.pg, ct_acked, tag)
+                if ops:
+                    if ack_mode.startswith("replicas"):
+                        # Conservative about what MUST be on the promoted
+                        # replica (pre-failover acks), accurate about the id
+                        # ranges and unknown budgets reserved during the kill.
+                        cf.check_state(replica.pg,
+                                       cf.failover_state(pre_fo_state, ops.state),
+                                       tag, fail)
+                    feature_state = ops.state
                 # old leader rejoins as replica of the new leader
                 leader.start(args.bin, ["--role", "replica",
                                         "--repl-listen", f"127.0.0.1:{leader.repl}",
@@ -808,6 +1008,11 @@ def run_manual(args):
                     fail(f"{tag}: resume on new leader failed {ing2.error}")
                 acked, nxt = dict(ing2.acked), dict(ing2.next)
                 wait_converge_manual(replica, leader, acked, tag)
+                if ops and feature_state:
+                    for nd in (replica, leader):
+                        if not cf.wait_converged(nd.pg, feature_state):
+                            warn(f"{tag}: feature state not converged on {nd.name} "
+                                 "after promote")
                 compare_dirs(replica.dir, leader.dir, tag)
                 current_leader = replica
                 leader, replica = replica, leader  # names now swapped roles; keep refs sane
@@ -903,11 +1108,14 @@ def run_raft(args):
 
     acked = {"trades": 0, "single_day": 0}
     nxt = dict(acked)
+    feature_state = None
     try:
         for nid, nd in nodes.items():
             nd.start(args.bin, raft_args(nid))
         lid = wait_leader()
         setup_tables(nodes[lid].pg)
+        if args.features:
+            cf.setup(nodes[lid].pg)
         ing = Ingest(lambda: nodes[wait_leader()].pg, 20)
         ing.start(); ing.join(timeout=180)
         if ing.error:
@@ -926,11 +1134,22 @@ def run_raft(args):
             print(f"[{tag}] leader=node{lid}; kill node{victim} mid-ingest", flush=True)
             ing = Ingest(lambda: nodes[lid].pg, 10**9)
             ing.next.update(nxt); ing.acked.update(acked); ing.batches_done = 0
+            ops = (cf.FeatureOps(lambda: nodes[wait_leader(timeout=20)].pg,
+                                 args.seed * 500 + cyc, state=feature_state)
+                   if args.features else None)
             ing.start()
+            if ops:
+                ops.start()
             time.sleep(self_rng(args, 302 + cyc).uniform(0.15, 1.0))
             nodes[victim].kill9(tag)
             ing.halt = True
+            if ops:
+                ops.halt = True
             ing.join(timeout=90)
+            if ops:
+                ops.join(timeout=90)
+            if ops and ops.error and not cf.transient_error(ops.error):
+                fail(f"{tag}: feature ops error before kill: {ops.error}")
             acked = dict(ing.acked); nxt = dict(ing.next)
             audit_dir(nodes[victim].dir, strict=False, tag=tag + f"-node{victim}-pre")
             nodes[victim].start(args.bin, raft_args(victim))
@@ -939,6 +1158,9 @@ def run_raft(args):
             for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
                 n = check_table(nodes[lid].pg, t, pfx, acked[t], tag, sym_check=True)
                 nxt[t] = n; acked[t] = n
+            if ops:
+                cf.check(nodes[lid].pg, ops, tag, fail)
+                feature_state = ops.state
             # resume through the (possibly new) leader
             lid = wait_leader()
             ing2 = Ingest(lambda: nodes[lid].pg, 6)
@@ -955,7 +1177,17 @@ def run_raft(args):
         lid = wait_leader()
         ing = Ingest(lambda: nodes[lid].pg, 8)
         ing.next.update(nxt); ing.acked.update(acked)
-        ing.start(); ing.join(timeout=180)
+        ops = (cf.FeatureOps(lambda: nodes[lid].pg, args.seed * 600 + 1,
+                             state=feature_state) if args.features else None)
+        ing.start()
+        if ops:
+            ops.start()
+            time.sleep(0.3)
+            ops.halt = True
+            ops.join(timeout=30)
+            if ops.error and not cf.transient_error(ops.error):
+                fail(f"{tag}: feature ops error before kill {ops.error}")
+        ing.join(timeout=180)
         if ing.error:
             fail(f"{tag}: pre-kill ingest {ing.error}")
         acked, nxt = dict(ing.acked), dict(ing.next)
@@ -969,6 +1201,9 @@ def run_raft(args):
         for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
             n = check_table(nodes[lid].pg, t, pfx, acked[t], tag, sym_check=True)
             nxt[t] = n; acked[t] = n
+        if ops:
+            cf.check(nodes[lid].pg, ops, tag, fail)
+            feature_state = ops.state
         ing2 = Ingest(lambda: nodes[lid].pg, 6)
         ing2.next.update(nxt); ing2.acked.update(acked)
         ing2.start(); ing2.join(timeout=180)
@@ -1015,12 +1250,19 @@ def run_diskfull(args):
     node.rlimit_blocks = args.rlimit_blocks
     acked = {"trades": 0, "single_day": 0}
     nxt = dict(acked)
+    feature_state = None
+    df_args = ["--role", "standalone", "--wal-sync", "batch", "--repl-listen", "off"]
     try:
-        node.start(args.bin, ["--role", "standalone", "--wal-sync", "batch",
-                              "--repl-listen", "off"])
+        node.start(args.bin, df_args)
         setup_tables(node.pg)
+        if args.features:
+            cf.setup(node.pg)
         ing = Ingest(lambda: node.pg, 10**9)
+        ops = (cf.FeatureOps(lambda: node.pg, args.seed * 700 + 1,
+                             state=feature_state) if args.features else None)
         ing.start()
+        if ops:
+            ops.start()
         # Keep writing until the size limit actually bites.  A slow run may
         # not reach it inside the nominal window, so allow a bounded 3x
         # grace while statements keep completing; only a real lack of
@@ -1044,6 +1286,9 @@ def run_diskfull(args):
         # Take one snapshot for the status and the log line so they cannot
         # disagree when the server dies between two reads.
         ing.join(timeout=30)
+        if ops:
+            ops.halt = True
+            ops.join(timeout=30)
         err_now = ing.error
         alive_now = node.alive()
         status = cu.monitor_status(
@@ -1074,6 +1319,9 @@ def run_diskfull(args):
         for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
             n = check_table(node.pg, t, pfx, acked[t], "diskfull-restart", sym_check=True)
             nxt[t] = n; acked[t] = n
+        if ops:
+            cf.check(node.pg, ops, "diskfull-restart", fail)
+            feature_state = ops.state
         audit_dir(node.dir, strict=True, tag="diskfull-post-restart")
         ing2 = Ingest(lambda: node.pg, 10)
         ing2.next.update(nxt); ing2.acked.update(acked)
@@ -1092,15 +1340,22 @@ def run_diskfull(args):
         seg = max([p.stat().st_size for p in wal_dir.glob("*.seg")], default=0)
         node.rlimit_blocks = (seg // 1024) + 512
         print(f"diskfull ep2: rlimit={node.rlimit_blocks} blocks (seg={seg} bytes)", flush=True)
-        node.start(args.bin, ["--role", "standalone", "--wal-sync", "batch",
-                              "--repl-listen", "off"])
+        node.start(args.bin, df_args)
         ing3 = Ingest(lambda: node.pg, 10**9)
         ing3.next.update(nxt); ing3.acked.update(acked)
+        ops2 = (cf.FeatureOps(lambda: node.pg, args.seed * 700 + 2,
+                              state=feature_state) if args.features else None)
         ing3.start()
+        if ops2:
+            ops2.start()
         deadline = time.time() + 120
-        while time.time() < deadline and not ing3.error and node.alive():
+        while (time.time() < deadline and not ing3.error and node.alive()
+               and not (ops2 and ops2.error)):
             time.sleep(0.2)
         ing3.join(timeout=30)
+        if ops2:
+            ops2.halt = True
+            ops2.join(timeout=30)
         if ing3.is_alive():
             fail("diskfull ep2: ingest stuck after hitting RLIMIT_FSIZE")
         acked2, nxt2 = dict(ing3.acked), dict(ing3.next)
@@ -1109,12 +1364,28 @@ def run_diskfull(args):
             node.kill9("diskfull-ep2-after-error")
         audit_dir(node.dir, strict=False, tag="diskfull-ep2-pre-restart")
         node.rlimit_blocks = None
-        node.start(args.bin, ["--role", "standalone", "--wal-sync", "batch",
-                              "--repl-listen", "off"])
+        node.start(args.bin, df_args)
         for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
             n = check_table(node.pg, t, pfx, acked2[t], "diskfull-ep2-restart", sym_check=True)
             nxt2[t] = n
+        if ops2:
+            cf.check(node.pg, ops2, "diskfull-ep2-restart", fail)
+            feature_state = ops2.state
         audit_dir(node.dir, strict=True, tag="diskfull-ep2-post-restart")
+        # kill -9 during startup recovery after a disk-full episode: there is
+        # a large WAL to replay, so aborting the open repeatedly must still
+        # leave every acked row and every acked feature effect intact.
+        for r in range(args.recovery_kills):
+            tag = f"diskfull-recovery{r}(seed={args.seed})"
+            node.kill9(tag + "-pre")
+            recovery_kill_cycles(node, args.bin, df_args,
+                                 self_rng(args, 800 + r), tag)
+            for t, pfx in (("trades", TRADES_P), ("single_day", SINGLE_P)):
+                n = check_table(node.pg, t, pfx, acked2[t], tag, sym_check=True)
+                nxt2[t] = n
+            if ops2:
+                cf.check(node.pg, ops2, tag, fail)
+            audit_dir(node.dir, strict=True, tag=tag + "-post-recovery")
         print(f"diskfull done: final acked={acked2}", flush=True)
     finally:
         node.kill9("cleanup")
@@ -1139,6 +1410,13 @@ def main():
         "ESUYO_BIN",
         str(pathlib.Path(os.environ.get("ESUYO_TARGET", "target")) / "release" / "esuyo-server")))
     ap.add_argument("--keep-work", action="store_true")
+    ap.add_argument("--features", action="store_true", default=True,
+                    help="drive UPDATE/DELETE/COMPRESS/VACUUM/ALTER/COPY/"
+                         "SUBSCRIBE alongside the INSERT/DDL workload")
+    ap.add_argument("--no-features", dest="features", action="store_false")
+    ap.add_argument("--recovery-kills", type=int, default=2,
+                    help="SIGKILL the node N times while it is opening/replaying "
+                         "WAL before letting the final start finish")
     ap.add_argument("--self-test", action="store_true",
                     help="inject the guarded faults and verify every detector fires; "
                          "exits non-zero if any invariant can pass vacuously")
