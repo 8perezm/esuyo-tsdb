@@ -123,7 +123,8 @@ pub fn set_staging_sync_fault(on: bool) {
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     if SYNC_DIR_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected directory sync failure",
         )));
     }
@@ -144,7 +145,8 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 fn staging_sync_all(f: &File) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     if STAGING_SYNC_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::other(
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
             "injected staging sync failure",
         )));
     }
@@ -2636,6 +2638,13 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the live generation was written by an ALTER that carried
+/// tombstones over (its `.alter-complete` marker says so).
+fn alter_keeps_deleted(partition_root: &Path) -> bool {
+    fs::read_to_string(resolve_storage_dir(partition_root).join(".alter-complete"))
+        .is_ok_and(|marker| marker.lines().any(|line| line.trim() == "carry_deleted=1"))
+}
+
 /// Pointer validation + inert/orphan GC for one partition (design
 /// §18 steps 4–5), run by `Database::recover_all` after DELETE-journal
 /// roll-forward and generation cleanup. A pointer whose generation
@@ -2649,11 +2658,22 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
 /// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
 /// the live pointer's bitmap is the only survivor.
 pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
-    let pointer = DeletedPointer::read_from(partition_root)?;
+    let mut pointer = DeletedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
     let physical_rows = live_partition_rows(partition_root, schema) as u64;
     let mut keep_txid: Option<u64> = None;
+    // An ALTER keeps rows in place and rebinds the pointer after its
+    // generation flip. If the process died in between, finish that here
+    // before the pointer is taken for a stale one.
+    if let Some(ptr) = pointer.as_mut() {
+        if (ptr.gen_name != live_gen || ptr.layout != layout) && alter_keeps_deleted(partition_root)
+        {
+            ptr.gen_name = live_gen.clone();
+            ptr.layout = layout;
+            ptr.write_atomic(partition_root)?;
+        }
+    }
     if let Some(ptr) = pointer {
         if ptr.gen_name != live_gen || ptr.layout != layout {
             // Inert (§18 step 4): GC pointer + its bitmap.
@@ -3982,6 +4002,34 @@ impl Partition {
         self.schema.iter().any(|column| {
             fs::metadata(self.storage_dir.join(&column.name)).is_ok_and(|meta| meta.len() > 0)
         })
+    }
+
+    /// Pin every piece of disk-derived state a reader needs for the rest
+    /// of a statement: the column mmaps, the `.attrs` sorted flags and
+    /// the cluster/parted metadata.
+    ///
+    /// The caller holds the table lock. A SEAL takes that same lock while
+    /// it flips `CURRENT`, rewrites `.attrs` and removes the superseded
+    /// generation's files, so pinning here cannot interleave with it.
+    /// Afterwards a snapshot clone answers every `column()` /
+    /// `sorted_attr()` / `cluster_parted_index()` from the shared caches:
+    /// no later lazy open can fail because a seal removed a file, and an
+    /// `.attrs` rewrite cannot retarget this snapshot's pruning to a
+    /// different row order.
+    ///
+    /// Best-effort: a genuinely missing or corrupt file is left for the
+    /// real reader to surface, preserving column-pruning semantics (an
+    /// unused bad column never breaks an otherwise valid query).
+    pub(crate) fn pin_snapshot_state(&self) {
+        for idx in 0..self.schema.len() {
+            let _ = self.mmap_for_index(idx);
+        }
+        for col in &self.schema {
+            let _ = self.sorted_attr(&col.name);
+        }
+        if let Some(col) = self.cluster_column() {
+            let _ = self.parted_index(&col);
+        }
     }
 
     /// Names of columns that have been accessed so far (memory-mapped on first

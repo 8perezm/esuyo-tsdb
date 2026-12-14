@@ -7697,23 +7697,26 @@ mod tests {
     }
 
     #[test]
-    fn delete_parameterised_predicate_plans_and_mem_executor_refusal() {
+    fn delete_parameterised_predicate_plans_and_mem_executor_succeeds() {
         let e = std_engine();
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
             .expect("insert");
-        // Parameter binding succeeds and the statement plans; on
-        // this in-memory engine the task-5 executor refuses with
-        // a clear Unsupported (mem DELETE itself is task 11).
+        // Parameter binding and execution work on a mem engine (task 11).
         match e.execute_params_typed("DELETE FROM t WHERE n > $1", &[Value::Long(0)], &[]) {
-            Err(Error::Unsupported(msg)) => assert!(msg.contains("in-memory"), "{msg}"),
-            other => panic!("expected Unsupported (mem executor), got {other:?}"),
+            Ok(crate::QueryResult::Command {
+                tag,
+                rows_affected: 1,
+            }) => assert_eq!(tag, "DELETE"),
+            other => panic!("expected DELETE 1, got {other:?}"),
         }
-        // Plain execution hits the same refusal and deletes nothing.
+        // The row is gone; a second DELETE deletes nothing.
         match e.execute("DELETE FROM t WHERE n > 0") {
-            Err(Error::Unsupported(msg)) => assert!(msg.contains("in-memory"), "{msg}"),
-            other => panic!("expected Unsupported (mem executor), got {other:?}"),
+            Ok(crate::QueryResult::Command {
+                rows_affected: 0, ..
+            }) => {}
+            other => panic!("expected DELETE 0, got {other:?}"),
         }
-        // The row survived the refused deletes; engine still usable.
+        // Engine still usable after the delete.
         e.execute("INSERT INTO t VALUES ('2026-12-11 11:00:00', 'B', 2)")
             .expect("insert still works");
         e.execute("SELECT COUNT(*) FROM t")

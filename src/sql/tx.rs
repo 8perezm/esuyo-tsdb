@@ -123,9 +123,10 @@ fn tx_fault_checkpoint(point: u32) -> Result<()> {
     {
         if TX_FAULT_POINT.load(Ordering::SeqCst) == point {
             TX_FAULT_POINT.store(0, Ordering::SeqCst);
-            return Err(Error::Io(std::io::Error::other(format!(
-                "injected tx fault at checkpoint {point}"
-            ))));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected tx fault at checkpoint {point}"),
+            )));
         }
     }
     let _ = point;

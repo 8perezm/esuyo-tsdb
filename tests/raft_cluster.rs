@@ -752,6 +752,69 @@ async fn single_node_raft_and_restart() {
     cluster.stop_all().await;
 }
 
+/// ALTER after DELETE on an unclustered table (DELETE §22.2). The
+/// tombstones must ride through the ALTER generation flip on the
+/// leader AND on every follower: no deleted row may reappear and no
+/// live row may vanish, including after a cold leader restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_alter_after_delete_carries_tombstones() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    let engine = cluster.nodes[leader].eng();
+    create_table(&engine); // trades(ts, n): no CLUSTER BY
+    insert_batch(&engine, 0, 6).expect("insert");
+    assert_eq!(count(&engine), 6);
+
+    // Delete every odd n. This leaves 0, 2, 4 visible.
+    engine
+        .execute("DELETE FROM trades WHERE n = 1 OR n = 3 OR n = 5")
+        .expect("delete");
+    assert_eq!(count(&engine), 3);
+    let applied_delete = cluster.nodes[leader].applied();
+
+    engine
+        .execute("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7")
+        .expect("alter after delete");
+    let applied_alter = cluster.nodes[leader].applied();
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        if i != leader {
+            wait_applied(node, applied_alter, Duration::from_secs(20)).await;
+        }
+    }
+    assert!(applied_alter > applied_delete, "ALTER was not proposed");
+
+    // Every node must agree on the exact surviving set.
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        assert_eq!(count(&eng), 3, "node {} resurrected a deleted row", node.id);
+        assert_eq!(
+            values(&eng),
+            vec![0, 2, 4],
+            "node {} row set changed across ALTER",
+            node.id
+        );
+        // The new column is readable with its default.
+        match eng.execute("SELECT qty FROM trades ORDER BY n") {
+            Ok(QueryResult::Rows(rs)) => assert_eq!(rs.rows().len(), 3, "altered column lost rows"),
+            other => panic!("node {}: altered column unreadable: {other:?}", node.id),
+        }
+    }
+
+    // Cold-restart the leader: replay of DeleteCommit + AlterTable must
+    // re-establish the carried bitmap, never resurrect the odd rows.
+    cluster.restart_cold(leader).await;
+    cluster.wait_leader(Duration::from_secs(15)).await;
+    let leader = cluster.leader_idx().expect("a leader after restart");
+    let engine = cluster.nodes[leader].eng();
+    assert_eq!(count(&engine), 3, "restart resurrected a deleted row");
+    assert_eq!(
+        values(&engine),
+        vec![0, 2, 4],
+        "restart changed the row set"
+    );
+    cluster.stop_all().await;
+}
+
 /// A failed `SEAL TABLE` (unclustered table) must be validated
 /// before proposing: no Raft entry is appended for it, the leader
 /// keeps accepting writes, and a cold restart re-elects and serves
