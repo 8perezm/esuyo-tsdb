@@ -3,9 +3,14 @@
 //! A serial column's `ColumnDefault::NextVal(seq_id)` is materialised into a
 //! concrete value on the leader *before* rows are built. The allocator keeps
 //! one durable high-water mark per sequence — the next value never handed
-//! out — and a live in-memory block of `SEQ_BLOCK` values. Reserving a block
-//! advances the high-water, persists it to `<root>/.seq` (temp + fsync +
-//! rename) before the first value is returned, and records it as pending.
+//! out — and a live in-memory block of values. Block sizes adapt per
+//! sequence: they start at `SEQ_BLOCK` and double on each reservation up
+//! to `SEQ_BLOCK_MAX`, so the steady-state `.seq` fsync (temp + fsync +
+//! rename + dir sync) runs at most once per `SEQ_BLOCK_MAX` values handed
+//! out instead of once per `SEQ_BLOCK` — the fixed 1024 block cost ~27%
+//! of serial INSERT throughput against plain integer INSERT (N8 gate).
+//! Reserving a block advances the high-water, persists it before the
+//! first value is returned, and records it as pending.
 //! The leader's locked log+apply path drains the pending high-water into the
 //! *same* batch as the rows that consume the block: no direct `wal.append`
 //! from here (which would sit outside the repl write lock and could
@@ -21,7 +26,7 @@
 //! (which only scans subdirectories) never treats it as a table.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,8 +34,16 @@ use std::sync::Mutex;
 use crate::error::{Error, Result};
 use crate::types::ColumnType;
 
-/// Block size for leader-side sequence allocation (decision D7).
+/// Initial block size for leader-side sequence allocation (decision D7;
+/// see the module doc for the adaptive growth to [`SEQ_BLOCK_MAX`]).
 pub(crate) const SEQ_BLOCK: i64 = 1024;
+
+/// Steady-state ceiling for adaptive sequence blocks. Once a sequence's
+/// blocks reach this size the `.seq` persist before hand-out costs one
+/// fsync per 64K values — negligible against the WAL group-commit cost
+/// every statement already pays — while gaps after a crash stay bounded
+/// by the same 64K (accepted per D7/D8).
+pub(crate) const SEQ_BLOCK_MAX: i64 = 64 * 1024;
 
 /// The session id used by callers that have no session concept (the plain
 /// `Engine::execute` entry points). pgwire gives every connection its own id.
@@ -115,6 +128,9 @@ impl SeqOp {
 struct SequenceState {
     next: BTreeMap<u64, i64>,
     blocks: BTreeMap<u64, (i64, i64)>,
+    /// Next block size per sequence (adaptive growth, see module doc).
+    /// Absent = start at `SEQ_BLOCK`.
+    block_sizes: BTreeMap<u64, i64>,
     /// Operations reserved but not yet carried by a logged WAL record.
     /// Drained by the leader's locked log+apply path in call order into the
     /// same batch as the rows that consume the block, so a direct
@@ -129,6 +145,12 @@ struct SequenceState {
     currvals: BTreeMap<u64, BTreeMap<u64, i64>>,
     /// Session ids in order of first `nextval` use, for LRU eviction above.
     currval_order: VecDeque<u64>,
+    /// Sequences whose maximum value has already been handed out. The
+    /// high-water of an exhausted BIGINT sequence is `i64::MAX`, which
+    /// is indistinguishable from "MAX still available" without this
+    /// flag; it is persisted as a third `.seq` field so a restart can
+    /// never reissue the final value.
+    exhausted: BTreeSet<u64>,
     /// `.seq` may be behind `next` because a write of it failed.
     dirty: bool,
 }
@@ -176,15 +198,27 @@ impl SequenceAllocator {
             if line.is_empty() {
                 continue;
             }
-            let (id, hi) = line.split_once('\t').ok_or_else(|| {
+            let (id, rest) = line.split_once('\t').ok_or_else(|| {
                 Error::InvalidSchemaFile(format!(".seq: malformed line {line:?}"))
             })?;
             let id: u64 = id
                 .parse()
                 .map_err(|_| Error::InvalidSchemaFile(format!(".seq: bad id in {line:?}")))?;
-            let hi: i64 = hi.parse().map_err(|_| {
+            let mut parts = rest.split('\t');
+            let hi_s = parts.next().unwrap_or("");
+            let hi: i64 = hi_s.parse().map_err(|_| {
                 Error::InvalidSchemaFile(format!(".seq: bad high-water in {line:?}"))
             })?;
+            if hi < 1 {
+                return Err(Error::InvalidSchemaFile(format!(
+                    ".seq: non-positive high-water in {line:?}"
+                )));
+            }
+            // Optional third field: `1` means the sequence's maximum has
+            // been handed out (only reachable for a BIGINT sequence).
+            if parts.next() == Some("1") {
+                guard.exhausted.insert(id);
+            }
             guard
                 .next
                 .entry(id)
@@ -197,11 +231,13 @@ impl SequenceAllocator {
         let SequenceState {
             next,
             blocks,
+            block_sizes,
             pending,
             currvals,
             currval_order,
             ..
         } = &mut *guard;
+        block_sizes.clear();
         pending.clear();
         // A reopened/resnapshotted engine has no live sessions, so no
         // `currval` is defined until this session calls `nextval` again.
@@ -234,7 +270,7 @@ impl SequenceAllocator {
         let max = Self::type_max(ty)?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let hi_now = guard.next.get(&seq_id).copied().unwrap_or(1);
-        if hi_now > max {
+        if hi_now > max || guard.exhausted.contains(&seq_id) {
             return Err(Error::Overflow(format!(
                 "nextval: reached maximum value for sequence {seq_id}"
             )));
@@ -242,9 +278,25 @@ impl SequenceAllocator {
         let cursor_now = guard.blocks.get(&seq_id).map(|(c, _)| *c).unwrap_or(hi_now);
         let block_hi = guard.blocks.get(&seq_id).map(|(_, h)| *h).unwrap_or(hi_now);
         if cursor_now >= block_hi {
-            // Reserve [hi_now, hi_now + SEQ_BLOCK), clamped to the type's
+            // Reserve [hi_now, hi_now + size), clamped to the type's
             // maximum. A block never hands out a value above `max`.
-            let new_hi = hi_now.saturating_add(SEQ_BLOCK).min(max.saturating_add(1));
+            // Sizes double per reservation up to `SEQ_BLOCK_MAX`
+            // (see the module doc): the first block is exactly
+            // `SEQ_BLOCK`, so restart gaps after light use stay small.
+            // A SMALLINT sequence has only 32767 values, and a crash
+            // discards the unused rest of a block: never grow it.
+            let cap = if max <= i64::from(i16::MAX) {
+                SEQ_BLOCK
+            } else {
+                SEQ_BLOCK_MAX
+            };
+            let size = guard
+                .block_sizes
+                .get(&seq_id)
+                .copied()
+                .unwrap_or(SEQ_BLOCK)
+                .clamp(1, cap);
+            let new_hi = hi_now.saturating_add(size).min(max.saturating_add(1));
             // Durability before hand-out: persist `.seq` so a crash before
             // the batch is logged still cannot reissue a handed-out value
             // (review issue 5). The WAL record is logged later, under the
@@ -252,18 +304,36 @@ impl SequenceAllocator {
             // only once that has succeeded.
             let mut next = guard.next.clone();
             next.insert(seq_id, new_hi);
-            self.persist_locked(&next)?;
+            self.persist_locked(&next, &guard.exhausted)?;
             guard.next = next;
             guard.dirty = false;
+            guard
+                .block_sizes
+                .insert(seq_id, size.saturating_mul(2).min(cap));
             guard.blocks.insert(seq_id, (hi_now, new_hi));
             guard.pending.push(SeqOp::Alloc {
                 seq_id,
                 high_water: new_hi,
             });
         }
-        let (cursor, _) = guard.blocks.get_mut(&seq_id).expect("block reserved above");
-        let value = *cursor;
-        *cursor += 1;
+        let value = guard
+            .blocks
+            .get(&seq_id)
+            .map(|(c, _)| *c)
+            .expect("block reserved above");
+        if value == max {
+            // `max` is the final value. Its high-water (`max + 1`) is not
+            // representable for BIGINT, so record exhaustion explicitly
+            // and persist *before* returning the value: a crash or a
+            // promoted follower must never hand out `max` twice.
+            guard.blocks.remove(&seq_id);
+            guard.exhausted.insert(seq_id);
+            self.persist_locked(&guard.next, &guard.exhausted)?;
+            guard.dirty = false;
+        } else {
+            let (cursor, _) = guard.blocks.get_mut(&seq_id).expect("block reserved above");
+            *cursor = cursor.saturating_add(1);
+        }
         // currval is session-local (design §10.6): both an explicit
         // nextval() and a serial default on INSERT land in the same slot.
         // Bound the number of tracked sessions: pgwire gives every
@@ -325,10 +395,21 @@ impl SequenceAllocator {
         // A setval that cannot be persisted changes nothing.
         let mut next = guard.next.clone();
         next.insert(seq_id, high_water);
-        self.persist_locked(&next)?;
+        let mut exhausted = guard.exhausted.clone();
+        // `setval(max, true)` means the maximum is already consumed;
+        // every other setval reopens the sequence for hand-out.
+        if is_called && value == max {
+            exhausted.insert(seq_id);
+        } else {
+            exhausted.remove(&seq_id);
+        }
+        self.persist_locked(&next, &exhausted)?;
         guard.next = next;
+        guard.exhausted = exhausted;
         guard.dirty = false;
         guard.blocks.remove(&seq_id);
+        // An explicit setval restarts adaptive growth from the base size.
+        guard.block_sizes.remove(&seq_id);
         guard.pending.push(SeqOp::SetVal {
             seq_id,
             value,
@@ -347,9 +428,18 @@ impl SequenceAllocator {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.next.insert(seq_id, high_water);
         guard.blocks.remove(&seq_id);
+        // Match the leader's setval: growth restarts at the base size, and
+        // `setval(i64::MAX, true)` marks the sequence exhausted on the
+        // observer too (its `max + 1` high-water is not representable).
+        guard.block_sizes.remove(&seq_id);
+        if is_called && value == i64::MAX {
+            guard.exhausted.insert(seq_id);
+        } else {
+            guard.exhausted.remove(&seq_id);
+        }
         // Durable before `set_applied`: a follower promoted after replaying
         // a setval must not allocate from an older in-memory block.
-        self.persist_locked(&guard.next)?;
+        self.persist_locked(&guard.next, &guard.exhausted)?;
         // An explicit setval does not define currval (PG rule).
         Ok(())
     }
@@ -416,7 +506,7 @@ impl SequenceAllocator {
         // write is retried even when the mark no longer raises anything.
         if raised || guard.dirty {
             guard.dirty = true;
-            self.persist_locked(&guard.next)?;
+            self.persist_locked(&guard.next, &guard.exhausted)?;
             guard.dirty = false;
         }
         Ok(())
@@ -425,14 +515,18 @@ impl SequenceAllocator {
     /// Whole-file rewrite of `.seq`, temp + fsync + rename + parent dir sync
     /// (the `.schema` writing discipline), so a crash mid-write leaves either
     /// the old file or the new one, never a torn line.
-    fn persist_locked(&self, next: &BTreeMap<u64, i64>) -> Result<()> {
+    fn persist_locked(&self, next: &BTreeMap<u64, i64>, exhausted: &BTreeSet<u64>) -> Result<()> {
         let Some(root) = &self.root else {
             return Ok(());
         };
         let path = seq_file_path(root);
         let mut text = String::new();
         for (id, hi) in next {
-            text.push_str(&format!("{id}\t{hi}\n"));
+            if exhausted.contains(id) {
+                text.push_str(&format!("{id}\t{hi}\t1\n"));
+            } else {
+                text.push_str(&format!("{id}\t{hi}\n"));
+            }
         }
         let mut tmp_os = path.as_os_str().to_owned();
         tmp_os.push(".tmp");
@@ -463,6 +557,7 @@ impl SequenceAllocator {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.next.insert(seq_id, high_water);
         guard.blocks.remove(&seq_id);
+        guard.exhausted.remove(&seq_id);
     }
 
     /// Test hook: number of `wal.append` calls `next_value` made directly,
@@ -518,5 +613,99 @@ mod tests {
         // Oldest sessions were evicted; the most recent survives intact.
         assert!(alloc.currval(7, 1).is_err());
         assert_eq!(alloc.currval(7, last).unwrap(), last as i64);
+    }
+
+    fn seq_text(root: &std::path::Path) -> String {
+        std::fs::read_to_string(root.join(".seq")).expect("read .seq")
+    }
+
+    #[test]
+    fn smallint_blocks_do_not_grow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alloc = SequenceAllocator::new(Some(dir.path().to_path_buf()));
+        for expected in 1..=(3 * SEQ_BLOCK + 1) {
+            assert_eq!(alloc.next_value(7, ColumnType::Short).unwrap(), expected);
+        }
+        assert_eq!(seq_text(dir.path()).trim(), "7\t4097");
+    }
+
+    /// Adaptive blocks: the first reservation is exactly the base block,
+    /// the next doubles, a crash (drop + reload from `.seq`) never
+    /// reissues values from a reserved-but-unhanded block, and `setval`
+    /// restarts growth at the base size.
+    #[test]
+    fn adaptive_blocks_grow_and_never_reissue_after_crash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let alloc = SequenceAllocator::new(Some(root.clone()));
+        assert_eq!(alloc.next_value(42, ColumnType::Long).unwrap(), 1);
+        assert_eq!(seq_text(&root).trim(), "42\t1025");
+
+        for expected in 2..=1024 {
+            assert_eq!(
+                alloc.next_value(42, ColumnType::Long).unwrap(),
+                expected,
+                "first block hand-out"
+            );
+        }
+        // Second reservation doubles: block [1025, 3073).
+        assert_eq!(alloc.next_value(42, ColumnType::Long).unwrap(), 1025);
+        assert_eq!(seq_text(&root).trim(), "42\t3073");
+
+        // Crash simulation: drop the allocator (the reserved remainder
+        // 1026..3073 is lost) and reload purely from `.seq`.
+        drop(alloc);
+        let alloc = SequenceAllocator::new(Some(root.clone()));
+        alloc.load().expect("reload .seq");
+        assert_eq!(
+            alloc.next_value(42, ColumnType::Long).unwrap(),
+            3073,
+            "post-crash allocation must skip the whole reserved block"
+        );
+        // Reload reset growth to the base block: [3073, 4097).
+        assert_eq!(seq_text(&root).trim(), "42\t4097");
+
+        // Explicit setval also resets growth to the base block.
+        alloc.set_value(42, 5000, true, ColumnType::Long).unwrap();
+        assert_eq!(alloc.next_value(42, ColumnType::Long).unwrap(), 5001);
+        assert_eq!(seq_text(&root).trim(), "42\t6025");
+    }
+}
+
+#[cfg(test)]
+mod adversarial_tests {
+    use super::*;
+
+    /// A BIGINT sequence whose high-water reaches i64::MAX is exhausted:
+    /// the last valid value may be handed out once, but the allocator
+    /// must never wrap the cursor to i64::MIN (or panic in debug builds)
+    /// and must report overflow on every subsequent call. This holds
+    /// both on the leader (`set_value`) and on replay (`observe_setval`,
+    /// from a promoted follower's point of view).
+    #[test]
+    fn bigint_exhaustion_never_wraps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let alloc = SequenceAllocator::new(Some(root.clone()));
+        alloc
+            .set_value(9, i64::MAX, false, ColumnType::Long)
+            .unwrap();
+        assert_eq!(
+            alloc.next_value(9, ColumnType::Long).unwrap(),
+            i64::MAX,
+            "the maximum value itself is valid"
+        );
+        assert!(
+            alloc.next_value(9, ColumnType::Long).is_err(),
+            "exhausted sequence must error, not wrap"
+        );
+        // A promoted follower observes the same absolute set and must
+        // behave identically.
+        drop(alloc);
+        let follow = SequenceAllocator::new(Some(root.clone()));
+        follow.load().unwrap();
+        follow.observe_setval(9, i64::MAX, false).unwrap();
+        assert_eq!(follow.next_value(9, ColumnType::Long).unwrap(), i64::MAX);
+        assert!(follow.next_value(9, ColumnType::Long).is_err());
     }
 }
