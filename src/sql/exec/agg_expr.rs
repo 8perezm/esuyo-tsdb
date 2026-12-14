@@ -19,8 +19,8 @@ use super::super::expr::{AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
 use super::super::plan::AggregateDef;
 use super::super::value::{SqlType, Value};
 use super::{
-    acc_at, gid_at, internal_err, kept, kern_sum_float, kern_sum_long, kern_sum_num_cand,
-    num_minmax_push_cand, Acc, MaskPred, NumCand,
+    acc_at, gid_at, internal_err, kept, kern_sum_long, kern_sum_num_cand, num_minmax_push_cand,
+    Acc, MaskPred, NumCand,
 };
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
@@ -97,6 +97,7 @@ fn leaf_at(leaf: Leaf<'_>, i: usize) -> Option<Val> {
 // Compiled expression tree
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 enum Node<'a> {
     Col(Leaf<'a>),
     Const(Val),
@@ -117,6 +118,7 @@ enum Node<'a> {
 }
 
 /// A compiled arithmetic argument with its planned result type.
+#[derive(Clone)]
 pub(crate) struct Compiled<'a> {
     root: Node<'a>,
     ty: SqlType,
@@ -126,6 +128,14 @@ impl Compiled<'_> {
     #[inline(always)]
     fn eval(&self, i: usize) -> Result<Option<Val>> {
         self.root.eval(i)
+    }
+
+    /// Whether evaluating a row can fail (checked integer op, numeric
+    /// decimal op, or timestamp op). Used to decide whether a filtered fast
+    /// path must pre-evaluate rejected rows to match the generic path's
+    /// whole-chunk materialisation error behaviour.
+    fn can_error(&self) -> bool {
+        self.root.can_error()
     }
 }
 
@@ -265,6 +275,28 @@ pub(crate) fn compile<'a>(e: &Expr, chunk: &ChunkView<'a>) -> Result<Option<Comp
 // ---------------------------------------------------------------------------
 
 impl Node<'_> {
+    fn can_error(&self) -> bool {
+        match self {
+            Node::Col(_) | Node::Const(_) | Node::NullConst => false,
+            Node::Unary { op, arg, ty } => {
+                *op == UnaryOp::Not
+                    || matches!(
+                        ty,
+                        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Timestamp
+                    )
+                    || arg.can_error()
+            }
+            Node::Binary {
+                left, right, ty, ..
+            } => match ty {
+                // Float/Real arithmetic itself is infallible (NaN -> NULL),
+                // but a nested checked integer/decimal child can still fail.
+                SqlType::Float | SqlType::Real => left.can_error() || right.can_error(),
+                _ => true,
+            },
+        }
+    }
+
     #[inline]
     fn eval(&self, i: usize) -> Result<Option<Val>> {
         match self {
@@ -629,6 +661,109 @@ fn count_loop(
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::Count(n) => *n += 1,
             _ => return Err(internal_err("expression count accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+// --- Float sum/avg fallback ------------------------------------------------
+
+/// Sum/avg a float-domain compiled expression with the *exact* reduction
+/// order the generic path uses for the `FloatVec` its `eval_expr` would
+/// materialise (`kern_sum_float_opt` in `exec.rs`): four independent lanes
+/// for an ungrouped/unmasked scan, a single accumulator when a filter or
+/// grouping is present. Any divergence here is observable as a ULP-level
+/// mismatch against the identity-CAST differential tests, so this must stay
+/// in lockstep with that kernel.
+///
+/// Every row is evaluated (even when the mask rejects it) because the
+/// generic path materialises the whole expression vector before the kernel
+/// applies the mask: a checked sub-expression (integer overflow, division
+/// by zero) on a filtered-out row still fails on the generic path, so the
+/// fast path must fail too.
+#[allow(clippy::too_many_arguments)]
+fn sum_float_expr(
+    compiled: &Compiled<'_>,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Result<()> {
+    let val = |i: usize| -> Result<Option<f64>> {
+        match compiled.eval(i)? {
+            Some(v) => Ok(as_f64(v, compiled.ty).filter(|v| !v.is_nan())),
+            None => Ok(None),
+        }
+    };
+    let store = |accs: &mut [Acc], slot: usize, v: f64, n: u64| -> Result<()> {
+        match acc_at(accs, slot)? {
+            Acc::SumFloat(s, c) | Acc::AvgFloat(s, c) => {
+                *s += v;
+                *c += n;
+                Ok(())
+            }
+            _ => Err(internal_err("float expression sum accumulator mismatch")),
+        }
+    };
+
+    if gids.is_none() && mask.is_all() {
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+        let mut i = 0usize;
+        while i + 4 <= len {
+            if let Some(v) = val(i)? {
+                s0 += v;
+                n0 += 1;
+            }
+            if let Some(v) = val(i + 1)? {
+                s1 += v;
+                n1 += 1;
+            }
+            if let Some(v) = val(i + 2)? {
+                s2 += v;
+                n2 += 1;
+            }
+            if let Some(v) = val(i + 3)? {
+                s3 += v;
+                n3 += 1;
+            }
+            i += 4;
+        }
+        while i < len {
+            if let Some(v) = val(i)? {
+                s0 += v;
+                n0 += 1;
+            }
+            i += 1;
+        }
+        return store(accs, di, (s0 + s1) + (s2 + s3), n0 + n1 + n2 + n3);
+    }
+
+    if gids.is_none() && !mask.is_all() {
+        // Filtered ungrouped: local accumulator, +0.0 for rejected rows,
+        // exactly like the generic filtered slice/opt kernels.
+        let mut sum: f64 = 0.0;
+        let mut count: u64 = 0;
+        for i in 0..len {
+            let v = val(i)?;
+            let valid = mask.test(i) && v.is_some();
+            sum += if valid { v.unwrap_or(0.0) } else { 0.0 };
+            count += u64::from(valid);
+        }
+        return store(accs, di, sum, count);
+    }
+
+    // Grouped: row order into the group's accumulator. Evaluate first so
+    // filtered-out rows still propagate expression errors.
+    for i in 0..len {
+        let v = val(i)?;
+        if !kept(mask, i) {
+            continue;
+        }
+        if let Some(v) = v {
+            store(accs, gid_at(gids, i) * stride + di, v, 1)?;
         }
     }
     Ok(())
@@ -1103,16 +1238,20 @@ fn sum_f64_pair_dispatch(
 /// result type, so `eval` cannot fail (no checked integer ops, no division
 /// by zero, no exact-decimal errors) and `test` stays infallible like the
 /// other `FusedPred` variants.
+#[derive(Clone)]
 pub(crate) struct ArithPred<'a> {
     expr: Compiled<'a>,
     op: BinaryOp,
     rhs: Option<f64>,
+    /// Row-index offset for word-at-a-time sub-slice kernels. `test(i)`
+    /// evaluates expression row `base + i`; normally 0.
+    base: usize,
 }
 
 impl ArithPred<'_> {
     #[inline]
     pub(crate) fn test(&self, i: usize) -> bool {
-        let (Ok(Some(Val::Float(f))), Some(rhs)) = (self.expr.eval(i), self.rhs) else {
+        let (Ok(Some(Val::Float(f))), Some(rhs)) = (self.expr.eval(self.base + i), self.rhs) else {
             return false;
         };
         match self.op {
@@ -1123,6 +1262,15 @@ impl ArithPred<'_> {
             BinaryOp::Gt => f > rhs,
             BinaryOp::GtEq => f >= rhs,
             _ => false,
+        }
+    }
+
+    /// Rebase row indices by `start` so `rebase(start).test(j)` equals
+    /// `test(start + j)`, for the `PredDeleted` word-at-a-time kernels.
+    pub(crate) fn rebase(&self, start: usize) -> Self {
+        Self {
+            base: self.base.saturating_add(start),
+            ..self.clone()
         }
     }
 }
@@ -1160,7 +1308,12 @@ pub(crate) fn pred_compile<'a>(
     if rhs.is_none() || !matches!(e, Expr::Binary { .. } | Expr::Unary { .. }) || !pred_safe(e) {
         return Ok(None);
     }
-    Ok(compile(e, chunk)?.map(|expr| ArithPred { expr, op, rhs }))
+    Ok(compile(e, chunk)?.map(|expr| ArithPred {
+        expr,
+        op,
+        rhs,
+        base: 0,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,6 +1331,17 @@ pub(crate) fn apply(
     mask: &MaskPred<'_>,
     len: usize,
 ) -> Result<()> {
+    // The generic path materialises the expression vector over the whole
+    // chunk before the kernel applies the mask, so an error (overflow,
+    // division by zero) on a filtered-out row still fails there. Pre-evaluate
+    // rejected rows for error-capable expressions to match that behaviour;
+    // infallible float pair shapes skip this pass entirely.
+    if !mask.is_all() && compiled.can_error() {
+        for i in 0..len {
+            let _ = compiled.eval(i)?;
+        }
+    }
+
     // Fast path: one binary arithmetic op over two typed leaves, float sum.
     if matches!(def.func, AggFunc::Sum | AggFunc::Avg)
         && matches!(compiled.ty, SqlType::Float | SqlType::Real)
@@ -1206,19 +1370,9 @@ pub(crate) fn apply(
     }
     match def.func {
         AggFunc::Sum | AggFunc::Avg => match compiled.ty {
-            SqlType::Float | SqlType::Real => kern_sum_float(
-                |i| match compiled.eval(i) {
-                    Ok(Some(v)) => as_f64(v, compiled.ty).map(Ok),
-                    Ok(None) => None,
-                    Err(e) => Some(Err(e)),
-                },
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-            ),
+            SqlType::Float | SqlType::Real => {
+                sum_float_expr(compiled, accs, di, stride, gids, mask, len)
+            }
             SqlType::Numeric(_) => kern_sum_num_cand(
                 |i| match compiled.eval(i) {
                     Ok(Some(v)) => Some(as_dec(v).map(NumCand::Dec)),
@@ -1258,5 +1412,42 @@ pub(crate) fn apply(
         _ => Err(internal_err(
             "unsupported aggregate over arithmetic expression",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The differential tests force the generic path with an identity CAST.
+    /// That only disables the fast path if `shape_ok` rejects the cast node
+    /// (and the planner preserves it, which it does). Verify the switch here
+    /// so a future simplification that folds identity casts cannot silently
+    /// make the differential tests compare the fast path against itself.
+    #[test]
+    fn identity_cast_disables_fast_path() {
+        let col = || Expr::Column {
+            idx: 0,
+            name: "px".into(),
+            ty: SqlType::Float,
+        };
+        let arith = Expr::Binary {
+            op: BinaryOp::Multiply,
+            left: Box::new(col()),
+            right: Box::new(Expr::Literal(Value::Long(2))),
+            ty: SqlType::Float,
+        };
+        assert!(
+            shape_ok(&arith),
+            "bare arithmetic must be fast-path eligible"
+        );
+        let identity = Expr::Cast {
+            expr: Box::new(arith),
+            target: SqlType::Float,
+        };
+        assert!(
+            !shape_ok(&identity),
+            "identity CAST must force the generic path"
+        );
     }
 }

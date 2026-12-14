@@ -746,6 +746,11 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                         }),
                     );
                 }
+                FusedPred::Arith(p) => {
+                    // Same keep set as `FusedPred::test`: evaluate the
+                    // compiled expression per row; NULL/NaN/error never keeps.
+                    pack(&mut bytes, (0..len).map(|i| p.test(i)));
+                }
             }
         }
         MaskPred::Deleted(..) | MaskPred::PredDeleted(..) => {}
@@ -10124,6 +10129,7 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
         FusedPred::SymCmp(s, kind, negated) => {
             FusedPred::SymCmp(window(s, start, len), kind, negated)
         }
+        FusedPred::Arith(ref p) => FusedPred::Arith(p.rebase(start)),
     }
 }
 
