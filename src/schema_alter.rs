@@ -3687,6 +3687,10 @@ pub(crate) fn apply_rename_table_record(
                 )?
             };
             new_handle.seed_visible_map(oh.visible_map_snapshot());
+            // Subscription cursor horizon carries over the rename
+            // (see `swap_table_handle`): without this a LIVE
+            // resubscribe on the new name replays from seq 0.
+            new_handle.advance_publish_seq(oh.publish_seq());
             if let Some(retired) = engine.remove_table(old_name) {
                 retired.mark_retired();
             }

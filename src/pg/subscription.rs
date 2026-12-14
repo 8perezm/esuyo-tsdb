@@ -540,7 +540,25 @@ fn build_plan(engine: &Arc<Engine>, spec: CopySpec) -> Result<(Plan, (u64, u64))
     let live_only = !has_wal;
     let cursor = match sub.from_seq {
         Some(s) => (s, sub.from_ordinal),
-        None => (handle.publish_seq(), 0),
+        None => {
+            // LIVE: start at the handle's publish horizon. After a
+            // restart at the checkpoint head (or on a handle created
+            // by a swap before its first data publish) publish_seq
+            // under-reports — it is still 0 while applied_seq is at
+            // the WAL head — so floor it at applied_seq: every commit
+            // that record covers is already published, and the
+            // producer filters by table, so no row for THIS table can
+            // hide in (publish_seq, applied_seq]. Without the floor a
+            // LIVE subscribe after restart replays the retained WAL
+            // history (duplicates) or fails the retention check.
+            let mut seq = handle.publish_seq();
+            if !handle.is_in_memory() {
+                if let Some(state) = engine.replication() {
+                    seq = seq.max(state.applied_seq());
+                }
+            }
+            (seq, 0)
+        }
     };
     // Generation guard (WAL mode, explicit resume): resolve the name
     // intervals of the CURRENT identity and refuse a cursor that
@@ -1206,6 +1224,7 @@ pub(crate) fn start_subscription(
         lag_secs: limits.lag_secs,
     };
 
+    let engine = Arc::clone(&engine);
     tokio::spawn(async move {
         let _permit = permit;
         // Held until the producer exits: standalone writers decode and
@@ -1435,6 +1454,7 @@ pub(crate) fn start_subscription(
                     break;
                 }
                 let ticks = hub.live_since_cursor(cursor, WAL_SCAN_RECORDS);
+                let n_ticks = ticks.len();
                 for t in ticks {
                     let Some(rows) = t.rows.clone() else {
                         // A seq-only tick on a no-WAL engine carries no rows
@@ -1585,6 +1605,45 @@ pub(crate) fn start_subscription(
                     cursor = (t.seq, 0);
                     if end {
                         break;
+                    }
+                }
+                // In-memory mode has no WAL records to carry an
+                // invalidation: an ALTER/DROP/RENAME swap replaces (or
+                // removes) the catalog handle, and feeds into the old
+                // hub simply stop. Without this check the stream would
+                // hang forever — no rows, no control row, no end.
+                // Drain first (only conclude when the ring slice was
+                // exhausted), then emit the same X control row the WAL
+                // path emits at the schema-change record and end.
+                if !end && n_ticks < WAL_SCAN_RECORDS {
+                    let superseded = !matches!(
+                        engine.lookup_table(&plan.table),
+                        Ok(h) if Arc::ptr_eq(&h, &plan.handle)
+                    );
+                    if superseded {
+                        let emitted = vec![(
+                            cursor.0,
+                            0,
+                            'X',
+                            Some(format!("invalidated:schema-change:{}", cursor.0)),
+                            vec![Value::Null; plan.targets.len()],
+                        )];
+                        let _ = flush_emitted(
+                            &emitted,
+                            cursor.0,
+                            &plan,
+                            &tx,
+                            &mut cursor,
+                            &mut prefix,
+                            &mut header_sent,
+                            &plan.handle,
+                            &limits,
+                            &started,
+                            &mut lagging_since,
+                            &token,
+                        )
+                        .await;
+                        end = true;
                     }
                 }
             }

@@ -590,6 +590,11 @@ pub struct Table {
     auto_seal_seen: Arc<Mutex<HashSet<Date>>>,
     /// Raft term the `auto_seal_seen` set was built under.
     auto_seal_seen_term: Arc<AtomicU64>,
+    /// Set by the SQL catalog when this Table is wrapped in a
+    /// `TableHandle`: the catalog owns auto-seal scheduling (it must
+    /// also reconcile visible watermarks), so the storage-level
+    /// `append` trigger delegates instead of scheduling directly.
+    bg_seal_delegated: Arc<AtomicBool>,
     /// Stable table id (`.schema` `#table` header, design §4.1),
     /// derived from the name unless a discovered header supplied one.
     table_id: u64,
@@ -624,6 +629,7 @@ impl Table {
             auto_seal_allowed,
             auto_seal_seen: Arc::new(Mutex::new(HashSet::new())),
             auto_seal_seen_term: Arc::new(AtomicU64::new(0)),
+            bg_seal_delegated: Arc::new(AtomicBool::new(false)),
             table_id,
             schema_version: 1,
         }
@@ -764,6 +770,41 @@ impl Table {
 
     fn partition_path(&self, date: Date) -> PathBuf {
         self.root.join(date.to_string()).join(&self.name)
+    }
+
+    /// Let the SQL catalog own background auto-seal for this table.
+    pub(crate) fn delegate_bg_seal(&self) {
+        self.bg_seal_delegated.store(true, Ordering::SeqCst);
+    }
+
+    /// Partition root for the background seal worker.
+    pub(crate) fn partition_path_bg(&self, date: Date) -> PathBuf {
+        self.partition_path(date)
+    }
+
+    /// Engine data root (parent of the date directories), for the
+    /// bg-seal worker's handle registry.
+    pub(crate) fn bg_root(&self) -> PathBuf {
+        self.root.clone()
+    }
+
+    /// Take the writers mutex, flush and drop this date's cached writer,
+    /// then run `f` (the short publish) while the lock is held. No append
+    /// can land in the generation being superseded, and the next append
+    /// reopens on the newly published generation. The lock is released as
+    /// soon as `f` returns — the expensive build never takes it.
+    pub(crate) fn with_writers_for_seal<R, E>(
+        &self,
+        date: Date,
+        f: impl FnOnce() -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        let mut writers = crate::lock(&self.writers);
+        if let Some(mut writer) = writers.remove(date) {
+            if writer.sync_all().is_err() {
+                writers.mark_dirty(date);
+            }
+        }
+        f()
     }
 
     /// Whether the partition for `date` has been sealed (`.closed` marker present).
@@ -1289,7 +1330,11 @@ impl Table {
         // seals on its own — the leader proposes SealPartition records
         // that every node applies in log order. Standalone databases
         // keep the historical best-effort local auto-seal unchanged.
-        if rows > 0 && self.cluster_by.is_some() && self.auto_seal_allowed.load(Ordering::SeqCst) {
+        if rows > 0
+            && self.cluster_by.is_some()
+            && self.auto_seal_allowed.load(Ordering::SeqCst)
+            && !self.bg_seal_delegated.load(Ordering::SeqCst)
+        {
             let first_for_date = !crate::lock(&self.writers).contains(date);
             if first_for_date {
                 self.maybe_auto_seal_older(date);
@@ -1474,20 +1519,14 @@ impl Table {
     /// Seal every unsealed, unclosed partition strictly older than
     /// `before` (best effort; see `append`).
     pub(crate) fn maybe_auto_seal_older(&self, before: Date) {
-        let Some(col) = self.cluster_by.clone() else {
+        if self.cluster_by.is_none() {
             return;
-        };
+        }
         for date in self.auto_seal_targets(before) {
-            let root = self.partition_path(date);
-            {
-                let mut writers = crate::lock(&self.writers);
-                if let Some(mut writer) = writers.remove(date) {
-                    if writer.sync_all().is_err() {
-                        writers.mark_dirty(date);
-                    }
-                }
-            }
-            let _ = seal_partition_dir(&root, &self.schema, &col);
+            // Background build: the rollover INSERT only captures a
+            // cheap fence and enqueues; the streaming permutation and
+            // rewrite run off the INSERT path (bg-seal module).
+            crate::bg_seal::schedule_table(self, date);
         }
     }
 

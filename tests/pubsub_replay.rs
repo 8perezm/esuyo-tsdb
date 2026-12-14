@@ -1285,3 +1285,245 @@ async fn uuid_column_is_delivered() {
         drop(server);
     }
 }
+
+/// Regression (bg-seal × pub/sub merge): a LIVE resubscribe after an
+/// ALTER must start at the new handle's publish horizon, not replay
+/// the retained WAL. The pre-merge code seeded the swapped handle's
+/// `publish_seq` at 0, so the producer re-delivered the pre-alter row
+/// and then ended at the (already passed) alter record — the old
+/// `alter_and_drop_mid_stream_end_cleanly` assertions (kinds only)
+/// passed vacuously on exactly that wrong feed.
+#[tokio::test]
+async fn live_subscribe_after_alter_receives_only_post_alter_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A')")
+        .expect("pre-alter insert");
+    engine
+        .execute("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7")
+        .expect("alter");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'B', 9)")
+        .expect("insert B");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'C', 10)")
+        .expect("insert C");
+    let rows = read_rows(&mut stream, 2, 15).await;
+    assert_eq!(rows.len(), 2, "only the two post-alter rows");
+    assert_eq!(text_field(&rows[0], 2), "I");
+    assert_eq!(
+        text_field(&rows[0], 5),
+        "B",
+        "LIVE after ALTER must not replay pre-alter history"
+    );
+    assert_eq!(text_field(&rows[1], 5), "C");
+    drop(stream);
+    drop(server);
+}
+
+/// Regression: a LIVE subscribe after an engine restart that
+/// replays nothing (checkpointed at the WAL head) must not replay
+/// retained history. The fresh handles' `publish_seq` starts at 0;
+/// the LIVE cursor floors at `applied_seq`.
+#[tokio::test]
+async fn live_subscribe_after_engine_restart_skips_history() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let (engine, repl) = disk_engine(dir.path());
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A')")
+            .expect("insert A");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'B')")
+            .expect("insert B");
+        // A DeleteCommit checkpoints applied_seq at the head, so the
+        // reopen below replays no appends and cannot republish them.
+        engine
+            .execute("DELETE FROM trades WHERE sym = 'B'")
+            .expect("delete");
+        drop(engine);
+        drop(repl);
+    }
+    let (engine, _repl) = disk_engine(dir.path());
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'C')")
+        .expect("insert C after restart");
+    let rows = read_rows(&mut stream, 1, 15).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(text_field(&rows[0], 2), "I");
+    assert_eq!(
+        text_field(&rows[0], 5),
+        "C",
+        "LIVE after restart must deliver only new rows, not retained history"
+    );
+    drop(stream);
+    drop(server);
+}
+
+/// Regression: in-memory (live-only) subscriptions have no WAL
+/// records to carry an invalidation. An ALTER swaps the handle and
+/// feeds into the old hub stop; the producer must notice the swap
+/// itself and end the feed with an X control row instead of hanging
+/// forever (no rows, no end).
+#[tokio::test]
+async fn in_memory_subscription_ends_on_alter() {
+    let engine = Arc::new(Engine::in_memory());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A')")
+        .expect("insert");
+    engine
+        .execute("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7")
+        .expect("alter");
+    let rows = read_rows(&mut stream, 2, 15).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "INSERT row + invalidation control row (feed must not hang)"
+    );
+    assert_eq!(text_field(&rows[0], 2), "I");
+    assert_eq!(text_field(&rows[1], 2), "X", "ALTER invalidates the feed");
+    assert!(
+        text_field(&rows[1], 3).starts_with("invalidated:schema-change:"),
+        "payload: {}",
+        text_field(&rows[1], 3)
+    );
+    let tail = timeout(Duration::from_secs(5), stream.as_mut().next()).await;
+    assert!(
+        matches!(tail, Ok(None)),
+        "stream must end after the invalidation row, got {tail:?}"
+    );
+    drop(stream);
+
+    // Phase 2: DROP takes a different code path (the handle is
+    // removed, not retired) — the producer must still conclude.
+    let sub2 = connect(addr).await;
+    let stmt2 = sub2
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare 2");
+    let mut stream2 = Box::pin(sub2.copy_out(&stmt2).await.expect("copy_out 2"));
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'B', 8)")
+        .expect("insert after alter");
+    engine.execute("DROP TABLE trades").expect("drop");
+    let rows2 = read_rows(&mut stream2, 2, 15).await;
+    assert_eq!(rows2.len(), 2, "INSERT row + DROP invalidation row");
+    assert_eq!(text_field(&rows2[0], 2), "I");
+    assert_eq!(text_field(&rows2[0], 5), "B");
+    assert_eq!(text_field(&rows2[1], 2), "X", "DROP invalidates the feed");
+    drop(stream2);
+    drop(server);
+}
+
+/// Bg-seal × pub/sub: a day-rollover background seal publishing
+/// mid-feed (with a late-row tail merge) and a DELETE right after
+/// must neither invalidate, duplicate nor drop subscription rows:
+/// the feed is WAL-seq ordered, the seal is not a data commit, and
+/// the DELETE arrives as the usual layout-independent D control.
+#[cfg(feature = "fault-inject")]
+#[tokio::test]
+async fn seal_rollover_and_delete_during_subscription() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create clustered");
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
+        .await
+        .expect("prepare");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    engine
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-10 10:00:00', 'AAA', 1.0), \
+             ('2026-12-10 10:00:01', 'BBB', 2.0)",
+        )
+        .expect("seed day 10");
+    // Park the worker after the day-10 build, before publish, so the
+    // late-row inserts below deterministically land in the tail.
+    esuyo_tsdb::bg_seal::set_pause(2);
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'CCC', 3.0)")
+        .expect("rollover insert");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_pause(2, Duration::from_secs(10)),
+        "bg build must park before publish"
+    );
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-10 11:00:00', 'LATE', 4.0)")
+        .expect("late day-10 row during build");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'DDD', 5.0)")
+        .expect("day-11 row during build");
+    esuyo_tsdb::bg_seal::release_pause();
+    esuyo_tsdb::bg_seal::wait_all_settled(dir.path());
+    engine
+        .execute("DELETE FROM trades WHERE sym = 'AAA'")
+        .expect("delete after seal settle");
+    let rows = read_rows(&mut stream, 6, 20).await;
+    esuyo_tsdb::bg_seal::release_pause();
+    assert_eq!(rows.len(), 6, "5 inserted rows + 1 DELETE control row");
+    // Exactly-once positions (the shared helper rejects the trailing
+    // D control row, so check ordering/duplication directly here).
+    let positions: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|r| (i64_field(r, 0) as u64, i64_field(r, 1) as u64))
+        .collect();
+    for pair in positions.windows(2) {
+        assert!(pair[0] < pair[1], "feed must be strictly ordered: {pair:?}");
+    }
+    let mut sorted = positions.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 6, "every row exactly once");
+    let syms: Vec<String> = rows[..5].iter().map(|r| text_field(r, 5)).collect();
+    assert_eq!(
+        syms,
+        vec!["AAA", "BBB", "CCC", "LATE", "DDD"],
+        "seal publish must not lose, duplicate or reorder committed rows"
+    );
+    for r in &rows[..5] {
+        assert_eq!(text_field(r, 2), "I", "seal must not invalidate the feed");
+    }
+    assert_eq!(text_field(&rows[5], 2), "D", "DELETE control row");
+    assert!(
+        text_field(&rows[5], 3).starts_with("rebase:trades:"),
+        "payload: {}",
+        text_field(&rows[5], 3)
+    );
+    drop(stream);
+    drop(server);
+}

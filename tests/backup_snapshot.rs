@@ -258,6 +258,13 @@ fn leader_snapshot_under_mixed_load_matches_wal_prefix() {
     } = run_under_snapshots(&base);
 
     let boundaries: BTreeSet<u64> = history.iter().map(|(s, _)| *s).collect();
+    // Every on-boundary snapshot is checked against the oracle, even
+    // when several share a seq: two snapshots at the same seq taken at
+    // different times can diverge from each other (a racing file walk
+    // copying a half-published generation) while either one alone
+    // matches the oracle — deduping by seq would hide exactly that.
+    // File descriptors stay bounded because each iteration's engines
+    // are dropped before the next opens (explicit drops below).
     let on_boundary: Vec<(SnapshotManifest, PathBuf)> = snaps
         .into_iter()
         .filter(|(m, _)| boundaries.contains(&m.seq))
@@ -288,6 +295,10 @@ fn leader_snapshot_under_mixed_load_matches_wal_prefix() {
             prefix_len >= 1 && prefix_len <= history.len(),
             "prefix {prefix_len} outside history"
         );
+        // Bound open files/mmaps per iteration (see the dedup note
+        // above): close this snapshot + oracle before opening the next.
+        drop(snap);
+        drop(oracle);
     }
 }
 

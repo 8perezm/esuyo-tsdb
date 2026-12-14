@@ -214,6 +214,24 @@ pub fn create_snapshot(
     // files at their visible counts nor skipped by replay).
     let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
+    // Settle background seals before capturing the manifest seq:
+    // `applied_seq` advances when a `SealPartition` record is
+    // APPLIED (the job is scheduled), not when its publish lands.
+    // Capturing seq with a publish still pending would copy
+    // pre-publish files under a seq that already includes the
+    // record — install+replay would then miss that publish
+    // entirely, leaving generation numbers and layout epochs
+    // permanently one publish behind the leader (every later
+    // DeleteCommit layout fence would mismatch). Draining is safe
+    // here: the write lock + pipeline barrier above stop new jobs
+    // from being scheduled, and the publish path never takes
+    // either lock (nor `seal_publish`, taken below only AFTER the
+    // drain, so the worker cannot be blocked on it while we wait).
+    crate::bg_seal::wait_all_settled(&root);
+    // Also block generation flips from the background seal worker: its
+    // publish does not take `repl_write_lock`, so without this guard it
+    // could rename/delete generation files while we walk and copy them.
+    let _seal_pub = crate::cluster::seal_publish_guard();
     let _gate = state.snapshot_gate_write();
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
     // transaction is open, its `TX_CHUNK` records sit at/after

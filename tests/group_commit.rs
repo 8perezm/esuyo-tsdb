@@ -1137,3 +1137,125 @@ fn concurrent_date_rollover_tombstone_matches_follower_bytes_and_restart() {
         "restart replay is a no-op over the fully applied log"
     );
 }
+
+/// Group commit × BACKGROUND vacuum seal, manual replication: a
+/// pending seal that will vacuum a tombstone must never publish
+/// between a same-partition INSERT's `start_row` reservation and its
+/// apply. Deterministic interleaving via the bg-seal pause hook: the
+/// build is parked after building; a late INSERT into the sealed day
+/// must block at the reserve barrier (not reserve pre-vacuum
+/// positions and LogGap at apply), an INSERT into the new day must
+/// still complete immediately (the rollover goal), and after release
+/// the follower applying the same WAL must land byte-identical
+/// partitions. Follower apply of the late Append likewise waits out
+/// its own vacuum publish (canonical post-vacuum `start_row`).
+#[cfg(feature = "fault-inject")]
+#[test]
+fn bg_vacuum_publish_never_splits_reservation_and_apply() {
+    use std::time::Duration;
+
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-bgvac");
+    leader
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    leader
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-10 10:00:00', 'AAA', 1.0), \
+             ('2026-12-10 10:00:01', 'BBB', 2.0), \
+             ('2026-12-10 10:00:02', 'CCC', 3.0)",
+        )
+        .expect("seed day 10");
+    leader
+        .execute("DELETE FROM t WHERE sym = 'BBB'")
+        .expect("delete BBB (live tombstone)");
+
+    // Park the worker after the build, before the publish.
+    esuyo_tsdb::bg_seal::set_pause(2);
+    // Rollover: logs SealPartition(day10) under the pipeline barrier
+    // (vacuum pending: BBB), applies it as a background schedule, and
+    // the day-11 append itself must NOT wait for the build.
+    leader
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'DDD', 4.0)")
+        .expect("rollover insert must not wait for the build");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_pause(2, Duration::from_secs(10)),
+        "worker must reach the after-build pause"
+    );
+
+    // Late same-partition INSERT: must block at the reserve barrier
+    // while the vacuum publish is parked — reserving now would seed
+    // pre-vacuum positions (3) that the post-vacuum partition (2
+    // survivors) would LogGap on apply.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let late = {
+        let leader = Arc::clone(&leader);
+        std::thread::spawn(move || {
+            leader
+                .execute("INSERT INTO t VALUES ('2026-12-10 12:00:00', 'ZZZ', 5.0)")
+                .expect("late insert after publish");
+            let _ = tx.send(());
+        })
+    };
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "late same-partition INSERT must wait out the vacuum publish"
+    );
+    // The rollover goal: inserts into the NEW day keep flowing while
+    // the old day's build is parked.
+    let t0 = std::time::Instant::now();
+    leader
+        .execute("INSERT INTO t VALUES ('2026-12-11 11:00:00', 'EEE', 6.0)")
+        .expect("new-day insert during parked build");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "new-day INSERT stalled behind the old day's build: {:?}",
+        t0.elapsed()
+    );
+
+    esuyo_tsdb::bg_seal::release_pause();
+    rx.recv_timeout(Duration::from_secs(15))
+        .expect("late insert must complete after the publish");
+    late.join().expect("late thread");
+    esuyo_tsdb::bg_seal::wait_all_settled(ldir.path());
+    assert_eq!(count(&leader, "t"), 5, "AAA, CCC, ZZZ, DDD, EEE");
+    assert!(
+        lstate.apply_poison().is_none(),
+        "vacuum publish split a reservation (poisoned apply)"
+    );
+    let last = lstate.wal().expect("wal").last_seq();
+
+    // Follower applies the identical WAL: its own background vacuum
+    // publish may land at a different wall-clock moment, but the
+    // apply barrier makes the late Append land post-publish with the
+    // canonical start_row — byte-identical partitions.
+    let (follower, _fstate) = repl_engine(rdir.path(), Role::Replica, "replica-bgvac");
+    let wal = lstate.wal().expect("wal");
+    for seq in 1..=last {
+        let rec = wal
+            .read_at(seq)
+            .expect("read record")
+            .expect("record present");
+        follower.apply_log_record(&rec).expect("follower apply");
+    }
+    esuyo_tsdb::bg_seal::wait_all_settled(rdir.path());
+    assert_eq!(count(&follower, "t"), 5);
+    for date in ["2026.12.10", "2026.12.11"] {
+        let mine = partition_files(ldir.path(), date);
+        assert!(!mine.is_empty(), "no files for {date}");
+        assert_eq!(
+            mine,
+            partition_files(rdir.path(), date),
+            "partition {date} must be byte-identical leader/follower"
+        );
+    }
+    drop(follower);
+    drop(leader);
+    drop(lstate);
+
+    // Restart replay on the leader is a no-op over the applied log.
+    let (leader2, state2) = repl_engine(ldir.path(), Role::Leader, "leader-bgvac2");
+    assert_eq!(count(&leader2, "t"), 5, "restart keeps the exact count");
+    assert!(state2.apply_poison().is_none());
+}

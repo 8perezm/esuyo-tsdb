@@ -221,6 +221,12 @@ impl Engine {
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
         engine.discover_disk_tables()?;
+        if let Some(state) = engine.replication() {
+            // Register before replay: seal jobs scheduled during
+            // replay must be able to checkpoint after a vacuum
+            // publish (see `bg_seal::checkpoint_after_vacuum`).
+            crate::bg_seal::register_repl_state(root_buf.clone(), &state);
+        }
         if engine.replication().is_some() {
             engine.init_replication()?;
         }

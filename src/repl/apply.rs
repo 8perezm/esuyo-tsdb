@@ -29,6 +29,29 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 /// Publish targets grouped by table handle for one batched publish.
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
 
+/// Collect the `(table, date)` partitions a plain INSERT-path record
+/// touches. Returns `true` only for an `Append` (or a `Batch` made
+/// solely of Appends plus layout-neutral `SeqAlloc`/`Noop` entries —
+/// the pipelined submit prepends `SeqAlloc` marks to its Append
+/// batch), so the caller can use the cheap partition-scoped seal
+/// barrier instead of the coarse `wait_all`. A record with any other
+/// entry kind (`SealPartition`, `DeleteCommit`, transactions, schema
+/// changes, …) falls back to `wait_all` because it can change layout
+/// across partitions and is not on the INSERT latency path.
+fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
+    match kind {
+        RecordKind::Append { table, date, .. } => {
+            out.push((table.clone(), *date));
+            true
+        }
+        // Layout-neutral bookkeeping: a SeqAlloc apply is a max-set on
+        // the sequence high-water mark and touches no rows or files.
+        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
+        RecordKind::Batch { entries } => entries.iter().all(|e| collect_insert_targets(e, out)),
+        _ => false,
+    }
+}
+
 /// Whether sealing `date` could VACUUM live tombstones out of it
 /// (shrinking its physical row count): a clustered disk partition,
 /// not already carrying a sealed body (a seal round skips those),
@@ -141,11 +164,45 @@ impl crate::Engine {
         // removes rows, so replay of earlier appends into the sealed
         // tree would false-diverge. Checkpoint after apply if one did.
         let vacuum_watch = self.vacuum_watch(&record.kind);
+        // Background-seal determinism barrier. A `SealPartition`
+        // record at an earlier log position only SCHEDULED a build on
+        // this node; the publish (generation flip, and tombstone
+        // vacuum when live) lands asynchronously. `start_row`s in the
+        // log are canonical WAL coordinates: the physical count a
+        // record addresses is the count AFTER every prior seal at its
+        // log position (the synchronous-seal semantics). Two cases:
+        //
+        // * INSERT-path records wait only for a pending VACUUMING seal
+        //   of the exact `(table, date)` partitions they touch. A
+        //   non-vacuum seal leaves the physical count unchanged (it
+        //   only permutes the body), so an Append may land before the
+        //   publish (merged as tail) or after it (appended as tail)
+        //   with identical bytes — and a rollover burst into the new
+        //   day never waits on the old day's build at all. A vacuuming
+        //   seal shrinks the count, so same-partition appends must
+        //   apply after it publishes — exactly what the leader's
+        //   reservation side waits for too (see `exec.rs`
+        //   `wait_pending_vacuum` at the reserve sites), so no publish
+        //   ever falls between a reservation and its apply.
+        // * Every other record (DELETE, transactions, schema changes,
+        //   seal records themselves) waits for all in-flight seals to
+        //   settle: their positions/layouts are computed against the
+        //   settled post-seal generation.
+        //
+        // Both waits settle fully (no timeout escape): proceeding on
+        // a timeout would apply positions against the wrong layout.
         // Append apply never seals by itself on a replicated node:
         // sealing happens only by applying logged SealPartition /
         // ClosePartition records, and every seal-logging path drains
-        // the pipeline (barrier) before logging, so no reservation
-        // spans a vacuum (see `vacuum_watch`).
+        // the pipeline (barrier) before logging (see `vacuum_watch`).
+        if let Some(root) = self.root() {
+            let mut targets: Vec<(String, Date)> = Vec::new();
+            if collect_insert_targets(&record.kind, &mut targets) {
+                crate::bg_seal::wait_pending_vacuum(root, &targets);
+            } else {
+                crate::bg_seal::wait_all_settled(root);
+            }
+        }
         // One statement, one log record: entries apply in order
         // under the caller's write lock, collecting publish targets
         // WITHOUT publishing (§3.6): physical rows land per entry,
@@ -191,6 +248,39 @@ impl crate::Engine {
         }
         for (handle, targets) in &groups {
             handle.publish_visible_batch_at(targets, record.seq);
+        }
+        // Subscription cursor horizon for non-data records: a LIVE
+        // subscriber starts at the handle's publish_seq, so schema/meta
+        // records must advance it to their own seq — otherwise a
+        // resubscribe after ALTER/RENAME/CREATE replays the WAL from
+        // seq 0 (duplicated rows, then a spurious invalidation when
+        // the producer reaches the alter record that is already
+        // behind it). Advancing is coherence-safe: every data commit
+        // at seq <= record.seq has already been published above.
+        {
+            fn meta_tables<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
+                match kind {
+                    RecordKind::CreateTable { name, .. } => out.push(name),
+                    RecordKind::AlterTable { table, .. }
+                    | RecordKind::RepairPartitions { table, .. }
+                    | RecordKind::SealPartition { table, .. }
+                    | RecordKind::ClosePartition { table, .. } => out.push(table),
+                    RecordKind::RenameTable { new_name, .. } => out.push(new_name),
+                    RecordKind::Batch { entries } => {
+                        for e in entries {
+                            meta_tables(e, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut meta: Vec<&str> = Vec::new();
+            meta_tables(&record.kind, &mut meta);
+            for name in meta {
+                if let Ok(handle) = self.lookup_table(name) {
+                    handle.advance_publish_seq(record.seq);
+                }
+            }
         }
         if let Some(s) = &state {
             s.set_term(record.term).ok();
@@ -672,7 +762,16 @@ impl crate::Engine {
                     // machines advance past it.
                     match handle.validate_sealable(*date) {
                         Ok(()) => {
-                            handle.seal_partition_date(*date)?;
+                            // Background build: applying the log record is
+                            // short on every node; the streaming rewrite
+                            // runs off the apply path (bg-seal module).
+                            // Replicas still seal only through the log.
+                            crate::bg_seal::schedule_handle_at(
+                                Arc::clone(&handle),
+                                *date,
+                                false,
+                                record_seq,
+                            )?;
                         }
                         Err(e) => eprintln!(
                             "[repl] skipping invalid SealPartition for {table:?} at {date}: {e}"
@@ -2153,6 +2252,22 @@ impl crate::Engine {
             return Err(state.read_only_error());
         }
         let handle = self.lookup_table(table)?;
+        // Canonical-coordinate seed barrier: a VACUUMING seal of a
+        // touched partition scheduled between the caller's pre-wait
+        // and this submit must publish before the seed below reads
+        // the physical count, or the reservation would name
+        // pre-vacuum positions the apply barrier then (correctly)
+        // refuses. The caller holds the submit lock here; waiting
+        // under it is the rare raced case only (the pre-wait in
+        // `exec.rs` covers the common one without holding the lock),
+        // and the publish never needs the submit lock.
+        if let Some(root) = self.root() {
+            let targets: Vec<(String, Date)> = partitions
+                .iter()
+                .map(|(d, _)| (table.to_string(), *d))
+                .collect();
+            crate::bg_seal::wait_pending_vacuum(root, &targets);
+        }
         let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             let rows = columns.first().map_or(0, ColumnData::len) as u64;
@@ -2481,7 +2596,7 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
 
 /// Write out every dirty page of the filesystem holding `root`.
 /// v1 targets Linux; elsewhere this does nothing.
-fn sync_filesystem(root: &std::path::Path) -> Result<()> {
+pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;

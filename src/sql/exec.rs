@@ -1122,6 +1122,7 @@ fn repl_seal(
         check_token(cancel)?;
         let sealed = partitions_with_rows(engine, table, &dates)?;
         rt.propose_blocking(seal_entries(&tname, &dates))?;
+        wait_bg_seals(engine, &tname, &dates)?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
             rows_affected: sealed,
@@ -1144,6 +1145,7 @@ fn repl_seal(
     let sealed = partitions_with_rows(engine, table, &dates)?;
     let rec = engine.log_and_apply_batch_locked(seal_entries(&tname, &dates))?;
     engine.wait_ack_mode(rec.seq)?;
+    wait_bg_seals(engine, &tname, &dates)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed,
@@ -1386,7 +1388,48 @@ fn raft_post_append_auto_seal(
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
-/// Standalone (no WAL) `SEAL TABLE`: seal directly, synchronously.
+/// Wait for the background builds that `SealPartition` apply scheduled.
+/// Explicit `SEAL TABLE` is a user command (not the INSERT path), so it
+/// waits for completion and keeps its historical "sealed on return"
+/// contract; INSERT/COPY/SELECT never call this.
+fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    for d in dates {
+        let part = root.join(d.to_string()).join(table);
+        crate::bg_seal::wait_seal_result_settled(&part, *d)?;
+    }
+    Ok(())
+}
+
+/// Canonical-coordinate reserve barrier (group commit × bg-seal): if a
+/// pending background seal of any touched partition will VACUUM
+/// tombstones, its publish shrinks that partition's physical row
+/// count, so it must land BEFORE this statement reserves `start_row`s
+/// (the seed is read after the wait, and the pipeline counters were
+/// cleared by the seal-logging barrier). Non-vacuum seals leave the
+/// count unchanged and never block here, so a rollover burst into the
+/// new day still never waits on the old day's build. Must be called
+/// BEFORE the pipeline submit lock is taken (waiting under it would
+/// stall every other partition's reserves behind one partition's
+/// build). Mirrors the apply-side barrier in
+/// `apply_log_record_inner`.
+fn wait_vacuum_before_reserve(
+    engine: &crate::Engine,
+    table: &str,
+    dates: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    let targets: Vec<(String, Date)> = dates.iter().map(|d| (table.to_string(), *d)).collect();
+    crate::bg_seal::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
+}
+
+/// Standalone (no WAL) `SEAL TABLE`: schedule the build in the background
+/// and wait for its short publish (no INSERT-path lock held).
 fn execute_seal(
     engine: &crate::Engine,
     table: &str,
@@ -1411,12 +1454,22 @@ fn execute_seal(
     }
     // Design §2.5: standalone seal serializes against whole-
     // statement writers via the table commit lock (reentrant, so
-    // the per-partition seal's own guard composes).
-    let _commit = handle.commit_guard();
-    let sealed = partitions_with_rows(engine, table, &dates)?;
-    for d in &dates {
-        handle.seal_partition_date(*d)?;
-    }
+    // the per-partition seal's own guard composes). The guard is
+    // held only while scheduling: the worker's publish re-takes
+    // the same lock for the flip + watermark adjustment, so
+    // holding it across the settle wait deadlocks (waiter holds
+    // commit, worker publish waits for commit). An ALTER swap
+    // landing during the build invalidates the job's fence via
+    // the retired-handle checks in `bg_seal::publish`.
+    let sealed = {
+        let _commit = handle.commit_guard();
+        let sealed = partitions_with_rows(engine, table, &dates)?;
+        for d in &dates {
+            crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
+        }
+        sealed
+    };
+    wait_bg_seals(engine, handle.name(), &dates)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed,
@@ -2109,6 +2162,20 @@ fn execute_delete(
         .collect();
     if dates.is_empty() {
         return delete_zero_result(engine, schema, returning, now_ns);
+    }
+
+    // Layout barrier: a preceding day-roll may have scheduled a
+    // background seal build on this node. Tombstone bitmaps name
+    // physical positions in a specific generation/layout, so the
+    // snapshot below (and the DeleteCommit logged from it) must be
+    // computed against the settled, post-seal layout — deterministically
+    // on the leader and every follower. Only DELETE waits here; INSERT,
+    // COPY and SELECT never do. DELETE is already serialized by
+    // `delete_guard`, and the seal publish takes a different mutex.
+    // The wait settles fully: proceeding on a timeout would compute
+    // bits against a layout the publish is about to replace.
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
     }
 
     // Statement snapshot (§5.1): one grouped gate read pins each
@@ -4441,6 +4508,11 @@ pub(crate) fn append_partitioned(
         // A streaming COPY lands only segment files, never live
         // files, so INSERTs never wait for it; COPY commit takes the
         // pipeline barrier before its serial section.
+        // Canonical coordinates: a pending VACUUMING seal of a touched
+        // partition must publish before the reservation seeds from
+        // the post-vacuum physical count (the seal preflight above
+        // just logged+applied such seals and cleared the counters).
+        wait_vacuum_before_reserve(engine, handle.name(), &touched, cancel)?;
         let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         check_token(cancel)?;
         // Fresh-handle schema recheck (design §5.2): under the
@@ -4617,9 +4689,15 @@ pub(crate) fn append_partitioned(
     for date in &held_dates {
         handle.set_auto_seal_hold(*date, false);
     }
-    // Run the seal the hold postponed: nothing can roll back now.
-    if let Some(newest) = held_dates.iter().max() {
-        handle.auto_seal_older(*newest);
+    // Run the seal the hold postponed (and the ordinary single-date
+    // roll): nothing can roll back now. Background build; the job
+    // carries the handle so a vacuuming seal can adjust the catalog's
+    // visible watermark.
+    if let Some(newest) = publish_targets.iter().map(|(d, _)| d).max() {
+        engine
+            .lookup_table(handle.name())
+            .expect("table still in catalog")
+            .auto_seal_older_bg(*newest);
     }
     Ok(total_rows)
 }
@@ -4662,6 +4740,14 @@ fn raft_append_partitioned(
     let rx = {
         rt.ensure_leader_for_write()?;
         check_token(cancel)?;
+        // Canonical coordinates (manual-branch parity): wait out a
+        // pending VACUUMING seal of any touched partition BEFORE
+        // reserving, so the seed below reads the post-vacuum physical
+        // count and no publish can fall between reservation and apply.
+        {
+            let touched_dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
+            wait_vacuum_before_reserve(engine, &table_name, &touched_dates, cancel)?;
+        }
         let _submit = rt.lock_pipeline_submit();
         // Fresh-handle schema recheck BEFORE reserving (design
         // §5.2): a handle superseded by an ALTER since statement
@@ -4681,9 +4767,20 @@ fn raft_append_partitioned(
                 )));
             }
         }
-        let starts = rt.pipeline_reserve(state, &keys_spec, &|_t, d| {
-            // Positional reservation is physical (see the manual
-            // branch in `append_partitioned`).
+        let reserve_root = engine.root().map(|r| r.to_path_buf());
+        let starts = rt.pipeline_reserve(state, &keys_spec, &|t, d| {
+            // Canonical-coordinate seed (see the manual branch in
+            // `append_partitioned`): positional reservation is
+            // physical, and a pending VACUUMING seal of this
+            // partition must publish before the seed is read — a seal
+            // record may have applied between the pre-reserve wait
+            // above and this seed. Waiting here (under the submit
+            // lock, inner pipeline lock dropped by the reserver) is
+            // the rare raced case; the publish never takes either
+            // pipeline lock.
+            if let Some(root) = &reserve_root {
+                crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
+            }
             handle.physical_row_count_for_date(d).map(|n| n as u64)
         })?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
@@ -5832,7 +5929,10 @@ impl CopyTxState {
         // `auto_seal_older` then finds only sealed partitions.
         if self.tracks.len() > 1 {
             if let Some(newest) = self.tracks.keys().max() {
-                handle.auto_seal_older(*newest);
+                engine
+                    .lookup_table(handle.name())
+                    .expect("table still in catalog")
+                    .auto_seal_older_bg(*newest);
             }
         }
         self.resolved = true;
@@ -35109,6 +35209,9 @@ mod tests {
             &engine,
             "INSERT INTO pause_autoseal_t VALUES ('2026-12-13 10:00:00', 'A', 10.0)",
         );
+        // Auto-seal builds in the background; join before asserting the
+        // vacuum completed and the tombstone pointer was GC'd.
+        crate::bg_seal::wait_all(&root, std::time::Duration::from_secs(10));
         assert!(
             del_pointer(&root, "2026.12.11", "pause_autoseal_t").is_none(),
             "auto-seal vacuumed day 11 and GC'd the pointer"

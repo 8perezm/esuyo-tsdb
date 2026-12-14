@@ -1,0 +1,1141 @@
+//! Background seal builder (day-rollover fix).
+//!
+//! The expensive part of sealing a day — the streaming `(sym, ts)`
+//! permutation, the column rewrite and the fsyncs — runs here on a single
+//! background worker with **no lock that INSERT / COPY / SELECT need**.
+//! The rollover statement only captures a cheap fence (generation name,
+//! row count, layout descriptor, tombstone state, schema version) and
+//! enqueues a job; it returns immediately. The worker builds a fresh
+//! generation under `.seal-tmp-*`, then flips `CURRENT` under a short
+//! commit guard (the *publish*).
+//!
+//! Correctness rules:
+//! * Late rows for the sealed day are detected at publish time from the
+//!   fenced row count. Extra plain appends are merged as a post-seal
+//!   tail (`body_rows` still bounds the clustered body) — including
+//!   when the fence carries tombstones: the body already filters
+//!   them, tail rows carry no tombstone bits, and rebuilding over
+//!   fence+tail instead would make the bytes timing-dependent. Any
+//!   other change (new tombstones, another seal, ALTER, truncate)
+//!   invalidates the fence and the generation is rebuilt from
+//!   scratch. Rows are never dropped.
+//! * `start_row`s are canonical WAL coordinates (post-seal physical
+//!   counts at their log position). A publish that VACUUMS tombstones
+//!   shrinks the count, so same-partition appends wait it out on both
+//!   sides: leaders before reserving, every applier before applying.
+//!   A non-vacuum publish only permutes the body (count unchanged),
+//!   so appends never wait for the build — the rollover goal.
+//! * A failed build (e.g. ENOSPC) leaves the day unsealed and is retried
+//!   with backoff; the temp directory is discarded so recovery can clean
+//!   up after a crash at any point.
+//! * Replication never seals by local decision: a `SealPartition` record
+//!   from the log schedules the same deterministic build on every node.
+//!   Applying the record is short; followers do not stall in apply.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::partition::{DeletedState, LayoutDesc};
+use crate::table::Table;
+use crate::types::{ColumnDef, Date};
+
+/// Identity of the storage state a build was computed against. Equality of
+/// every field except `rows` means the built body is still valid; a larger
+/// `rows` with everything else equal means late plain appends (merged as
+/// tail); anything else means "rebuild".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fence {
+    generation: String,
+    rows: usize,
+    layout: LayoutDesc,
+    deleted: Option<Arc<DeletedState>>,
+    schema_version: u64,
+}
+
+/// Where the publish should take its short guard and refresh catalog
+/// bookkeeping. `Handle` is the replicated SQL path; `Table` is the
+/// standalone storage path (and direct `Table::append` callers).
+enum Target {
+    Table(Table),
+    Handle(Arc<crate::sql::catalog::TableHandle>, Table),
+}
+
+struct Job {
+    target: Target,
+    root: PathBuf,
+    date: Date,
+    schema: Vec<ColumnDef>,
+    cluster_col: String,
+    fence: Fence,
+    attempts: u32,
+    /// Explicit SEAL propagates build/publish errors to the caller and
+    /// does not retry (the caller may inspect/retry itself); auto-seal
+    /// always retries because it is best-effort.
+    fail_fast: bool,
+    /// Per-job completion signal. `mark_done` must signal THIS job, not
+    /// the slot's latest signal: with several jobs queued for one key a
+    /// waiter on the newest signal may otherwise be released by an
+    /// earlier job, run a layout-sensitive op, and leave a stale job to
+    /// fail against the changed state.
+    done: DoneSignal,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BgSealStats {
+    pub builds: u64,
+    pub publishes: u64,
+    pub rebuilds: u64,
+    pub retries: u64,
+    pub last_build_ms: u64,
+    pub last_publish_ms: u64,
+    pub max_publish_ms: u64,
+}
+
+struct SealDone {
+    done: bool,
+    error: Option<(std::io::ErrorKind, String)>,
+}
+
+fn err_tuple(e: &Error) -> (std::io::ErrorKind, String) {
+    match e {
+        Error::Io(io) => (io.kind(), io.to_string()),
+        other => (std::io::ErrorKind::Other, format!("{other}")),
+    }
+}
+
+type DoneSignal = Arc<(Mutex<SealDone>, Condvar)>;
+
+struct Slot {
+    generation: u64,
+    done: DoneSignal,
+    /// Tombstones this partition's pending seal will vacuum out
+    /// (physical rows it will remove). Reserve/apply paths wait out
+    /// a pending seal only when this is non-zero: with no tombstones
+    /// the publish leaves the physical row count unchanged, so
+    /// positional appends are valid before and after it.
+    vacuum: u64,
+    /// A job for this slot is still queued in the channel (not yet
+    /// picked up by the worker). Duplicate auto-seal triggers
+    /// coalesce into it instead of queueing redundant builds.
+    queued: bool,
+    /// Highest log seq of a `SealPartition` record already
+    /// scheduled for this slot. Re-applying a record at or below
+    /// this seq (restart replay with a lagging persisted
+    /// `applied_seq`, Raft re-delivery) must not schedule a second
+    /// publish: generation numbers and layout epochs are
+    /// publish-count-derived, so a duplicate publish would fence
+    /// every later DeleteCommit on this node. 0 = none scheduled
+    /// via a record (standalone/explicit schedules pass seq 0 and
+    /// never dedup here).
+    last_record_seq: u64,
+}
+
+#[derive(Default)]
+struct State {
+    slots: HashMap<(PathBuf, Date), Slot>,
+    stats: BgSealStats,
+    /// Engine roots → replication state, for the post-vacuum-publish
+    /// checkpoint (see `checkpoint_after_vacuum`). Weak: engines own
+    /// the strong reference; a dropped engine's entry is pruned on
+    /// the next lookup.
+    repl_states: HashMap<PathBuf, std::sync::Weak<crate::repl::state::ReplState>>,
+    /// `<engine root>/<table>` → catalog handle, registered at
+    /// handle creation. Standalone Table-target jobs carry no
+    /// handle, so their publish resolves the handle here for the
+    /// commit guard and the vacuum watermark adjustment (a leaked
+    /// stale watermark reads as `visible > physical` corruption).
+    handles: HashMap<PathBuf, std::sync::Weak<crate::sql::catalog::TableHandle>>,
+}
+
+struct Coordinator {
+    tx: Mutex<Option<Sender<Job>>>,
+    state: Mutex<State>,
+}
+
+static COORD: std::sync::OnceLock<Coordinator> = std::sync::OnceLock::new();
+
+/// Register a catalog handle under `<engine root>/<table>` so a
+/// standalone (Table-target) vacuum publish can resolve it for the
+/// commit guard + visible-watermark adjustment. No-op for
+/// in-memory handles. Called at handle creation; an ALTER/RENAME
+/// swap registers the new handle over the retired one's entry
+/// (keys differ by table name after a rename).
+pub fn register_handle(handle: &Arc<crate::sql::catalog::TableHandle>) {
+    let Some(table) = handle.disk_table_clone() else {
+        return;
+    };
+    let key = table.bg_root().join(handle.name());
+    coord()
+        .state
+        .lock()
+        .expect("bg-seal state")
+        .handles
+        .insert(key, Arc::downgrade(handle));
+}
+
+/// Resolve the registered handle for a job's partition root
+/// (`<engine>/<date>/<table>`), if one is live.
+fn lookup_handle(part_root: &Path) -> Option<Arc<crate::sql::catalog::TableHandle>> {
+    let table_name = part_root.file_name()?;
+    let engine_root = part_root.parent()?.parent()?;
+    let key = engine_root.join(table_name);
+    let mut state = coord().state.lock().expect("bg-seal state");
+    state.handles.retain(|_, w| w.upgrade().is_some());
+    state.handles.get(&key).and_then(|w| w.upgrade())
+}
+
+/// Register an engine's replication state under its data root so
+/// the worker can checkpoint `applied_seq` after a vacuum publish
+/// (see `checkpoint_after_vacuum`). Called at engine open, before
+/// WAL replay can schedule seal jobs.
+pub fn register_repl_state(root: PathBuf, state: &Arc<crate::repl::state::ReplState>) {
+    coord()
+        .state
+        .lock()
+        .expect("bg-seal state")
+        .repl_states
+        .insert(root, Arc::downgrade(state));
+}
+
+/// Persist `applied_seq` after a publish that vacuumed tombstones.
+///
+/// The integration apply path checkpoints at `SealPartition` apply
+/// time (its synchronous seal had already flipped by then), which
+/// is what stops a restart from replaying pre-seal appends into
+/// the compacted tree. A background publish lands later, so the
+/// checkpoint moves here: after the flip is durable, fsync the
+/// filesystem and mark the currently applied seq synced, BEFORE
+/// the job's done-signal wakes any barrier waiter (so no later
+/// record can apply past a vacuum publish whose checkpoint is
+/// not yet durable). Standalone engines have no registered
+/// state and skip this.
+fn checkpoint_after_vacuum(part_root: &Path) {
+    let mut state = coord().state.lock().expect("bg-seal state");
+    state.repl_states.retain(|_, w| w.upgrade().is_some());
+    let found = state
+        .repl_states
+        .iter()
+        .filter(|(root, _)| part_root.starts_with(root))
+        .filter_map(|(root, weak)| weak.upgrade().map(|s| (root.clone(), s)))
+        .max_by_key(|(root, _)| root.as_os_str().len());
+    drop(state);
+    if let Some((engine_root, repl)) = found {
+        let _ = crate::repl::apply::sync_filesystem(&engine_root);
+        let _ = repl.mark_synced();
+    }
+}
+
+fn coord() -> &'static Coordinator {
+    COORD.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let c = Coordinator {
+            tx: Mutex::new(Some(tx)),
+            state: Mutex::new(State::default()),
+        };
+        std::thread::Builder::new()
+            .name("bg-seal".into())
+            .spawn(move || worker(rx))
+            .expect("spawn bg-seal worker");
+        c
+    })
+}
+
+// Fault hooks (test/fault-inject only). Points: 1 = before build,
+// 2 = after build (inject late rows here), 3 = before publish.
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_POINT: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_REACHED: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static FAIL_BUILD: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot pause at a build checkpoint (1 = before build,
+/// 2 = after build, 3 = before publish).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_pause(point: u32) {
+    PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    PAUSE_REACHED.store(0, Ordering::SeqCst);
+    PAUSE_POINT.store(point, Ordering::SeqCst);
+}
+
+/// Wait until the worker reaches `point` (30 s safety deadline).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn wait_pause(point: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if PAUSE_REACHED.load(Ordering::SeqCst) == point {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+/// Release a paused worker.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn release_pause() {
+    PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+/// Inject one ENOSPC-style failure into the next build (retry follows).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn fail_next_build() {
+    FAIL_BUILD.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause(point: u32) {
+    if PAUSE_POINT.load(Ordering::SeqCst) == point {
+        PAUSE_REACHED.store(point, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        PAUSE_POINT.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn pause(_point: u32) {}
+
+/// Compute the fence for a partition from its files (no locks held).
+fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
+    let col = table
+        .cluster_by()
+        .ok_or_else(|| Error::Unsupported("no CLUSTER BY".into()))?;
+    let idx = table
+        .schema()
+        .iter()
+        .position(|c| c.name == col)
+        .ok_or_else(|| Error::UnknownColumn(col.to_string()))?;
+    let width = table.schema()[idx].width();
+    let storage = crate::partition::resolve_storage_dir(root);
+    let rows = match std::fs::metadata(storage.join(col)) {
+        Ok(m) => (m.len() / width as u64) as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let generation = std::fs::read_to_string(root.join(crate::partition::CURRENT_FILE))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let layout = crate::partition::current_layout_desc(root)?;
+    let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
+    Ok(Fence {
+        generation,
+        rows,
+        layout,
+        deleted,
+        schema_version,
+    })
+}
+
+/// Tombstones in `fence` at or below the fenced row count: the number
+/// of physical rows a publish of this fence will vacuum away.
+fn fence_vacuum(fence: &Fence) -> u64 {
+    fence
+        .deleted
+        .as_ref()
+        .map_or(0, |d| d.deleted_below(fence.rows) as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule(
+    target: Target,
+    root: PathBuf,
+    date: Date,
+    schema: Vec<ColumnDef>,
+    cluster_col: String,
+    fence: Fence,
+    fail_fast: bool,
+    record_seq: u64,
+) {
+    let c = coord();
+    let key = (root.clone(), date);
+    let vacuum = fence_vacuum(&fence);
+    let mut state = c.state.lock().expect("bg-seal state");
+    let slot = state.slots.entry(key).or_insert_with(|| Slot {
+        generation: 0,
+        done: Arc::new((
+            Mutex::new(SealDone {
+                done: false,
+                error: None,
+            }),
+            Condvar::new(),
+        )),
+        vacuum: 0,
+        queued: false,
+        last_record_seq: 0,
+    });
+    slot.generation += 1;
+    // Duplicate record delivery/replay: this seq already scheduled
+    // its publish (possibly on a previous engine instance in this
+    // process — the coordinator is global). Scheduling again would
+    // publish twice for one log record and bump the generation /
+    // layout epoch past every peer. The slot's existing done
+    // signal remains the one waiters observe.
+    if !fail_fast && record_seq > 0 && record_seq <= slot.last_record_seq {
+        return;
+    }
+    if record_seq > slot.last_record_seq {
+        slot.last_record_seq = record_seq;
+    }
+    // Coalesce duplicate STANDALONE (`Target::Table`) auto-seal
+    // triggers into the still-queued job for this partition: its
+    // (older) fence still publishes canonically — late appends merge
+    // as tail and tombstone state cannot change under a queued job
+    // (DELETE/ALTER wait for the publish) — so a second queued build
+    // would only burn minutes of worker time and a full temp
+    // generation re-doing the same seal. Waiters keep the queued
+    // job's signal (`slot.done` unchanged).
+    //
+    // Record-driven (`Target::Handle`) jobs NEVER coalesce, and
+    // explicit (`fail_fast`) seals never coalesce: generation
+    // numbers and layout epochs are publish-count-derived, so the
+    // number of publishes per partition must be a deterministic
+    // function of the LOG (one publish per `SealPartition` record,
+    // on leader and every follower alike). Coalescing queued
+    // records would make counts timing-dependent — a follower
+    // replaying faster than the leader published would land a
+    // different epoch/generation and fence every later DeleteCommit
+    // (see `backup_snapshot::snapshot_before_delete_commit_replays_…`).
+    if !fail_fast && slot.queued && matches!(target, Target::Table(_)) {
+        slot.vacuum = slot.vacuum.max(vacuum);
+        return;
+    }
+    let done = Arc::new((
+        Mutex::new(SealDone {
+            done: false,
+            error: None,
+        }),
+        Condvar::new(),
+    ));
+    slot.done = Arc::clone(&done);
+    slot.vacuum = vacuum;
+    slot.queued = true;
+    drop(state);
+    let job = Job {
+        target,
+        root,
+        date,
+        schema,
+        cluster_col,
+        fence,
+        attempts: 0,
+        fail_fast,
+        done: Arc::clone(&done),
+    };
+    // Bounded resources: a single worker builds at most one generation
+    // at a time (one temp dir on disk). Standalone queued jobs
+    // coalesce to at most one per `(root, date)` partition; queued
+    // record-driven jobs are bounded by the `SealPartition` records
+    // a leader can log while one build runs (one per rollover per
+    // partition, applied in WAL order). No blocking send.
+    let tx = c.tx.lock().expect("bg-seal tx");
+    if let Some(tx) = tx.as_ref() {
+        if tx.send(job).is_err() {
+            mark_done(
+                &done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "bg-seal worker unavailable".into(),
+                )),
+            );
+        }
+    }
+}
+
+/// Schedule a standalone auto-seal for the older day `date`. The caller
+/// has already established that `date` is a valid target (unsealed,
+/// unheld). Cheap: fence + enqueue only.
+pub(crate) fn schedule_table(table: &Table, date: Date) {
+    let Some(cluster_col) = table.cluster_by().map(str::to_string) else {
+        return;
+    };
+    let root = table.partition_path_bg(date);
+    let fence = match fence_of(&root, table, table.schema_version()) {
+        Ok(f) => f,
+        Err(_) => return, // best-effort auto-seal
+    };
+    schedule(
+        Target::Table(table.clone()),
+        root,
+        date,
+        table.schema().to_vec(),
+        cluster_col,
+        fence,
+        false,
+        0,
+    );
+}
+
+/// Schedule a replicated (log-driven) seal on a `TableHandle`. Called
+/// from `SealPartition` apply on leader and followers alike.
+pub(crate) fn schedule_handle(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    explicit: bool,
+) -> Result<()> {
+    schedule_handle_at(handle, date, explicit, 0)
+}
+
+/// [`schedule_handle`] with the applying record's log seq, for
+/// duplicate-delivery dedup (see `Slot::last_record_seq`).
+pub(crate) fn schedule_handle_at(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    explicit: bool,
+    record_seq: u64,
+) -> Result<()> {
+    if handle.is_in_memory() {
+        // In-memory seals are pure in-place work (no generation files);
+        // keep them synchronous — they are cheap and log determinism is
+        // unaffected.
+        handle.seal_partition_date(date)?;
+        return Ok(());
+    }
+    let Some(table) = handle.disk_table_clone() else {
+        return Ok(());
+    };
+    let Some(cluster_col) = handle.cluster_by().map(str::to_string) else {
+        return Ok(());
+    };
+    let root = table.partition_path_bg(date);
+    let fence = fence_of(&root, &table, handle.schema_version())?;
+    schedule(
+        Target::Handle(Arc::clone(&handle), table),
+        root,
+        date,
+        handle.schema().to_vec(),
+        cluster_col,
+        fence,
+        explicit,
+        record_seq,
+    );
+    Ok(())
+}
+
+/// Wait until the newest scheduled seal for `(root, date)` has published
+/// (or failed). Used by explicit SEAL and by tests that assert sealed
+/// state; never used by INSERT/COPY/SELECT.
+fn signal_for(root: &Path, date: Date) -> Option<DoneSignal> {
+    // Clone the signal and DROP the coordinator state lock before waiting
+    // on the condvar: `mark_done` also needs that lock.
+    let state = coord().state.lock().expect("bg-seal state");
+    state
+        .slots
+        .get(&(root.to_path_buf(), date))
+        .map(|s| Arc::clone(&s.done))
+}
+
+pub fn wait_for_seal(root: &Path, date: Date, timeout: Duration) -> bool {
+    let Some(signal) = signal_for(root, date) else {
+        return false;
+    };
+    let (lock, cv) = &*signal;
+    let mut done = lock.lock().expect("bg-seal done");
+    let deadline = Instant::now() + timeout;
+    while !done.done {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (guard, _) = cv.wait_timeout(done, deadline - now).expect("bg-seal cv");
+        done = guard;
+    }
+    true
+}
+
+/// Wait for every in-flight background seal under `root` (an engine data
+/// root) to settle. Snapshots the done signals and drops the coordinator
+/// lock before waiting, so `mark_done` can proceed. Used as a layout
+/// barrier by DELETE (which must compute tombstone positions against the
+/// settled, post-seal layout) and by tests that assert sealed state.
+pub fn wait_all(root: &Path, timeout: Duration) -> bool {
+    let signals: Vec<DoneSignal> = {
+        let state = coord().state.lock().expect("bg-seal state");
+        state
+            .slots
+            .iter()
+            .filter(|((r, _), _)| r.starts_with(root))
+            .map(|(_, s)| Arc::clone(&s.done))
+            .collect()
+    };
+    let deadline = Instant::now() + timeout;
+    for signal in signals {
+        let (lock, cv) = &*signal;
+        let mut done = lock.lock().expect("bg-seal done");
+        while !done.done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = cv.wait_timeout(done, deadline - now).expect("bg-seal cv");
+            done = guard;
+        }
+    }
+    true
+}
+
+/// Wait only for in-flight seals on the specific `(table, date)`
+/// partitions a record touches. `root` is the engine data root and the
+/// partition key is `root/<date>/<table>`. This is the INSERT-path
+/// barrier: an Append to day 11 must not block on a background seal of
+/// day 10 — only a seal of the SAME partition can permute the rows this
+/// record addresses. Returns `false` on timeout; a completed (even
+/// failed) job's signal is settled and never blocks.
+pub fn wait_partitions(root: &Path, targets: &[(String, Date)], timeout: Duration) -> bool {
+    let signals: Vec<DoneSignal> = {
+        let state = coord().state.lock().expect("bg-seal state");
+        targets
+            .iter()
+            .filter_map(|(table, date)| {
+                let part = root.join(date.to_string()).join(table);
+                state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + timeout;
+    for signal in signals {
+        let (lock, cv) = &*signal;
+        let mut done = lock.lock().expect("bg-seal done");
+        while !done.done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = cv.wait_timeout(done, deadline - now).expect("bg-seal cv");
+            done = guard;
+        }
+    }
+    true
+}
+
+fn signal_done(signal: &DoneSignal) -> bool {
+    signal.0.lock().expect("bg-seal done").done
+}
+
+/// Wait until `signal` settles (the worker always marks it — including
+/// on failure and on a caught panic), in bounded slices so a `check`
+/// closure (cancellation) is honoured between wakes. Returns the
+/// job's recorded error, if any. There is deliberately no timeout
+/// escape: callers use this as a correctness barrier and proceeding
+/// against an unsettled layout is exactly the failure it prevents.
+fn settle_signal(
+    signal: &DoneSignal,
+    slice: Duration,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<(std::io::ErrorKind, String)>> {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-seal done");
+    loop {
+        if done.done {
+            return Ok(done.error.clone());
+        }
+        let (guard, _) = cv.wait_timeout(done, slice).expect("bg-seal cv");
+        done = guard;
+        check()?;
+    }
+}
+
+/// Wait until every in-flight seal under `root` has settled (published
+/// or failed), including jobs scheduled while waiting. The layout
+/// barrier for non-INSERT records and standalone DELETE.
+pub fn wait_all_settled(root: &Path) {
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-seal state");
+            state
+                .slots
+                .iter()
+                .filter(|((r, _), _)| r.starts_with(root))
+                .map(|(_, s)| Arc::clone(&s.done))
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return;
+        }
+        for signal in &signals {
+            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+        }
+    }
+}
+
+/// Wait until no pending seal of any `(table, date)` in `targets`
+/// will vacuum tombstones. This is the group-commit barrier: a
+/// vacuuming publish shrinks the physical row count, so it must never
+/// fall between a leader's `start_row` reservation and its apply
+/// (nor between a follower's seal record and a same-partition
+/// Append). Non-vacuum seals leave the count unchanged and never
+/// block here — rollover INSERTs into a new day keep flowing while
+/// the old day builds. `root` is the engine data root; partition
+/// keys are `root/<date>/<table>` (same as [`wait_partitions`]).
+pub fn wait_pending_vacuum(root: &Path, targets: &[(String, Date)]) {
+    let _ = wait_pending_vacuum_cancellable(root, targets, &|| Ok(()));
+}
+
+/// [`wait_pending_vacuum`] with a cancellation check between waits
+/// (leader reserve sites, before any reservation is taken).
+pub fn wait_pending_vacuum_cancellable(
+    root: &Path,
+    targets: &[(String, Date)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    loop {
+        check()?;
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-seal state");
+            targets
+                .iter()
+                .filter_map(|(table, date)| {
+                    let part = root.join(date.to_string()).join(table);
+                    let slot = state.slots.get(&(part, *date))?;
+                    (slot.vacuum > 0).then(|| Arc::clone(&slot.done))
+                })
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return Ok(());
+        }
+        for signal in &signals {
+            settle_signal(signal, Duration::from_millis(50), check)?;
+        }
+    }
+}
+
+/// [`wait_seal_result`] without the timeout escape: explicit `SEAL`
+/// waits for its build however long the partition takes, then reports
+/// the build's own error (if any).
+pub fn wait_seal_result_settled(root: &Path, date: Date) -> Result<()> {
+    let Some(signal) = signal_for(root, date) else {
+        return Ok(());
+    };
+    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
+        None => Ok(()),
+    }
+}
+
+/// Current statistics (diagnostics / benchmark assertions).
+pub fn stats() -> BgSealStats {
+    coord().state.lock().expect("bg-seal state").stats
+}
+
+fn mark_done(signal: &DoneSignal, error: Option<(std::io::ErrorKind, String)>) {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-seal done");
+    done.done = true;
+    done.error = error;
+    cv.notify_all();
+}
+
+/// Like [`wait_for_seal`], but reports a failed explicit build/publish.
+pub fn wait_seal_result(root: &Path, date: Date, timeout: Duration) -> Result<()> {
+    let Some(signal) = signal_for(root, date) else {
+        return Ok(());
+    };
+    let (lock, cv) = &*signal;
+    let mut done = lock.lock().expect("bg-seal done");
+    let deadline = Instant::now() + timeout;
+    while !done.done {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::Io(std::io::Error::other(
+                "background seal timed out",
+            )));
+        }
+        let (guard, _) = cv.wait_timeout(done, deadline - now).expect("bg-seal cv");
+        done = guard;
+    }
+    match &done.error {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
+        None => Ok(()),
+    }
+}
+
+fn worker(rx: Receiver<Job>) {
+    for mut job in rx {
+        // A panic in one job must never kill the only worker: every
+        // later barrier would wait forever on a signal that can no
+        // longer be marked. Settle the job with an error and move on.
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_job(&mut job)))
+                .is_err();
+        if panicked {
+            stats_add(|s| s.retries += 1);
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "background seal worker panicked; see stderr".into(),
+                )),
+            );
+        }
+    }
+}
+
+fn process_job(job: &mut Job) {
+    // This job is no longer queued (duplicate-trigger coalescing).
+    {
+        let mut state = coord().state.lock().expect("bg-seal state");
+        if let Some(slot) = state.slots.get_mut(&(job.root.clone(), job.date)) {
+            if Arc::ptr_eq(&slot.done, &job.done) {
+                slot.queued = false;
+            }
+        }
+    }
+    loop {
+        if target_retired(job) {
+            mark_done(&job.done, None);
+            return;
+        }
+        pause(1);
+        #[cfg(any(test, feature = "fault-inject"))]
+        if FAIL_BUILD.swap(false, Ordering::SeqCst) {
+            stats_add(|s| s.retries += 1);
+            job.attempts += 1;
+            if !job.fail_fast && job.attempts < 5 {
+                std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                continue;
+            }
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "injected background seal build failure".into(),
+                )),
+            );
+            return;
+        }
+        // Cheap de-dup before spending a full build (and a full
+        // temp generation on disk): if the live generation already
+        // holds a complete clustered body over the fenced rows
+        // with no tombstones, this STANDALONE auto-seal trigger
+        // is redundant. Record-driven (`Handle`) jobs and
+        // explicit seals always rewrite (see `publish`): publish
+        // counts must stay a deterministic function of the log.
+        if !job.fail_fast && matches!(job.target, Target::Table(_)) && already_sealed(job) {
+            mark_done(&job.done, None);
+            return;
+        }
+        let t0 = Instant::now();
+        let built = crate::cluster::build_sealed_generation(
+            &job.root,
+            &job.schema,
+            &job.cluster_col,
+            job.fence.rows,
+            job.fail_fast,
+        );
+        stats_add(|s| s.last_build_ms = t0.elapsed().as_millis() as u64);
+        let built = match built {
+            Ok(b) => b,
+            Err(e) => {
+                // Disk full / transient IO: leave the day unsealed and
+                // retry. A stale temp dir is dropped by the next build.
+                stats_add(|s| s.retries += 1);
+                let msg = err_tuple(&e);
+                job.attempts += 1;
+                if !job.fail_fast && job.attempts < 5 {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                mark_done(&job.done, Some(msg));
+                return;
+            }
+        };
+        stats_add(|s| s.builds += 1);
+        pause(2);
+        // `publish` either renames this temp generation into place or
+        // (on `already_sealed`) removes it. Keep the path so every
+        // non-publishing outcome can discard it too — a stray
+        // `.seal-tmp-*` dir would diverge replicas' file sets.
+        let tmp_dir = built.tmp_dir.clone();
+        let outcome = publish(job, built);
+        match outcome {
+            Ok(o) => {
+                if !o.already_sealed && fence_vacuum(&job.fence) > 0 {
+                    checkpoint_after_vacuum(&job.root);
+                }
+                stats_add(|s| {
+                    s.publishes += 1;
+                    s.last_publish_ms = o.elapsed_ms;
+                    s.max_publish_ms = s.max_publish_ms.max(o.elapsed_ms);
+                });
+                mark_done(&job.done, None);
+                return;
+            }
+            Err(PublishError::Fence) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                // Late DELETE / ALTER / another seal / truncation:
+                // rebuild from the live state (redo, never drop rows).
+                stats_add(|s| s.rebuilds += 1);
+                if refresh_fence(job) {
+                    continue;
+                }
+                mark_done(&job.done, None);
+                return;
+            }
+            Err(PublishError::Io(kind, msg)) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                if !job.fail_fast && job.attempts < 5 && refresh_fence(job) {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                mark_done(&job.done, Some((kind, msg)));
+                return;
+            }
+        }
+    }
+}
+
+enum PublishError {
+    Fence,
+    Io(std::io::ErrorKind, String),
+}
+
+/// True when the job's handle was retired by an ALTER/RENAME/DROP
+/// swap: publishing against it would rewrite the new generation
+/// with the old schema, so the job settles as a no-op instead
+/// (the swap's own rewrite produces sealed generations).
+fn target_retired(job: &Job) -> bool {
+    matches!(&job.target, Target::Handle(h, _) if h.is_retired())
+}
+
+/// Recompute the fence after an invalidation so the redo build targets
+/// the live state. Returns false when the table is gone/retired.
+fn refresh_fence(job: &mut Job) -> bool {
+    if target_retired(job) {
+        return false;
+    }
+    let table = match &job.target {
+        Target::Table(t) => t,
+        Target::Handle(_, t) => t,
+    };
+    let schema_version = match &job.target {
+        Target::Table(t) => t.schema_version(),
+        Target::Handle(h, _) => h.schema_version(),
+    };
+    // An ALTER / RENAME swapped the handle: do not rebuild with a stale
+    // schema — cancel instead (the new handle will trigger its own seal).
+    if schema_version != job.fence.schema_version {
+        return false;
+    }
+    match fence_of(&job.root, table, schema_version) {
+        Ok(f) => {
+            // Keep the slot's vacuum count describing the fence the
+            // rebuild will publish against.
+            let vacuum = fence_vacuum(&f);
+            job.fence = f;
+            let mut state = coord().state.lock().expect("bg-seal state");
+            if let Some(slot) = state.slots.get_mut(&(job.root.clone(), job.date)) {
+                if Arc::ptr_eq(&slot.done, &job.done) {
+                    slot.vacuum = vacuum;
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when the live generation already holds a complete clustered body
+/// over all rows (duplicate trigger / redo after someone else sealed).
+fn already_sealed(job: &Job) -> bool {
+    let storage = crate::partition::resolve_storage_dir(&job.root);
+    match crate::attributes::PartedIndex::load(&storage, &job.cluster_col) {
+        Ok(Some(pi)) => {
+            pi.body_rows() >= job.fence.rows
+                && crate::partition::load_deleted_state(&job.root, job.fence.rows as u64)
+                    .is_ok_and(|d| d.is_none())
+        }
+        _ => false,
+    }
+}
+
+fn publish(
+    job: &Job,
+    built: crate::cluster::BuiltGeneration,
+) -> std::result::Result<crate::cluster::SealOutcome, PublishError> {
+    pause(3);
+    if target_retired(job) {
+        return Err(PublishError::Fence);
+    }
+    let started = Instant::now();
+    let table = match &job.target {
+        Target::Table(t) => t,
+        Target::Handle(_, t) => t,
+    };
+    // Short guard: flush + drop the cached writer so no append can land
+    // in the generation being superseded, and serialize the CURRENT flip
+    // against in-flight appends. Held only for this short publish.
+    // An explicit `SEAL TABLE` must always rewrite (it is the
+    // synchronization point that invalidates pinned DELETE/SELECT
+    // snapshots), and so must every record-driven seal: generation
+    // numbers and layout epochs derive from the publish count, so
+    // skipping a publish whose local body already looks complete
+    // would diverge from a peer that decided to publish (the local
+    // decision depends on when earlier publishes landed). Only
+    // standalone (`Target::Table`) best-effort auto-seals — which
+    // have no log record to stay deterministic against — may take
+    // the de-dup shortcut when another trigger already produced a
+    // full body.
+    if !job.fail_fast && matches!(job.target, Target::Table(_)) && already_sealed(job) {
+        // A duplicate trigger, or a seal already published by another
+        // path: discard the built temp generation. Leaving it behind
+        // would make this node's on-disk file set differ from peers that
+        // never built the redundant generation.
+        let _ = std::fs::remove_dir_all(&built.tmp_dir);
+        return Ok(crate::cluster::SealOutcome {
+            date: Some(job.date),
+            rows: job.fence.rows,
+            symbols: 0,
+            generation: job.fence.generation.clone(),
+            already_sealed: true,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    // Bulk late-tail merge OUTSIDE every guard: rows already appended
+    // past the fence are copied into the temp generation now (the
+    // fence check below re-validates generation/layout/tombstones
+    // under the guard and falls back to a rebuild on any mismatch, and
+    // the worker discards the temp dir on every non-publishing
+    // outcome). Only the rows appended during this copy are merged
+    // under the writers guard, keeping the publish itself short even
+    // when the late tail is large.
+    let mut merged_to = job.fence.rows;
+    if let Ok(current) = fence_of(&job.root, table, job.fence.schema_version) {
+        if same_state(&job.fence, &current) && current.rows > job.fence.rows {
+            crate::cluster::merge_tail(&built, &job.schema, job.fence.rows, current.rows)
+                .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+            merged_to = current.rows;
+        }
+    }
+    // Whole-statement writers (standalone appends) publish watermarks
+    // computed against the pre-vacuum count; hold the handle commit
+    // guard across the short publish + watermark adjustment, exactly
+    // like the inline seal path, so no statement watermark can be
+    // published across the flip. Lock order: commit → seal_publish →
+    // writers (append paths take commit → writers; snapshots take
+    // seal_publish → writers; no path reverses). Standalone
+    // Table-target jobs resolve their catalog handle from the
+    // registry so they take the same guard; with no handle
+    // registered (raw `Table` API use) there is no catalog
+    // watermark to protect and the flip proceeds unguarded by
+    // commit (writers + seal_publish still serialize it).
+    let guard_handle: Option<Arc<crate::sql::catalog::TableHandle>> = match &job.target {
+        Target::Handle(handle, _) => Some(Arc::clone(handle)),
+        Target::Table(_) => lookup_handle(&job.root),
+    };
+    let _commit = guard_handle.as_ref().map(|h| h.commit_guard());
+    // Serialize the generation flip against snapshot file walks. Take
+    // this BEFORE the writers guard: `create_snapshot` also takes
+    // seal_publish before its flush (writers), so the lock order is
+    // consistent and cannot deadlock.
+    let _seal_pub = crate::cluster::seal_publish_guard();
+    // Hold the handle publish gate (write) across flip + invalidate
+    // + watermark adjustment: snapshot acquisition takes it read-
+    // shared, so a reader either pins the whole pre-flip state
+    // (old generation + live tombstone pointer + pre-vacuum
+    // watermark) or starts only after the adjustment (new
+    // generation + post-vacuum watermark) — never a straddle
+    // (old generation with the pointer already removed leaks
+    // tombstones; new generation with the stale watermark reads
+    // as visible > physical corruption). Lock order:
+    // commit → seal_publish → publish_gate → writers, matching
+    // ALTER publish and snapshot creation.
+    let _pub_gate = guard_handle.as_ref().map(|h| h.publish_write_guard());
+    let outcome = table.with_writers_for_seal(job.date, || {
+        // Re-check under the commit guard: an ALTER swap takes the
+        // same lock, so retiring between the bulk merge and here
+        // must still cancel the flip.
+        if target_retired(job) || guard_handle.as_ref().is_some_and(|h| h.is_retired()) {
+            return Err(PublishError::Fence);
+        }
+        let current = fence_of(&job.root, table, job.fence.schema_version)
+            .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+        if !same_state(&job.fence, &current) {
+            return Err(PublishError::Fence);
+        }
+        if current.rows < job.fence.rows {
+            return Err(PublishError::Fence);
+        }
+        // Late plain appends merge as tail — tombstoned fences too:
+        // the built body already filtered the fence's tombstones
+        // (their bits address only rows below the fence; no DELETE
+        // can apply before this publish), and tail rows carry no
+        // tombstone bits. Rebuilding over fence+tail would sort the
+        // tail into the body here while a peer publishing first keeps
+        // it as tail: timing-dependent bytes. A shrink below the
+        // pre-merged range (truncate/rollback) invalidates the build.
+        if current.rows < merged_to {
+            return Err(PublishError::Fence);
+        }
+        let tail = if current.rows > merged_to {
+            Some((merged_to, current.rows))
+        } else {
+            None
+        };
+        crate::cluster::publish_built_generation(
+            &job.root,
+            &job.schema,
+            &job.cluster_col,
+            built,
+            tail,
+            job.fail_fast,
+        )
+        .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))
+    });
+    let mut outcome = outcome?;
+    outcome.date = Some(job.date);
+    outcome.elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Some(handle) = &guard_handle {
+        handle.invalidate_date_bg(job.date);
+        if let Some(deleted) = &job.fence.deleted {
+            // Count tombstones over the PRE-seal physical row set
+            // (`fence.rows`), exactly like the inline catalog path: a
+            // tombstone at the last position is not "below" the
+            // survivor count but must still drop the watermark. Drop
+            // it from the CURRENT published count, not the
+            // schedule-time one: late appends published during the
+            // build are already in the current count and are live
+            // tail rows that must stay visible. (Replicated
+            // same-partition appends cannot publish across this
+            // adjustment: they wait out the vacuum publish. Standalone
+            // statements are excluded by the commit guard above.)
+            let below = deleted.deleted_below(job.fence.rows);
+            if below > 0 {
+                if let Ok(current_visible) = handle.row_count_for_date_gated(job.date) {
+                    // The publish gate is already held (see above);
+                    // the gated setter must not re-take it.
+                    handle.set_visible_count_gated(job.date, current_visible.saturating_sub(below));
+                }
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// All fence fields except `rows` must be identical; `rows` is handled by
+/// the tail-merge / rebuild decision in `publish`.
+fn same_state(a: &Fence, b: &Fence) -> bool {
+    a.generation == b.generation
+        && a.layout == b.layout
+        && a.deleted == b.deleted
+        && a.schema_version == b.schema_version
+}
+
+fn stats_add(f: impl FnOnce(&mut BgSealStats)) {
+    let mut state = coord().state.lock().expect("bg-seal state");
+    f(&mut state.stats);
+}

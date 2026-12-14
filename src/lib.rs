@@ -47,6 +47,7 @@
 //! ```
 
 mod attributes;
+pub mod bg_seal;
 pub mod cluster;
 pub mod compress;
 mod database;
