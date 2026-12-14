@@ -149,6 +149,19 @@ and also exists as `INSERT ... SELECT`. The SQL summary (joins,
 subqueries, CTEs, set operations, expressions, scalar functions,
 aggregates) is in [`README.md`](../README.md#sql).
 
+**Decimal literals are `numeric`, not `double precision`.** A literal
+with a decimal point or exponent (`1.5`, `2e3`) has PostgreSQL's
+`numeric` type (OID 1700), so `SELECT 1.5` is reported as `numeric`
+and arithmetic such as `0.1 + 0.2` is exact. Integers that fit in
+`bigint` stay `bigint`; larger ones promote to `numeric`. Casts to an
+integer round half away from zero (`2.5::bigint` is `3`), as in
+PostgreSQL. When a decimal literal is used against a `DOUBLE`/`REAL`
+column, it is folded to a float during planning, so float predicates
+and arithmetic keep their usual behaviour and performance; untyped
+(OID 0) text parameters containing a decimal point follow the same
+numeric inference, while explicitly typed float/numeric parameters
+are unchanged.
+
 ```sql
 SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 ```

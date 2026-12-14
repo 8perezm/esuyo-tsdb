@@ -1908,9 +1908,13 @@ fn infer_text_value(text: &str) -> Value {
     if let Ok(v) = text.parse::<i64>() {
         return Value::Long(v);
     }
+    // N5 / decision D4 (design §8.2): untyped text parameters follow the
+    // same rule as SQL literals — decimal-point/exponent text infers
+    // `numeric`, not float8. Typed params (OID 700/701/1700) are decoded
+    // by `decode_text`/`decode_binary` above and are unaffected.
     if text.contains('.') || text.contains('e') || text.contains('E') {
-        if let Ok(v) = text.parse::<f64>() {
-            return Value::Float(v);
+        if let Ok(d) = crate::Decimal::parse(text) {
+            return Value::Numeric(d);
         }
     }
     match text.to_ascii_lowercase().as_str() {
@@ -5283,6 +5287,52 @@ mod tests {
         ));
         assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
         assert!(decode_text(Some(23), "nope").is_err());
+        // N5 (D4): untyped decimal/exponent text infers numeric, while
+        // explicitly typed float8/float4/numeric text params are unchanged.
+        assert_eq!(
+            infer_text_value("1.5"),
+            Value::Numeric(crate::Decimal::parse("1.5").expect("decimal"))
+        );
+        assert!(matches!(infer_text_value("1e2"), Value::Numeric(_)));
+        assert_eq!(
+            decode_text(Some(701), "1.5").ok(),
+            Some(Value::Float(1.5)),
+            "typed float8 text param stays float8"
+        );
+        assert_eq!(
+            decode_text(Some(700), "1.5").ok(),
+            Some(Value::Float(1.5)),
+            "typed float4 text param stays float"
+        );
+        assert_eq!(
+            decode_text(Some(1700), "1.5").ok(),
+            Some(Value::Numeric(
+                crate::Decimal::parse("1.5").expect("decimal")
+            )),
+            "typed numeric text param stays numeric"
+        );
+    }
+
+    #[test]
+    fn n5_decimal_literal_row_description_oid() {
+        // N5 (D4): a bare decimal literal is typed numeric and reports
+        // OID 1700 on the wire (unconstrained typmod -1), matching PG.
+        let engine = Engine::in_memory();
+        let rs = match engine.execute("SELECT 1.5").expect("select literal") {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        let fields = fields_from_result_set(&rs, None);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].datatype().oid(), 1700, "decimal literal oid");
+        assert_eq!(*fields[0].datatype(), Type::NUMERIC);
+        assert_eq!(fields[0].type_modifier(), -1, "unconstrained typmod");
+        // An integer literal still reports bigint (INT8).
+        let rs = match engine.execute("SELECT 42").expect("select literal") {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(fields_from_result_set(&rs, None)[0].datatype().oid(), 20);
     }
 
     /// Client whose Sink fails every send with a marked io error

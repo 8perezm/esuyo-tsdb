@@ -107,6 +107,21 @@ altered. (`LINEAR` with a NULL endpoint in older versions carried
 the previous value, NULL included, which made it degrade to
 `PREV` whenever an endpoint was NULL.)
 
+**Literal types (PostgreSQL parity).** An integer literal that fits in
+`bigint` is typed `bigint`; integers that overflow `bigint` and any
+literal containing a decimal point or exponent (for example `1.5`
+or `2e3`) are typed `numeric` (PG OID 1700). So `SELECT 1.5` reports
+`numeric` to clients, `2.5::bigint` rounds half away from zero, and
+`0.1 + 0.2` is exactly `0.3` rather than `0.30000000000000004`.
+When a decimal literal is used with a `DOUBLE`/`REAL` column it is
+folded to a float at planning time, so float predicates, arithmetic,
+partition pruning and sorted/parted-column searches keep their
+existing vectorised fast path. Untyped (OID 0) text parameters with a
+decimal point or exponent follow the same rule; explicitly typed
+`float4`/`float8`/`numeric` parameters are decoded by their OID as
+before. `SAMPLE BY FILL(...)` and `ASOF`/`SAMPLE BY` literal syntax
+is unchanged.
+
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
 the wire): `UPDATE`, `DELETE`, `MERGE`, `RIGHT`/`FULL`
 joins, correlated subqueries, recursive CTEs, and other statements
