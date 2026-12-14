@@ -1233,7 +1233,12 @@ impl Table {
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
-        self.refuse_if_compressed(date)?;
+        // Checked only when no writer is open: compression drops the
+        // writer first, and these are file system calls that would
+        // otherwise be paid on every INSERT.
+        if !crate::lock(&self.writers).contains(date) {
+            self.refuse_if_compressed(date)?;
+        }
         let mut writers = crate::lock(&self.writers);
         if writers.contains(date) {
             writers.touch(date);
@@ -1360,8 +1365,11 @@ impl Table {
             return Err(Error::PartitionClosed(date));
         }
         // Even with `.closed` lost, a compressed live generation
-        // must never gain raw column files (I7).
-        self.refuse_if_compressed(date)?;
+        // must never gain raw column files (I7). Not needed, and not
+        // paid for, when a writer is already open.
+        if !crate::lock(&self.writers).contains(date) {
+            self.refuse_if_compressed(date)?;
+        }
         let materialized = self.materialize(columns)?;
         let rows = materialized.first().map_or(0, ColumnData::len);
         // Phase 7a auto-seal trigger: the first batch landing in a
